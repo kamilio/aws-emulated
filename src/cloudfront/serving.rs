@@ -231,6 +231,47 @@ fn select(
     }
     Ok(selected)
 }
+/// Route viewer requests before API routes such as /health.
+pub async fn middleware(
+    axum::extract::State(store): axum::extract::State<std::sync::Arc<Store>>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let selected = match select(&store, request.uri(), request.headers()) {
+        Ok(None) => return next.run(request).await,
+        Ok(Some(value)) => value,
+        Err(error) => return super::respond(Err(error)),
+    };
+    let (parts, body) = request.into_parts();
+    let peer = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.0);
+    let body = match axum::body::to_bytes(body, 128 * 1024 * 1024).await {
+        Ok(body) => body,
+        Err(_) => {
+            return super::respond(Err(error(
+                "RequestEntityTooLarge",
+                "Viewer body exceeds the local request limit",
+                StatusCode::PAYLOAD_TOO_LARGE,
+            )));
+        }
+    };
+    match serve(
+        &store,
+        selected,
+        &parts.method,
+        &parts.uri,
+        &parts.headers,
+        body,
+        peer,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => super::respond(Err(error)),
+    }
+}
 /// Serve a distribution domain, alias, or /_cloudfront/{id}/path before AWS API credential routing.
 pub async fn request(
     store: &Store,
@@ -445,6 +486,48 @@ async fn serve(
                 && matches!(*method, Method::GET | Method::HEAD)
         {
             outgoing.append(name, value.clone());
+        }
+    }
+    let parameters = &cache["ParametersInCacheKeyAndForwardedToOrigin"];
+    let legacy = text(behavior, "CachePolicyId").is_empty();
+    let gzip = legacy || boolean(&parameters["EnableAcceptEncodingGzip"]).unwrap_or(false);
+    let brotli = legacy || boolean(&parameters["EnableAcceptEncodingBrotli"]).unwrap_or(false);
+    let explicit = items(&behavior["ForwardedValues"]["Headers"])
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|s| s == "*" || s.eq_ignore_ascii_case("accept-encoding"));
+    if legacy && !explicit || !legacy && (gzip || brotli) {
+        outgoing.remove("accept-encoding");
+        let accepted: Vec<_> = headers
+            .get_all("accept-encoding")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        let encodings = [("br", brotli), ("gzip", gzip)]
+            .into_iter()
+            .filter(|(s, enabled)| *enabled && accepted.iter().any(|v| v == s))
+            .map(|(s, _)| s)
+            .collect::<Vec<_>>()
+            .join(",");
+        if !encodings.is_empty() || !legacy {
+            insert(
+                &mut outgoing,
+                "accept-encoding",
+                if encodings.is_empty() {
+                    "identity"
+                } else {
+                    &encodings
+                },
+                true,
+            )?;
         }
     }
     let cookies = headers

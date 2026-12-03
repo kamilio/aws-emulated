@@ -2,7 +2,7 @@
 mod control;
 mod policies;
 mod serving;
-pub use serving::request as serve;
+pub use serving::{middleware, request as serve};
 mod xml;
 use crate::{Context, Error, Store};
 use axum::{
@@ -192,15 +192,14 @@ pub fn router(
              uri: Uri,
              headers: HeaderMap,
              body: Bytes| async move {
-                if let Some(response) =
-                    serve(&store, &method, &uri, &headers, body.clone(), None).await
-                {
-                    return response;
-                }
                 let ctx = Context::from_request(&headers, &uri, "");
                 handle(&store, &ctx, &method, &uri, &headers, body)
             },
         )
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            store.clone(),
+            middleware,
+        ))
         .with_state(store))
 }

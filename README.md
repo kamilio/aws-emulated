@@ -32,7 +32,7 @@ AWS Emulated gives those interactions a persistent local environment. Restart it
 | Objects and application data | S3, DynamoDB, RDS / PostgreSQL, ElastiCache / Redis |
 | Queues and streams | SQS, SNS, MSK / Kafka, Kinesis, Firehose |
 | Application compute | EC2, Lambda, ECS, EKS, ECR, Auto Scaling |
-| APIs and event flows | API Gateway, EventBridge, Pipes, Scheduler, Step Functions |
+| APIs and event flows | CloudFront, API Gateway, EventBridge, Pipes, Scheduler, Step Functions |
 | Networking and discovery | VPC resources, load balancers, Route 53, Cloud Map, ACM |
 | Identity and operations | IAM, STS, Cognito, KMS, Secrets Manager, SSM, AppConfig, CloudWatch Metrics & Logs, X-Ray, SES |
 

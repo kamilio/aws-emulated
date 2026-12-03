@@ -222,7 +222,8 @@ def test_real_origin_binary_methods_raw_paths_headers_and_restart(emulator, orig
     created = api.create_distribution(DistributionConfig=c); doc = created['Distribution']
     base = endpoint + '/_cloudfront/' + doc['Id']
     assert requests.get(base + '/', timeout=10).content == b'origin\x00\xff/index.html'
-    assert requests.get(endpoint + '/asset', headers={'Host': doc['DomainName']}, timeout=10).content.endswith(b'/asset')
+    for path in ['/asset', '/health', '/2020-05-31/distribution']:
+        assert requests.get(endpoint + path, headers={'Host': doc['DomainName']}, timeout=10).content.endswith(path.encode())
     response = requests.post(base + '/upload?x=1&x=two%2Fthree', data=b'\x00\xffpayload', headers={'Authorization': 'Bearer app-token', 'Cookie': 'a=1; b=2', 'X-Override': 'viewer', 'Content-Type': 'application/custom', 'Connection': 'X-Secret-Hop', 'X-Secret-Hop': 'secret'}, timeout=10)
     assert response.content == b'origin\x00\xff/upload?x=1&x=two%2Fthree\x00\xffpayload'
     method, path, headers, body = seen[-1]; headers = {k.lower(): v for k,v in headers.items()}
@@ -295,3 +296,89 @@ def test_viewer_restrictions_alias_precedence_and_origin_failure(emulator, origi
     failed = config('failed', port=1)
     failed = api.create_distribution(DistributionConfig=failed)['Distribution']['Id']
     assert requests.get(endpoint + '/_cloudfront/' + failed + '/', timeout=10).status_code == 502
+
+
+def test_forwarding_encoding_and_rejected_header_changes(emulator, origin):
+    port, seen = origin
+    _, endpoint, _ = emulator(); api = client(endpoint)
+    policy = cache_policy(api)
+    settings = policy['CachePolicy']['CachePolicyConfig']
+    settings['ParametersInCacheKeyAndForwardedToOrigin'].update(EnableAcceptEncodingGzip=True, EnableAcceptEncodingBrotli=True)
+    api.update_cache_policy(Id=policy['CachePolicy']['Id'], IfMatch=policy['ETag'], CachePolicyConfig=settings)
+    c = config(port=port); c['DefaultCacheBehavior']['CachePolicyId'] = policy['CachePolicy']['Id']
+    dist = api.create_distribution(DistributionConfig=c)
+    base = endpoint + '/_cloudfront/' + dist['Distribution']['Id']
+    for offered, expected in [('deflate, gzip, br', 'br,gzip'), ('deflate', 'identity')]:
+        assert requests.get(base + '/', headers={'Accept-Encoding': offered}, timeout=10).status_code == 200
+        assert {k.lower():v for k,v in seen[-1][2].items()}['accept-encoding'] == expected
+    bad = copy.deepcopy(c)
+    bad['Origins']['Items'][0]['CustomHeaders'] = {'Quantity':1, 'Items':[{'HeaderName':'Transfer-Encoding','HeaderValue':'chunked'}]}
+    failure('InvalidArgument', api.update_distribution, Id=dist['Distribution']['Id'], IfMatch=dist['ETag'], DistributionConfig=bad)
+    assert api.get_distribution(Id=dist['Distribution']['Id'])['ETag'] == dist['ETag']
+    signed = copy.deepcopy(c); signed['DefaultCacheBehavior']['TrustedKeyGroups'] = {'Enabled':True,'Quantity':1,'Items':['unimplemented-key-group']}
+    api.update_distribution(Id=dist['Distribution']['Id'], IfMatch=dist['ETag'], DistributionConfig=signed)
+    count = len(seen)
+    assert requests.get(base + '/', timeout=10).status_code == 403 and len(seen) == count
+
+
+def test_native_launcher_publishes_cloudfront_and_preserves_ports(tmp_path, origin):
+    import json
+    import os
+    import subprocess
+    import time
+    from pathlib import Path
+    metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1']))
+    binary = os.environ.get('AWS_MOCK_BINARY', str(Path(metadata['target_directory']) / 'debug' / 'aws-mock'))
+    port, _ = origin; previous = None; identifier = None
+    for restart in [False, True]:
+        log = (tmp_path / ('restart.log' if restart else 'start.log')).open('w')
+        process = subprocess.Popen([binary, 'stack', '--data-dir', str(tmp_path / 'stack'), '--service', 'cloudfront=' + binary], stdout=log, stderr=log, env={**os.environ, 'AWS_MOCK_DOCKER':'/nonexistent/cloudfront-docker'})
+        try:
+            path = tmp_path / 'stack' / 'endpoints.json'
+            deadline = time.monotonic() + 20
+            while True:
+                assert process.poll() is None
+                if path.exists():
+                    doc = json.loads(path.read_text())
+                    if doc['pid'] == process.pid: break
+                assert time.monotonic() < deadline
+                time.sleep(.02)
+            endpoint = doc['services']['cloudfront']; api = client(endpoint)
+            assert requests.get(endpoint + '/health', timeout=5).json()['services'] == {'cloudfront':'running'}
+            if restart: assert endpoint == previous
+            else:
+                previous = endpoint; identifier = api.create_distribution(DistributionConfig=config(port=port))['Distribution']['Id']
+            assert requests.get(endpoint + '/_cloudfront/' + identifier + '/native', timeout=10).content.endswith(b'/native')
+        finally:
+            process.terminate(); process.wait(timeout=15); log.close()
+
+
+def test_cloudfront_state_survives_service_removal(emulator):
+    import os
+    binary = os.environ.get('AWS_MOCK_S3_ONLY_BINARY')
+    if not binary: pytest.skip('Set AWS_MOCK_S3_ONLY_BINARY to verify module removal')
+    process, endpoint, database = emulator(); api = client(endpoint)
+    created = api.create_distribution(DistributionConfig=config())
+    with sqlite3.connect(database) as db:
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name='s3_buckets'").fetchall()
+    process.kill(); process.wait(timeout=10)
+    process, _, _ = emulator(executable=binary)
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT COUNT(*) FROM cloudfront_distributions').fetchone()[0] == 1
+    process.kill(); process.wait(timeout=10); emulator()
+    assert api.get_distribution(Id=created['Distribution']['Id'])['Distribution'] == created['Distribution']
+
+
+def test_cloudfront_does_not_capture_signed_s3_paths(emulator):
+    import os
+    binary = os.environ.get('AWS_MOCK_CLOUDFRONT_S3_BINARY')
+    if not binary: pytest.skip('Set AWS_MOCK_CLOUDFRONT_S3_BINARY to verify mixed routing')
+    _, endpoint, _ = emulator(executable=binary)
+    api = client(endpoint); api.create_distribution(DistributionConfig=config())
+    s3 = boto3.client('s3', endpoint_url=endpoint, region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test', config=Config(signature_version='s3v4', s3={'addressing_style':'path'}, retries={'max_attempts':0}))
+    for bucket, key in [('2020-05-31','distribution'), ('viewer-assets','_cloudfront/example/object')]:
+        s3.create_bucket(Bucket=bucket)
+        s3.put_object(Bucket=bucket, Key=key, Body=b'preserve-s3-routing')
+        assert s3.get_object(Bucket=bucket, Key=key)['Body'].read() == b'preserve-s3-routing'
+        presigned = s3.generate_presigned_url('get_object', Params={'Bucket':bucket,'Key':key})
+        assert requests.get(presigned, timeout=10).content == b'preserve-s3-routing'
