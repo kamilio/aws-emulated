@@ -101,6 +101,50 @@ async fn embedded_cloudfront_serves_real_origin_and_preserves_state() {
         assert_eq!(body.as_ref(), &[0u8, 255, 42]);
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+        // Both embedding entry points capture default records without requiring
+        // the Logs module or holding the viewer body until delivery completes.
+        let store = aws_mock::Store::open(&database).unwrap();
+        let uri = format!("/_cloudfront/{id}/direct?credential=never-capture")
+            .parse()
+            .unwrap();
+        let response = aws_mock::cloudfront::serve(
+            &store,
+            &axum::http::Method::GET,
+            &uri,
+            &HeaderMap::new(),
+            Bytes::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let request_id = response.headers()["x-amz-cf-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap().as_ref(),
+            &[0u8, 255, 42]
+        );
+        let db = store.lock().unwrap();
+        let query = if cfg!(feature = "logs") {
+            "SELECT message FROM logs_events ORDER BY id"
+        } else {
+            "SELECT json_extract(events, '$[0].message') FROM native_log_deliveries ORDER BY id"
+        };
+        let raw: Vec<String> = db
+            .prepare(query)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(raw.len(), if restart { 4 } else { 2 });
+        assert!(!raw.join(" ").contains("never-capture"));
+        let record: serde_json::Value = serde_json::from_str(raw.last().unwrap()).unwrap();
+        assert_eq!(record["requestId"], request_id);
+        assert_eq!(record["path"], "/direct");
+        assert_eq!(record["status"], 200);
+        assert!(record["clientIp"].is_null());
     }
     origin.abort();
     assert!(origin.await.unwrap_err().is_cancelled());

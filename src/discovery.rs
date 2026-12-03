@@ -8,6 +8,7 @@ pub use credentials::resolve as resolve_credential;
 pub use credentials::{verify_eks_token, verify_function_url_request, verify_msk_token};
 
 #[cfg(any(
+    feature = "cloudfront",
     feature = "eks",
     feature = "lambda",
     feature = "ecs",
@@ -18,6 +19,7 @@ pub use credentials::{verify_eks_token, verify_function_url_request, verify_msk_
 ))]
 mod logs;
 #[cfg(any(
+    feature = "cloudfront",
     feature = "eks",
     feature = "lambda",
     feature = "ecs",

@@ -254,7 +254,24 @@ pub(super) async fn viewer_request(
     store: &Store,
     services: Option<&crate::discovery::Discovery>,
     selected: (Value, String, String),
+    request: Request<Body>,
+    https: bool,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.0);
+    let record =
+        super::logging::Record::new(&selected, request.method(), request.uri(), peer, https);
+    let response = viewer_response(store, services, selected, request, peer, https).await;
+    record.finish(store, response)
+}
+async fn viewer_response(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+    selected: (Value, String, String),
     mut request: Request<Body>,
+    peer: Option<SocketAddr>,
     https: bool,
 ) -> Response {
     let upgrade = match super::websocket::Upgrade::take(&mut request) {
@@ -262,10 +279,6 @@ pub(super) async fn viewer_request(
         Err(error) => return super::respond(Err(error)),
     };
     let (parts, body) = request.into_parts();
-    let peer = parts
-        .extensions
-        .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .map(|peer| peer.0);
     let body = match axum::body::to_bytes(body, 128 * 1024 * 1024).await {
         Ok(body) => body,
         Err(_) => {
@@ -311,16 +324,16 @@ pub async fn request(
         Ok(Some(v)) => v,
         Err(e) => return Some(super::respond(Err(e))),
     };
-    Some(
-        match serve(
-            store, None, selected, method, uri, headers, body, peer, false, None,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => super::respond(Err(e)),
-        },
+    let record = super::logging::Record::new(&selected, method, uri, peer, false);
+    let response = match serve(
+        store, None, selected, method, uri, headers, body, peer, false, None,
     )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => super::respond(Err(error)),
+    };
+    Some(record.finish(store, response))
 }
 #[allow(clippy::too_many_arguments)]
 async fn serve(

@@ -4,6 +4,7 @@ pub(crate) mod certificates;
 mod control;
 pub(crate) mod functions;
 mod keys;
+mod logging;
 pub use functions::reconcile as reconcile_functions;
 pub(crate) mod keyvaluestore;
 pub use certificates::reconcile as reconcile_certificates;
