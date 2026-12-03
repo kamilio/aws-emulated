@@ -52,7 +52,7 @@ impl Discovery {
     }
 
     /// SDK-specific endpoint variables for a workload that reaches the given host.
-    #[cfg(any(feature = "ecs", feature = "eks"))]
+    #[cfg(any(feature = "ecs", feature = "eks", feature = "lambda"))]
     pub(crate) fn environment(&self, endpoint: &str) -> Result<std::collections::BTreeMap<String,String>, Error> {
         let mut values = std::collections::BTreeMap::new();
         let publication = self.publication()?;

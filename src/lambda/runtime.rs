@@ -797,6 +797,12 @@ impl Runtimes {
                 ("AWS_ACCESS_KEY_ID".into(),ctx.account.clone()),("AWS_SECRET_ACCESS_KEY".into(),"test".into()),
                 ("AWS_ENDPOINT_URL".into(),endpoint.as_str().trim_end_matches('/').into()),
             ]);
+            #[cfg(feature = "discovery")]
+            if config["Environment"]["Variables"].get("AWS_ENDPOINT_URL").is_none()
+                && let Some(services) = &self.services
+            {
+                env.extend(services.environment(endpoint.as_str())?);
+            }
             if !image_package { env.insert("AWS_EXECUTION_ENV".into(),format!("AWS_Lambda_{runtime}")); }
             if let Some(level)=config["LoggingConfig"]["ApplicationLogLevel"].as_str() {env.insert("AWS_LAMBDA_LOG_LEVEL".into(),level.into());}
             if let Some(vars) = config["Environment"]["Variables"].as_object() { for (key,value) in vars { env.insert(key.clone(),value.as_str().expect("environment string").into()); } }
