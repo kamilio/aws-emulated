@@ -4,13 +4,32 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from test_eks import client, runtime, start, kubernetes
+from test_eks import client, runtime, start, kubernetes, wait
+from test_discovered_logs import services
+from test_service_discovery import publish
 from test_eks_oidc import create_account, projected_token, assume
 
 
 @pytest.mark.parametrize("version", ["6.74.0", "5.100.0"])
 def test_terraform_real_eks_lifecycle(runtime, emulator, tmp_path, version):
+    lifecycle(runtime, emulator, tmp_path, version)
+
+
+@pytest.mark.parametrize("version", ["6.74.0", "5.100.0"])
+def test_terraform_independent_eks_network_lifecycle(runtime, emulator, tmp_path, version, services):
+    lifecycle(runtime, emulator, tmp_path, version, services)
+
+
+def lifecycle(runtime, emulator, tmp_path, version, services=None):
     process, endpoint, database, owner = runtime
+    owners = {}
+    if services:
+        for service in ['ec2','iam','sts']:owners[service] = services(service)[0]
+        services.endpoints['eks'] = endpoint
+        publish(tmp_path, services.endpoints)
+        process.kill();process.wait(timeout=15)
+        process, _, _ = start(emulator, '--service-endpoints', str(tmp_path/'endpoints.json'))
+    sts_endpoint = services.endpoints['sts'] if services else endpoint
     api = client(endpoint)
     work = tmp_path/'terraform'
     shutil.copytree('tests/terraform/eks',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
@@ -20,6 +39,7 @@ def test_terraform_real_eks_lifecycle(runtime, emulator, tmp_path, version):
         shutil.copyfile('tests/terraform/provider-compatibility/5.100.0.lock.hcl', work/'.terraform.lock.hcl')
     terraform = str(Path('.tools/terraform').resolve())
     variables = ['-var=endpoint='+endpoint]
+    if services:variables += ['-var=service_endpoints='+json.dumps(services.endpoints)]
     def run(*args):
         result = subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0] != 'init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=600)
         assert result.returncode == 0, result.stdout+result.stderr
@@ -30,7 +50,7 @@ def test_terraform_real_eks_lifecycle(runtime, emulator, tmp_path, version):
     assert before['endpoint'] == server == before['oidc_issuer']
     create_account(session,server,'app')
     jwt=projected_token(session,server)
-    assert assume(endpoint,before['pod_role'],jwt)['SubjectFromWebIdentityToken']=='system:serviceaccount:default:app'
+    assert assume(sts_endpoint,before['pod_role'],jwt)['SubjectFromWebIdentityToken']=='system:serviceaccount:default:app'
     subprocess.check_call([terraform,'state','rm','aws_iam_openid_connect_provider.cluster','aws_iam_role.pod'],cwd=work,stdout=subprocess.DEVNULL)
     run('import','aws_iam_openid_connect_provider.cluster',before['oidc_provider'])
     run('import','aws_iam_role.pod','eks-pod')
@@ -49,10 +69,14 @@ def test_terraform_real_eks_lifecycle(runtime, emulator, tmp_path, version):
     api.tag_resource(resourceArn=before['arn'],tags={'stage':'drift'})
     run('apply','-auto-approve')
     assert api.list_tags_for_resource(resourceArn=before['arn'])['tags'] == {'project':'local-kubernetes','stage':'updated'}
-    process.kill(); process.wait(timeout=15); start(emulator)
+    process.kill(); process.wait(timeout=15)
+    for service,child in owners.items():
+        child.kill();child.wait(timeout=15);services(service)
+    start(emulator)
+    wait(api, 'ACTIVE', timeout=240)
     assert 'No changes' in run('plan','-detailed-exitcode')
     assert outputs() == before
-    assert assume(endpoint,before['pod_role'],jwt)['Provider']==server
+    assert assume(sts_endpoint,before['pod_role'],jwt)['Provider']==server
     assert session.get(server+'/api/v1/namespaces/default/configmaps/persist',timeout=20).json()['metadata']['uid'] == identity
     variables[-1] = '-var=protect=false'
     run('apply','-auto-approve')
