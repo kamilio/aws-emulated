@@ -139,6 +139,22 @@ def test_lost_owner_reply_recovers_without_duplicate_groups(runtime,emulator,ser
     api.delete_cluster(name='app');wait(api,'DELETED')
 
 
+@pytest.mark.parametrize('version',['6.74.0','5.100.0'])
+def test_terraform_managed_workers_with_independent_scaling(runtime,emulator,services,tmp_path,version):
+    from test_terraform_eks_nodegroups import lifecycle as terraform_lifecycle
+    process,endpoint,database,owner=runtime
+    scaling,se,sd=services('autoscaling')
+    services.endpoints.update(dict.fromkeys(['ec2','eks','iam','sts'],endpoint));publish(tmp_path,services.endpoints)
+    process.kill();process.wait(timeout=15)
+    process,_,_=start(emulator,'--service-endpoints',str(tmp_path/'endpoints.json'))
+    def restart_scaling():
+        scaling.kill();scaling.wait(timeout=15);services('autoscaling')
+    terraform_lifecycle((process,endpoint,database,owner),emulator,tmp_path,version,se,restart_scaling)
+    assert not records(database,"SELECT name FROM sqlite_master WHERE name='autoscaling_groups'")
+    assert not records(database,'SELECT token FROM eks_scaling_tasks')
+    assert records(sd,'SELECT released FROM autoscaling_eks_owners')==[(1,)]
+
+
 def test_existing_combined_workers_keep_local_scaling_after_upgrade(runtime,emulator,services,tmp_path):
     old=os.environ.get('AWS_MOCK_EKS_OLD_BINARY');full=os.environ.get('AWS_MOCK_EKS_FULL_BINARY')
     if not old or not full:pytest.skip('Set old and current full EKS binaries for the ownership upgrade test')

@@ -5,6 +5,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "label" { default = "initial" }
 variable "desired" { default = 1 }
 variable "worker_tag" { default = "initial" }
@@ -17,11 +21,11 @@ provider "aws" {
   skip_requesting_account_id  = true
   default_tags { tags = { project = "local-kubernetes" } }
   endpoints {
-    autoscaling = var.endpoint
-    ec2         = var.endpoint
-    eks         = var.endpoint
-    sts         = var.endpoint
-    iam         = var.endpoint
+    autoscaling = lookup(var.service_endpoints, "autoscaling", var.endpoint)
+    ec2         = lookup(var.service_endpoints, "ec2", var.endpoint)
+    eks         = lookup(var.service_endpoints, "eks", var.endpoint)
+    sts         = lookup(var.service_endpoints, "sts", var.endpoint)
+    iam         = lookup(var.service_endpoints, "iam", var.endpoint)
   }
 }
 resource "aws_vpc" "app" { cidr_block = "10.80.0.0/16" }
