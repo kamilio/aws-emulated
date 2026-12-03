@@ -45,6 +45,11 @@ def test_independent_member_terraform_lifecycle(services, postgres, tmp_path, ve
     for member in member_endpoints.values():
         assert sql(postgres, member, rds_state, 'SELECT value FROM saved', password='terraform-cluster-password') == 'persisted'
     assert 'No changes' in run('plan', '-detailed-exitcode')
+    membership = rds.describe_db_clusters(DBClusterIdentifier='native-cluster')['DBClusters'][0]['DBClusterMembers']
+    promoted = next(member['DBInstanceIdentifier'] for member in membership if not member['IsClusterWriter'])
+    rds.failover_db_cluster(DBClusterIdentifier='native-cluster', TargetDBInstanceIdentifier=promoted)
+    assert 'No changes' in run('plan', '-detailed-exitcode')
+    assert execute('SELECT value FROM saved')['records'] == [[{'stringValue': 'persisted'}]]
     for resource, identifier in [('aws_rds_cluster.database', 'native-cluster'), ('aws_secretsmanager_secret.database', saved['secret_arn']),
                                  ('aws_secretsmanager_secret_version.database', saved['secret_arn'] + '|' + saved['secret_version'])] + [(f'aws_rds_cluster_instance.member[{i}]', name) for i, name in enumerate(saved['member_identifiers'])]:
         subprocess.check_call([terraform, 'state', 'rm', resource], cwd=work, stdout=subprocess.DEVNULL)
@@ -66,6 +71,8 @@ def test_independent_member_terraform_lifecycle(services, postgres, tmp_path, ve
     services('rds', '--postgres-bin', str(postgres)); services('secretsmanager'); services('rds-data')
     assert execute('SELECT value FROM saved')['records'] == [[{'stringValue': 'persisted'}]]
     assert 'No changes' in run('plan', '-detailed-exitcode')
+    membership = rds.describe_db_clusters(DBClusterIdentifier='native-cluster')['DBClusters'][0]['DBClusterMembers']
+    assert [member['DBInstanceIdentifier'] for member in membership if member['IsClusterWriter']] == [promoted]
     for name, member in member_endpoints.items():
         restored = rds.describe_db_instances(DBInstanceIdentifier=name)['DBInstances'][0]
         assert restored['Endpoint'] == member['Endpoint'] and restored['DBInstanceClass'] == 'db.r6g.large'
