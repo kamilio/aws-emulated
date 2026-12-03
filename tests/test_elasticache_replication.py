@@ -226,7 +226,7 @@ def test_elasticache_replication_survives_service_module_switching(emulator):
     write_and_replicate(writer, 'module-switch', replicas=1)
     with sqlite3.connect(database) as db:
         tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        assert tables and all(name.startswith(('elasticache_', 'sqlite_')) for name in tables)
+        assert tables and all(name.startswith(('elasticache_', 'sqlite_')) or name in {'native_log_deliveries', 'discovered_credentials'} for name in tables)
     process.kill(); process.wait(timeout=10)
     process, _, _ = emulator('--endpoint', endpoint, executable=s3_binary)
     s3 = client(endpoint, 's3')

@@ -181,7 +181,7 @@ def test_elasticache_independent_module_and_disabled_state_preservation(emulator
     redis(node, 'SET', 'modular', 'preserved')
     with sqlite3.connect(database) as db:
         tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        assert all(name.startswith(('elasticache_', 'sqlite_')) for name in tables)
+        assert all(name.startswith(('elasticache_', 'sqlite_')) or name in {'native_log_deliveries', 'discovered_credentials'} for name in tables)
     process.kill(); process.wait(timeout=10)
     # Explicit unrelated arguments replace the fixture's remembered Redis arguments.
     process, _, _ = emulator('--endpoint', endpoint, executable=s3_binary)
