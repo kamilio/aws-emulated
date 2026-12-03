@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "backend" { type = string }
 variable "environment" { default = "development" }
 variable "scopes" {
@@ -20,8 +24,8 @@ provider "aws" {
   skip_requesting_account_id  = true
   endpoints {
     apigateway = var.endpoint
-    cognitoidp = var.endpoint
-    sts        = var.endpoint
+    cognitoidp = lookup(var.service_endpoints, "cognito-idp", var.endpoint)
+    sts        = lookup(var.service_endpoints, "sts", var.endpoint)
   }
   default_tags { tags = { Project = "rest-gateway" } }
 }
