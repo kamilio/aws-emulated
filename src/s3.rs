@@ -2,6 +2,8 @@ mod chunked;
 mod control;
 mod cors;
 mod encryption;
+#[cfg(all(feature = "firehose", feature = "discovery"))]
+pub(crate) use encryption::Prepared as PreparedEncryption;
 mod lifecycle;
 pub use lifecycle::expire;
 #[cfg(feature = "discovery")]
@@ -744,8 +746,29 @@ pub(crate) fn put_delivery_object(
     body: &[u8],
     encoding: Option<&str>,
     kms: Option<&str>,
+    prepared: Option<&encryption::Prepared>,
 ) -> Result<(), Error> {
     let config = destination_bucket(db, ctx, bucket)?;
+    let headers = delivery_headers(encoding, kms)?;
+    if let Some(prepared) = prepared {
+        prepared.check(db)?;
+    }
+    object_operation(
+        db,
+        &Method::PUT,
+        bucket,
+        key,
+        &BTreeMap::new(),
+        &headers,
+        &config,
+        body,
+        prepared,
+    )?;
+    Ok(())
+}
+
+#[cfg(any(feature = "firehose", feature = "msk"))]
+fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderMap, Error> {
     let mut headers = HeaderMap::new();
     headers.insert(
         "content-type",
@@ -774,18 +797,36 @@ pub(crate) fn put_delivery_object(
                 .map_err(|_| Error::internal("Invalid KMS header"))?,
         );
     }
-    object_operation(
-        db,
-        &Method::PUT,
-        bucket,
-        key,
-        &BTreeMap::new(),
-        &headers,
-        &config,
-        body,
-        None,
-    )?;
-    Ok(())
+    Ok(headers)
+}
+
+#[cfg(all(feature = "firehose", feature = "discovery"))]
+pub(crate) async fn prepare_delivery_object(
+    store: &Store,
+    services: &crate::discovery::Discovery,
+    ctx: &Context,
+    bucket: &str,
+    key: &str,
+    encoding: Option<&str>,
+    kms: Option<&str>,
+) -> Result<PreparedEncryption, Error> {
+    destination_bucket(&*store.lock()?, ctx, bucket)?;
+    let headers = delivery_headers(encoding, kms)?;
+    let mut uri = url::Url::parse("http://localhost/").expect("local origin");
+    uri.path_segments_mut()
+        .expect("HTTP URL")
+        .clear()
+        .push(bucket)
+        .push(key);
+    let uri: Uri = uri
+        .as_str()
+        .parse()
+        .map_err(|_| invalid("Invalid S3 destination"))?;
+    // Background delivery has no listener address. This origin is used only
+    // to parse the path-style S3 request; no HTTP request is made to S3.
+    let mut ctx = ctx.clone();
+    ctx.endpoint = "http://localhost".into();
+    encryption::prepare(store, services, &ctx, &Method::PUT, &uri, &headers, &[]).await
 }
 
 /// Write native MSK broker output in the caller's log-checkpoint transaction.
@@ -804,7 +845,7 @@ pub fn put_msk_logs(
     let compressed = gzip
         .finish()
         .map_err(|error| Error::internal(error.to_string()))?;
-    put_delivery_object(db, ctx, bucket, key, &compressed, Some("gzip"), None)
+    put_delivery_object(db, ctx, bucket, key, &compressed, Some("gzip"), None, None)
 }
 
 // Lambda copies the selected object into its own deployment storage. Reuse the

@@ -10,7 +10,7 @@ mod discovered;
 pub(super) use discovered::prepare;
 
 #[derive(Default)]
-pub(super) struct Prepared {
+pub(crate) struct Prepared {
     buckets: BTreeMap<String, Value>,
     resolved: Option<(String, String)>,
     write: Option<DataKey>,

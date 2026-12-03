@@ -136,7 +136,7 @@ pub async fn tick(store: &Store, services: Option<&Discovery>) -> Result<usize, 
     if let Some(services) = services {
         source::poll_discovered(store, services).await?;
     }
-    if cfg!(feature = "s3") || services.is_none() {
+    if services.is_none() {
         return super::tick(store);
     }
     let services = services.expect("discovery checked");
@@ -147,7 +147,11 @@ pub async fn tick(store: &Store, services: Option<&Discovery>) -> Result<usize, 
     };
     let mut delivered = 0;
     for id in ids {
-        match flush(store, services, id).await {
+        #[cfg(feature = "s3")]
+        let result = delivery::flush_discovered(store, services, id).await;
+        #[cfg(not(feature = "s3"))]
+        let result = flush(store, services, id).await;
+        match result {
             Ok(count) => delivered += count,
             Err(error) => {
                 store.lock()?.execute(
@@ -160,6 +164,7 @@ pub async fn tick(store: &Store, services: Option<&Discovery>) -> Result<usize, 
     Ok(delivered)
 }
 
+#[cfg(not(feature = "s3"))]
 async fn flush(store: &Store, services: &Discovery, id: i64) -> Result<usize, Error> {
     let mut batch = {
         let mut db = store.lock()?;

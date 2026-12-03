@@ -169,6 +169,7 @@ fn deliver(
         data,
         encoding,
         config["EncryptionConfiguration"]["KMSEncryptionConfig"]["AWSKMSKeyARN"].as_str(),
+        None,
     )
 }
 #[cfg(not(feature = "s3"))]
@@ -183,4 +184,86 @@ fn deliver(
     Err(Error::unsupported(
         "Firehose delivery requires the S3 module",
     ))
+}
+
+#[cfg(all(feature = "s3", feature = "discovery"))]
+pub(super) async fn flush_discovered(
+    store: &Store,
+    services: &crate::discovery::Discovery,
+    id: i64,
+) -> Result<usize, Error> {
+    let (batch, document) = {
+        let db = store.lock()?;
+        let document: Option<String> = db
+            .query_row(
+                "SELECT document FROM firehose_streams WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(document) = document else {
+            return Ok(0);
+        };
+        let Some(batch) = prepare(&db, id, 128 * 1024 * 1024)? else {
+            return Ok(0);
+        };
+        (batch, document)
+    };
+    let bucket = required(&batch.config, "BucketARN")?
+        .rsplit(':')
+        .next()
+        .expect("bucket ARN");
+    let kms =
+        batch.config["EncryptionConfiguration"]["KMSEncryptionConfig"]["AWSKMSKeyARN"].as_str();
+    let prepared = crate::s3::prepare_delivery_object(
+        store,
+        services,
+        &batch.ctx,
+        bucket,
+        &batch.key,
+        batch.encoding.as_deref(),
+        kms,
+    )
+    .await?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT document FROM firehose_streams WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if current.is_none() {
+        return Ok(0);
+    }
+    if current.as_deref() != Some(&document) {
+        return Err(Error::new(
+            "ConcurrentModificationException",
+            "Firehose destination changed during S3 encryption; retry delivery",
+        ));
+    }
+    let count: i64 = tx.query_row(
+        "SELECT count(*) FROM firehose_records WHERE stream=?1 AND id<=?2",
+        params![id, batch.last],
+        |r| r.get(0),
+    )?;
+    if count != batch.count as i64 {
+        return Ok(0);
+    }
+    // Local object creation and the source checkpoint still share one commit.
+    // A second worker cannot publish the same records after this transaction.
+    crate::s3::put_delivery_object(
+        &tx,
+        &batch.ctx,
+        bucket,
+        &batch.key,
+        &batch.data,
+        batch.encoding.as_deref(),
+        kms,
+        Some(&prepared),
+    )?;
+    acknowledge(&tx, id, &batch)?;
+    tx.commit()?;
+    Ok(batch.count)
 }
