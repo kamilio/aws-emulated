@@ -127,7 +127,32 @@ fn normalize(
                 return Err(invalid("Invalid origin custom header"));
             }
         }
+        for (field, minimum, maximum) in
+            [("ConnectionAttempts", 1, 3), ("ConnectionTimeout", 1, 10)]
+        {
+            if let Some(value) = origin.get(field)
+                && !number(value).is_some_and(|n| (minimum..=maximum).contains(&n))
+            {
+                return Err(invalid(format!("Invalid {field}")));
+            }
+        }
         if let Some(custom) = origin.get("CustomOriginConfig") {
+            for (field, maximum) in [("OriginReadTimeout", 120), ("OriginKeepaliveTimeout", 300)] {
+                if let Some(value) = custom.get(field)
+                    && !number(value).is_some_and(|n| (1..=maximum).contains(&n))
+                {
+                    return Err(invalid(format!("Invalid {field}")));
+                }
+            }
+            if let Some(value) = origin.get("ResponseCompletionTimeout")
+                && !number(value).is_some_and(|n| {
+                    n == 0 || n >= number(&custom["OriginReadTimeout"]).unwrap_or(30)
+                })
+            {
+                return Err(invalid(
+                    "ResponseCompletionTimeout must be zero or at least OriginReadTimeout",
+                ));
+            }
             if !matches!(
                 text(custom, "OriginProtocolPolicy"),
                 "http-only" | "https-only" | "match-viewer"
@@ -141,9 +166,62 @@ fn normalize(
             }
         }
     }
+    let origin_ids = ids.clone();
     for group in items(&config["OriginGroups"]) {
         if !ids.insert(required(group, "Id")?) {
             return Err(invalid("Duplicate origin group Id"));
+        }
+        let members = items(&group["Members"]);
+        if members.len() != 2 || members[0]["OriginId"] == members[1]["OriginId"] {
+            return Err(invalid("An origin group requires two distinct origins"));
+        }
+        for member in members {
+            if !origin_ids.contains(required(member, "OriginId")?) {
+                return Err(invalid(
+                    "An origin group member must name an existing origin",
+                ));
+            }
+        }
+        let codes = items(&group["FailoverCriteria"]["StatusCodes"]);
+        let mut unique = BTreeSet::new();
+        if codes.is_empty()
+            || codes.iter().any(|code| {
+                !number(code).is_some_and(|code| {
+                    [400, 403, 404, 416, 500, 502, 503, 504].contains(&code) && unique.insert(code)
+                })
+            })
+        {
+            return Err(invalid("Invalid or duplicate origin failover status codes"));
+        }
+        if !matches!(text(group, "SelectionCriteria"), "" | "default") {
+            return Err(invalid("Only default origin selection is supported"));
+        }
+    }
+    let mut errors = BTreeSet::new();
+    for custom in items(&config["CustomErrorResponses"]) {
+        let code = number(&custom["ErrorCode"])
+            .filter(|code| (400..=599).contains(code))
+            .ok_or_else(|| invalid("Invalid custom error status"))?;
+        if !errors.insert(code) {
+            return Err(invalid("Duplicate custom error status"));
+        }
+        if let Some(code) = custom.get("ResponseCode")
+            && !number(code).is_some_and(|code| (200..=599).contains(&code))
+        {
+            return Err(invalid("Invalid custom response status"));
+        }
+        let path = text(custom, "ResponsePagePath");
+        if !path.is_empty()
+            && (!path.starts_with('/') || path.contains(['?', '#']) || path.parse::<Uri>().is_err())
+        {
+            return Err(invalid(
+                "ResponsePagePath must be a path without query or fragment",
+            ));
+        }
+        if let Some(ttl) = custom.get("ErrorCachingMinTTL")
+            && number(ttl).is_none()
+        {
+            return Err(invalid("ErrorCachingMinTTL must be nonnegative"));
         }
     }
     for behavior in

@@ -4,7 +4,6 @@ use axum::{
     http::{HeaderName, HeaderValue, Request},
 };
 use std::net::SocketAddr;
-use std::time::Duration;
 
 pub(super) fn matches(pattern: &str, value: &str) -> bool {
     let (p, v) = (pattern.as_bytes(), value.as_bytes());
@@ -351,15 +350,7 @@ async fn serve(
         .unwrap_or(uri.path());
     let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
     let normalized = normalize(&decoded);
-    let behavior = items(&config["CacheBehaviors"])
-        .iter()
-        .find(|b| {
-            matches(
-                text(b, "PathPattern").trim_start_matches('/'),
-                normalized.trim_start_matches('/'),
-            )
-        })
-        .unwrap_or(&config["DefaultCacheBehavior"]);
+    let behavior = select_behavior(config, &normalized);
     let ctx = Context {
         account,
         region: match partition.as_str() {
@@ -449,28 +440,257 @@ async fn serve(
         }
         _ => {}
     }
-    let origin = items(&config["Origins"])
+    let response_policy = policies::config(
+        &*store.lock()?,
+        &ctx,
+        "response-headers-policy",
+        text(behavior, "ResponseHeadersPolicyId"),
+    )?;
+    let mut result = route(
+        store,
+        services,
+        &ctx,
+        &doc,
+        behavior,
+        method,
+        uri,
+        headers,
+        body,
+        peer,
+        https,
+        upgrade.is_some(),
+        false,
+    )
+    .await?;
+    if (result.status().is_client_error() || result.status().is_server_error())
+        && let Some(custom) = items(&config["CustomErrorResponses"])
+            .iter()
+            .find(|item| number(&item["ErrorCode"]) == Some(result.status().as_u16() as u64))
+    {
+        let status = number(&custom["ResponseCode"])
+            .and_then(|code| u16::try_from(code).ok())
+            .and_then(|code| StatusCode::from_u16(code).ok())
+            .unwrap_or(result.status());
+        let path = text(custom, "ResponsePagePath");
+        if path.is_empty() {
+            *result.status_mut() = status;
+        } else {
+            let path = normalize(path);
+            let page: Uri = path
+                .parse()
+                .map_err(|_| invalid("Invalid error-page path"))?;
+            let decoded = percent_encoding::percent_decode_str(&path).decode_utf8_lossy();
+            let page_behavior = select_behavior(config, &normalize(&decoded));
+            // Drop the discarded stream before fetching the replacement. Internal page
+            // requests do not replay viewer headers, bodies, ranges or signature checks.
+            drop(result);
+            result = route(
+                store,
+                services,
+                &ctx,
+                &doc,
+                page_behavior,
+                if *method == Method::HEAD {
+                    &Method::HEAD
+                } else {
+                    &Method::GET
+                },
+                &page,
+                headers,
+                Bytes::new(),
+                None,
+                https,
+                false,
+                true,
+            )
+            .await?;
+            if !result.status().is_client_error() && !result.status().is_server_error() {
+                *result.status_mut() = status;
+            }
+        }
+    }
+    let tunnel = if result.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let incoming = upgrade.ok_or_else(|| {
+            error(
+                "OriginConnectError",
+                "Unexpected origin upgrade",
+                StatusCode::BAD_GATEWAY,
+            )
+        })?;
+        crate::websocket::validate_response(headers, result.headers())?;
+        Some((incoming, hyper::upgrade::on(&mut result)))
+    } else {
+        None
+    };
+    let (mut parts, body) = result.into_parts();
+    let remove: Vec<_> = parts
+        .headers
+        .keys()
+        .filter(|k| hop(k.as_str(), &parts.headers))
+        .cloned()
+        .collect();
+    for key in remove {
+        parts.headers.remove(key);
+    }
+    if tunnel.is_some() {
+        insert(&mut parts.headers, "connection", "upgrade", true)?;
+        insert(&mut parts.headers, "upgrade", "websocket", true)?;
+        parts.headers.remove("content-length");
+    } else {
+        response_headers(
+            &response_policy,
+            text(behavior, "ResponseHeadersPolicyId"),
+            method,
+            headers,
+            &mut parts.headers,
+        )?;
+    }
+    insert(&mut parts.headers, "x-cache", "Miss from cloudfront", true)?;
+    insert(&mut parts.headers, "x-amz-cf-id", &etag(), true)?;
+    if let Some((incoming, outgoing)) = tunnel {
+        incoming.relay(outgoing);
+    }
+    Ok(Response::from_parts(parts, body))
+}
+fn select_behavior<'a>(config: &'a Value, normalized: &str) -> &'a Value {
+    items(&config["CacheBehaviors"])
         .iter()
-        .find(|o| text(o, "Id") == text(behavior, "TargetOriginId"))
-        .ok_or_else(|| Error::unsupported("Origin group delivery"))?;
+        .find(|b| {
+            matches(
+                text(b, "PathPattern").trim_start_matches('/'),
+                normalized.trim_start_matches('/'),
+            )
+        })
+        .unwrap_or(&config["DefaultCacheBehavior"])
+}
+#[allow(clippy::too_many_arguments)]
+async fn route(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+    ctx: &Context,
+    doc: &Value,
+    behavior: &Value,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+    peer: Option<SocketAddr>,
+    https: bool,
+    upgrade: bool,
+    error_page: bool,
+) -> Result<Response, Error> {
+    let config = &doc["DistributionConfig"];
+    let target = text(behavior, "TargetOriginId");
+    let group = items(&config["OriginGroups"])
+        .iter()
+        .find(|g| text(g, "Id") == target);
+    let primary = group
+        .and_then(|g| items(&g["Members"]).first())
+        .map(|v| text(v, "OriginId"))
+        .unwrap_or(target);
+    let fetch = async |id: &str| {
+        let origin = items(&config["Origins"])
+            .iter()
+            .find(|o| text(o, "Id") == id)
+            .ok_or_else(|| {
+                error(
+                    "InvalidOrigin",
+                    "No origin matched the request",
+                    StatusCode::BAD_GATEWAY,
+                )
+            })?;
+        match fetch_origin(
+            store,
+            services,
+            ctx,
+            doc,
+            behavior,
+            origin,
+            method,
+            uri,
+            headers,
+            body.clone(),
+            peer,
+            https,
+            upgrade,
+            error_page,
+        )
+        .await
+        {
+            Ok(response) => Ok(response),
+            Err(e)
+                if matches!(
+                    e.status,
+                    StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+                ) =>
+            {
+                Ok(super::respond(Err(e)))
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let result = fetch(primary).await?;
+    if let Some(group) = group
+        && matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && items(&group["FailoverCriteria"]["StatusCodes"])
+            .iter()
+            .any(|v| number(v) == Some(result.status().as_u16() as u64))
+    {
+        let secondary = items(&group["Members"])
+            .get(1)
+            .map(|v| text(v, "OriginId"))
+            .ok_or_else(|| {
+                error(
+                    "InvalidOrigin",
+                    "The origin group has no secondary origin",
+                    StatusCode::BAD_GATEWAY,
+                )
+            })?;
+        drop(result);
+        return fetch(secondary).await;
+    }
+    Ok(result)
+}
+#[allow(clippy::too_many_arguments)]
+async fn fetch_origin(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+    ctx: &Context,
+    doc: &Value,
+    behavior: &Value,
+    origin: &Value,
+    method: &Method,
+    uri: &Uri,
+    viewer: &HeaderMap,
+    body: Bytes,
+    peer: Option<SocketAddr>,
+    https: bool,
+    upgrade: bool,
+    error_page: bool,
+) -> Result<Response, Error> {
+    let config = &doc["DistributionConfig"];
+    let raw = uri
+        .path()
+        .strip_prefix("/_cloudfront/")
+        .map(|s| s.find('/').map(|i| &s[i..]).unwrap_or("/"))
+        .unwrap_or(uri.path());
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    let normalized = normalize(&decoded);
+    let empty = HeaderMap::new();
+    let headers = if error_page { &empty } else { viewer };
+    let peer = if error_page { None } else { peer };
     if origin.get("S3OriginConfig").is_none() && !text(origin, "OriginAccessControlId").is_empty() {
         return Err(Error::unsupported("Custom-origin access control signing"));
     }
-    let (cache, origin_policy, response_policy) = {
+    let (cache, origin_policy) = {
         let db = store.lock()?;
         (
-            policies::config(&db, &ctx, "cache-policy", text(behavior, "CachePolicyId"))?,
+            policies::config(&db, ctx, "cache-policy", text(behavior, "CachePolicyId"))?,
             policies::config(
                 &db,
-                &ctx,
+                ctx,
                 "origin-request-policy",
                 text(behavior, "OriginRequestPolicyId"),
-            )?,
-            policies::config(
-                &db,
-                &ctx,
-                "response-headers-policy",
-                text(behavior, "ResponseHeadersPolicyId"),
             )?,
         )
     };
@@ -503,7 +723,8 @@ async fn serve(
         })
         .collect::<Vec<_>>()
         .join("&");
-    let path = if normalized == "/" && !text(config, "DefaultRootObject").is_empty() {
+    let path = if !error_page && normalized == "/" && !text(config, "DefaultRootObject").is_empty()
+    {
         format!(
             "/{}",
             text(config, "DefaultRootObject").trim_start_matches('/')
@@ -649,10 +870,10 @@ async fn serve(
             true,
         )?;
     }
-    let mut result =
+    let result =
         if origin.get("S3OriginConfig").is_some() {
             origins::read(
-                store, services, &ctx, &doc, origin, method, &path, &outgoing, headers,
+                store, services, ctx, doc, origin, method, &path, &outgoing, viewer,
             )
             .await?
         } else {
@@ -665,96 +886,19 @@ async fn serve(
             if !outgoing.contains_key("host") {
                 insert(&mut outgoing, "host", &format!("{domain}:{port}"), true)?;
             }
-            if upgrade.is_some() {
+            if upgrade {
                 insert(&mut outgoing, "connection", "upgrade", true)?;
                 insert(&mut outgoing, "upgrade", "websocket", true)?;
             }
             let mut request = Request::builder()
                 .method(method.clone())
                 .uri(path)
-                .body(Body::from(body))
+                .body(body)
                 .map_err(|_| invalid("Invalid origin request path"))?;
             *request.headers_mut() = outgoing;
-            let result = tokio::time::timeout(Duration::from_secs(30), async {
-                let stream = tokio::net::TcpStream::connect((domain, port))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if tls {
-                    use tokio_rustls::rustls;
-                    let roots = super::tls::origin_roots(store, services, &ctx)
-                        .await
-                        .map_err(|e| e.message)?;
-                    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                        rustls::crypto::ring::default_provider(),
-                    ))
-                    .with_safe_default_protocol_versions()
-                    .map_err(|e| e.to_string())?
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-                    let name = rustls::pki_types::ServerName::try_from(domain.to_owned())
-                        .map_err(|e| e.to_string())?;
-                    let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
-                        .connect(name, stream)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    send(stream, request).await
-                } else {
-                    send(stream, request).await
-                }
-            })
-            .await
-            .map_err(|_| {
-                error(
-                    "OriginTimeout",
-                    "Origin did not respond",
-                    StatusCode::GATEWAY_TIMEOUT,
-                )
-            })?
-            .map_err(|message| error("OriginConnectError", &message, StatusCode::BAD_GATEWAY))?;
-            result.map(Body::new)
+            transport::request(store, services, ctx, origin, tls, port, request).await?
         };
-    let tunnel = if result.status() == StatusCode::SWITCHING_PROTOCOLS {
-        let incoming = upgrade.ok_or_else(|| {
-            error(
-                "OriginConnectError",
-                "Unexpected origin upgrade",
-                StatusCode::BAD_GATEWAY,
-            )
-        })?;
-        crate::websocket::validate_response(headers, result.headers())?;
-        Some((incoming, hyper::upgrade::on(&mut result)))
-    } else {
-        None
-    };
-    let (mut parts, body) = result.into_parts();
-    let remove: Vec<_> = parts
-        .headers
-        .keys()
-        .filter(|k| hop(k.as_str(), &parts.headers))
-        .cloned()
-        .collect();
-    for key in remove {
-        parts.headers.remove(key);
-    }
-    if tunnel.is_some() {
-        insert(&mut parts.headers, "connection", "upgrade", true)?;
-        insert(&mut parts.headers, "upgrade", "websocket", true)?;
-        parts.headers.remove("content-length");
-    } else {
-        response_headers(
-            &response_policy,
-            text(behavior, "ResponseHeadersPolicyId"),
-            method,
-            headers,
-            &mut parts.headers,
-        )?;
-    }
-    insert(&mut parts.headers, "x-cache", "Miss from cloudfront", true)?;
-    insert(&mut parts.headers, "x-amz-cf-id", &etag(), true)?;
-    if let Some((incoming, outgoing)) = tunnel {
-        incoming.relay(outgoing);
-    }
-    Ok(Response::from_parts(parts, body))
+    Ok(result)
 }
 pub(super) async fn send<S>(
     stream: S,

@@ -12,6 +12,7 @@ mod policies;
 mod serving;
 mod signed;
 mod tls;
+mod transport;
 mod websocket;
 pub use serving::{middleware, middleware_discovered, request as serve};
 pub use tls::{Viewer, bind as bind_viewer};
