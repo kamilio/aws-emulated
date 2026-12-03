@@ -449,6 +449,17 @@ fn deployment_control(
                             .get("methodIntegration")
                             .ok_or_else(|| invalid("No integration defined for method"))?;
                         validation::integration(integration, defined)?;
+                        if integration["type"] == "AWS"
+                            && let Some(uri) = integration["uri"].as_str()
+                            && uri.split(':').nth(4) != Some("lambda")
+                        {
+                            let (_, service, _, _) = validation::aws_uri(uri)?;
+                            local_backend(
+                                db,
+                                aid,
+                                if service == "sync-states" { "states" } else { service },
+                            )?;
+                        }
                         let path = required(node, "path")?;
                         if summary.get(path).is_none() {
                             summary[path] = json!({});

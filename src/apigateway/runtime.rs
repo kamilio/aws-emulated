@@ -1,7 +1,6 @@
 use super::*;
 #[cfg(feature = "lambda")]
 mod authorizer;
-#[cfg(any(feature = "sqs", feature = "dynamodb", feature = "stepfunctions"))]
 mod aws;
 mod cognito;
 mod compression;
@@ -74,6 +73,23 @@ pub async fn invoke(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    invoke_discovered(store, #[cfg(feature = "sqs")] messages, #[cfg(feature = "lambda")] runtimes,
+        endpoint, peer, method, uri, headers, body, #[cfg(feature = "discovery")] None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_discovered(
+    store: &Store,
+    #[cfg(feature = "sqs")] messages: &tokio::sync::Notify,
+    #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    endpoint: &str,
+    peer: SocketAddr,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
     let result=async{
         if body.len()>LIMIT{return Err(failure(StatusCode::PAYLOAD_TOO_LARGE,"Request exceeds 10 MiB"));}
@@ -123,10 +139,8 @@ pub async fn invoke(
                     {Err(failure(StatusCode::NOT_IMPLEMENTED,"Lambda module is disabled"))}
                 }
                 Some("AWS")=>{
-                    #[cfg(any(feature="sqs",feature="dynamodb",feature="stepfunctions"))]
-                    {aws::invoke(store,#[cfg(feature="sqs")] messages,&request,&snapshot["api"],defined,integration,&target).await}
-                    #[cfg(not(any(feature="sqs",feature="dynamodb",feature="stepfunctions")))]
-                    {Err(failure(StatusCode::NOT_IMPLEMENTED,"AWS integration service module is disabled"))}
+                    aws::invoke(store,#[cfg(feature="sqs")] messages,&request,&snapshot["api"],defined,integration,&target,
+                        #[cfg(feature="discovery")] services).await
                 }
                 Some("AWS_PROXY")=>{
                     #[cfg(feature="lambda")]

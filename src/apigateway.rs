@@ -13,9 +13,40 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-pub use runtime::{invoke, is_invocation};
+pub use runtime::{invoke, invoke_discovered, is_invocation};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+
+// Backend ownership belongs to the API, including its deployed snapshots.
+// Existing service catalogs stay authoritative when modules are removed.
+fn local_backend(db: &Connection, api: &str, service: &str) -> Result<bool, Error> {
+    if let Some(remote) = db
+        .query_row(
+            "SELECT remote FROM rest_gateway_backends WHERE api=?1 AND service=?2",
+            params![api, service],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+    {
+        return Ok(!remote);
+    }
+    let catalog = match service {
+        "sqs" => "queues",
+        "dynamodb" => "dynamodb_tables",
+        "states" => "stepfunctions_machines",
+        _ => return Err(invalid("Unsupported AWS backend")),
+    };
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [catalog],
+        |r| r.get(0),
+    )?;
+    db.execute(
+        "INSERT INTO rest_gateway_backends(api,service,remote) VALUES(?1,?2,?3)",
+        params![api, service, !local],
+    )?;
+    Ok(local)
+}
 
 pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
     let credential = headers

@@ -1610,7 +1610,7 @@ async fn dispatch(
     if floci_api == Some(false)
         || !uri.path().starts_with("/execute-api/") && aws_mock::apigateway::is_invocation(&uri, &headers)
     {
-        return aws_mock::apigateway::invoke(
+        return aws_mock::apigateway::invoke_discovered(
             &app.store,
             #[cfg(feature = "sqs")]
             &app.messages,
@@ -1622,6 +1622,7 @@ async fn dispatch(
             &uri,
             &headers,
             body,
+            app.services.as_ref(),
         )
         .await;
     }

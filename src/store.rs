@@ -450,6 +450,10 @@ impl Store {
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS rest_gateway_scope ON rest_gateway_apis(account,region,id);
+        CREATE TABLE IF NOT EXISTS rest_gateway_backends (
+            api TEXT NOT NULL REFERENCES rest_gateway_apis(id) ON DELETE CASCADE,
+            service TEXT NOT NULL, remote INTEGER NOT NULL, PRIMARY KEY(api,service)
+        );
         CREATE TABLE IF NOT EXISTS rest_gateway_usage_resources (
             id TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, kind TEXT NOT NULL, document TEXT NOT NULL, created_day TEXT NOT NULL DEFAULT (date('now')), PRIMARY KEY(account,region,id)
         );
