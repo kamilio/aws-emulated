@@ -19,6 +19,7 @@ variable "retries" { default = -1 }
 variable "bisect" { default = false }
 variable "mode" { default = "success" }
 variable "destination" { default = "sqs" }
+variable "encrypt_s3" { default = false }
 variable "record_age" { default = -1 }
 variable "filter_excluded" { default = "dropped" }
 variable "filter_enabled" { default = true }
@@ -35,6 +36,7 @@ provider "aws" {
     lambda  = lookup(var.service_endpoints, "lambda", var.endpoint)
     sqs     = lookup(var.service_endpoints, "sqs", var.endpoint)
     s3      = lookup(var.service_endpoints, "s3", var.endpoint)
+    kms     = lookup(var.service_endpoints, "kms", var.endpoint)
     sns     = lookup(var.service_endpoints, "sns", var.endpoint)
     sts     = lookup(var.service_endpoints, "sts", var.endpoint)
   }
@@ -72,6 +74,21 @@ resource "aws_s3_bucket" "dead" {
 resource "aws_s3_bucket_versioning" "dead" {
   bucket = aws_s3_bucket.dead.id
   versioning_configuration { status = "Enabled" }
+}
+resource "aws_kms_key" "failure" {
+  count                   = var.encrypt_s3 ? 1 : 0
+  description             = "Lambda stream failures: ${var.value}"
+  deletion_window_in_days = 7
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "dead" {
+  count  = var.encrypt_s3 ? 1 : 0
+  bucket = aws_s3_bucket.dead.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm     = "aws:kms"
+      kms_master_key_id = aws_kms_key.failure[0].arn
+    }
+  }
 }
 resource "aws_lambda_function" "app" {
   function_name    = "rust-terraform-stream-worker"
@@ -128,3 +145,5 @@ output "dead_bucket" { value = aws_s3_bucket.dead.id }
 output "filter_excluded" { value = var.filter_excluded }
 
 output "consumer_arn" { value = try(aws_kinesis_stream_consumer.source[0].arn, null) }
+
+output "failure_key_arn" { value = try(aws_kms_key.failure[0].arn, null) }

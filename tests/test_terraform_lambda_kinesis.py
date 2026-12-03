@@ -12,10 +12,11 @@ from test_lambda_kinesis_s3 import objects, read
 from test_lambda_sqs import receive
 from test_sns import client as service
 from test_discovered_logs import services
+from test_service_discovery import publish
 
 
-@pytest.mark.parametrize('version,consumer,independent',[('6.70.0',False,False),('5.100.0',True,False),('6.74.0',True,False),('5.100.0',True,True),('6.74.0',True,True)],ids=['combined-6.70','combined-5.100','combined-6.74','independent-5.100','independent-6.74'])
-def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destroy(emulator,tmp_path,services,version,consumer,independent):
+@pytest.mark.parametrize('version,consumer,independent,independent_kms',[('6.70.0',False,False,False),('5.100.0',True,False,False),('6.74.0',True,False,False),('5.100.0',True,True,False),('6.74.0',True,True,False),('5.100.0',True,False,True),('6.74.0',True,False,True)],ids=['combined-6.70','combined-5.100','combined-6.74','independent-5.100','independent-6.74','independent-kms-5.100','independent-kms-6.74'])
+def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destroy(emulator,tmp_path,services,version,consumer,independent,independent_kms):
     terraform=shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file():pytest.skip('Terraform is required')
     if independent:
@@ -24,20 +25,27 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
         process,endpoint,database=services('lambda','--docker','/usr/bin/false')
         endpoints=dict(services.endpoints)
     else:
-        process,endpoint,database=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_EFO_BINARY"))
-        endpoints={}
-    native=independent or os.environ.get('AWS_MOCK_TEST_LAMBDA')=='1'
+        args=[];endpoints={}
+        if independent_kms:
+            kms_process,_,_=services('kms')
+            args=['--service-endpoints',str(tmp_path/'endpoints.json')]
+        process,endpoint,database=emulator(*args,executable=os.environ.get("AWS_MOCK_LAMBDA_EFO_BINARY"))
+        if independent_kms:
+            services.endpoints.update({kind:endpoint for kind in ['kinesis','lambda','sqs','sns','s3']})
+            endpoints=dict(services.endpoints);publish(tmp_path,endpoints)
+    native=independent or independent_kms or os.environ.get('AWS_MOCK_TEST_LAMBDA')=='1'
     api,kinesis,sqs=client(endpoint),service(endpoints.get('kinesis',endpoint),'kinesis'),service(endpoints.get('sqs',endpoint),'sqs')
     work=tmp_path/'terraform'
     shutil.copytree('tests/terraform/lambda-kinesis',work,ignore=shutil.ignore_patterns('.terraform','terraform.tfstate*'))
     main=work/'main.tf';text=main.read_text().replace('= 6.70.0','= '+version)
     if consumer:text=text.replace('variable "consumer_name" { default = null }','variable "consumer_name" { default = "application" }')
-    if independent:
+    if independent or independent_kms:
         text=text.replace('python3.11','python3.12')
         (work/'endpoints.auto.tfvars.json').write_text(json.dumps({'service_endpoints':endpoints}))
     main.write_text(text)
     if version!='6.70.0':shutil.copyfile(Path('tests/terraform/provider-compatibility')/(version+'.lock.hcl'),work/'.terraform.lock.hcl')
     (work/'function.zip').write_bytes(deployment(POISON))
+    if independent_kms:(work/'encryption.auto.tfvars.json').write_text(json.dumps({'encrypt_s3':True}))
     variables=['-var=endpoint='+endpoint]
     def run(*args,variable=True):
         result=subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if variable else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=150)
@@ -79,10 +87,12 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
     assert api.list_tags(Resource=mapping['EventSourceMappingArn'])['Tags']=={'Environment':'local','Team':'staging'}
     if native:pending=write(kinesis,updated['stream'],b'waiting-for-enable')
     process.kill();process.wait(timeout=10)
+    if independent_kms:
+        kms_process.kill();kms_process.wait(timeout=10);services('kms')
     if independent:
         source_process.kill();source_process.wait(timeout=10);services('kinesis')
         services('lambda','--docker','/usr/bin/false')
-    else:emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_EFO_BINARY"))
+    else:process,_,_=emulator(executable=os.environ.get("AWS_MOCK_LAMBDA_EFO_BINARY"))
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables[1]='-var=enabled=true'
     run('apply','-auto-approve');assert 'No changes' in run('plan','-detailed-exitcode')
@@ -114,6 +124,14 @@ def test_terraform_kinesis_lambda_execution_import_update_reshard_restart_destro
         assert json.loads(record['payload'])=={'Records':invoked['records']}
         assert record['KinesisBatchInfo']['startSequenceNumber']==bad
         assert response['VersionId']!='null'
+        if independent_kms:
+            assert response['SSEKMSKeyId']==current['failure_key_arn']
+            subprocess.run([terraform,'state','rm','aws_s3_bucket_server_side_encryption_configuration.dead[0]'],cwd=work,capture_output=True,check=True)
+            run('import','aws_s3_bucket_server_side_encryption_configuration.dead[0]',current['dead_bucket'])
+            assert 'No changes' in run('plan','-detailed-exitcode')
+            process.kill();process.wait(timeout=10);process,_,_=emulator(executable=os.environ.get('AWS_MOCK_LAMBDA_EFO_BINARY'))
+            assert read(s3,current['dead_bucket'],obj)[0]==record
+
         settled(database,current['mapping_id'],bad)
 
     variables+=['-var=filter_enabled=false']
