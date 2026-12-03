@@ -333,6 +333,7 @@ impl Store {
         CREATE TABLE IF NOT EXISTS elbv2_ecs_tasks(account TEXT NOT NULL,region TEXT NOT NULL,task TEXT NOT NULL,request TEXT NOT NULL,targets TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,task));
         CREATE TABLE IF NOT EXISTS elbv2_autoscaling_updates(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,revision INTEGER NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,targets TEXT NOT NULL,PRIMARY KEY(account,region,owner));
         CREATE TABLE IF NOT EXISTS elbv2_certificates(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS elbv2_roles(arn TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,role_id TEXT,role_arn TEXT);
         CREATE TABLE IF NOT EXISTS elbv2_networks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS elbv2_resources (
             account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
@@ -1514,6 +1515,7 @@ impl Store {
                 PRIMARY KEY(account,partition,kind,name)
             );
             CREATE TABLE IF NOT EXISTS iam_ecs_roles(partition TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,role_id TEXT NOT NULL,role_arn TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(partition,account,region,token));
+            CREATE TABLE IF NOT EXISTS iam_elbv2_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,owner));
             CREATE TABLE IF NOT EXISTS iam_msk_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,owner));
             CREATE TABLE IF NOT EXISTS iam_cache_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, token TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,token));
             CREATE TABLE IF NOT EXISTS iam_rds_roles(partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, token TEXT NOT NULL, owner TEXT NOT NULL, role_id TEXT NOT NULL, role_arn TEXT NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(partition,account,region,token));

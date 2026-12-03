@@ -66,7 +66,7 @@ pub(super) fn name(input: &Value) -> Result<&str, Error> {
     }
     Ok(name)
 }
-fn network(
+pub(super) fn network(
     db: &Connection,
     ctx: &Context,
     input: &Value,
@@ -624,6 +624,97 @@ pub(super) fn bind(lb: &Value, listener: &Value) -> Result<TcpListener, Error> {
         .map_err(|e| Error::internal(e.to_string()))?;
     Ok(socket)
 }
+pub(super) fn prepare_load_balancer(
+    app: &App,
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    checked: &Value,
+) -> Result<(Value, Value, bool), Error> {
+    let name = name(input)?;
+    if input["Type"]
+        .as_str()
+        .is_some_and(|v| !matches!(v, "application" | "network"))
+        || input["IpAddressType"].as_str().is_some_and(|v| v != "ipv4")
+    {
+        return Err(Error::unsupported(
+            "Only IPv4 application and network load balancers are supported",
+        ));
+    }
+    for k in [
+        "CustomerOwnedIpv4Pool",
+        "EnablePrefixForIpv6SourceNat",
+        "IpamPools",
+    ] {
+        if input.get(k).is_some() {
+            return Err(Error::unsupported(k));
+        }
+    }
+    let scheme = input["Scheme"].as_str().unwrap_or("internet-facing");
+    if !matches!(scheme, "internet-facing" | "internal") {
+        return Err(invalid("Invalid scheme"));
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let address = format!(
+        "127.{}.{}.{}",
+        128 + bytes[0] % 64,
+        bytes[1],
+        1 + bytes[2] % 254
+    );
+    let kind = input["Type"].as_str().unwrap_or("application");
+    let prefix = if kind == "network" { "net" } else { "app" };
+    let mut lb = json!({"LoadBalancerArn":arn(ctx,&format!("loadbalancer/{prefix}/{name}/{}",&id[..16])),"LoadBalancerName":name,"DNSName":address,"CanonicalHostedZoneId":"Z35SXDOTRQ7X7K","CreatedTime":chrono::Utc::now().to_rfc3339(),"Scheme":scheme,"Type":kind,"IpAddressType":"ipv4","State":{"Code":"active"}});
+    if checked["network"].is_object() {
+        lb["LoadBalancerArn"] = checked["network"]["owner"].clone();
+    }
+    network(db, ctx, input, &mut lb, checked)?;
+    let requested_tags = tags(input)?;
+    if let Some((existing, private)) = resources(db, ctx, "loadbalancer")?
+        .into_iter()
+        .find(|(lb, _)| lb["LoadBalancerName"] == name)
+    {
+        let expected_subnets = lb["AvailabilityZones"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|zone| text(zone, "SubnetId"))
+            .collect::<BTreeSet<_>>();
+        let actual_subnets = existing["AvailabilityZones"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|zone| text(zone, "SubnetId"))
+            .collect::<BTreeSet<_>>();
+        if ["Scheme", "Type", "IpAddressType", "VpcId"]
+            .iter()
+            .all(|field| existing[field] == lb[field])
+            && expected_subnets == actual_subnets
+            && strings(&existing, "SecurityGroups")
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                == strings(&lb, "SecurityGroups")
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+            && tag_set(&private["tags"]) == tag_set(&requested_tags)
+        {
+            return Ok((existing, private, true));
+        }
+        return Err(Error::new(
+            "DuplicateLoadBalancerName",
+            "A load balancer with this name has different settings",
+        ));
+    }
+    let mut private = json!({"tags":requested_tags,"attributes":defaults("loadbalancer", &lb),"network":checked["network"]["token"]});
+    if kind == "application"
+        && let Some(owner) =
+            aws_mock::elbv2_catalog::metrics::default_owner(db, app.services.is_some())?
+    {
+        private["metricsOwner"] = json!(owner);
+    }
+    Ok((lb, private, false))
+}
+
 pub(super) fn handle(
     app: &Arc<App>,
     ctx: &Context,
@@ -642,100 +733,6 @@ pub(super) fn handle(
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         let result = match action {
-            "CreateLoadBalancer" => {
-                let name = name(input)?;
-                if input["Type"]
-                    .as_str()
-                    .is_some_and(|v| !matches!(v, "application" | "network"))
-                    || input["IpAddressType"].as_str().is_some_and(|v| v != "ipv4")
-                {
-                    return Err(Error::unsupported(
-                        "Only IPv4 application and network load balancers are supported",
-                    ));
-                }
-                for k in [
-                    "CustomerOwnedIpv4Pool",
-                    "EnablePrefixForIpv6SourceNat",
-                    "IpamPools",
-                ] {
-                    if input.get(k).is_some() {
-                        return Err(Error::unsupported(k));
-                    }
-                }
-                let scheme = input["Scheme"].as_str().unwrap_or("internet-facing");
-                if !matches!(scheme, "internet-facing" | "internal") {
-                    return Err(invalid("Invalid scheme"));
-                }
-                let id = uuid::Uuid::new_v4().simple().to_string();
-                let bytes = uuid::Uuid::new_v4().into_bytes();
-                let address = format!(
-                    "127.{}.{}.{}",
-                    128 + bytes[0] % 64,
-                    bytes[1],
-                    1 + bytes[2] % 254
-                );
-                let kind = input["Type"].as_str().unwrap_or("application");
-                let prefix = if kind == "network" { "net" } else { "app" };
-                let mut lb = json!({"LoadBalancerArn":arn(ctx,&format!("loadbalancer/{prefix}/{name}/{}",&id[..16])),"LoadBalancerName":name,"DNSName":address,"CanonicalHostedZoneId":"Z35SXDOTRQ7X7K","CreatedTime":chrono::Utc::now().to_rfc3339(),"Scheme":scheme,"Type":kind,"IpAddressType":"ipv4","State":{"Code":"active"}});
-                if checked["network"].is_object() {
-                    lb["LoadBalancerArn"] = checked["network"]["owner"].clone();
-                }
-                network(&tx, ctx, input, &mut lb, checked)?;
-                let requested_tags = tags(input)?;
-                if let Some((existing, private)) = resources(&tx, ctx, "loadbalancer")?
-                    .into_iter()
-                    .find(|(lb, _)| lb["LoadBalancerName"] == name)
-                {
-                    let expected_subnets = lb["AvailabilityZones"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|zone| text(zone, "SubnetId"))
-                        .collect::<BTreeSet<_>>();
-                    let actual_subnets = existing["AvailabilityZones"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|zone| text(zone, "SubnetId"))
-                        .collect::<BTreeSet<_>>();
-                    if ["Scheme", "Type", "IpAddressType", "VpcId"]
-                        .iter()
-                        .all(|field| existing[field] == lb[field])
-                        && expected_subnets == actual_subnets
-                        && strings(&existing, "SecurityGroups")
-                            .into_iter()
-                            .collect::<BTreeSet<_>>()
-                            == strings(&lb, "SecurityGroups")
-                                .into_iter()
-                                .collect::<BTreeSet<_>>()
-                        && tag_set(&private["tags"]) == tag_set(&requested_tags)
-                    {
-                        return Ok(json!({"LoadBalancers":[existing]}));
-                    }
-                    return Err(Error::new(
-                        "DuplicateLoadBalancerName",
-                        "A load balancer with this name has different settings",
-                    ));
-                }
-                #[cfg(feature = "iam")]
-                aws_mock::iam::ensure_service_linked_role(
-                    &tx,
-                    ctx,
-                    "elasticloadbalancing.amazonaws.com",
-                    None,
-                )?;
-                let mut private=json!({"tags":requested_tags,"attributes":defaults("loadbalancer", &lb),"network":checked["network"]["token"]});
-                if kind == "application"
-                    && let Some(owner) = aws_mock::elbv2_catalog::metrics::default_owner(
-                        &tx,
-                        app.services.is_some(),
-                    )?
-                {
-                    private["metricsOwner"] = json!(owner);
-                }
-                save(&tx, ctx, "loadbalancer", &lb, &private)?;
-                json!({"LoadBalancers":[lb]})
-            }
             "DescribeLoadBalancers"
             | "DescribeTargetGroups"
             | "DescribeListeners"

@@ -386,6 +386,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_balancer_metrics_monitor = tokio::spawn(elbv2::monitor_metrics(Arc::downgrade(&app)));
     #[cfg(feature = "elbv2")]
     let load_balancer_network_monitor = tokio::spawn(elbv2::network_catalog::reconcile(Arc::downgrade(&app)));
+    #[cfg(feature = "elbv2")]
+    let load_balancer_role_monitor = tokio::spawn(elbv2::role::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "rds")]
     let rds_restore_monitor = {
         let app = Arc::downgrade(&app);
@@ -1276,9 +1278,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         load_balancer_monitor.abort();
         load_balancer_metrics_monitor.abort();
         load_balancer_network_monitor.abort();
+        load_balancer_role_monitor.abort();
         let _ = load_balancer_monitor.await;
         let _ = load_balancer_metrics_monitor.await;
         let _ = load_balancer_network_monitor.await;
+        let _ = load_balancer_role_monitor.await;
         app.load_balancers.stop_all();
     }
     #[cfg(feature = "autoscaling")]
@@ -1990,6 +1994,8 @@ async fn dispatch(
         "AwsEmulatedEks" if request.action == "GetSigningKeys" => aws_mock::eks::signing_keys(&app.store, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireListenerCertificates" | "GetListenerCertificates" | "GetListenerCertificateNames" | "ReleaseListenerCertificates") => aws_mock::iam::listener_certificates::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "iam")]
+        "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireElbv2ServiceRole" | "ReleaseElbv2ServiceRole") => aws_mock::iam::elbv2_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]
         "AwsEmulatedIam" if matches!(request.action.as_str(), "AcquireEcsServiceRole" | "ReleaseEcsServiceRole") => aws_mock::iam::ecs_roles::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "iam")]

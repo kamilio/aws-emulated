@@ -1,6 +1,7 @@
 pub(crate) mod autoscaling;
 pub(crate) mod ecs;
 mod control;
+pub(crate) mod role;
 mod forwarding;
 #[cfg(feature = "autoscaling")]
 pub(crate) use aws_mock::elbv2_catalog::targets as update_targets;
@@ -200,8 +201,17 @@ pub(crate) async fn handle(
         if checked.is_null() { checked = json!({}); }
         checked["certificates"] = certificates;
     }
-    let result = control::handle(app, ctx, action, &input, &checked);
+    let result = if action == "CreateLoadBalancer" {
+        role::create(app, ctx, &input, &checked).await
+    } else {
+        control::handle(app, ctx, action, &input, &checked)
+    };
     if result.is_ok() {
+        if action == "DeleteLoadBalancer"
+            && let Err(error) = role::release(app, required(&input, "LoadBalancerArn")?).await
+        {
+            tracing::warn!(%error, "Load balancer IAM release will retry");
+        }
         let scope = match action {
             "DeleteLoadBalancer" => input["LoadBalancerArn"].as_str(),
             "DeleteListener" => input["ListenerArn"].as_str(),
