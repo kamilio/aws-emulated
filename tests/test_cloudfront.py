@@ -320,6 +320,9 @@ def test_forwarding_encoding_and_rejected_header_changes(emulator, origin):
     failure('InvalidArgument', api.update_distribution, Id=dist['Distribution']['Id'], IfMatch=dist['ETag'], DistributionConfig=bad)
     assert api.get_distribution(Id=dist['Distribution']['Id'])['ETag'] == dist['ETag']
     signed = copy.deepcopy(c); signed['DefaultCacheBehavior']['TrustedKeyGroups'] = {'Enabled':True,'Quantity':1,'Items':['unimplemented-key-group']}
+    failure('TrustedKeyGroupDoesNotExist', api.update_distribution, Id=dist['Distribution']['Id'], IfMatch=dist['ETag'], DistributionConfig=signed)
+    signed['DefaultCacheBehavior'].pop('TrustedKeyGroups')
+    signed['DefaultCacheBehavior']['TrustedSigners'] = {'Enabled': True, 'Quantity': 1, 'Items': ['self']}
     api.update_distribution(Id=dist['Distribution']['Id'], IfMatch=dist['ETag'], DistributionConfig=signed)
     count = len(seen)
     assert requests.get(base + '/', timeout=10).status_code == 403 and len(seen) == count

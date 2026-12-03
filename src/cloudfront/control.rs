@@ -15,6 +15,7 @@ pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<(Value, S
         &mut document["DistributionConfig"],
         json!({"OriginGroups":{"Quantity":0}}),
     );
+    keys::active(db, ctx, &mut document)?;
     Ok((document, version))
 }
 fn save(db: &Connection, ctx: &Context, doc: &Value, version: &str) -> Result<(), Error> {
@@ -170,6 +171,7 @@ fn normalize(
                 policies::load(db, ctx, kind, text(behavior, field))?;
             }
         }
+        keys::validate_behavior(db, ctx, behavior)?;
         let methods = items(&behavior["AllowedMethods"]);
         if !methods.is_empty() {
             let methods: BTreeSet<_> = methods.iter().filter_map(Value::as_str).collect();
@@ -368,6 +370,7 @@ impl Write {
             let (mut doc, _) = load(db, ctx, &self.id)?;
             doc["DistributionConfig"] = self.config;
             doc["LastModifiedTime"] = json!(now());
+            keys::active(db, ctx, &mut doc)?;
             save(db, ctx, &doc, &version)?;
             return Ok(Output::new("Distribution", doc).version(version));
         }
@@ -377,7 +380,8 @@ impl Write {
         } else {
             "cloudfront.net"
         };
-        let doc = json!({"Id":id,"ARN":format!("arn:{}:cloudfront::{}:distribution/{id}",ctx.partition(),ctx.account),"Status":"Deployed","LastModifiedTime":now(),"InProgressInvalidationBatches":0,"DomainName":format!("{}.{domain}",id.to_ascii_lowercase()),"ActiveTrustedSigners":{"Enabled":false,"Quantity":0},"ActiveTrustedKeyGroups":{"Enabled":false,"Quantity":0},"DistributionConfig":self.config});
+        let mut doc = json!({"Id":id,"ARN":format!("arn:{}:cloudfront::{}:distribution/{id}",ctx.partition(),ctx.account),"Status":"Deployed","LastModifiedTime":now(),"InProgressInvalidationBatches":0,"DomainName":format!("{}.{domain}",id.to_ascii_lowercase()),"ActiveTrustedSigners":{"Enabled":false,"Quantity":0},"ActiveTrustedKeyGroups":{"Enabled":false,"Quantity":0},"DistributionConfig":self.config});
+        keys::active(db, ctx, &mut doc)?;
         db.execute("INSERT INTO cloudfront_distributions(partition,account,id,reference,document,etag,tags) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.partition(),ctx.account,id,required(&doc["DistributionConfig"],"CallerReference")?,doc.to_string(),version,self.tags.to_string()])?;
         origins::bind(db, ctx, &doc)?;
         Ok(Output::new("Distribution", doc)
@@ -412,6 +416,9 @@ pub(super) fn dispatch(
         "origin-access-control" | "origin-access-identity"
     ) {
         return access::dispatch(db, ctx, method, &segments, query, headers, root, input);
+    }
+    if matches!(segments[0], "public-key" | "key-group") {
+        return keys::dispatch(db, ctx, method, &segments, query, headers, root, input);
     }
     match (method.as_str(), segments.as_slice()) {
         ("GET", ["distribution"]) => Ok(Output::new(

@@ -515,3 +515,99 @@ async fn synchronous_functions_protect_and_release_local_key_value_stores() {
     drop(store);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test]
+async fn embedded_cloudfront_verifies_persisted_trusted_keys() {
+    use base64::Engine;
+    use p256::{
+        ecdsa::{Signature, SigningKey, signature::Signer},
+        pkcs8::{EncodePublicKey, LineEnding},
+    };
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("cloudfront-signed-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let database = directory.join("state.sqlite");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            axum::Router::new().fallback(|| async { "private content" }),
+        )
+        .await
+        .unwrap();
+    });
+    let signer = SigningKey::from_slice(&[7u8; 32]).unwrap();
+    let pem = signer
+        .verifying_key()
+        .to_public_key_pem(LineEnding::LF)
+        .unwrap();
+    let store = aws_mock::Store::open(&database).unwrap();
+    let ctx = aws_mock::Context::from_request(&HeaderMap::new(), &"/".parse().unwrap(), "");
+    async fn create(
+        store: &aws_mock::Store,
+        ctx: &aws_mock::Context,
+        path: &str,
+        xml: String,
+    ) -> String {
+        let response = aws_mock::cloudfront::handle(
+            store,
+            ctx,
+            &axum::http::Method::POST,
+            &path.parse().unwrap(),
+            &HeaderMap::new(),
+            Bytes::from(xml),
+        );
+        assert_eq!(response.status(), 201);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let document = roxmltree::Document::parse(std::str::from_utf8(&body).unwrap()).unwrap();
+        document
+            .root_element()
+            .children()
+            .find(|n| n.has_tag_name("Id"))
+            .unwrap()
+            .text()
+            .unwrap()
+            .to_owned()
+    }
+    let key = create(&store,&ctx,"/2020-05-31/public-key",format!("<PublicKeyConfig><CallerReference>embedded</CallerReference><Name>embedded</Name><EncodedKey>{pem}</EncodedKey></PublicKeyConfig>")).await;
+    let group = create(&store,&ctx,"/2020-05-31/key-group",format!("<KeyGroupConfig><Name>embedded</Name><Items><PublicKey>{key}</PublicKey></Items></KeyGroupConfig>")).await;
+    let dist = create(&store,&ctx,"/2020-05-31/distribution",format!("<DistributionConfig><CallerReference>embedded</CallerReference><Comment></Comment><Enabled>true</Enabled><Origins><Quantity>1</Quantity><Items><Origin><Id>app</Id><DomainName>127.0.0.1</DomainName><CustomOriginConfig><HTTPPort>{port}</HTTPPort><HTTPSPort>443</HTTPSPort><OriginProtocolPolicy>http-only</OriginProtocolPolicy></CustomOriginConfig></Origin></Items></Origins><DefaultCacheBehavior><TargetOriginId>app</TargetOriginId><ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy><TrustedKeyGroups><Enabled>true</Enabled><Quantity>1</Quantity><Items><KeyGroup>{group}</KeyGroup></Items></TrustedKeyGroups></DefaultCacheBehavior></DistributionConfig>")).await;
+    drop(store);
+    let policy = serde_json::json!({"Statement":[{"Resource":"*","Condition":{"DateLessThan":{"AWS:EpochTime":chrono::Utc::now().timestamp()+600}}}]}).to_string();
+    let signature: Signature = signer.sign(policy.as_bytes());
+    let encode = |bytes: &[u8]| {
+        base64::engine::general_purpose::STANDARD
+            .encode(bytes)
+            .replace('+', "-")
+            .replace('=', "_")
+            .replace('/', "~")
+    };
+    let signed = format!(
+        "/_cloudfront/{dist}/private?Policy={}&Signature={}&Key-Pair-Id={key}&Hash-Algorithm=SHA256",
+        encode(policy.as_bytes()),
+        encode(signature.to_der().as_bytes())
+    );
+    for _ in 0..2 {
+        let router = aws_mock::cloudfront::router(&database).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (status, _, body) = request(address, "GET", &signed, "").await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "private content");
+        assert_eq!(
+            request(address, "GET", &format!("/_cloudfront/{dist}/private"), "")
+                .await
+                .0,
+            403
+        );
+        server.abort();
+        let _ = server.await;
+    }
+    origin.abort();
+    let _ = origin.await;
+    std::fs::remove_dir_all(directory).unwrap();
+}

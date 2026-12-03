@@ -6,7 +6,7 @@ use axum::{
 use std::net::SocketAddr;
 use std::time::Duration;
 
-fn matches(pattern: &str, value: &str) -> bool {
+pub(super) fn matches(pattern: &str, value: &str) -> bool {
     let (p, v) = (pattern.as_bytes(), value.as_bytes());
     let (mut i, mut j, mut star, mut next) = (0, 0, None, 0);
     while j < v.len() {
@@ -359,14 +359,40 @@ async fn serve(
             )
         })
         .unwrap_or(&config["DefaultCacheBehavior"]);
-    for key in ["TrustedKeyGroups", "TrustedSigners"] {
-        if boolean(&behavior[key]["Enabled"]).unwrap_or(false) {
-            return Err(error(
-                "AccessDenied",
-                "Signed CloudFront content is not implemented",
-                StatusCode::FORBIDDEN,
-            ));
+    let ctx = Context {
+        account,
+        region: match partition.as_str() {
+            "aws-cn" => "cn-north-1",
+            "aws-us-gov" => "us-gov-west-1",
+            _ => "us-east-1",
         }
+        .into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    if boolean(&behavior["TrustedKeyGroups"]["Enabled"]).unwrap_or(false) {
+        signed::verify(
+            &*store.lock()?,
+            &ctx,
+            &behavior["TrustedKeyGroups"],
+            uri,
+            headers,
+            raw,
+            https,
+            headers
+                .get("host")
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or(text(&doc, "DomainName")),
+            peer.map(|p| p.ip()),
+        )?;
+    }
+    if boolean(&behavior["TrustedSigners"]["Enabled"]).unwrap_or(false) {
+        return Err(error(
+            "AccessDenied",
+            "Legacy trusted account signers are not implemented",
+            StatusCode::FORBIDDEN,
+        ));
     }
     if !matches!(
         text(&config["Restrictions"]["GeoRestriction"], "RestrictionType"),
@@ -429,18 +455,6 @@ async fn serve(
     if origin.get("S3OriginConfig").is_none() && !text(origin, "OriginAccessControlId").is_empty() {
         return Err(Error::unsupported("Custom-origin access control signing"));
     }
-    let ctx = Context {
-        account,
-        region: match partition.as_str() {
-            "aws-cn" => "cn-north-1",
-            "aws-us-gov" => "us-gov-west-1",
-            _ => "us-east-1",
-        }
-        .into(),
-        endpoint: String::new(),
-        identity: None,
-        access_key: String::new(),
-    };
     let (cache, origin_policy, response_policy) = {
         let db = store.lock()?;
         (
@@ -461,11 +475,9 @@ async fn serve(
     };
     let forward =
         |category: &str, name: &str| forwards(behavior, &cache, &origin_policy, category, name);
-    let query = uri
-        .query()
-        .unwrap_or_default()
+    let app_query = signed::app_query(uri.query().unwrap_or_default());
+    let query = app_query
         .split('&')
-        .filter(|entry| !entry.is_empty())
         .filter(|entry| {
             let name = entry.split('=').next().unwrap_or_default();
             let name = url::form_urlencoded::parse(format!("{name}=").as_bytes())
@@ -591,8 +603,12 @@ async fn serve(
         .flat_map(|v| v.split(';'))
         .map(str::trim)
         .filter(|v| {
-            v.split_once('=')
-                .is_some_and(|(name, _)| forward("cookies", name))
+            v.split_once('=').is_some_and(|(name, _)| {
+                !name
+                    .strip_prefix("CloudFront-")
+                    .is_some_and(signed::parameter)
+                    && forward("cookies", name)
+            })
         })
         .collect::<Vec<_>>()
         .join("; ");
