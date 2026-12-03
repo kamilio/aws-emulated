@@ -60,7 +60,10 @@ pub(super) async fn prepare(
         && parts[0] == "2015-03-31"
         && parts[1] == "functions"
         && parts[3] == "code";
-    if !creating && !updating || input["DryRun"] == true {
+    if (!creating && !updating)
+        || (updating && input.get("ImageUri").is_none())
+        || input["DryRun"] == true
+    {
         return Ok(None);
     }
     let revision = {
