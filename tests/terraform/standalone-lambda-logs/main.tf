@@ -15,6 +15,8 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
+    iam            = local.endpoints.iam
+    sts            = local.endpoints.sts
     lambda         = local.endpoints.lambda
     cloudwatchlogs = local.endpoints.logs
   }
@@ -25,9 +27,20 @@ resource "aws_cloudwatch_log_group" "app" {
   retention_in_days = 7
   tags              = { Team = var.environment }
 }
+resource "aws_iam_role" "app" {
+  name = "standalone-function-role"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Principal = { Service = "lambda.amazonaws.com" }
+      Action = "sts:AssumeRole"
+    }]
+  })
+}
 resource "aws_lambda_function" "app" {
   function_name    = "standalone-function"
-  role             = "arn:aws:iam::000000000000:role/lambda-role"
+  role             = aws_iam_role.app.arn
   runtime          = "python3.12"
   handler          = "app.handler"
   filename         = "function.zip"

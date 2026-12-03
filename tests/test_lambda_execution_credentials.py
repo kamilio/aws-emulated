@@ -246,3 +246,27 @@ def test_runtime_rotates_before_session_expiry(execution,services,tmp_path):
     finally:
         server.shutdown();server.server_close();thread.join(timeout=5)
         publish(tmp_path,services.endpoints)
+
+
+def test_provisioned_runtimes_keep_distinct_sessions_and_release_on_removal(execution):
+    from test_lambda_concurrency import ready
+    s=execution;version=create(s,Publish=True)['Version']
+    s.api.create_alias(FunctionName='worker',Name='live',FunctionVersion=version)
+    s.api.put_provisioned_concurrency_config(FunctionName='worker',Qualifier='live',ProvisionedConcurrentExecutions=2)
+    ready(s.api,'worker','live',2)
+    issued=sessions(s)
+    assert len(issued)==2 and all(v['Status']=='Active' for v in issued)
+    assert len({v['AccessKeyId'] for v in issued})==2
+    assert call(s,Qualifier='live')['key'] in {v['AccessKeyId'] for v in issued}
+    s.api.delete_provisioned_concurrency_config(FunctionName='worker',Qualifier='live')
+    until(lambda:all(inactive(s,v['AccessKeyId']) for v in issued))
+    assert not rows(s.db,'SELECT * FROM lambda_runtime_credentials')
+    assert call(s,Qualifier='live')['key'] not in {v['AccessKeyId'] for v in issued}
+
+
+def test_failed_native_initialization_releases_issued_role_session(execution):
+    s=execution;create(s,source='raise RuntimeError("failed native initialization")')
+    response,value=invoke(s.api,'worker')
+    assert response['FunctionError']=='Unhandled' and value['errorType']=='RuntimeError'
+    until(lambda:sessions(s) and all(v['Status']=='Inactive' for v in sessions(s)))
+    assert directories(s.db)==[]

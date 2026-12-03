@@ -183,6 +183,9 @@ def test_container_logs_survive_failed_checkpoint_and_restart_without_discovery(
 def test_terraform_independent_lambda_logs(services, tmp_path, version):
     terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve())
     if not Path(terraform).is_file(): pytest.skip('Terraform is required')
+    identity_owner, iam_endpoint, _ = services('iam')
+    credential_owner, sts_endpoint, sts_database = services('sts')
+    iam = client(iam_endpoint, 'iam')
     target, endpoint, _ = services('logs')
     logs = client(endpoint, 'logs')
     source, endpoint, database = services('lambda', '--docker', '/does-not-exist')
@@ -191,7 +194,7 @@ def test_terraform_independent_lambda_logs(services, tmp_path, version):
     fixture = Path('tests/terraform/standalone-lambda-logs/main.tf').read_text()
     (work / 'main.tf').write_text(fixture.replace('= 6.74.0', '= ' + version))
     shutil.copyfile('tests/terraform/provider-compatibility/' + version + '.lock.hcl', work / '.terraform.lock.hcl')
-    (work / 'function.zip').write_bytes(deployment('import logging, os\ndef handler(event, context):\n logging.warning("independent-warning")\n logging.error("independent-error")\n return os.environ["GREETING"]'))
+    (work / 'function.zip').write_bytes(deployment('import boto3, logging, os\ndef handler(event, context):\n logging.warning("independent-warning")\n logging.error("independent-error")\n return {"greeting":os.environ["GREETING"],"identity":boto3.client("sts").get_caller_identity(),"key":os.environ["AWS_ACCESS_KEY_ID"]}'))
     env = {**os.environ, 'TF_VAR_discovery_file': str(tmp_path / 'endpoints.json'), 'TMPDIR': str(Path('.work').resolve()), 'CHECKPOINT_DISABLE': '1'}
 
     def run(*arguments):
@@ -204,19 +207,22 @@ def test_terraform_independent_lambda_logs(services, tmp_path, version):
     assert 'No changes' in run('plan', '-input=false', '-no-color', '-detailed-exitcode')
     versions = api.list_versions_by_function(FunctionName=name)['Versions']
     published = next(v['Version'] for v in versions if v['Version'] != '$LATEST')
-    assert invoke(api, name, Qualifier=published)[1] == 'development'
+    first = invoke(api, name, Qualifier=published)[1]
+    role = iam.get_role(RoleName='standalone-function-role')['Role']
+    assert first['greeting'] == 'development' and first['key'].startswith('ASIA')
+    assert first['identity']['UserId'] == role['RoleId']+':'+name
     until(lambda: any('independent-warning' in e['message'] for e in events(logs, group)))
     until(lambda: any('independent-error' in e['message'] for e in events(logs, group)))
     until(lambda: pending(database) == 0)
     original = events(logs, group)
-    for address, identifier in [('aws_lambda_function.app', name), ('aws_cloudwatch_log_group.app', group)]:
+    for address, identifier in [('aws_lambda_function.app', name), ('aws_cloudwatch_log_group.app', group), ('aws_iam_role.app', 'standalone-function-role')]:
         run('state', 'rm', address)
         run('import', '-input=false', '-no-color', address, identifier)
     run('plan', '-input=false', '-no-color', '-out=import.plan')
     imported = json.loads(run('show', '-json', 'import.plan'))
     for resource in imported['resource_changes']:
         change = resource['change']
-        if resource['address'] == 'aws_cloudwatch_log_group.app':
+        if resource['address'] in ['aws_cloudwatch_log_group.app', 'aws_iam_role.app']:
             assert change['actions'] == ['no-op']
             continue
         assert resource['address'] == 'aws_lambda_function.app'
@@ -235,10 +241,13 @@ def test_terraform_independent_lambda_logs(services, tmp_path, version):
     assert 'No changes' in run('plan', '-input=false', '-no-color', '-detailed-exitcode')
     source.kill(); source.wait(timeout=10)
     target.terminate(); assert target.wait(timeout=20) == 0
-    services('logs'); services('lambda', '--docker', '/does-not-exist')
+    for owner in [identity_owner,credential_owner]: owner.kill();owner.wait(timeout=10)
+    services('iam');services('sts');services('logs'); services('lambda', '--docker', '/does-not-exist')
     assert events(logs, group) == original
     assert 'No changes' in run('plan', '-input=false', '-no-color', '-detailed-exitcode')
-    assert invoke(api, name)[1] == 'updated'
+    updated = invoke(api, name)[1]
+    assert updated['greeting'] == 'updated' and updated['key'] != first['key']
+    assert updated['identity']['UserId'] == first['identity']['UserId']
     until(lambda: any('independent-error' in e['message'] and '[$LATEST]' in e['logStreamName'] for e in events(logs, group)))
     assert not any('independent-warning' in e['message'] and '[$LATEST]' in e['logStreamName'] for e in events(logs, group))
     assert api.get_function_configuration(FunctionName=name, Qualifier=published)['LoggingConfig']['ApplicationLogLevel'] == 'WARN'
@@ -249,6 +258,11 @@ def test_terraform_independent_lambda_logs(services, tmp_path, version):
     until(lambda: pending(database) == 0)
     assert api.list_functions()['Functions'] == []
     assert logs.describe_log_groups()['logGroups'] == []
+    def revoked():
+        with sqlite3.connect(sts_database) as db:
+            return db.execute("SELECT count(*) FROM local_credentials WHERE json_extract(document,'$.LambdaRuntimeId') IS NOT NULL AND json_extract(document,'$.Status')='Active'").fetchone()[0] == 0
+    until(revoked)
+    assert iam.list_roles()['Roles'] == []
 
 
 @pytest.mark.parametrize('column,baseline', [
