@@ -299,6 +299,9 @@ pub(super) async fn finish(
 ) -> Result<(), Error> {
     let status = required(doc, "Status")?.to_owned();
     let id = required(&doc["Local"], "Id")?.to_owned();
+    if status == "deleting" {
+        snapshots::finish_final(store, runtime, ctx, live, doc).await?;
+    }
     if matches!(
         status.as_str(),
         "stopped" | "stopping" | "rebooting" | "deleting"
@@ -764,18 +767,27 @@ pub(super) async fn dispatch(
                     "Disable deletion protection before deleting the cluster",
                 ));
             }
-            if !boolean(input, "SkipFinalSnapshot", false)?
-                || input.get("FinalDBSnapshotIdentifier").is_some()
-            {
-                return Err(Error::unsupported(
-                    "Cluster final snapshots are not implemented",
-                ));
+            let skip = boolean(input, "SkipFinalSnapshot", false)?;
+            if skip == input.get("FinalDBSnapshotIdentifier").is_some() {
+                return Err(Error::new("InvalidParameterCombination",
+                    "Specify a FinalDBSnapshotIdentifier or enable SkipFinalSnapshot"));
+            }
+            if doc["Status"] == "deleting" {
+                return Err(state_error("Cluster is already being deleted"));
             }
             if !doc["DBClusterMembers"]
                 .as_array()
                 .is_some_and(Vec::is_empty)
             {
                 return Err(state_error("Delete the cluster instances first"));
+            }
+            if !skip {
+                let snapshot = super::name(input, "FinalDBSnapshotIdentifier")?;
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                snapshots::prepare_final(&tx, ctx, &mut doc, &snapshot)?;
+                tx.commit()?;
+                return Ok(json!({"DBCluster":public(doc)}));
             }
             doc["Status"] = json!("deleting");
         } else {

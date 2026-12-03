@@ -183,14 +183,26 @@ pub(super) fn prepare_final(
     source: &mut Value,
     name: &str,
 ) -> Result<(), Error> {
-    absent(db, ctx, "snapshot", name)?;
-    if !matches!(
-        text(source, "DBInstanceStatus"),
-        Some("available" | "stopped")
-    ) {
+    let cluster = source.get("DBClusterArn").is_some();
+    let kind = if cluster {
+        "cluster-snapshot"
+    } else {
+        "snapshot"
+    };
+    let status = if cluster {
+        "Status"
+    } else {
+        "DBInstanceStatus"
+    };
+    absent(db, ctx, kind, name)?;
+    if !matches!(text(source, status), Some("available" | "stopped")) {
         return Err(Error::new(
-            "InvalidDBInstanceState",
-            "Final snapshots require an available or stopped instance",
+            if cluster {
+                "InvalidDBClusterStateFault"
+            } else {
+                "InvalidDBInstanceState"
+            },
+            "Final snapshots require an available or stopped database",
         ));
     }
     let tags = if source["CopyTagsToSnapshot"] == true {
@@ -200,14 +212,21 @@ pub(super) fn prepare_final(
     };
     let doc = snapshot(ctx, source, name, tags);
     source["Local"]["FinalSnapshot"] =
-        json!({"Id":doc["Local"]["Id"], "Name":name, "PreviousStatus":source["DBInstanceStatus"]});
-    source["DBInstanceStatus"] = json!("deleting");
-    save(db, ctx, "snapshot", name, &doc)?;
+        json!({"Id":doc["Local"]["Id"], "Name":name, "PreviousStatus":source[status]});
+    source[status] = json!("deleting");
+    save(db, ctx, kind, name, &doc)?;
     save(
         db,
         ctx,
-        "db",
-        required(source, "DBInstanceIdentifier")?,
+        if cluster { "cluster" } else { "db" },
+        required(
+            source,
+            if cluster {
+                "DBClusterIdentifier"
+            } else {
+                "DBInstanceIdentifier"
+            },
+        )?,
         source,
     )?;
     Ok(())
@@ -220,18 +239,28 @@ pub(super) async fn finish_final(
     live: &mut HashMap<String, Child>,
     source: &mut Value,
 ) -> Result<(), Error> {
+    let cluster = source.get("DBClusterArn").is_some();
+    let kind = if cluster {
+        "cluster-snapshot"
+    } else {
+        "snapshot"
+    };
+    let status = if cluster {
+        "Status"
+    } else {
+        "DBInstanceStatus"
+    };
     let Some(pending) = source["Local"].get("FinalSnapshot").cloned() else {
         return Ok(());
     };
-    let mut doc = load(
-        &*store.lock()?,
-        ctx,
-        "snapshot",
-        required(&pending, "Name")?,
-    )?;
+    let mut doc = load(&*store.lock()?, ctx, kind, required(&pending, "Name")?)?;
     if doc["Local"]["Id"] != pending["Id"] || doc["Local"]["SourceId"] != source["Local"]["Id"] {
         return Err(Error::new(
-            "InvalidDBSnapshotState",
+            if cluster {
+                "InvalidDBClusterSnapshotStateFault"
+            } else {
+                "InvalidDBSnapshotState"
+            },
             "Original final snapshot is missing or replaced",
         ));
     }
@@ -266,7 +295,7 @@ pub(super) async fn finish_final(
     } else {
         // A backup failure must not turn an accepted delete into data loss.
         doc["Status"] = json!("failed");
-        source["DBInstanceStatus"] = pending["PreviousStatus"].clone();
+        source[status] = pending["PreviousStatus"].clone();
         source["Local"]
             .as_object_mut()
             .expect("local instance")
@@ -278,15 +307,29 @@ pub(super) async fn finish_final(
         save(
             &tx,
             ctx,
-            "snapshot",
-            required(&doc, "DBSnapshotIdentifier")?,
+            kind,
+            required(
+                &doc,
+                if cluster {
+                    "DBClusterSnapshotIdentifier"
+                } else {
+                    "DBSnapshotIdentifier"
+                },
+            )?,
             &doc,
         )?;
         save(
             &tx,
             ctx,
-            "db",
-            required(source, "DBInstanceIdentifier")?,
+            if cluster { "cluster" } else { "db" },
+            required(
+                source,
+                if cluster {
+                    "DBClusterIdentifier"
+                } else {
+                    "DBInstanceIdentifier"
+                },
+            )?,
             source,
         )?;
         tx.commit()?;
@@ -467,6 +510,14 @@ pub(super) async fn copy_pending(store: &Store, runtime: &Databases) -> Result<(
             Err(error) if error.status == StatusCode::NOT_FOUND => continue,
             Err(error) => return Err(error),
         };
+        // The deletion worker owns final captures and their source checkpoint.
+        if kind == "cluster-snapshot"
+            && list(&*store.lock()?, &ctx, "cluster")?
+                .iter()
+                .any(|source| source["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"])
+        {
+            continue;
+        }
         if matches!(text(&doc, "Status"), Some("copying" | "creating"))
             && let Err(error) = finish(store, runtime, &ctx, &mut doc).await
         {

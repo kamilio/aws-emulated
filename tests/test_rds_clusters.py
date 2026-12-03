@@ -88,7 +88,7 @@ def test_cluster_scope_validation_password_and_protection(services, postgres, re
     assert not list(state.with_suffix('.rds').glob('*/password.sql'))
     assert api.describe_db_clusters(Filters=[{'Name': 'db-cluster-resource-id', 'Values': [cluster['DbClusterResourceId']]}])['DBClusters'][0]['DBClusterIdentifier'] == 'application'
     assert api.describe_db_clusters(Filters=[{'Name': 'engine', 'Values': ['aurora-mysql']}])['DBClusters'] == []
-    error('NotImplemented', api.delete_db_cluster, DBClusterIdentifier='application', SkipFinalSnapshot=False, FinalDBSnapshotIdentifier='final')
+    error('InvalidParameterCombination', api.delete_db_cluster, DBClusterIdentifier='application', SkipFinalSnapshot=True, FinalDBSnapshotIdentifier='final')
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
 
 

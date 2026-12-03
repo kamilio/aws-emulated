@@ -326,7 +326,7 @@ impl Databases {
     pub async fn copy_pending(&self, store: &Store) -> Result<(), Error> {
         snapshots::copy_pending(store, self).await
     }
-    /// Finish accepted instance deletions, including verified final snapshots.
+    /// Finish accepted instance/cluster deletions and cluster restores, including final backups.
     pub async fn delete_pending(&self, store: &Store) -> Result<(), Error> {
         let rows = {
             let db = store.lock()?;
