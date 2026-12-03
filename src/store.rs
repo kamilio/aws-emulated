@@ -1406,6 +1406,11 @@ impl Store {
                 document TEXT NOT NULL,
                 PRIMARY KEY(account,partition,kind,name)
             );
+            CREATE TABLE IF NOT EXISTS iam_eks_node_roles (
+                partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL,
+                owner TEXT NOT NULL, arn TEXT, role_id TEXT, released INTEGER NOT NULL,
+                PRIMARY KEY(partition,account,region,owner)
+            );
             CREATE TABLE IF NOT EXISTS iam_oidc_providers (
                 arn TEXT PRIMARY KEY,
                 account TEXT NOT NULL,

@@ -2,6 +2,7 @@
 mod entities;
 mod certificates;
 mod oidc;
+pub mod eks_node_roles;
 mod policies;
 mod service_linked;
 use crate::iam_catalog::catalog;
@@ -223,6 +224,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     .any(|user| contains(&user["Groups"], name));
             }
             if kind == "Role" {
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM iam_eks_node_roles WHERE partition=?1 AND account=?2 AND role_id=?3 AND released=0)",params![ctx.partition(),ctx.account,entity["RoleId"].as_str()],|r|r.get::<_,bool>(0))? {
+                    return Err(conflict("An independent EKS node group uses this role"));
+                }
                 dependent |= all(&tx, ctx, "InstanceProfile")?.iter().any(|profile| {
                     string(profile, "ProfileRole")
                         .is_some_and(|role| role.eq_ignore_ascii_case(name))
