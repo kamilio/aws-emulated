@@ -213,6 +213,7 @@ impl Runtimes {
                 continue;
             };
             if let Some(runtime) = guard.as_ref()
+                && runtime.credentials.as_ref().is_none_or(|c|c.expires>chrono::Utc::now().timestamp()+960)
                 && self
                     .running_state(runtime)
                     .await

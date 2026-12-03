@@ -928,6 +928,7 @@ fn publish(db: &Connection, ctx: &Context, name: &str, input: &Value) -> Result<
     }
     save(db, ctx, &config, &code, &tags)?;
     db.execute("UPDATE lambda_functions SET s3_source=(SELECT s3_source FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST') WHERE account=?1 AND region=?2 AND name=?3 AND version=?4", params![ctx.account,ctx.region,name,next.to_string()])?;
+    db.execute("INSERT INTO lambda_execution_roles(account,region,name,version,role,source,role_id,issuer) SELECT account,region,name,?4,role,source,role_id,issuer FROM lambda_execution_roles WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST' AND role=?5", params![ctx.account,ctx.region,name,next.to_string(),config["Role"].as_str()])?;
     Ok(config)
 }
 

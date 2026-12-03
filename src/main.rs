@@ -1012,9 +1012,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if reconciliation.is_empty() {
                     reconciliation.spawn(async move {
-                        if let Err(error) = app.functions.reconcile_provisioned(&app.endpoint).await {
-                            tracing::warn!(%error,"Lambda provisioned-concurrency reconciliation failed");
-                        }
+                        let (credentials, pools)=tokio::join!(app.functions.release_runtime_credentials(),app.functions.reconcile_provisioned(&app.endpoint));
+                        if let Err(error)=credentials {tracing::warn!(%error,"Lambda credential release will retry");}
+                        if let Err(error)=pools {tracing::warn!(%error,"Lambda provisioned-concurrency reconciliation failed");}
                     });
                 }
             }

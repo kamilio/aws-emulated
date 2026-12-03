@@ -16,6 +16,7 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod credentials;
 mod idle;
 mod native;
 mod provisioned;
@@ -30,6 +31,7 @@ pub struct Runtimes {
     stopping: watch::Sender<bool>,
     provisioned: Mutex<BTreeMap<String, Arc<provisioned::Pool>>>,
     active: concurrency::Active,
+    credential_leases: Arc<StdMutex<std::collections::BTreeSet<String>>>,
     native_root: PathBuf,
     native_recovered: tokio::sync::OnceCell<()>,
     store: Arc<Store>,
@@ -42,6 +44,8 @@ pub struct Runtimes {
 }
 
 struct Running {
+    container: bool,
+    credentials: Option<credentials::Lease>,
     native: Option<native::Process>,
     name: String,
     revision: String,
@@ -97,6 +101,7 @@ impl Runtimes {
             stopping: watch::channel(false).0,
             provisioned: Mutex::new(BTreeMap::new()),
             active: Arc::new(StdMutex::new(BTreeMap::new())),
+            credential_leases: Arc::new(StdMutex::new(std::collections::BTreeSet::new())),
             native_root: native::prepare(&path)?,
             native_recovered: tokio::sync::OnceCell::new(),
             store,
@@ -494,7 +499,7 @@ impl Runtimes {
     ) -> Result<Output, Error> {
         if slot
             .as_ref()
-            .is_some_and(|r| r.revision != config["RevisionId"].as_str().expect("revision"))
+            .is_some_and(|r| r.revision != config["RevisionId"].as_str().expect("revision") || r.credentials.as_ref().is_some_and(|c| c.expires <= chrono::Utc::now().timestamp()+config["Timeout"].as_i64().unwrap_or(900)+60))
         {
             self.stop(slot.take().expect("runtime")).await;
         }
@@ -761,6 +766,8 @@ impl Runtimes {
             config["Version"].as_str().expect("version")
         );
         let mut running = Running {
+            container: false,
+            credentials: None,
             native: None,
             name: name.clone(),
             revision: config["RevisionId"].as_str().expect("revision").into(),
@@ -806,6 +813,7 @@ impl Runtimes {
             if !image_package { env.insert("AWS_EXECUTION_ENV".into(),format!("AWS_Lambda_{runtime}")); }
             if let Some(level)=config["LoggingConfig"]["ApplicationLogLevel"].as_str() {env.insert("AWS_LAMBDA_LOG_LEVEL".into(),level.into());}
             if let Some(vars) = config["Environment"]["Variables"].as_object() { for (key,value) in vars { env.insert(key.clone(),value.as_str().expect("environment string").into()); } }
+            running.credentials=self.execution_credentials(ctx,config,&execution_id,&mut env).await?;
             let initializing;
             if !image_package && !self.docker_zip {
                 let layer_codes = { let db=self.store.lock()?; layers::archives(&db,ctx,config)? };
@@ -828,6 +836,7 @@ impl Runtimes {
                 args.push(image);
                 args.extend(command);
             } else {args.extend([image,config["Handler"].as_str().expect("handler").into()]);}
+            running.container=true;
             self.command(&args,None,300).await?;
             #[cfg(any(feature="logs", feature="discovery"))]
             if self.logging_enabled() {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),name.clone(),ctx.clone(),log_group.clone(),log_stream.clone(),"lambda_log_sources",self.discovered_logs)?);}
@@ -906,6 +915,7 @@ impl Runtimes {
         if let Some(native) = &running.native {
             native.stop().await;
         }
+        running.credentials.take();
         #[cfg(any(feature = "logs", feature = "discovery"))]
         {
             if let Some(task) = running.collector.take() {
@@ -941,11 +951,11 @@ impl Runtimes {
         }
         let removed = if let Some(native) = &running.native {
             std::fs::remove_dir_all(&native.directory).map_err(|e| Error::internal(e.to_string()))
-        } else {
+        } else if running.container {
             self.command(&["rm".into(), "-f".into(), running.name.clone()], None, 30)
                 .await
                 .map(|_| ())
-        };
+        } else { Ok(()) };
         if let Err(error) = &removed {
             tracing::warn!(%error,"Unable to remove Lambda runtime");
         }
@@ -996,6 +1006,9 @@ impl Runtimes {
         }
         if let Err(error) = self.cleanup_native().await {
             tracing::warn!(%error,"Native Lambda files retained for log recovery");
+        }
+        if let Err(error)=self.release_runtime_credentials().await {
+            tracing::warn!(%error,"Lambda credential release will retry after restart");
         }
         // Also catch containers whose startup task was cancelled before registration.
         if self.recovered.get().is_some()

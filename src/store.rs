@@ -756,6 +756,15 @@ impl Store {
                 tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name,version)
             );
+            CREATE TABLE IF NOT EXISTS lambda_execution_roles (
+                account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,version TEXT NOT NULL,
+                role TEXT NOT NULL,source TEXT NOT NULL,role_id TEXT,issuer TEXT,
+                PRIMARY KEY(account,region,name,version),
+                FOREIGN KEY(account,region,name,version) REFERENCES lambda_functions(account,region,name,version) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS lambda_runtime_credentials (
+                token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,endpoint TEXT NOT NULL,source TEXT NOT NULL,request TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS lambda_layers (
                 account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
                 version INTEGER NOT NULL, document TEXT NOT NULL, code BLOB NOT NULL,
