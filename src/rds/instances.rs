@@ -322,7 +322,7 @@ impl Databases {
         }
         Ok(())
     }
-    /// Finish accepted snapshot copies. Embedders should call this periodically.
+    /// Finish queued snapshot copies and cluster captures; embedders call this periodically.
     pub async fn copy_pending(&self, store: &Store) -> Result<(), Error> {
         snapshots::copy_pending(store, self).await
     }
@@ -725,7 +725,7 @@ pub async fn dispatch_discovered(
     }
     if matches!(
         action,
-        "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
+        "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
     ) {
         return handle(store, ctx, action, input);
     }
@@ -737,7 +737,7 @@ pub async fn dispatch_discovered(
     #[cfg(not(feature = "discovery"))]
     let prepared: Option<network::Prepared> = None;
     let result = match action {
-        "CreateDBSnapshot" | "DeleteDBSnapshot" | "CopyDBSnapshot" => {
+        "CreateDBSnapshot" | "DeleteDBSnapshot" | "CopyDBSnapshot" | "CreateDBClusterSnapshot" | "DeleteDBClusterSnapshot" | "CopyDBClusterSnapshot" => {
             snapshots::dispatch(store, databases, ctx, action, input).await
         }
         "ModifyDBParameterGroup" | "ResetDBParameterGroup" => {

@@ -92,6 +92,8 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "AvailabilityZones" => "AvailabilityZone",
                 "AssociatedRoles" => "DBClusterRole",
                 "DBSnapshots" => "DBSnapshot",
+                "DBClusterSnapshots" => "DBClusterSnapshot",
+                "DBClusterSnapshotAttributes" => "DBClusterSnapshotAttribute",
                 "DBSnapshotAttributes" => "DBSnapshotAttribute",
                 "AttributeValues" => "AttributeValue",
                 "VpcSecurityGroups" => "VpcSecurityGroupMembership",

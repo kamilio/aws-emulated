@@ -9,39 +9,66 @@ pub(super) async fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    if action == "CopyDBSnapshot" {
-        return copy(store, ctx, input);
+    let cluster = action.contains("DBClusterSnapshot");
+    let kind = if cluster {
+        "cluster-snapshot"
+    } else {
+        "snapshot"
+    };
+    let id_key = if cluster {
+        "DBClusterSnapshotIdentifier"
+    } else {
+        "DBSnapshotIdentifier"
+    };
+    let source_key = if cluster {
+        "DBClusterIdentifier"
+    } else {
+        "DBInstanceIdentifier"
+    };
+    let response = if cluster {
+        "DBClusterSnapshot"
+    } else {
+        "DBSnapshot"
+    };
+    let state_error = if cluster {
+        "InvalidDBClusterSnapshotStateFault"
+    } else {
+        "InvalidDBSnapshotState"
+    };
+    if matches!(action, "CopyDBSnapshot" | "CopyDBClusterSnapshot") {
+        return copy(store, ctx, input, cluster);
     }
     for key in input
         .as_object()
         .ok_or_else(|| invalid("Expected Query fields"))?
         .keys()
     {
-        if !matches!(key.as_str(), "Action" | "Version" | "DBSnapshotIdentifier")
-            && !(action == "CreateDBSnapshot"
-                && (key == "DBInstanceIdentifier" || key.starts_with("Tags.Tag.")))
+        if !matches!(key.as_str(), "Action" | "Version")
+            && key != id_key
+            && !(action.starts_with("Create")
+                && (key == source_key || key.starts_with("Tags.Tag.")))
         {
             return Err(Error::unsupported(&format!("{action} {key}")));
         }
     }
-    if action == "DeleteDBSnapshot" {
-        let name = snapshot_identifier(ctx, required(input, "DBSnapshotIdentifier")?)?;
-        let mut doc = load(&*store.lock()?, ctx, "snapshot", &name)?;
+    if action.starts_with("Delete") {
+        let name = snapshot_identifier(ctx, required(input, id_key)?, kind)?;
+        let mut doc = load(&*store.lock()?, ctx, kind, &name)?;
         if !matches!(
             text(&doc, "Status"),
             Some("available" | "failed" | "deleting")
         ) {
-            return Err(Error::new(
-                "InvalidDBSnapshotState",
-                "Snapshot is still being created",
-            ));
+            return Err(Error::new(state_error, "Snapshot is still being created"));
         }
-        if list(&*store.lock()?, ctx, "db")?.iter().any(|db| {
-            db["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"]
-                || db["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"]
-        }) {
+        if list(&*store.lock()?, ctx, if cluster { "cluster" } else { "db" })?
+            .iter()
+            .any(|db| {
+                db["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"]
+                    || db["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"]
+            })
+        {
             return Err(Error::new(
-                "InvalidDBSnapshotState",
+                state_error,
                 "Snapshot is required by an unfinished restore or final backup",
             ));
         }
@@ -49,32 +76,49 @@ pub(super) async fn dispatch(
         {
             let mut db = store.lock()?;
             let tx = db.transaction()?;
-            // Deleting a source terminates pending copies, including other regions.
-            // The runtime lock serializes deletion with native copy publication.
             tx.execute(
-                "UPDATE rds_resources SET document=json_set(document,'$.Status','failed') WHERE account=?1 AND kind='snapshot' AND json_extract(document,'$.Status')='copying' AND json_extract(document,'$.Local.CopySnapshotId')=?2",
-                params![ctx.account, required(&doc["Local"], "Id")?],
+                "UPDATE rds_resources SET document=json_set(document,'$.Status','failed') WHERE account=?1 AND kind=?2 AND json_extract(document,'$.Status')='copying' AND json_extract(document,'$.Local.CopySnapshotId')=?3",
+                params![ctx.account, kind, required(&doc["Local"], "Id")?],
             )?;
-            save(&tx, ctx, "snapshot", &name, &doc)?;
+            save(&tx, ctx, kind, &name, &doc)?;
             tx.commit()?;
         }
         remove(store, runtime, ctx, &doc)?;
-        return Ok(json!({"DBSnapshot":public(doc)}));
+        if cluster {
+            doc["Status"] = json!("deleted");
+        }
+        return Ok(json!({(response):public(doc)}));
     }
-    let name = name(input, "DBSnapshotIdentifier")?;
-    let source = instance_name(ctx, required(input, "DBInstanceIdentifier")?)?;
+    let name = name(input, id_key)?;
+    let source = if cluster {
+        clusters::cluster_name(ctx, required(input, source_key)?)?
+    } else {
+        instance_name(ctx, required(input, source_key)?)?
+    };
     let mut doc = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
-        absent(&tx, ctx, "snapshot", &name)?;
-        let source = load(&tx, ctx, "db", &source)?;
-        if source.get("DBClusterIdentifier").is_some() {
-            return Err(Error::new("InvalidParameterCombination", "Use a cluster snapshot for an Aurora member"));
-        }
-        if source["DBInstanceStatus"] != "available" {
+        absent(&tx, ctx, kind, &name)?;
+        let source = load(&tx, ctx, if cluster { "cluster" } else { "db" }, &source)?;
+        if !cluster && source.get("DBClusterIdentifier").is_some() {
             return Err(Error::new(
-                "InvalidDBInstanceState",
-                "Instance must be available",
+                "InvalidParameterCombination",
+                "Use a cluster snapshot for an Aurora member",
+            ));
+        }
+        if source[if cluster {
+            "Status"
+        } else {
+            "DBInstanceStatus"
+        }] != "available"
+        {
+            return Err(Error::new(
+                if cluster {
+                    "InvalidDBClusterStateFault"
+                } else {
+                    "InvalidDBInstanceState"
+                },
+                "Database must be available",
             ));
         }
         let mut tags = json!(tags(input)?);
@@ -82,16 +126,28 @@ pub(super) async fn dispatch(
             tags = source["Tags"].clone();
         }
         let doc = snapshot(ctx, &source, &name, tags);
-        save(&tx, ctx, "snapshot", &name, &doc)?;
+        save(&tx, ctx, kind, &name, &doc)?;
         tx.commit()?;
         doc
     };
-    finish(store, runtime, ctx, &mut doc).await?;
-    Ok(json!({"DBSnapshot":public(doc)}))
+    if !cluster {
+        finish(store, runtime, ctx, &mut doc).await?;
+    }
+    Ok(json!({(response):public(doc)}))
 }
 
 fn snapshot(ctx: &Context, source: &Value, name: &str, tags: Value) -> Value {
     let now = chrono::Utc::now().to_rfc3339();
+    if source.get("DBClusterArn").is_some() {
+        return json!({"DBClusterSnapshotIdentifier":name,"DBClusterSnapshotArn":arn(ctx,"cluster-snapshot",name),
+            "DBClusterIdentifier":source["DBClusterIdentifier"],"DbClusterResourceId":source["DbClusterResourceId"],
+            "Status":"creating","SnapshotType":"manual","PercentProgress":0,"StorageEncrypted":false,
+            "SnapshotCreateTime":now,"ClusterCreateTime":source["ClusterCreateTime"],"Engine":source["Engine"],
+            "EngineVersion":source["EngineVersion"],"EngineMode":source["EngineMode"],"MasterUsername":source["MasterUsername"],
+            "Port":source["Port"],"AllocatedStorage":source["AllocatedStorage"],"AvailabilityZones":source["AvailabilityZones"],
+            "VpcId":source["Local"]["SubnetGroup"]["VpcId"],"Tags":tags,
+            "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"],"DatabaseName":source["DatabaseName"]}});
+    }
     let mut doc = json!({
         "DBSnapshotIdentifier":name,"DBSnapshotArn":arn(ctx,"snapshot",&name),
         "Status":"creating","SnapshotType":"manual","PercentProgress":0,
@@ -238,7 +294,27 @@ pub(super) async fn finish_final(
     result
 }
 
-fn copy(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+fn copy(store: &Store, ctx: &Context, input: &Value, cluster: bool) -> Result<Value, Error> {
+    let kind = if cluster {
+        "cluster-snapshot"
+    } else {
+        "snapshot"
+    };
+    let source_key = if cluster {
+        "SourceDBClusterSnapshotIdentifier"
+    } else {
+        "SourceDBSnapshotIdentifier"
+    };
+    let target_key = if cluster {
+        "TargetDBClusterSnapshotIdentifier"
+    } else {
+        "TargetDBSnapshotIdentifier"
+    };
+    let id_key = if cluster {
+        "DBClusterSnapshotIdentifier"
+    } else {
+        "DBSnapshotIdentifier"
+    };
     for key in input
         .as_object()
         .ok_or_else(|| invalid("Expected Query fields"))?
@@ -246,22 +322,18 @@ fn copy(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
     {
         if !matches!(
             key.as_str(),
-            "Action"
-                | "Version"
-                | "SourceDBSnapshotIdentifier"
-                | "TargetDBSnapshotIdentifier"
-                | "CopyTags"
-                | "PreSignedUrl"
-                | "SourceRegion"
-        ) && !key.starts_with("Tags.Tag.")
+            "Action" | "Version" | "CopyTags" | "PreSignedUrl" | "SourceRegion"
+        ) && key != source_key
+            && key != target_key
+            && !key.starts_with("Tags.Tag.")
             && !(key == "SnapshotTarget" && input[key] == "region")
             && !(key == "CopyOptionGroup" && input[key] == "false")
         {
             return Err(Error::unsupported(&format!("CopyDBSnapshot {key}")));
         }
     }
-    let name = name(input, "TargetDBSnapshotIdentifier")?;
-    let requested = required(input, "SourceDBSnapshotIdentifier")?;
+    let name = name(input, target_key)?;
+    let requested = required(input, source_key)?;
     let mut source_ctx = ctx.clone();
     if requested.starts_with("arn:") {
         let parts: Vec<_> = requested.splitn(7, ':').collect();
@@ -270,7 +342,7 @@ fn copy(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
             || parts[2] != "rds"
             || parts[3].is_empty()
             || parts[4] != ctx.account
-            || parts[5] != "snapshot"
+            || parts[5] != kind
         {
             return Err(invalid(
                 "Source snapshot ARN must belong to this account and partition",
@@ -290,7 +362,7 @@ fn copy(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
     if input.get("PreSignedUrl").is_some() && ctx.partition() == "aws-us-gov" {
         return Err(Error::unsupported("GovCloud presigned snapshot copies"));
     }
-    let source_name = snapshot_identifier(&source_ctx, requested)?;
+    let source_name = snapshot_identifier(&source_ctx, requested, kind)?;
     let inherit = match text(input, "CopyTags") {
         None | Some("false") => false,
         Some("true") => true,
@@ -299,15 +371,24 @@ fn copy(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let explicit = tags(input)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    absent(&tx, ctx, "snapshot", &name)?;
-    let mut doc = load(&tx, &source_ctx, "snapshot", &source_name)?;
+    absent(&tx, ctx, kind, &name)?;
+    let mut doc = load(&tx, &source_ctx, kind, &source_name)?;
     if doc["Status"] != "available" {
         return Err(Error::new(
-            "InvalidDBSnapshotState",
+            if cluster {
+                "InvalidDBClusterSnapshotStateFault"
+            } else {
+                "InvalidDBSnapshotState"
+            },
             "Source snapshot must be available",
         ));
     }
-    if doc["Encrypted"] == true {
+    if doc[if cluster {
+        "StorageEncrypted"
+    } else {
+        "Encrypted"
+    }] == true
+    {
         return Err(Error::unsupported("Encrypted snapshot copies"));
     }
     let mut tags = if inherit {
@@ -322,34 +403,49 @@ fn copy(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
     doc["Local"]["CopySnapshotId"] = doc["Local"]["Id"].clone();
     doc["Local"]["CopySourceName"] = json!(source_name);
     doc["Local"]["Id"] = json!(uuid::Uuid::new_v4().to_string());
-    doc["DBSnapshotIdentifier"] = json!(name);
-    doc["DBSnapshotArn"] = json!(arn(ctx, "snapshot", &name));
-    doc["SourceDBSnapshotIdentifier"] = json!(if requested.starts_with("arn:") {
+    doc[id_key] = json!(name);
+    doc[if cluster {
+        "DBClusterSnapshotArn"
+    } else {
+        "DBSnapshotArn"
+    }] = json!(arn(ctx, kind, &name));
+    doc[if cluster {
+        "SourceDBClusterSnapshotArn"
+    } else {
+        "SourceDBSnapshotIdentifier"
+    }] = json!(if cluster {
+        arn(&source_ctx, kind, &source_name)
+    } else if requested.starts_with("arn:") {
         requested.to_owned()
     } else {
         source_name
     });
-    doc["SourceRegion"] = json!(source_ctx.region);
+    if cluster {
+        doc["Local"]["CopySourceRegion"] = json!(source_ctx.region);
+    } else {
+        doc["SourceRegion"] = json!(source_ctx.region);
+    }
     doc["SnapshotCreateTime"] = json!(chrono::Utc::now().to_rfc3339());
     doc["SnapshotType"] = json!("manual");
     doc["Status"] = json!("copying");
     doc["PercentProgress"] = json!(0);
     doc["Tags"] = json!(tags);
-    save(&tx, ctx, "snapshot", &name, &doc)?;
+    save(&tx, ctx, kind, &name, &doc)?;
     tx.commit()?;
-    Ok(json!({"DBSnapshot":public(doc)}))
+    Ok(json!({(if cluster {"DBClusterSnapshot"} else {"DBSnapshot"}):public(doc)}))
 }
 
 pub(super) async fn copy_pending(store: &Store, runtime: &Databases) -> Result<(), Error> {
     let rows = {
         let db = store.lock()?;
-        let mut statement = db.prepare("SELECT account,region,name FROM rds_resources WHERE kind='snapshot' AND json_extract(document,'$.Status')='copying'")?;
+        let mut statement = db.prepare("SELECT account,region,name,kind FROM rds_resources WHERE kind IN ('snapshot','cluster-snapshot') AND (json_extract(document,'$.Status')='copying' OR (kind='cluster-snapshot' AND json_extract(document,'$.Status')='creating'))")?;
         statement
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -358,7 +454,7 @@ pub(super) async fn copy_pending(store: &Store, runtime: &Databases) -> Result<(
         return Ok(());
     }
     let _live = runtime.children.lock().await;
-    for (account, region, name) in rows {
+    for (account, region, name, kind) in rows {
         let ctx = Context {
             account,
             region,
@@ -366,15 +462,15 @@ pub(super) async fn copy_pending(store: &Store, runtime: &Databases) -> Result<(
             identity: None,
             access_key: String::new(),
         };
-        let mut doc = match load(&*store.lock()?, &ctx, "snapshot", &name) {
+        let mut doc = match load(&*store.lock()?, &ctx, &kind, &name) {
             Ok(doc) => doc,
             Err(error) if error.status == StatusCode::NOT_FOUND => continue,
             Err(error) => return Err(error),
         };
-        if doc["Status"] == "copying"
+        if matches!(text(&doc, "Status"), Some("copying" | "creating"))
             && let Err(error) = finish(store, runtime, &ctx, &mut doc).await
         {
-            tracing::warn!(%error, "PostgreSQL snapshot copy failed");
+            tracing::warn!(%error, "PostgreSQL snapshot capture or copy failed");
         }
     }
     Ok(())
@@ -386,6 +482,7 @@ async fn capture_copy(
     ctx: &Context,
     doc: &Value,
 ) -> Result<(), Error> {
+    let cluster = doc.get("DBClusterSnapshotIdentifier").is_some();
     let directory = runtime.directory(doc)?;
     let archive = directory.join("backup");
     if archive.exists() {
@@ -393,16 +490,32 @@ async fn capture_copy(
         return Ok(());
     }
     let mut source_ctx = ctx.clone();
-    source_ctx.region = required(doc, "SourceRegion")?.into();
+    source_ctx.region = required(
+        if cluster { &doc["Local"] } else { doc },
+        if cluster {
+            "CopySourceRegion"
+        } else {
+            "SourceRegion"
+        },
+    )?
+    .into();
     let source = load(
         &*store.lock()?,
         &source_ctx,
-        "snapshot",
+        if cluster {
+            "cluster-snapshot"
+        } else {
+            "snapshot"
+        },
         required(&doc["Local"], "CopySourceName")?,
     )?;
     if source["Status"] != "available" || source["Local"]["Id"] != doc["Local"]["CopySnapshotId"] {
         return Err(Error::new(
-            "InvalidDBSnapshotState",
+            if cluster {
+                "InvalidDBClusterSnapshotStateFault"
+            } else {
+                "InvalidDBSnapshotState"
+            },
             "Original copy source is not available",
         ));
     }
@@ -433,6 +546,7 @@ async fn finish(
     ctx: &Context,
     doc: &mut Value,
 ) -> Result<(), Error> {
+    let cluster = doc.get("DBClusterSnapshotIdentifier").is_some();
     let result = if doc["Local"].get("CopySnapshotId").is_some() {
         capture_copy(store, runtime, ctx, doc).await
     } else {
@@ -449,8 +563,19 @@ async fn finish(
     save(
         &*store.lock()?,
         ctx,
-        "snapshot",
-        required(doc, "DBSnapshotIdentifier")?,
+        if cluster {
+            "cluster-snapshot"
+        } else {
+            "snapshot"
+        },
+        required(
+            doc,
+            if cluster {
+                "DBClusterSnapshotIdentifier"
+            } else {
+                "DBSnapshotIdentifier"
+            },
+        )?,
         doc,
     )?;
     result
@@ -462,6 +587,7 @@ async fn capture(
     ctx: &Context,
     doc: &Value,
 ) -> Result<(), Error> {
+    let cluster = doc.get("DBClusterSnapshotIdentifier").is_some();
     let directory = runtime.directory(doc)?;
     let archive = directory.join("backup");
     if archive.exists() {
@@ -473,16 +599,35 @@ async fn capture(
     let source = load(
         &*store.lock()?,
         ctx,
-        "db",
-        required(doc, "DBInstanceIdentifier")?,
+        if cluster { "cluster" } else { "db" },
+        required(
+            doc,
+            if cluster {
+                "DBClusterIdentifier"
+            } else {
+                "DBInstanceIdentifier"
+            },
+        )?,
     )?;
     if source["Local"]["Id"] != doc["Local"]["SourceId"]
-        || (source["DBInstanceStatus"] != "available"
-            && !(source["DBInstanceStatus"] == "deleting"
+        || (source[if cluster {
+            "Status"
+        } else {
+            "DBInstanceStatus"
+        }] != "available"
+            && !(source[if cluster {
+                "Status"
+            } else {
+                "DBInstanceStatus"
+            }] == "deleting"
                 && source["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"]))
     {
         return Err(Error::new(
-            "InvalidDBInstanceState",
+            if cluster {
+                "InvalidDBClusterStateFault"
+            } else {
+                "InvalidDBInstanceState"
+            },
             "Original snapshot source is not available",
         ));
     }
@@ -504,7 +649,7 @@ async fn capture(
                 "--manifest-checksums=SHA256",
             ])
             .arg("--port")
-            .arg(source["Endpoint"]["Port"].to_string())
+            .arg(native_port(&source)?.to_string())
             .arg("--pgdata")
             .arg(&staging)
             .env("PGCONNECT_TIMEOUT", "2")
@@ -520,28 +665,54 @@ async fn capture(
 }
 
 fn remove(store: &Store, runtime: &Databases, ctx: &Context, doc: &Value) -> Result<(), Error> {
+    let cluster = doc.get("DBClusterSnapshotIdentifier").is_some();
     let directory = runtime.directory(doc)?;
     if directory.exists() {
         fs::remove_dir_all(directory).map_err(runtime_error)?;
     }
     store.lock()?.execute(
-        "DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='snapshot' AND name=?3",
+        "DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
         params![
             ctx.account,
             ctx.region,
-            required(doc, "DBSnapshotIdentifier")?
+            if cluster {
+                "cluster-snapshot"
+            } else {
+                "snapshot"
+            },
+            required(
+                doc,
+                if cluster {
+                    "DBClusterSnapshotIdentifier"
+                } else {
+                    "DBSnapshotIdentifier"
+                }
+            )?
         ],
     )?;
     Ok(())
 }
 
 pub(super) fn guard_source(db: &Connection, ctx: &Context, source: &Value) -> Result<(), Error> {
-    if list(db, ctx, "snapshot")?
-        .iter()
-        .any(|v| v["Status"] == "creating" && v["Local"]["SourceId"] == source["Local"]["Id"])
+    let cluster = source.get("DBClusterArn").is_some();
+    if list(
+        db,
+        ctx,
+        if cluster {
+            "cluster-snapshot"
+        } else {
+            "snapshot"
+        },
+    )?
+    .iter()
+    .any(|v| v["Status"] == "creating" && v["Local"]["SourceId"] == source["Local"]["Id"])
     {
         return Err(Error::new(
-            "InvalidDBInstanceState",
+            if cluster {
+                "InvalidDBClusterStateFault"
+            } else {
+                "InvalidDBInstanceState"
+            },
             "A snapshot is still capturing this instance",
         ));
     }
@@ -552,7 +723,7 @@ pub(super) async fn recover(store: &Store, runtime: &Databases) -> Result<(), Er
     let rows = {
         let db = store.lock()?;
         let mut statement =
-            db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='snapshot'")?;
+            db.prepare("SELECT account,region,document FROM rds_resources WHERE kind IN ('snapshot','cluster-snapshot')")?;
         statement
             .query_map([], |r| {
                 Ok((
@@ -575,9 +746,17 @@ pub(super) async fn recover(store: &Store, runtime: &Databases) -> Result<(), Er
         if doc["Status"] == "deleting" {
             remove(store, runtime, &ctx, &doc)?;
         } else if matches!(text(&doc, "Status"), Some("creating" | "copying"))
-            && !list(&*store.lock()?, &ctx, "db")?
-                .iter()
-                .any(|db| db["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"])
+            && !list(
+                &*store.lock()?,
+                &ctx,
+                if doc.get("DBClusterSnapshotIdentifier").is_some() {
+                    "cluster"
+                } else {
+                    "db"
+                },
+            )?
+            .iter()
+            .any(|db| db["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"])
             && let Err(error) = finish(store, runtime, &ctx, &mut doc).await
         {
             tracing::warn!(%error, "Interrupted PostgreSQL snapshot could not be recovered");
@@ -608,7 +787,12 @@ pub(super) fn restore_source(
                 "DBSnapshotIdentifier is required",
             )
         })?;
-    let snapshot = load(db, ctx, "snapshot", &snapshot_identifier(ctx, name)?)?;
+    let snapshot = load(
+        db,
+        ctx,
+        "snapshot",
+        &snapshot_identifier(ctx, name, "snapshot")?,
+    )?;
     if snapshot["Status"] != "available" {
         return Err(Error::new(
             "InvalidDBSnapshotState",

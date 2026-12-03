@@ -5,6 +5,7 @@ pub(super) fn is_action(action: &str) -> bool {
     matches!(
         action,
         "CreateDBCluster"
+            | "RestoreDBClusterFromSnapshot"
             | "DescribeDBClusters"
             | "ModifyDBCluster"
             | "DeleteDBCluster"
@@ -59,6 +60,7 @@ fn create(
     input: &Value,
     version: &str,
     prepared: Option<&network::Prepared>,
+    snapshot: Option<&Value>,
 ) -> Result<Value, Error> {
     network::recheck(db, ctx, prepared)?;
     let name = cluster_name(ctx, required(input, "DBClusterIdentifier")?)?;
@@ -80,7 +82,11 @@ fn create(
         .ok_or_else(|| invalid("Expected Query fields"))?
     {
         let field = key.split('.').next().unwrap_or(key);
+        if snapshot.is_some() && matches!(field, "MasterUsername" | "MasterUserPassword") {
+            return Err(invalid(format!("{field} cannot be specified during snapshot restore")));
+        }
         match field {
+            "SnapshotIdentifier" if snapshot.is_some() => {}
             "Action"
             | "Version"
             | "DBClusterIdentifier"
@@ -113,7 +119,7 @@ fn create(
             _ => return Err(Error::unsupported(&format!("RDS CreateDBCluster {field}"))),
         }
     }
-    let username = required(input, "MasterUsername")?;
+    let username = required(snapshot.unwrap_or(input), "MasterUsername")?;
     if username.len() > 63
         || !username.as_bytes()[0].is_ascii_alphabetic()
         || !username
@@ -126,8 +132,15 @@ fn create(
     {
         return Err(invalid("Invalid PostgreSQL master username"));
     }
-    master_password(input)?;
-    let database = text(input, "DatabaseName").unwrap_or("postgres");
+    if snapshot.is_none() { master_password(input)?; }
+    let database = text(input, "DatabaseName")
+        .or_else(|| snapshot.and_then(|doc| text(&doc["Local"], "DatabaseName")))
+        .unwrap_or("postgres");
+    if let Some(snapshot) = snapshot {
+        if text(input, "DatabaseName").is_some_and(|name| name != text(&snapshot["Local"], "DatabaseName").unwrap_or("postgres")) {
+            return Err(Error::unsupported("Renaming the database during cluster snapshot restore"));
+        }
+    }
     if database.is_empty()
         || database.len() > 63
         || !database.as_bytes()[0].is_ascii_alphabetic()
@@ -157,8 +170,11 @@ fn create(
         "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
         "AssociatedRoles":[],"EnabledCloudwatchLogsExports":[],"PendingModifiedValues":{},"NetworkType":"IPV4","ClusterCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":parameters::defaults()}});
-    if input.get("DatabaseName").is_none() {
+    if input.get("DatabaseName").is_none() && snapshot.is_none_or(|doc| doc["Local"]["DatabaseName"].is_null()) {
         doc.as_object_mut().unwrap().remove("DatabaseName");
+    }
+    if let Some(snapshot) = snapshot {
+        doc["Local"]["RestoreSnapshotId"] = snapshot["Local"]["Id"].clone();
     }
     for (source, target) in [
         ("DeletionProtection", "DeletionProtection"),
@@ -325,6 +341,7 @@ pub(super) async fn finish(
     }
     doc["Status"] = json!("available");
     doc["Local"]["Initialized"] = json!(true);
+    doc["Local"].as_object_mut().unwrap().remove("RestoreSnapshotId");
     persist(store, ctx, doc)?;
     password(runtime, store, ctx, doc).await?;
     members::start_cluster(runtime, store, ctx, live, doc).await
@@ -476,8 +493,23 @@ pub(super) async fn dispatch(
     }
     let mut live = runtime.children.lock().await;
     let result = async {
-        if action == "CreateDBCluster" {
+        if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot") {
             let version = runtime.version().await?;
+            let snapshot = if action == "RestoreDBClusterFromSnapshot" {
+                let db = store.lock()?;
+                let name = crate::rds::snapshots::identifier(ctx, required(input, "SnapshotIdentifier")?, "cluster-snapshot")?;
+                let snapshot = load(&db, ctx, "cluster-snapshot", &name)?;
+                if snapshot["Status"] != "available" {
+                    return Err(Error::new("InvalidDBClusterSnapshotStateFault", "Snapshot must be available"));
+                }
+                if snapshot["Engine"] != required(input, "Engine")? {
+                    return Err(invalid("Engine must match the cluster snapshot"));
+                }
+                if !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.")) {
+                    return Err(Error::unsupported("Only native PostgreSQL 16 snapshots can be restored"));
+                }
+                Some(snapshot)
+            } else { None };
             #[cfg(feature = "discovery")]
             let prepared = network::prepare(store, ctx, action, input, services).await?;
             #[cfg(not(feature = "discovery"))]
@@ -488,7 +520,7 @@ pub(super) async fn dispatch(
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 #[cfg_attr(not(feature = "discovery"), allow(unused_mut))]
-                let mut doc = create(&tx, runtime, ctx, input, &version, prepared.as_ref())?;
+                let mut doc = create(&tx, runtime, ctx, input, &version, prepared.as_ref(), snapshot.as_ref())?;
                 #[cfg(feature = "discovery")]
                 if remote_role {
                     role::prepare(&tx, ctx, &mut doc)?;
@@ -502,16 +534,24 @@ pub(super) async fn dispatch(
             }
             let directory = runtime.directory(&doc)?;
             private_directory(&directory).map_err(runtime_error)?;
-            let sql = native_bootstrap(
-                required(&doc, "MasterUsername")?,
-                text(&doc, "DatabaseName").unwrap_or("postgres"),
-                master_password(input)?,
-            );
-            private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?;
+            if snapshot.is_none() {
+                let sql = native_bootstrap(
+                    required(&doc, "MasterUsername")?,
+                    text(&doc, "DatabaseName").unwrap_or("postgres"),
+                    master_password(input)?,
+                );
+                private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?;
+            }
             let admission = (|| -> Result<(), Error> {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 network::recheck(&tx, ctx, prepared.as_ref())?;
+                if let Some(previous) = snapshot.as_ref() {
+                    let current = load(&tx, ctx, "cluster-snapshot", required(previous, "DBClusterSnapshotIdentifier")?)?;
+                    if current["Status"] != "available" || current["Local"]["Id"] != previous["Local"]["Id"] {
+                        return Err(Error::new("InvalidDBClusterSnapshotStateFault", "Original restore snapshot is no longer available"));
+                    }
+                }
                 absent(&tx, ctx, "cluster", required(&doc, "DBClusterIdentifier")?)?;
                 if let Some(previous) = doc["Local"].get("SubnetGroup") {
                     let current = load(&tx, ctx, "subgrp", required(previous, "DBSubnetGroupName")?)?;
@@ -552,7 +592,9 @@ pub(super) async fn dispatch(
                 fs::remove_dir_all(directory).map_err(runtime_error)?;
                 return Err(error);
             }
-            finish(runtime, store, ctx, &mut live, &mut doc).await?;
+            if snapshot.is_none() {
+                finish(runtime, store, ctx, &mut live, &mut doc).await?;
+            }
             return Ok(json!({"DBCluster":public(doc)}));
         }
         if action != "ModifyDBCluster" {
@@ -712,6 +754,9 @@ pub(super) async fn dispatch(
             }
             return Ok(json!({"DBCluster":public(doc)}));
         }
+        if matches!(action, "DeleteDBCluster" | "StopDBCluster" | "RebootDBCluster") {
+            snapshots::guard_source(&*store.lock()?, ctx, &doc)?;
+        }
         if action == "DeleteDBCluster" {
             if doc["DeletionProtection"] == true {
                 return Err(Error::new(
@@ -755,7 +800,7 @@ pub(super) async fn dispatch(
         Ok(json!({"DBCluster":public(doc)}))
     }.await;
     #[cfg(feature = "discovery")]
-    if matches!(action, "CreateDBCluster" | "DeleteDBCluster")
+    if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "DeleteDBCluster")
         && let Err(error) = network::cleanup(store, services).await
     {
         tracing::warn!(%error,"Cluster network cleanup will retry");

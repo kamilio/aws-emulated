@@ -70,7 +70,7 @@ fn handle_checked(
             }
             json!({"GlobalClusters":[]})
         }
-        "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" => {
+        "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" => {
             snapshots::describe(&tx, ctx, action, input)?
         }
         "CreateDBSubnetGroup" | "ModifyDBSubnetGroup" => {
@@ -294,6 +294,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
         let mut error = Error::new(
             if kind == "pg" {
                 "DBParameterGroupNotFound"
+            } else if kind == "cluster-snapshot" {
+                "DBClusterSnapshotNotFoundFault"
             } else if kind == "snapshot" {
                 "DBSnapshotNotFound"
             } else if kind == "cluster" {
@@ -324,6 +326,8 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
         Ok(_) => Err(Error::new(
             if kind == "pg" {
                 "DBParameterGroupAlreadyExists"
+            } else if kind == "cluster-snapshot" {
+                "DBClusterSnapshotAlreadyExistsFault"
             } else if kind == "snapshot" {
                 "DBSnapshotAlreadyExists"
             } else if kind == "cluster" {
@@ -388,7 +392,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "pg" | "subgrp" | "db" | "cluster" | "snapshot") || name.is_empty() {
+    if !matches!(kind, "pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
