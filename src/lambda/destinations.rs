@@ -122,6 +122,7 @@ pub(super) fn deliver(
                 &ctx,
                 &json!({"Entries":[{"EventBusName":arn,"Source":"lambda","DetailType":format!("Lambda Function Invocation Result - {kind}"),"Detail":body,"Resources":[record["requestContext"]["functionArn"],arn]}]}),
                 chain_depth,
+                false,
             )?;
             if response["FailedEntryCount"] != 0 {
                 return Err(Error::new(

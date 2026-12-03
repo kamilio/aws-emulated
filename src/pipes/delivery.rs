@@ -105,7 +105,8 @@ impl Client<'_> {
                 error.status = status;
                 return Err(error);
             }
-            if target == "AWSEvents.PutEvents" && body["FailedEntryCount"].as_u64().unwrap_or(0) > 0
+            if target == "AwsEmulatedEvents.PutPipeEvents"
+                && body["FailedEntryCount"].as_u64().unwrap_or(0) > 0
             {
                 let mut error = Error::new("TargetInvocationFailed", body["Entries"].to_string());
                 error.status = status;
@@ -344,14 +345,14 @@ impl Client<'_> {
                     ("Kinesis_20131202.PutRecord",json!({"StreamARN":arn,"PartitionKey":key,"Data":STANDARD.encode(&payload)}))
                 }
                 "events"=>{
-                    let mut entry=json!({"EventBusName":arn,"Detail":payload,"Source":"aws.pipes","DetailType":"PipeEvent"});
+                    let mut entry=json!({"EventBusName":arn,"Detail":payload,"Source":"aws.pipes","DetailType":"PipeForwarded"});
                     for key in ["Source","DetailType"] {
                         if let Some(v)=params["EventBridgeEventBusParameters"].get(key) { entry[key]=transform::dynamic(v,event)?; }
                     }
                     for key in ["Resources","Time"] {
                         if let Some(v)=params["EventBridgeEventBusParameters"].get(key) { entry[key]=v.clone(); }
                     }
-                    ("AWSEvents.PutEvents",json!({"Entries":[entry]}))
+                    ("AwsEmulatedEvents.PutPipeEvents",json!({"Entries":[entry]}))
                 }
                 _=>return Err(invalid("Unsupported target")),
             })

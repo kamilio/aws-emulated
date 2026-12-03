@@ -359,7 +359,7 @@ fn send(
         }
         #[cfg(feature = "eventbridge")]
         "events" => {
-            let response = crate::eventbridge::put_events(_db, ctx, _request, 0)?;
+            let response = crate::eventbridge::put_events(_db, ctx, _request, 0, false)?;
             if response["FailedEntryCount"].as_u64().unwrap_or(0) > 0 {
                 return Err(Error::new(
                     required(&response["Entries"][0], "ErrorCode")?,

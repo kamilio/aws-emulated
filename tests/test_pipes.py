@@ -433,3 +433,42 @@ def test_failed_receive_checkpoint_does_not_deliver_or_discard(services):
     sqs.change_message_visibility(QueueUrl=src_url, ReceiptHandle=receipt, VisibilityTimeout=0)
     services('pipes')
     assert receive(sqs, dst_url)[0]['Body'] == 'receipt-survives'
+
+
+@pytest.mark.parametrize('combined',[False,True])
+def test_eventbridge_default_source_delivery_and_public_reserved_source_rejection(services,emulator,combined):
+    if combined:
+        binary=os.environ.get('AWS_MOCK_PIPES_EVENTS_BINARY')
+        if not binary:pytest.skip('Set AWS_MOCK_PIPES_EVENTS_BINARY')
+        _,endpoint,_=emulator(executable=binary)
+        api=client(endpoint);sqs=client(endpoint,'sqs');events=client(endpoint,'events')
+    else:
+        _,endpoint,_=services('pipes');api=client(endpoint)
+        _,endpoint,_=services('sqs');sqs=client(endpoint,'sqs')
+        _,endpoint,_=services('events');events=client(endpoint,'events')
+    source,source_arn=queue(sqs,'source');target,target_arn=queue(sqs,'target')
+    bus=events.create_event_bus(Name='pipe-events')['EventBusArn']
+    events.put_rule(Name='forward',EventBusName=bus,EventPattern=json.dumps({'source':['aws.pipes','local.application','aws.ec2']}))
+    events.put_targets(Rule='forward',EventBusName=bus,Targets=[{'Id':'queue','Arn':target_arn}])
+    for reserved in ['aws.pipes','aws.ec2']:
+        response=events.put_events(Entries=[{'EventBusName':bus,'Source':reserved,'DetailType':'public','Detail':'{}'}])
+        assert response['FailedEntryCount']==1
+        assert response['Entries'][0]['ErrorCode']=='NotAuthorizedForSourceException'
+    create(api,source_arn,bus,TargetParameters={'InputTemplate':'<$.body>'})
+    sqs.send_message(QueueUrl=source,MessageBody='{"value":"default source"}')
+    event=json.loads(receive(sqs,target)[0]['Body'])
+    assert event['source']=='aws.pipes' and event['detail-type']=='PipeForwarded'
+    assert event['detail']=={'value':'default source'}
+    assert event['account']=='000000000000' and event['region']=='us-east-1'
+    api.update_pipe(Name='pipe',RoleArn=ROLE,TargetParameters={'InputTemplate':'<$.body>',
+        'EventBridgeEventBusParameters':{'Source':'local.application','DetailType':'CustomDetail'}})
+    sqs.send_message(QueueUrl=source,MessageBody='{"value":"custom source"}')
+    event=json.loads(receive(sqs,target)[0]['Body'])
+    assert event['source']=='local.application' and event['detail-type']=='CustomDetail'
+    assert event['detail']=={'value':'custom source'}
+    api.update_pipe(Name='pipe',RoleArn=ROLE,TargetParameters={'InputTemplate':'<$.body>',
+        'EventBridgeEventBusParameters':{'Source':'aws.ec2'}})
+    sqs.send_message(QueueUrl=source,MessageBody='{"value":"invalid source"}')
+    until(lambda:api.describe_pipe(Name='pipe').get('StateReason'))
+    api.stop_pipe(Name='pipe')
+    assert not sqs.receive_message(QueueUrl=target,WaitTimeSeconds=1).get('Messages')

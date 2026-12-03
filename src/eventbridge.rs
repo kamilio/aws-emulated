@@ -76,6 +76,17 @@ pub fn put_stepfunctions_event(store: &Store, ctx: &Context, event: &Value) -> R
     Ok(json!({}))
 }
 
+/// Accept Pipes events without allowing other reserved sources through public PutEvents.
+#[doc(hidden)]
+pub fn put_pipe_events(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    default_bus(&tx, ctx)?;
+    let result = put_events(&tx, ctx, input, 0, true)?;
+    tx.commit()?;
+    Ok(result)
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("ValidationException", message)
 }
@@ -479,7 +490,7 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
         "PutTargets" | "RemoveTargets" | "ListTargetsByRule" => {
             targets::handle(db, ctx, action, input)
         }
-        "PutEvents" => put_events(db, ctx, input, 0),
+        "PutEvents" => put_events(db, ctx, input, 0, false),
         "TestEventPattern" => {
             let pattern = pattern::parse(required(input, "EventPattern")?)?;
             let event: Value = serde_json::from_str(required(input, "Event")?)
@@ -639,6 +650,7 @@ pub(crate) fn put_events(
     ctx: &Context,
     input: &Value,
     chain_depth: u32,
+    from_pipes: bool,
 ) -> Result<Value, Error> {
     if input.get("EndpointId").is_some() {
         return Err(Error::unsupported("EventBridge global endpoints"));
@@ -670,7 +682,7 @@ pub(crate) fn put_events(
         let prepared = (|| {
             let source = required(entry, "Source")
                 .map_err(|_| Error::new("InvalidArgument", "Source is required"))?;
-            if source.starts_with("aws.") {
+            if source.starts_with("aws.") && !(from_pipes && source == "aws.pipes") {
                 return Err(Error::new(
                     "NotAuthorizedForSourceException",
                     "Custom events cannot use AWS service sources",

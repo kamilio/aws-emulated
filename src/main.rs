@@ -1992,6 +1992,8 @@ async fn dispatch(
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutS3Event" => aws_mock::eventbridge::put_s3_event(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
+        "AwsEmulatedEvents" if request.action == "PutPipeEvents" => aws_mock::eventbridge::put_pipe_events(&app.store, &context, &request.input),
+        #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutStepFunctionsEvent" => aws_mock::eventbridge::put_stepfunctions_event(&app.store, &context, &request.input),
         #[cfg(feature = "acm")]
         "AwsEmulatedAcm" => aws_mock::acm::service_load_balancer(&app.store, &context, &request.action, &request.input),
