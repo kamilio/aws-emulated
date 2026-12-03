@@ -1,0 +1,476 @@
+use super::*;
+use std::collections::BTreeSet;
+
+pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<(Value, String), Error> {
+    let row: Option<(String, String)> = db.query_row("SELECT document,etag FROM cloudfront_distributions WHERE partition=?1 AND account=?2 AND id=?3", params![ctx.partition(), ctx.account, id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let (document, version) = row.ok_or_else(|| {
+        error(
+            "NoSuchDistribution",
+            "The specified distribution does not exist",
+            StatusCode::NOT_FOUND,
+        )
+    })?;
+    Ok((serde_json::from_str(&document)?, version))
+}
+fn save(db: &Connection, ctx: &Context, doc: &Value, version: &str) -> Result<(), Error> {
+    db.execute("UPDATE cloudfront_distributions SET document=?1,etag=?2 WHERE partition=?3 AND account=?4 AND id=?5", params![doc.to_string(), version, ctx.partition(), ctx.account, text(doc,"Id")])?;
+    Ok(())
+}
+fn all(db: &Connection, ctx: &Context) -> Result<Vec<Value>, Error> {
+    let mut statement = db.prepare("SELECT document FROM cloudfront_distributions WHERE partition=?1 AND account=?2 ORDER BY id")?;
+    statement
+        .query_map(params![ctx.partition(), ctx.account], |r| {
+            r.get::<_, String>(0)
+        })?
+        .map(|r| Ok(serde_json::from_str(&r?)?))
+        .collect()
+}
+fn check_match(headers: &HeaderMap, version: &str) -> Result<(), Error> {
+    if headers.get("if-match").and_then(|h| h.to_str().ok()) != Some(version) {
+        return Err(Error::new(
+            "InvalidIfMatchVersion",
+            "The If-Match version is missing or not valid for the resource",
+        ));
+    }
+    Ok(())
+}
+fn quantity(v: &Value) -> Result<(), Error> {
+    if let Some(map) = v.as_object() {
+        if let Some(q) = map.get("Quantity") {
+            if number(q) != Some(items(v).len() as u64) {
+                return Err(Error::new(
+                    "InconsistentQuantities",
+                    "Quantity does not match Items",
+                ));
+            }
+        }
+        for value in map.values() {
+            quantity(value)?;
+        }
+    } else if let Some(rows) = v.as_array() {
+        for row in rows {
+            quantity(row)?;
+        }
+    }
+    Ok(())
+}
+fn defaults(v: &mut Value, values: Value) {
+    for (k, value) in values.as_object().expect("defaults object") {
+        if v.get(k).is_none() {
+            v[k] = value.clone();
+        }
+    }
+}
+fn normalize(
+    db: &Connection,
+    ctx: &Context,
+    id: Option<&str>,
+    config: &mut Value,
+) -> Result<(), Error> {
+    required(config, "CallerReference")?;
+    if !config["Comment"].is_string() {
+        return Err(invalid("Comment is required"));
+    }
+    boolean(&config["Enabled"])?;
+    quantity(config)?;
+    let origins = items(&config["Origins"]);
+    if origins.is_empty() {
+        return Err(invalid("At least one origin is required"));
+    }
+    let mut ids = BTreeSet::new();
+    for origin in origins {
+        if !ids.insert(required(origin, "Id")?) {
+            return Err(invalid("Duplicate origin Id"));
+        }
+        let domain = required(origin, "DomainName")?;
+        if domain.contains(['/', ' ', '\r', '\n']) {
+            return Err(invalid("Invalid origin domain name"));
+        }
+        if !text(origin, "OriginPath").is_empty() && !text(origin, "OriginPath").starts_with('/') {
+            return Err(invalid("OriginPath must begin with /"));
+        }
+        if origin.get("CustomOriginConfig").is_some() == origin.get("S3OriginConfig").is_some() {
+            return Err(invalid(
+                "Each origin requires exactly one origin configuration",
+            ));
+        }
+        if let Some(custom) = origin.get("CustomOriginConfig") {
+            if !matches!(
+                text(custom, "OriginProtocolPolicy"),
+                "http-only" | "https-only" | "match-viewer"
+            ) {
+                return Err(invalid("Invalid OriginProtocolPolicy"));
+            }
+            for port in ["HTTPPort", "HTTPSPort"] {
+                if !number(&custom[port]).is_some_and(|n| n > 0 && n <= 65535) {
+                    return Err(invalid(format!("Invalid {port}")));
+                }
+            }
+        }
+    }
+    for group in items(&config["OriginGroups"]) {
+        if !ids.insert(required(group, "Id")?) {
+            return Err(invalid("Duplicate origin group Id"));
+        }
+    }
+    for behavior in
+        std::iter::once(&config["DefaultCacheBehavior"]).chain(items(&config["CacheBehaviors"]))
+    {
+        if !ids.contains(required(behavior, "TargetOriginId")?) {
+            return Err(error(
+                "NoSuchOrigin",
+                "The target origin does not exist",
+                StatusCode::NOT_FOUND,
+            ));
+        }
+        if !matches!(
+            text(behavior, "ViewerProtocolPolicy"),
+            "allow-all" | "https-only" | "redirect-to-https"
+        ) {
+            return Err(invalid("Invalid ViewerProtocolPolicy"));
+        }
+        let methods = items(&behavior["AllowedMethods"]);
+        if !methods.is_empty() {
+            let methods: BTreeSet<_> = methods.iter().filter_map(Value::as_str).collect();
+            if ![
+                vec!["GET", "HEAD"],
+                vec!["GET", "HEAD", "OPTIONS"],
+                vec!["GET", "HEAD", "OPTIONS", "PUT", "PATCH", "POST", "DELETE"],
+            ]
+            .iter()
+            .any(|v| v.iter().copied().collect::<BTreeSet<_>>() == methods)
+            {
+                return Err(invalid("Invalid AllowedMethods"));
+            }
+        }
+    }
+    let aliases: Vec<_> = items(&config["Aliases"])
+        .iter()
+        .map(|v| v.as_str().unwrap_or_default().to_ascii_lowercase())
+        .collect();
+    if aliases
+        .iter()
+        .any(|s| s.is_empty() || s.contains(['/', ':', ' ']))
+        || aliases.iter().collect::<BTreeSet<_>>().len() != aliases.len()
+    {
+        return Err(invalid("Invalid or duplicate aliases"));
+    }
+    for other in all(db, ctx)? {
+        if Some(text(&other, "Id")) == id {
+            continue;
+        }
+        if items(&other["DistributionConfig"]["Aliases"])
+            .iter()
+            .any(|a| aliases.contains(&a.as_str().unwrap_or_default().to_ascii_lowercase()))
+        {
+            return Err(error(
+                "CNAMEAlreadyExists",
+                "An alias is already associated with another distribution",
+                StatusCode::CONFLICT,
+            ));
+        }
+    }
+    defaults(
+        config,
+        json!({"Aliases":{"Quantity":0},"DefaultRootObject":"","CacheBehaviors":{"Quantity":0},"CustomErrorResponses":{"Quantity":0},"PriceClass":"PriceClass_All","ViewerCertificate":{"CloudFrontDefaultCertificate":true,"MinimumProtocolVersion":"TLSv1"},"Restrictions":{"GeoRestriction":{"RestrictionType":"none","Quantity":0}},"WebACLId":"","HttpVersion":"http2","IsIPV6Enabled":true,"Staging":false,"Logging":{"Enabled":false,"IncludeCookies":false,"Bucket":"","Prefix":""}}),
+    );
+    Ok(())
+}
+fn tags(v: &Value) -> Result<Value, Error> {
+    let mut result = serde_json::Map::new();
+    for tag in items(v) {
+        let key = required(tag, "Key")?;
+        if key.chars().count() > 128
+            || key.to_ascii_lowercase().starts_with("aws:")
+            || text(tag, "Value").chars().count() > 256
+        {
+            return Err(Error::new("InvalidTagging", "Invalid tag"));
+        }
+        if result
+            .insert(key.into(), json!(text(tag, "Value")))
+            .is_some()
+        {
+            return Err(Error::new("InvalidTagging", "Duplicate tag key"));
+        }
+    }
+    if result.len() > 50 {
+        return Err(Error::new("InvalidTagging", "At most 50 tags are allowed"));
+    }
+    Ok(Value::Object(result))
+}
+fn page(rows: Vec<Value>, query: &Value) -> Result<Value, Error> {
+    let max = query
+        .get("MaxItems")
+        .map(number)
+        .unwrap_or(Some(100))
+        .filter(|n| *n > 0 && *n <= 1000)
+        .ok_or_else(|| invalid("MaxItems must be between 1 and 1000"))? as usize;
+    let marker = text(query, "Marker");
+    let start = if marker.is_empty() {
+        0
+    } else {
+        rows.iter()
+            .position(|r| text(r, "Id") == marker)
+            .ok_or_else(|| invalid("Invalid marker"))?
+            + 1
+    };
+    let end = (start + max).min(rows.len());
+    let mut out =
+        json!({"Marker":marker,"MaxItems":max,"IsTruncated":end<rows.len(),"Quantity":end-start});
+    if end > start {
+        out["Items"] = json!(rows[start..end]);
+    }
+    if end < rows.len() {
+        out["NextMarker"] = rows[end - 1]["Id"].clone();
+    }
+    Ok(out)
+}
+fn summary(doc: Value) -> Value {
+    let mut row = doc["DistributionConfig"].clone();
+    row.as_object_mut().unwrap().remove("CallerReference");
+    for k in ["Id", "ARN", "Status", "LastModifiedTime", "DomainName"] {
+        row[k] = doc[k].clone();
+    }
+    row
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch(
+    db: &Connection,
+    ctx: &Context,
+    method: &Method,
+    path: &str,
+    query: &Value,
+    headers: &HeaderMap,
+    root: &str,
+    input: Value,
+) -> Result<Output, Error> {
+    let path = path
+        .strip_prefix("/2020-05-31/")
+        .ok_or_else(|| Error::unsupported(path))?;
+    let segments: Vec<_> = path.split('/').collect();
+    match (method.as_str(), segments.as_slice()) {
+        ("POST", ["distribution"]) => {
+            let tagged = query.get("WithTags").is_some();
+            if root
+                != if tagged {
+                    "DistributionConfigWithTags"
+                } else {
+                    "DistributionConfig"
+                }
+            {
+                return Err(invalid("Expected distribution configuration"));
+            }
+            let mut config = if tagged {
+                input["DistributionConfig"].clone()
+            } else {
+                input.clone()
+            };
+            normalize(db, ctx, None, &mut config)?;
+            let initial_tags = tags(&input["Tags"])?;
+            let reference = required(&config, "CallerReference")?;
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM cloudfront_distributions WHERE partition=?1 AND account=?2 AND reference=?3)",params![ctx.partition(),ctx.account,reference],|r|r.get::<_,bool>(0))? { return Err(error("DistributionAlreadyExists","CallerReference has already been used",StatusCode::CONFLICT)); }
+            let id = identifier("E");
+            let version = etag();
+            let domain = if ctx.partition() == "aws-cn" {
+                "cloudfront.cn"
+            } else {
+                "cloudfront.net"
+            };
+            let doc = json!({"Id":id,"ARN":format!("arn:{}:cloudfront::{}:distribution/{id}",ctx.partition(),ctx.account),"Status":"Deployed","LastModifiedTime":now(),"InProgressInvalidationBatches":0,"DomainName":format!("{}.{domain}",id.to_ascii_lowercase()),"ActiveTrustedSigners":{"Enabled":false,"Quantity":0},"ActiveTrustedKeyGroups":{"Enabled":false,"Quantity":0},"DistributionConfig":config});
+            db.execute("INSERT INTO cloudfront_distributions(partition,account,id,reference,document,etag,tags) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.partition(),ctx.account,id,reference,doc.to_string(),version,initial_tags.to_string()])?;
+            Ok(Output::new("Distribution", doc)
+                .version(version)
+                .created(format!("/2020-05-31/distribution/{id}")))
+        }
+        ("GET", ["distribution"]) => Ok(Output::new(
+            "DistributionList",
+            page(all(db, ctx)?.into_iter().map(summary).collect(), query)?,
+        )),
+        ("GET", ["distribution", id]) => {
+            let (doc, version) = load(db, ctx, id)?;
+            Ok(Output::new("Distribution", doc).version(version))
+        }
+        ("GET", ["distribution", id, "config"]) => {
+            let (doc, version) = load(db, ctx, id)?;
+            Ok(
+                Output::new("DistributionConfig", doc["DistributionConfig"].clone())
+                    .version(version),
+            )
+        }
+        ("PUT", ["distribution", id, "config"]) => {
+            let (mut doc, version) = load(db, ctx, id)?;
+            check_match(headers, &version)?;
+            if root != "DistributionConfig" {
+                return Err(invalid("Expected DistributionConfig"));
+            }
+            let mut config = input;
+            if config["CallerReference"] != doc["DistributionConfig"]["CallerReference"] {
+                return Err(invalid("CallerReference cannot be changed"));
+            }
+            normalize(db, ctx, Some(id), &mut config)?;
+            doc["DistributionConfig"] = config;
+            doc["LastModifiedTime"] = json!(now());
+            let version = etag();
+            save(db, ctx, &doc, &version)?;
+            Ok(Output::new("Distribution", doc).version(version))
+        }
+        ("DELETE", ["distribution", id]) => {
+            let (doc, version) = load(db, ctx, id)?;
+            check_match(headers, &version)?;
+            if boolean(&doc["DistributionConfig"]["Enabled"])? {
+                return Err(error(
+                    "DistributionNotDisabled",
+                    "Disable the distribution before deleting it",
+                    StatusCode::CONFLICT,
+                ));
+            }
+            db.execute("DELETE FROM cloudfront_invalidations WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
+            db.execute(
+                "DELETE FROM cloudfront_distributions WHERE partition=?1 AND account=?2 AND id=?3",
+                params![ctx.partition(), ctx.account, id],
+            )?;
+            Ok(Output::empty(StatusCode::NO_CONTENT))
+        }
+        (_, ["tagging"]) => {
+            let arn = required(query, "Resource")?;
+            let prefix = format!(
+                "arn:{}:cloudfront::{}:distribution/",
+                ctx.partition(),
+                ctx.account
+            );
+            let id = arn.strip_prefix(&prefix).ok_or_else(|| {
+                error(
+                    "NoSuchResource",
+                    "Resource does not exist",
+                    StatusCode::NOT_FOUND,
+                )
+            })?;
+            load(db, ctx, id).map_err(|_| {
+                error(
+                    "NoSuchResource",
+                    "Resource does not exist",
+                    StatusCode::NOT_FOUND,
+                )
+            })?;
+            let mut stored:Value=serde_json::from_str(&db.query_row("SELECT tags FROM cloudfront_distributions WHERE partition=?1 AND account=?2 AND id=?3",params![ctx.partition(),ctx.account,id],|r|r.get::<_,String>(0))?)?;
+            if method == Method::GET {
+                return Ok(Output::new(
+                    "Tags",
+                    json!({"Items":stored.as_object().unwrap().iter().map(|(k,v)|json!({"Key":k,"Value":v})).collect::<Vec<_>>()}),
+                ));
+            }
+            if method != Method::POST {
+                return Err(Error::unsupported(path));
+            }
+            if query.get("Operation").and_then(Value::as_str) == Some("Tag") && root == "Tags" {
+                stored
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(tags(&input)?.as_object().unwrap().clone());
+                if stored.as_object().unwrap().len() > 50 {
+                    return Err(Error::new("InvalidTagging", "At most 50 tags are allowed"));
+                }
+            } else if query.get("Operation").and_then(Value::as_str) == Some("Untag")
+                && root == "TagKeys"
+            {
+                for key in items(&input) {
+                    stored
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(key.as_str().ok_or_else(|| invalid("Invalid tag key"))?);
+                }
+            } else {
+                return Err(invalid("Invalid tagging operation"));
+            }
+            db.execute("UPDATE cloudfront_distributions SET tags=?1 WHERE partition=?2 AND account=?3 AND id=?4",params![stored.to_string(),ctx.partition(),ctx.account,id])?;
+            Ok(Output::empty(StatusCode::NO_CONTENT))
+        }
+        (_, ["distribution", id, "invalidation", ..]) => {
+            invalidations(db, ctx, method, id, &segments[3..], query, root, input)
+        }
+        _ => Err(Error::unsupported(path)),
+    }
+}
+fn invalidations(
+    db: &Connection,
+    ctx: &Context,
+    method: &Method,
+    id: &str,
+    tail: &[&str],
+    query: &Value,
+    root: &str,
+    input: Value,
+) -> Result<Output, Error> {
+    load(db, ctx, id)?;
+    let mut stmt=db.prepare("SELECT document FROM cloudfront_invalidations WHERE partition=?1 AND account=?2 AND distribution=?3 ORDER BY id")?;
+    let rows = stmt
+        .query_map(params![ctx.partition(), ctx.account, id], |r| {
+            r.get::<_, String>(0)
+        })?
+        .map(|r| Ok(serde_json::from_str(&r?)?))
+        .collect::<Result<Vec<Value>, Error>>()?;
+    match (method.as_str(), tail) {
+        ("POST", []) => {
+            if root != "InvalidationBatch" {
+                return Err(invalid("Expected InvalidationBatch"));
+            }
+            let reference = required(&input, "CallerReference")?;
+            quantity(&input)?;
+            let paths = items(&input["Paths"]);
+            if paths.is_empty()
+                || paths
+                    .iter()
+                    .any(|p| !p.as_str().is_some_and(|s| s.starts_with('/')))
+            {
+                return Err(invalid("Invalidation paths must begin with /"));
+            }
+            if let Some(existing) = rows
+                .into_iter()
+                .find(|v| text(&v["InvalidationBatch"], "CallerReference") == reference)
+            {
+                if existing["InvalidationBatch"] != input {
+                    return Err(Error::new(
+                        "InvalidationBatchAlreadyExists",
+                        "CallerReference identifies a different invalidation batch",
+                    ));
+                }
+                let location = format!(
+                    "/2020-05-31/distribution/{id}/invalidation/{}",
+                    text(&existing, "Id")
+                );
+                return Ok(Output::new("Invalidation", existing).created(location));
+            }
+            let inv = identifier("I");
+            let doc =
+                json!({"Id":inv,"Status":"Completed","CreateTime":now(),"InvalidationBatch":input});
+            db.execute("INSERT INTO cloudfront_invalidations(partition,account,distribution,id,document) VALUES(?1,?2,?3,?4,?5)",params![ctx.partition(),ctx.account,id,inv,doc.to_string()])?;
+            Ok(Output::new("Invalidation", doc)
+                .created(format!("/2020-05-31/distribution/{id}/invalidation/{inv}")))
+        }
+        ("GET", []) => Ok(Output::new(
+            "InvalidationList",
+            page(
+                rows.into_iter()
+                    .map(|mut v| {
+                        v.as_object_mut().unwrap().remove("InvalidationBatch");
+                        v
+                    })
+                    .collect(),
+                query,
+            )?,
+        )),
+        ("GET", [inv]) => Ok(Output::new(
+            "Invalidation",
+            rows.into_iter()
+                .find(|v| text(v, "Id") == *inv)
+                .ok_or_else(|| {
+                    error(
+                        "NoSuchInvalidation",
+                        "Invalidation does not exist",
+                        StatusCode::NOT_FOUND,
+                    )
+                })?,
+        )),
+        _ => Err(Error::unsupported("invalidation")),
+    }
+}

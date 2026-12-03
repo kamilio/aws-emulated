@@ -1532,6 +1532,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("elasticache", cfg!(feature = "elasticache")),
         ("kms", cfg!(feature = "kms")),
         ("acm", cfg!(feature = "acm")),
+        ("cloudfront", cfg!(feature = "cloudfront")),
         ("route53", cfg!(feature = "route53")),
         ("servicediscovery", cfg!(feature = "servicediscovery")),
         ("iam", cfg!(feature = "iam")),
@@ -1811,6 +1812,10 @@ async fn dispatch(
         return aws_mock::servicediscovery::http_discovered(
             &app.store, &context, &method, &uri, &headers, body, app.services.as_ref(),
         ).await;
+    }
+    #[cfg(feature = "cloudfront")]
+    if aws_mock::cloudfront::is_request(&uri, &headers) {
+        return aws_mock::cloudfront::handle(&app.store, &context, &method, &uri, &headers, body);
     }
     #[cfg(feature = "route53")]
     if aws_mock::route53::is_request(&uri, &headers) {
@@ -2197,6 +2202,10 @@ fn credential_error(
     #[cfg(feature = "kinesis")]
     if aws_mock::kinesis::cbor::requested(headers) {
         return aws_mock::kinesis::cbor::respond("", Err(error));
+    }
+    #[cfg(feature = "cloudfront")]
+    if aws_mock::cloudfront::is_request(uri, headers) {
+        return aws_mock::cloudfront::respond(Err(error));
     }
     #[cfg(feature = "route53")]
     if aws_mock::route53::is_request(uri, headers) {

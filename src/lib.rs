@@ -208,3 +208,6 @@ pub mod eks;
     all(feature = "lambda", any(feature = "ecr", feature = "discovery"))
 ))]
 mod container_image;
+
+#[cfg(feature = "cloudfront")]
+pub mod cloudfront;
