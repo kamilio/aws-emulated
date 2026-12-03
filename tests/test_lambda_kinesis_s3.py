@@ -16,6 +16,7 @@ from test_lambda_sqs import runtime, receive
 from test_s3_notifications import configuration, records as notifications
 from test_sns import client as service, queue
 from test_kinesis import create as stream
+from test_service_discovery import publish
 
 
 def bucket(endpoint,name,**options):
@@ -64,8 +65,11 @@ def test_lambda_kinesis_s3_retains_original_event_as_escaped_json(emulator,name,
     settled(database,mapping['UUID'],ids[-1]);api.delete_event_source_mapping(UUID=mapping['UUID'])
 
 
-def test_lambda_kinesis_s3_encryption_versioning_and_notification_commit_atomically(emulator,name,runtime):
-    process,endpoint,database=emulator();api,kinesis,sqs,source,audit=setup_poison(endpoint,name)
+@pytest.mark.parametrize('discovery',[False,True])
+def test_lambda_kinesis_s3_encryption_versioning_and_notification_commit_atomically(emulator,name,runtime,tmp_path,discovery):
+    process,endpoint,database=emulator(*(['--service-endpoints',str(tmp_path/'endpoints.json')] if discovery else []))
+    if discovery:publish(tmp_path,{'sqs':endpoint,'kms':'http://127.0.0.1:1'})
+    api,kinesis,sqs,source,audit=setup_poison(endpoint,name)
     s3,arn=bucket(endpoint,name);kms=service(endpoint,'kms');key=kms.create_key()['KeyMetadata']['Arn']
     s3.put_bucket_encryption(Bucket=name,ServerSideEncryptionConfiguration={'Rules':[{'ApplyServerSideEncryptionByDefault':{'SSEAlgorithm':'aws:kms','KMSMasterKeyID':key}}]})
     s3.put_bucket_versioning(Bucket=name,VersioningConfiguration={'Status':'Enabled'})

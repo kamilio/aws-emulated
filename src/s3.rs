@@ -2,7 +2,7 @@ mod chunked;
 mod control;
 mod cors;
 mod encryption;
-#[cfg(all(feature = "firehose", feature = "discovery"))]
+#[cfg(all(any(feature = "firehose", feature = "lambda"), feature = "discovery"))]
 pub(crate) use encryption::Prepared as PreparedEncryption;
 mod lifecycle;
 pub use lifecycle::expire;
@@ -715,8 +715,12 @@ pub(crate) fn put_lambda_failure(
     bucket: &str,
     key: &str,
     body: &[u8],
+    prepared: Option<&encryption::Prepared>,
 ) -> Result<(), Error> {
     let config = destination_bucket(db, ctx, bucket)?;
+    if let Some(prepared) = prepared {
+        prepared.check(db)?;
+    }
     let mut headers = HeaderMap::new();
     headers.insert(
         "content-type",
@@ -731,7 +735,7 @@ pub(crate) fn put_lambda_failure(
         &headers,
         &config,
         body,
-        None,
+        prepared,
     )?;
     Ok(())
 }
@@ -767,7 +771,11 @@ pub(crate) fn put_delivery_object(
     Ok(())
 }
 
-#[cfg(any(feature = "firehose", feature = "msk"))]
+#[cfg(any(
+    feature = "firehose",
+    feature = "msk",
+    all(feature = "lambda", feature = "discovery")
+))]
 fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderMap, Error> {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -800,7 +808,7 @@ fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderM
     Ok(headers)
 }
 
-#[cfg(all(feature = "firehose", feature = "discovery"))]
+#[cfg(all(any(feature = "firehose", feature = "lambda"), feature = "discovery"))]
 pub(crate) async fn prepare_delivery_object(
     store: &Store,
     services: &crate::discovery::Discovery,

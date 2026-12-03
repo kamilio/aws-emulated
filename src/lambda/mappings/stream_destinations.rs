@@ -193,10 +193,23 @@ pub(super) fn finish(db: &Connection, job: &Mapping) -> Result<bool, Error> {
     let arn = required(&document, "destination")?;
     db.execute_batch("SAVEPOINT stream_destination")?;
     let result = send(db, job, arn, &document["record"], &document["key"]);
-    let mut status = required(&document, "result")?.to_owned();
+    complete(db, job, &shard, &document, result)
+}
+
+fn complete(
+    db: &Connection,
+    job: &Mapping,
+    shard: &str,
+    document: &Value,
+    result: Result<(), Error>,
+) -> Result<bool, Error> {
+    let arn = required(document, "destination")?;
+    let mut status = required(document, "result")?.to_owned();
     if let Err(error) = result {
         db.execute_batch("ROLLBACK TO stream_destination")?;
-        if error.status.is_server_error() {
+        if error.status.is_server_error()
+            || matches!(error.code.as_str(), "ServiceDisabled" | "OperationAborted")
+        {
             return Err(error);
         }
         tracing::error!(mapping=%job.id,destination=%arn,%error,"Stream failure destination delivery failed");
@@ -206,7 +219,7 @@ pub(super) fn finish(db: &Connection, job: &Mapping) -> Result<bool, Error> {
         );
     }
     db.execute_batch("RELEASE stream_destination")?;
-    advance(db, job, &shard, &document, &status)?;
+    advance(db, job, shard, document, &status)?;
     Ok(true)
 }
 fn advance(
@@ -257,6 +270,7 @@ fn send(
                 bucket,
                 key,
                 _record.to_string().as_bytes(),
+                None,
             )?;
             Ok(())
         }

@@ -110,6 +110,15 @@ pub(in crate::lambda::mappings) async fn finish(
     };
     let document: Value = serde_json::from_str(&saved)?;
     if document["remote"] != true {
+        #[cfg(feature = "s3")]
+        if let Some(services) = services {
+            if document["destination"]
+                .as_str()
+                .is_some_and(|v| v.split(':').nth(2) == Some("s3"))
+            {
+                return finish_local_s3(store, job, services, &shard, &saved, &document).await;
+            }
+        }
         return Ok(false);
     }
     let services = services.ok_or_else(|| {
@@ -193,6 +202,60 @@ pub(in crate::lambda::mappings) async fn finish(
     if current.as_deref() == Some(&saved) {
         advance(&tx, job, &shard, &document, &status)?;
     }
+    tx.commit()?;
+    Ok(true)
+}
+
+#[cfg(feature = "s3")]
+async fn finish_local_s3(
+    store: &Store,
+    job: &Mapping,
+    services: &Discovery,
+    shard: &str,
+    saved: &str,
+    document: &Value,
+) -> Result<bool, Error> {
+    let bucket = required(document, "destination")?
+        .strip_prefix(&format!("arn:{}:s3:::", job.ctx.partition()))
+        .ok_or_else(|| invalid("Invalid S3 destination"))?;
+    let key = required(document, "key")?;
+    let prepared =
+        crate::s3::prepare_delivery_object(store, services, &job.ctx, bucket, key, None, None)
+            .await;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    if !queue::current(&tx, job)? {
+        // Release the obsolete worker; the next revision owns the saved failure.
+        tx.execute(
+            "UPDATE lambda_mappings SET claimed=0 WHERE id=?1",
+            [&job.id],
+        )?;
+        tx.commit()?;
+        return Ok(true);
+    }
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT discard FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2",
+            params![job.id, shard],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if current.as_deref() != Some(saved) {
+        return Ok(true);
+    }
+    tx.execute_batch("SAVEPOINT stream_destination")?;
+    let result = prepared.and_then(|prepared| {
+        crate::s3::put_lambda_failure(
+            &tx,
+            &job.ctx,
+            bucket,
+            key,
+            document["record"].to_string().as_bytes(),
+            Some(&prepared),
+        )
+    });
+    super::complete(&tx, job, shard, document, result)?;
     tx.commit()?;
     Ok(true)
 }
