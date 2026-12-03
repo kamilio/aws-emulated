@@ -146,10 +146,12 @@ fn forbidden() -> Error {
 
 pub(super) async fn authorize(
     store: &Store,
+    ctx: &Context,
     authorizer: &Value,
     route: &Value,
     headers: &HeaderMap,
     uri: &Uri,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     let source = authorizer["identitySource"][0]
         .as_str()
@@ -196,7 +198,15 @@ pub(super) async fn authorize(
     if !audience {
         return Err(unauthorized());
     }
-    let keys = keys(store, issuer).await.map_err(|error| {
+    let keys = keys(
+        store,
+        ctx,
+        issuer,
+        #[cfg(feature = "discovery")]
+        services,
+    )
+    .await
+    .map_err(|error| {
         tracing::warn!(code=%error.code,"JWT public key retrieval failed");
         unauthorized()
     })?;
@@ -238,7 +248,71 @@ pub(super) async fn authorize(
         .collect::<serde_json::Map<_, _>>();
     Ok(json!({"claims":claims,"scopes":scopes}))
 }
-async fn keys(store: &Store, issuer: &str) -> Result<Value, Error> {
+async fn keys(
+    store: &Store,
+    ctx: &Context,
+    issuer: &str,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    #[cfg(not(feature = "discovery"))]
+    let _ = ctx;
+    if crate::cognito_catalog::native_issuer(issuer) {
+        let remote = {
+            let db = store.lock()?;
+            let bound: Option<bool> = db
+                .query_row(
+                    "SELECT remote FROM apigateway_cognito_backends WHERE issuer=?1",
+                    [issuer],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            #[cfg(feature = "discovery")]
+            let discovered = services.is_some();
+            #[cfg(not(feature = "discovery"))]
+            let discovered = false;
+            if bound.is_some() || !discovered {
+                bound
+            } else {
+                let local: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('cognito_issuers','cognito_resources'))",
+                    [], |r| r.get(0),
+                )?;
+                db.execute(
+                    "INSERT INTO apigateway_cognito_backends(issuer,remote) VALUES(?1,?2)",
+                    params![issuer, !local],
+                )?;
+                Some(!local)
+            }
+        };
+        match remote {
+            Some(true) => {
+                #[cfg(feature = "discovery")]
+                {
+                    // A JWT issuer is public and account-independent. Never fall
+                    // back to AWS or cached keys after binding a native owner.
+                    let keys = services
+                        .ok_or_else(unauthorized)?
+                        .json(
+                            ctx,
+                            "cognito-idp",
+                            "AwsEmulatedCognito.GetSigningKeys",
+                            &json!({"Issuer":issuer}),
+                        )
+                        .await?;
+                    if keys.is_null() {
+                        return Err(unauthorized());
+                    }
+                    return Ok(keys);
+                }
+                #[cfg(not(feature = "discovery"))]
+                return Err(unauthorized());
+            }
+            Some(false) => {
+                return crate::cognito_catalog::keys(store, issuer)?.ok_or_else(unauthorized);
+            }
+            None => {}
+        }
+    }
     if let Some(keys) = crate::cognito_catalog::keys(store, issuer)? {
         return Ok(keys);
     }

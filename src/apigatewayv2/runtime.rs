@@ -81,7 +81,8 @@ pub async fn invoke_discovered(
         if route["authorizationType"] == "JWT" || route["authorizationType"] == "CUSTOM" {
             let config = snapshot["authorizers"].as_array().and_then(|values| values.iter().find(|v|v["authorizerId"]==route["authorizerId"])).ok_or_else(||failure(StatusCode::INTERNAL_SERVER_ERROR,"Authorizer is unavailable"))?;
             let result = if route["authorizationType"] == "JWT" {
-                authorizers::authorize(store,config,route,headers,uri).await
+                authorizers::authorize(store,&request.ctx,config,route,headers,uri,
+                    #[cfg(feature="discovery")] services).await
             } else {
                 authorizer::authorize(store,#[cfg(feature="lambda")] runtimes,&request,config,
                     #[cfg(feature="discovery")] services).await

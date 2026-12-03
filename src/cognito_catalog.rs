@@ -75,7 +75,7 @@ pub(crate) fn keys(store: &Store, issuer_url: &str) -> Result<Option<Value>, Err
     Ok(None)
 }
 
-#[cfg(all(feature = "sts", feature = "discovery"))]
+#[cfg(any(feature = "apigatewayv2", all(feature = "sts", feature = "discovery")))]
 pub(crate) fn native_issuer(raw: &str) -> bool {
     let pool = raw.rsplit('/').next().unwrap_or("");
     pool.split_once('_')

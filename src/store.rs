@@ -504,6 +504,7 @@ impl Store {
         CREATE TABLE IF NOT EXISTS apigateway_remote_listeners(arn TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS apigateway_remote_cloudmap(arn TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS apigateway_jwks (issuer TEXT PRIMARY KEY,document TEXT NOT NULL,expires INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS apigateway_cognito_backends (issuer TEXT PRIMARY KEY,remote INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS apigateway_authorizer_generations (
             api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE,
             stage TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY(api,stage)
