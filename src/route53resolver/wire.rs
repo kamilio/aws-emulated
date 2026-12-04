@@ -27,7 +27,10 @@ pub async fn http(
                 headers
                     .get("x-amz-target")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Route53Resolver."))
+                    .and_then(|v| {
+                        v.strip_prefix("Route53Resolver.")
+                            .or_else(|| v.strip_prefix("AwsEmulatedResolver."))
+                    })
             })
             .ok_or_else(|| Error::unsupported("Resolver target"))?;
         let mut ctx = Context::from_request(headers, uri, "");
@@ -38,6 +41,12 @@ pub async fn http(
         } else {
             serde_json::from_slice(body)?
         };
+        if headers
+            .get("x-amz-target")
+            .is_some_and(|v| v.as_bytes().starts_with(b"AwsEmulatedResolver."))
+        {
+            return dns::handle(store, &ctx, action, &input).await;
+        }
         handle(store, &ctx, action, &input, services).await
     }
     .await;

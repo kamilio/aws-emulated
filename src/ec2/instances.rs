@@ -1916,13 +1916,14 @@ pub async fn seed(
             }
             let scope = (region, vpc.to_owned());
             return Ok(
-                match aws_mock::dns::resolve(
+                match aws_mock::dns::resolve_discovered(
                     &app.store,
                     &account,
                     &scope,
                     attributes["enableDnsHostnames"] == true,
                     _packet,
                     tcp,
+                    app.services.as_ref(),
                 ).await {
                     Some(reply) => {
                         ([("content-type", "application/dns-message")], reply).into_response()

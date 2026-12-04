@@ -1,5 +1,6 @@
 //! Regional Route 53 Resolver resources, DNS rules and independently owned endpoints.
 mod endpoints;
+pub mod dns;
 pub mod wire;
 use crate::{Context, Error, Store, discovery::Discovery};
 pub use endpoints::recover;

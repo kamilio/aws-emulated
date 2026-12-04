@@ -96,6 +96,7 @@ pub(crate) async fn zones(
                 .ok_or_else(|| Error::internal("Invalid discovered DNS zone name"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    names.extend(super::resolver::domains(store, services, account, vpc).await?);
     names.sort();
     names.dedup();
     Ok(names)
@@ -120,7 +121,7 @@ fn priority(zone: &Value, name: &str) -> Result<Option<(bool, usize)>, Error> {
 
 async fn query(
     store: &Store,
-    services: &Discovery,
+    services: Option<&Discovery>,
     account: &str,
     vpc: &(String, String),
     request: &Message,
@@ -129,54 +130,82 @@ async fn query(
     if depth > 16 {
         return Err(Error::internal("DNS alias loop"));
     }
-    let packet = request
-        .to_vec()
-        .map_err(|e| Error::internal(e.to_string()))?;
-    let response = services
-        .json(
-            &context(account, vpc),
-            "route53",
-            "AwsEmulatedRoute53.ResolveVpcDns",
-            &json!({"VpcId":vpc.1,"Packet":packet}),
-        )
-        .await?;
-    let remote: Vec<u8> = serde_json::from_value(response["Packet"].clone())?;
-    if remote.len() > 65535 {
-        return Err(Error::internal("Oversized discovered DNS response"));
-    }
-    let remote = Message::from_vec(&remote).map_err(|e| Error::internal(e.to_string()))?;
-    if remote.metadata.id != request.metadata.id
-        || remote.metadata.message_type != MessageType::Response
-        || remote.queries != request.queries
+    let mut reply = if let Some(reply) =
+        super::resolver::reply(store, services, account, vpc, request).await?
     {
-        return Err(Error::internal("Mismatched discovered DNS response"));
-    }
-    let name = request.queries[0].name.to_ascii().to_ascii_lowercase();
-    let remote_priority = priority(&response["Zone"], &name)?;
-    let mut reply = {
-        let db = store.lock()?;
-        let local_priority = local_zones(&db, account, vpc)?
-            .iter()
-            .map(|zone| priority(zone, &name))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .max();
-        if remote_priority.is_some() && remote_priority == local_priority {
-            return Err(Error::internal(
-                "DNS zone selection is ambiguous across service processes",
-            ));
-        }
-        if remote_priority > local_priority {
-            remote
-        } else {
-            Message::from_vec(
-                &answer_db(&db, account, Some(vpc), true, &packet, true)
-                    .ok_or_else(|| Error::internal("Missing local DNS response"))?,
+        reply
+    } else if !enabled(store, account)? {
+        Message::from_vec(
+            &super::answer(
+                store,
+                account,
+                Some(vpc),
+                true,
+                &request
+                    .to_vec()
+                    .map_err(|e| Error::internal(e.to_string()))?,
+                true,
             )
-            .map_err(|e| Error::internal(e.to_string()))?
+            .ok_or_else(|| Error::internal("Missing local DNS response"))?,
+        )
+        .map_err(|e| Error::internal(e.to_string()))?
+    } else {
+        let services = services.ok_or_else(|| Error::unsupported("Missing Route 53 discovery"))?;
+        let packet = request
+            .to_vec()
+            .map_err(|e| Error::internal(e.to_string()))?;
+        let response = services
+            .json(
+                &context(account, vpc),
+                "route53",
+                "AwsEmulatedRoute53.ResolveVpcDns",
+                &json!({"VpcId":vpc.1,"Packet":packet}),
+            )
+            .await?;
+        let remote: Vec<u8> = serde_json::from_value(response["Packet"].clone())?;
+        if remote.len() > 65535 {
+            return Err(Error::internal("Oversized discovered DNS response"));
         }
+        let remote = Message::from_vec(&remote).map_err(|e| Error::internal(e.to_string()))?;
+        if remote.metadata.id != request.metadata.id
+            || remote.metadata.message_type != MessageType::Response
+            || remote.queries != request.queries
+        {
+            return Err(Error::internal("Mismatched discovered DNS response"));
+        }
+        let name = request.queries[0].name.to_ascii().to_ascii_lowercase();
+        let remote_priority = priority(&response["Zone"], &name)?;
+        let reply = {
+            let db = store.lock()?;
+            let local_priority = local_zones(&db, account, vpc)?
+                .iter()
+                .map(|zone| priority(zone, &name))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .max();
+            if remote_priority.is_some() && remote_priority == local_priority {
+                return Err(Error::internal(
+                    "DNS zone selection is ambiguous across service processes",
+                ));
+            }
+            if remote_priority > local_priority {
+                remote
+            } else {
+                Message::from_vec(
+                    &answer_db(&db, account, Some(vpc), true, &packet, true)
+                        .ok_or_else(|| Error::internal("Missing local DNS response"))?,
+                )
+                .map_err(|e| Error::internal(e.to_string()))?
+            }
+        };
+        reply
     };
+    if reply.metadata.response_code == ResponseCode::Refused {
+        reply = super::upstream(request)
+            .await
+            .ok_or_else(|| Error::internal("DNS upstream failed"))?;
+    }
     if !matches!(
         request.queries[0].query_type,
         RecordType::CNAME | RecordType::ANY
@@ -215,9 +244,6 @@ pub(super) async fn answer(
     packet: &[u8],
     tcp: bool,
 ) -> Option<Vec<u8>> {
-    if matches!(enabled(store, account), Ok(false)) {
-        return super::answer(store, account, Some(vpc), true, packet, tcp);
-    }
     let request = match Message::from_vec(packet) {
         Ok(request) => request,
         Err(_) => return super::answer(store, account, Some(vpc), true, packet, tcp),
@@ -236,7 +262,6 @@ pub(super) async fn answer(
         return super::answer(store, account, Some(vpc), true, packet, tcp);
     }
     let mut reply = match tokio::time::timeout(Duration::from_secs(8), async {
-        let services = services.ok_or_else(|| Error::unsupported("Missing Route 53 discovery"))?;
         query(store, services, account, vpc, &request, 0).await
     })
     .await

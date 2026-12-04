@@ -2157,6 +2157,8 @@ async fn dispatch(
         }
         "AwsEmulatedTagging" => aws_mock::tagging_catalog::handle(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "route53resolver")]
+        "AwsEmulatedResolver" => aws_mock::route53resolver::dns::handle(&app.store, &context, &request.action, &request.input).await,
+        #[cfg(feature = "route53resolver")]
         "route53resolver" => aws_mock::route53resolver::handle(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "resourcegroupstaggingapi")]
         "resourcegroupstaggingapi" => aws_mock::resourcegroupstaggingapi::handle(&app.store, &context, &request.action, &request.input, app.services.as_ref(), &headers).await,

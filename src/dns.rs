@@ -2,6 +2,8 @@
 use crate::Store;
 #[cfg(feature = "discovery")]
 pub(crate) mod discovered;
+#[cfg(feature = "discovery")]
+mod resolver;
 use hickory_proto::{
     op::{Edns, Message, MessageType, OpCode, ResponseCode},
     rr::{DNSClass, RData, RecordType},
@@ -178,19 +180,30 @@ async fn query(
     private_zones: bool,
     request: &Message,
     depth: u8,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Option<Message> {
     if depth > 16 {
         return None;
     }
-    let bytes = answer(
-        store,
-        account,
-        Some(vpc),
-        private_zones,
-        &request.to_vec().ok()?,
-        true,
-    )?;
-    let mut reply = Message::from_vec(&bytes).ok()?;
+    #[cfg(feature = "discovery")]
+    let forwarded = resolver::reply(store, services, account, vpc, request)
+        .await
+        .ok()?;
+    #[cfg(not(feature = "discovery"))]
+    let forwarded: Option<Message> = None;
+    let mut reply = if let Some(reply) = forwarded {
+        reply
+    } else {
+        let bytes = answer(
+            store,
+            account,
+            Some(vpc),
+            private_zones,
+            &request.to_vec().ok()?,
+            true,
+        )?;
+        Message::from_vec(&bytes).ok()?
+    };
     if reply.metadata.response_code == ResponseCode::Refused {
         reply = upstream(request).await?;
     }
@@ -211,7 +224,17 @@ async fn query(
     {
         let mut next = request.clone();
         next.queries[0].name = target.0.clone();
-        let tail = Box::pin(query(store, account, vpc, private_zones, &next, depth + 1)).await?;
+        let tail = Box::pin(query(
+            store,
+            account,
+            vpc,
+            private_zones,
+            &next,
+            depth + 1,
+            #[cfg(feature = "discovery")]
+            services,
+        ))
+        .await?;
         reply.answers = vec![record];
         reply.answers.extend(tail.answers);
         reply.authorities = tail.authorities;
@@ -231,6 +254,29 @@ pub async fn resolve(
     packet: &[u8],
     tcp: bool,
 ) -> Option<Vec<u8>> {
+    resolve_discovered(
+        store,
+        account,
+        vpc,
+        private_zones,
+        packet,
+        tcp,
+        #[cfg(feature = "discovery")]
+        None,
+    )
+    .await
+}
+
+/// Resolve VPC queries with independently owned Resolver rules when configured.
+pub async fn resolve_discovered(
+    store: &Store,
+    account: &str,
+    vpc: &(String, String),
+    private_zones: bool,
+    packet: &[u8],
+    tcp: bool,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Option<Vec<u8>> {
     let request = Message::from_vec(packet).ok();
     let Some(request) = request.filter(|request| {
         request.metadata.message_type == MessageType::Query
@@ -248,7 +294,16 @@ pub async fn resolve(
     };
     let mut reply = match tokio::time::timeout(
         Duration::from_secs(8),
-        query(store, account, vpc, private_zones, &request, 0),
+        query(
+            store,
+            account,
+            vpc,
+            private_zones,
+            &request,
+            0,
+            #[cfg(feature = "discovery")]
+            services,
+        ),
     )
     .await
     {
