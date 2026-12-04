@@ -801,3 +801,6 @@ mod subscriber_tests;
 
 #[path = "eventbridgev2/sources.rs"]
 mod source_tests;
+
+#[path = "eventbridgev2/webhooks.rs"]
+mod webhook_tests;

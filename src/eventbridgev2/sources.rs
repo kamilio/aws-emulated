@@ -166,14 +166,14 @@ fn config(ctx: &Context, input: &Value) -> Result<(Value, Option<String>), Error
     );
     Ok((json!({SERVICE:echoed}), usable.then_some(forwarding)))
 }
-fn identity(document: &Value, time: &str) -> Value {
+pub(super) fn identity(document: &Value, time: &str) -> Value {
     let mut output = json!({});
     for key in ["EventSourceArn", "Name", "EventBusArn", "State", time] {
         output[key] = document[key].clone();
     }
     output
 }
-fn description(input: &Value, doc: &mut Value) -> Result<(), Error> {
+pub(super) fn description(input: &Value, doc: &mut Value) -> Result<(), Error> {
     if let Some(value) = text(input, "Description")? {
         if value.encode_utf16().count() > 512
             || value
@@ -186,7 +186,7 @@ fn description(input: &Value, doc: &mut Value) -> Result<(), Error> {
     }
     Ok(())
 }
-fn save(db: &Connection, doc: &Value) -> Result<(), Error> {
+pub(super) fn save(db: &Connection, doc: &Value) -> Result<(), Error> {
     db.execute(
         "UPDATE eventbridgev2_sources SET document=?2 WHERE arn=?1",
         params![doc["EventSourceArn"].as_str(), doc.to_string()],
@@ -213,7 +213,7 @@ fn change(
     db.execute("INSERT INTO eventbridgev2_source_changes(arn,account,region,owner,revision,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(arn) DO UPDATE SET revision=excluded.revision,document=excluded.document",params![arn,ctx.account,ctx.region,owner,revision,input.to_string()])?;
     Ok(())
 }
-fn not_busy(db: &Connection, arn: &str) -> Result<(), Error> {
+pub(super) fn not_busy(db: &Connection, arn: &str) -> Result<(), Error> {
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM eventbridgev2_source_changes WHERE arn=?1)",
         [arn],
@@ -351,6 +351,11 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    if (action == "CreateEventSource" && input["Configuration"].get("WebhookEventsConfiguration").is_some_and(|v| !v.is_null()))
+        || (matches!(action, "UpdateEventSource" | "DeleteEventSource") && input["EventSourceArn"].as_str().is_some_and(|v| v.contains(":event-sourcev2/webhook/")))
+    {
+        return super::webhooks::handle(store, ctx, action, input, services).await;
+    }
     let result = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
@@ -487,7 +492,7 @@ fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
         let doc: Value = serde_json::from_str(&row?)?;
         let mut summary = identity(&doc, "CreationTime");
         summary["LastModifiedTime"] = doc["LastModifiedTime"].clone();
-        summary["Type"] = json!("AWS_SERVICE_EVENTS");
+        summary["Type"] = json!(if doc["Configuration"].get("WebhookEventsConfiguration").is_some() { "WEBHOOK_EVENTS" } else { "AWS_SERVICE_EVENTS" });
         summary["EventSourceAccountId"] = json!(ctx.account);
         if doc["Revoked"] == true {
             summary["Revoked"] = json!(true);
@@ -525,6 +530,9 @@ pub async fn reconcile(
         access_key: String::new(),
     };
     let input: Value = serde_json::from_str(&document)?;
+    if input["Kind"] == "webhook" {
+        return super::webhooks::reconcile(store, arn, services, None).await;
+    }
     if owner == "remote" {
         services
             .ok_or_else(|| Error::new("ServiceDisabled", "EventBridge discovery is unavailable"))?
@@ -598,6 +606,7 @@ pub fn accept_service_event(db: &Connection, ctx: &Context, input: &Value) -> Re
         Err(e) if e.status == StatusCode::NOT_FOUND => return Ok(json!({})),
         Err(e) => return Err(e),
     };
+    if doc["Configuration"].get(SERVICE).is_none() { return Err(invalid("Source is not an AWS service event source")); }
     if doc["Revoked"] == true || doc["State"] == "CREATE_FAILED" {
         return Ok(json!({}));
     }

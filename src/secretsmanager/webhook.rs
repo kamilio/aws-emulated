@@ -125,10 +125,7 @@ async fn key(
         || key["KeyUsage"] != "ENCRYPT_DECRYPT"
         || key["KeyState"] != "Enabled"
     {
-        return Err(Error::new(
-            "EncryptionFailure",
-            "An enabled symmetric encryption key is required",
-        ));
+        return Err(invalid("An enabled symmetric encryption key is required"));
     }
     let arn = required(key, "Arn")?;
     if !arn.starts_with(&format!(
@@ -142,9 +139,22 @@ async fn key(
         ));
     }
     if input.is_some_and(|s| !s.is_empty()) && key["KeyManager"] == "AWS" {
-        return Err(invalid(
-            "Webhook credentials require a customer key or the implicit Secrets Manager default",
-        ));
+        let supplied = input.unwrap();
+        let shown = if supplied.starts_with("alias/") {
+            format!(
+                "arn:{}:kms:{}:{}:{supplied}",
+                ctx.partition(),
+                ctx.region,
+                ctx.account
+            )
+        } else if supplied.contains(":alias/") {
+            supplied.to_owned()
+        } else {
+            arn.to_owned()
+        };
+        return Err(invalid(format!(
+            "The KMS key {shown} can't be used for a webhook EventSource because it is an AWS managed key. Supply a customer managed key, or omit KmsKeyIdentifier to use the AWS managed key aws/secretsmanager"
+        )));
     }
     Ok(arn.into())
 }
@@ -231,6 +241,16 @@ pub async fn handle(
         tx.execute("INSERT INTO secret_webhook_owners(account,region,token,request,arn,auth,remote_kms,released) VALUES(?1,?2,?3,'','','',0,1) ON CONFLICT(account,region,token) DO UPDATE SET released=1",params![ctx.account,ctx.region,token])?;
         tx.commit()?;
         return Ok(json!({"Token":token,"Released":true}));
+    }
+    if action == "DescribeWebhookSecretChange" {
+        let operation = required(input, "OperationToken")?;
+        let db = store.lock()?;
+        owned(&db, ctx, token)?;
+        let result: Option<String> = db.query_row("SELECT result FROM secret_webhook_changes WHERE account=?1 AND region=?2 AND token=?3 AND operation=?4", params![ctx.account,ctx.region,token,operation], |r|r.get(0)).optional()?;
+        return serde_json::from_str(
+            &result.ok_or_else(|| not_found("Webhook credential operation has not committed"))?,
+        )
+        .map_err(Into::into);
     }
     if action == "DescribeWebhookSecret" {
         let db = store.lock()?;
@@ -418,22 +438,25 @@ pub async fn handle(
             let resolved = key(store, ctx, requested.as_deref(), remote, discovery).await?;
             let mut encryption = before.clone();
             encryption["KmsKeyId"] = json!(resolved);
-            for (id, version) in &versions {
-                let value = decrypt(store, ctx, arn, id, version, remote, discovery).await?;
-                let payload =
-                    encrypt(store, ctx, &encryption, id, &value, remote, discovery).await?;
-                let item = changed.get_mut(id).unwrap();
-                for field in ["SecretString", "SecretBinary", "KmsCiphertext", "KmsKeyId"] {
-                    item.as_object_mut().unwrap().remove(field);
-                }
-                for (field, value) in payload.as_object().unwrap() {
-                    item[field] = value.clone();
-                }
-            }
-            prepared["KmsKeyId"] = requested
+            let metadata_key = requested
                 .map(Value::String)
                 .unwrap_or(encryption["KmsKeyId"].clone());
-            prepared["LastChangedDate"] = json!(now());
+            if before["KmsKeyId"] != metadata_key {
+                for (id, version) in &versions {
+                    let value = decrypt(store, ctx, arn, id, version, remote, discovery).await?;
+                    let payload =
+                        encrypt(store, ctx, &encryption, id, &value, remote, discovery).await?;
+                    let item = changed.get_mut(id).unwrap();
+                    for field in ["SecretString", "SecretBinary", "KmsCiphertext", "KmsKeyId"] {
+                        item.as_object_mut().unwrap().remove(field);
+                    }
+                    for (field, value) in payload.as_object().unwrap() {
+                        item[field] = value.clone();
+                    }
+                }
+                prepared["KmsKeyId"] = metadata_key;
+                prepared["LastChangedDate"] = json!(now());
+            }
             version_id = current_id.clone();
         }
         let mut db = store.lock()?;

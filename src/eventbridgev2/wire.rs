@@ -65,6 +65,11 @@ pub async fn http(
         ctx.resolve_credentials_discovered(store, services, headers, uri)
             .await?;
         let input = crate::rpc_cbor::decode(body)?;
+        if ctx.endpoint.is_empty() && action == "CreateEventSource" && input["Configuration"].get("WebhookEventsConfiguration").is_some() {
+            if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()) {
+                ctx.endpoint = format!("http://{host}");
+            }
+        }
         handle(store, &ctx, action, &input, services).await
     }
     .await;

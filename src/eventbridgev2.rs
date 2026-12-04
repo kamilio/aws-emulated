@@ -4,6 +4,7 @@ mod subscribers;
 mod filters;
 mod delivery;
 pub mod sources;
+mod webhooks;
 pub use sources::accept_service_event;
 pub use delivery::worker;
 use crate::{Context, Error, Store, discovery::Discovery};
@@ -34,6 +35,8 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
         UNIQUE(account,region,name),UNIQUE(account,region,token));
         CREATE TABLE IF NOT EXISTS eventbridgev2_source_changes(
         arn TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS eventbridgev2_rotations(arn TEXT NOT NULL,token TEXT NOT NULL,request TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(arn,token));
+        CREATE TABLE IF NOT EXISTS eventbridgev2_webhooks(arn TEXT PRIMARY KEY,token TEXT NOT NULL,host TEXT NOT NULL UNIQUE,path TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS eventbridgev2_seen_service_events(bus TEXT NOT NULL,id TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(bus,id));")?;
     Ok(())
 }
@@ -364,6 +367,7 @@ pub async fn handle(
     if action=="RevokeResource" && input["Arn"].as_str().is_some_and(|v|v.contains(":event-sourcev2/")) {
         return sources::handle(store,ctx,action,input,services).await;
     }
+    if action == "RotateWebhookCredentials" { return webhooks::handle(store,ctx,action,input,services).await; }
     if action == "PutEvents" {return delivery::publish(store,ctx,input,services).await;}
     if action == "CreateEventBus" {
         let (mut document, tags) = create_settings(input)?;
@@ -425,8 +429,9 @@ pub async fn handle(
             let arn = required(input, "EventBusArn")?;
             read(&tx, ctx, arn)?;
             let children:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM eventbridgev2_subscribers WHERE bus=?1 AND coalesce(json_extract(document,'$.Revoked'),0)=0)",[arn],|r|r.get(0))?;
-            let children = children || tx.query_row("SELECT EXISTS(SELECT 1 FROM eventbridgev2_sources WHERE bus=?1 AND coalesce(json_extract(document,'$.Revoked'),0)=0 AND json_extract(document,'$.State')!='CREATE_FAILED')",[arn],|r|r.get::<_,bool>(0))?;
-            if children {return Err(error("ResourceInUseException","Event bus still has subscribers or event sources; delete or revoke them first.",StatusCode::CONFLICT));}
+            let sources = tx.query_row("SELECT EXISTS(SELECT 1 FROM eventbridgev2_sources WHERE bus=?1 AND coalesce(json_extract(document,'$.Revoked'),0)=0 AND json_extract(document,'$.State')!='CREATE_FAILED')",[arn],|r|r.get::<_,bool>(0))?;
+            if sources { return Err(error("ResourceInUseException",format!("The event bus cannot be deleted because it has {} that are not revoked. Delete or revoke them and retry.",if children {"subscribers and event sources"} else {"one or more event sources"}),StatusCode::CONFLICT)); }
+            if children {return Err(error("ResourceInUseException",format!("Event bus {} still has subscribers; delete them first.",read(&tx,ctx,arn)?["Name"].as_str().unwrap()),StatusCode::CONFLICT));}
             tx.execute("DELETE FROM eventbridgev2_deliveries WHERE bus=?1",[arn])?;
             tx.execute("DELETE FROM eventbridgev2_seen_service_events WHERE bus=?1",[arn])?;
             tx.execute(
