@@ -223,7 +223,7 @@ async fn logs(client: &reqwest::Client, endpoint: &str, group: &str, needle: &st
     }
 }
 fn qemu_pids(root: &Path) -> Vec<u32> {
-    fs::read_dir("/proc")
+    let mut pids: Vec<u32> = fs::read_dir("/proc")
         .unwrap()
         .filter_map(Result::ok)
         .filter_map(|e| {
@@ -235,7 +235,9 @@ fn qemu_pids(root: &Path) -> Vec<u32> {
                 && cmd.contains("disk.qcow2"))
             .then_some(pid)
         })
-        .collect()
+        .collect();
+    pids.sort_unstable();
+    pids
 }
 #[tokio::test]
 #[ignore = "boots real k3s control-plane and worker VMs; run scripts/install-eks-runtime.sh first"]
@@ -315,7 +317,7 @@ async fn native_cluster_workers_network_logs_and_restart() {
         .find(|n| n["metadata"]["labels"]["pool"] == "native")
         .unwrap();
     let worker_uid = worker["metadata"]["uid"].clone();
-    let worker_boot = worker["status"]["nodeInfo"]["bootID"].clone();
+    let mut worker_boot = worker["status"]["nodeInfo"]["bootID"].clone();
     let worker_name = worker["metadata"]["name"].as_str().unwrap().to_owned();
     let image = "docker.io/rancher/mirrored-library-busybox:1.37.0";
     for (name, node, command) in [
@@ -394,6 +396,90 @@ async fn native_cluster_workers_network_logs_and_restart() {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
     eprintln!("native EKS: label and taint updates preserve running containers");
+    let instance = worker["spec"]["providerID"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap();
+    let db = rusqlite::Connection::open(root.join("state.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_worker_reboot BEFORE UPDATE OF attributes ON ec2_resources WHEN json_extract(OLD.attributes,'$.restartRequested') IS NOT NULL AND json_extract(NEW.attributes,'$.restartRequested') IS NULL BEGIN SELECT RAISE(FAIL,'injected reboot completion failure'); END").unwrap();
+    assert_eq!(
+        query(
+            &client,
+            &endpoint,
+            "ec2",
+            "RebootInstances",
+            &[("InstanceId.1", instance)],
+            "return",
+        )
+        .await,
+        "true"
+    );
+    let deadline = Instant::now() + Duration::from_secs(600);
+    loop {
+        let node = request(
+            &kube,
+            "GET",
+            &format!("{api}/api/v1/nodes/{worker_name}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(node["metadata"]["uid"], worker_uid);
+        if node["status"]["nodeInfo"]["bootID"] != worker_boot
+            && node["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["type"] == "Ready" && c["status"] == "True")
+        {
+            worker_boot = node["status"]["nodeInfo"]["bootID"].clone();
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Worker did not recover during checkpoint failure"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let pids = qemu_pids(&root);
+    assert_eq!(pids.len(), 2);
+    let stable_until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let pending: bool = db.query_row("SELECT json_extract(attributes,'$.restartRequested') IS NOT NULL FROM ec2_resources WHERE kind='instance' AND id=?1", [instance], |r| r.get(0)).unwrap();
+        assert!(pending, "Injected checkpoint failure was not exercised");
+        assert_eq!(qemu_pids(&root), pids, "Reboot retry replaced a running VM");
+        let node = request(
+            &kube,
+            "GET",
+            &format!("{api}/api/v1/nodes/{worker_name}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(node["metadata"]["uid"], worker_uid);
+        assert_eq!(node["status"]["nodeInfo"]["bootID"], worker_boot);
+        if Instant::now() >= stable_until {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    db.execute_batch("DROP TRIGGER fail_worker_reboot").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let pending: bool = db.query_row("SELECT json_extract(attributes,'$.restartRequested') IS NOT NULL FROM ec2_resources WHERE kind='instance' AND id=?1", [instance], |r| r.get(0)).unwrap();
+        if !pending {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Reboot completion did not recover"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert_eq!(qemu_pids(&root), pids);
+    drop(db);
+    eprintln!("native EKS: reboot survives failed completion writes without repeated restarts");
     let marker=request(&kube,"POST",&format!("{api}/api/v1/namespaces/default/configmaps"),json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"persistent"},"data":{"value":"retained"}})).await;
     eprintln!("native EKS: workloads and CloudWatch logs verified; testing owner crash");
     let pids = qemu_pids(&root);

@@ -275,8 +275,6 @@ impl Clusters {
                         machines.stop(&container).await?;
                     }
                 }
-                self.worker_checkpoint(ctx, node, "finish_restart", request, "")
-                    .await?;
             }
             let token = machines
                 .read(
@@ -288,7 +286,7 @@ impl Clusters {
                 .map_err(|_| Error::internal("Invalid worker token"))?
                 .trim();
             let config = json!({"server":"https://198.18.0.1:6443","token":token,"node-name":node["name"],"kubelet-arg":[format!("provider-id=aws:///{}/{}",required(&Value::Object(managed.clone()),"topology.kubernetes.io/zone")?,required(node,"instanceId")?),"container-log-max-size=1Mi","container-log-max-files=2"],"node-label":managed.iter().map(|(k,v)|format!("{k}={}",v.as_str().expect("label"))).collect::<Vec<_>>(),"node-taint":taints.iter().map(|v|format!("{}={}:{}",v["key"].as_str().expect("key"),v["value"].as_str().expect("value"),v["effect"].as_str().expect("effect"))).collect::<Vec<_>>()});
-            if !machines
+            let ready = machines
                 .ensure(
                     &container,
                     required(cluster, "id")?,
@@ -298,8 +296,15 @@ impl Clusters {
                     &[],
                     true,
                 )
-                .await?
-            {
+                .await?;
+            // Launch the replacement before acknowledging the reboot. A failed
+            // checkpoint must leave it running; the saved start marker prevents
+            // retries from stopping the replacement again.
+            if let Some(request) = attrs["restartRequested"].as_str() {
+                self.worker_checkpoint(ctx, node, "finish_restart", request, "")
+                    .await?;
+            }
+            if !ready {
                 return Ok(false);
             }
             machines
