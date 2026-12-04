@@ -15,6 +15,7 @@ mod egress;
 mod endpoints;
 pub(crate) mod instances;
 mod ipv6;
+mod ipam;
 mod keypairs;
 pub(crate) mod rds_network;
 pub(crate) mod cache_network;
@@ -309,6 +310,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if ipam::handles(action) => ipam::control(&tx, ctx, action, input),
         action if ipv6::handles(action) => ipv6::control(&tx, ctx, action, input),
         action if prefix_lists::handles(action) => prefix_lists::control(&tx, ctx, action, input),
         action if dhcp::handles(action) => dhcp::control(&tx, ctx, action, input),
@@ -451,6 +453,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 }
             }
             peering::delete_vpc(&tx, ctx, vpc)?;
+            ipam::release_resource(&tx,ctx,vpc,None)?;
             remove(&tx, ctx, "vpc", vpc)?;
             Ok(json!({"return":true}))
         }
@@ -2313,8 +2316,8 @@ fn create_vpc(
     is_default: bool,
 ) -> Result<Value, Error> {
     let assign_ipv6 = ipv6::requested(input)?;
-    let network = cidr(required(input, "CidrBlock")?)?;
     let id = new_id("vpc");
+    let network = ipam::vpc(db,ctx,input,&id)?;
     let vpc = json!({"vpcId":id,"state":"available","cidrBlock":network.to_string(),"isDefault":is_default,"instanceTenancy":input["InstanceTenancy"].as_str().unwrap_or("default"),"dhcpOptionsId":dhcp::initialize(db,ctx)?,"ownerId":ctx.account,"cidrBlockAssociationSet":[{"associationId":new_id("vpc-cidr-assoc"),"cidrBlock":network.to_string(),"cidrBlockState":{"state":"associated"}}],"tagSet":tags(input,"vpc")?});
     save(db, ctx, "vpc", &id, &vpc)?;
     db.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND id=?4",params![json!({"enableDnsSupport":true,"enableDnsHostnames":is_default,"enableNetworkAddressUsageMetrics":false}).to_string(),ctx.account,ctx.region,id])?;

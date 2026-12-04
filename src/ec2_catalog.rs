@@ -729,6 +729,9 @@ pub fn save(
 }
 pub fn missing(kind: &str, id: &str) -> Error {
     let code = match kind {
+        "ipam" => "InvalidIpamId.NotFound",
+        "ipam-scope" => "InvalidIpamScopeId.NotFound",
+        "ipam-pool" => "InvalidIpamPoolId.NotFound",
         "prefix-list" => "InvalidPrefixListID.NotFound",
         "vpc-peering-connection" => "InvalidVpcPeeringConnectionID.NotFound",
         "vpc-endpoint" => "InvalidVpcEndpointId.NotFound",
@@ -1030,6 +1033,9 @@ pub fn change_tags(
 
 pub fn kind_for_id(id: &str) -> Result<&'static str, Error> {
     for (prefix, kind) in [
+        ("ipam-scope-", "ipam-scope"),
+        ("ipam-pool-", "ipam-pool"),
+        ("ipam-", "ipam"),
         ("pl-", "prefix-list"),
         ("pcx-", "vpc-peering-connection"),
         ("vpce-", "vpc-endpoint"),
