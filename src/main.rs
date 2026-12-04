@@ -1335,6 +1335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "kinesis")]
     let subscription_store = app.store.clone();
     let (shutdown_started, shutdown_notice) = tokio::sync::oneshot::channel();
+    let router = router.layer(axum::middleware::from_fn(aws_mock::request_metadata::capture));
     let serving = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1862,6 +1863,9 @@ async fn dispatch(
             .and_then(|()| {
                 aws_mock::cloudwatch::handle_discovered(&app.store, app.services.as_ref(), &context, &request.action, &request.input)
             });
+        if let Err(error) = aws_mock::cloudtrail_capture::management(&app.store, &context, "cloudwatch", &request.action, result.as_ref().err()) {
+            tracing::error!(%error, "CloudTrail CloudWatch GET capture failed");
+        }
         return protocol::respond("cloudwatch", &request.action, true, result);
     }
     #[cfg(feature = "lambda")]
@@ -2006,7 +2010,7 @@ async fn dispatch(
         }
         #[cfg(feature = "ec2")]
         if request.service == "ec2" {
-            return ec2::respond(&request.action, &uuid::Uuid::new_v4().to_string(), result);
+            return ec2::respond(&request.action, &aws_mock::request_metadata::id(), result);
         }
         protocol::respond(&request.service, &request.action, request.query, result)
     };

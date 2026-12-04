@@ -174,8 +174,7 @@ pub fn respond(action: &str, result: Result<Value, Error>) -> Response {
         .insert("smithy-protocol", "rpc-v2-cbor".parse().expect("protocol"));
     response.headers_mut().insert(
         "x-amzn-requestid",
-        uuid::Uuid::new_v4()
-            .to_string()
+        crate::request_metadata::id()
             .parse()
             .expect("request ID"),
     );

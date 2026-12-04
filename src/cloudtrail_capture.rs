@@ -67,7 +67,8 @@ fn event(
     };
     let identity = json!({"type":if arn.contains(":assumed-role/"){"AssumedRole"}else if arn.contains(":user/"){"IAMUser"}else{"Root"},"principalId":ctx.account,"arn":arn,"accountId":ctx.account,"accessKeyId":ctx.access_key,"userName":user});
     let data = !resources.is_null();
-    let mut event = json!({"eventVersion":"1.11","eventTime":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"eventSource":format!("{service}.amazonaws.com"),"eventName":action,"awsRegion":ctx.region,"recipientAccountId":ctx.account,"eventType":"AwsApiCall","eventCategory":if data{"Data"}else{"Management"},"managementEvent":!data,"readOnly":read_only,"eventID":uuid::Uuid::new_v4().to_string(),"requestID":uuid::Uuid::new_v4().to_string(),"userIdentity":identity,"requestParameters":parameters,"responseElements":Value::Null});
+    let mut event = json!({"eventVersion":"1.11","eventTime":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"eventSource":format!("{service}.amazonaws.com"),"eventName":action,"awsRegion":ctx.region,"recipientAccountId":ctx.account,"eventType":"AwsApiCall","eventCategory":if data{"Data"}else{"Management"},"managementEvent":!data,"readOnly":read_only,"eventID":uuid::Uuid::new_v4().to_string(),"requestID":crate::request_metadata::id(),"userIdentity":identity,"requestParameters":parameters,"responseElements":Value::Null});
+    crate::request_metadata::audit(&mut event);
     if data {
         event["resources"] = resources;
     }
@@ -160,7 +161,7 @@ pub fn management(
 ) -> Result<(), Error> {
     if (service == "cloudtrail" && action == "LookupEvents")
         || service.starts_with("AwsEmulated")
-        || !service.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')
+        || !service.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
     {
         return Ok(());
     }

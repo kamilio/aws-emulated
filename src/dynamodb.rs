@@ -93,8 +93,7 @@ pub fn respond(result: Result<Value, Error>) -> axum::response::Response {
     );
     response.headers_mut().insert(
         "x-amzn-requestid",
-        uuid::Uuid::new_v4()
-            .to_string()
+        crate::request_metadata::id()
             .parse()
             .expect("request ID header"),
     );

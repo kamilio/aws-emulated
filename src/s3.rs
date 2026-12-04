@@ -83,6 +83,7 @@ pub fn router(
             },
         )
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .with_state(std::sync::Arc::new((
             store,
             endpoint.as_str().trim_end_matches('/').to_owned(),
@@ -182,6 +183,7 @@ fn handle_prepared(
             error_response(error)
         }
     });
+    response.headers_mut().entry("x-amz-request-id").or_insert_with(|| crate::request_metadata::id().parse().expect("request ID"));
     if method == Method::HEAD {
         *response.body_mut() = axum::body::Body::empty();
     }
@@ -189,6 +191,7 @@ fn handle_prepared(
 }
 
 pub fn error_response(error: Error) -> Response {
+    let id = crate::request_metadata::id();
     let mut response = xml_response(
         error.status,
         "Error",
@@ -196,9 +199,10 @@ pub fn error_response(error: Error) -> Response {
             "{}{}{}",
             field("Code", &error.code),
             field("Message", &error.message),
-            field("RequestId", &uuid::Uuid::new_v4().to_string())
+            field("RequestId", &id)
         ),
     );
+    response.headers_mut().insert("x-amz-request-id", id.parse().expect("request ID"));
     // Preserve the structured failure for audit capture after CORS handling.
     response.extensions_mut().insert(std::sync::Arc::new(error));
     response

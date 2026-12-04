@@ -356,3 +356,110 @@ fn s3_selector_forms_keep_bucket_boundaries_and_literal_key_prefixes() {
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn embedded_s3_correlates_audit_ids_and_uses_only_the_connection_address() {
+    for connection_info in [true, false] {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(".work")
+            .join(format!("cloudtrail-peer-{}", uuid::Uuid::new_v4()));
+        let path = root.join("state.sqlite");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let router = aws_mock::s3::router(&path, &endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            if connection_info {
+                axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            } else {
+                axum::serve(listener, router).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::new();
+        for (bucket, status) in [("embedded-audit-source", 200), ("invalid_bucket", 400)] {
+            let response = client
+                .put(format!("{endpoint}/{bucket}"))
+                .header("user-agent", "embedded-s3-client")
+                .header("x-forwarded-for", "203.0.113.7")
+                .header("x-real-ip", "192.0.2.1")
+                .header("x-amz-request-id", "forged-request-id")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            let id = response.headers()["x-amz-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert_ne!(id, "forged-request-id");
+            if status == 400 {
+                assert!(
+                    response
+                        .text()
+                        .await
+                        .unwrap()
+                        .contains(&format!("<RequestId>{id}</RequestId>"))
+                );
+            }
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let raw: String = db.query_row("SELECT document FROM cloudtrail_events WHERE json_extract(document,'$.requestID')=?1", [&id], |r| r.get(0)).unwrap();
+            let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(event["userAgent"], "embedded-s3-client");
+            if connection_info {
+                assert_eq!(event["sourceIPAddress"], "127.0.0.1");
+            } else {
+                assert!(event.get("sourceIPAddress").is_none());
+            }
+        }
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn numeric_service_names_are_audited_but_internal_transport_is_not() {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("cloudtrail-services-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&root.join("state.sqlite")).unwrap();
+    let ctx = Context {
+        account: "111122223333".into(),
+        region: "us-east-1".into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: "test".into(),
+    };
+    for (service, action) in [
+        ("ec2", "DescribeVpcs"),
+        ("elbv2", "DescribeLoadBalancers"),
+        ("AwsEmulatedEc2", "AcquireMskNetwork"),
+        ("cloudtrail", "LookupEvents"),
+    ] {
+        aws_mock::cloudtrail_capture::management(&store, &ctx, service, action, None).unwrap();
+    }
+    let history = cloudtrail::handle(&store, &ctx, "LookupEvents", &json!({})).unwrap();
+    let events = history["Events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0]["EventSource"],
+        "elasticloadbalancing.amazonaws.com"
+    );
+    assert_eq!(events[1]["EventSource"], "ec2.amazonaws.com");
+    for event in events {
+        let record: serde_json::Value =
+            serde_json::from_str(event["CloudTrailEvent"].as_str().unwrap()).unwrap();
+        assert!(record.get("sourceIPAddress").is_none());
+        assert!(record.get("userAgent").is_none());
+        uuid::Uuid::parse_str(record["requestID"].as_str().unwrap()).unwrap();
+    }
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}

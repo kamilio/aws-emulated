@@ -341,7 +341,7 @@ pub(super) fn emit(
         return Ok(());
     }
     let sequence:i64 = db.query_row("INSERT INTO s3_notification_sequences(bucket,key,sequence) VALUES(?1,?2,1) ON CONFLICT(bucket,key) DO UPDATE SET sequence=sequence+1 RETURNING sequence", params![bucket,key], |r| r.get(0))?;
-    let mut record = json!({"eventVersion":"2.1","eventSource":"aws:s3","awsRegion":ctx.region,"eventTime":timestamp(now()),"eventName":event,"userIdentity":{"principalId":ctx.account},"responseElements":{"x-amz-request-id":uuid::Uuid::new_v4().to_string(),"x-amz-id-2":"local"},"s3":{"s3SchemaVersion":"1.0","bucket":{"name":bucket,"ownerIdentity":{"principalId":ctx.account},"arn":format!("arn:{}:s3:::{bucket}",ctx.partition())},"object":{"key":encoded(key),"sequencer":format!("{sequence:016X}")}}});
+    let mut record = json!({"eventVersion":"2.1","eventSource":"aws:s3","awsRegion":ctx.region,"eventTime":timestamp(now()),"eventName":event,"userIdentity":{"principalId":ctx.account},"responseElements":{"x-amz-request-id":crate::request_metadata::id(),"x-amz-id-2":"local"},"s3":{"s3SchemaVersion":"1.0","bucket":{"name":bucket,"ownerIdentity":{"principalId":ctx.account},"arn":format!("arn:{}:s3:::{bucket}",ctx.partition())},"object":{"key":encoded(key),"sequencer":format!("{sequence:016X}")}}});
     let transition = event == "LifecycleTransition";
     let lifecycle = event.starts_with("LifecycleExpiration:") || transition;
     let storage_class = if transition {

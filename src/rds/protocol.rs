@@ -41,7 +41,7 @@ pub fn router(
 
 /// Serialize the RDS Query response with its modeled list member names.
 pub fn respond(action: &str, result: Result<Value, Error>) -> Response {
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::request_metadata::id();
     let namespace = "http://rds.amazonaws.com/doc/2014-10-31/";
     let (status, xml) = match result {
         Ok(body) => {

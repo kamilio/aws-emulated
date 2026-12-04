@@ -1,0 +1,58 @@
+//! HTTP request metadata shared by AWS responses and audit records.
+#[cfg(feature = "discovery")]
+use axum::extract::ConnectInfo;
+use axum::{extract::Request, middleware::Next, response::Response};
+#[cfg(feature = "discovery")]
+use std::net::SocketAddr;
+
+struct Metadata {
+    id: String,
+    #[cfg(feature = "discovery")]
+    peer: Option<SocketAddr>,
+    #[cfg(feature = "discovery")]
+    user_agent: Option<String>,
+}
+
+tokio::task_local! {
+    static REQUEST: Metadata;
+}
+
+/// Scope metadata to this request's future, including across asynchronous service calls.
+/// Only the connection peer supplies the address; forwarding and request-ID headers
+/// are client input and never replace the server's metadata.
+pub async fn capture(request: Request, next: Next) -> Response {
+    let metadata = Metadata {
+        id: uuid::Uuid::new_v4().to_string(),
+        #[cfg(feature = "discovery")]
+        peer: request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|peer| peer.0),
+        #[cfg(feature = "discovery")]
+        user_agent: request
+            .headers()
+            .get("user-agent")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    };
+    REQUEST.scope(metadata, next.run(request)).await
+}
+
+/// Reuse the server's ID within a request; direct library calls get a fresh ID.
+pub fn id() -> String {
+    REQUEST
+        .try_with(|metadata| metadata.id.clone())
+        .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
+}
+
+#[cfg(feature = "discovery")]
+pub(crate) fn audit(event: &mut serde_json::Value) {
+    let _ = REQUEST.try_with(|metadata| {
+        if let Some(peer) = metadata.peer {
+            event["sourceIPAddress"] = serde_json::json!(peer.ip().to_string());
+        }
+        if let Some(agent) = &metadata.user_agent {
+            event["userAgent"] = serde_json::json!(agent);
+        }
+    });
+}

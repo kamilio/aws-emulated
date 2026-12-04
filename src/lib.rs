@@ -5,6 +5,7 @@
 ))]
 mod container_logs;
 mod context;
+pub mod request_metadata;
 #[cfg(any(feature = "lambda", feature = "iam", all(feature = "discovery", feature = "sts")))]
 mod lambda_url_identity;
 #[cfg(any(feature = "msk", all(feature = "discovery", any(feature = "iam", feature = "sts"))))]

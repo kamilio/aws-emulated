@@ -385,7 +385,7 @@ pub fn respond(service: &str, action: &str, query: bool, result: Result<Value, E
     if service == "rds" {
         return crate::rds::respond(action, result);
     }
-    let request_id = uuid::Uuid::new_v4().to_string();
+    let request_id = crate::request_metadata::id();
     let query_error = if service == "sqs" {
         result.as_ref().err().map(|error| {
             format!(
