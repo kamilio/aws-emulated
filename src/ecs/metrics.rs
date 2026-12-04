@@ -120,6 +120,49 @@ fn native_cpu(previous: &Value, current: &Value) -> Option<f64> {
         .checked_sub(previous["cpu_stats"]["cpu_usage"]["total_usage"].as_u64()?)?;
     Some(used as f64 / elapsed as f64 * 1024.0)
 }
+async fn native_memory(root: &std::path::Path, port: u16, id: &str) -> Result<f64, Error> {
+    // The native VM uses systemd cgroups. Read from the VM host, since application
+    // images need not contain a shell, and verify the cgroup belongs to this ID.
+    let mut command = crate::docker::ssh(root, port);
+    command.arg(format!(
+        r#"set -eu
+cgroup=$(podman inspect --format '{{{{.State.CgroupPath}}}}' {id})
+test "$cgroup" = '/machine.slice/libpod-{id}.scope'
+cat "/sys/fs/cgroup$cgroup/memory.current" "/sys/fs/cgroup$cgroup/memory.stat"
+"#
+    ));
+    let output = tokio::time::timeout(Duration::from_secs(10), command.kill_on_drop(true).output())
+        .await
+        .map_err(|_| {
+            Error::new(
+                "DockerOperationTimedOut",
+                "Native memory sampling timed out",
+            )
+        })?
+        .map_err(|error| Error::internal(error.to_string()))?;
+    if !output.status.success() {
+        return Err(Error::new(
+            "DockerMetricUnavailable",
+            "Native container memory cgroup is unavailable",
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let memory = (|| {
+        let mut lines = text.lines();
+        let used = lines.next()?.parse::<u64>().ok()?;
+        let cache = lines
+            .find_map(|line| line.strip_prefix("inactive_file "))?
+            .parse::<u64>()
+            .ok()?;
+        Some(used.saturating_sub(cache) as f64 / (1024.0 * 1024.0))
+    })();
+    memory.ok_or_else(|| {
+        Error::new(
+            "DockerMetricUnavailable",
+            "Native memory counters are missing",
+        )
+    })
+}
 fn running(db: &Connection, ctx: &Context, service: &str) -> Result<Vec<Value>, Error> {
     let mut stmt = db.prepare("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.serviceArn')=?3 AND json_extract(document,'$.lastStatus')='RUNNING' ORDER BY arn")?;
     stmt.query_map(params![ctx.account, ctx.region, service], |r| {
@@ -261,12 +304,15 @@ impl Tasks {
                         Ok::<_, Error>(stats)
                     };
                     let first = read().await?;
-                    let sample = if docker.native() {
+                    let sample = if let crate::docker::Engine::Podman { root, port } = &docker {
                         // Podman omits Docker's previous counters and CPU count. Its
                         // own percentage samples back-to-back, so measure a full interval.
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         let current = read().await?;
-                        (native_cpu(&first, &current), usage(&current).1)
+                        (
+                            native_cpu(&first, &current),
+                            Some(native_memory(root, *port, &id).await?),
+                        )
                     } else {
                         usage(&first)
                     };

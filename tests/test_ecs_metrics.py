@@ -112,6 +112,20 @@ def test_native_load_metrics_sdk_scope_restart_and_zero_tasks(metrics_runtime, r
     docker('exec', native, 'rm', '/load-high')
     low = measured(metrics_database, time.time(), lambda v: v['CPUUtilization'] < 10 and v['MemoryUtilization'] < 20)
     assert low['MemoryUtilization'] < high['MemoryUtilization'] / 2
+    if native_mode:
+        # Shared-memory pages are application memory, even without anonymous growth.
+        raw = docker('exec', native, 'python3', '-c', "f=open('/dev/shm/load','wb'); block=b'x'*1048576; [f.write(block) for _ in range(40)]; f.close(); print(open('/sys/fs/cgroup/memory.stat').read())")
+        shared = {name: int(value) for name, value in (line.split() for line in raw.splitlines() if line.strip())}
+        assert shared['shmem'] >= 32*1024*1024, shared
+        measured(metrics_database, time.time(), lambda v: v['MemoryUtilization'] > 25)
+        docker('exec', native, 'rm', '/dev/shm/load')
+        measured(metrics_database, time.time(), lambda v: v['MemoryUtilization'] < 20)
+        # File cache must not look like application memory and trigger scaling.
+        raw = docker('exec', native, 'python3', '-c', "import os; f=open('/cached-data','wb'); block=b'x'*1048576; [f.write(block) for _ in range(64)]; f.flush(); os.fsync(f.fileno()); f.close(); print(open('/sys/fs/cgroup/memory.stat').read())")
+        cache = {name: int(value) for name, value in (line.split() for line in raw.splitlines() if line.strip())}
+        assert cache['inactive_file'] >= 32*1024*1024, cache
+        measured(metrics_database, time.time(), lambda v: v['MemoryUtilization'] < 20)
+        docker('exec', native, 'rm', '/cached-data')
     # Start early in a slot, publish once, then crash and restart in that slot.
     process.terminate(); process.wait(timeout=15)
     while time.time() % 20 > 2: time.sleep(.1)
