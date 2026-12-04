@@ -27,6 +27,8 @@ pub struct Store {
     pub ec2_operations: tokio::sync::Mutex<()>,
     #[cfg(all(feature = "apigatewayv2", feature = "discovery"))]
     pub(crate) gateway_networks: tokio::sync::Mutex<()>,
+    #[cfg(feature = "route53resolver")]
+    pub(crate) resolver_operations: tokio::sync::Mutex<()>,
     connection: Mutex<Connection>,
     _lock: std::fs::File,
 }
@@ -48,6 +50,10 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        #[cfg(feature = "route53resolver")]
+        crate::route53resolver::schema(&connection)?;
+        #[cfg(feature = "ec2")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS ec2_resolver_networks(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,owner));")?;
         #[cfg(feature = "msk")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS msk_pipe_sources(reader TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, arn TEXT NOT NULL, request TEXT NOT NULL, document TEXT);")?;
         #[cfg(feature = "pipes")]
@@ -1978,6 +1984,8 @@ impl Store {
             _lock: lock,
             #[cfg(feature = "ec2")]
             ec2_operations: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "route53resolver")]
+            resolver_operations: tokio::sync::Mutex::new(()),
         })
     }
 

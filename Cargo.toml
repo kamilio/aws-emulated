@@ -21,7 +21,8 @@ name = "sqs"
 required-features = ["sqs"]
 
 [features]
-default = ["resourcegroupstaggingapi", "cloudtrail", "rdsdata", "cloudfrontkeyvaluestore", "cloudfront", "pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
+default = ["route53resolver", "resourcegroupstaggingapi", "cloudtrail", "rdsdata", "cloudfrontkeyvaluestore", "cloudfront", "pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
+route53resolver = ["discovery", "dep:chrono", "dep:sha2", "dep:hickory-proto", "dep:ciborium"]
 resourcegroupstaggingapi = ["discovery", "dep:ciborium"]
 cloudtrail = ["discovery", "dep:base64", "dep:chrono", "dep:flate2"]
 cloudfrontkeyvaluestore = ["dep:base64", "dep:chrono", "dep:percent-encoding"]

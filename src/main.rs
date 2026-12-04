@@ -730,6 +730,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "route53resolver")]
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(error) = aws_mock::route53resolver::recover(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "Resolver network recovery failed");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
     #[cfg(feature = "servicediscovery")]
     let cloudmap_dns = {
         let app = Arc::downgrade(&app);
@@ -1636,6 +1648,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("cloudfront", cfg!(feature = "cloudfront")),
         ("cloudfront-keyvaluestore", cfg!(feature = "cloudfrontkeyvaluestore")),
         ("route53", cfg!(feature = "route53")),
+        ("route53resolver", cfg!(feature = "route53resolver")),
         ("servicediscovery", cfg!(feature = "servicediscovery")),
         ("iam", cfg!(feature = "iam")),
         ("secretsmanager", cfg!(feature = "secretsmanager")),
@@ -1852,6 +1865,11 @@ async fn dispatch(
     let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
     if let Err(error) = context.resolve_credentials_discovered(&app.store, app.services.as_ref(), &headers, &uri).await {
         return credential_error(&method, &uri, &headers, &body, error);
+    }
+    #[cfg(feature = "route53resolver")]
+    if headers.get("smithy-protocol").is_some_and(|v| v == "rpc-v2-cbor")
+        && aws_mock::route53resolver::wire::cbor_action(&uri).is_some() {
+        return aws_mock::route53resolver::wire::http(&app.store, app.services.as_ref(), &method, &uri, &headers, &body).await;
     }
     #[cfg(feature = "resourcegroupstaggingapi")]
     if let Some(action) = aws_mock::resourcegroupstaggingapi::cbor::action(&uri) {
@@ -2138,6 +2156,8 @@ async fn dispatch(
             .await
         }
         "AwsEmulatedTagging" => aws_mock::tagging_catalog::handle(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
+        #[cfg(feature = "route53resolver")]
+        "route53resolver" => aws_mock::route53resolver::handle(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "resourcegroupstaggingapi")]
         "resourcegroupstaggingapi" => aws_mock::resourcegroupstaggingapi::handle(&app.store, &context, &request.action, &request.input, app.services.as_ref(), &headers).await,
         #[cfg(feature = "ecr")]
@@ -2280,6 +2300,8 @@ async fn dispatch(
             let _operation = app.store.ec2_operations.lock().await;
             aws_mock::ec2_catalog::eks::handle(&app.store, &context, &request.action, &request.input)
         },
+        #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireResolverNetwork" | "ReleaseResolverNetwork" | "ReadResolverVpc") => aws_mock::ec2_catalog::resolver::handle(&app.store, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireCacheNetwork" | "ReleaseCacheNetwork") => ec2::cache_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]

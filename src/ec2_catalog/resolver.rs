@@ -1,0 +1,136 @@
+//! EC2 owns Resolver endpoint interfaces and durable acquisition/release receipts.
+use super::*;
+use crate::Store;
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new("InvalidParameterException", message)
+}
+fn owner_error(error: Error) -> Error {
+    if error.code == "InternalError" {
+        return error;
+    }
+    Error::new(
+        if matches!(
+            error.code.as_str(),
+            "InvalidIPAddress.InUse" | "InsufficientFreeAddressesInSubnet"
+        ) {
+            "InvalidRequestException"
+        } else {
+            "InvalidParameterException"
+        },
+        error.message,
+    )
+}
+pub async fn handle(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if action == "ReadResolverVpc" {
+        let db = store.lock()?;
+        let vpc = load(&db, ctx, "vpc", required(input, "VpcId")?).map_err(owner_error)?;
+        return Ok(json!({"VpcId":vpc["vpcId"],"OwnerId":ctx.account}));
+    }
+    if !matches!(action, "AcquireResolverNetwork" | "ReleaseResolverNetwork") {
+        return Err(Error::unsupported(action));
+    }
+    let owner = required(input, "Owner")?;
+    let prefix = format!(
+        "arn:{}:route53resolver:{}:{}:resolver-endpoint/",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    let endpoint = owner
+        .strip_prefix(&prefix)
+        .filter(|id| {
+            (id.starts_with("rslvr-in-") || id.starts_with("rslvr-out-"))
+                && id.len() <= 64
+                && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+        .ok_or_else(|| {
+            invalid("Resolver network owner must match the caller account and region")
+        })?;
+    let _operation = store.ec2_operations.lock().await;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let old:Option<(String,String,bool)>=tx.query_row("SELECT request,response,released FROM ec2_resolver_networks WHERE account=?1 AND region=?2 AND owner=?3",params![ctx.account,ctx.region,owner],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    if action == "ReleaseResolverNetwork" {
+        let interfaces = {
+            let mut stmt=tx.prepare("SELECT id,document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND json_extract(attributes,'$.resolverOwner')=?3")?;
+            stmt.query_map(params![ctx.account, ctx.region, owner], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for (id, doc) in interfaces {
+            let doc: Value = serde_json::from_str(&doc)?;
+            remove(&tx, ctx, "network-interface", &id)?;
+            update_subnet_capacity(&tx, ctx, required(&doc, "subnetId")?)?;
+        }
+        tx.execute("INSERT INTO ec2_resolver_networks(account,region,owner,request,response,released) VALUES(?1,?2,?3,'{}','{}',1) ON CONFLICT(account,region,owner) DO UPDATE SET released=1",params![ctx.account,ctx.region,owner])?;
+        tx.commit()?;
+        return Ok(json!({}));
+    }
+    if let Some((request, response, released)) = old {
+        if released {
+            return Err(Error::new(
+                "ResourceNotFoundException",
+                "Resolver network ownership has been released",
+            ));
+        }
+        if serde_json::from_str::<Value>(&request)? != input["Network"] {
+            return Err(Error::new(
+                "ResourceExistsException",
+                "Resolver network request changed",
+            ));
+        }
+        return Ok(serde_json::from_str(&response)?);
+    }
+    let network = &input["Network"];
+    let addresses = network["IpAddresses"]
+        .as_array()
+        .filter(|v| v.len() >= 2 && v.len() <= 20)
+        .ok_or_else(|| invalid("Supply two to twenty endpoint addresses"))?;
+    let groups = network["SecurityGroupIds"]
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 5)
+        .ok_or_else(|| invalid("Supply one to five security groups"))?;
+    let mut vpc = String::new();
+    for address in addresses {
+        let subnet =
+            load(&tx, ctx, "subnet", required(address, "SubnetId")?).map_err(owner_error)?;
+        if !vpc.is_empty() && subnet["vpcId"] != vpc {
+            return Err(invalid("Endpoint subnets must belong to one VPC"));
+        }
+        vpc = required(&subnet, "vpcId")?.to_owned();
+    }
+    let mut result = vec![Value::Null; addresses.len()];
+    // Explicit addresses reserve first; automatically selected addresses cannot steal them.
+    for explicit in [true, false] {
+        for (index, address) in addresses.iter().enumerate() {
+            if address.get("Ip").is_some() != explicit {
+                continue;
+            }
+            let mut request = json!({"SubnetId":address["SubnetId"],"Description":format!("Route 53 Resolver: {endpoint}")});
+            if let Some(ip) = address.get("Ip") {
+                request["PrivateIpAddress"] = ip.clone();
+            }
+            for (i, group) in groups.iter().enumerate() {
+                request[format!("SecurityGroupId.{}", i + 1)] = group.clone();
+            }
+            let mut interface = create_interface(&tx, ctx, &request).map_err(owner_error)?;
+            interface["status"] = json!("in-use");
+            interface["requesterManaged"] = json!(true);
+            interface["requesterId"] = json!("amazon-route53-resolver");
+            let id = required(&interface, "networkInterfaceId")?;
+            save(&tx, ctx, "network-interface", id, &interface)?;
+            tx.execute("UPDATE ec2_resources SET attributes=?4 WHERE account=?1 AND region=?2 AND kind='network-interface' AND id=?3",params![ctx.account,ctx.region,id,json!({"runtime":"resolver","resolverOwner":owner}).to_string()])?;
+            result[index] = json!({"IpId":format!("rni-{}",&id[4..]),"SubnetId":interface["subnetId"],"Ip":interface["privateIpAddress"],"NetworkInterfaceId":id,"Status":"ATTACHED","StatusMessage":"This IP address is operational."});
+        }
+    }
+    let response = json!({"HostVPCId":vpc,"IpAddresses":result});
+    tx.execute("INSERT INTO ec2_resolver_networks(account,region,owner,request,response,released) VALUES(?1,?2,?3,?4,?5,0)",params![ctx.account,ctx.region,owner,network.to_string(),response.to_string()])?;
+    tx.commit()?;
+    Ok(response)
+}

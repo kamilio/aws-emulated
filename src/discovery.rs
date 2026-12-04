@@ -109,6 +109,7 @@ impl Discovery {
                 "ses" => &["SES", "SESV2"],
                 "xray" => &["XRAY"],
                 "resourcegroupstaggingapi" => &["RESOURCE_GROUPS_TAGGING_API"],
+                "route53resolver" => &["ROUTE53RESOLVER"],
                 "cloudtrail" => &["CLOUDTRAIL"],
                 "appconfig" => &["APPCONFIG"],
                 "appconfigdata" => &["APPCONFIGDATA"],

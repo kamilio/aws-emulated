@@ -1,4 +1,6 @@
 //! Shared persistent EC2 resource and network address operations.
+#[cfg(feature = "ec2")]
+pub mod resolver;
 pub mod ipv6;
 pub mod eks;
 pub mod eks_workers;

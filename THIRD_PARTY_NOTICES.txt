@@ -34,6 +34,11 @@ IamPolicyEvaluator and CloudWatchLogs group, stream and ARN-tag authorization
 SDK tests at revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844. The Floci MIT
 license below also applies to that reference.
 
+Route 53 Resolver's managed firewall domain-list names and deterministic IDs,
+resource shapes and compatibility behavior reference Floci's Route53ResolverService
+and handler at revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844. The Floci MIT
+license below also applies to that reference.
+
 MIT License
 
 Copyright (c) 2025 Floci and its contributors.

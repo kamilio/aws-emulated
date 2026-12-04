@@ -235,3 +235,9 @@ pub mod cloudtrail_capture;
 pub mod tagging_catalog;
 #[cfg(feature = "resourcegroupstaggingapi")]
 pub mod resourcegroupstaggingapi;
+
+#[cfg(feature = "route53resolver")]
+pub mod route53resolver;
+
+#[cfg(any(feature = "resourcegroupstaggingapi", feature = "route53resolver"))]
+mod rpc_cbor;
