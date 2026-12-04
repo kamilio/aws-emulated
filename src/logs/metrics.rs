@@ -1,5 +1,6 @@
 #[cfg(feature = "discovery")]
 mod discovered;
+mod selection;
 use super::*;
 #[cfg(feature = "discovery")]
 pub use discovered::publish as publish_discovered;
@@ -191,8 +192,8 @@ pub(super) fn handle_bound(
     if boolean(input, "applyOnTransformedLogs", false)? {
         return Err(Error::unsupported("Log transformers"));
     }
-    if input.get("fieldSelectionCriteria").is_some() {
-        return Err(Error::unsupported("Metric filter fieldSelectionCriteria"));
+    if let Some(criteria) = optional(input, "fieldSelectionCriteria")? {
+        selection::selects(criteria, ctx)?;
     }
     let source =
         optional(input, "filterPattern")?.ok_or_else(|| invalid("filterPattern is required"))?;
@@ -259,8 +260,10 @@ pub(super) fn handle_bound(
     if input.get("applyOnTransformedLogs").is_some() {
         document["applyOnTransformedLogs"] = json!(false);
     }
-    if let Some(fields) = input.get("emitSystemFieldDimensions") {
-        document["emitSystemFieldDimensions"] = fields.clone();
+    for field in ["emitSystemFieldDimensions", "fieldSelectionCriteria"] {
+        if let Some(value) = input.get(field) {
+            document[field] = value.clone();
+        }
     }
     db.execute("DELETE FROM logs_metric_windows WHERE group_id=?1 AND name=?2 AND EXISTS(SELECT 1 FROM logs_metric_filters WHERE group_id=?1 AND name=?2 AND document<>?3)",params![id,name,document.to_string()])?;
     db.execute("INSERT INTO logs_metric_filters(group_id,name,document,remote) VALUES(?1,?2,?3,?4) ON CONFLICT(group_id,name) DO UPDATE SET document=excluded.document",params![id,name,document.to_string(),discovery && !cfg!(feature = "cloudwatch")])?;
@@ -283,6 +286,16 @@ pub(super) fn ingest(
         .collect::<Result<Vec<_>, _>>()?;
     for (document, remote) in filters {
         let config: Value = serde_json::from_str(&document)?;
+        if let Some(criteria) = optional(&config, "fieldSelectionCriteria")? {
+            match selection::selects(criteria, ctx) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, "Skipping metric filter with invalid stored field selection");
+                    continue;
+                }
+            }
+        }
         let pattern = filter::Pattern::parse(optional(&config, "filterPattern")?.unwrap_or(""))?;
         let t = &config["metricTransformations"][0];
         let expression = required(t, "metricValue")?;
