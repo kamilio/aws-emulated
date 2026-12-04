@@ -246,11 +246,12 @@ async fn reconcile_group(
     let names = cluster_names(&group)?;
     if group["Status"] == "deleting" {
         super::snapshots::finish_final(store, caches, live, &group).await?;
+        let arn = required(&group, "ARN")?;
         caches
             .endpoints
             .lock()
             .await
-            .remove(required(&group, "ARN")?);
+            .retain(|key, _| key != arn && !key.starts_with(&format!("{arn}:")));
         remove_clusters(
             store,
             caches,
@@ -268,11 +269,12 @@ async fn reconcile_group(
         return Ok(());
     }
     if group["Status"] == "create-failed" {
+        let arn = required(&group, "ARN")?;
         caches
             .endpoints
             .lock()
             .await
-            .remove(required(&group, "ARN")?);
+            .retain(|key, _| key != arn && !key.starts_with(&format!("{arn}:")));
         for name in names {
             let mut doc = load(&*store.lock()?, &ctx, "cluster", &name)?;
             caches
@@ -289,6 +291,9 @@ async fn reconcile_group(
             save_cluster(store, &doc)?;
         }
         return Ok(());
+    }
+    if group["ClusterEnabled"] == true {
+        return super::cluster::reconcile(store, caches, live, group).await;
     }
     bind_endpoints(caches, &group).await?;
     super::transport::reconcile(store, caches, live, &mut group).await?;
@@ -582,6 +587,16 @@ pub(super) async fn dispatch(
             Ok(json!({"ReplicationGroup":public(group)}))
         }
         "TestFailover" => {
+            if load(
+                &*store.lock()?,
+                ctx,
+                "replicationgroup",
+                required(input, "ReplicationGroupId")?,
+            )?["ClusterEnabled"]
+                == true
+            {
+                return super::cluster::test_failover(store, caches, live, ctx, input).await;
+            }
             if required(input, "NodeGroupId")? != "0001" {
                 return Err(Error::new(
                     "NodeGroupNotFoundFault",
@@ -646,12 +661,15 @@ pub(super) async fn dispatch(
         _ => Err(Error::unsupported(action)),
     }
 }
-fn create(
+pub(super) fn create(
     db: &Connection,
     ctx: &Context,
     input: &Value,
     prepared: Option<&network::Prepared>,
 ) -> Result<(Value, Vec<Value>), Error> {
+    if super::cluster::requested(db, ctx, input)? {
+        return super::cluster::create(db, ctx, input, prepared);
+    }
     let id = name(input, "ReplicationGroupId")?;
     if id.len() > 40 {
         return Err(invalid("ReplicationGroupId must not exceed 40 characters"));
@@ -809,6 +827,19 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             "Deferred replication authentication, transport or failover updates; set ApplyImmediately=true",
         ));
     }
+    if group["ClusterEnabled"] == true
+        && (text(input, "TransitEncryptionEnabled")
+            .is_some_and(|v| (v == "true") != (group["TransitEncryptionEnabled"] == true))
+            || text(input, "TransitEncryptionMode")
+                .is_some_and(|v| group["TransitEncryptionMode"] != v))
+    {
+        return Err(Error::unsupported("Cluster-mode live TLS migration"));
+    }
+    if group["ClusterEnabled"] == true
+        && text(input, "SnapshotRetentionLimit").is_some_and(|v| v != "0")
+    {
+        return Err(Error::unsupported("Cluster-mode automatic snapshots"));
+    }
     let mut clusters = cluster_names(&group)?
         .into_iter()
         .map(|n| load(db, ctx, "cluster", &n))
@@ -911,7 +942,10 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
                     doc[key] = json!(days);
                 }
             }
-            "ClusterMode" if value == "disabled" => {}
+            "ClusterMode" if value == &group["ClusterMode"] => {}
+            "ClusterMode" if group["ClusterEnabled"] == true && value == "enabled" => {
+                group["ClusterMode"] = value.clone();
+            }
             _ => {
                 return Err(Error::unsupported(&format!(
                     "ElastiCache ModifyReplicationGroup {key}"

@@ -7,8 +7,10 @@ use tokio::process::Child;
 pub(super) const CONTROL: &str = "__aws_mock_control";
 const REPLICATION: &str = "__aws_mock_replication";
 // Apply these restrictions to every selector as well as the root permissions.
+// The native admin category also covers engine-specific cluster mutations. Never
+// grant discovery commands here: restricted users retain only their own grants.
 // MODULE and REPLCONF additionally protect the local runtime and its private users.
-const RESTRICTED: &str = "-acl|setuser -acl|deluser -acl|load -acl|save -config -debug -module -replconf -replicaof -slaveof -psync -sync -shutdown -save -bgsave -bgrewriteaof -migrate -cluster";
+const RESTRICTED: &str = "-acl|setuser -acl|deluser -acl|load -acl|save -config -debug -module -replconf -replicaof -slaveof -psync -sync -shutdown -save -bgsave -bgrewriteaof -migrate -@admin";
 
 pub(super) fn default_user(ctx: &Context) -> Value {
     json!({"UserId":"default","UserName":"default","Engine":"redis","Status":"active","MinimumEngineVersion":"6.0","AccessString":"on ~* &* +@all","Authentication":{"Type":"no-password"},"ARN":arn(ctx,"user","default"),"Tags":{},"Local":{"PasswordHashes":[]}})
@@ -890,7 +892,7 @@ pub(super) async fn reconcile(
         }
     }
     for doc in &docs {
-        if doc["CacheClusterId"] != group["Local"]["Primary"] {
+        if !super::cluster::is_primary(group, doc) {
             super::replication::wait_synced(caches, doc).await?;
         }
     }

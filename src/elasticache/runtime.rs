@@ -241,7 +241,10 @@ impl Caches {
             }
             config.push_str(&format!("\nmasterauth {}\n", json!(token)));
         }
-        if let Some(replication) = text(doc, "ReplicationGroupId") {
+        config.push_str(&super::cluster::configuration(doc)?);
+        if doc["Local"].get("Shard").is_none()
+            && let Some(replication) = text(doc, "ReplicationGroupId")
+        {
             let topology = load(&*store.lock()?, &ctx, "replicationgroup", replication)?;
             let primary = required(&topology["Local"], "Primary")?;
             if doc["CacheClusterId"] != primary {
@@ -307,8 +310,10 @@ impl Caches {
                 "replicationgroup",
                 replication,
             )?;
-            for key in ["PrimaryEndpoint", "ReaderEndpoint"] {
-                hosts.push(required(&topology["NodeGroups"][0][key], "Address")?.to_owned());
+            for shard in topology["NodeGroups"].as_array().expect("shards") {
+                for key in ["PrimaryEndpoint", "ReaderEndpoint"] {
+                    hosts.push(required(&shard[key], "Address")?.to_owned());
+                }
             }
         }
         let authority = self.root.join("tls");
@@ -831,6 +836,20 @@ async fn dispatch_checked(
 ) -> Result<Value, Error> {
     if caches.encrypted.exists() || boolean(input, "AtRestEncryptionEnabled", false)? {
         caches.encrypted.ensure(caches).await?;
+    }
+    if action == "CreateCacheCluster"
+        || action == "CreateReplicationGroup" && text(input, "ClusterMode") == Some("disabled")
+    {
+        if let Some(name) = text(input, "CacheParameterGroupName") {
+            if load(&*store.lock()?, ctx, "parametergroup", name)?["Parameters"]["cluster-enabled"]
+                ["ParameterValue"]
+                == "yes"
+            {
+                return Err(invalid(
+                    "Cluster-enabled parameters require a cluster-mode replication group",
+                ));
+            }
+        }
     }
     let mut resolved;
     let input = if matches!(action, "CreateCacheCluster" | "CreateReplicationGroup") {

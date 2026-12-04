@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 mod auth;
 mod automatic;
 mod client;
+mod cluster;
+mod encryption;
 mod endpoints;
 mod engine;
-mod encryption;
 mod network;
 mod rbac;
 mod replication;
@@ -140,11 +141,12 @@ fn handle_checked(
             } else {
                 let mut values = list(&tx, ctx, kind)?;
                 if kind == "parametergroup" {
-                    values.extend(
-                        engine::FAMILIES
-                            .iter()
-                            .map(|family| default_group(ctx, family)),
-                    );
+                    values.extend(engine::FAMILIES.iter().flat_map(|family| {
+                        [
+                            default_group(ctx, family),
+                            default_group(ctx, &format!("{family}.cluster.on")),
+                        ]
+                    }));
                 }
                 values
             };
@@ -258,17 +260,29 @@ fn handle_checked(
 }
 fn default_group(ctx: &Context, family: &str) -> Value {
     let name = format!("default.{family}");
-    json!({"CacheParameterGroupName":name,"CacheParameterGroupFamily":family,"Description":format!("Default parameter group for {family}"),"IsGlobal":false,"ARN":arn(ctx,"parametergroup",&name),"Tags":{},"Parameters":{}})
+    let cluster = family.ends_with(".cluster.on");
+    let family = family.strip_suffix(".cluster.on").unwrap_or(family);
+    let mut doc = json!({"CacheParameterGroupName":name,"CacheParameterGroupFamily":family,"Description":format!("Default parameter group for {family}"),"IsGlobal":false,"ARN":arn(ctx,"parametergroup",&name),"Tags":{},"Parameters":{}});
+    if cluster {
+        let mut value = defaults().remove("cluster-enabled").expect("default");
+        value["ParameterValue"] = json!("yes");
+        doc["Parameters"]["cluster-enabled"] = value;
+    }
+    doc
 }
 fn defaults() -> BTreeMap<String, Value> {
-    [("maxmemory-policy","volatile-lru","string","volatile-lru,allkeys-lru,volatile-lfu,allkeys-lfu,volatile-random,allkeys-random,volatile-ttl,noeviction"),("timeout","0","integer","0-31536000"),("tcp-keepalive","300","integer","0-300"),("notify-keyspace-events","","string","AKEg$lshztdxe"),("maxmemory-samples","5","integer","1-10")].into_iter().map(|(n,v,t,a)|(n.into(),json!({"ParameterName":n,"ParameterValue":v,"Source":"system","DataType":t,"AllowedValues":a,"IsModifiable":true,"MinimumEngineVersion":"7.0","ChangeType":"immediate"}))).collect()
+    [("cluster-enabled","no","string","yes,no"),("maxmemory-policy","volatile-lru","string","volatile-lru,allkeys-lru,volatile-lfu,allkeys-lfu,volatile-random,allkeys-random,volatile-ttl,noeviction"),("timeout","0","integer","0-31536000"),("tcp-keepalive","300","integer","0-300"),("notify-keyspace-events","","string","AKEg$lshztdxe"),("maxmemory-samples","5","integer","1-10")].into_iter().map(|(n,v,t,a)|(n.into(),json!({"ParameterName":n,"ParameterValue":v,"Source":"system","DataType":t,"AllowedValues":a,"IsModifiable":true,"MinimumEngineVersion":"7.0","ChangeType":"immediate"}))).collect()
 }
 fn settings(doc: &Value) -> BTreeMap<String, String> {
     let mut values: BTreeMap<_, _> = defaults()
         .into_iter()
+        .filter(|(k, _)| k != "cluster-enabled")
         .map(|(k, v)| (k, v["ParameterValue"].as_str().expect("default").into()))
         .collect();
     for (k, v) in doc["Parameters"].as_object().expect("parameters") {
+        if k == "cluster-enabled" {
+            continue;
+        }
         values.insert(
             k.clone(),
             v["ParameterValue"].as_str().expect("parameter").into(),
@@ -380,6 +394,11 @@ fn parameter_change(
         definition["Source"] = json!("user");
         doc["Parameters"][key] = definition;
     }
+    if doc["Parameters"]["cluster-enabled"]
+        != load(db, ctx, "parametergroup", &name)?["Parameters"]["cluster-enabled"]
+    {
+        check_group_use(db, ctx, "parametergroup", &name)?;
+    }
     save(db, ctx, "parametergroup", &name, &doc)?;
     for mut cluster in list(db, ctx, "cluster")? {
         if cluster["CacheParameterGroup"]["CacheParameterGroupName"] == name {
@@ -401,7 +420,7 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
     }
     if kind == "parametergroup"
         && let Some(family) = name.strip_prefix("default.")
-        && engine::FAMILIES.contains(&family)
+        && engine::FAMILIES.contains(&family.strip_suffix(".cluster.on").unwrap_or(family))
     {
         return Ok(default_group(ctx, family));
     }
@@ -597,6 +616,8 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         "PreferredCacheClusterAZs" => "AvailabilityZone",
         "CacheNodeIdsToReboot" => "CacheNodeId",
         "ReplicaConfiguration" => "ConfigureShard",
+        "NodeGroupConfiguration" => "NodeGroupConfiguration",
+        "ReplicaAvailabilityZones" => "AvailabilityZone",
         "PreferredAvailabilityZones" => "PreferredAvailabilityZone",
         _ => "member",
     };

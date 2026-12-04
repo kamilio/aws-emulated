@@ -106,7 +106,14 @@ pub(super) fn modify(
             .map(str::to_owned)
             .unwrap_or_else(|| {
                 if old.starts_with("default.") {
-                    format!("default.{family}")
+                    format!(
+                        "default.{family}{}",
+                        if doc["Local"].get("Shard").is_some() {
+                            ".cluster.on"
+                        } else {
+                            ""
+                        }
+                    )
                 } else {
                     old.into()
                 }

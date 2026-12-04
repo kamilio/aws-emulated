@@ -9,6 +9,7 @@ pub(super) fn change(
 ) -> Result<Value, Error> {
     let id = required(input, "ReplicationGroupId")?.to_lowercase();
     let mut group = load(db, ctx, "replicationgroup", &id)?;
+    if group["ClusterEnabled"] == true { return Err(Error::unsupported("Cluster-mode replica-count updates")); }
     if group["Status"] != "available" {
         return Err(Error::new(
             "InvalidReplicationGroupState",

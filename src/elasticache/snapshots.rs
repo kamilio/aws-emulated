@@ -93,6 +93,7 @@ pub(super) fn create(
             "Cluster must be available",
         ));
     }
+    if cluster["Local"].get("Shard").is_some() { return Err(Error::unsupported("Cluster-mode snapshot capture")); }
     if cluster["CacheNodeType"] == "cache.t1.micro" {
         return Err(Error::new(
             "SnapshotFeatureNotSupportedFault",

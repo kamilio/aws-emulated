@@ -112,6 +112,7 @@ def test_native_permissions_rotation_scaling_failover_and_restart(emulator):
         active(api)
         assert pids(database) == original
         assert command(connection, 'SET', 'app:key', 'forbidden').startswith(b'-NOPERM')
+        assert command(connection, 'CLUSTER', 'SLOTS').startswith(b'-NOPERM')
         assert command(connection, 'GET', 'app:key') == b'value'
         for endpoint in [writer,group['NodeGroups'][0]['ReaderEndpoint']]:
             for password in [PASSWORD,NEXT]:
