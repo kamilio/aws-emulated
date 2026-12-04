@@ -143,9 +143,9 @@ fn endpoint_publication_has_assigned_ports_exclusive_ownership_and_crash_recover
 
 impl Workspace {
     fn stack(&self, services: &[(&str, &str)]) -> Process {
-        self.stack_at(services, "127.0.0.1:0")
+        self.stack_at(services, "127.0.0.1:0", false)
     }
-    fn stack_at(&self, services: &[(&str, &str)], bind: &str) -> Process {
+    fn stack_at(&self, services: &[(&str, &str)], bind: &str, tls: bool) -> Process {
         let mut command = Command::new(env!("CARGO_BIN_EXE_aws-mock"));
         command
             .args(["stack", "--bind", bind])
@@ -154,6 +154,7 @@ impl Workspace {
         for (name, binary) in services {
             command.arg("--service").arg(format!("{name}={binary}"));
         }
+        if tls { command.arg("--tls"); }
         // The launcher must not inherit a public AWS endpoint into its children.
         command.env("AWS_MOCK_ENDPOINT", "https://s3.amazonaws.com");
         Process {
@@ -417,6 +418,14 @@ fn killing_launcher_stops_its_owned_children() {
 #[test]
 #[ignore = "Requires cli,s3, AWS_MOCK_SQS_BINARY and .tools/terraform; downloads AWS providers"]
 fn terraform_refresh_import_and_destroy_preserve_stable_discovery() {
+    terraform_lifecycle(false);
+}
+#[test]
+#[ignore = "Requires cli,s3, AWS_MOCK_SQS_BINARY and .tools/terraform"]
+fn terraform_trusted_https_preserves_independent_discovery_and_fanout() {
+    terraform_lifecycle(true);
+}
+fn terraform_lifecycle(tls: bool) {
     let sqs_binary = std::env::var("AWS_MOCK_SQS_BINARY").unwrap();
     let terraform = std::env::var_os("AWS_MOCK_TERRAFORM_BINARY")
         .map(PathBuf::from)
@@ -441,12 +450,14 @@ fn terraform_refresh_import_and_destroy_preserve_stable_discovery() {
             eprintln!("Terraform {version}: {}", arguments.join(" "));
             let output = configuration.join("command.log");
             let log = fs::File::create(&output).unwrap();
+            let mut command = Command::new(&terraform);
+            if tls { command.env("AWS_CA_BUNDLE",configuration.join("ca.pem")); }
             let mut process = Process {
-                child: Command::new(&terraform)
+                child: command
                     .args(arguments)
                     .current_dir(&configuration)
                     .env("TMPDIR", &workspace.0)
-                    .env("TF_VAR_discovery_file", workspace.0.join("endpoints.json"))
+                    .env("TF_VAR_discovery_file", workspace.0.join(if tls {"provider-endpoints.json"} else {"endpoints.json"}))
                     .env("TF_INPUT", "0")
                     .env("CHECKPOINT_DISABLE", "1")
                     .env("AWS_EC2_METADATA_DISABLED", "true")
@@ -473,8 +484,24 @@ fn terraform_refresh_import_and_destroy_preserve_stable_discovery() {
             ("s3", env!("CARGO_BIN_EXE_aws-mock")),
             ("sqs", sqs_binary.as_str()),
         ];
-        let mut stack = workspace.stack_at(&services, "0.0.0.0:0");
+        let mut stack = workspace.stack_at(&services, "0.0.0.0:0", tls);
         let original = announcement(&workspace.0.join("endpoints.json"), &mut stack);
+        let certificate_bundle = |endpoints:&Value| runtime.block_on(async {
+            let mut bundle=String::new();
+            for service in ["s3","sqs"] {
+                let response=reqwest::get(format!("{}/_aws/ca.pem",endpoints["services"][service].as_str().unwrap())).await.unwrap();
+                assert!(response.status().is_success());bundle.push_str(&response.text().await.unwrap());
+            }
+            bundle
+        });
+        if tls {
+            fs::write(configuration.join("ca.pem"),certificate_bundle(&original)).unwrap();
+            let mut external=original.clone();
+            for value in external["services"].as_object_mut().unwrap().values_mut() {
+                *value=json!(value.as_str().unwrap().replacen("http:","https:",1));
+            }
+            fs::write(workspace.0.join("provider-endpoints.json"),external.to_string()).unwrap();
+        }
         run(&["init", "-no-color", "-lockfile=readonly"]);
         run(&["apply", "-no-color", "-auto-approve"]);
         run(&["plan", "-no-color", "-detailed-exitcode"]);
@@ -487,9 +514,10 @@ fn terraform_refresh_import_and_destroy_preserve_stable_discovery() {
         run(&["apply", "-no-color", "-auto-approve"]);
         stack.stop();
         await_child_cleanup(&workspace);
-        let mut stack = workspace.stack_at(&services, "0.0.0.0:0");
+        let mut stack = workspace.stack_at(&services, "0.0.0.0:0", tls);
         let replacement = announcement(&workspace.0.join("endpoints.json"), &mut stack);
         assert_eq!(original["services"], replacement["services"]);
+        if tls { assert_eq!(certificate_bundle(&replacement),fs::read_to_string(configuration.join("ca.pem")).unwrap()); }
         run(&["plan", "-no-color", "-detailed-exitcode"]);
         runtime.block_on(verify_discovered_notification(&replacement, "updated"));
         // The provider parses import IDs before contacting the configured local API.
@@ -676,7 +704,7 @@ fn stack_port_conflict_withdraws_discovery_and_recovers_without_readdressing() {
     await_child_cleanup(&workspace);
     drop(occupied);
     // Expanding an existing loopback stack preserves its published URLs and ports.
-    let mut restored = workspace.stack_at(&services, "0.0.0.0:0");
+    let mut restored = workspace.stack_at(&services, "0.0.0.0:0", false);
     let current = announcement(&workspace.0.join("endpoints.json"), &mut restored);
     assert_eq!(current["services"], original["services"]);
     for endpoint in current["services"].as_object().unwrap().values() {

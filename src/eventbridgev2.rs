@@ -37,9 +37,15 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
         CREATE TABLE IF NOT EXISTS eventbridgev2_source_changes(
         arn TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS eventbridgev2_rotations(arn TEXT NOT NULL,token TEXT NOT NULL,request TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(arn,token));
+        CREATE TABLE IF NOT EXISTS eventbridgev2_webhook_domains(domain TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS eventbridgev2_webhooks(arn TEXT PRIMARY KEY,token TEXT NOT NULL,host TEXT NOT NULL UNIQUE,path TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS eventbridgev2_seen_webhooks(arn TEXT NOT NULL REFERENCES eventbridgev2_webhooks(arn) ON DELETE CASCADE,hash TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(arn,hash));
         CREATE TABLE IF NOT EXISTS eventbridgev2_seen_service_events(bus TEXT NOT NULL,id TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(bus,id));")?;
+    // Preserve coverage when enabling TLS for sources created by earlier builds.
+    let mut query = db.prepare("SELECT json_extract(document,'$.EventSourceDetails.WebhookDetails.WebhookUrl') FROM eventbridgev2_sources WHERE json_extract(document,'$.EventSourceDetails.WebhookDetails.WebhookUrl') IS NOT NULL")?;
+    for row in query.query_map([], |r| r.get::<_,String>(0))? {
+        webhooks::cover_domain(db, &row?)?;
+    }
     Ok(())
 }
 fn invalid(message: impl Into<String>) -> Error {

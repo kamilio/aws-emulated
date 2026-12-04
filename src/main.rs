@@ -9,6 +9,7 @@ mod ec2;
 #[cfg(feature = "elbv2")]
 mod elbv2;
 mod endpoints;
+mod https;
 #[cfg(feature = "msk")]
 mod kafka;
 #[cfg(feature = "msk")]
@@ -71,6 +72,9 @@ struct Args {
     data: PathBuf,
     #[arg(long, env = "AWS_MOCK_ENDPOINT")]
     endpoint: Option<String>,
+    /// Accept HTTPS alongside HTTP on the API port, using a persistent local CA.
+    #[arg(long, global = true, env = "AWS_MOCK_TLS")]
+    tls: bool,
     /// Publish this process's endpoints as JSON after service startup.
     #[arg(long, env = "AWS_MOCK_ENDPOINT_FILE")]
     endpoint_file: Option<PathBuf>,
@@ -226,7 +230,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let args = Args::parse();
     if let Some(Command::Stack(stack_args)) = args.command {
-        return stack::run(stack_args, args.bind).await;
+        return stack::run(stack_args, args.bind, args.tls).await;
     }
     let publication = args
         .endpoint_file
@@ -259,6 +263,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("--endpoint must be an HTTP(S) origin".into());
     }
+    let tls = if args.tls { Some(https::Authority::open(store.clone(), &endpoint).map_err(|e| e.to_string())?) } else { None };
     #[cfg(feature = "lambda")]
     let functions = Arc::new(
         lambda::Runtimes::new(
@@ -1399,6 +1404,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     #[cfg(feature = "eventbridgev2")]
     let router = router.layer(axum::middleware::from_fn_with_state(app.clone(), eventbridgev2_webhook));
+    let router = if let Some(authority) = &tls {
+        let ca = authority.certificate().to_owned();
+        router.route("/_aws/ca.pem", get(move || {let ca=ca.clone(); async move { ([("content-type","application/x-pem-file")],ca) }}))
+    } else {router};
     endpoints::write(&address_path, &serde_json::json!(address))?;
     if let Some(publication) = &publication {
         let services = service_names()
@@ -1412,8 +1421,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_started, shutdown_notice) = tokio::sync::oneshot::channel();
     let router = router.layer(axum::middleware::from_fn(aws_mock::request_metadata::capture));
     let serving = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
+        https::Listener::new(listener, tls),
+        router.layer(axum::middleware::from_fn(https::connection_info)).into_make_service_with_connect_info::<https::Connection>(),
     )
     .with_graceful_shutdown(async move {
         shutdown().await;
@@ -1805,6 +1814,7 @@ async fn eventbridgev2_webhook(State(app):State<Arc<App>>, request:axum::extract
 async fn dispatch(
     State(app): State<Arc<App>>,
     ConnectInfo(_peer): ConnectInfo<SocketAddr>,
+    ConnectInfo(_connection): ConnectInfo<https::Connection>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -1943,7 +1953,12 @@ async fn dispatch(
     #[cfg(feature = "eventbridgev2")]
     if headers.get("smithy-protocol").is_some_and(|v| v == "rpc-v2-cbor")
         && aws_mock::eventbridgev2::wire::action(&uri).is_some() {
-        return aws_mock::eventbridgev2::wire::http(&app.store, &app.eventbridgev2_endpoint, app.services.as_ref(), &method, &uri, &headers, &body).await;
+        let endpoint = if aws_mock::eventbridgev2::wire::action(&uri) == Some("CreateEventSource") {
+            let mut endpoint = url::Url::parse(&app.endpoint).expect("validated endpoint");
+            if _connection.secure { let _ = endpoint.set_scheme("https"); }
+            endpoint.to_string()
+        } else {app.eventbridgev2_endpoint.clone()};
+        return aws_mock::eventbridgev2::wire::http(&app.store, &endpoint, app.services.as_ref(), &method, &uri, &headers, &body).await;
     }
     let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
     if let Err(error) = context.resolve_credentials_discovered(&app.store, app.services.as_ref(), &headers, &uri).await {

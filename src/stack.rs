@@ -44,7 +44,7 @@ fn parse_service(value: &str) -> std::result::Result<Service, String> {
     })
 }
 
-pub(crate) async fn run(args: Args, mut bind: SocketAddr) -> Result<()> {
+pub(crate) async fn run(args: Args, mut bind: SocketAddr, tls: bool) -> Result<()> {
     bind.set_port(0);
     let mut names = std::collections::BTreeSet::new();
     for service in &args.services {
@@ -55,7 +55,7 @@ pub(crate) async fn run(args: Args, mut bind: SocketAddr) -> Result<()> {
     let publication = Publication::new(&args.data_dir.join("endpoints.json"))?;
     let mut children = Vec::new();
     let result = tokio::select! {
-        result = serve(&args, bind, &publication, &mut children) => result,
+        result = serve(&args, bind, tls, &publication, &mut children) => result,
         _ = crate::shutdown() => Ok(()),
     };
     // Stop advertising the stack before draining it, but retain exclusive ownership.
@@ -67,12 +67,14 @@ pub(crate) async fn run(args: Args, mut bind: SocketAddr) -> Result<()> {
 async fn serve(
     args: &Args,
     bind: SocketAddr,
+    tls: bool,
     publication: &Publication,
     children: &mut Vec<Child>,
 ) -> Result<()> {
     for service in &args.services {
         let directory = args.data_dir.join(&service.name);
         let mut command = Command::new(&service.executable);
+        if tls { command.arg("--tls"); }
         command
             .arg("--bind")
             .arg(bind.to_string())

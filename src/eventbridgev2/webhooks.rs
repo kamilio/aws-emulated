@@ -13,6 +13,13 @@ use sha2::{Digest, Sha256};
 fn now() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }
+pub(super) fn cover_domain(db: &Connection, url: &str) -> Result<(), Error> {
+    let url = reqwest::Url::parse(url).map_err(|_| invalid("Invalid saved webhook URL"))?;
+    let domain = url.host_str().and_then(|host| host.split_once('.')).map(|(_,suffix)|suffix)
+        .ok_or_else(|| invalid("Invalid webhook hostname"))?;
+    db.execute("INSERT OR IGNORE INTO eventbridgev2_webhook_domains(domain) VALUES(?1)", [domain])?;
+    Ok(())
+}
 fn fingerprint(input: &Value) -> String {
     let mut input = input.clone();
     input.as_object_mut().unwrap().remove("ClientToken");
@@ -177,6 +184,7 @@ pub(super) async fn handle(
                         &uuid::Uuid::new_v4().simple().to_string()[..25]
                     );
                     let (host, path, url) = url(ctx)?;
+                    cover_domain(&tx, &url)?;
                     let owner = if cfg!(feature = "secretsmanager") {
                         "local"
                     } else {
