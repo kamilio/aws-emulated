@@ -22,7 +22,7 @@ name = "sqs"
 required-features = ["sqs"]
 
 [features]
-default = ["oam", "route53resolver", "resourcegroupstaggingapi", "cloudtrail", "rdsdata", "cloudfrontkeyvaluestore", "cloudfront", "pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
+default = ["rum", "oam", "route53resolver", "resourcegroupstaggingapi", "cloudtrail", "rdsdata", "cloudfrontkeyvaluestore", "cloudfront", "pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
 route53resolver = ["discovery", "dep:chrono", "dep:sha2", "dep:hickory-proto", "dep:ciborium"]
 resourcegroupstaggingapi = ["discovery", "dep:ciborium"]
 cloudtrail = ["discovery", "dep:base64", "dep:chrono", "dep:flate2"]
@@ -31,6 +31,7 @@ cloudfront = ["dep:flate2", "dep:rsa", "dep:p256", "dep:sha2", "sha1/oid", "sha2
 pipes = ["discovery", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:regex", "dep:bigdecimal", "dep:ipnet", "dep:futures-util", "serde_json/arbitrary_precision"]
 appconfigdata = ["discovery", "dep:base64"]
 appconfig = ["serde_json/arbitrary_precision", "dep:base64", "dep:chrono", "dep:percent-encoding"]
+rum = ["dep:base64", "dep:percent-encoding", "dep:chrono", "dep:regex"]
 oam = ["dep:base64", "dep:percent-encoding"]
 xray = ["dep:base64", "dep:sha2"]
 firehose = ["dep:bytes", "dep:kafka-protocol", "dep:lz4", "dep:zstd", "dep:md-5", "kafka-protocol?/gzip", "kafka-protocol?/snappy", "kafka-protocol?/lz4", "kafka-protocol?/zstd", "dep:prost", "dep:base64", "dep:chrono", "dep:chrono-tz", "dep:flate2", "dep:zip", "dep:snap"]

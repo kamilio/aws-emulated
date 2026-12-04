@@ -55,6 +55,8 @@ impl Store {
         #[cfg(all(feature = "discovery", any(feature="ec2", feature="route53", feature="ecs", feature="eks")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS dns_resolver_owners(account TEXT NOT NULL,region TEXT NOT NULL,vpc TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(account,region,vpc));
             CREATE TABLE IF NOT EXISTS dns_route53_bindings(account TEXT NOT NULL,region TEXT NOT NULL,vpc TEXT NOT NULL,PRIMARY KEY(account,region,vpc));")?;
+        #[cfg(feature = "rum")]
+        crate::rum::migrate(&connection)?;
         #[cfg(feature = "oam")]
         crate::oam::migrate(&connection)?;
         #[cfg(feature = "route53resolver")]

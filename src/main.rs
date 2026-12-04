@@ -1691,6 +1691,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("sqs", cfg!(feature = "sqs")),
         ("sns", cfg!(feature = "sns")),
         ("ses", cfg!(feature = "ses")),
+        ("rum", cfg!(feature = "rum")),
         ("oam", cfg!(feature = "oam")),
         ("xray", cfg!(feature = "xray")),
         ("resourcegroupstaggingapi", cfg!(feature = "resourcegroupstaggingapi")),
@@ -1963,6 +1964,10 @@ async fn dispatch(
     #[cfg(feature = "appconfig")]
     if aws_mock::appconfig::is_request(&uri, &headers) {
         return aws_mock::appconfig::http(&app.store, &context, &method, &uri, &headers, body);
+    }
+    #[cfg(feature = "rum")]
+    if aws_mock::rum::is_request(&uri, &headers) {
+        return aws_mock::rum::http(&app.store, &context, &method, &uri, &headers, body);
     }
     #[cfg(feature = "oam")]
     if aws_mock::oam::is_request(&uri, &headers) {

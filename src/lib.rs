@@ -66,6 +66,9 @@ pub mod appconfigdata;
 #[cfg(feature = "appconfig")]
 pub mod appconfig;
 
+#[cfg(feature = "rum")]
+pub mod rum;
+
 #[cfg(feature = "oam")]
 pub mod oam;
 
