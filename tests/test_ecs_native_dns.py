@@ -54,7 +54,8 @@ def test_native_private_dns_scope_forwarding_outages_restart_and_cleanup(native,
         networks.append((vpc, subnet, group, zone))
         arn = ecs.run_task(cluster='app', taskDefinition='dns', launchType='FARGATE', networkConfiguration=configuration(subnet, group))['tasks'][0]['taskArn']
         if index == 0:
-            until(lambda: (root / 'dns-install.log').exists(), 900)
+            install = root / 'dns-install.log'
+            until(lambda: install.exists() and 'STEP 1/3' in install.read_text(), 900)
             process.kill(); process.wait(timeout=15)
             process, restored = start(True, '--dns-bind', '127.0.0.1:0')
             assert restored == endpoint
