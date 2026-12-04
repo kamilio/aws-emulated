@@ -327,3 +327,12 @@ one at http://mozilla.org/MPL/2.0/.
       of your accepting any such warranty or additional liability.
 
    END OF TERMS AND CONDITIONS
+
+Native EKS runtime downloads
+
+The native EKS installer downloads the official k3s v1.35.0+k3s1 binary and
+airgap image archive, verified by their pinned SHA-256 digests. They are not
+bundled in this repository. k3s is licensed under Apache-2.0:
+https://github.com/k3s-io/k3s/tree/v1.35.0%2Bk3s1
+The airgap archive contains upstream container images with their own licenses.
+The Debian guest image is installed separately by install-ec2-runtime.py.
