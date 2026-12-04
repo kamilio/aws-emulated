@@ -1,5 +1,6 @@
 //! Durable webhook source management with separately owned encrypted credentials.
 mod config;
+mod keys;
 pub(super) use config::key_scope;
 mod auth;
 mod json;
@@ -140,11 +141,13 @@ pub(super) async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    let key_check = keys::check(store, ctx, action, input, services).await?;
     let mut acquire = None;
     let arn;
     {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
+        if let Some(check) = &key_check { check.current(&tx, ctx, action, input)?; }
         match action {
             "CreateEventSource" => {
                 let source_name = required(input, "Name")?;
@@ -176,6 +179,7 @@ pub(super) async fn handle(
                     arn = previous;
                 } else {
                     if tx.query_row("SELECT EXISTS(SELECT 1 FROM eventbridgev2_sources WHERE account=?1 AND region=?2 AND name=?3)",params![ctx.account,ctx.region,source_name],|r|r.get::<_,bool>(0))? { return Err(error("ResourceAlreadyExistsException", "Resource already exists", StatusCode::CONFLICT)); }
+                    if let Some(check) = &key_check { check.customer_managed(ctx)?; }
                     tag_limit(tags.len())?;
                     arn = format!(
                         "arn:{}:events:{}:{}:event-sourcev2/webhook/{source_name}/{}",
@@ -230,13 +234,14 @@ pub(super) async fn handle(
                     ));
                 }
                 sources::not_busy(&tx, &arn)?;
+                if let Some(check) = &key_check { check.customer_managed(ctx)?; }
                 let old_key = text(previous, "KmsKeyIdentifier")?.unwrap_or("").to_owned();
                 sources::description(input, &mut doc)?;
                 doc["LastModifiedTime"] = json!(now());
                 let mut changed_key = false;
                 if let Some((configuration, _)) = replacement {
                     let key = text(&configuration[WEBHOOK], "KmsKeyIdentifier")?.unwrap_or("");
-                    changed_key = !key.is_empty() || key != old_key;
+                    changed_key = key != old_key;
                     doc["Configuration"] = configuration;
                 }
                 if changed_key {

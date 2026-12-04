@@ -747,3 +747,28 @@ async fn delayed_rotation_cannot_publish_after_release_or_public_version_creatio
     peer.abort();
     let _ = peer.await;
 }
+
+#[tokio::test]
+async fn key_inspection_preserves_ownership_without_creating_or_decrypting_credentials() {
+    let dir = Directory::new();
+    let store = Store::open(&dir.0.join("state.sqlite")).unwrap();
+    let key = aws_mock::kms::handle(&store, &ctx(), "CreateKey", &json!({})).unwrap()["KeyMetadata"]["KeyId"].clone();
+    let metadata = call(&store,"DescribeWebhookKey",json!({"KmsKeyIdentifier":key})).await;
+    assert_eq!(metadata["KeyMetadata"]["KeyId"],key);
+    assert_eq!(store.lock().unwrap().query_row("SELECT count(*) FROM secrets",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(store.lock().unwrap().query_row("SELECT count(*) FROM secret_webhook_owners",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    let mut input = request("STATIC_TOKEN");
+    input["KmsKeyIdentifier"]=key.clone();
+    let created = call(&store,"AcquireWebhookSecret",input.clone()).await;
+    let versions = || store.lock().unwrap().query_row("SELECT group_concat(document) FROM secret_versions WHERE arn=?1", [created["ARN"].as_str().unwrap()], |r| r.get::<_,String>(0)).unwrap();
+    let before = versions();
+    aws_mock::kms::handle(&store,&ctx(),"DisableKey",&json!({"KeyId":key})).unwrap();
+    assert_eq!(call(&store,"DescribeWebhookKey",json!({"Token":input["Token"],"KmsKeyIdentifier":key})).await["KeyMetadata"]["KeyState"],"Disabled");
+    assert_eq!(versions(), before);
+    // Public deletion of a secret does not discard its persisted KMS owner.
+    secrets::handle(&store,&ctx(),"DeleteSecret",&json!({"SecretId":created["ARN"],"ForceDeleteWithoutRecovery":true})).unwrap();
+    assert_eq!(call(&store,"DescribeWebhookKey",json!({"Token":input["Token"],"KmsKeyIdentifier":key})).await["KeyMetadata"]["KeyId"],key);
+    store.lock().unwrap().execute("UPDATE secret_webhook_owners SET remote_kms=1 WHERE token=?1",[input["Token"].as_str().unwrap()]).unwrap();
+    let error=secrets::handle_webhook(&store,&ctx(),"DescribeWebhookKey",&json!({"Token":input["Token"],"KmsKeyIdentifier":key}),None).await.unwrap_err();
+    assert_eq!(error.code,"ServiceDisabled");
+}

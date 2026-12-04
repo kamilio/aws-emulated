@@ -60,7 +60,9 @@ EventBridge V2 webhook semantic validation references WebhookEventsConfiguration
 and EventBridgeV2EventSources at the same pinned Floci revision.
 tests/fixtures/eventbridgev2-webhook-config.json captures 55 semantic calls
 from WebhookEventsConfigurationsTest, executed with its original assertions.
-The Floci MIT license below applies to this reference and fixture as well.
+Webhook KMS key lookup ordering, managed-key error text and same-key update
+regressions also reference EventBridgeV2EventSourcesTest at that revision.
+The Floci MIT license below applies to these references and fixtures as well.
 
 MIT License
 

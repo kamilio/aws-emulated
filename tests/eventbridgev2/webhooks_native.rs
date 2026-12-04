@@ -479,3 +479,6 @@ async fn native_webhook_ingestion_keeps_durable_delivery_and_original_owners() {
     assert!(secret(&secrets.endpoint,"DescribeSecret",json!({"SecretId":created["EventSourceDetails"]["WebhookDetails"]["SecretArn"]})).await["DeletedDate"].as_f64().is_some());
     assert!(kms.child.try_wait().unwrap().is_none());
 }
+
+#[path = "webhook_key_native.rs"]
+mod keys;

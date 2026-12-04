@@ -2242,7 +2242,7 @@ async fn dispatch(
             .await
         }
         #[cfg(feature = "secretsmanager")]
-        "AwsEmulatedSecretsManager" if matches!(request.action.as_str(),"AcquireWebhookSecret"|"DescribeWebhookSecret"|"DescribeWebhookSecretChange"|"RotateWebhookSecret"|"UpdateWebhookSecretKey"|"ReleaseWebhookSecret") => secretsmanager::handle_webhook(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
+        "AwsEmulatedSecretsManager" if matches!(request.action.as_str(),"DescribeWebhookKey"|"AcquireWebhookSecret"|"DescribeWebhookSecret"|"DescribeWebhookSecretChange"|"RotateWebhookSecret"|"UpdateWebhookSecretKey"|"ReleaseWebhookSecret") => secretsmanager::handle_webhook(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "secretsmanager")]
         "AwsEmulatedSecretsManager" => secretsmanager::handle_rds(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "secretsmanager")]

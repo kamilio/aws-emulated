@@ -92,6 +92,32 @@ fn initial(input: &Value, auth: &str) -> Result<String, Error> {
         value.map(Ok).unwrap_or_else(generated)
     }
 }
+async fn describe_key(
+    store: &Store,
+    ctx: &Context,
+    id: &str,
+    remote: bool,
+    discovery: Option<&Discovery>,
+) -> Result<Value, Error> {
+    if remote {
+        services(discovery)?
+            .json(ctx, "kms", "TrentService.DescribeKey", &json!({"KeyId":id}))
+            .await
+    } else {
+        #[cfg(feature = "kms")]
+        {
+            crate::kms::handle(store, ctx, "DescribeKey", &json!({"KeyId":id}))
+        }
+        #[cfg(not(feature = "kms"))]
+        {
+            let _ = store;
+            return Err(Error::new(
+                "ServiceDisabled",
+                "The local KMS owner is disabled",
+            ));
+        }
+    }
+}
 async fn key(
     store: &Store,
     ctx: &Context,
@@ -102,24 +128,7 @@ async fn key(
     let id = input
         .filter(|s| !s.is_empty())
         .unwrap_or("alias/aws/secretsmanager");
-    let result = if remote {
-        services(discovery)?
-            .json(ctx, "kms", "TrentService.DescribeKey", &json!({"KeyId":id}))
-            .await?
-    } else {
-        #[cfg(feature = "kms")]
-        {
-            crate::kms::handle(store, ctx, "DescribeKey", &json!({"KeyId":id}))?
-        }
-        #[cfg(not(feature = "kms"))]
-        {
-            let _ = store;
-            return Err(Error::new(
-                "ServiceDisabled",
-                "The local KMS owner is disabled",
-            ));
-        }
-    };
+    let result = describe_key(store, ctx, id, remote, discovery).await?;
     let key = &result["KeyMetadata"];
     if key["KeySpec"] != "SYMMETRIC_DEFAULT"
         || key["KeyUsage"] != "ENCRYPT_DECRYPT"
@@ -218,6 +227,18 @@ pub async fn handle(
     input: &Value,
     discovery: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    if action == "DescribeWebhookKey" {
+        let key = required(input, "KmsKeyIdentifier")?;
+        let remote = if let Some(token) = supplied(input, "Token")? {
+            uuid::Uuid::parse_str(&token).map_err(|_| invalid("Invalid webhook ownership token"))?;
+            match receipt(&*store.lock()?, ctx, &token)? {
+                Some((_, _, _, _, true)) => return Err(not_found("Webhook secret ownership was released")),
+                Some((_, _, _, remote, false)) => remote,
+                None => !cfg!(feature = "kms"),
+            }
+        } else { !cfg!(feature = "kms") };
+        return describe_key(store, ctx, key, remote, discovery).await;
+    }
     let token = required(input, "Token")?;
     uuid::Uuid::parse_str(token).map_err(|_| invalid("Invalid webhook ownership token"))?;
     if action == "ReleaseWebhookSecret" {

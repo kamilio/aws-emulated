@@ -443,3 +443,7 @@ mod ingestion;
 #[cfg(all(feature="secretsmanager",feature="kms"))]
 #[path = "webhook_semantics.rs"]
 mod semantics;
+
+#[cfg(all(feature="secretsmanager",feature="kms"))]
+#[path = "webhook_keys.rs"]
+mod keys;
