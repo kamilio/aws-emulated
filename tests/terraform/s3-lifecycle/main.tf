@@ -1,12 +1,13 @@
 terraform {
   required_version = ">= 1.15.8"
   required_providers {
-    aws = { source = "hashicorp/aws", version = "= 6.70.0" }
+    aws = { source = "hashicorp/aws", version = "= 6.74.0" }
   }
 }
 variable "endpoint" { type = string }
 variable "days" { default = 1 }
 variable "prefix" { default = "expire/" }
+variable "storage_class" { default = "STANDARD_IA" }
 variable "status" { default = "Enabled" }
 variable "minimum_size" { default = "all_storage_classes_128K" }
 provider "aws" {
@@ -65,6 +66,25 @@ resource "aws_s3_bucket_lifecycle_configuration" "app" {
     status = var.status
     filter { prefix = "uploads/" }
     abort_incomplete_multipart_upload { days_after_initiation = var.days }
+  }
+  rule {
+    id     = "archive-versions"
+    status = var.status
+    filter {
+      and {
+        prefix                   = "archive/"
+        object_size_greater_than = 0
+      }
+    }
+    transition {
+      days          = var.days
+      storage_class = var.storage_class
+    }
+    noncurrent_version_transition {
+      noncurrent_days           = var.days
+      newer_noncurrent_versions = 1
+      storage_class             = var.storage_class
+    }
   }
   depends_on = [aws_s3_bucket_versioning.app]
 }

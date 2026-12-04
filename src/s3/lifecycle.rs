@@ -1,4 +1,5 @@
-//! Bucket lifecycle expiration, noncurrent versions and abandoned multipart uploads.
+//! Bucket lifecycle expiration, transitions and abandoned multipart uploads.
+mod transitions;
 use super::*;
 use roxmltree::Node;
 
@@ -9,6 +10,8 @@ struct Rule {
     expiration: Option<Expiration>,
     noncurrent: Option<(Option<i64>, Option<usize>)>,
     abort: Option<i64>,
+    transitions: Vec<transitions::Transition>,
+    noncurrent_transitions: Vec<transitions::Transition>,
 }
 #[derive(Default)]
 struct Filter {
@@ -138,6 +141,7 @@ fn parse(body: &[u8]) -> Result<Vec<Rule>, Error> {
                     | "NoncurrentDays"
                     | "NewerNoncurrentVersions"
                     | "DaysAfterInitiation"
+                    | "StorageClass"
             )
     }) {
         if scalar.children().any(|n| n.is_element()) {
@@ -147,11 +151,6 @@ fn parse(body: &[u8]) -> Result<Vec<Rule>, Error> {
     let mut rules = Vec::new();
     let mut ids = BTreeSet::new();
     for node in root.children().filter(Node::is_element) {
-        if child(node, "Transition").is_some()
-            || child(node, "NoncurrentVersionTransition").is_some()
-        {
-            return Err(Error::unsupported("S3 lifecycle storage-class transitions"));
-        }
         elements(
             node,
             &[
@@ -162,8 +161,10 @@ fn parse(body: &[u8]) -> Result<Vec<Rule>, Error> {
                 "Expiration",
                 "NoncurrentVersionExpiration",
                 "AbortIncompleteMultipartUpload",
+                "Transition",
+                "NoncurrentVersionTransition",
             ],
-            &[],
+            &["Transition", "NoncurrentVersionTransition"],
         )?;
         let id = child_text(node, "ID").unwrap_or_default().to_owned();
         if id.len() > 255 || (!id.is_empty() && !ids.insert(id.clone())) {
@@ -251,7 +252,15 @@ fn parse(body: &[u8]) -> Result<Vec<Rule>, Error> {
                 "Multipart expiration requires a prefix-only filter",
             ));
         }
-        if expiration.is_none() && noncurrent.is_none() && abort.is_none() {
+        let transitions = transitions::parse(node, false)?;
+        let noncurrent_transitions = transitions::parse(node, true)?;
+        transitions::validate_expiration(&transitions, &expiration)?;
+        if expiration.is_none()
+            && noncurrent.is_none()
+            && abort.is_none()
+            && transitions.is_empty()
+            && noncurrent_transitions.is_empty()
+        {
             return Err(invalid("Lifecycle rule requires an action"));
         }
         rules.push(Rule {
@@ -261,6 +270,8 @@ fn parse(body: &[u8]) -> Result<Vec<Rule>, Error> {
             expiration,
             noncurrent,
             abort,
+            transitions,
+            noncurrent_transitions,
         });
     }
     if rules.is_empty() || rules.len() > 1000 {
@@ -401,7 +412,7 @@ pub(super) fn header(
     }))
 }
 
-/// Apply up to 1,000 lifecycle deletions/aborts atomically with their notifications.
+/// Apply up to 1,000 lifecycle deletions, transitions and aborts with their notifications.
 /// The standalone server runs this each second; embedded S3 also runs it on API access.
 pub fn expire(store: &Store) -> Result<usize, Error> {
     let mut db = store.lock()?;
@@ -425,10 +436,13 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
         if rules.is_empty() {
             continue;
         }
-        let keys = if rules
-            .iter()
-            .any(|rule| matches!(rule.expiration, Some(Expiration::Date(date)) if date <= at))
-        {
+        let keys = if rules.iter().any(|rule| {
+            matches!(rule.expiration, Some(Expiration::Date(date)) if date <= at)
+                || rule
+                    .transitions
+                    .iter()
+                    .any(|t| t.date.is_some_and(|date| date <= at))
+        }) {
             let mut stmt =
                 tx.prepare("SELECT DISTINCT key FROM s3_objects WHERE bucket=?1 ORDER BY key")?;
             stmt.query_map([&bucket], |r| r.get::<_, String>(0))?
@@ -444,6 +458,11 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                     Some(Expiration::Days(days)) => Some(days),
                     _ => None,
                 })
+                .chain(
+                    rules
+                        .iter()
+                        .flat_map(|rule| rule.transitions.iter().filter_map(|t| t.days)),
+                )
                 .min()
             {
                 // after_days(since, days) <= at iff since < this UTC midnight.
@@ -477,6 +496,11 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
             } else if let Some(days) = rules
                 .iter()
                 .filter_map(|rule| rule.noncurrent.and_then(|(days, _)| days))
+                .chain(
+                    rules
+                        .iter()
+                        .flat_map(|rule| rule.noncurrent_transitions.iter().filter_map(|t| t.days)),
+                )
                 .min()
             {
                 let before = (at.div_euclid(86400) - days) * 86400;
@@ -503,7 +527,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                 })?
                 .collect::<Result<Vec<_>, _>>()?
             };
-            for (rank, (version, _, size, _, noncurrent, tags)) in
+            for (rank, (version, deleted, size, _, noncurrent, tags)) in
                 versions.iter().skip(1).enumerate()
             {
                 let mut due = false;
@@ -520,16 +544,38 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                         break;
                     }
                 }
-                if due && count < 1000 {
-                    if let Some(object) = load_object(&tx, &bucket, &key, Some(version), false, None)? {
-                        match object_lock::protect(&object, false) {
-                            Ok(()) => {}
-                            Err(error) if error.code == "AccessDenied" => continue,
-                            Err(error) => return Err(error),
+                if count >= 1000 {
+                    break;
+                }
+                let Some(object) = load_object(&tx, &bucket, &key, Some(version), false, None)?
+                else {
+                    continue;
+                };
+                if due {
+                    match object_lock::protect(&object, false) {
+                        Ok(()) => {
+                            delete_object(&tx, &bucket, &key, Some(version), &config, false, true)?;
+                            count += 1;
+                            continue;
                         }
+                        Err(error) if error.code == "AccessDenied" => {}
+                        Err(error) => return Err(error),
                     }
-                    delete_object(&tx, &bucket, &key, Some(version), &config, false, true)?;
-                    count += 1;
+                }
+                if !deleted
+                    && let Some(since) = noncurrent
+                    && let Some((class, _)) = transitions::select(
+                        &rules,
+                        &config,
+                        &key,
+                        &object,
+                        Some((*since, rank)),
+                        at,
+                    )?
+                {
+                    count += usize::from(transitions::apply(
+                        &tx, &bucket, &key, &config, &object, class,
+                    )?);
                 }
             }
             if let Some((version, deleted, size, modified, _, tags)) = versions.first() {
@@ -542,30 +588,54 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                 } else {
                     false
                 };
-                let mut due = false;
+                let mut expiry = BTreeSet::new();
                 for rule in &rules {
                     if let Some(expiration) = &rule.expiration
                         && (!*deleted || alone)
                         && rule.filter.matches(&key, *size, tags)?
                     {
-                        due = expiration.at(*modified).is_some_and(|date| date <= at)
-                            || (alone && matches!(expiration, Expiration::DeleteMarker(true)));
-                        if due {
-                            break;
+                        let due = expiration.at(*modified).or_else(|| {
+                            (alone && matches!(expiration, Expiration::DeleteMarker(true)))
+                                .then_some(at)
+                        });
+                        if let Some(due) = due.filter(|date| *date <= at) {
+                            expiry.insert(due);
                         }
                     }
                 }
-                if due && count < 1000 {
-                    delete_object(
-                        &tx,
-                        &bucket,
-                        &key,
-                        if *deleted { Some(version) } else { None },
-                        &config,
-                        false,
-                        true,
-                    )?;
-                    count += 1;
+                if count < 1000 {
+                    let object = load_object(&tx, &bucket, &key, Some(version), false, None)?
+                        .expect("selected version");
+                    let transition = if *deleted {
+                        None
+                    } else {
+                        transitions::select(&rules, &config, &key, &object, None, at)?
+                    };
+                    let marker = config.get("versioning").is_some();
+                    let transition_wins = transition.is_some_and(|(_, due)| {
+                        expiry.is_empty() || (marker && expiry.iter().all(|date| *date == due))
+                    });
+                    if transition_wins {
+                        count += usize::from(transitions::apply(
+                            &tx,
+                            &bucket,
+                            &key,
+                            &config,
+                            &object,
+                            transition.expect("selected transition").0,
+                        )?);
+                    } else if !expiry.is_empty() {
+                        delete_object(
+                            &tx,
+                            &bucket,
+                            &key,
+                            if *deleted { Some(version) } else { None },
+                            &config,
+                            false,
+                            true,
+                        )?;
+                        count += 1;
+                    }
                 }
             }
             if count >= 1000 {

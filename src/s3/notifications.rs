@@ -88,6 +88,7 @@ pub(super) fn parse(ctx: &Context, body: &[u8]) -> Result<(Vec<Target>, bool), E
                     | "s3:ObjectRemoved:*"
                     | "s3:ObjectRemoved:Delete"
                     | "s3:ObjectRemoved:DeleteMarkerCreated"
+                    | "s3:LifecycleTransition"
                     | "s3:LifecycleExpiration:*"
                     | "s3:LifecycleExpiration:Delete"
                     | "s3:LifecycleExpiration:DeleteMarkerCreated"
@@ -341,7 +342,16 @@ pub(super) fn emit(
     }
     let sequence:i64 = db.query_row("INSERT INTO s3_notification_sequences(bucket,key,sequence) VALUES(?1,?2,1) ON CONFLICT(bucket,key) DO UPDATE SET sequence=sequence+1 RETURNING sequence", params![bucket,key], |r| r.get(0))?;
     let mut record = json!({"eventVersion":"2.1","eventSource":"aws:s3","awsRegion":ctx.region,"eventTime":timestamp(now()),"eventName":event,"userIdentity":{"principalId":ctx.account},"responseElements":{"x-amz-request-id":uuid::Uuid::new_v4().to_string(),"x-amz-id-2":"local"},"s3":{"s3SchemaVersion":"1.0","bucket":{"name":bucket,"ownerIdentity":{"principalId":ctx.account},"arn":format!("arn:{}:s3:::{bucket}",ctx.partition())},"object":{"key":encoded(key),"sequencer":format!("{sequence:016X}")}}});
-    let lifecycle = event.starts_with("LifecycleExpiration:");
+    let transition = event == "LifecycleTransition";
+    let lifecycle = event.starts_with("LifecycleExpiration:") || transition;
+    let storage_class = if transition {
+        let raw: String = db.query_row("SELECT headers FROM s3_objects WHERE bucket=?1 AND key=?2 AND version=?3", params![bucket, key, version], |r| r.get(0))?;
+        let headers = serde_json::from_str(&raw)?;
+        Some(storage::class(&headers).to_owned())
+    } else { None };
+    if let Some(class) = &storage_class {
+        record["lifecycleEventData"] = json!({"transitionEventData":{"destinationStorageClass":class}});
+    }
     if lifecycle {
         record["eventVersion"] = json!("2.3");
         record["userIdentity"]["principalId"] = json!("s3.amazonaws.com");
@@ -355,11 +365,12 @@ pub(super) fn emit(
         record["s3"]["object"]["eTag"] = json!(etag.trim_matches('"'));
     }
     if eventbridge {
-        let deleted = event.starts_with("ObjectRemoved:") || lifecycle;
+        let deleted = event.starts_with("ObjectRemoved:") || event.starts_with("LifecycleExpiration:");
         let reason = match event {
             "ObjectCreated:Put" => "PutObject",
             "ObjectCreated:Copy" => "CopyObject",
             "ObjectCreated:CompleteMultipartUpload" => "CompleteMultipartUpload",
+            "LifecycleTransition" => "Lifecycle Transition",
             _ if lifecycle => "Lifecycle Expiration",
             _ => "DeleteObject",
         };
@@ -374,6 +385,9 @@ pub(super) fn emit(
             detail["object"]["size"] = json!(size);
             detail["object"]["etag"] = json!(etag.trim_matches('"'));
         }
+        if let Some(class) = &storage_class {
+            detail["destination-storage-class"] = json!(class);
+        }
         if deleted {
             detail["deletion-type"] = json!(if event.ends_with(":DeleteMarkerCreated") {
                 "Delete Marker Created"
@@ -381,7 +395,7 @@ pub(super) fn emit(
                 "Permanently Deleted"
             });
         }
-        let envelope = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),"detail-type":if deleted {"Object Deleted"} else {"Object Created"},"source":"aws.s3","account":ctx.account,"time":record["eventTime"],"region":ctx.region,"resources":[record["s3"]["bucket"]["arn"]],"detail":detail});
+        let envelope = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),"detail-type":if deleted {"Object Deleted"} else if transition {"Object Storage Class Changed"} else {"Object Created"},"source":"aws.s3","account":ctx.account,"time":record["eventTime"],"region":ctx.region,"resources":[record["s3"]["bucket"]["arn"]],"detail":detail});
         let target = format!(
             "arn:{}:events:{}:{}:event-bus/default",
             ctx.partition(),

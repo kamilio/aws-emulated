@@ -108,3 +108,27 @@ def test_s3_only_retains_service_events_until_eventbridge_is_enabled(emulator, n
     with sqlite3.connect(database) as db: assert db.execute('SELECT attempts,last_error FROM s3_notifications').fetchone() == (0, 'ServiceDisabled')
     process.kill(); process.wait(timeout=10); emulator()
     assert received(sqs, url)['detail']['object']['key'] == 'saved'
+
+
+def test_lifecycle_transition_routes_class_change_without_created_or_deleted_events(emulator, name):
+    from test_s3_lifecycle import configure, rule, age
+    _, endpoint, database = emulator()
+    s3, sqs, events = [client(endpoint, service) for service in ['s3', 'sqs', 'events']]
+    s3.create_bucket(Bucket=name)
+    s3.put_bucket_versioning(Bucket=name, VersioningConfiguration={'Status': 'Enabled'})
+    key = 'archive/space + ü'
+    version = s3.put_object(Bucket=name, Key=key, Body=b'preserved')['VersionId']
+    url = listen(events, sqs, 'transition-events', {'source': ['aws.s3'], 'detail-type': ['Object Storage Class Changed']})
+    unexpected = listen(events, sqs, 'other-events', {'source': ['aws.s3'], 'detail-type': ['Object Created', 'Object Deleted']})
+    s3.put_bucket_notification_configuration(Bucket=name, NotificationConfiguration={'EventBridgeConfiguration': {}})
+    age(database, name, 200)
+    configure(s3, name, rule(filter={'ObjectSizeGreaterThan': 0}, Transitions=[{'Days': 1, 'StorageClass': 'GLACIER'}]))
+    event = received(sqs, url)
+    assert event['detail']['object']['key'] == key
+    assert event['detail']['object']['version-id'] == version
+    assert event['detail']['destination-storage-class'] == 'GLACIER'
+    assert event['detail']['requester'] == 's3.amazonaws.com'
+    assert 'deletion-type' not in event['detail']
+    assert s3.head_object(Bucket=name, Key=key)['StorageClass'] == 'GLACIER'
+    assert messages(sqs, unexpected, wait=1) == []
+    assert messages(sqs, url, wait=1) == []

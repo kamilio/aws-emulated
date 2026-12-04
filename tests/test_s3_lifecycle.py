@@ -68,7 +68,7 @@ def test_s3_lifecycle_configuration_restart_scope_and_deletion(emulator,name):
     rule(NoncurrentVersionExpiration={'NoncurrentDays':1,'NewerNoncurrentVersions':0}),
     rule(NoncurrentVersionExpiration={'NoncurrentDays':1,'NewerNoncurrentVersions':101}),
     rule(Expiration={'Date':datetime.datetime(2030,1,1,1,tzinfo=datetime.timezone.utc)}),
-    rule(Transitions=[{'Days':1,'StorageClass':'GLACIER'}]),
+    rule(Transitions=[{'Days':1,'StorageClass':'STANDARD'}]),
 ])
 def test_s3_lifecycle_invalid_config_preserves_existing_rules(emulator,name,bad):
     _,endpoint,_=emulator();s3=setup(endpoint,name);good=rule(status='Disabled')
