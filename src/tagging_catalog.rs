@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 // The table remains evidence of local ownership when a module is removed.
 pub(crate) const OWNERS: &[(&str, &str, bool)] = &[
     ("s3", "s3_buckets", cfg!(feature = "s3")),
+    ("ec2", "ec2_resources", cfg!(feature = "ec2")),
+    ("kafka", "msk_clusters", cfg!(feature = "msk")),
     ("sqs", "queues", cfg!(feature = "sqs")),
     ("logs", "logs_groups", cfg!(feature = "logs")),
     ("lambda", "lambda_functions", cfg!(feature = "lambda")),
@@ -50,7 +52,9 @@ fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, Error> {
         .ok_or_else(|| Error::new("InvalidParameterException", format!("{key} is required")))
 }
 fn record(ctx: &Context, service: &str, resource: &str, kind: &str, tags: Value) -> Value {
-    let arn = if service == "s3" {
+    let arn = if service == "kafka" {
+        resource.to_owned()
+    } else if service == "s3" {
         format!("arn:{}:s3:::{resource}", ctx.partition())
     } else if service == "apigateway" {
         format!(
@@ -76,6 +80,12 @@ fn catalog(store: &Store, ctx: &Context, service: &str) -> Result<Vec<Value>, Er
     let mut result = Vec::new();
     let query = match service {
         "sqs" => "SELECT name,tags FROM queues WHERE account=?1 AND region=?2",
+        "ec2" => {
+            "SELECT kind||'/'||id,document FROM ec2_resources WHERE account=?1 AND region=?2 AND (kind!='image' OR COALESCE(json_extract(document,'$.imageState'),'')!='deregistered')"
+        }
+        "kafka" => {
+            "SELECT arn,json_extract(info,'$.tags') FROM msk_clusters WHERE account=?1 AND region=?2 UNION ALL SELECT arn,tags FROM msk_configurations WHERE account=?1 AND region=?2"
+        }
         "logs" => "SELECT name,tags FROM logs_groups WHERE account=?1 AND region=?2",
         "lambda" => {
             "SELECT name,tags FROM lambda_functions WHERE account=?1 AND region=?2 AND version='$LATEST'"
@@ -96,6 +106,33 @@ fn catalog(store: &Store, ctx: &Context, service: &str) -> Result<Vec<Value>, Er
             tags = json!({});
         }
         let (resource, kind) = match service {
+            #[cfg(feature = "ec2")]
+            "ec2" => {
+                let (kind, id) = name
+                    .split_once('/')
+                    .ok_or_else(|| Error::internal("Invalid EC2 catalog identifier"))?;
+                if crate::ec2_catalog::kind_for_id(id).ok() != Some(kind) {
+                    continue;
+                }
+                let mut converted = serde_json::Map::new();
+                for tag in tags["tagSet"].as_array().into_iter().flatten() {
+                    let key = tag["key"]
+                        .as_str()
+                        .ok_or_else(|| Error::internal("Invalid stored EC2 tag"))?;
+                    converted.insert(key.into(), tag.get("value").cloned().unwrap_or(json!("")));
+                }
+                tags = Value::Object(converted);
+                (name.clone(), kind)
+            }
+            "kafka" => {
+                let kind = name
+                    .splitn(6, ':')
+                    .nth(5)
+                    .and_then(|v| v.split_once('/'))
+                    .map(|(kind, _)| kind)
+                    .ok_or_else(|| Error::internal("Invalid MSK catalog ARN"))?;
+                (name.clone(), kind)
+            }
             "sqs" => (name, "queue"),
             "logs" => (format!("log-group:{name}"), "log-group"),
             "lambda" => (format!("function:{name}"), "function"),
@@ -206,6 +243,69 @@ pub async fn handle(
     #[allow(unused_variables)]
     let _ = (services, ctx, input, remove);
     match service {
+        #[cfg(feature = "ec2")]
+        "ec2" => {
+            let id = arn.rsplit('/').next().expect("catalog ARN");
+            let mut change = json!({"ResourceId.1":id});
+            if remove {
+                if input["TagKeys"]
+                    .as_array()
+                    .is_none_or(|v| v.is_empty() || v.len() > 50)
+                {
+                    return Err(Error::new(
+                        "InvalidParameterException",
+                        "Supply one to fifty tag keys",
+                    ));
+                }
+                for (i, key) in input["TagKeys"]
+                    .as_array()
+                    .expect("validated keys")
+                    .iter()
+                    .enumerate()
+                {
+                    change[format!("Tag.{}.Key", i + 1)] = key.clone();
+                }
+            } else {
+                for (i, (key, value)) in input["Tags"]
+                    .as_object()
+                    .ok_or_else(|| Error::new("InvalidParameterException", "Tags are required"))?
+                    .iter()
+                    .enumerate()
+                {
+                    change[format!("Tag.{}.Key", i + 1)] = json!(key);
+                    change[format!("Tag.{}.Value", i + 1)] =
+                        json!(value.as_str().ok_or_else(|| {
+                            Error::new("InvalidParameterException", "Tag values must be strings")
+                        })?);
+                }
+            }
+            let _operation = store.ec2_operations.lock().await;
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            crate::ec2_catalog::change_tags(
+                &tx,
+                ctx,
+                if remove { "DeleteTags" } else { "CreateTags" },
+                &change,
+            )?;
+            tx.commit()?;
+        }
+        #[cfg(feature = "msk")]
+        "kafka" => {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            crate::msk_storage::tags(
+                &tx,
+                ctx,
+                if remove {
+                    "UntagResource"
+                } else {
+                    "TagResource"
+                },
+                &json!({"resourceArn":arn,"tags":input["Tags"],"tagKeys":input["TagKeys"]}),
+            )?;
+            tx.commit()?;
+        }
         #[cfg(feature = "sqs")]
         "sqs" => {
             let name = arn.splitn(6, ':').nth(5).expect("catalog ARN");
