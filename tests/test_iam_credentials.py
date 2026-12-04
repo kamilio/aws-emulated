@@ -1,3 +1,4 @@
+import json
 import boto3
 import pytest
 import requests
@@ -17,6 +18,9 @@ def test_issued_keys_select_account_across_services_and_survive_restart(emulator
         return session.client(service, endpoint_url=endpoint, config=config)
     sts = client("sts")
     assert sts.get_caller_identity()["Arn"] == user["Arn"]
+    with pytest.raises(ClientError, match="AccessDenied"):
+        client("iam").get_user()
+    iam.put_user_policy(UserName="developer", PolicyName="read-self", PolicyDocument=json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:GetUser","Resource":user["Arn"]}]}))
     assert client("iam").get_user()["User"]["UserId"] == user["UserId"]
     assert client("sqs").create_queue(QueueName="account-specific")["QueueUrl"].split("/")[-2] == "111222333444"
     assert ":111222333444:" in client("kms").create_key()["KeyMetadata"]["Arn"]

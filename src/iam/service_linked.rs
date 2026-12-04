@@ -6,7 +6,7 @@ fn invalid(message: impl Into<String>) -> Error {
     iam_error("InvalidInput", message, StatusCode::BAD_REQUEST)
 }
 
-fn service(name: &str) -> Result<(&'static str, &'static str), Error> {
+pub(super) fn service(name: &str) -> Result<(&'static str, &'static str), Error> {
     match name {
         "autoscaling.amazonaws.com" => Ok((
             "AWSServiceRoleForAutoScaling",

@@ -1,0 +1,533 @@
+//! Shared IAM statement and condition evaluation for identity and resource grants.
+use crate::Error;
+use serde_json::Value;
+use std::{collections::BTreeMap, net::IpAddr};
+
+pub(crate) fn statements(policy: &Value) -> Result<Vec<&Value>, Error> {
+    match &policy["Statement"] {
+        Value::Array(values) => Ok(values.iter().collect()),
+        value if value.is_object() => Ok(vec![value]),
+        _ => Err(Error::unsupported("Invalid IAM Statement")),
+    }
+}
+pub(crate) fn strings(value: &Value) -> Result<Vec<&str>, Error> {
+    match value {
+        Value::String(value) => Ok(vec![value]),
+        Value::Array(values) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| Error::unsupported("Invalid IAM string list"))
+            })
+            .collect(),
+        _ => Err(Error::unsupported("Invalid IAM string list")),
+    }
+}
+pub(crate) fn evaluate(
+    policy: &Value,
+    action: &str,
+    resource: &str,
+    context: &BTreeMap<String, Value>,
+) -> Result<(bool, bool), Error> {
+    let mut allow = false;
+    let mut deny = false;
+    for statement in statements(policy)? {
+        if applies(statement, action, resource, context)? {
+            if statement.get("Principal").is_some() || statement.get("NotPrincipal").is_some() {
+                return Err(Error::unsupported("Principal in identity policy"));
+            }
+            allow |= statement["Effect"] == "Allow";
+            deny |= statement["Effect"] == "Deny";
+        }
+    }
+    Ok((allow, deny))
+}
+pub(crate) fn applies(
+    statement: &Value,
+    action: &str,
+    resource: &str,
+    context: &BTreeMap<String, Value>,
+) -> Result<bool, Error> {
+    for (positive, negative, value, ignore_case) in [
+        ("Action", "NotAction", action, true),
+        ("Resource", "NotResource", resource, false),
+    ] {
+        let (patterns, invert) = match (statement.get(positive), statement.get(negative)) {
+            (Some(value), None) => (value, false),
+            (None, Some(value)) => (value, true),
+            _ => return Err(Error::unsupported("Invalid IAM action/resource selection")),
+        };
+        let mut matched = false;
+        for pattern in strings(patterns)? {
+            let Some(pattern) = expand(pattern, context)? else {
+                // An unresolved exclusion must not turn NotResource into an allow-all grant.
+                if invert {
+                    return Ok(false);
+                }
+                continue;
+            };
+            matched |= if ignore_case {
+                wildcard(
+                    &pattern.text.to_ascii_lowercase(),
+                    &value.to_ascii_lowercase(),
+                    &pattern.wildcards,
+                )
+            } else {
+                wildcard(&pattern.text, value, &pattern.wildcards)
+            };
+        }
+        if matched == invert {
+            return Ok(false);
+        }
+    }
+    if !matches!(statement["Effect"].as_str(), Some("Allow" | "Deny")) {
+        return Err(Error::unsupported("Invalid IAM Effect"));
+    }
+    if let Some(conditions) = statement.get("Condition") {
+        return conditions_match(conditions, context);
+    }
+    Ok(true)
+}
+fn scalar(value: &Value) -> Result<String, Error> {
+    match value {
+        Value::String(value) => Ok(value.clone()),
+        Value::Bool(_) | Value::Number(_) => Ok(value.to_string()),
+        _ => Err(Error::unsupported("Invalid IAM condition value")),
+    }
+}
+struct Expanded {
+    text: String,
+    // Only wildcards written in the policy may act as patterns; substituted values are literal.
+    wildcards: Vec<usize>,
+}
+fn expand(value: &str, context: &BTreeMap<String, Value>) -> Result<Option<Expanded>, Error> {
+    let mut rest = value;
+    let mut text = String::new();
+    let mut wildcards = Vec::new();
+    while let Some((before, after)) = rest.split_once("${") {
+        wildcards.extend(
+            before
+                .bytes()
+                .enumerate()
+                .filter_map(|(i, b)| matches!(b, b'*' | b'?').then_some(text.len() + i)),
+        );
+        text.push_str(before);
+        let (key, tail) = after
+            .split_once('}')
+            .ok_or_else(|| Error::unsupported("Invalid IAM variable"))?;
+        if matches!(key, "*" | "?" | "$") {
+            text.push_str(key);
+        } else {
+            let Some(value) = context.get(&key.to_lowercase()).filter(|v| !v.is_null()) else {
+                return Ok(None);
+            };
+            text.push_str(&scalar(value)?);
+        }
+        rest = tail;
+    }
+    wildcards.extend(
+        rest.bytes()
+            .enumerate()
+            .filter_map(|(i, b)| matches!(b, b'*' | b'?').then_some(text.len() + i)),
+    );
+    text.push_str(rest);
+    Ok(Some(Expanded { text, wildcards }))
+}
+fn wildcard(pattern: &str, value: &str, wildcards: &[usize]) -> bool {
+    let (pattern, value) = (pattern.as_bytes(), value.as_bytes());
+    let (mut p, mut v, mut star, mut retry) = (0, 0, None, 0);
+    while v < value.len() {
+        if p < pattern.len()
+            && ((pattern[p] == b'?' && wildcards.contains(&p))
+                || (pattern[p] == value[v] && !(pattern[p] == b'*' && wildcards.contains(&p))))
+        {
+            p += 1;
+            v += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' && wildcards.contains(&p) {
+            star = Some(p);
+            p += 1;
+            retry = v;
+        } else if let Some(position) = star {
+            p = position + 1;
+            retry += 1;
+            v = retry;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' && wildcards.contains(&p) {
+        p += 1;
+    }
+    p == pattern.len()
+}
+fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Result<bool, Error> {
+    let conditions = conditions
+        .as_object()
+        .ok_or_else(|| Error::unsupported("Invalid IAM Condition"))?;
+    for (operator, entries) in conditions {
+        let (operator, quantifier) = if let Some(op) = operator.strip_prefix("ForAllValues:") {
+            (op, Some(true))
+        } else if let Some(op) = operator.strip_prefix("ForAnyValue:") {
+            (op, Some(false))
+        } else {
+            (operator.as_str(), None)
+        };
+        let (operator, if_exists) = operator
+            .strip_suffix("IfExists")
+            .map(|op| (op, true))
+            .unwrap_or((operator, false));
+        if !matches!(
+            operator,
+            "Null"
+                | "Bool"
+                | "StringEquals"
+                | "StringNotEquals"
+                | "StringEqualsIgnoreCase"
+                | "StringNotEqualsIgnoreCase"
+                | "StringLike"
+                | "StringNotLike"
+                | "ArnEquals"
+                | "ArnNotEquals"
+                | "ArnLike"
+                | "ArnNotLike"
+                | "IpAddress"
+                | "NotIpAddress"
+                | "NumericEquals"
+                | "NumericNotEquals"
+                | "NumericLessThan"
+                | "NumericLessThanEquals"
+                | "NumericGreaterThan"
+                | "NumericGreaterThanEquals"
+                | "DateEquals"
+                | "DateNotEquals"
+                | "DateLessThan"
+                | "DateLessThanEquals"
+                | "DateGreaterThan"
+                | "DateGreaterThanEquals"
+        ) {
+            return Err(Error::unsupported(&format!(
+                "IAM condition operator {operator}"
+            )));
+        }
+        let negative = matches!(
+            operator,
+            "StringNotEquals"
+                | "NumericNotEquals"
+                | "DateNotEquals"
+                | "StringNotEqualsIgnoreCase"
+                | "StringNotLike"
+                | "ArnNotEquals"
+                | "ArnNotLike"
+                | "NotIpAddress"
+        );
+        for (key, expected) in entries
+            .as_object()
+            .ok_or_else(|| Error::unsupported("Invalid IAM condition entries"))?
+        {
+            let key = key.to_lowercase();
+            if !matches!(
+                key.as_str(),
+                "lambda:functionurlauthtype"
+                    | "lambda:invokedviafunctionurl"
+                    | "lambda:eventsourcetoken"
+                    | "aws:requestedregion"
+                    | "aws:resourceaccount"
+                    | "aws:securetransport"
+                    | "aws:sourceip"
+                    | "aws:useragent"
+                    | "aws:currenttime"
+                    | "aws:epochtime"
+                    | "aws:principalarn"
+                    | "aws:principalaccount"
+                    | "aws:userid"
+                    | "aws:username"
+                    | "aws:principaltype"
+                    | "aws:multifactorauthpresent"
+                    | "aws:sourceidentity"
+                    | "aws:sourcearn"
+                    | "aws:sourceaccount"
+                    | "aws:principalorgid"
+                    | "aws:tagkeys"
+                    | "iam:permissionsboundary"
+                    | "iam:policyarn"
+                    | "iam:awsservicename"
+            ) && !key.starts_with("aws:principaltag/")
+                && !key.starts_with("aws:resourcetag/")
+                && !key.starts_with("aws:requesttag/")
+            {
+                return Err(Error::unsupported(&format!("IAM condition key {key}")));
+            }
+            let actual = context.get(&key).filter(|v| !v.is_null());
+            let actual: Vec<&Value> = actual
+                .map(|v| {
+                    v.as_array()
+                        .map(|a| a.iter().collect())
+                        .unwrap_or_else(|| vec![v])
+                })
+                .unwrap_or_default();
+            let expected: Vec<&Value> = expected
+                .as_array()
+                .map(|a| a.iter().collect())
+                .unwrap_or_else(|| vec![expected]);
+            if operator == "Null" {
+                if !expected
+                    .iter()
+                    .map(|v| scalar(v))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .iter()
+                    .any(|v| v == if actual.is_empty() { "true" } else { "false" })
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if actual.is_empty() {
+                if if_exists || quantifier == Some(true) || (quantifier.is_none() && negative) {
+                    continue;
+                }
+                return Ok(false);
+            }
+            let expected = expected
+                .into_iter()
+                .map(|v| scalar(v).and_then(|v| expand(&v, context)))
+                .collect::<Result<Vec<_>, _>>()?;
+            if expected.iter().any(Option::is_none) {
+                // Missing policy variables invalidate the condition, including negations.
+                return Ok(false);
+            }
+            let all = quantifier.unwrap_or(negative);
+            let mut matched = all;
+            for actual in actual {
+                let actual = scalar(actual)?;
+                let mut any = false;
+                for expected in expected.iter().flatten() {
+                    any |= compare(operator, &actual, expected)?;
+                }
+                let accepts = any != negative;
+                if all {
+                    matched &= accepts;
+                } else {
+                    matched |= accepts;
+                }
+            }
+            if !matched {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+fn compare(operator: &str, actual: &str, expanded: &Expanded) -> Result<bool, Error> {
+    let expected = expanded.text.as_str();
+    Ok(match operator {
+        "StringEquals" | "StringNotEquals" | "Bool" => actual == expected,
+        "StringEqualsIgnoreCase" | "StringNotEqualsIgnoreCase" => {
+            actual.eq_ignore_ascii_case(&expected)
+        }
+        "StringLike" | "StringNotLike" | "ArnEquals" | "ArnNotEquals" | "ArnLike"
+        | "ArnNotLike" => wildcard(expected, actual, &expanded.wildcards),
+        "IpAddress" | "NotIpAddress" => expected
+            .parse::<ipnet::IpNet>()
+            .map_err(|_| Error::unsupported("Invalid IAM IP condition"))?
+            .contains(
+                &actual
+                    .parse::<IpAddr>()
+                    .map_err(|_| Error::internal("Invalid source IP"))?,
+            ),
+        "NumericEquals"
+        | "NumericNotEquals"
+        | "NumericLessThan"
+        | "NumericLessThanEquals"
+        | "NumericGreaterThan"
+        | "NumericGreaterThanEquals" => {
+            let a = actual
+                .parse::<bigdecimal::BigDecimal>()
+                .map_err(|_| Error::unsupported("Non-numeric IAM context"))?;
+            let b = expected
+                .parse::<bigdecimal::BigDecimal>()
+                .map_err(|_| Error::unsupported("Invalid numeric IAM condition"))?;
+            match operator {
+                "NumericEquals" => a == b,
+                "NumericNotEquals" => a == b,
+                "NumericLessThan" => a < b,
+                "NumericLessThanEquals" => a <= b,
+                "NumericGreaterThan" => a > b,
+                _ => a >= b,
+            }
+        }
+        "DateEquals"
+        | "DateNotEquals"
+        | "DateLessThan"
+        | "DateLessThanEquals"
+        | "DateGreaterThan"
+        | "DateGreaterThanEquals" => {
+            let a = chrono::DateTime::parse_from_rfc3339(actual)
+                .map_err(|_| Error::unsupported("Invalid date context"))?;
+            let b = chrono::DateTime::parse_from_rfc3339(expected)
+                .map_err(|_| Error::unsupported("Invalid date condition"))?;
+            match operator {
+                "DateEquals" => a == b,
+                "DateNotEquals" => a == b,
+                "DateLessThan" => a < b,
+                "DateLessThanEquals" => a <= b,
+                "DateGreaterThan" => a > b,
+                _ => a >= b,
+            }
+        }
+        _ => {
+            return Err(Error::unsupported(&format!(
+                "IAM condition operator {operator}"
+            )));
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn matches(condition: Value, context: Value) -> bool {
+        let policy = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:TagUser","Resource":"*","Condition":condition}]});
+        evaluate(
+            &policy,
+            "iam:TagUser",
+            "arn:aws:iam::000000000000:user/a",
+            &serde_json::from_value(context).unwrap(),
+        )
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn set_operators_quantify_actual_values_and_handle_absence() {
+        for (operator, actual, expected) in [
+            ("ForAllValues:StringEquals", json!(["Team", "Owner"]), true),
+            ("ForAllValues:StringEquals", json!(["Team", "Admin"]), false),
+            ("ForAllValues:StringEquals", json!([]), true),
+            ("ForAnyValue:StringEquals", json!([]), false),
+            ("ForAnyValue:StringEquals", json!(["Team", "Admin"]), true),
+            (
+                "ForAllValues:StringNotEquals",
+                json!(["Team", "Admin"]),
+                false,
+            ),
+            (
+                "ForAnyValue:StringNotEquals",
+                json!(["Team", "Admin"]),
+                true,
+            ),
+            ("StringNotEquals", json!(["Team", "Admin"]), false),
+        ] {
+            assert_eq!(
+                matches(
+                    json!({operator:{"aws:TagKeys":["Team","Owner"]}}),
+                    json!({"aws:tagkeys":actual})
+                ),
+                expected,
+                "{operator}"
+            );
+        }
+        assert!(matches(
+            json!({"ForAllValues:StringEquals":{"aws:TagKeys":["Team"]}}),
+            json!({})
+        ));
+        assert!(!matches(
+            json!({"ForAllValues:StringEquals":{"aws:TagKeys":["Team"]},"Null":{"aws:TagKeys":"false"}}),
+            json!({})
+        ));
+        assert!(matches(
+            json!({"StringEqualsIfExists":{"aws:RequestTag/Team":"dev"}}),
+            json!({})
+        ));
+    }
+
+    #[test]
+    fn numeric_conditions_do_not_round_large_integers() {
+        assert!(!matches(
+            json!({"NumericEquals":{"aws:PrincipalTag/Number":"9007199254740993"}}),
+            json!({"aws:principaltag/number":"9007199254740992"})
+        ));
+        assert!(matches(
+            json!({"NumericGreaterThan":{"aws:PrincipalTag/Number":"9007199254740992"}}),
+            json!({"aws:principaltag/number":"9007199254740993"})
+        ));
+    }
+
+    #[test]
+    fn numeric_json_conditions_preserve_decimal_precision() {
+        let condition = serde_json::from_str(
+            r#"{"NumericEquals":{"aws:PrincipalTag/Number":0.12345678901234567891}}"#,
+        )
+        .unwrap();
+        assert!(!matches(
+            condition,
+            json!({"aws:principaltag/number":"0.12345678901234567890"})
+        ));
+    }
+
+    #[test]
+    fn unresolved_condition_variables_do_not_grant_negated_access() {
+        for operator in [
+            "StringNotEquals",
+            "StringNotLike",
+            "ArnNotLike",
+            "NumericNotEquals",
+        ] {
+            assert!(!matches(
+                json!({operator:{"aws:PrincipalTag/Number":"${aws:username}"}}),
+                json!({"aws:principaltag/number":"1"}),
+            ));
+        }
+    }
+
+    #[test]
+    fn policy_variables_cannot_inject_wildcards() {
+        let context = serde_json::from_value(json!({"aws:principaltag/scope":"*"})).unwrap();
+        let policy = json!({"Statement":[{"Effect":"Allow","Action":"iam:CreateUser","Resource":"arn:aws:iam::*:user/${aws:PrincipalTag/Scope}"}]});
+        assert_eq!(
+            evaluate(
+                &policy,
+                "iam:CreateUser",
+                "arn:aws:iam::000000000000:user/admin",
+                &context
+            )
+            .unwrap(),
+            (false, false)
+        );
+        assert!(!matches(
+            json!({"StringLike":{"aws:RequestTag/Name":"${aws:PrincipalTag/Scope}"}}),
+            json!({"aws:requesttag/name":"admin","aws:principaltag/scope":"*"})
+        ));
+        assert!(matches(
+            json!({"StringLike":{"aws:RequestTag/Name":"${aws:PrincipalTag/Scope}*"}}),
+            json!({"aws:requesttag/name":"*admin","aws:principaltag/scope":"*"})
+        ));
+        assert!(matches(
+            json!({"StringLike":{"aws:RequestTag/Name":"${*}${?}${$}"}}),
+            json!({"aws:requesttag/name":"*?$"})
+        ));
+        assert!(matches(
+            json!({"StringLike":{"aws:RequestTag/Name":"*end"}}),
+            json!({"aws:requesttag/name":"*middle-end"})
+        ));
+    }
+
+    #[test]
+    fn unresolved_resource_variables_do_not_grant_negated_access() {
+        for resource in ["Resource", "NotResource"] {
+            let policy = json!({"Statement":[{"Effect":"Allow","Action":"iam:GetUser",resource:"arn:aws:iam::*:user/${aws:username}"}]});
+            assert_eq!(
+                evaluate(
+                    &policy,
+                    "iam:GetUser",
+                    "arn:aws:iam::000000000000:user/a",
+                    &BTreeMap::new()
+                )
+                .unwrap(),
+                (false, false)
+            );
+        }
+    }
+}

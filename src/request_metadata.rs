@@ -56,3 +56,18 @@ pub(crate) fn audit(event: &mut serde_json::Value) {
         }
     });
 }
+
+#[cfg(all(feature = "iam", feature = "discovery"))]
+pub(crate) fn policy_context(context: &mut std::collections::BTreeMap<String, serde_json::Value>) {
+    let _ = REQUEST.try_with(|metadata| {
+        if let Some(peer) = metadata.peer {
+            context.insert(
+                "aws:sourceip".into(),
+                serde_json::json!(peer.ip().to_string()),
+            );
+        }
+        if let Some(agent) = &metadata.user_agent {
+            context.insert("aws:useragent".into(), serde_json::json!(agent));
+        }
+    });
+}

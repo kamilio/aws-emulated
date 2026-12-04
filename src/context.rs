@@ -175,8 +175,10 @@ impl Context {
         self.identity = Some(
             json!({"Account":self.account,"Arn":credential["Arn"],"UserId":credential["UserId"]}),
         );
-        if let Some(role) = credential.get("RoleArn") {
-            self.identity.as_mut().expect("resolved identity")["RoleArn"] = role.clone();
+        for field in ["RoleArn", "SessionType", "PrincipalTags", "SourceIdentity"] {
+            if let Some(value) = credential.get(field) {
+                self.identity.as_mut().expect("resolved identity")[field] = value.clone();
+            }
         }
         let service = auth
             .split("Credential=")

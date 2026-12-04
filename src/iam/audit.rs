@@ -33,10 +33,16 @@ pub fn record(
         .iter()
         .any(|v| v == action);
     let error = result.as_ref().err();
-    let parameters = operation["input"]
-        .as_str()
-        .and_then(|s| parameter(s, "", input))
-        .unwrap_or(Value::Null);
+    let parameters = if error
+        .is_some_and(|e| matches!(e.code.as_str(), "AccessDenied" | "InvalidClientTokenId"))
+    {
+        Value::Null
+    } else {
+        operation["input"]
+            .as_str()
+            .and_then(|s| parameter(s, "", input))
+            .unwrap_or(Value::Null)
+    };
     let mut ctx = ctx.clone();
     ctx.region = match ctx.partition() {
         "aws-cn" => "cn-north-1",

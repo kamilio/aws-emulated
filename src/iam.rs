@@ -1,6 +1,7 @@
 //! Persistent local IAM identities, policies, groups, and instance profiles.
 #[cfg(feature = "discovery")]
 pub mod audit;
+mod authorization;
 mod entities;
 mod certificates;
 mod oidc;
@@ -45,6 +46,7 @@ pub fn function_url_policies(store: &Store, ctx: &Context, input: &Value) -> Res
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    authorization::check(&tx, ctx, action, input)?;
     service_linked::guard(&tx, ctx, action, input)?;
     let result = match action {
         "UploadServerCertificate" | "GetServerCertificate" | "ListServerCertificates"

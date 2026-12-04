@@ -160,7 +160,7 @@ pub(super) fn handle(
     )?;
     Ok(json!({}))
 }
-fn find(db: &Connection, ctx: &Context, arn: &str) -> Result<Option<Value>, Error> {
+pub(super) fn find(db: &Connection, ctx: &Context, arn: &str) -> Result<Option<Value>, Error> {
     let document: Option<String> = db
         .query_row(
             "SELECT document FROM iam_oidc_providers WHERE arn=?1 AND account=?2 AND partition=?3",
@@ -172,7 +172,7 @@ fn find(db: &Connection, ctx: &Context, arn: &str) -> Result<Option<Value>, Erro
         .map(|s| serde_json::from_str(&s).map_err(Error::from))
         .transpose()
 }
-fn issuer(value: &str) -> Result<&str, Error> {
+pub(super) fn issuer(value: &str) -> Result<&str, Error> {
     let url = url::Url::parse(value).map_err(|_| invalid("Invalid OpenID Connect provider URL"))?;
     let loopback = url.host_str().is_some_and(|host| {
         host == "localhost"

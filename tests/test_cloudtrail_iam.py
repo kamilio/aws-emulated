@@ -50,6 +50,7 @@ def test_typed_fields_errors_read_redaction_and_self_deleting_caller(setup,name)
     response=iam.create_access_key(UserName=name);key=response['AccessKey']
     item=audited(audit,response);saved=item['responseElements']['accessKey']
     assert saved['accessKeyId']==key['AccessKeyId'] and 'secretAccessKey' not in saved
+    iam.put_user_policy(UserName=name,PolicyName='rotate-own-key',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'iam:DeleteAccessKey','Resource':user['Arn']}]}))
     caller=boto3.client('iam',endpoint_url=iam.meta.endpoint_url,region_name='us-east-1',
         aws_access_key_id=key['AccessKeyId'],aws_secret_access_key=key['SecretAccessKey'],
         config=Config(retries={'max_attempts':0}))
