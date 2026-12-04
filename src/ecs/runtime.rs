@@ -19,6 +19,7 @@ pub struct Tasks {
     pub(super) network_operations: Arc<tokio::sync::Mutex<()>>,
     stops: tokio::sync::Mutex<std::collections::BTreeMap<String, StopRequest>>,
     pub(super) forwarders: forward::Forwarders,
+    pub(super) efs_operations: tokio::sync::Mutex<()>,
     pub(super) images: tokio::sync::Mutex<std::collections::BTreeMap<String, String>>,
     pub(super) dns_bind: Option<std::net::IpAddr>,
     pub(super) dns_servers:
@@ -43,6 +44,7 @@ impl Tasks {
             dns_servers: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             stops: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             forwarders: forward::Forwarders::default(),
+            efs_operations: tokio::sync::Mutex::new(()),
             images: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
         })
@@ -395,6 +397,7 @@ impl Tasks {
                         }
                     }
                     let mut internal = json!({"registrySource":registry_source,"balancerSource":balancer_source,"balancerToken":balancer_token,"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
+                    internal["efsSource"] = json!(volumes::source(tx, &definition)?);
                     internal["native"] = json!(self.docker.native());
                     internal["agentToken"] = json!(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
                     if let Some(service) = &service_arn {
@@ -813,11 +816,8 @@ impl Tasks {
                 Err(error) => return Err(error),
             }
         }
-        let definitions = internal["definition"]["containerDefinitions"]
-            .as_array()
-            .expect("containers");
         if pending && task["desiredStatus"] == "RUNNING" {
-            match volumes::prepare(self, &task, &internal).await {
+            match volumes::prepare(self, &task, &mut internal).await {
                 Ok(()) => {}
                 Err(error) if error.code == "TaskVolumeSetupFailed" => {
                     task["desiredStatus"] = json!("STOPPED");
@@ -841,6 +841,8 @@ impl Tasks {
                 Err(error) => return Err(error),
             }
         }
+        let definitions = internal["definition"]["containerDefinitions"]
+            .as_array().expect("containers");
         let order = dependencies::order(definitions)?;
         let mut states = vec![None; names.len()];
         for &index in &order {

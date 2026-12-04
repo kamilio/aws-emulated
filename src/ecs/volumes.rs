@@ -2,6 +2,9 @@ use super::*;
 use axum::http::{Method, StatusCode};
 use std::time::Duration;
 
+mod efs;
+pub(super) use efs::{bind, source};
+
 const REMOTE: [&str; 3] = [
     "efsVolumeConfiguration",
     "s3filesVolumeConfiguration",
@@ -49,6 +52,9 @@ pub(super) fn validate(definition: &Value) -> Result<(), Error> {
             if !path.is_empty() {
                 absolute(path)?;
             }
+        }
+        if let Some(config) = volume.get("efsVolumeConfiguration") {
+            efs::validate(config)?;
         }
         if let Some(config) = volume.get("dockerVolumeConfiguration") {
             if config
@@ -127,10 +133,10 @@ pub(super) fn validate_run(definition: &Value) -> Result<(), Error> {
     validate(definition)?;
     for volume in definition["volumes"].as_array().into_iter().flatten() {
         if volume["configuredAtLaunch"] == true
-            || REMOTE.iter().any(|key| volume.get(*key).is_some())
+            || REMOTE[1..].iter().any(|key| volume.get(*key).is_some())
         {
             return Err(Error::unsupported(
-                "ECS managed EBS, EFS, S3 Files and FSx volume execution",
+                "ECS managed EBS, S3 Files and FSx volume execution",
             ));
         }
     }
@@ -145,7 +151,10 @@ fn shared(volume: &Value) -> bool {
     volume["dockerVolumeConfiguration"]["scope"] == "shared"
 }
 fn native_name(internal: &Value, volume: &Value, index: usize) -> String {
-    if shared(volume) {
+    if volume.get("efsVolumeConfiguration").is_some() {
+        internal["efsVolumes"][volume["name"].as_str().expect("volume name")]["name"]
+            .as_str().expect("prepared EFS volume").to_owned()
+    } else if shared(volume) {
         volume["name"].as_str().expect("volume name").to_owned()
     } else {
         // Both the container names and definition are committed before native creation.
@@ -193,14 +202,15 @@ fn owned(tasks: &Tasks, task: &Value, native: &Value) -> bool {
     native["Labels"]["aws-emulated.ecs.owner"] == tasks.owner
         && native["Labels"]["aws-emulated.ecs.task"] == task["taskArn"]
 }
-pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Result<(), Error> {
+pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &mut Value) -> Result<(), Error> {
+    efs::prepare(tasks, task, internal).await?;
     for (index, volume) in internal["definition"]["volumes"]
         .as_array()
         .into_iter()
         .flatten()
         .enumerate()
     {
-        if host(volume).is_some() {
+        if host(volume).is_some() || volume.get("efsVolumeConfiguration").is_some() {
             continue;
         }
         let name = native_name(internal, volume, index);
@@ -284,9 +294,13 @@ pub(super) fn mounts(container: &Value, internal: &Value, config: &mut Value) {
         } else {
             native["Type"] = json!("volume");
             native["Source"] = json!(native_name(internal, volume, index));
+            if volume.get("efsVolumeConfiguration").is_some() {
+                native["VolumeOptions"] = json!({"NoCopy":true});
+            }
         }
         mounts.push(native);
     }
+    efs::groups(container, internal, config);
     config["HostConfig"]["Mounts"] = json!(mounts);
     config["HostConfig"]["Binds"] = json!(binds);
     let mut sources = vec![];
@@ -316,7 +330,7 @@ pub(super) async fn cleanup(tasks: &Tasks, task: &Value, internal: &Value) -> Re
         .flatten()
         .enumerate()
     {
-        if host(volume).is_some() || shared(volume) {
+        if host(volume).is_some() || shared(volume) || volume.get("efsVolumeConfiguration").is_some() {
             continue;
         }
         let name = native_name(internal, volume, index);

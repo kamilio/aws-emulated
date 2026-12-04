@@ -270,6 +270,13 @@ impl Store {
             }
         }
         #[cfg(feature = "ecs")]
+        {
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_task_definitions') WHERE name='efs_source')", [], |r| r.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE ecs_task_definitions ADD COLUMN efs_source TEXT NOT NULL DEFAULT 'local'", [])?;
+            }
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_efs_volumes(name TEXT PRIMARY KEY,token TEXT NOT NULL);")?;
+        }
+        #[cfg(feature = "ecs")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ecs_task_definitions') WHERE name='image_source')", [], |r| r.get::<_,bool>(0))? {
             connection.execute("ALTER TABLE ecs_task_definitions ADD COLUMN image_source TEXT NOT NULL DEFAULT 'local'", [])?;
         }

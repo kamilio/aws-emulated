@@ -307,7 +307,6 @@ def test_managed_storage_rejects_execution_before_allocating_task_resources(runt
     api = client(endpoint); api.create_cluster(clusterName='app')
     for config in [
         {'configuredAtLaunch': True},
-        {'efsVolumeConfiguration': {'fileSystemId': 'fs-12345678'}},
         {'s3filesVolumeConfiguration': {'fileSystemArn': 'arn:aws:s3files:us-east-1:000000000000:file-system/fs-12345678'}},
         {'fsxWindowsFileServerVolumeConfiguration': {'fileSystemId': 'fs-12345678', 'rootDirectory': '/', 'authorizationConfig': {'credentialsParameter': 'secret', 'domain': 'example.test'}}},
     ]:
