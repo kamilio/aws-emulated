@@ -66,6 +66,9 @@ pub mod appconfigdata;
 #[cfg(feature = "appconfig")]
 pub mod appconfig;
 
+#[cfg(feature = "eventbridgev2")]
+pub mod eventbridgev2;
+
 #[cfg(feature = "aps")]
 pub mod aps;
 
@@ -250,5 +253,5 @@ pub mod resourcegroupstaggingapi;
 #[cfg(feature = "route53resolver")]
 pub mod route53resolver;
 
-#[cfg(any(feature = "resourcegroupstaggingapi", feature = "route53resolver"))]
+#[cfg(any(feature = "resourcegroupstaggingapi", feature = "route53resolver", feature = "eventbridgev2"))]
 mod rpc_cbor;

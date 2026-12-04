@@ -36,6 +36,10 @@ fn convert(value: Cbor, depth: usize) -> Result<Value, Error> {
                 json!(u64::try_from(n).map_err(|_| invalid())?)
             }
         }
+        Cbor::Float(v) if v.is_finite() => json!(v),
+        Cbor::Tag(1, v) if matches!(*v, Cbor::Integer(_) | Cbor::Float(_)) => {
+            convert(*v, depth + 1)?
+        }
         Cbor::Array(v) => Value::Array(
             v.into_iter()
                 .map(|v| convert(v, depth + 1))
@@ -56,7 +60,10 @@ fn convert(value: Cbor, depth: usize) -> Result<Value, Error> {
         _ => return Err(invalid()),
     })
 }
-fn encode(value: Value) -> Result<Cbor, Error> {
+fn encode(value: Value, key: &str, timestamps: &[&str]) -> Result<Cbor, Error> {
+    if timestamps.contains(&key) && let Some(n) = value.as_f64() {
+        return Ok(Cbor::Tag(1, Box::new(Cbor::Float(n))));
+    }
     Ok(match value {
         Value::Null => Cbor::Null,
         Value::Bool(v) => Cbor::Bool(v),
@@ -67,23 +74,27 @@ fn encode(value: Value) -> Result<Cbor, Error> {
             } else if let Some(n) = v.as_i64() {
                 Cbor::Integer(n.into())
             } else {
-                return Err(Error::internal("Invalid Smithy response number"));
+                Cbor::Float(v.as_f64().ok_or_else(|| Error::internal("Invalid Smithy response number"))?)
             }
         }
-        Value::Array(v) => Cbor::Array(v.into_iter().map(encode).collect::<Result<_, _>>()?),
+        Value::Array(v) => Cbor::Array(v.into_iter().map(|v| encode(v, "", timestamps)).collect::<Result<_, _>>()?),
         Value::Object(v) => Cbor::Map(
             v.into_iter()
-                .map(|(k, v)| Ok((Cbor::Text(k), encode(v)?)))
+                .map(|(k, v)| Ok((Cbor::Text(k.clone()), encode(v, &k, timestamps)?)))
                 .collect::<Result<_, Error>>()?,
         ),
     })
 }
+#[cfg(any(feature = "resourcegroupstaggingapi", feature = "route53resolver"))]
 pub fn respond(result: Result<Value, Error>) -> Response {
+    respond_with_timestamps(result, &[])
+}
+pub fn respond_with_timestamps(result: Result<Value, Error>, timestamps: &[&str]) -> Response {
     let (status, value) = match result {
         Ok(v) => (StatusCode::OK, v),
         Err(e) => (e.status, json!({"__type":e.code,"message":e.message})),
     };
-    let value = match encode(value) {
+    let value = match encode(value, "", timestamps) {
         Ok(value) => value,
         Err(error) => return error.json_response(),
     };

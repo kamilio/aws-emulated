@@ -86,6 +86,7 @@ impl Discovery {
                 "cloudfront" => &["CLOUDFRONT"],
                 "cloudfront-keyvaluestore" => &["CLOUDFRONT_KEYVALUESTORE"],
                 "events" => &["EVENTBRIDGE"],
+                "eventsv2" => &["EVENTBRIDGEV2"],
                 "states" => &["SFN"],
                 "scheduler" => &["SCHEDULER"],
                 "pipes" => &["PIPES"],

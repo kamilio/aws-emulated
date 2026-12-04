@@ -1691,6 +1691,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("sqs", cfg!(feature = "sqs")),
         ("sns", cfg!(feature = "sns")),
         ("ses", cfg!(feature = "ses")),
+        ("eventsv2", cfg!(feature = "eventbridgev2")),
         ("aps", cfg!(feature = "aps")),
         ("rum", cfg!(feature = "rum")),
         ("oam", cfg!(feature = "oam")),
@@ -1899,6 +1900,11 @@ async fn dispatch(
             app.services.as_ref(),
         )
         .await;
+    }
+    #[cfg(feature = "eventbridgev2")]
+    if headers.get("smithy-protocol").is_some_and(|v| v == "rpc-v2-cbor")
+        && aws_mock::eventbridgev2::wire::action(&uri).is_some() {
+        return aws_mock::eventbridgev2::wire::http(&app.store, app.services.as_ref(), &method, &uri, &headers, &body).await;
     }
     let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
     if let Err(error) = context.resolve_credentials_discovered(&app.store, app.services.as_ref(), &headers, &uri).await {
