@@ -195,3 +195,50 @@ def test_transport_ports_are_reserved_before_the_first_task(native):
         with socket.socket() as contender:
             with pytest.raises(OSError):
                 contender.bind(('127.0.0.1', saved[name]))
+
+
+def test_host_bind_mounts_permissions_owner_restart_and_vm_reboot(native):
+    from test_ecs_native_network import podman
+    process, endpoint, _, root, start = native
+    api = client(endpoint, 'ecs'); api.create_cluster(clusterName='app')
+    tasks = []
+    def state(arn, status):
+        task = api.describe_tasks(cluster='app', tasks=[arn])['tasks'][0]
+        if status == 'RUNNING': assert task['lastStatus'] != 'STOPPED', task.get('stoppedReason')
+        return task if task['lastStatus'] == status else None
+    def run(index, readonly):
+        path = '/var/lib/aws-emulated-host-bind' + ['', ',comma', ':colon'][index]
+        definition = api.register_task_definition(family=f'host-{index}', networkMode='bridge', volumes=[{'name': 'data', 'host': {'sourcePath': path}}], containerDefinitions=[{'name': 'app', 'image': 'docker.io/library/alpine:3.21', 'memory': 64, 'entryPoint': ['sh', '-c'], 'command': ['exec sleep infinity'], 'stopTimeout': 1, 'mountPoints': [{'sourceVolume': 'data', 'containerPath': '/data', 'readOnly': readonly}]}])['taskDefinition']
+        arn = api.run_task(cluster='app', taskDefinition=definition['taskDefinitionArn'])['tasks'][0]['taskArn']
+        task = until(lambda: state(arn, 'RUNNING'), 900)
+        return arn, task['containers'][0]['runtimeId'], path
+    for index in range(3):
+        if index == 2:
+            # Structured bind mounts support colons in an existing host path.
+            podman(root, 'run', '--rm', '--mount', 'type=bind,source=/var/lib,target=/host', '--entrypoint', 'mkdir', 'docker.io/library/alpine:3.21', '/host/aws-emulated-host-bind:colon')
+        arn, cid, path = run(index, False)
+        podman(root, 'exec', cid, 'sh', '-c', f'echo retained-{index} > /data/value')
+        actual = json.loads(podman(root, 'inspect', cid))[0]['Mounts']
+        assert any(m['Source'] == path and m['Destination'] == '/data' and m['RW'] for m in actual)
+        tasks.append((arn, cid, path))
+    process.kill(); process.wait(timeout=15)
+    _, restored = start(); assert restored == endpoint
+    for index, (arn, cid, _) in enumerate(tasks):
+        assert until(lambda: state(arn, 'RUNNING'))['containers'][0]['runtimeId'] == cid
+        assert podman(root, 'exec', cid, 'cat', '/data/value').strip() == f'retained-{index}'
+        api.stop_task(cluster='app', task=arn)
+    for arn, _, _ in tasks: until(lambda: state(arn, 'STOPPED'))
+    until(lambda: (root/'stopping').exists())
+    # Host files live on the VM's persistent disk and survive idle VM shutdown.
+    tasks = []
+    for index in range(3):
+        arn, cid, path = run(index, True)
+        assert podman(root, 'exec', cid, 'cat', '/data/value').strip() == f'retained-{index}'
+        with pytest.raises(subprocess.CalledProcessError):
+            podman(root, 'exec', cid, 'touch', '/data/forbidden')
+        actual = json.loads(podman(root, 'inspect', cid))[0]['Mounts']
+        assert any(m['Source'] == path and m['Destination'] == '/data' and not m['RW'] for m in actual)
+        tasks.append(arn)
+    for arn in tasks: api.stop_task(cluster='app', task=arn)
+    for arn in tasks: until(lambda: state(arn, 'STOPPED'))
+    until(lambda: (root/'stopping').exists())
