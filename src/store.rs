@@ -642,6 +642,10 @@ impl Store {
             }
         }
         #[cfg(feature = "s3")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('s3_objects') WHERE name='acl')", [], |row| row.get::<_, bool>(0))? {
+            connection.execute("ALTER TABLE s3_objects ADD COLUMN acl TEXT", [])?;
+        }
+        #[cfg(feature = "s3")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('s3_uploads') WHERE name='algorithm_explicit')", [], |row| row.get::<_, bool>(0))? {
             // Existing uploads used their stored algorithm as an explicit constraint.
             connection.execute("ALTER TABLE s3_uploads ADD COLUMN algorithm_explicit INTEGER NOT NULL DEFAULT 1", [])?;

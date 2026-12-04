@@ -34,7 +34,15 @@ pub(super) fn object(
     prepared: Option<&encryption::Prepared>,
 ) -> Result<Response, Error> {
     if query.contains_key("uploads") && method == Method::POST {
-        let metadata = metadata(db, bucket, headers, config, prepared)?;
+        acl::upload(db, bucket, config, headers)?;
+        let mut metadata = metadata(db, bucket, headers, config, prepared)?;
+        // Keep the original ACL request so completion rechecks current ownership
+        // and public-access settings. These fields never become object headers.
+        for name in headers.keys().filter(|name| acl::is_header(name.as_str())) {
+            let values = headers.get_all(name).iter().map(|v| v.to_str()
+                .map_err(|_| invalid("Invalid ACL header"))).collect::<Result<Vec<_>, _>>()?;
+            metadata.insert(name.to_string(), values.join(","));
+        }
         let tags = tag_header(header(headers, "x-amz-tagging"))?;
         let algorithm = match header(headers, "x-amz-checksum-algorithm") {
             "" => "crc64nvme",
@@ -236,6 +244,14 @@ pub(super) fn object(
     if method != Method::POST {
         return Err(Error::unsupported("S3 multipart method"));
     }
+    let mut acl_headers = HeaderMap::new();
+    for (name, value) in upload.headers.iter().filter(|(name, _)| acl::is_header(name)) {
+        acl_headers.insert(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid("Invalid stored ACL header"))?,
+            value.parse().map_err(|_| invalid("Invalid stored ACL header"))?,
+        );
+    }
+    let acl = acl::upload(db, bucket, config, &acl_headers)?;
     if !header(headers, "x-amz-checksum-type").is_empty()
         && header(headers, "x-amz-checksum-type") != upload.checksum_type
     {
@@ -390,6 +406,7 @@ pub(super) fn object(
         ));
     }
     let mut stored = upload.headers;
+    stored.retain(|name, _| !acl::is_header(name));
     stored.insert(checksum_header.clone(), checksum.clone());
     stored.insert("x-amz-checksum-type".into(), upload.checksum_type.clone());
     let modified = now();
@@ -403,6 +420,7 @@ pub(super) fn object(
         &etag,
         &stored,
         &upload.tags,
+        Some(&acl),
         modified,
         prepared,
     )?;

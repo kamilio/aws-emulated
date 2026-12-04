@@ -6,7 +6,7 @@ use axum::{
 };
 
 #[tokio::test]
-async fn embedded_bucket_acls_survive_restart_without_other_services() {
+async fn embedded_bucket_and_object_acls_survive_restart_without_other_services() {
     let root = std::env::current_dir()
         .unwrap()
         .join(".work")
@@ -41,39 +41,46 @@ async fn embedded_bucket_acls_survive_restart_without_other_services() {
                 "x-amz-grant-full-control",
                 "id=\"delivery-account\"".parse().unwrap(),
             );
+            for (path, body) in [
+                ("/embedded-acl?acl", Bytes::new()),
+                ("/embedded-acl/object", Bytes::from_static(b"embedded data")),
+            ] {
+                let response = aws_mock::s3::handle(
+                    &store,
+                    &ctx,
+                    &Method::PUT,
+                    &path.parse().unwrap(),
+                    &headers,
+                    body,
+                );
+                assert_eq!(response.status(), 200);
+            }
+        }
+        for path in ["/embedded-acl?acl", "/embedded-acl/object?acl"] {
             let response = aws_mock::s3::handle(
                 &store,
                 &ctx,
-                &Method::PUT,
-                &"/embedded-acl?acl".parse().unwrap(),
-                &headers,
+                &Method::GET,
+                &path.parse().unwrap(),
+                &HeaderMap::new(),
                 Bytes::new(),
             );
             assert_eq!(response.status(), 200);
+            let body = to_bytes(response.into_body(), 16384).await.unwrap();
+            let xml = roxmltree::Document::parse(std::str::from_utf8(&body).unwrap()).unwrap();
+            let ids: Vec<_> = xml
+                .descendants()
+                .filter(|node| node.has_tag_name("Grantee"))
+                .map(|node| {
+                    node.children()
+                        .find(|child| child.has_tag_name("ID"))
+                        .unwrap()
+                        .text()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(ids, ["111122223333", "delivery-account"]);
         }
-        let response = aws_mock::s3::handle(
-            &store,
-            &ctx,
-            &Method::GET,
-            &"/embedded-acl?acl".parse().unwrap(),
-            &HeaderMap::new(),
-            Bytes::new(),
-        );
-        assert_eq!(response.status(), 200);
-        let body = to_bytes(response.into_body(), 16384).await.unwrap();
-        let xml = roxmltree::Document::parse(std::str::from_utf8(&body).unwrap()).unwrap();
-        let ids: Vec<_> = xml
-            .descendants()
-            .filter(|node| node.has_tag_name("Grantee"))
-            .map(|node| {
-                node.children()
-                    .find(|child| child.has_tag_name("ID"))
-                    .unwrap()
-                    .text()
-                    .unwrap()
-            })
-            .collect();
-        assert_eq!(ids, ["111122223333", "delivery-account"]);
     }
     std::fs::remove_dir_all(root).unwrap();
 }

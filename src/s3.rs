@@ -1017,6 +1017,7 @@ fn object_operation(
         !matches!(
             key.as_str(),
             "versionId"
+                | "acl"
                 | "tagging"
                 | "attributes"
                 | "retention"
@@ -1034,6 +1035,9 @@ fn object_operation(
             && !key.starts_with("response-")
     }) {
         return Err(Error::unsupported("S3 object subresource"));
+    }
+    if query.contains_key("acl") {
+        return acl::object(db, method, bucket, key, query, headers, config, body);
     }
     if query.contains_key("retention") || query.contains_key("legal-hold") {
         return object_lock::object(db, method, bucket, key, query, headers, config, body);
@@ -1091,6 +1095,7 @@ fn object_operation(
         }
         let existing = load_object(db, bucket, key, None, false, None)?;
         conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
+        let acl = acl::upload(db, bucket, config, headers)?;
         let mut stored_headers = metadata(db, bucket, headers, config, prepared)?;
         let mut tags = tag_header(header(headers, "x-amz-tagging"))?;
         let copy = !header(headers, "x-amz-copy-source").is_empty();
@@ -1186,6 +1191,7 @@ fn object_operation(
             &etag,
             &stored_headers,
             &tags,
+            Some(&acl),
             modified,
             prepared,
         )?;
@@ -1581,6 +1587,7 @@ fn write_object(
     etag: &str,
     headers: &BTreeMap<String, String>,
     tags: &str,
+    acl: Option<&str>,
     modified: i64,
     prepared: Option<&encryption::Prepared>,
 ) -> Result<String, Error> {
@@ -1602,7 +1609,7 @@ fn write_object(
         )?;
     }
     let encrypted = encryption::encode(db, bucket, key, headers, body, prepared)?;
-    db.execute("INSERT INTO s3_objects(bucket,key,version,deleted,body,modified,etag,headers,tags,size) VALUES(?1,?2,?3,0,?4,?5,?6,?7,?8,?9)",params![bucket,key,version,encrypted.as_deref().unwrap_or(body),modified,etag,serde_json::to_string(headers)?,tags,body.len() as i64])?;
+    db.execute("INSERT INTO s3_objects(bucket,key,version,deleted,body,modified,etag,headers,tags,size,acl) VALUES(?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?10)",params![bucket,key,version,encrypted.as_deref().unwrap_or(body),modified,etag,serde_json::to_string(headers)?,tags,body.len() as i64,acl])?;
     Ok(version)
 }
 
@@ -1647,6 +1654,7 @@ fn delete_object(
             "",
             &BTreeMap::new(),
             "<TagSet/>",
+            None,
             now(),
             None,
         )?;

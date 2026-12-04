@@ -125,7 +125,7 @@ pub(in crate::s3) async fn prepare(
         url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
             .into_owned()
             .collect();
-    if ["tagging", "attributes", "retention", "legal-hold"]
+    if ["acl", "tagging", "attributes", "retention", "legal-hold"]
         .iter()
         .any(|v| query.contains_key(*v))
     {

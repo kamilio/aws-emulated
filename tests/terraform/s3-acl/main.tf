@@ -56,3 +56,12 @@ resource "aws_s3_bucket_acl" "explicit" {
 }
 output "canned_bucket" { value = aws_s3_bucket.canned.id }
 output "explicit_bucket" { value = aws_s3_bucket.explicit.id }
+
+variable "object_acl" { default = "public-read" }
+resource "aws_s3_object" "application" {
+  bucket     = aws_s3_bucket.canned.id
+  key        = "application.txt"
+  content    = "persistent application data"
+  acl        = var.object_acl
+  depends_on = [aws_s3_bucket_ownership_controls.canned]
+}
