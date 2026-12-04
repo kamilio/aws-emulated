@@ -75,7 +75,7 @@ fn replacement_preserves_roles_and_principal_maps_across_restart_and_delete() {
     );
     assert_eq!(
         updated,
-        json!({"IdentityPoolId":id,"IdentityPoolName":"renamed","AllowUnauthenticatedIdentities":true,"AllowClassicFlow":false,"SupportedLoginProviders":{},"OpenIdConnectProviderARNs":[],"SamlProviderARNs":[],"CognitoIdentityProviders":[],"IdentityPoolTags":{}})
+        json!({"IdentityPoolId":id,"IdentityPoolName":"renamed","DeveloperProviderName":"app.test","AllowUnauthenticatedIdentities":true,"AllowClassicFlow":false,"SupportedLoginProviders":{},"OpenIdConnectProviderARNs":[],"SamlProviderARNs":[],"CognitoIdentityProviders":[],"IdentityPoolTags":{"original":"value"}})
     );
     drop(store);
     let store = dir.open();
@@ -278,9 +278,9 @@ fn concurrent_changes_and_failed_writes_preserve_committed_state() {
     let store = Arc::new(dir.open());
     let pool = create(&store);
     let id = pool["IdentityPoolId"].clone();
-    let barrier = Arc::new(Barrier::new(24));
+    let barrier = Arc::new(Barrier::new(25));
     std::thread::scope(|scope| {
-        for n in 0..24 {
+        for n in 0..25 {
             let store = store.clone();
             let barrier = barrier.clone();
             let id = id.clone();
@@ -288,7 +288,8 @@ fn concurrent_changes_and_failed_writes_preserve_committed_state() {
             barrier.wait();
             if n<12 { call(&store,"TagResource",json!({"ResourceArn":arn(&id),"Tags":{format!("key{n}"):n}})); }
             else if n<23 { call(&store,"SetPrincipalTagAttributeMap",json!({"IdentityPoolId":id,"IdentityProviderName":format!("provider{n}"),"PrincipalTags":{"team":n}})); }
-            else { call(&store,"SetIdentityPoolRoles",json!({"IdentityPoolId":id,"Roles":{"authenticated":"app-role"}})); }
+            else if n==23 { call(&store,"SetIdentityPoolRoles",json!({"IdentityPoolId":id,"Roles":{"authenticated":"app-role"}})); }
+            else { call(&store,"UpdateIdentityPool",json!({"IdentityPoolId":id,"IdentityPoolName":"concurrent update","AllowUnauthenticatedIdentities":true})); }
         });
         }
     });
@@ -405,7 +406,8 @@ fn validation_order_and_coercions_match_upstream() {
         assert!(cognitoidentity::handle(&store,&ctx(),"CreateIdentityPool",&json!({"IdentityPoolName":"valid","DeveloperProviderName":name,"AllowUnauthenticatedIdentities":false})).is_err());
     }
     for input in [
-        json!({"Roles":{}}),
+        json!({}),
+        json!({"Roles":null}),
         json!({"Roles":{"admin":"role"}}),
         json!({"Roles":{"authenticated":" "}}),
         json!({"Roles":{"authenticated":"role"},"RoleMappings":{"provider":{"Type":"Bad"}}}),
@@ -513,4 +515,78 @@ async fn embedded_http_and_cli_parser_use_the_same_contract() {
     }
     server.abort();
     let _ = server.await;
+}
+
+#[test]
+fn empty_roles_detach_without_deleting_the_pool_or_principal_maps() {
+    let dir = Directory::new();
+    let store = dir.open();
+    let pool = create(&store);
+    let id = &pool["IdentityPoolId"];
+    call(
+        &store,
+        "SetIdentityPoolRoles",
+        json!({"IdentityPoolId":id,"Roles":{"authenticated":"role"},"RoleMappings":{"provider":{"Type":"Token"}}}),
+    );
+    let principal = call(
+        &store,
+        "SetPrincipalTagAttributeMap",
+        json!({"IdentityPoolId":id,"IdentityProviderName":"provider","PrincipalTags":{"team":"custom:team"}}),
+    );
+    call(
+        &store,
+        "SetIdentityPoolRoles",
+        json!({"IdentityPoolId":id,"Roles":{},"RoleMappings":{}}),
+    );
+    assert_eq!(
+        call(&store, "GetIdentityPoolRoles", json!({"IdentityPoolId":id})),
+        json!({"IdentityPoolId":id,"Roles":{},"RoleMappings":{}})
+    );
+    assert_eq!(
+        call(&store, "DescribeIdentityPool", json!({"IdentityPoolId":id})),
+        pool
+    );
+    assert_eq!(
+        call(
+            &store,
+            "GetPrincipalTagAttributeMap",
+            json!({"IdentityPoolId":id,"IdentityProviderName":"provider"})
+        ),
+        principal
+    );
+}
+
+#[test]
+fn pool_updates_preserve_omitted_tags_and_immutable_developer_provider() {
+    let dir = Directory::new();
+    let store = dir.open();
+    let pool = create(&store);
+    let id = &pool["IdentityPoolId"];
+    for proposed in [json!(null), json!("new.domain")] {
+        let updated = call(
+            &store,
+            "UpdateIdentityPool",
+            json!({"IdentityPoolId":id,"IdentityPoolName":"updated","AllowUnauthenticatedIdentities":true,"DeveloperProviderName":proposed}),
+        );
+        assert_eq!(updated["DeveloperProviderName"], "app.test");
+        assert_eq!(updated["IdentityPoolTags"], json!({"original":"value"}));
+    }
+    let updated = call(
+        &store,
+        "UpdateIdentityPool",
+        json!({"IdentityPoolId":id,"IdentityPoolName":"updated","AllowUnauthenticatedIdentities":true,"IdentityPoolTags":{}}),
+    );
+    assert_eq!(updated["IdentityPoolTags"], json!({}));
+    assert_eq!(updated["DeveloperProviderName"], "app.test");
+    let fresh = call(
+        &store,
+        "CreateIdentityPool",
+        json!({"IdentityPoolName":"fresh","AllowUnauthenticatedIdentities":false}),
+    );
+    let updated = call(
+        &store,
+        "UpdateIdentityPool",
+        json!({"IdentityPoolId":fresh["IdentityPoolId"],"IdentityPoolName":"fresh","AllowUnauthenticatedIdentities":false,"DeveloperProviderName":"first.domain"}),
+    );
+    assert_eq!(updated["DeveloperProviderName"], "first.domain");
 }

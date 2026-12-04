@@ -264,8 +264,19 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             match action {
                 "DescribeIdentityPool" => doc["pool"].clone(),
                 "UpdateIdentityPool" => {
-                    let pool = shape.unwrap();
+                    let mut pool = shape.unwrap();
                     validate_pool(&pool)?;
+                    // AWS preserves tags omitted by Terraform and the once-set developer
+                    // provider. Explicit tags still replace the complete tag set.
+                    if !input
+                        .as_object()
+                        .is_some_and(|m| m.contains_key("IdentityPoolTags"))
+                    {
+                        pool["IdentityPoolTags"] = doc["pool"]["IdentityPoolTags"].clone();
+                    }
+                    if let Some(provider) = doc["pool"].get("DeveloperProviderName") {
+                        pool["DeveloperProviderName"] = provider.clone();
+                    }
                     doc["pool"] = pool.clone();
                     save(&tx, ctx, &id, &doc)?;
                     pool
@@ -279,7 +290,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
                 "SetIdentityPoolRoles" => {
                     let roles = string_map(&input["Roles"]);
-                    if roles.as_object().unwrap().is_empty() {
+                    if !input["Roles"].is_object() {
                         return Err(invalid("Roles is required."));
                     }
                     for (key, value) in roles.as_object().unwrap() {
