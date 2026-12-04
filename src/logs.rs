@@ -664,7 +664,7 @@ fn group(db: &Connection, ctx: &Context, name: &str) -> Result<(String, Value), 
     );
     let name = if name.starts_with("arn:") {
         name.strip_prefix(&prefix)
-            .ok_or_else(not_found)?
+            .ok_or_else(group_not_found)?
             .strip_suffix(":*")
             .unwrap_or_else(|| name.strip_prefix(&prefix).expect("prefix"))
     } else {
@@ -677,7 +677,7 @@ fn group(db: &Connection, ctx: &Context, name: &str) -> Result<(String, Value), 
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let (id, document) = row.ok_or_else(not_found)?;
+    let (id, document) = row.ok_or_else(group_not_found)?;
     Ok((id, serde_json::from_str(&document)?))
 }
 fn selected_group(db: &Connection, ctx: &Context, input: &Value) -> Result<(String, Value), Error> {
@@ -686,6 +686,7 @@ fn selected_group(db: &Connection, ctx: &Context, input: &Value) -> Result<(Stri
         optional(input, "logGroupIdentifier")?,
     ) {
         (Some(name), None) | (None, Some(name)) => group(db, ctx, name),
+        (None, None) => Err(invalid("logGroupName or logGroupIdentifier is required.")),
         _ => Err(invalid("Specify exactly one log group name or identifier")),
     }
 }
@@ -697,7 +698,9 @@ fn stream(db: &Connection, group: &str, name: &str) -> Result<(String, Value), E
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let (id, document) = row.ok_or_else(not_found)?;
+    let (id, document) = row.ok_or_else(|| {
+        Error::new("ResourceNotFoundException", "The specified log stream does not exist.")
+    })?;
     Ok((id, serde_json::from_str(&document)?))
 }
 fn arn(ctx: &Context, name: &str) -> String {
@@ -777,16 +780,22 @@ fn valid_tags(tags: &Value) -> Result<(), Error> {
     Ok(())
 }
 fn limit(input: &Value, max: usize) -> Result<usize, Error> {
-    input
-        .get("limit")
-        .map(|v| {
-            v.as_u64()
-                .filter(|v| *v > 0 && *v <= max as u64)
-                .map(|v| v as usize)
-                .ok_or_else(|| invalid("Invalid limit"))
-        })
-        .transpose()
-        .map(|v| v.unwrap_or(max))
+    let Some(value) = input.get("limit").filter(|value| !value.is_null()) else {
+        return Ok(max);
+    };
+    let value = value
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| invalid("limit must be an integer."))?;
+    if value < 1 || value as usize > max {
+        let constraint = if value < 1 {
+            "greater than or equal to 1".into()
+        } else {
+            format!("less than or equal to {max}")
+        };
+        return Err(invalid(format!("1 validation error detected: Value '{value}' at 'limit' failed to satisfy constraint: Member must have value {constraint}")));
+    }
+    Ok(value as usize)
 }
 fn scope(ctx: &Context, action: &str, input: &Value, id: &str) -> Value {
     let mut input = input.clone();
@@ -807,19 +816,24 @@ fn encode(scope: &Value, mut cursor: Value) -> String {
     URL_SAFE_NO_PAD.encode(cursor.to_string())
 }
 fn token(input: &Value, scope: &Value) -> Result<Option<Value>, Error> {
-    let Some(value) = optional(input, "nextToken")? else {
+    let Some(value) = input.get("nextToken").filter(|value| !value.is_null()) else {
         return Ok(None);
     };
+    let value = value.as_str().ok_or_else(invalid_next_token)?;
     let value: Value = serde_json::from_slice(
-        &URL_SAFE_NO_PAD
-            .decode(value)
-            .map_err(|_| invalid("Invalid nextToken"))?,
+        &URL_SAFE_NO_PAD.decode(value).map_err(|_| invalid_next_token())?,
     )
-    .map_err(|_| invalid("Invalid nextToken"))?;
+    .map_err(|_| invalid_next_token())?;
     if value["scope"] != *scope || value["expires"].as_i64().is_none_or(|v| v < now()) {
-        return Err(invalid("Invalid or expired nextToken"));
+        return Err(invalid_next_token());
     }
     Ok(Some(value))
+}
+fn invalid_next_token() -> Error {
+    invalid("The specified nextToken is invalid.")
+}
+fn group_not_found() -> Error {
+    Error::new("ResourceNotFoundException", "The specified log group does not exist.")
 }
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("InvalidParameterException", message)

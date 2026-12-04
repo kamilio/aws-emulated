@@ -64,6 +64,17 @@ fn language(input: &Value) -> Result<Option<&str>, Error> {
     }
     Ok(language)
 }
+pub(super) fn group_identifier(name: &str) -> &str {
+    // Grafana removes the final '*' from a described ARN. Only the identifiers
+    // selector tolerates that trailing colon; ':*:' is not a valid alias.
+    if name.starts_with("arn:") {
+        name.strip_suffix(':')
+            .filter(|name| !name.ends_with(":*"))
+            .unwrap_or(name)
+    } else {
+        name
+    }
+}
 fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     if language(input)?.is_some_and(|v| v != "CWLI") {
         return Err(Error::unsupported("SQL/PPL Logs Insights execution"));
@@ -85,7 +96,7 @@ fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> 
     if end < start {
         return Err(invalid("endTime must not precede startTime"));
     }
-    let limit = if input.get("limit").is_some() {
+    let limit = if input.get("limit").is_some_and(|value| !value.is_null()) {
         limit(input, 100000)?
     } else {
         10000
@@ -122,14 +133,11 @@ fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> 
         if name.is_empty() || name.trim().is_empty() {
             return Err(invalid("Invalid log group selector"));
         }
-        let name = if selector == "logGroupIdentifiers" && name.starts_with("arn:") {
-            name.strip_suffix(':').unwrap_or(name)
+        let name = if selector == "logGroupIdentifiers" {
+            group_identifier(name)
         } else {
             name
         };
-        if !name.starts_with("arn:") {
-            valid_group(name)?;
-        }
         let (id, document) = group(db, ctx, name)?;
         if !ids.contains(&id) {
             ids.push(id);

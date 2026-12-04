@@ -332,13 +332,13 @@ fn targets(
             for field in ["logGroupNames", "logGroupIdentifiers"] {
                 if let Some(values) = input[field].as_array() {
                     for value in values {
-                        names.push(
-                            value
-                                .as_str()
-                                .ok_or_else(|| invalid("Invalid log group selector"))?
-                                .trim_end_matches(':')
-                                .to_owned(),
-                        );
+                        let name = value.as_str().ok_or_else(|| invalid("Invalid log group selector"))?;
+                        let name = if field == "logGroupIdentifiers" {
+                            insights::group_identifier(name)
+                        } else {
+                            name
+                        };
+                        names.push(name.to_owned());
                     }
                 }
             }
@@ -418,14 +418,16 @@ fn targets(
         let prefix = arn(ctx, "");
         let name = if name.starts_with("arn:") {
             name.strip_prefix(&prefix)
-                .ok_or_else(not_found)?
+                .ok_or_else(group_not_found)?
                 .strip_suffix(":*")
                 .unwrap_or_else(|| name.strip_prefix(&prefix).expect("prefix"))
                 .to_owned()
         } else {
             name
         };
-        valid_group(&name)?;
+        valid_group(&name).map_err(|error| {
+            if action == "StartQuery" { group_not_found() } else { error }
+        })?;
         let base = arn(ctx, &name);
         let resource = if matches!(
             action,
