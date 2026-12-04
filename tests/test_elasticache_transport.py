@@ -221,3 +221,24 @@ def test_certificate_failure_leaves_migration_pending_and_data_usable(emulator):
     with connect(writer, authority/'ca.crt') as connection:
         assert command(connection, 'GET', 'durable') == b'certificate-recovery'
     api.delete_replication_group(ReplicationGroupId='replicated')
+
+
+def test_tls_pipeline_flushes_before_partial_next_request(emulator):
+    from test_elasticache_optional_auth import frame, reply
+    _, endpoint, database = emulator('--redis-server', str(runtime()))
+    api = client(endpoint, 'elasticache')
+    create(api, NumCacheClusters=1, AutomaticFailoverEnabled=False, MultiAZEnabled=False,
+           TransitEncryptionEnabled=True)
+    writer = ready(api)['NodeGroups'][0]['PrimaryEndpoint']
+    ca = database.with_suffix('.elasticache')/'tls'/'ca.crt'
+    with connect(writer, ca) as connection:
+        reader = connection.makefile('rb')
+        batch = frame('SET', 'pipeline', 'value') * 1000
+        partial = frame('GET', 'pipeline')
+        connection.sendall(batch + partial[:-3])
+        for _ in range(1000): assert reply(reader) == b'+OK'
+        connection.sendall(partial[-3:])
+        assert reply(reader) == b'value'
+        # Inline requests and transactions must retain native ordering too.
+        connection.sendall(b'MULTI\r\nSET pipeline next\r\nGET pipeline\r\nEXEC\r\n')
+        assert [reply(reader) for _ in range(4)] == [b'+OK', b'+QUEUED', b'+QUEUED', [b'+OK', b'next']]

@@ -101,6 +101,7 @@ pub(super) async fn bind(caches: &Caches, doc: &Value) -> Result<(), Error> {
                 _ = connections.join_next(), if !connections.is_empty() => {},
                 accepted = socket.accept() => {
                     let Ok((mut client, _)) = accepted else { break };
+                    if client.set_nodelay(true).is_err() { continue; }
                     let mut selected = selected.clone();
                     let frontend = frontend.clone();
                     let access = access.clone();
@@ -117,6 +118,7 @@ pub(super) async fn bind(caches: &Caches, doc: &Value) -> Result<(), Error> {
                         let Ok(Ok(mut upstream)) = tokio::time::timeout(
                             Duration::from_secs(2), TcpStream::connect(target)
                         ).await else { return };
+                        if upstream.set_nodelay(true).is_err() { return; }
                         if encrypted {
                             let _ = frontend.serve(client, upstream, access).await;
                         } else {

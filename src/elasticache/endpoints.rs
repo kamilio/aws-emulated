@@ -31,9 +31,10 @@ impl Endpoint {
                     changed=selected.changed()=>{if changed.is_err(){break;}connections.abort_all();},
                     accepted=listener.accept()=>{
                         let Ok((mut client,_))=accepted else{break};
+                        if client.set_nodelay(true).is_err() { continue; }
                         let target={let current=selected.borrow();if current.is_empty(){None}else{let target=current[next%current.len()];next=next.wrapping_add(1);Some(target)}};
                         if let Some(target)=target {connections.spawn(async move{
-                            if let Ok(Ok(mut upstream))=tokio::time::timeout(Duration::from_secs(2),TcpStream::connect(target)).await{let _=tokio::io::copy_bidirectional(&mut client,&mut upstream).await;}
+                            if let Ok(Ok(mut upstream))=tokio::time::timeout(Duration::from_secs(2),TcpStream::connect(target)).await{if upstream.set_nodelay(true).is_err(){return;}let _=tokio::io::copy_bidirectional(&mut client,&mut upstream).await;}
                         });}
                     }
                 }

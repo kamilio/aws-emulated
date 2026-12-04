@@ -2,7 +2,7 @@
 use super::{runtime::*, *};
 use std::{fs, ops::Range, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter},
     net::TcpStream,
     sync::watch,
 };
@@ -94,7 +94,8 @@ impl Tls {
             )
         })??;
         let (input, mut output) = tokio::io::split(client);
-        let (mut responses, mut requests) = tokio::io::split(upstream);
+        let (mut responses, requests) = tokio::io::split(upstream);
+        let mut requests = BufWriter::with_capacity(65536, requests);
         let mut input = BufReader::new(input);
         let (expiration, mut deadline) = watch::channel(None::<tokio::time::Instant>);
         let forward = async {
@@ -126,7 +127,12 @@ impl Tls {
                 requests
                     .write_all(&request.bytes[..request.wire_len])
                     .await?;
-                requests.flush().await?;
+                // Preserve pipeline batches through TLS so native AOF fsync can
+                // group their writes. Never wait for an incomplete next frame
+                // while earlier responses are still buffered here.
+                if self.rate.is_some() || !Request::buffered(input.buffer()) {
+                    requests.flush().await?;
+                }
             }
             #[allow(unreachable_code)]
             Ok::<_, std::io::Error>(())
@@ -157,6 +163,42 @@ fn protocol(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 impl Request {
+    fn buffered(mut bytes: &[u8]) -> bool {
+        fn line<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+            let end = bytes.iter().position(|b| *b == b'\n')?;
+            let value = &bytes[..end];
+            *bytes = &bytes[end + 1..];
+            Some(value.strip_suffix(b"\r").unwrap_or(value))
+        }
+        let Some(header) = line(&mut bytes) else {
+            return false;
+        };
+        if header.first() != Some(&b'*') {
+            return true;
+        }
+        let Some(count) = std::str::from_utf8(&header[1..])
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n <= 1_048_576)
+        else {
+            return false;
+        };
+        for _ in 0..count {
+            let Some(size) = line(&mut bytes)
+                .and_then(|v| v.strip_prefix(b"$"))
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .and_then(|v| v.parse::<usize>().ok())
+                .and_then(|n| n.checked_add(2))
+            else {
+                return false;
+            };
+            if bytes.len() < size {
+                return false;
+            }
+            bytes = &bytes[size..];
+        }
+        true
+    }
     async fn line<R: tokio::io::AsyncBufRead + Unpin>(
         input: &mut R,
         bytes: &mut Vec<u8>,
