@@ -14,7 +14,7 @@ use crate::event_pattern as pattern;
 pub use discovered::tick as tick_discovered;
 mod schedule;
 mod targets;
-#[cfg(any(feature = "s3", feature = "stepfunctions"))]
+#[cfg(any(feature = "s3", feature = "stepfunctions", feature = "ssm"))]
 pub(crate) use targets::route;
 pub use targets::tick;
 
@@ -43,6 +43,28 @@ pub fn put_s3_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value
     let tx = db.transaction()?;
     default_bus(&tx, ctx)?;
     targets::route(&tx, ctx, "default", event, false, 0)?;
+    tx.commit()?;
+    Ok(json!({}))
+}
+
+/// Receive Parameter Store change metadata from an independent SSM owner.
+#[doc(hidden)]
+pub fn put_ssm_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value, Error> {
+    let detail = &event["detail"];
+    let name = required(detail,"name")?;
+    if event["source"]!="aws.ssm" || event["version"]!="0" || event["account"]!=ctx.account || event["region"]!=ctx.region
+        || event["detail-type"]!="Parameter Store Change" || uuid::Uuid::parse_str(required(event,"id")?).is_err()
+        || chrono::DateTime::parse_from_rfc3339(required(event,"time")?).is_err()
+        || !matches!(detail["operation"].as_str(),Some("Create"|"Update"|"Delete"|"LabelParameterVersion"|"UnlabelParameterVersion"))
+        || !matches!(detail["type"].as_str(),Some("String"|"StringList"|"SecureString"))
+        || event["resources"]!=json!([format!("arn:{}:ssm:{}:{}:parameter/{}",ctx.partition(),ctx.region,ctx.account,name.trim_start_matches('/'))])
+        || detail.as_object().is_none_or(|d|d.keys().any(|key|!matches!(key.as_str(),"operation"|"name"|"type"|"description"|"label"|"labels"|"fromVersion"|"toVersion"))) {
+        return Err(invalid("Invalid SSM service event envelope"));
+    }
+    let mut db=store.lock()?;
+    let tx=db.transaction()?;
+    default_bus(&tx,ctx)?;
+    targets::route(&tx,ctx,"default",event,false,0)?;
     tx.commit()?;
     Ok(json!({}))
 }

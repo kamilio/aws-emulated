@@ -1571,6 +1571,14 @@ impl Store {
                 document TEXT NOT NULL,
                 PRIMARY KEY(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS ssm_event_owners (
+                account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(account,region)
+            );
+            CREATE TABLE IF NOT EXISTS ssm_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,available REAL NOT NULL DEFAULT 0,last_error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS ssm_event_order ON ssm_events(account,region,json_extract(document,'$.detail.name'),id);
             CREATE TABLE IF NOT EXISTS ssm_versions (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

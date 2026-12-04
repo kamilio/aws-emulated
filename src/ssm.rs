@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+pub mod events;
 mod public;
 mod reference;
 #[cfg(feature = "discovery")]
@@ -92,7 +93,8 @@ fn handle_inner(
         }
         "DeleteParameter" => {
             let name = required(input, "Name")?;
-            load(&tx, ctx, name)?;
+            let parameter = load(&tx, ctx, name)?;
+            events::changed(&tx, ctx, "Delete", &parameter)?;
             tx.execute(
                 "DELETE FROM ssm_parameters WHERE account=?1 AND region=?2 AND name=?3",
                 params![ctx.account, ctx.region, name],
@@ -103,15 +105,16 @@ fn handle_inner(
             let mut deleted = Vec::new();
             let mut invalid_names = Vec::new();
             for name in names(input, "Names", 10)? {
-                let count = tx.execute(
+                match load(&tx, ctx, &name) {
+                    Ok(parameter) => events::changed(&tx, ctx, "Delete", &parameter)?,
+                    Err(error) if error.code == "ParameterNotFound" => {invalid_names.push(name); continue;}
+                    Err(error) => return Err(error),
+                }
+                tx.execute(
                     "DELETE FROM ssm_parameters WHERE account=?1 AND region=?2 AND name=?3",
                     params![ctx.account, ctx.region, name],
                 )?;
-                if count == 0 {
-                    invalid_names.push(name);
-                } else {
-                    deleted.push(name);
-                }
+                deleted.push(name);
             }
             json!({"DeletedParameters":deleted,"InvalidParameters":invalid_names})
         }
@@ -239,7 +242,7 @@ fn handle_inner(
                         "Parameter version does not exist",
                     )
                 })?;
-            let mut labels: BTreeSet<String> = history[index]["Labels"]
+            let mut labels: Vec<String> = history[index]["Labels"]
                 .as_array()
                 .expect("labels")
                 .iter()
@@ -247,18 +250,30 @@ fn handle_inner(
                 .map(str::to_owned)
                 .collect();
             let mut invalid_labels = Vec::new();
-            let mut removed = Vec::new();
-            for label in names(input, "Labels", 10)? {
+            let mut requested = names(input, "Labels", 10)?;
+            // Removal follows stored label order; attachment follows request order.
+            let removed: Vec<String> = if action == "UnlabelParameterVersion" {
+                labels.iter().filter(|label| requested.contains(*label)).cloned().collect()
+            } else {Vec::new()};
+            let mut changed_labels = Vec::new();
+            for value in input["Labels"].as_array().expect("validated labels") {
+                let label = value.as_str().expect("validated label").to_owned();
+                if !requested.remove(&label) {continue;}
                 if action == "UnlabelParameterVersion" {
-                    if labels.remove(&label) {
-                        removed.push(label);
+                    if let Some(index) = labels.iter().position(|value| value == &label) {
+                        labels.remove(index);
                     } else {
                         invalid_labels.push(label);
                     }
                 } else if !valid_label(&label) {
                     invalid_labels.push(label);
                 } else {
-                    labels.insert(label.clone());
+                    if !labels.contains(&label) {
+                        labels.push(label.clone());
+                        let from = history.iter().find(|version| version["Labels"].as_array().expect("labels").iter().any(|v| v == &label))
+                            .map(|version| version["Version"].to_string()).unwrap_or_default();
+                        changed_labels.push((label.clone(), from));
+                    }
                     for (other_index, version) in history.iter_mut().enumerate() {
                         if other_index != index {
                             version["Labels"]
@@ -276,6 +291,17 @@ fn handle_inner(
                 ));
             }
             history[index]["Labels"] = json!(labels);
+            let arn = required(&parameter,"ARN")?;
+            for (label,from) in changed_labels {
+                let mut detail=events::detail("LabelParameterVersion",&history[index]);
+                detail["label"]=json!(label); detail["fromVersion"]=json!(from); detail["toVersion"]=json!(number.to_string());
+                events::emit(&tx,ctx,arn,detail)?;
+            }
+            if !removed.is_empty() {
+                let mut detail=events::detail("UnlabelParameterVersion",&history[index]);
+                detail["labels"]=json!(removed); detail["fromVersion"]=json!(number.to_string()); detail["toVersion"]=json!("");
+                events::emit(&tx,ctx,arn,detail)?;
+            }
             for version in history {
                 save_version(&tx, ctx, &version)?;
             }
@@ -547,6 +573,7 @@ fn commit_put(db: &Connection, ctx: &Context, parameter: &Value, value: &str) ->
     }
     save(db, ctx, parameter)?;
     save_version(db, ctx, &version)?;
+    events::changed(db,ctx,if parameter["Version"]==1 {"Create"} else {"Update"},parameter)?;
     Ok(json!({"Version":parameter["Version"],"Tier":"Standard"}))
 }
 

@@ -861,6 +861,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "ssm")]
+    let ssm_events_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = ssm::events::deliver_discovered(&app.store, app.services.as_ref()).await {
+                    tracing::error!(%error, "SSM event delivery failed");
+                }
+            }
+        })
+    };
     #[cfg(feature = "eventbridgev2")]
     let eventbridgev2_sources = aws_mock::eventbridgev2::sources::worker(&app.store, app.services.clone());
     #[cfg(feature = "eventbridgev2")]
@@ -1548,6 +1562,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         firehose_worker.abort();
         let _ = firehose_worker.await;
     }
+    #[cfg(feature = "ssm")]
+    {ssm_events_worker.abort();let _=ssm_events_worker.await;}
     #[cfg(feature = "eventbridgev2")]
     {eventbridgev2_worker.abort();let _=eventbridgev2_worker.await;eventbridgev2_sources.abort();let _=eventbridgev2_sources.await;}
     #[cfg(feature = "pipes")]
@@ -2350,6 +2366,8 @@ async fn dispatch(
         "AwsEmulatedEventsV2" if request.action == "PutServiceEvent" => aws_mock::eventbridgev2::sources::put_service_event(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutV2Rule" => aws_mock::eventbridge::managed::put_v2_rule(&app.store, &context, &request.input),
+        #[cfg(feature = "eventbridge")]
+        "AwsEmulatedEvents" if request.action == "PutSsmEvent" => aws_mock::eventbridge::put_ssm_event(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutS3Event" => aws_mock::eventbridge::put_s3_event(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
