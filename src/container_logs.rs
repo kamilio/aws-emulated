@@ -36,6 +36,9 @@ impl Source {
         table: &'static str,
         discovered: bool,
     ) -> Result<Arc<Self>, Error> {
+        let mut ctx = ctx;
+        ctx.identity = None;
+        ctx.access_key.clear();
         {
             let mut db = store.lock()?;
             let tx = db.transaction()?;

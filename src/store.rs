@@ -714,7 +714,11 @@ impl Store {
         }
         #[cfg(feature = "logs")]
         connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS logs_groups (
+            "CREATE TABLE IF NOT EXISTS logs_iam_sources (
+                account TEXT NOT NULL, partition TEXT NOT NULL, identity_id TEXT NOT NULL,
+                source TEXT NOT NULL, PRIMARY KEY(account,partition,identity_id)
+            );
+            CREATE TABLE IF NOT EXISTS logs_groups (
                 id TEXT PRIMARY KEY,
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

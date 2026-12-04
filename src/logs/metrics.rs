@@ -126,6 +126,7 @@ pub(super) fn handle_bound(
     input: &Value,
     discovery: bool,
 ) -> Result<Value, Error> {
+    authorization::check(db, ctx, action, input)?;
     if action == "DescribeMetricFilters" {
         let selected = optional(input, "logGroupName")?
             .map(|name| group(db, ctx, name))

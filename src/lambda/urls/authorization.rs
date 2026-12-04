@@ -115,7 +115,7 @@ pub(super) fn authorize(
         let snapshot = if let Some(value) = evidence.get("Policies").filter(|v| !v.is_null()) {
             value.clone()
         } else {
-            crate::lambda_url_identity::snapshot(db, caller, identity_id)?
+            crate::iam_identity::snapshot(db, caller, identity_id)?
         };
         if snapshot["Entity"].is_object() {
             let entity = &snapshot["Entity"];

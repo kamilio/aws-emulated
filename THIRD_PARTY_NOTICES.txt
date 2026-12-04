@@ -29,6 +29,11 @@ Resource authorization also references Floci's IamEnforcementFilter,
 IamPolicyEvaluator, IamActionResources and ResourceArnBuilder at revision
 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844 under the Floci MIT license below.
 
+CloudWatch Logs group ARN aliases and authorization behavior reference Floci's
+IamPolicyEvaluator and CloudWatchLogs group, stream and ARN-tag authorization
+SDK tests at revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844. The Floci MIT
+license below also applies to that reference.
+
 MIT License
 
 Copyright (c) 2025 Floci and its contributors.

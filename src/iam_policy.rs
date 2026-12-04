@@ -49,6 +49,28 @@ pub(crate) fn applies(
     resource: &str,
     context: &BTreeMap<String, Value>,
 ) -> Result<bool, Error> {
+    // AWS accepts the bare and legacy :* ARN for these group-management actions.
+    // Match aliases within each statement so NotResource and explicit denies stay intact.
+    let alias = if matches!(
+        action.to_ascii_lowercase().as_str(),
+        "logs:createloggroup"
+            | "logs:deleteloggroup"
+            | "logs:putretentionpolicy"
+            | "logs:deleteretentionpolicy"
+            | "logs:tagloggroup"
+    ) {
+        resource.split_once(":log-group:").and_then(|(_, name)| {
+            let bare = name.strip_suffix(":*").unwrap_or(name);
+            (!bare.is_empty() && !bare.contains([':', '*', '?'])).then(|| {
+                resource
+                    .strip_suffix(":*")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{resource}:*"))
+            })
+        })
+    } else {
+        None
+    };
     for (positive, negative, value, ignore_case) in [
         ("Action", "NotAction", action, true),
         ("Resource", "NotResource", resource, false),
@@ -75,6 +97,9 @@ pub(crate) fn applies(
                 )
             } else {
                 wildcard(&pattern.text, value, &pattern.wildcards)
+                    || alias
+                        .as_ref()
+                        .is_some_and(|alias| wildcard(&pattern.text, alias, &pattern.wildcards))
             };
         }
         if matched == invert {
@@ -135,16 +160,20 @@ fn expand(value: &str, context: &BTreeMap<String, Value>) -> Result<Option<Expan
     Ok(Some(Expanded { text, wildcards }))
 }
 fn wildcard(pattern: &str, value: &str, wildcards: &[usize]) -> bool {
-    let (pattern, value) = (pattern.as_bytes(), value.as_bytes());
+    let (pattern, value) = (
+        pattern.char_indices().collect::<Vec<_>>(),
+        value.chars().collect::<Vec<_>>(),
+    );
     let (mut p, mut v, mut star, mut retry) = (0, 0, None, 0);
     while v < value.len() {
         if p < pattern.len()
-            && ((pattern[p] == b'?' && wildcards.contains(&p))
-                || (pattern[p] == value[v] && !(pattern[p] == b'*' && wildcards.contains(&p))))
+            && ((pattern[p].1 == '?' && wildcards.contains(&pattern[p].0))
+                || (pattern[p].1 == value[v]
+                    && !(pattern[p].1 == '*' && wildcards.contains(&pattern[p].0))))
         {
             p += 1;
             v += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' && wildcards.contains(&p) {
+        } else if p < pattern.len() && pattern[p].1 == '*' && wildcards.contains(&pattern[p].0) {
             star = Some(p);
             p += 1;
             retry = v;
@@ -156,7 +185,7 @@ fn wildcard(pattern: &str, value: &str, wildcards: &[usize]) -> bool {
             return false;
         }
     }
-    while p < pattern.len() && pattern[p] == b'*' && wildcards.contains(&p) {
+    while p < pattern.len() && pattern[p].1 == '*' && wildcards.contains(&pattern[p].0) {
         p += 1;
     }
     p == pattern.len()
@@ -252,6 +281,8 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
                     | "iam:permissionsboundary"
                     | "iam:policyarn"
                     | "iam:awsservicename"
+                    | "iam:passedtoservice"
+                    | "iam:associatedresourcearn"
             ) && !key.starts_with("aws:principaltag/")
                 && !key.starts_with("aws:resourcetag/")
                 && !key.starts_with("aws:requesttag/")
@@ -530,4 +561,69 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(any(feature = "iam", feature = "logs"))]
+pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, Value> {
+    use serde_json::json;
+    let identity = ctx.identity.as_ref().expect("resolved caller");
+    let now = chrono::Utc::now();
+    let mut context = BTreeMap::from([
+        (
+            "aws:principalarn".into(),
+            if identity["SessionType"] == "Federation" {
+                identity["Arn"].clone()
+            } else {
+                entity["Arn"].clone()
+            },
+        ),
+        ("aws:principalaccount".into(), json!(ctx.account)),
+        ("aws:userid".into(), identity["UserId"].clone()),
+        (
+            "aws:principaltype".into(),
+            json!(if identity["SessionType"] == "Federation" {
+                "FederatedUser"
+            } else if entity.get("RoleId").is_some() {
+                "AssumedRole"
+            } else {
+                "User"
+            }),
+        ),
+        ("aws:requestedregion".into(), json!(ctx.region)),
+        (
+            "aws:securetransport".into(),
+            json!(ctx.endpoint.starts_with("https://")),
+        ),
+        ("aws:currenttime".into(), json!(now.to_rfc3339())),
+        ("aws:epochtime".into(), json!(now.timestamp())),
+    ]);
+    if identity["SessionType"] != "Federation"
+        && let Some(name) = entity.get("UserName")
+    {
+        context.insert("aws:username".into(), name.clone());
+    }
+    if matches!(identity["SessionType"].as_str(), Some("Role" | "Session")) {
+        context.insert("aws:multifactorauthpresent".into(), json!(false));
+    }
+    if let Some(source) = identity.get("SourceIdentity") {
+        context.insert("aws:sourceidentity".into(), source.clone());
+    }
+    for tag in entity["Tags"].as_array().into_iter().flatten() {
+        if let Some(key) = tag["Key"].as_str() {
+            context.insert(
+                format!("aws:principaltag/{}", key.to_lowercase()),
+                tag["Value"].clone(),
+            );
+        }
+    }
+    if let Some(tags) = identity["PrincipalTags"].as_object() {
+        for (key, value) in tags {
+            context.insert(
+                format!("aws:principaltag/{}", key.to_lowercase()),
+                value.clone(),
+            );
+        }
+    }
+    crate::request_metadata::policy_context(&mut context);
+    context
 }

@@ -194,6 +194,7 @@ async fn put(
         let result = {
             let mut db = store.lock()?;
             let tx = db.transaction()?;
+            authorization::check(&tx, ctx, "PutLogEvents", input)?;
             expire_events(&tx, ctx)?;
             let result = events::commit_put(&tx, ctx, input, pending, stored);
             if result.is_ok() {

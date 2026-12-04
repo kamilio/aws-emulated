@@ -41,6 +41,7 @@ def error(code,call,**kwargs):
 
 def test_user_keys_scope_s3_sqs_logs_and_last_used_metadata(services):
     _,iam,_,user,key=issuer(services)
+    iam.put_user_policy(UserName='developer',PolicyName='logs',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'logs:*','Resource':'*'}]}))
     _,endpoint,s3db=services('s3');s3=api('s3',endpoint,key)
     s3.create_bucket(Bucket='issued-key-bucket');s3.put_object(Bucket='issued-key-bucket',Key='hello',Body=b'correct account')
     assert api('s3',endpoint).get_object(Bucket='issued-key-bucket',Key='hello')['Body'].read()==b'correct account'
@@ -224,7 +225,8 @@ def test_aws_cli_reads_logs_with_independently_issued_credentials(services):
     import subprocess
     cli=shutil.which('aws')
     if not cli:pytest.skip('AWS CLI is required')
-    _,_,_,_,key=issuer(services)
+    _,iam,_,_,key=issuer(services)
+    iam.put_user_policy(UserName='developer',PolicyName='logs',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'logs:*','Resource':'*'}]}))
     _,endpoint,_=services('logs');logs=api('logs',endpoint,key)
     logs.create_log_group(logGroupName='/issued-cli');logs.create_log_stream(logGroupName='/issued-cli',logStreamName='app')
     logs.put_log_events(logGroupName='/issued-cli',logStreamName='app',logEvents=[{'timestamp':int(time.time()*1000),'message':'visible through AWS CLI'}])

@@ -1,15 +1,15 @@
 //! HTTP request metadata shared by AWS responses and audit records.
-#[cfg(feature = "discovery")]
+#[cfg(any(feature = "discovery", feature = "logs", feature = "iam"))]
 use axum::extract::ConnectInfo;
 use axum::{extract::Request, middleware::Next, response::Response};
-#[cfg(feature = "discovery")]
+#[cfg(any(feature = "discovery", feature = "logs", feature = "iam"))]
 use std::net::SocketAddr;
 
 struct Metadata {
     id: String,
-    #[cfg(feature = "discovery")]
+    #[cfg(any(feature = "discovery", feature = "logs", feature = "iam"))]
     peer: Option<SocketAddr>,
-    #[cfg(feature = "discovery")]
+    #[cfg(any(feature = "discovery", feature = "logs", feature = "iam"))]
     user_agent: Option<String>,
 }
 
@@ -23,12 +23,12 @@ tokio::task_local! {
 pub async fn capture(request: Request, next: Next) -> Response {
     let metadata = Metadata {
         id: uuid::Uuid::new_v4().to_string(),
-        #[cfg(feature = "discovery")]
+        #[cfg(any(feature = "discovery", feature = "logs", feature = "iam"))]
         peer: request
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .map(|peer| peer.0),
-        #[cfg(feature = "discovery")]
+        #[cfg(any(feature = "discovery", feature = "logs", feature = "iam"))]
         user_agent: request
             .headers()
             .get("user-agent")
@@ -57,7 +57,7 @@ pub(crate) fn audit(event: &mut serde_json::Value) {
     });
 }
 
-#[cfg(all(feature = "iam", feature = "discovery"))]
+#[cfg(any(feature = "iam", feature = "logs"))]
 pub(crate) fn policy_context(context: &mut std::collections::BTreeMap<String, serde_json::Value>) {
     let _ = REQUEST.try_with(|metadata| {
         if let Some(peer) = metadata.peer {

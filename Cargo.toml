@@ -61,7 +61,7 @@ lambda = ["dep:bytes", "dep:kafka-protocol", "dep:lz4", "dep:zstd", "dep:snap", 
 
 rdsdata = ["discovery", "dep:tokio-postgres", "dep:bytes", "dep:base64", "dep:chrono", "dep:tokio-rustls", "dep:futures-util"]
 rds = ["dep:base64", "dep:quick-xml", "dep:chrono", "dep:nix", "tokio/process"]
-logs = ["dep:flate2", "dep:sha2", "dep:base64", "dep:chrono", "dep:regex", "dep:bigdecimal", "serde_json/arbitrary_precision"]
+logs = ["dep:ipnet", "dep:flate2", "dep:sha2", "dep:base64", "dep:chrono", "dep:regex", "dep:bigdecimal", "serde_json/arbitrary_precision"]
 
 cloudwatch = ["dep:prost", "dep:base64", "dep:chrono", "dep:sha2", "dep:flate2", "dep:ciborium"]
 

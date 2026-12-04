@@ -72,6 +72,7 @@ fn handle_validated(
     input: &Value,
     remote: Option<bool>,
 ) -> Result<Value, Error> {
+    authorization::check(db, ctx, action, input)?;
     let (group_id, _) = group(db, ctx, required(input, "logGroupName")?)?;
     if action == "DescribeSubscriptionFilters" {
         let prefix = optional(input, "filterNamePrefix")?.unwrap_or("");

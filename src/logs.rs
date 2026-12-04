@@ -3,6 +3,7 @@ use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+mod authorization;
 mod definitions;
 #[cfg(feature = "discovery")]
 mod discovered;
@@ -34,6 +35,9 @@ pub async fn handle_discovered(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    let caller = authorization::resolve(store, services, ctx).await?;
+    let ctx = &caller;
+    authorization::check(&*store.lock()?, ctx, action, input)?;
     if matches!(
         action,
         "CreateLogGroup"
@@ -158,8 +162,7 @@ fn router_bound(
                     );
                     response.headers_mut().insert(
                         "x-amzn-requestid",
-                        uuid::Uuid::new_v4()
-                            .to_string()
+                        crate::request_metadata::id()
                             .parse()
                             .expect("request ID"),
                     );
@@ -167,6 +170,7 @@ fn router_bound(
                 }
             },
         )
+        .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .with_state(store))
 }
@@ -197,6 +201,7 @@ fn dispatch_prepared(
     validated: Option<&encryption::ValidatedKey>,
     prepared: Option<&encryption::Decryption>,
 ) -> Result<Value, Error> {
+    authorization::check(db, ctx, action, input)?;
     if !input.is_object() {
         return Err(invalid("Input must be an object"));
     }
@@ -319,7 +324,7 @@ fn dispatch_prepared(
                 },
             )?;
             if modern && !name.starts_with("arn:") {
-                return Err(invalid("resourceArn must be a log group ARN"));
+                return Err(not_found());
             }
             let (id, _) = group(db, ctx, name)?;
             let tags: String =
@@ -380,6 +385,7 @@ fn dispatch_prepared(
             json!({})
         }
         "DeleteLogStream" => {
+            valid_stream(required(input, "logStreamName")?)?;
             let (group_id, _) = group(db, ctx, required(input, "logGroupName")?)?;
             let (id, _) = stream(db, &group_id, required(input, "logStreamName")?)?;
             db.execute("DELETE FROM logs_streams WHERE id=?1", [id])?;

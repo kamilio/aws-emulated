@@ -325,6 +325,7 @@ def test_cancelled_insights_cannot_publish_after_delayed_decryption(encrypted, s
 def test_issued_credentials_resolve_before_remote_kms_access(services):
     from test_discovered_credentials import issuer, api as authenticated, ACCOUNT
     _, iam, _, _, credentials = issuer(services)
+    iam.put_user_policy(UserName='developer',PolicyName='logs',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'logs:*','Resource':'*'}]}))
     _, ke, _ = services('kms'); kms = service(ke, 'kms', account=ACCOUNT)
     _, le, _ = services('logs'); api = authenticated('logs', le, credentials)
     create_group(api, kms)

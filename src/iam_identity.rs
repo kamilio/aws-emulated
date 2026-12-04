@@ -1,5 +1,4 @@
-#[cfg(all(feature = "lambda", feature = "discovery"))]
-use super::denied;
+//! Current IAM user/role policy inputs and validated independent-owner responses.
 use crate::{Context, Error};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -139,6 +138,15 @@ pub(crate) async fn policies_discovered(
     if owner == "local" {
         return Ok(Value::Null);
     }
+    remote(services, caller, id).await
+}
+
+#[cfg(all(any(feature = "lambda", feature = "logs"), feature = "discovery"))]
+pub(crate) async fn remote(
+    services: Option<&crate::discovery::Discovery>,
+    caller: &Context,
+    id: &str,
+) -> Result<Value, Error> {
     let result = services
         .ok_or_else(denied)?
         .json(
@@ -168,4 +176,11 @@ pub(crate) async fn policies_discovered(
         }
     }
     Ok(result)
+}
+
+#[cfg(all(any(feature = "lambda", feature = "logs"), feature = "discovery"))]
+fn denied() -> Error {
+    let mut error = Error::new("AccessDeniedException", "Forbidden");
+    error.status = axum::http::StatusCode::FORBIDDEN;
+    error
 }

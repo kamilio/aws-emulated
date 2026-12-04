@@ -54,7 +54,7 @@ pub(super) fn check(
         .split(':')
         .next()
         .expect("identity ID");
-    let snapshot = crate::lambda_url_identity::snapshot(db, ctx, id)?;
+    let snapshot = crate::iam_identity::snapshot(db, ctx, id)?;
     let entity = &snapshot["Entity"];
     if !entity.is_object() {
         return Err(denied(
@@ -64,54 +64,7 @@ pub(super) fn check(
             "because the IAM identity no longer exists",
         ));
     }
-    let now = chrono::Utc::now();
-    let mut context = BTreeMap::from([
-        ("aws:principalarn".into(), entity["Arn"].clone()),
-        ("aws:principalaccount".into(), json!(ctx.account)),
-        ("aws:userid".into(), identity["UserId"].clone()),
-        (
-            "aws:principaltype".into(),
-            json!(if entity.get("RoleId").is_some() {
-                "AssumedRole"
-            } else {
-                "User"
-            }),
-        ),
-        ("aws:requestedregion".into(), json!(ctx.region)),
-        (
-            "aws:securetransport".into(),
-            json!(ctx.endpoint.starts_with("https://")),
-        ),
-        ("aws:currenttime".into(), json!(now.to_rfc3339())),
-        ("aws:epochtime".into(), json!(now.timestamp())),
-    ]);
-    if let Some(name) = entity.get("UserName") {
-        context.insert("aws:username".into(), name.clone());
-    }
-    if identity["SessionType"] == "Role" {
-        context.insert("aws:multifactorauthpresent".into(), json!(false));
-    }
-    if let Some(source) = identity.get("SourceIdentity") {
-        context.insert("aws:sourceidentity".into(), source.clone());
-    }
-    for tag in entity["Tags"].as_array().into_iter().flatten() {
-        if let Some(key) = tag["Key"].as_str() {
-            context.insert(
-                format!("aws:principaltag/{}", key.to_lowercase()),
-                tag["Value"].clone(),
-            );
-        }
-    }
-    if let Some(tags) = identity["PrincipalTags"].as_object() {
-        for (key, value) in tags {
-            context.insert(
-                format!("aws:principaltag/{}", key.to_lowercase()),
-                value.clone(),
-            );
-        }
-    }
-    #[cfg(feature = "discovery")]
-    crate::request_metadata::policy_context(&mut context);
+    let mut context = crate::iam_policy::context(ctx, entity);
     let requested_tags = tags(input)?;
     let mut tag_keys = Vec::new();
     for tag in requested_tags.as_array().expect("tags") {
@@ -272,7 +225,7 @@ fn target(
         let record: Option<String> = db.query_row("SELECT document FROM local_credentials WHERE id=?1 AND json_extract(document,'$.Account')=?2 AND json_extract(document,'$.Partition')=?3",params![required(input,"AccessKeyId")?,ctx.account,ctx.partition()],|r|r.get(0)).optional()?;
         if let Some(record) = record {
             let record: Value = serde_json::from_str(&record)?;
-            let user = crate::lambda_url_identity::snapshot(db, ctx, required(&record, "UserId")?)?;
+            let user = crate::iam_identity::snapshot(db, ctx, required(&record, "UserId")?)?;
             return Ok((
                 required(&record, "Arn")?.into(),
                 user["Entity"]["Tags"].clone(),

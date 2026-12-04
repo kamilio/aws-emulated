@@ -118,7 +118,7 @@ async fn invoke(
         #[cfg(feature = "discovery")] state.runtimes.services.as_ref()).await?;
     if let Some((_identity,evidence))=&mut caller {
         #[cfg(feature = "discovery")]
-        {evidence["Policies"]=crate::lambda_url_identity::policies_discovered(&state.store,_identity,&evidence["Credential"],state.runtimes.services.as_ref()).await?;}
+        {evidence["Policies"]=crate::iam_identity::policies_discovered(&state.store,_identity,&evidence["Credential"],state.runtimes.services.as_ref()).await?;}
         if evidence["Expiration"].as_f64().is_none_or(|time|time<=chrono::Utc::now().timestamp_millis() as f64/1000.0) {return Err(forbidden());}
     }
     let (function, code, _) = {

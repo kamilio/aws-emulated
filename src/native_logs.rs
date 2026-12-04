@@ -208,6 +208,11 @@ pub fn write(
     let _ = (db, ctx, group, stream);
     #[cfg(feature = "logs")]
     {
+        // Runtime instrumentation is a service write, independent of the application's role.
+        let mut service_ctx = ctx.clone();
+        service_ctx.identity = None;
+        service_ctx.access_key.clear();
+        let ctx = &service_ctx;
         for (action, input) in [
             ("CreateLogGroup", json!({"logGroupName":group})),
             (

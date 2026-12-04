@@ -1,0 +1,363 @@
+//! Current identity grants for Logs APIs, including independently owned IAM policies.
+use super::*;
+use crate::{iam_identity, iam_policy};
+use std::collections::BTreeMap;
+
+fn denied(ctx: &Context, action: &str, resource: &str) -> Error {
+    let mut error = Error::new(
+        "AccessDeniedException",
+        format!(
+            "User: {} is not authorized to perform: {action} on resource: {resource}",
+            ctx.identity
+                .as_ref()
+                .and_then(|v| v["Arn"].as_str())
+                .unwrap_or("unknown")
+        ),
+    );
+    error.status = axum::http::StatusCode::BAD_REQUEST;
+    error
+}
+fn identity(ctx: &Context) -> Result<Option<&str>, Error> {
+    let Some(identity) = &ctx.identity else {
+        if ctx.access_key.starts_with("AKIA") || ctx.access_key.starts_with("ASIA") {
+            let mut error = Error::new(
+                "InvalidClientTokenId",
+                "The security token included in the request is invalid",
+            );
+            error.status = axum::http::StatusCode::FORBIDDEN;
+            return Err(error);
+        }
+        return Ok(None);
+    };
+    if identity["Expiration"]
+        .as_f64()
+        .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp_millis() as f64 / 1000.0)
+    {
+        let mut error = Error::new("ExpiredToken", "The local session has expired");
+        error.status = axum::http::StatusCode::FORBIDDEN;
+        return Err(error);
+    }
+    if identity["Arn"]
+        .as_str()
+        .is_some_and(|v| v.ends_with(":root"))
+    {
+        return Ok(None);
+    }
+    let id = if identity["SessionType"] == "Federation" {
+        identity["IssuerId"].as_str()
+    } else {
+        identity["UserId"]
+            .as_str()
+            .and_then(|v| v.split(':').next())
+    }
+    .ok_or_else(|| denied(ctx, "logs:*", "*"))?;
+    Ok((id != ctx.account).then_some(id))
+}
+
+#[cfg(feature = "discovery")]
+pub(super) async fn resolve(
+    store: &Store,
+    services: Option<&crate::discovery::Discovery>,
+    ctx: &Context,
+) -> Result<Context, Error> {
+    let Some(id) = identity(ctx)? else {
+        return Ok(ctx.clone());
+    };
+    let source = {
+        let db = store.lock()?;
+        let saved: Option<String> = db.query_row("SELECT source FROM logs_iam_sources WHERE account=?1 AND partition=?2 AND identity_id=?3",params![ctx.account,ctx.partition(),id],|r|r.get(0)).optional()?;
+        match saved {
+            Some(source) => source,
+            None => {
+                let local = iam_identity::snapshot(&db, ctx, id)?["Entity"].is_object();
+                let credentials: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='local_credentials')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let own_key = credentials
+                    && db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM local_credentials WHERE id=?1)",
+                        [&ctx.access_key],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                let source = if local || own_key || services.is_none() {
+                    "local"
+                } else {
+                    "iam"
+                };
+                db.execute("INSERT INTO logs_iam_sources(account,partition,identity_id,source) VALUES(?1,?2,?3,?4)",params![ctx.account,ctx.partition(),id,source])?;
+                source.to_owned()
+            }
+        }
+    };
+    let mut ctx = ctx.clone();
+    if source == "iam" {
+        // Evidence belongs only to this request; no policy documents are cached in Logs storage.
+        let snapshot = iam_identity::remote(services, &ctx, id)
+            .await
+            .map_err(|_| denied(&ctx, "logs:*", "*"))?;
+        ctx.identity.as_mut().expect("caller")["_LogsPolicySnapshot"] = snapshot;
+    }
+    Ok(ctx)
+}
+
+pub(super) fn check(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<(), Error> {
+    let Some(id) = identity(ctx)? else {
+        return Ok(());
+    };
+    let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM logs_iam_sources WHERE account=?1 AND partition=?2 AND identity_id=?3 AND source='iam')",params![ctx.account,ctx.partition(),id],|r|r.get(0))?;
+    let snapshot = if remote {
+        ctx.identity
+            .as_ref()
+            .and_then(|v| v.get("_LogsPolicySnapshot"))
+            .cloned()
+            .ok_or_else(|| denied(ctx, &format!("logs:{action}"), "*"))?
+    } else {
+        iam_identity::snapshot(db, ctx, id)?
+    };
+    if !snapshot["Entity"].is_object() {
+        return Err(denied(ctx, &format!("logs:{action}"), "*"));
+    }
+    let mut context = iam_policy::context(ctx, &snapshot["Entity"]);
+    let mut tag_keys = Vec::new();
+    if let Some(tags) = input["tags"].as_object() {
+        for (key, value) in tags {
+            context.insert(
+                format!("aws:requesttag/{}", key.to_lowercase()),
+                value.clone(),
+            );
+            tag_keys.push(json!(key));
+        }
+    }
+    for field in ["tagKeys", "tags"] {
+        if let Some(keys) = input[field].as_array() {
+            tag_keys.extend(keys.iter().cloned());
+        }
+    }
+    if !tag_keys.is_empty() {
+        context.insert("aws:tagkeys".into(), json!(tag_keys));
+    }
+    for (resource, group_name) in targets(db, ctx, action, input)? {
+        let mut context = context.clone();
+        context.insert("aws:resourceaccount".into(), json!(ctx.account));
+        if let Some(name) = &group_name {
+            let tags: Option<String> = db
+                .query_row(
+                    "SELECT tags FROM logs_groups WHERE account=?1 AND region=?2 AND name=?3",
+                    params![ctx.account, ctx.region, name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(tags) = tags {
+                for (key, value) in serde_json::from_str::<BTreeMap<String, Value>>(&tags)? {
+                    context.insert(format!("aws:resourcetag/{}", key.to_lowercase()), value);
+                }
+            }
+        }
+        let operation = format!("logs:{action}");
+        if !allowed(&snapshot, &operation, &resource, &context)? {
+            return Err(denied(ctx, &operation, &resource));
+        }
+        if action == "CreateLogGroup" && input["tags"].as_object().is_some_and(|v| !v.is_empty()) {
+            let bare = resource.strip_suffix(":*").unwrap_or(&resource);
+            if !allowed(&snapshot, "logs:TagResource", bare, &context)?
+                && !allowed(&snapshot, "logs:TagLogGroup", &resource, &context)?
+            {
+                return Err(denied(ctx, "logs:TagResource", bare));
+            }
+        }
+        if input["unmask"] == true {
+            let group_resource = group_name
+                .as_ref()
+                .map(|name| format!("{}:*", arn(ctx, name)))
+                .unwrap_or_else(|| resource.clone());
+            if !allowed(&snapshot, "logs:Unmask", &group_resource, &context)? {
+                return Err(denied(ctx, "logs:Unmask", &group_resource));
+            }
+        }
+        if action == "PutSubscriptionFilter" {
+            if let Some(role) = input["roleArn"].as_str() {
+                context.retain(|key, _| !key.starts_with("aws:resourcetag/"));
+                context.insert(
+                    "iam:passedtoservice".into(),
+                    json!(format!(
+                        "logs.{}",
+                        if ctx.partition() == "aws-cn" {
+                            "amazonaws.com.cn"
+                        } else {
+                            "amazonaws.com"
+                        }
+                    )),
+                );
+                context.insert("iam:associatedresourcearn".into(), json!(resource));
+                if !allowed(&snapshot, "iam:PassRole", role, &context)? {
+                    return Err(denied(ctx, "iam:PassRole", role));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn allowed(
+    snapshot: &Value,
+    action: &str,
+    resource: &str,
+    context: &BTreeMap<String, Value>,
+) -> Result<bool, Error> {
+    let mut granted = false;
+    for policy in snapshot["Policies"]
+        .as_array()
+        .ok_or_else(|| Error::internal("Invalid IAM snapshot"))?
+    {
+        let (allow, deny) = iam_policy::evaluate(policy, action, resource, context)?;
+        if deny {
+            return Ok(false);
+        }
+        granted |= allow;
+    }
+    if !snapshot["Boundary"].is_null() {
+        let (allow, deny) = iam_policy::evaluate(&snapshot["Boundary"], action, resource, context)?;
+        granted &= allow && !deny;
+    }
+    Ok(granted)
+}
+
+fn targets(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Vec<(String, Option<String>)>, Error> {
+    let names = match action {
+        "DescribeLogGroups"
+        | "DescribeQueries"
+        | "StopQuery"
+        | "TestMetricFilter"
+        | "PutResourcePolicy"
+        | "DescribeResourcePolicies"
+        | "DeleteResourcePolicy"
+        | "PutQueryDefinition"
+        | "DescribeQueryDefinitions"
+        | "DeleteQueryDefinition" => return Ok(vec![("*".into(), None)]),
+        "StartQuery" => {
+            let mut names = Vec::new();
+            if let Some(name) = input["logGroupName"].as_str() {
+                names.push(name.to_owned());
+            }
+            for field in ["logGroupNames", "logGroupIdentifiers"] {
+                if let Some(values) = input[field].as_array() {
+                    for value in values {
+                        names.push(
+                            value
+                                .as_str()
+                                .ok_or_else(|| invalid("Invalid log group selector"))?
+                                .trim_end_matches(':')
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            if names.is_empty() {
+                return Err(invalid("Log groups are required"));
+            }
+            names
+        }
+        "GetQueryResults" => {
+            let raw: Option<String> = db
+                .query_row(
+                    "SELECT request FROM logs_queries WHERE id=?1 AND account=?2 AND region=?3",
+                    params![required(input, "queryId")?, ctx.account, ctx.region],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let value: Value = serde_json::from_str(&raw.ok_or_else(not_found)?)?;
+            value["logGroupNames"]
+                .as_array()
+                .ok_or_else(|| Error::internal("Invalid query groups"))?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| Error::internal("Invalid query group"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        "GetLogRecord" => vec![insights::select_record(db, ctx, input)?.0.group],
+        "DescribeMetricFilters" if input.get("logGroupName").is_none() => {
+            return Ok(vec![("*".into(), None)]);
+        }
+        "CreateLogGroup"
+        | "DeleteLogGroup"
+        | "CreateLogStream"
+        | "DeleteLogStream"
+        | "GetLogEvents"
+        | "PutLogEvents"
+        | "DescribeLogStreams"
+        | "FilterLogEvents"
+        | "PutRetentionPolicy"
+        | "DeleteRetentionPolicy"
+        | "PutLogGroupDeletionProtection"
+        | "AssociateKmsKey"
+        | "DisassociateKmsKey"
+        | "PutMetricFilter"
+        | "DescribeMetricFilters"
+        | "DeleteMetricFilter"
+        | "PutSubscriptionFilter"
+        | "DescribeSubscriptionFilters"
+        | "DeleteSubscriptionFilter"
+        | "TagResource"
+        | "UntagResource"
+        | "ListTagsForResource"
+        | "TagLogGroup"
+        | "UntagLogGroup"
+        | "ListTagsLogGroup" => {
+            let name = [
+                "logGroupName",
+                "logGroupIdentifier",
+                "resourceArn",
+                "resourceIdentifier",
+            ]
+            .iter()
+            .find_map(|k| input[*k].as_str())
+            .ok_or_else(|| invalid("Log group is required"))?;
+            vec![name.to_owned()]
+        }
+        _ => return Err(Error::unsupported(action)),
+    };
+    let mut targets = Vec::new();
+    for name in names {
+        let prefix = arn(ctx, "");
+        let name = if name.starts_with("arn:") {
+            name.strip_prefix(&prefix)
+                .ok_or_else(not_found)?
+                .strip_suffix(":*")
+                .unwrap_or_else(|| name.strip_prefix(&prefix).expect("prefix"))
+                .to_owned()
+        } else {
+            name
+        };
+        valid_group(&name)?;
+        let base = arn(ctx, &name);
+        let resource = if matches!(
+            action,
+            "CreateLogStream" | "DeleteLogStream" | "GetLogEvents" | "PutLogEvents"
+        ) {
+            format!("{base}:log-stream:{}", required(input, "logStreamName")?)
+        } else if matches!(
+            action,
+            "TagResource" | "UntagResource" | "ListTagsForResource"
+        ) {
+            base
+        } else {
+            format!("{base}:*")
+        };
+        targets.push((resource, Some(name)));
+    }
+    Ok(targets)
+}
