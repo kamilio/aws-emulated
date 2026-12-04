@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 mod authorization;
 mod definitions;
+mod delivery;
 #[cfg(feature = "discovery")]
 mod discovered;
 mod encryption;
@@ -313,6 +314,10 @@ fn dispatch_prepared(
             )?;
             json!({})
         }
+        "TagResource" | "UntagResource" | "ListTagsForResource"
+            if input["resourceArn"].as_str().is_some_and(delivery::is_resource) => {
+                delivery::handle(db, ctx, action, input)?
+            }
         "TagLogGroup"
         | "UntagLogGroup"
         | "ListTagsLogGroup"
@@ -416,6 +421,12 @@ fn dispatch_prepared(
         }
         "PutQueryDefinition" | "DescribeQueryDefinitions" | "DeleteQueryDefinition" => {
             definitions::handle(db, ctx, action, input)?
+        }
+        "PutDeliverySource" | "GetDeliverySource" | "DeleteDeliverySource" | "DescribeDeliverySources"
+        | "PutDeliveryDestination" | "GetDeliveryDestination" | "DeleteDeliveryDestination"
+        | "DescribeDeliveryDestinations" | "CreateDelivery" | "GetDelivery"
+        | "UpdateDeliveryConfiguration" | "DeleteDelivery" | "DescribeDeliveries" => {
+            delivery::handle(db, ctx, action, input)?
         }
         "GetLogRecord" => insights::record(db, ctx, input, prepared)?,
         "GetLogEvents" | "FilterLogEvents" => events::read(db, ctx, action, input, prepared)?,

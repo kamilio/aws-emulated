@@ -1,0 +1,429 @@
+//! Vended-log delivery configuration. This registry does not forward source events.
+use super::*;
+mod validation;
+
+const SOURCE: &str = "delivery-source";
+const DESTINATION: &str = "delivery-destination";
+const DELIVERY: &str = "delivery";
+
+pub(super) fn arn(ctx: &Context, kind: &str, name: &str) -> String {
+    format!(
+        "arn:{}:logs:{}:{}:{kind}:{name}",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    )
+}
+fn arn_parts(value: &str) -> Option<Vec<&str>> {
+    let parts: Vec<_> = value.splitn(6, ':').collect();
+    (parts.len() == 6 && parts[0] == "arn").then_some(parts)
+}
+pub(super) fn is_resource(value: &str) -> bool {
+    arn_parts(value).is_some_and(|p| {
+        p[2] == "logs"
+            && p[5]
+                .split_once(':')
+                .is_some_and(|(kind, _)| matches!(kind, SOURCE | DESTINATION | DELIVERY))
+    })
+}
+fn resource<'a>(ctx: &Context, value: &'a str) -> Option<(&'a str, &'a str)> {
+    let parts = arn_parts(value)?;
+    if parts[1] != ctx.partition()
+        || parts[2] != "logs"
+        || parts[3] != ctx.region
+        || parts[4] != ctx.account
+    {
+        return None;
+    }
+    let (kind, name) = parts[5].split_once(':')?;
+    matches!(kind, SOURCE | DESTINATION | DELIVERY).then_some((kind, name))
+}
+fn missing(kind: &str) -> Error {
+    let what = match kind {
+        SOURCE => "Delivery Source",
+        DESTINATION => "Delivery Destination",
+        _ => "Delivery",
+    };
+    Error::new(
+        "ResourceNotFoundException",
+        format!("Requested {what} does not exist in this account."),
+    )
+}
+fn validation(message: impl Into<String>) -> Error {
+    Error::new("ValidationException", message)
+}
+fn conflict(message: impl Into<String>) -> Error {
+    Error::new("ConflictException", message)
+}
+fn get(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value, Error> {
+    let raw: Option<String> = db.query_row(
+        "SELECT document FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
+        params![ctx.account, ctx.region, kind, name], |r| r.get(0)).optional()?;
+    Ok(serde_json::from_str(&raw.ok_or_else(|| missing(kind))?)?)
+}
+pub(super) fn tags(db: &Connection, ctx: &Context, value: &str) -> Result<Value, Error> {
+    let Some((kind, name)) = resource(ctx, value) else {
+        return Ok(json!({}));
+    };
+    let raw: Option<String> = db.query_row(
+        "SELECT tags FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
+        params![ctx.account, ctx.region, kind, name], |r| r.get(0)).optional()?;
+    Ok(serde_json::from_str(raw.as_deref().unwrap_or("{}"))?)
+}
+fn put(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    name: &str,
+    document: &Value,
+    input: &Value,
+) -> Result<(), Error> {
+    // Omitted/null tags preserve the previous tags; explicit tags replace them.
+    let tags = input
+        .get("tags")
+        .filter(|v| !v.is_null())
+        .map(Value::to_string);
+    db.execute("INSERT INTO logs_delivery_resources(account,region,kind,name,document,tags) VALUES(?1,?2,?3,?4,?5,COALESCE(?6,'{}')) ON CONFLICT(account,region,kind,name) DO UPDATE SET document=excluded.document,tags=COALESCE(?6,logs_delivery_resources.tags)",
+        params![ctx.account,ctx.region,kind,name,document.to_string(),tags])?;
+    Ok(())
+}
+
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    validation::check(action, input)?;
+    match action {
+        "PutDeliverySource" => {
+            let name = input["name"].as_str().expect("validated name");
+            let source = input["resourceArn"].as_str().expect("validated ARN");
+            let parts = arn_parts(source).ok_or_else(|| {
+                validation("resourceArn must be the ARN of the resource that sends the logs.")
+            })?;
+            let mut doc = json!({"name":name,"arn":arn(ctx,SOURCE,name),"resourceArns":[source],"service":parts[2],"logType":input["logType"]});
+            if input["deliverySourceConfiguration"]
+                .as_object()
+                .is_some_and(|v| !v.is_empty())
+            {
+                doc["deliverySourceConfiguration"] = input["deliverySourceConfiguration"].clone();
+            }
+            put(db, ctx, SOURCE, name, &doc, input)?;
+            Ok(json!({"deliverySource":doc}))
+        }
+        "PutDeliveryDestination" => {
+            let name = input["name"].as_str().expect("validated name");
+            let target =
+                input["deliveryDestinationConfiguration"]["destinationResourceArn"].as_str();
+            let requested = input["deliveryDestinationType"].as_str();
+            let kind = match target.filter(|v| !v.trim().is_empty()) {
+                None if requested == Some("XRAY") => "XRAY",
+                None => {
+                    return Err(validation(
+                        "deliveryDestinationConfiguration is required unless deliveryDestinationType is XRAY.",
+                    ));
+                }
+                Some(value) => {
+                    let parts = arn_parts(value)
+                        .ok_or_else(|| validation("destinationResourceArn must be an ARN."))?;
+                    let kind = match parts[2] {
+                        "logs" => "CWL",
+                        "s3" => "S3",
+                        "firehose" => "FH",
+                        _ => {
+                            return Err(validation(
+                                "destinationResourceArn must be a log group, an S3 bucket or a Firehose delivery stream.",
+                            ));
+                        }
+                    };
+                    if requested.is_some_and(|v| v != kind) {
+                        return Err(validation(format!(
+                            "deliveryDestinationType {} does not match the destination resource.",
+                            requested.unwrap()
+                        )));
+                    }
+                    kind
+                }
+            };
+            let mut doc =
+                json!({"name":name,"arn":arn(ctx,DESTINATION,name),"deliveryDestinationType":kind});
+            if let Some(target) = target {
+                doc["deliveryDestinationConfiguration"] = json!({"destinationResourceArn":target});
+            }
+            if !input["outputFormat"].is_null() {
+                doc["outputFormat"] = input["outputFormat"].clone();
+            }
+            put(db, ctx, DESTINATION, name, &doc, input)?;
+            Ok(json!({"deliveryDestination":doc}))
+        }
+        "CreateDelivery" => create(db, ctx, input),
+        "UpdateDeliveryConfiguration" => {
+            let id = input["id"].as_str().expect("validated id");
+            let mut doc = get(db, ctx, DELIVERY, id)?;
+            configure(&mut doc, input);
+            put(db, ctx, DELIVERY, id, &doc, &json!({}))?;
+            Ok(json!({}))
+        }
+        "GetDeliverySource" | "GetDeliveryDestination" | "GetDelivery" => {
+            let (kind, field, wrapper) = match action {
+                "GetDeliverySource" => (SOURCE, "name", "deliverySource"),
+                "GetDeliveryDestination" => (DESTINATION, "name", "deliveryDestination"),
+                _ => (DELIVERY, "id", "delivery"),
+            };
+            Ok(json!({wrapper:get(db,ctx,kind,input[field].as_str().expect("validated name"))?}))
+        }
+        "DeleteDeliverySource" | "DeleteDeliveryDestination" | "DeleteDelivery" => {
+            let (kind, field) = match action {
+                "DeleteDeliverySource" => (SOURCE, "name"),
+                "DeleteDeliveryDestination" => (DESTINATION, "name"),
+                _ => (DELIVERY, "id"),
+            };
+            let name = input[field].as_str().expect("validated name");
+            get(db, ctx, kind, name)?;
+            if kind != DELIVERY {
+                let in_use: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind='delivery' AND ((?3='delivery-source' AND json_extract(document,'$.deliverySourceName')=?4) OR (?3='delivery-destination' AND json_extract(document,'$.deliveryDestinationArn')=?5)))",
+                    params![ctx.account,ctx.region,kind,name,arn(ctx,kind,name)],|r|r.get(0))?;
+                if in_use {
+                    let what = if kind == SOURCE {
+                        "source"
+                    } else {
+                        "destination"
+                    };
+                    return Err(conflict(format!(
+                        "Delivery {what} {name} is used by a delivery; delete the delivery first."
+                    )));
+                }
+            }
+            db.execute("DELETE FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name])?;
+            Ok(json!({}))
+        }
+        "DescribeDeliverySources" | "DescribeDeliveryDestinations" | "DescribeDeliveries" => {
+            describe(db, ctx, action, input)
+        }
+        "TagResource" | "UntagResource" | "ListTagsForResource" => tag(db, ctx, action, input),
+        _ => Err(Error::unsupported(action)),
+    }
+}
+fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let name = input["deliverySourceName"]
+        .as_str()
+        .expect("validated name");
+    let source = get(db, ctx, SOURCE, name)?;
+    let destination_arn = input["deliveryDestinationArn"]
+        .as_str()
+        .expect("validated ARN");
+    let (kind, destination_name) = resource(ctx, destination_arn)
+        .filter(|(kind, _)| *kind == DESTINATION)
+        .ok_or_else(|| missing(DESTINATION))?;
+    let destination = get(db, ctx, kind, destination_name)?;
+    let taken: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind='delivery' AND json_extract(document,'$.deliverySourceName')=?3 AND json_extract(document,'$.deliveryDestinationArn')=?4)",params![ctx.account,ctx.region,name,destination_arn],|r|r.get(0))?;
+    if taken {
+        return Err(conflict(format!(
+            "A delivery from {name} to {destination_name} already exists."
+        )));
+    }
+    let id = loop {
+        let id = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind='delivery' AND name=?3)",params![ctx.account,ctx.region,id],|r|r.get(0))?;
+        if !exists {
+            break id;
+        }
+    };
+    let mut doc = json!({"id":id,"arn":arn(ctx,DELIVERY,&id),"deliverySourceName":name,"deliveryDestinationArn":destination_arn,"deliveryDestinationType":destination["deliveryDestinationType"]});
+    if source["service"] == "events"
+        && matches!(
+            source["logType"].as_str(),
+            Some("ERROR_LOGS" | "INFO_LOGS" | "TRACE_LOGS")
+        )
+        && source["resourceArns"].as_array().is_some_and(|v| {
+            v.iter().any(|v| {
+                v.as_str()
+                    .and_then(arn_parts)
+                    .is_some_and(|p| p[5].starts_with("event-bus/"))
+            })
+        })
+    {
+        doc["recordFields"] = json!([
+            "resource_arn",
+            "message_timestamp_ms",
+            "event_bus_name",
+            "request_id",
+            "event_id",
+            "invocation_id",
+            "message_type",
+            "log_level",
+            "details",
+            "error"
+        ]);
+        doc["s3DeliveryConfiguration"] = json!({"enableHiveCompatiblePath":false,"suffixPath":"{region}/{yyyy}/{MM}/{dd}/{HH}/"});
+    }
+    configure(&mut doc, input);
+    put(db, ctx, DELIVERY, &id, &doc, input)?;
+    Ok(json!({"delivery":doc}))
+}
+fn configure(doc: &mut Value, input: &Value) {
+    for field in ["recordFields", "fieldDelimiter"] {
+        if !input[field].is_null() {
+            if input[field].as_array().is_some_and(Vec::is_empty) || input[field] == "" {
+                doc.as_object_mut().expect("document").remove(field);
+            } else {
+                doc[field] = input[field].clone();
+            }
+        }
+    }
+    for field in ["enableHiveCompatiblePath", "suffixPath"] {
+        if !input["s3DeliveryConfiguration"][field].is_null() {
+            if doc["s3DeliveryConfiguration"].is_null() {
+                doc["s3DeliveryConfiguration"] = json!({});
+            }
+            doc["s3DeliveryConfiguration"][field] = input["s3DeliveryConfiguration"][field].clone();
+        }
+    }
+}
+fn describe(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let (kind, member, filter) = match action {
+        "DescribeDeliverySources" => (SOURCE, "deliverySources", "resourceArns"),
+        "DescribeDeliveryDestinations" => (DESTINATION, "deliveryDestinations", "names"),
+        _ => (DELIVERY, "deliveries", "deliverySourceNames"),
+    };
+    let mut normalized = input.clone();
+    normalized
+        .as_object_mut()
+        .expect("validated input")
+        .retain(|_, value| !value.is_null());
+    let input = &normalized;
+    let scope = scope(ctx, action, input, ctx.partition());
+    let cursor = token(input, &scope).map_err(|_| validation("Invalid Next Token."))?;
+    let after = match &cursor {
+        Some(cursor) => cursor["key"]
+            .as_str()
+            .ok_or_else(|| validation("Invalid Next Token."))?,
+        None => "",
+    };
+    let maximum = input["limit"].as_u64().unwrap_or(50) as usize;
+    let mut statement = db.prepare("SELECT name,document FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name>?4 ORDER BY name")?;
+    let rows = statement.query_map(params![ctx.account, ctx.region, kind, after], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut items = Vec::new();
+    let mut last = String::new();
+    let mut next = None;
+    for row in rows {
+        let (name, raw) = row?;
+        let mut doc: Value = serde_json::from_str(&raw)?;
+        if let Some(filters) = input[filter].as_array() {
+            let matches = match kind {
+                SOURCE => doc["resourceArns"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|v| filters.contains(v))),
+                DESTINATION => filters.contains(&doc["name"]),
+                _ => filters.contains(&doc["deliverySourceName"]),
+            };
+            if !matches {
+                continue;
+            }
+        }
+        if items.len() == maximum {
+            next = Some(encode(&scope, json!({"key":last})));
+            break;
+        }
+        if kind == DELIVERY {
+            for field in ["recordFields", "fieldDelimiter", "s3DeliveryConfiguration"] {
+                doc.as_object_mut().expect("document").remove(field);
+            }
+        }
+        items.push(doc);
+        last = name;
+    }
+    let mut response = json!({member:items});
+    if let Some(next) = next {
+        response["nextToken"] = json!(next);
+    }
+    Ok(response)
+}
+fn tag(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let value = input["resourceArn"]
+        .as_str()
+        .ok_or_else(|| validation("Invalid resourceArn"))?;
+    let (kind, name) = resource(ctx, value).ok_or_else(|| validation("Invalid resourceArn"))?;
+    get(db, ctx, kind, name)?;
+    let mut tags = tags(db, ctx, value)?;
+    if action == "ListTagsForResource" {
+        return Ok(json!({"tags":tags}));
+    }
+    if action == "TagResource" {
+        validation::tags(&input["tags"])?;
+        for (key, value) in input["tags"].as_object().expect("validated tags") {
+            tags[key] = value.clone();
+        }
+        if tags.as_object().expect("tags").len() > 50 {
+            return Err(validation("A resource can have at most 50 tags."));
+        }
+    } else {
+        validation::tag_keys(&input["tagKeys"])?;
+        for key in input["tagKeys"].as_array().expect("validated keys") {
+            tags.as_object_mut()
+                .expect("tags")
+                .remove(key.as_str().expect("validated key"));
+        }
+    }
+    db.execute("UPDATE logs_delivery_resources SET tags=?5 WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name,tags.to_string()])?;
+    Ok(json!({}))
+}
+
+pub(super) fn targets(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Option<Vec<String>>, Error> {
+    let name = input["name"].as_str().unwrap_or_default();
+    let id = input["id"].as_str().unwrap_or_default();
+    let resources = match action {
+        "PutDeliverySource" | "GetDeliverySource" => vec![arn(ctx, SOURCE, name)],
+        "PutDeliveryDestination" | "GetDeliveryDestination" | "DeleteDeliveryDestination" => {
+            vec![arn(ctx, DESTINATION, name)]
+        }
+        // AWS's service reference authorizes source deletion on its delivery destinations.
+        "DeleteDeliverySource" => {
+            let mut statement = db.prepare("SELECT DISTINCT json_extract(document,'$.deliveryDestinationArn') FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind='delivery' AND json_extract(document,'$.deliverySourceName')=?3")?;
+            let resources = statement
+                .query_map(params![ctx.account, ctx.region, name], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if resources.is_empty() {
+                vec!["*".into()]
+            } else {
+                resources
+            }
+        }
+        "CreateDelivery" => vec![
+            arn(ctx, DELIVERY, "*"),
+            arn(
+                ctx,
+                SOURCE,
+                input["deliverySourceName"].as_str().unwrap_or_default(),
+            ),
+            input["deliveryDestinationArn"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+        ],
+        "GetDelivery" | "DeleteDelivery" | "UpdateDeliveryConfiguration" => {
+            let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind='delivery' AND name=?3)",params![ctx.account,ctx.region,id],|r|r.get(0))?;
+            vec![arn(ctx, DELIVERY, if exists { id } else { "*" })]
+        }
+        "DescribeDeliverySources" | "DescribeDeliveryDestinations" | "DescribeDeliveries" => {
+            vec!["*".into()]
+        }
+        "TagResource" | "UntagResource" | "ListTagsForResource"
+            if input["resourceArn"].as_str().is_some_and(is_resource) =>
+        {
+            vec![input["resourceArn"].as_str().expect("ARN").into()]
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(resources))
+}

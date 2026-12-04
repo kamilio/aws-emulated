@@ -257,7 +257,9 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
             let key = key.to_lowercase();
             if !matches!(
                 key.as_str(),
-                "lambda:functionurlauthtype"
+                "logs:loggeneratingresourcearns"
+                    | "logs:deliverydestinationresourcearn"
+                    | "lambda:functionurlauthtype"
                     | "lambda:invokedviafunctionurl"
                     | "lambda:eventsourcetoken"
                     | "aws:requestedregion"

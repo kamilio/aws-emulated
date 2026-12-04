@@ -17,6 +17,14 @@ SystemFieldSelection, PatternCursor, Condition and their tests at that revision
 also informed the metric-filter source-selection parser and regressions.
 The Floci MIT license below also applies to that fixture and reference.
 
+CloudWatch Logs delivery configuration and request validation reference
+CloudWatchLogsDeliveryService, CloudWatchLogsDeliveryHandler,
+aws/logs-delivery-request-shapes.json and CloudWatchLogsDeliveryIntegrationTest
+at Floci revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844. Delivery IAM
+resource mapping also references ResourceArnBuilderTest and AWS Service Reference
+Information for Logs (https://servicereference.us-east-1.amazonaws.com/v1/logs/logs.json).
+The Floci MIT license below applies to these references.
+
 The X-Ray filter grammar, graph aggregation and trace-retention behavior
 reference Floci revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844.
 The Floci MIT license below also applies to that reference.

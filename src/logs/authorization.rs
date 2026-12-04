@@ -143,6 +143,12 @@ pub(super) fn check(
     if !tag_keys.is_empty() {
         context.insert("aws:tagkeys".into(), json!(tag_keys));
     }
+    if action == "PutDeliverySource" && input["resourceArn"].is_string() {
+        context.insert("logs:loggeneratingresourcearns".into(), json!([input["resourceArn"]]));
+    }
+    if action == "PutDeliveryDestination" && input["deliveryDestinationConfiguration"]["destinationResourceArn"].is_string() {
+        context.insert("logs:deliverydestinationresourcearn".into(), input["deliveryDestinationConfiguration"]["destinationResourceArn"].clone());
+    }
     for (resource, group_name) in targets(db, ctx, action, input)? {
         let mut context = context.clone();
         context.insert("aws:resourceaccount".into(), json!(ctx.account));
@@ -160,6 +166,11 @@ pub(super) fn check(
                 }
             }
         }
+        if delivery::is_resource(&resource) {
+            for (key, value) in delivery::tags(db, ctx, &resource)?.as_object().expect("tags") {
+                context.insert(format!("aws:resourcetag/{}", key.to_lowercase()), value.clone());
+            }
+        }
         let operation = format!("logs:{action}");
         if !allowed(&snapshot, &operation, &resource, &context)? {
             return Err(denied(ctx, &operation, &resource));
@@ -171,6 +182,13 @@ pub(super) fn check(
             {
                 return Err(denied(ctx, "logs:TagResource", bare));
             }
+        }
+        if matches!(action, "PutDeliverySource" | "PutDeliveryDestination" | "CreateDelivery")
+            && input["tags"].as_object().is_some_and(|v| !v.is_empty())
+            && (action != "CreateDelivery" || resource == delivery::arn(ctx, "delivery", "*"))
+            && !allowed(&snapshot, "logs:TagResource", &resource, &context)?
+        {
+            return Err(denied(ctx, "logs:TagResource", &resource));
         }
         if input["unmask"] == true {
             let group_resource = group_name
@@ -234,6 +252,9 @@ fn targets(
     action: &str,
     input: &Value,
 ) -> Result<Vec<(String, Option<String>)>, Error> {
+    if let Some(resources) = delivery::targets(db, ctx, action, input)? {
+        return Ok(resources.into_iter().map(|resource| (resource, None)).collect());
+    }
     let names = match action {
         "DescribeLogGroups"
         | "DescribeQueries"

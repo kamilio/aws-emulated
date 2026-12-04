@@ -790,6 +790,14 @@ impl Store {
                 query_id TEXT NOT NULL REFERENCES logs_queries(id) ON DELETE CASCADE,
                 position INTEGER NOT NULL,document TEXT NOT NULL,PRIMARY KEY(query_id,position)
             );
+            CREATE TABLE IF NOT EXISTS logs_delivery_resources (
+                account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,
+                document TEXT NOT NULL,tags TEXT NOT NULL,
+                PRIMARY KEY(account,region,kind,name)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS logs_delivery_pair ON logs_delivery_resources(
+                account,region,json_extract(document,'$.deliverySourceName'),json_extract(document,'$.deliveryDestinationArn')
+            ) WHERE kind='delivery';
             CREATE TABLE IF NOT EXISTS logs_query_definitions (
                 id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL
             );
