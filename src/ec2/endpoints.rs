@@ -46,6 +46,7 @@ pub(super) fn control(
             let regions = values(input, "ServiceRegion");
             let mut rows = ["s3","dynamodb"].into_iter().filter(|name| (names.is_empty() || names.contains(&service(ctx,name))) && (regions.is_empty() || regions.contains(&ctx.region)))
                 .map(|name| json!({"serviceName":service(ctx,name),"serviceId":format!("vpce-svc-{}",&prefix(ctx,name)[3..]),"serviceRegion":ctx.region,"serviceType":[{"serviceType":"Gateway"}],"owner":"amazon","acceptanceRequired":false,"vpcEndpointPolicySupported":true,"managesVpcEndpoints":false,"supportedIpAddressTypeSet":["ipv4"],"availabilityZoneSet":(b'a'..=b'f').map(|letter| format!("{}{}",ctx.region,letter as char)).collect::<Vec<_>>(),"baseEndpointDnsNameSet":[format!("{name}.{}.amazonaws.com",ctx.region)],"tagSet":[]})).collect::<Vec<_>>();
+            rows.extend(super::privatelink::services(db, ctx)?.into_iter().filter(|s| (names.is_empty() || names.iter().any(|n|s["serviceName"]==*n)) && (regions.is_empty() || regions.contains(&ctx.region))));
             filter(
                 &mut rows,
                 input,
@@ -53,7 +54,7 @@ pub(super) fn control(
                     ("service-name", "serviceName"),
                     ("service-id", "serviceId"),
                     ("owner", "owner"),
-                    ("service-type", "Gateway"),
+                    ("service-type", "serviceType"),
                 ],
             )?;
             let mut result = page(rows, input, "serviceDetailSet")?;
@@ -96,9 +97,10 @@ pub(super) fn control(
             "vpcEndpointSet",
         ),
         "ModifyVpcEndpoint" => {
-            validate_fields(input)?;
             let id = required(input, "VpcEndpointId")?;
             let mut endpoint = load(db, ctx, "vpc-endpoint", id)?;
+            if endpoint["vpcEndpointType"] == "Interface" { return super::privatelink::modify(db,ctx,input,endpoint); }
+            validate_fields(input)?;
             if input.get("PolicyDocument").is_some() && input["ResetPolicy"] == "true" {
                 return Err(invalid("Specify PolicyDocument or ResetPolicy, not both"));
             }
@@ -133,6 +135,7 @@ pub(super) fn control(
             for id in ids {
                 match load(db,ctx,"vpc-endpoint",&id) {
                     Ok(mut endpoint) => {
+                        if endpoint["vpcEndpointType"]=="Interface" { super::privatelink::delete(db,ctx,&endpoint)?; continue; }
                         endpoint["routeTableIdSet"] = json!([]);
                         set_routes(db,ctx,&endpoint)?;
                         remove(db,ctx,"vpc-endpoint",&id)?;
@@ -147,6 +150,7 @@ pub(super) fn control(
 }
 
 fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    if input["VpcEndpointType"]=="Interface" {return super::privatelink::create(db,ctx,input);}
     validate_fields(input)?;
     if input["VpcEndpointType"]
         .as_str()
@@ -296,7 +300,7 @@ fn set_routes(db: &Connection, ctx: &Context, endpoint: &Value) -> Result<(), Er
     }
     Ok(())
 }
-fn filter(rows: &mut Vec<Value>, input: &Value, keys: &[(&str, &str)]) -> Result<(), Error> {
+pub(super) fn filter(rows: &mut Vec<Value>, input: &Value, keys: &[(&str, &str)]) -> Result<(), Error> {
     for filter in indexed(input, "Filter") {
         let name = required(&filter, "Name")?;
         let key = keys
@@ -311,7 +315,7 @@ fn filter(rows: &mut Vec<Value>, input: &Value, keys: &[(&str, &str)]) -> Result
         rows.retain(|r| {
             patterns
                 .iter()
-                .any(|p| p.matches(if key == "Gateway" { key } else { text(r, key) }))
+                .any(|p| if key=="serviceType" {r[key].as_array().into_iter().flatten().any(|t|p.matches(text(t,"serviceType")))} else {p.matches(text(r,key))})
         });
     }
     Ok(())

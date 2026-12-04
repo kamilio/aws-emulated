@@ -64,6 +64,7 @@ impl Drop for Link {
 }
 
 impl Network {
+    pub(crate) fn flow_logs(&self) -> Arc<super::flow_logs::Recorder> { self.policy.flow_logs.clone() }
     pub fn new(store: Arc<aws_mock::Store>) -> Self {
         Self {
             policy: Arc::new(Policy::new(store)),

@@ -1185,6 +1185,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(feature = "ec2")]
     let instance_monitor = tokio::spawn(ec2::instances::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "ec2")]
+    let privatelink_monitor = tokio::spawn(ec2::privatelink::runtime::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "ec2")]
+    let flow_log_monitor = tokio::spawn(ec2::flow_logs::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "autoscaling")]
     let autoscaling_monitor = tokio::spawn(autoscaling::monitor(Arc::downgrade(&app)));
     #[cfg(any(feature = "autoscaling", feature = "eks"))]
@@ -1516,7 +1520,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = autoscaling_role_monitor.await;
     }
     #[cfg(feature = "ec2")]
-    instance_monitor.abort();
+    {
+        privatelink_monitor.abort();
+        let _ = privatelink_monitor.await;
+        flow_log_monitor.abort();
+        let _ = flow_log_monitor.await;
+        ec2::flow_logs::shutdown(&app);
+        instance_monitor.abort();
+    }
     #[cfg(feature = "ec2")]
     let _ = instance_monitor.await;
     #[cfg(all(feature = "stepfunctions", feature = "lambda"))]

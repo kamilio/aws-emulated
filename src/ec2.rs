@@ -13,6 +13,8 @@ mod defaults;
 mod dhcp;
 mod egress;
 mod endpoints;
+pub(crate) mod privatelink;
+pub(crate) mod flow_logs;
 pub(crate) mod instances;
 mod ipv6;
 mod ipam;
@@ -76,7 +78,9 @@ pub async fn handle(
     if templates::handles(action) {
         return templates::handle(app, ctx, action, input).await;
     }
-    control(app, ctx, action, input)
+    let result = control(app, ctx, action, input)?;
+    if flow_logs::handles(action) { app.instances.network.flow_logs().refresh(app)?; }
+    Ok(result)
 }
 
 // The Docker worker backend owns these resources even in builds without EKS.
@@ -109,7 +113,7 @@ fn protect_managed(app: &App, ctx: &Context, action: &str, input: &Value) -> Res
             continue;
         };
         let service_owned: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND id=?3 AND json_extract(attributes,'$.runtime') IN ('msk','resolver'))",
+            "SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND id=?3 AND json_extract(attributes,'$.runtime') IN ('msk','resolver','privatelink'))",
             params![ctx.account,ctx.region,value], |row|row.get(0))?;
         if service_owned {
             return Err(Error::new("OperationNotPermitted", "The network interface is managed by its requesting service"));
@@ -310,6 +314,8 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if privatelink::handles(action) => privatelink::control(&tx, ctx, action, input),
+        action if flow_logs::handles(action) => flow_logs::control(&tx, ctx, action, input),
         action if ipam::handles(action) => ipam::control(&tx, ctx, action, input),
         action if ipv6::handles(action) => ipv6::control(&tx, ctx, action, input),
         action if prefix_lists::handles(action) => prefix_lists::control(&tx, ctx, action, input),
@@ -1795,6 +1801,16 @@ fn selected(
             "network-interface-owner-id" if kind == "elastic-ip" => "networkInterfaceOwnerId",
             "nat-gateway-id" if kind == "natgateway" => "natGatewayId",
             "connectivity-type" if kind == "natgateway" => "connectivityType",
+            "service-id" if kind == "vpc-endpoint-service" => "serviceId",
+            "service-name" if kind == "vpc-endpoint-service" => "serviceName",
+            "service-state" if kind == "vpc-endpoint-service" => "serviceState",
+            "flow-log-id" if kind == "flow-log" => "flowLogId",
+            "resource-id" if kind == "flow-log" => "resourceId",
+            "traffic-type" if kind == "flow-log" => "trafficType",
+            "flow-log-status" if kind == "flow-log" => "flowLogStatus",
+            "deliver-log-status" if kind == "flow-log" => "deliverLogsStatus",
+            "log-group-name" if kind == "flow-log" => "logGroupName",
+            "log-destination-type" if kind == "flow-log" => "logDestinationType",
             "vpc-endpoint-id" if kind == "vpc-endpoint" => "vpcEndpointId",
             "vpc-endpoint-type" if kind == "vpc-endpoint" => "vpcEndpointType",
             "vpc-endpoint-state" if kind == "vpc-endpoint" => "state",

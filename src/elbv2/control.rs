@@ -807,6 +807,10 @@ pub(super) fn handle(
             }
             "DeleteLoadBalancer" => {
                 let arn = required(input, "LoadBalancerArn")?;
+                #[cfg(feature = "ec2")]
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='vpc-endpoint-service' AND EXISTS(SELECT 1 FROM json_each(document,'$.networkLoadBalancerArnSet') WHERE value=?3))",params![ctx.account,ctx.region,arn],|r|r.get::<_,bool>(0))? {
+                    return Err(Error::new("ResourceInUse", "Load balancer is associated with a VPC endpoint service"));
+                }
                 match load(&tx, ctx, "loadbalancer", arn) {
                     Err(e) if e.code == "LoadBalancerNotFound" => {}
                     Err(e) => return Err(e),

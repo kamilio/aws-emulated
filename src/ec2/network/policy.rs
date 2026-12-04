@@ -191,12 +191,14 @@ impl State {
 pub(super) struct Policy {
     pub(super) store: Arc<Store>,
     state: Mutex<State>,
+    pub(super) flow_logs: Arc<super::super::flow_logs::Recorder>,
 }
 impl Policy {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             store,
             state: Mutex::new(State::new()),
+            flow_logs: Arc::default(),
         }
     }
     pub fn add(&self, connection: Uuid) {
@@ -717,6 +719,17 @@ impl Policy {
                     && state.admit([source, source], false, &packet, &live, 0, now)
             }
         };
+        if self.flow_logs.enabled() {
+            for (peer, direction) in std::iter::once((source, egress)).chain(target.map(|p| (p, false))) {
+                self.flow_logs.record(super::super::flow_logs::Flow {
+                    account: peer.scope.0.clone(), region: peer.scope.1.clone(),
+                    vpc: peer.scope.2.clone(), subnet: peer.subnet.clone(), interface: peer.interface.clone(),
+                    source: packet.ip.source, destination: packet.ip.destination,
+                    source_port: packet.transport.source_port, destination_port: packet.transport.destination_port,
+                    protocol: packet.ip.protocol, accepted: allowed, egress: direction,
+                }, (packet.ip.header.len() + packet.ip.body.len()) as u64, frames.len().max(1) as u64);
+            }
+        }
         if !allowed {
             return vec![];
         }
