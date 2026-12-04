@@ -24,6 +24,7 @@ mod logs;
 mod metrics;
 mod network;
 mod protection;
+mod agent;
 mod restart;
 mod runtime;
 mod native;

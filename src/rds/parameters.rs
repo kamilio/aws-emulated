@@ -2,9 +2,9 @@ use super::*;
 
 pub(super) fn family(value: &str, cluster: bool) -> Result<(), Error> {
     if if cluster {
-        value != "aurora-postgresql16"
+        !matches!(value, "aurora-postgresql16" | "aurora-postgresql17")
     } else {
-        !matches!(value, "postgres16" | "postgres19")
+        !matches!(value, "postgres16" | "postgres17" | "postgres19")
     } {
         return Err(invalid(
             "Parameter group family must match a supported PostgreSQL engine",
@@ -14,7 +14,7 @@ pub(super) fn family(value: &str, cluster: bool) -> Result<(), Error> {
 }
 pub(super) fn default_group(ctx: &Context, family: &str) -> Value {
     let name = format!("default.{family}");
-    if family == "aurora-postgresql16" {
+    if family.starts_with("aurora-postgresql") {
         return json!({"DBClusterParameterGroupName":name,"DBParameterGroupFamily":family,"Description":format!("Default parameter group for {family}"),"DBClusterParameterGroupArn":arn(ctx,"cluster-pg",&name),"Tags":{},"Parameters":{}});
     }
     json!({"DBParameterGroupName":name,"DBParameterGroupFamily":family,"Description":format!("Default parameter group for {family}"),"DBParameterGroupArn":arn(ctx,"pg",&name),"Tags":{},"Parameters":{}})

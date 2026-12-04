@@ -63,6 +63,11 @@ fn create(
     prepared: Option<&network::Prepared>,
     snapshot: Option<&Value>,
 ) -> Result<Value, Error> {
+    if let Some(snapshot) = snapshot {
+        if text(snapshot, "EngineVersion").and_then(|v| v.split('.').next()) != version.split('.').next() {
+            return Err(invalid("Snapshot PostgreSQL major version must match the installed runtime"));
+        }
+    }
     network::recheck(db, ctx, prepared)?;
     let name = cluster_name(ctx, required(input, "DBClusterIdentifier")?)?;
     absent(db, ctx, "cluster", &name)?;
@@ -172,8 +177,11 @@ fn create(
             .map_err(runtime_error)?
             .port()
     };
-    let group_name = text(input, "DBClusterParameterGroupName").unwrap_or("default.aurora-postgresql16").to_lowercase();
+    let family = format!("aurora-postgresql{}", version.split('.').next().unwrap_or(version));
+    let default_group = format!("default.{family}");
+    let group_name = text(input, "DBClusterParameterGroupName").unwrap_or(&default_group).to_lowercase();
     let group = load(db, ctx, "cluster-pg", &group_name)?;
+    if group["DBParameterGroupFamily"] != family { return Err(invalid("Parameter group family must match the database engine version")); }
     let settings = parameters::settings(&group)?;
     let mut doc = json!({"DBClusterIdentifier":name,"DBClusterArn":arn(ctx,"cluster",&name),"DbClusterResourceId":format!("cluster-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),
         "Status":"creating","Engine":"aurora-postgresql","EngineVersion":version,"EngineMode":"provisioned","MasterUsername":username,"DatabaseName":database,
@@ -556,8 +564,8 @@ pub(super) async fn dispatch(
                 if snapshot["Engine"] != required(input, "Engine")? {
                     return Err(invalid("Engine must match the cluster snapshot"));
                 }
-                if !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.")) {
-                    return Err(Error::unsupported("Only native PostgreSQL 16 snapshots can be restored"));
+                if !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.") || v.starts_with("17.")) {
+                    return Err(Error::unsupported("Only native PostgreSQL 16 or 17 snapshots can be restored"));
                 }
                 Some(snapshot)
             } else { point_restore.as_ref().map(|(backup,_)|backup.clone()) };

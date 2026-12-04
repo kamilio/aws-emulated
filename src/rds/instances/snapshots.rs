@@ -871,10 +871,10 @@ pub(super) fn restore_source(
         ));
     }
     if snapshot["Engine"] != "postgres"
-        || !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16."))
+        || !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.") || v.starts_with("17."))
     {
         return Err(Error::unsupported(
-            "Only native PostgreSQL 16 snapshots can be restored",
+            "Only native PostgreSQL 16 or 17 snapshots can be restored",
         ));
     }
     Ok(snapshot)

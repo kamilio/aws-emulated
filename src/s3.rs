@@ -19,6 +19,7 @@ pub use lifecycle::expire;
 #[cfg(feature = "discovery")]
 mod discovered;
 mod multipart;
+mod post;
 mod notifications;
 #[cfg(feature = "discovery")]
 pub use discovered::{deliver as deliver_discovered, handle as handle_discovered};
@@ -143,7 +144,16 @@ pub fn handle(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_prepared(store, ctx, method, uri, headers, body, None)
+    if post::is_request(method, headers) {
+        return match post::Upload::parse(ctx, uri, headers, &body) {
+            Ok(upload) => {
+                let response = handle_prepared(store, &upload.ctx, &Method::PUT, &upload.uri, &upload.headers, upload.body.clone(), None, true);
+                upload.finish(response)
+            }
+            Err(error) => error_response(error),
+        };
+    }
+    handle_prepared(store, ctx, method, uri, headers, body, None, false)
 }
 
 fn handle_prepared(
@@ -154,6 +164,7 @@ fn handle_prepared(
     headers: &HeaderMap,
     body: Bytes,
     prepared: Option<&encryption::Prepared>,
+    post: bool,
 ) -> Response {
     let mut ctx = ctx.clone();
     if *method == Method::POST && header(headers,"x-amz-target") == cloudfront_logs::TARGET {
@@ -175,10 +186,10 @@ fn handle_prepared(
                 .any(|value| value.trim().eq_ignore_ascii_case("aws-chunked"))
             {
                 chunked::decode(headers, &body).and_then(|(headers, body)| {
-                    dispatch(store, &ctx, method, uri, &headers, &body, prepared)
+                    dispatch(store, &ctx, method, uri, &headers, &body, prepared, post)
                 })
             } else {
-                dispatch(store, &ctx, method, uri, headers, &body, prepared)
+                dispatch(store, &ctx, method, uri, headers, &body, prepared, post)
             }
         })
     };
@@ -228,6 +239,7 @@ fn dispatch(
     headers: &HeaderMap,
     body: &[u8],
     prepared: Option<&encryption::Prepared>,
+    post: bool,
 ) -> Result<Response, Error> {
     if control::is_request(uri, headers) {
         return control::dispatch(store, ctx, method, uri, headers, body);
@@ -334,7 +346,7 @@ fn dispatch(
             )
         } else {
             prepared.map_or(Ok(()), |prepared| prepared.check(&tx)).and_then(|()| {
-                object_operation(&tx, method, bucket, key, &query, headers, &config, body, prepared)
+                object_operation(&tx, method, bucket, key, &query, headers, &config, body, prepared, post)
             })
         };
         let mut response = match operation {
@@ -342,11 +354,11 @@ fn dispatch(
             Err(error) => {
                 tx.rollback()?;
                 let mut response = error_response(error);
-                cors::apply(&config, method, headers, &mut response)?;
+                cors::apply(&config, if post { &Method::POST } else { method }, headers, &mut response)?;
                 return Ok(response);
             }
         };
-        cors::apply(&config, method, headers, &mut response)?;
+        cors::apply(&config, if post { &Method::POST } else { method }, headers, &mut response)?;
         response
     };
     #[cfg(feature = "discovery")]
@@ -781,6 +793,7 @@ pub(crate) fn put_lambda_failure(
         &config,
         body,
         prepared,
+        false,
     )?;
     Ok(())
 }
@@ -812,6 +825,7 @@ pub(crate) fn put_delivery_object(
         &config,
         body,
         prepared,
+        false,
     )?;
     Ok(())
 }
@@ -1042,6 +1056,7 @@ fn object_operation(
     config: &Value,
     body: &[u8],
     prepared: Option<&encryption::Prepared>,
+    post: bool,
 ) -> Result<Response, Error> {
     if key.len() > 1024 {
         return Err(s3_error(
@@ -1248,6 +1263,8 @@ fn object_operation(
             config,
             if copy {
                 "ObjectCreated:Copy"
+            } else if post {
+                "ObjectCreated:Post"
             } else {
                 "ObjectCreated:Put"
             },

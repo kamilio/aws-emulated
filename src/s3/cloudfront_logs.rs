@@ -115,6 +115,7 @@ pub(crate) fn execute(
                 &config,
                 &body,
                 prepared,
+                false,
             )?;
         }
         _ => return Err(invalid("Invalid CloudFront logging operation")),

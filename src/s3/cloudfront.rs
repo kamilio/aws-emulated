@@ -445,6 +445,7 @@ fn execute(
         &config,
         &[],
         prepared,
+        false,
     )?;
     cors::apply(&config, &method, &headers, &mut response)?;
     tx.commit()?;

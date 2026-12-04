@@ -114,8 +114,8 @@ impl Databases {
         let output = output(self.command("postgres").arg("--version")).await?;
         let version = output
             .split_whitespace()
-            .find(|v| v.starts_with("16."))
-            .ok_or_else(|| invalid("The configured PostgreSQL runtime must be version 16"))?;
+            .find(|v| v.starts_with("16.") || v.starts_with("17."))
+            .ok_or_else(|| invalid("The configured PostgreSQL runtime must be version 16 or 17"))?;
         Ok(version.into())
     }
     /// Recover running instances before accepting API requests. Saved ports never change.
@@ -1130,6 +1130,11 @@ fn create(
     prepared: Option<&network::Prepared>,
     remote: bool,
 ) -> Result<Value, Error> {
+    if let Some(snapshot) = snapshot {
+        if text(snapshot, "EngineVersion").and_then(|v| v.split('.').next()) != version.split('.').next() {
+            return Err(invalid("Snapshot PostgreSQL major version must match the installed runtime"));
+        }
+    }
     network::recheck(db, ctx, prepared)?;
     let name = name(input, "DBInstanceIdentifier")?;
     if name.len() > 63 {

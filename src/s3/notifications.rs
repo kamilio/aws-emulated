@@ -83,6 +83,7 @@ pub(super) fn parse(ctx: &Context, body: &[u8]) -> Result<(Vec<Target>, bool), E
                 event.as_str(),
                 "s3:ObjectCreated:*"
                     | "s3:ObjectCreated:Put"
+                    | "s3:ObjectCreated:Post"
                     | "s3:ObjectCreated:Copy"
                     | "s3:ObjectCreated:CompleteMultipartUpload"
                     | "s3:ObjectRemoved:*"
@@ -368,6 +369,7 @@ pub(super) fn emit(
         let deleted = event.starts_with("ObjectRemoved:") || event.starts_with("LifecycleExpiration:");
         let reason = match event {
             "ObjectCreated:Put" => "PutObject",
+            "ObjectCreated:Post" => "POST Object",
             "ObjectCreated:Copy" => "CopyObject",
             "ObjectCreated:CompleteMultipartUpload" => "CompleteMultipartUpload",
             "LifecycleTransition" => "Lifecycle Transition",

@@ -396,6 +396,7 @@ impl Tasks {
                     }
                     let mut internal = json!({"registrySource":registry_source,"balancerSource":balancer_source,"balancerToken":balancer_token,"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
                     internal["native"] = json!(self.docker.native());
+                    internal["agentToken"] = json!(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
                     if let Some(service) = &service_arn {
                         internal["serviceArn"] = json!(service);
                     }
@@ -1376,6 +1377,18 @@ impl Tasks {
         ];
         if let Some(endpoint) = internal["endpoint"].as_str() {
             defaults.push(("AWS_ENDPOINT_URL", self.runtime_endpoint(endpoint)?));
+        }
+        if let (Some(token), Some(endpoint)) = (internal["agentToken"].as_str(), internal["endpoint"].as_str()) {
+            let endpoint = if internal["credentials"].is_object() {
+                if definition["networkMode"] == "host" && self.native.is_none() {
+                    let port = internal["credentials"]["proxyPort"].as_u64()
+                        .ok_or_else(|| Error::internal("Missing credential proxy port"))?;
+                    format!("http://127.0.0.1:{port}")
+                } else { "http://169.254.170.2".into() }
+            } else {
+                self.runtime_endpoint(endpoint)?
+            };
+            defaults.push(("ECS_AGENT_URI", format!("{endpoint}/api/{token}")));
         }
         let custom_credentials_endpoint = environment.iter().any(|v| {
             matches!(

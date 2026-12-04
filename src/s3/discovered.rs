@@ -12,6 +12,23 @@ pub async fn handle(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    if post::is_request(method, headers) {
+        return match post::Upload::parse(ctx, uri, headers, &body) {
+            Ok(upload) => {
+                let response = handle_request(store, services, &upload.ctx, &Method::PUT, &upload.uri, &upload.headers, upload.body.clone(), true).await;
+                upload.finish(response)
+            }
+            Err(error) => error_response(error),
+        };
+    }
+    handle_request(store, services, ctx, method, uri, headers, body, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_request(
+    store: &Store, services: &Discovery, ctx: &Context, method: &Method,
+    uri: &Uri, headers: &HeaderMap, body: Bytes, post: bool,
+) -> Response {
     let mut resolved = ctx.clone();
     if let Err(error) = resolved.resolve_credentials_discovered(store, Some(services), headers, uri).await {
         if let Err(capture_error) = audit::record(store, &resolved, method, uri, headers, Some(&error)) {
@@ -46,7 +63,7 @@ pub async fn handle(
             Ok::<_, Error>((headers, body, prepared))
         }.await;
         return match prepared {
-            Ok((headers, body, prepared)) => super::handle_prepared(store, ctx, method, uri, &headers, body, Some(&prepared)),
+            Ok((headers, body, prepared)) => super::handle_prepared(store, ctx, method, uri, &headers, body, Some(&prepared), post),
             Err(error) => {
                 if let Err(capture_error) = audit::record(store, ctx, method, uri, headers, Some(&error)) {
                     tracing::error!(%capture_error, "CloudTrail S3 failure capture failed");
@@ -59,7 +76,7 @@ pub async fn handle(
                     Ok::<_, Error>(config)
                 })();
                 if let Ok(config) = config {
-                    if let Err(error) = cors::apply(&config, method, headers, &mut response) { response = error_response(error); }
+                    if let Err(error) = cors::apply(&config, if post { &Method::POST } else { method }, headers, &mut response) { response = error_response(error); }
                 }
                 if *method == Method::HEAD { *response.body_mut() = axum::body::Body::empty(); }
                 response
@@ -99,7 +116,7 @@ pub async fn handle(
     };
     let failed = |error, headers: &HeaderMap| {
         let mut response = error_response(error);
-        match cors::apply(&config, method, headers, &mut response) {
+        match cors::apply(&config, if post { &Method::POST } else { method }, headers, &mut response) {
             Ok(()) => response,
             Err(error) => error_response(error),
         }

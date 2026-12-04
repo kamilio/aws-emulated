@@ -1860,6 +1860,10 @@ async fn dispatch(
         return response;
     }
     #[cfg(feature = "ecs")]
+    if let Some(response) = app.tasks.agent_request(&method, &uri, &body) {
+        return response;
+    }
+    #[cfg(feature = "ecs")]
     if let Some(response) = app.tasks.credentials_request_discovered(&method, &uri, &headers).await {
         return response;
     }

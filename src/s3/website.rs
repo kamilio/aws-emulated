@@ -412,6 +412,7 @@ fn object(
         config,
         &[],
         None,
+        false,
     )
 }
 pub(super) fn dispatch(
