@@ -1,8 +1,8 @@
 use super::*;
 use crate::discovery::Discovery;
 
-// Network calls never hold the Scheduler database lock. ECS's client token and
-// the saved request bridge a lost response or a failed source acknowledgement.
+// Network calls never hold the Scheduler database lock. Saved requests preserve
+// context tokens across ambiguous replies; ECS additionally deduplicates its client token.
 pub(super) async fn deliver(
     store: &Store,
     row: &PendingDelivery,
@@ -42,7 +42,7 @@ pub(super) async fn deliver(
             }
         };
     }
-    if source != "ecs" {
+    if source == "local" {
         return Ok(None);
     }
     let ctx = context(account.clone(), region.clone());
@@ -65,7 +65,9 @@ pub(super) async fn deliver(
             let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
             let payload = payload(&ctx, &document, id, *scheduled, attempts + 1, &execution)?;
             let mut request = request(&ctx, target, &payload)?;
-            request["clientToken"] = json!(format!("{id}-{attempts}"));
+            if source == "ecs" {
+                request["clientToken"] = json!(format!("{id}-{attempts}"));
+            }
             tx.execute("INSERT INTO scheduler_remote_requests(delivery,execution,request) VALUES(?1,?2,?3)", params![id,execution,request.to_string()])?;
             (execution, request)
         };
@@ -83,32 +85,8 @@ pub(super) async fn deliver(
         ))
     } else {
         async {
-            let response = discovery(services)?
-                .json(
-                    &ctx,
-                    "ecs",
-                    "AmazonEC2ContainerServiceV20141113.RunTask",
-                    &request,
-                )
-                .await?;
-            if response["failures"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-            {
-                return Err(Error::new(
-                    "TaskAdmissionFailed",
-                    response["failures"].to_string(),
-                ));
-            }
-            if !response["tasks"]
-                .as_array()
-                .is_some_and(|v| v.len() as u64 == request["count"].as_u64().unwrap_or(1))
-            {
-                return Err(Error::internal("ECS did not return the requested tasks"));
-            }
-            Ok(())
-        }
-        .await
+            send(discovery(services)?, &ctx, &source, target, &request).await
+        }.await
     };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
@@ -159,4 +137,43 @@ fn discovery(services: Option<&Discovery>) -> Result<&Discovery, Error> {
             "Scheduler requires service discovery for this destination",
         )
     })
+}
+
+async fn send(
+    services: &Discovery,
+    ctx: &Context,
+    source: &str,
+    target: &Value,
+    request: &Value,
+) -> Result<(), Error> {
+    match source {
+        "sqs" => { services.send_queue(required(target, "Arn")?, request).await?; }
+        "sns" => {
+            services.json(ctx, "sns", "AwsEmulatedSns.PublishServiceEvent",
+                &json!({"TopicArn":request["TopicArn"],"Message":request["Message"],"ChainDepth":0})).await?;
+        }
+        "lambda" => {
+            services.json(ctx, "lambda", "AwsEmulatedLambda.EnqueueServiceEvent",
+                &json!({"FunctionArn":target["Arn"],"Payload":request["Payload"],"ChainDepth":0})).await?;
+        }
+        "kinesis" => { services.json(ctx, "kinesis", "Kinesis_20131202.PutRecord", request).await?; }
+        "states" => { services.json(ctx, "states", "AWSStepFunctions.StartExecution", request).await?; }
+        "events" => {
+            let response = services.json(ctx, "events", "AWSEvents.PutEvents", request).await?;
+            if response["FailedEntryCount"].as_u64().unwrap_or(0) > 0 {
+                return Err(Error::new(required(&response["Entries"][0], "ErrorCode")?, required(&response["Entries"][0], "ErrorMessage")?));
+            }
+        }
+        "ecs" => {
+            let response = services.json(ctx, "ecs", "AmazonEC2ContainerServiceV20141113.RunTask", request).await?;
+            if response["failures"].as_array().is_some_and(|v| !v.is_empty()) {
+                return Err(Error::new("TaskAdmissionFailed", response["failures"].to_string()));
+            }
+            if !response["tasks"].as_array().is_some_and(|v| v.len() as u64 == request["count"].as_u64().unwrap_or(1)) {
+                return Err(Error::internal("ECS did not return the requested tasks"));
+            }
+        }
+        _ => return Err(Error::new("ServiceDisabled", "Unknown independent Scheduler target")),
+    }
+    Ok(())
 }

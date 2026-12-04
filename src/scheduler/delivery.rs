@@ -180,10 +180,18 @@ pub(super) fn sources(
         .is_some_and(|arn| service(ctx, arn).ok() == Some(target));
     let target_source = if same_service {
         saved.as_ref().expect("existing schedule").0.clone()
-    } else if target == "ecs" && !owns("ecs_clusters")? {
-        "ecs".into()
     } else {
-        "local".into()
+        let table = match target {
+            "ecs" => "ecs_clusters",
+            "sqs" => "queues",
+            "sns" => "sns_topics",
+            "lambda" => "lambda_functions",
+            "kinesis" => "kinesis_streams",
+            "events" => "eventbridge_buses",
+            "states" => "stepfunctions_machines",
+            _ => unreachable!("validated target"),
+        };
+        if owns(table)? { "local".into() } else { target.into() }
     };
     let dead_letter_source = if document["Target"]["DeadLetterConfig"]["Arn"]
         .as_str()
