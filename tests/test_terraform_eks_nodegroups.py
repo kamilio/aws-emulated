@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -29,7 +30,7 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
     if logs_endpoint:variables += ['-var=manage_logs=true']
     if control_logs:variables += ['-var=control_plane_logs=["api"]']
     def run(*args):
-        result = subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0]!='init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=600)
+        result = subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0]!='init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=1200 if os.environ.get('AWS_MOCK_EKS_NATIVE') == 'true' else 600)
         assert result.returncode == 0,result.stdout+result.stderr
         return result.stdout
     def outputs():
@@ -159,6 +160,7 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
             assert 'No changes' in run('plan','-detailed-exitcode')
             assert eventually(workload)['metadata']['uid'] == uid
     process.kill(); process.wait(timeout=15); start(emulator)
+    eventually(lambda:admin.get(server+'/readyz',timeout=10).status_code==200,timeout=600)
     assert 'No changes' in run('plan','-detailed-exitcode')
     assert eventually(workload)['metadata']['uid'] == uid
     group_tag('updated')

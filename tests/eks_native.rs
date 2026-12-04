@@ -348,6 +348,52 @@ async fn native_cluster_workers_network_logs_and_restart() {
     )
     .await;
     logs(&client, &endpoint, "/aws/eks/app/cluster", "Starting k3s").await;
+    let workload_url = format!("{api}/api/v1/namespaces/default/pods/client");
+    let before = request(&kube, "GET", &workload_url, json!({})).await;
+    let original_container = before["status"]["containerStatuses"][0]["containerID"].clone();
+    assert!(original_container.as_str().is_some_and(|v| !v.is_empty()));
+    request(&client,"POST",&format!("{endpoint}/clusters/app/node-groups/workers/update-config"),json!({"labels":{"addOrUpdateLabels":{"pool":"updated"}},"taints":{"addOrUpdateTaints":[{"key":"dedicated","value":"native","effect":"NO_SCHEDULE"}]}})).await;
+    active(
+        &client,
+        &endpoint,
+        "/clusters/app/node-groups/workers",
+        "nodegroup",
+    )
+    .await;
+    let updated = request(
+        &kube,
+        "GET",
+        &format!("{api}/api/v1/nodes/{worker_name}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(updated["metadata"]["labels"]["pool"], "updated");
+    assert!(
+        updated["spec"]["taints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["key"] == "dedicated" && t["effect"] == "NoSchedule")
+    );
+    // Observe beyond systemd's stop allowance: an asynchronous restart can
+    // initially leave the old container status visible in the Kubernetes API.
+    let stable_until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let current = request(&kube, "GET", &workload_url, json!({})).await;
+        assert_eq!(
+            current["status"]["containerStatuses"][0]["containerID"],
+            original_container
+        );
+        assert_eq!(
+            current["status"]["containerStatuses"][0]["restartCount"],
+            before["status"]["containerStatuses"][0]["restartCount"]
+        );
+        if Instant::now() >= stable_until {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    eprintln!("native EKS: label and taint updates preserve running containers");
     let marker=request(&kube,"POST",&format!("{api}/api/v1/namespaces/default/configmaps"),json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"persistent"},"data":{"value":"retained"}})).await;
     eprintln!("native EKS: workloads and CloudWatch logs verified; testing owner crash");
     let pids = qemu_pids(&root);
@@ -397,6 +443,14 @@ async fn native_cluster_workers_network_logs_and_restart() {
         )
         .await;
         assert_eq!(v["metadata"]["uid"], worker_uid);
+        assert_eq!(v["metadata"]["labels"]["pool"], "updated");
+        assert!(
+            v["spec"]["taints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["key"] == "dedicated" && t["effect"] == "NoSchedule")
+        );
         if v["status"]["conditions"]
             .as_array()
             .unwrap()

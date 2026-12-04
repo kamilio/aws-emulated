@@ -101,18 +101,19 @@ def docker(*args):
 
 @pytest.fixture
 def runtime(emulator):
-    if os.environ.get('AWS_MOCK_TEST_EKS') != '1': pytest.skip('Set AWS_MOCK_TEST_EKS=1 with a reachable Docker daemon')
+    if os.environ.get('AWS_MOCK_TEST_EKS') != '1': pytest.skip('Set AWS_MOCK_TEST_EKS=1 with the selected EKS runtime installed')
     process, endpoint, database = start(emulator)
     owner = hashlib.sha256(str(database.resolve()).encode()).hexdigest()
     try: yield process, endpoint, database, owner
     finally:
         emulator.stop()
-        ids = docker('ps','-aq','--filter','label=aws-emulated.eks.owner='+owner).split()
-        if ids: docker('rm','-fv',*ids)
-        volumes = docker('volume','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
-        if volumes: docker('volume','rm',*volumes)
-        networks = docker('network','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
-        if networks: docker('network','rm',*networks)
+        if os.environ.get('AWS_MOCK_EKS_NATIVE') != 'true':
+            ids = docker('ps','-aq','--filter','label=aws-emulated.eks.owner='+owner).split()
+            if ids: docker('rm','-fv',*ids)
+            volumes = docker('volume','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
+            if volumes: docker('volume','rm',*volumes)
+            networks = docker('network','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
+            if networks: docker('network','rm',*networks)
 
 
 def kubernetes(endpoint, tmp_path):

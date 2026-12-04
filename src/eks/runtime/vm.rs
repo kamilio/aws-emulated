@@ -452,9 +452,17 @@ impl Machines {
         let mut config = config.clone();
         config["node-ip"] = json!(address.trim_end_matches("/16"));
         config["flannel-iface"] = json!("cluster0");
+        // Managed labels and taints are patched through Kubernetes. Keep them
+        // in the saved boot configuration without restarting a running worker.
+        let mut startup = config.clone();
+        if api.is_none() {
+            let startup = startup.as_object_mut().expect("k3s configuration");
+            startup.remove("node-label");
+            startup.remove("node-taint");
+        }
         let revision = format!(
             "{:x}",
-            Sha256::digest(format!("{config}{extra:?}").as_bytes())
+            Sha256::digest(format!("{startup}{extra:?}").as_bytes())
         );
         if self
             .running

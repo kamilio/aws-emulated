@@ -17,7 +17,7 @@ def eventually(check, timeout=180):
             value = check()
             if value:
                 return value
-        except requests.ConnectionError:
+        except (requests.ConnectionError, requests.Timeout):
             pass
         time.sleep(.5)
     raise AssertionError(f'Condition did not complete: {value}')
