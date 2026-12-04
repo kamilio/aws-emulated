@@ -1493,6 +1493,9 @@ impl Store {
             CREATE INDEX IF NOT EXISTS secrets_deletion_date
                 ON secrets(json_extract(document,'$.DeletedDate'))
                 WHERE json_extract(document,'$.DeletedDate') IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS secret_webhook_owners(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,request TEXT NOT NULL,arn TEXT NOT NULL,auth TEXT NOT NULL,remote_kms INTEGER NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
+            CREATE INDEX IF NOT EXISTS secret_webhook_arn ON secret_webhook_owners(account,region,arn);
+            CREATE TABLE IF NOT EXISTS secret_webhook_changes(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,operation TEXT NOT NULL,request TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(account,region,token,operation));
             CREATE TABLE IF NOT EXISTS secret_rds_owners(account TEXT NOT NULL, region TEXT NOT NULL, token TEXT NOT NULL, request TEXT NOT NULL, arn TEXT NOT NULL, remote_kms INTEGER NOT NULL, released INTEGER NOT NULL, PRIMARY KEY(account,region,token));
             CREATE TABLE IF NOT EXISTS secret_versions (
                 arn TEXT NOT NULL REFERENCES secrets(arn) ON DELETE CASCADE,

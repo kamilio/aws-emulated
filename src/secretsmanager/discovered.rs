@@ -12,23 +12,23 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
-    // RDS-owned bindings keep their KMS owner when modules are added or removed.
-    let remote_rds = {
+    // Service-owned bindings keep their KMS owner when modules are added or removed.
+    let remote_owned = {
         let db = store.lock()?;
-        if action == "GetSecretValue" {
+        if matches!(action, "GetSecretValue" | "PutSecretValue") {
             let secret = load(&db, ctx, required(input, "SecretId")?)?;
-            rds::key_source(&db, ctx, required(&secret, "ARN")?)? == Some(true)
+            managed_key_source(&db, ctx, required(&secret, "ARN")?)? == Some(true)
         } else if action == "BatchGetSecretValue" {
-            db.query_row("SELECT EXISTS(SELECT 1 FROM secret_rds_owners WHERE account=?1 AND region=?2 AND released=0 AND remote_kms=1)",params![ctx.account,ctx.region],|r|r.get::<_,bool>(0))?
+            db.query_row("SELECT EXISTS(SELECT 1 FROM secret_rds_owners WHERE account=?1 AND region=?2 AND released=0 AND remote_kms=1) OR EXISTS(SELECT 1 FROM secret_webhook_owners WHERE account=?1 AND region=?2 AND remote_kms=1)",params![ctx.account,ctx.region],|r|r.get::<_,bool>(0))?
         } else {
             false
         }
     };
-    if !remote_rds && (cfg!(feature = "kms") || services.is_none()) {
+    if !remote_owned && (cfg!(feature = "kms") || services.is_none()) {
         return super::handle(store, ctx, action, input);
     }
     let services = services
-        .ok_or_else(|| Error::new("ServiceDisabled", "RDS-owned secret requires KMS discovery"))?;
+        .ok_or_else(|| Error::new("ServiceDisabled", "Managed secret requires KMS discovery"))?;
     let mut result = match action {
         "CreateSecret" | "PutSecretValue" | "UpdateSecret" => {
             write(store, ctx, action, input, services)
@@ -115,7 +115,7 @@ async fn get(
         let (secret, id, version, local) = {
             let db = store.lock()?;
             let (secret, id, version) = select_value(&db, ctx, input)?;
-            let source = rds::key_source(&db, ctx, required(&secret, "ARN")?)?;
+            let source = managed_key_source(&db, ctx, required(&secret, "ARN")?)?;
             let local = source == Some(false) || (source.is_none() && cfg!(feature = "kms"));
             (secret, id, version, local)
         };
@@ -205,10 +205,11 @@ fn same_payload(left: &Value, right: &Value) -> bool {
         .all(|field| left[field] == right[field])
 }
 
-fn write_allowed(secret: &Value) -> Result<(), Error> {
+fn write_allowed(secret: &Value, action: &str) -> Result<(), Error> {
     active(secret)?;
     local_replication::writable(secret)?;
-    if let Some(owner) = secret["OwningService"].as_str() {
+    if let Some(owner) = secret["OwningService"].as_str()
+        && !(owner == "events-webhook" && action == "PutSecretValue") {
         return Err(Error::new(
             "InvalidRequestException",
             format!(
@@ -314,7 +315,11 @@ async fn write(
                 Err(error) => return Err(error),
             };
             if let Some(secret) = &secret {
-                write_allowed(secret)?;
+                write_allowed(secret, action)?;
+                if managed_key_source(&db, ctx, required(secret, "ARN")?)? == Some(false) {
+                    drop(db);
+                    return super::handle(store, ctx, action, input);
+                }
             }
             let existing_id = match &value {
                 Some((id, _)) => Some(id.as_str()),
@@ -399,7 +404,7 @@ async fn write(
         let tx = db.transaction()?;
         let mut secret = if let Some(before) = &before {
             let current = load(&tx, ctx, &arn)?;
-            write_allowed(&current)?;
+            write_allowed(&current, action)?;
             if current["KmsKeyId"] != before["KmsKeyId"] {
                 continue;
             }

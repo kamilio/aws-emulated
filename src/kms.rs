@@ -1046,7 +1046,7 @@ pub(crate) fn existing_key_arn(db: &Connection, ctx: &Context, id: &str) -> Resu
     feature = "sqs",
     feature = "s3",
     feature = "kinesis",
-    all(feature = "rds", feature = "secretsmanager")
+    feature = "secretsmanager"
 ))]
 pub(crate) fn default_service_key(
     db: &Connection,

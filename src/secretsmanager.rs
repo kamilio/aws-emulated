@@ -1,6 +1,14 @@
 //! Persistent local Secrets Manager values, versions, and staging labels.
 mod batch;
 #[cfg(feature = "discovery")]
+mod webhook;
+#[cfg(feature = "discovery")]
+pub use webhook::handle as handle_webhook;
+#[cfg(feature = "discovery")]
+fn managed_key_source(db: &Connection, ctx: &Context, arn: &str) -> Result<Option<bool>, Error> {
+    Ok(rds::key_source(db, ctx, arn)?.or(webhook::key_source(db, ctx, arn)?))
+}
+#[cfg(feature = "discovery")]
 mod rds;
 #[cfg(feature = "discovery")]
 pub use rds::handle as handle_rds;
@@ -201,6 +209,7 @@ fn handle_inner(
             let mut secret = load(&tx, ctx, required(input, "SecretId")?)?;
             let arn = required(&secret, "ARN")?.to_owned();
             if let Some(owner) = secret["OwningService"].as_str()
+                && !(owner == "events-webhook" && matches!(action, "PutSecretValue" | "UpdateSecretVersionStage" | "DeleteSecret" | "RestoreSecret"))
                 && matches!(
                     action,
                     "PutSecretValue"
@@ -1285,6 +1294,10 @@ fn read_value(
     version: &Value,
 ) -> Result<Value, Error> {
     if let Some(ciphertext) = version["KmsCiphertext"].as_str() {
+        #[cfg(feature = "discovery")]
+        if managed_key_source(db, ctx, arn)? == Some(true) {
+            return Err(Error::new("ServiceDisabled", "Managed secret requires its independent KMS owner"));
+        }
         #[cfg(feature = "kms")]
         {
             let bytes = STANDARD
@@ -1324,10 +1337,15 @@ fn encrypt_value(
     #[cfg(feature = "kms")]
     {
         let arn = required(secret, "ARN")?;
+        #[cfg(feature = "discovery")]
+        if managed_key_source(db, ctx, arn)? == Some(true) {
+            return Err(Error::new("ServiceDisabled", "Managed secret requires its independent KMS owner"));
+        }
         let value = read_value(db, ctx, arn, id, version)?;
         let context = json!({"SecretARN":arn,"SecretVersionId":id});
+        let key = crate::kms::key_arn(db, ctx, key)?;
         let ciphertext =
-            crate::kms::encrypt_data(db, ctx, key, &serde_json::to_vec(&value)?, &context)
+            crate::kms::encrypt_data(db, ctx, &key, &serde_json::to_vec(&value)?, &context)
                 .map_err(|error| Error::new("EncryptionFailure", error.message))?;
         version
             .as_object_mut()
