@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 pub mod alarms;
 pub mod cbor;
 mod dashboards;
+mod insights;
 mod logs;
 mod service_metrics;
 #[doc(hidden)]
@@ -558,9 +559,6 @@ fn data(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
                 "Metric query IDs must be unique and start with a lowercase letter",
             ));
         }
-        if query.get("Expression").is_some() {
-            return Err(Error::unsupported("CloudWatch metric math"));
-        }
         if query.get("AccountId").is_some_and(|v| v != &ctx.account) {
             return Err(Error::unsupported(
                 "CloudWatch cross-account metric queries",
@@ -569,20 +567,17 @@ fn data(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
         if query.get("ReturnData").is_some_and(|v| !v.is_boolean()) {
             return Err(invalid("ReturnData must be a boolean"));
         }
-        let metric = &query["MetricStat"];
-        let stat = required(metric, "Stat")?;
+        let identity = insights::metric(query)?;
+        let stat = required(&identity, "Statistic")?;
         if !STATISTICS.contains(&stat) {
             return Err(Error::unsupported("CloudWatch extended statistics"));
         }
-        let period = period(metric)?;
-        let mut identity = metric["Metric"].clone();
-        if !identity.is_object() {
-            return Err(invalid("MetricStat.Metric is required"));
-        }
-        if let Some(unit) = metric.get("Unit") {
-            identity["Unit"] = unit.clone();
-        }
-        let mut points = aggregate(db, ctx, &identity, start, end, period, watermark)?;
+        let period = period(&identity)?;
+        let mut points = if let Some(expression) = identity["Expression"].as_str() {
+            insights::Query::parse(expression)?.aggregate(db, ctx, start, end, period, watermark, 0)?
+        } else {
+            aggregate(db, ctx, &identity, start, end, period, watermark)?
+        };
         if !ascending {
             points.reverse();
         }
