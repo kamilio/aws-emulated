@@ -70,7 +70,9 @@ def native(tmp_path, services):
             except (FileNotFoundError, json.JSONDecodeError):
                 pass
         return process, until(ready, 30)
-    _, logs, _ = services('logs')
+    logs = services.endpoints.get('logs')
+    if logs is None:
+        _, logs, _ = services('logs')
     discovery = tmp_path / 'endpoints.json'
     args = ['--ecs-native', '--docker', '/nonexistent/native-ecs-docker', '--qemu', os.environ['AWS_MOCK_QEMU'], '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'], '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'], '--service-endpoints', str(discovery)]
     def start(native_mode=True, *extra):
