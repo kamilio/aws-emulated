@@ -125,7 +125,7 @@ pub(in crate::s3) async fn prepare(
         url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
             .into_owned()
             .collect();
-    if ["acl", "tagging", "attributes", "retention", "legal-hold"]
+    if ["restore", "acl", "tagging", "attributes", "retention", "legal-hold"]
         .iter()
         .any(|v| query.contains_key(*v))
     {
@@ -152,6 +152,7 @@ pub(in crate::s3) async fn prepare(
                 false,
                 None,
             )? {
+                if !object.deleted { storage::readable(&object.headers, object.restored_until)?; }
                 if let Some(read) = object_key(&db, bucket, key, &object)? {
                     reads.push(read);
                     remember(&db, &mut prepared, bucket)?;

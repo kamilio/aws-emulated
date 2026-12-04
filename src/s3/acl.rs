@@ -401,6 +401,7 @@ pub(super) fn object(
     }
     if [
         "tagging",
+        "restore",
         "attributes",
         "retention",
         "legal-hold",

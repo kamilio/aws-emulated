@@ -530,6 +530,7 @@ fn list_parts(
         field("IsTruncated", if truncated { "true" } else { "false" }),
         field("ChecksumAlgorithm", &upload.algorithm.to_ascii_uppercase())
     );
+    content.push_str(&field("StorageClass", storage::class(&upload.headers)));
     for (index, (number, etag, size, checksum, modified)) in rows.into_iter().take(max).enumerate()
     {
         content.push_str(&format!(
@@ -586,19 +587,20 @@ pub(super) fn list(
         .unwrap_or(1000)
         .min(1000);
     let mut statement =
-        db.prepare("SELECT id,key,created FROM s3_uploads WHERE bucket=?1 ORDER BY key,id")?;
+        db.prepare("SELECT id,key,created,headers FROM s3_uploads WHERE bucket=?1 ORDER BY key,id")?;
     let rows = statement
         .query_map([bucket], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut entries = vec![];
     let mut prefixes = BTreeSet::new();
-    for (id, key, created) in rows {
+    for (id, key, created, headers) in rows {
         let Some(suffix) = key.strip_prefix(prefix) else {
             continue;
         };
@@ -612,7 +614,7 @@ pub(super) fn list(
         } else if key.as_str() > marker
             || key == marker && !id_marker.is_empty() && id.as_str() > id_marker
         {
-            entries.push((key, Some((id, created))));
+            entries.push((key, Some((id, created, headers))));
         }
     }
     let truncated = max > 0 && entries.len() > max;
@@ -639,13 +641,13 @@ pub(super) fn list(
                 upload.as_ref().map_or("", |v| v.0.as_str()),
             ));
         }
-        if let Some((id, created)) = upload {
+        if let Some((id, created, headers)) = upload {
             content.push_str(&format!(
                 "<Upload>{}{}{}{}</Upload>",
                 field("Key", &encode(&key)),
                 field("UploadId", &id),
                 field("Initiated", &timestamp(created)),
-                field("StorageClass", "STANDARD")
+                field("StorageClass", storage::class(&serde_json::from_str(&headers)?))
             ));
         } else {
             content.push_str(&format!(

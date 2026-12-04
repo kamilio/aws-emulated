@@ -1,4 +1,5 @@
 mod acl;
+mod storage;
 mod chunked;
 pub mod cloudfront;
 pub(crate) mod cloudfront_logs;
@@ -450,7 +451,7 @@ fn bucket_operation(
         return Ok(xml_response(StatusCode::OK, "DeleteResult", &result));
     }
     if query.contains_key("versions") && method == Method::GET {
-        return list_versions(db, bucket, query);
+        return list_versions(db, bucket, query, headers);
     }
     let operation = [
         "tagging",
@@ -619,7 +620,7 @@ fn bucket_operation(
         );
     }
     if method == Method::GET {
-        return list_objects(db, bucket, query);
+        return list_objects(db, bucket, query, headers);
     }
     if method == Method::DELETE {
         if query.keys().any(|key| !auth_query(key)) {
@@ -652,6 +653,7 @@ struct Object {
     etag: String,
     headers: BTreeMap<String, String>,
     tags: String,
+    restored_until: Option<i64>,
 }
 
 fn load_object(
@@ -662,11 +664,12 @@ fn load_object(
     data: bool,
     prepared: Option<&encryption::Prepared>,
 ) -> Result<Option<Object>, Error> {
-    let row = db.query_row("SELECT version,deleted,CASE WHEN ?4 THEN body ELSE x'' END,COALESCE(size,length(body)),modified,etag,headers,tags FROM s3_objects WHERE bucket=?1 AND key=?2 AND (?3 IS NULL OR version=?3) ORDER BY id DESC LIMIT 1",params![bucket,key,version,data],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,i64>(3)? as usize,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?))).optional()?;
+    let row = db.query_row("SELECT version,deleted,CASE WHEN ?4 THEN body ELSE x'' END,COALESCE(size,length(body)),modified,etag,headers,tags,restored_until FROM s3_objects WHERE bucket=?1 AND key=?2 AND (?3 IS NULL OR version=?3) ORDER BY id DESC LIMIT 1",params![bucket,key,version,data],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,i64>(3)? as usize,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,Option<i64>>(8)?))).optional()?;
     row.map(
-        |(version, deleted, body, size, modified, etag, headers, tags)| {
+        |(version, deleted, body, size, modified, etag, headers, tags, restored_until)| {
             let headers = serde_json::from_str(&headers)?;
             let body = if data && !deleted {
+                storage::readable(&headers, restored_until)?;
                 encryption::decode(db, bucket, key, &headers, body, prepared)?
             } else {
                 body
@@ -680,6 +683,7 @@ fn load_object(
                 etag,
                 headers,
                 tags,
+                restored_until,
             })
         },
     )
@@ -1018,6 +1022,7 @@ fn object_operation(
             key.as_str(),
             "versionId"
                 | "acl"
+                | "restore"
                 | "tagging"
                 | "attributes"
                 | "retention"
@@ -1035,6 +1040,9 @@ fn object_operation(
             && !key.starts_with("response-")
     }) {
         return Err(Error::unsupported("S3 object subresource"));
+    }
+    if query.contains_key("restore") {
+        return storage::restore(db, method, bucket, key, query, body);
     }
     if query.contains_key("acl") {
         return acl::object(db, method, bucket, key, query, headers, config, body);
@@ -1101,11 +1109,15 @@ fn object_operation(
         let copy = !header(headers, "x-amz-copy-source").is_empty();
         let source = copy.then(|| copy_source(db, bucket, headers, true, prepared)).transpose()?;
         let data = if let Some(source) = &source {
+            if !headers.contains_key(storage::HEADER) {
+                if let Some(class) = source.headers.get(storage::HEADER) { stored_headers.insert(storage::HEADER.into(), class.clone()); }
+            }
             if header(headers, "x-amz-metadata-directive") != "REPLACE" {
                 stored_headers.retain(|name, _| {
                     name.starts_with("x-amz-server-side-encryption")
                         || name == "x-amz-website-redirect-location"
                         || name.starts_with("x-amz-object-lock-")
+                        || name == storage::HEADER
                 });
                 stored_headers.extend(
                     source
@@ -1115,6 +1127,7 @@ fn object_operation(
                             !name.starts_with("x-amz-server-side-encryption")
                                 && name.as_str() != "x-amz-website-redirect-location"
                                 && !name.starts_with("x-amz-object-lock-")
+                                && name.as_str() != storage::HEADER
                         })
                         .map(|(name, value)| (name.clone(), value.clone())),
                 );
@@ -1273,6 +1286,7 @@ fn object_operation(
         .headers
         .get("x-amz-server-side-encryption")
         .is_some_and(|algorithm| algorithm == "aws:kms");
+    if read_data && !object.deleted { storage::readable(&object.headers, object.restored_until)?; }
     if read_data && ranged && encrypted && !object.deleted {
         // Authenticated encryption needs the complete ciphertext, even for a range.
         // Preserve KMS validation before serving any part of the object.
@@ -1339,6 +1353,7 @@ fn object_operation(
             field("ETag", object.etag.trim_matches('"')),
             field("ObjectSize", &object.size.to_string())
         );
+        content.push_str(&field("StorageClass", storage::class(&object.headers)));
         let mut checksums = String::new();
         for (key, value) in &object.headers {
             if let Some(name) = checksum_field(key) {
@@ -1406,6 +1421,7 @@ fn object_operation(
     {
         result.push(("x-amz-expiration", expiration));
     }
+    if let Some(value) = storage::restore_header(&object) { result.push(("x-amz-restore", value)); }
     if config.get("versioning").is_some() || version.is_some() {
         result.push(("x-amz-version-id", object.version));
     }
@@ -1512,6 +1528,7 @@ fn copy_source(db: &Connection, bucket: &str, headers: &HeaderMap, data: bool, p
                 "The copy source does not exist",
             )
         })?;
+    storage::readable(&source.headers, source.restored_until)?;
     let mut preconditions = HeaderMap::new();
     for name in [
         "if-match",
@@ -1569,6 +1586,7 @@ fn metadata(
     if let Some(location) = stored.get("x-amz-website-redirect-location") {
         website::validate_object_redirect(location)?;
     }
+    if headers.contains_key(storage::HEADER) { stored.insert(storage::HEADER.into(), storage::normalize(header(headers, storage::HEADER))?); }
     object_lock::metadata(headers, config, &mut stored)?;
     stored
         .entry("content-type".into())
@@ -1803,6 +1821,7 @@ fn list_objects(
     db: &Connection,
     bucket: &str,
     query: &BTreeMap<String, String>,
+    request_headers: &HeaderMap,
 ) -> Result<Response, Error> {
     let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
     let delimiter = query
@@ -1830,7 +1849,7 @@ fn list_objects(
             .cloned()
             .unwrap_or_default()
     };
-    let mut statement=db.prepare("SELECT key,modified,etag,COALESCE(size,length(body)),headers FROM s3_objects WHERE bucket=?1 AND deleted=0 AND id IN (SELECT MAX(id) FROM s3_objects WHERE bucket=?1 GROUP BY key) ORDER BY key")?;
+    let mut statement=db.prepare("SELECT key,modified,etag,COALESCE(size,length(body)),headers,restored_until FROM s3_objects WHERE bucket=?1 AND deleted=0 AND id IN (SELECT MAX(id) FROM s3_objects WHERE bucket=?1 GROUP BY key) ORDER BY key")?;
     let rows = statement
         .query_map([bucket], |r| {
             Ok((
@@ -1839,6 +1858,7 @@ fn list_objects(
                 r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1850,7 +1870,7 @@ fn list_objects(
         }
     };
     let mut entries = BTreeMap::new();
-    for (key, modified, etag, size, headers) in rows {
+    for (key, modified, etag, size, headers, restored_until) in rows {
         let Some(suffix) = key.strip_prefix(prefix) else {
             continue;
         };
@@ -1864,7 +1884,7 @@ fn list_objects(
             continue;
         }
         if key > marker {
-            entries.insert(key, Some((modified, etag, size, headers)));
+            entries.insert(key, Some((modified, etag, size, headers, restored_until)));
         }
     }
     let truncated = limit > 0 && entries.len() > limit;
@@ -1895,14 +1915,14 @@ fn list_objects(
     let mut last = String::new();
     for (key, object) in entries.into_iter().take(limit) {
         last = key.clone();
-        if let Some((modified, etag, size, headers)) = object {
+        if let Some((modified, etag, size, headers, restored_until)) = object {
             content.push_str(&format!(
                 "<Contents>{}{}{}{}{}{}</Contents>",
                 field("Key", &encode(&key)),
                 field("LastModified", &timestamp(modified)),
                 field("ETag", &etag),
                 field("Size", &size.to_string()),
-                field("StorageClass", "STANDARD"),
+                storage::listing(&headers, restored_until, request_headers)?,
                 listing_checksums(&headers)?
             ));
         } else {
@@ -1933,6 +1953,7 @@ fn list_versions(
     db: &Connection,
     bucket: &str,
     query: &BTreeMap<String, String>,
+    request_headers: &HeaderMap,
 ) -> Result<Response, Error> {
     let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
     let marker = query
@@ -1964,7 +1985,7 @@ fn list_versions(
             value.to_owned()
         }
     };
-    let mut statement=db.prepare("SELECT key,version,deleted,modified,etag,COALESCE(size,length(body)),headers FROM s3_objects WHERE bucket=?1 ORDER BY key,id DESC")?;
+    let mut statement=db.prepare("SELECT key,version,deleted,modified,etag,COALESCE(size,length(body)),headers,restored_until FROM s3_objects WHERE bucket=?1 ORDER BY key,id DESC")?;
     let rows = statement
         .query_map([bucket], |r| {
             Ok((
@@ -1975,6 +1996,7 @@ fn list_versions(
                 r.get::<_, String>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, Option<i64>>(7)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1989,7 +2011,7 @@ fn list_versions(
                 .iter()
                 .any(|(key, version, ..)| key == marker && version == target)
     });
-    for (key, version, deleted, modified, etag, size, headers) in rows {
+    for (key, version, deleted, modified, etag, size, headers, restored_until) in rows {
         let latest = seen.insert(key.clone());
         let Some(suffix) = key.strip_prefix(prefix) else {
             continue;
@@ -2020,7 +2042,7 @@ fn list_versions(
         }
         entries.push((
             key,
-            Some((version, deleted, modified, etag, size, latest, headers)),
+            Some((version, deleted, modified, etag, size, latest, headers, restored_until)),
         ));
     }
     let truncated = max > 0 && entries.len() > max;
@@ -2047,7 +2069,7 @@ fn list_versions(
                 object.as_ref().map_or("", |v| v.0.as_str()),
             ));
         }
-        let Some((version, deleted, modified, etag, size, latest, headers)) = object else {
+        let Some((version, deleted, modified, etag, size, latest, headers, restored_until)) = object else {
             content.push_str(&format!(
                 "<CommonPrefixes>{}</CommonPrefixes>",
                 field("Prefix", &encode(&key))
@@ -2067,7 +2089,7 @@ fn list_versions(
                 "{}{}{}{}",
                 field("ETag", &etag),
                 field("Size", &size.to_string()),
-                field("StorageClass", "STANDARD"),
+                storage::listing(&headers, restored_until, request_headers)?,
                 listing_checksums(&headers)?
             ));
         }
