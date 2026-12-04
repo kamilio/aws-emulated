@@ -58,6 +58,7 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
                     std::net::SocketAddr::new(bind, 0),
                     account.to_owned(),
                     Some(scope.clone()),
+                    false,
                     #[cfg(feature = "discovery")]
                     tasks.discovered.clone(),
                 )

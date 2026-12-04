@@ -254,6 +254,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             ctx.account.clone(),
             Some((ctx.region.clone(), "vpc-one".into())),
+            false,
             None,
         )
         .await

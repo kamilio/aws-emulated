@@ -19,13 +19,17 @@ provider "aws" {
   skip_requesting_account_id  = true
   default_tags { tags = { project = "local-kubernetes" } }
   endpoints {
-    ec2 = lookup(var.service_endpoints, "ec2", var.endpoint)
-    eks = lookup(var.service_endpoints, "eks", var.endpoint)
-    iam = lookup(var.service_endpoints, "iam", var.endpoint)
-    sts = lookup(var.service_endpoints, "sts", var.endpoint)
+    ec2     = lookup(var.service_endpoints, "ec2", var.endpoint)
+    eks     = lookup(var.service_endpoints, "eks", var.endpoint)
+    iam     = lookup(var.service_endpoints, "iam", var.endpoint)
+    sts     = lookup(var.service_endpoints, "sts", var.endpoint)
+    route53 = lookup(var.service_endpoints, "route53", var.endpoint)
   }
 }
-resource "aws_vpc" "app" { cidr_block = "10.80.0.0/16" }
+resource "aws_vpc" "app" {
+  cidr_block           = "10.80.0.0/16"
+  enable_dns_hostnames = true
+}
 resource "aws_subnet" "app" {
   count             = 2
   vpc_id            = aws_vpc.app.id
@@ -74,3 +78,16 @@ resource "aws_iam_role" "pod" {
 output "oidc_issuer" { value = aws_eks_cluster.app.identity[0].oidc[0].issuer }
 output "oidc_provider" { value = aws_iam_openid_connect_provider.cluster.arn }
 output "pod_role" { value = aws_iam_role.pod.arn }
+
+resource "aws_route53_zone" "app" {
+  name = "terraform.eks.private.test"
+  vpc { vpc_id = aws_vpc.app.id }
+}
+resource "aws_route53_record" "app" {
+  zone_id = aws_route53_zone.app.zone_id
+  name    = "app.terraform.eks.private.test"
+  type    = "A"
+  ttl     = 0
+  records = [var.label == "initial" ? "192.0.2.40" : "192.0.2.41"]
+}
+output "zone_id" { value = aws_route53_zone.app.zone_id }

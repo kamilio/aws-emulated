@@ -18,6 +18,58 @@ struct Admission {
 }
 
 impl Clusters {
+    pub(super) async fn pod_callback(&self, internal: &Value) -> Result<url::Url, Error> {
+        let mut pod_endpoint =
+            url::Url::parse(&self.callback).map_err(|e| Error::internal(e.to_string()))?;
+        let host = pod_endpoint
+            .host_str()
+            .ok_or_else(|| Error::internal("Missing EKS callback host"))?
+            .to_owned();
+        if host == "host.docker.internal" {
+            // Docker's host-gateway alias exists in the node's hosts file,
+            // but Kubernetes pods do not inherit that file. Read the actual
+            // daemon-selected address; the daemon may be remote.
+            let raw = self
+                .command(&[
+                    "cp",
+                    &format!("{}:/etc/hosts", self.container(internal)),
+                    "-",
+                ])
+                .await?;
+            let mut archive = tar::Archive::new(raw.as_slice());
+            let mut hosts = String::new();
+            for file in archive
+                .entries()
+                .map_err(|e| Error::internal(e.to_string()))?
+            {
+                let mut file = file.map_err(|e| Error::internal(e.to_string()))?;
+                if file
+                    .path()
+                    .map_err(|e| Error::internal(e.to_string()))?
+                    .file_name()
+                    == Some(std::ffi::OsStr::new("hosts"))
+                {
+                    file.read_to_string(&mut hosts)
+                        .map_err(|e| Error::internal(e.to_string()))?;
+                }
+            }
+            let address = hosts
+                .lines()
+                .find_map(|line| {
+                    let mut fields = line.split('#').next()?.split_whitespace();
+                    let address = fields.next()?.parse::<std::net::IpAddr>().ok()?;
+                    fields.any(|name| name == host).then_some(address)
+                })
+                .ok_or_else(|| {
+                    Error::internal("Docker node has no host.docker.internal address")
+                })?;
+            pod_endpoint
+                .set_ip_host(address)
+                .map_err(|_| Error::internal("Invalid Docker host address"))?;
+        }
+        Ok(pod_endpoint)
+    }
+
     pub(super) async fn admission(&self, internal: &mut Value) -> Result<Value, Error> {
         let id = required(internal, "id")?.to_owned();
         let mut url =
@@ -45,49 +97,7 @@ impl Clusters {
             .get(&id)
             .is_some_and(|task| !task.is_finished());
         if !running {
-            let mut pod_endpoint = url.clone();
-            if host == "host.docker.internal" {
-                // Docker's host-gateway alias exists in the node's hosts file,
-                // but Kubernetes pods do not inherit that file. Read the actual
-                // daemon-selected address; the daemon may be remote.
-                let raw = self
-                    .command(&[
-                        "cp",
-                        &format!("{}:/etc/hosts", self.container(internal)),
-                        "-",
-                    ])
-                    .await?;
-                let mut archive = tar::Archive::new(raw.as_slice());
-                let mut hosts = String::new();
-                for file in archive
-                    .entries()
-                    .map_err(|e| Error::internal(e.to_string()))?
-                {
-                    let mut file = file.map_err(|e| Error::internal(e.to_string()))?;
-                    if file
-                        .path()
-                        .map_err(|e| Error::internal(e.to_string()))?
-                        .file_name()
-                        == Some(std::ffi::OsStr::new("hosts"))
-                    {
-                        file.read_to_string(&mut hosts)
-                            .map_err(|e| Error::internal(e.to_string()))?;
-                    }
-                }
-                let address = hosts
-                    .lines()
-                    .find_map(|line| {
-                        let mut fields = line.split('#').next()?.split_whitespace();
-                        let address = fields.next()?.parse::<std::net::IpAddr>().ok()?;
-                        fields.any(|name| name == host).then_some(address)
-                    })
-                    .ok_or_else(|| {
-                        Error::internal("Docker node has no host.docker.internal address")
-                    })?;
-                pod_endpoint
-                    .set_ip_host(address)
-                    .map_err(|_| Error::internal("Invalid Docker host address"))?;
-            }
+            let pod_endpoint = self.pod_callback(internal).await?;
             let port = internal["admission"]["port"].as_u64().unwrap_or(0) as u16;
             let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
                 .await

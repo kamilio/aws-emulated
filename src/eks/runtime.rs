@@ -15,6 +15,7 @@ use tokio::{
 };
 
 mod admission;
+mod dns;
 mod nodes;
 pub(crate) mod logs;
 
@@ -31,6 +32,7 @@ pub struct Clusters {
     pub(super) services: Option<crate::discovery::Discovery>,
     forwarders: Mutex<BTreeMap<String, JoinHandle<()>>>,
     admissions: Mutex<BTreeMap<String, JoinHandle<()>>>,
+    dns: Mutex<BTreeMap<String, (crate::dns::Server, String)>>,
     tick: tokio::sync::Mutex<()>,
 }
 impl Drop for Clusters {
@@ -68,6 +70,7 @@ impl Clusters {
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
             forwarders: Mutex::new(BTreeMap::new()),
             admissions: Mutex::new(BTreeMap::new()),
+            dns: Mutex::new(BTreeMap::new()),
             tick: tokio::sync::Mutex::new(()),
         })
     }
@@ -209,6 +212,8 @@ impl Clusters {
     }
     async fn prepare(
         &self,
+        account: &str,
+        region: &str,
         doc: &Value,
         internal: &mut Value,
     ) -> Result<Option<(Value, Value)>, Error> {
@@ -452,6 +457,12 @@ impl Clusters {
                         if !admission::register(&client, &endpoint, &admission, id).await? {
                             return Ok(None);
                         }
+                        let upstream = self.dns_upstream(account, region, doc, internal).await?;
+                        if !dns::configure(&client, &endpoint, &upstream, required(internal, "id")?)
+                            .await?
+                        {
+                            return Ok(None);
+                        }
                         Ok(Some((config, keys)))
                     }
                     _ if now() < internal["deadline"].as_f64().unwrap_or_default()
@@ -541,6 +552,10 @@ impl Clusters {
     }
     async fn cleanup(&self, internal: &Value) -> Result<(), Error> {
         let id = required(internal, "id")?;
+        self.dns
+            .lock()
+            .map_err(|_| Error::internal("EKS DNS listeners poisoned"))?
+            .remove(id);
         if let Some(task) = self
             .admissions
             .lock()
@@ -665,7 +680,7 @@ impl Clusters {
                 tx.commit()?;
                 continue;
             }
-            match self.prepare(&doc, &mut internal).await {
+            match self.prepare(&account, &region, &doc, &mut internal).await {
                 Ok(Some((config, keys))) => {
                     let ctx = Context {
                         account: account.clone(),

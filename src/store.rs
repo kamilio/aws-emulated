@@ -50,7 +50,7 @@ impl Store {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        #[cfg(all(feature = "discovery", any(feature="ec2", feature="route53", feature="ecs")))]
+        #[cfg(all(feature = "discovery", any(feature="ec2", feature="route53", feature="ecs", feature="eks")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS dns_resolver_owners(account TEXT NOT NULL,region TEXT NOT NULL,vpc TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(account,region,vpc));
             CREATE TABLE IF NOT EXISTS dns_route53_bindings(account TEXT NOT NULL,region TEXT NOT NULL,vpc TEXT NOT NULL,PRIMARY KEY(account,region,vpc));")?;
         #[cfg(feature = "route53resolver")]

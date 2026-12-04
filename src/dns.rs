@@ -39,6 +39,7 @@ pub async fn bind(
         address,
         account,
         None,
+        false,
         #[cfg(feature = "discovery")]
         None,
     )
@@ -49,6 +50,7 @@ pub(crate) async fn bind_scoped(
     address: SocketAddr,
     account: String,
     vpc: Option<(String, String)>,
+    recursive: bool,
     #[cfg(feature = "discovery")] services: Option<crate::discovery::Discovery>,
 ) -> Result<Server, Box<dyn std::error::Error>> {
     let tcp = TcpListener::bind(address).await?;
@@ -77,7 +79,7 @@ pub(crate) async fn bind_scoped(
                     #[cfg(feature = "discovery")]
                     let services = udp_services.clone();
                     requests.spawn(async move {
-                        if let Some(reply) = bound_answer(&store, &account, vpc.as_ref(), &packet, false, #[cfg(feature = "discovery")] services.as_ref()).await {
+                        if let Some(reply) = bound_answer(&store, &account, vpc.as_ref(), recursive, &packet, false, #[cfg(feature = "discovery")] services.as_ref()).await {
                             let _ = udp.send_to(&reply, peer).await;
                         }
                     });
@@ -100,7 +102,7 @@ pub(crate) async fn bind_scoped(
                                 let length=stream.read_u16().await?;let mut packet=vec![0;length as usize];stream.read_exact(&mut packet).await?;Ok::<_,std::io::Error>(packet)
                             };
                             let packet=match tokio::time::timeout(Duration::from_secs(30),read).await{Ok(Ok(packet))=>packet,_=>break};
-                            let Some(reply)=bound_answer(&store,&account,vpc.as_ref(),&packet,true,#[cfg(feature = "discovery")] services.as_ref()).await else{break};
+                            let Some(reply)=bound_answer(&store,&account,vpc.as_ref(),recursive,&packet,true,#[cfg(feature = "discovery")] services.as_ref()).await else{break};
                             let write=async{stream.write_u16(reply.len() as u16).await?;stream.write_all(&reply).await};
                             if !matches!(tokio::time::timeout(Duration::from_secs(30),write).await,Ok(Ok(()))){break}
                         }
@@ -119,10 +121,24 @@ async fn bound_answer(
     store: &Store,
     account: &str,
     vpc: Option<&(String, String)>,
+    recursive: bool,
     packet: &[u8],
     tcp: bool,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Option<Vec<u8>> {
+    if recursive && let Some(vpc) = vpc {
+        return resolve_discovered(
+            store,
+            account,
+            vpc,
+            true,
+            packet,
+            tcp,
+            #[cfg(feature = "discovery")]
+            services,
+        )
+        .await;
+    }
     #[cfg(feature = "discovery")]
     if let Some(vpc) = vpc {
         return discovered::answer(store, services, account, vpc, packet, tcp).await;

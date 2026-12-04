@@ -30,7 +30,7 @@ pub mod native_logs;
 pub mod discovery;
 #[cfg(any(feature = "acm", feature = "iam", feature = "elbv2", feature = "cloudfront"))]
 mod certificates;
-#[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
+#[cfg(any(feature = "ec2", feature = "route53", feature = "ecs", feature = "eks"))]
 pub mod dns;
 #[cfg(any(
     feature = "ecs",
