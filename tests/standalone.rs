@@ -143,8 +143,14 @@ fn endpoint_publication_has_assigned_ports_exclusive_ownership_and_crash_recover
 
 impl Workspace {
     fn stack(&self, services: &[(&str, &str)]) -> Process {
+        self.stack_at(services, "127.0.0.1:0")
+    }
+    fn stack_at(&self, services: &[(&str, &str)], bind: &str) -> Process {
         let mut command = Command::new(env!("CARGO_BIN_EXE_aws-mock"));
-        command.arg("stack").arg("--data-dir").arg(&self.0);
+        command
+            .args(["stack", "--bind", bind])
+            .arg("--data-dir")
+            .arg(&self.0);
         for (name, binary) in services {
             command.arg("--service").arg(format!("{name}={binary}"));
         }
@@ -467,7 +473,7 @@ fn terraform_refresh_import_and_destroy_preserve_stable_discovery() {
             ("s3", env!("CARGO_BIN_EXE_aws-mock")),
             ("sqs", sqs_binary.as_str()),
         ];
-        let mut stack = workspace.stack(&services);
+        let mut stack = workspace.stack_at(&services, "0.0.0.0:0");
         let original = announcement(&workspace.0.join("endpoints.json"), &mut stack);
         run(&["init", "-no-color", "-lockfile=readonly"]);
         run(&["apply", "-no-color", "-auto-approve"]);
@@ -481,7 +487,7 @@ fn terraform_refresh_import_and_destroy_preserve_stable_discovery() {
         run(&["apply", "-no-color", "-auto-approve"]);
         stack.stop();
         await_child_cleanup(&workspace);
-        let mut stack = workspace.stack(&services);
+        let mut stack = workspace.stack_at(&services, "0.0.0.0:0");
         let replacement = announcement(&workspace.0.join("endpoints.json"), &mut stack);
         assert_eq!(original["services"], replacement["services"]);
         run(&["plan", "-no-color", "-detailed-exitcode"]);
@@ -580,6 +586,71 @@ fn invalid_listener_records_are_preserved() {
 
 #[test]
 #[ignore = "Run with cli,s3 only and AWS_MOCK_SQS_BINARY pointing to a cli,sqs executable"]
+fn stack_honors_bind_arguments_and_environment_without_assigning_shared_ports() {
+    let sqs = std::env::var("AWS_MOCK_SQS_BINARY").unwrap();
+    for (arguments, environment, probe_ip) in [
+        (vec!["stack"], None, "127.0.0.1"),
+        (
+            vec!["--bind", "127.0.0.2:4566", "stack"],
+            Some("127.0.0.3:0"),
+            "127.0.0.2",
+        ),
+        (vec!["stack", "--bind", "0.0.0.0:0"], None, "127.0.0.2"),
+        (vec!["stack"], Some("0.0.0.0:4566"), "127.0.0.2"),
+        (vec!["stack", "--bind", "[::1]:0"], None, "::1"),
+    ] {
+        let workspace = Workspace::new();
+        let start = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_aws-mock"));
+            command
+                .args(&arguments)
+                .arg("--data-dir")
+                .arg(&workspace.0)
+                .arg("--service")
+                .arg(format!("s3={}", env!("CARGO_BIN_EXE_aws-mock")))
+                .arg("--service")
+                .arg(format!("sqs={sqs}"))
+                .env_remove("AWS_MOCK_BIND")
+                .env("AWS_MOCK_ENDPOINT", "https://s3.amazonaws.com")
+                .stdout(Stdio::null());
+            if let Some(bind) = environment {
+                command.env("AWS_MOCK_BIND", bind);
+            }
+            Process {
+                child: command.spawn().unwrap(),
+            }
+        };
+        let mut stack = start();
+        let first = announcement(&workspace.0.join("endpoints.json"), &mut stack);
+        assert_ne!(first["services"]["s3"], first["services"]["sqs"]);
+        for (service, endpoint) in first["services"].as_object().unwrap() {
+            let mut address: std::net::SocketAddr = endpoint
+                .as_str()
+                .unwrap()
+                .strip_prefix("http://")
+                .unwrap()
+                .parse()
+                .unwrap();
+            // Reach a different loopback address when the listener binds all IPv4
+            // interfaces. A listener hardcoded to 127.0.0.1 cannot accept this.
+            address.set_ip(probe_ip.parse().unwrap());
+            assert_eq!(
+                health(&format!("http://{address}"))["services"],
+                json!({service: "running"})
+            );
+        }
+        stack.stop();
+        await_child_cleanup(&workspace);
+        let mut restarted = start();
+        let second = announcement(&workspace.0.join("endpoints.json"), &mut restarted);
+        assert_eq!(second["services"], first["services"]);
+        restarted.stop();
+        await_child_cleanup(&workspace);
+    }
+}
+
+#[test]
+#[ignore = "Run with cli,s3 only and AWS_MOCK_SQS_BINARY pointing to a cli,sqs executable"]
 fn stack_port_conflict_withdraws_discovery_and_recovers_without_readdressing() {
     let workspace = Workspace::new();
     let sqs_binary = std::env::var("AWS_MOCK_SQS_BINARY").unwrap();
@@ -604,9 +675,21 @@ fn stack_port_conflict_withdraws_discovery_and_recovers_without_readdressing() {
     assert!(!workspace.0.join("endpoints.json").exists());
     await_child_cleanup(&workspace);
     drop(occupied);
-    let mut restored = workspace.stack(&services);
+    // Expanding an existing loopback stack preserves its published URLs and ports.
+    let mut restored = workspace.stack_at(&services, "0.0.0.0:0");
     let current = announcement(&workspace.0.join("endpoints.json"), &mut restored);
     assert_eq!(current["services"], original["services"]);
+    for endpoint in current["services"].as_object().unwrap().values() {
+        let mut address: std::net::SocketAddr = endpoint
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://")
+            .unwrap()
+            .parse()
+            .unwrap();
+        address.set_ip("127.0.0.2".parse().unwrap());
+        assert_eq!(health(&format!("http://{address}"))["status"], "running");
+    }
     restored.stop();
     await_child_cleanup(&workspace);
 }

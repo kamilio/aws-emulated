@@ -1,7 +1,7 @@
 //! A local process supervisor. Each service owns its database and API listener.
 use crate::endpoints::Publication;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
 use tokio::process::{Child, Command};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -44,7 +44,8 @@ fn parse_service(value: &str) -> std::result::Result<Service, String> {
     })
 }
 
-pub(crate) async fn run(args: Args) -> Result<()> {
+pub(crate) async fn run(args: Args, mut bind: SocketAddr) -> Result<()> {
+    bind.set_port(0);
     let mut names = std::collections::BTreeSet::new();
     for service in &args.services {
         if !names.insert(&service.name) {
@@ -54,7 +55,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     let publication = Publication::new(&args.data_dir.join("endpoints.json"))?;
     let mut children = Vec::new();
     let result = tokio::select! {
-        result = serve(&args, &publication, &mut children) => result,
+        result = serve(&args, bind, &publication, &mut children) => result,
         _ = crate::shutdown() => Ok(()),
     };
     // Stop advertising the stack before draining it, but retain exclusive ownership.
@@ -63,13 +64,18 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     result
 }
 
-async fn serve(args: &Args, publication: &Publication, children: &mut Vec<Child>) -> Result<()> {
+async fn serve(
+    args: &Args,
+    bind: SocketAddr,
+    publication: &Publication,
+    children: &mut Vec<Child>,
+) -> Result<()> {
     for service in &args.services {
         let directory = args.data_dir.join(&service.name);
         let mut command = Command::new(&service.executable);
         command
             .arg("--bind")
-            .arg("127.0.0.1:0")
+            .arg(bind.to_string())
             .arg("--data")
             .arg(directory.join("state.sqlite"))
             .arg("--endpoint-file")

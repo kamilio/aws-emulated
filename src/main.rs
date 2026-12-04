@@ -59,7 +59,13 @@ use tokio::sync::Notify;
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
-    #[arg(long, env = "AWS_MOCK_BIND", default_value = "127.0.0.1:4566")]
+    /// API listener. Stack uses this IP with a separate persistent port per service.
+    #[arg(
+        long,
+        global = true,
+        env = "AWS_MOCK_BIND",
+        default_value = "127.0.0.1:4566"
+    )]
     bind: SocketAddr,
     #[arg(long, env = "AWS_MOCK_DATA", default_value = "data/aws-mock.sqlite")]
     data: PathBuf,
@@ -193,8 +199,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
-    if let Some(Command::Stack(args)) = args.command {
-        return stack::run(args).await;
+    if let Some(Command::Stack(stack_args)) = args.command {
+        return stack::run(stack_args, args.bind).await;
     }
     let publication = args
         .endpoint_file
