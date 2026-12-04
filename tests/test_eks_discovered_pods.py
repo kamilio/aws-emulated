@@ -33,7 +33,7 @@ def runtime_environment(request, monkeypatch, tmp_path):
     # real node-only hosts alias, using the supplied reachable test-host address.
     address = os.environ.get('AWS_MOCK_EKS_RUNTIME_HOST')
     monkeypatch.delenv('AWS_MOCK_EKS_RUNTIME_HOST', raising=False)
-    if address:
+    if address and os.environ.get('AWS_MOCK_EKS_NATIVE') != 'true':
         binary = shutil.which(os.environ.get('AWS_MOCK_DOCKER', 'docker'))
         assert binary
         wrapper = tmp_path/'docker-host-gateway'

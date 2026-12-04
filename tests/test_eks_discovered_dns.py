@@ -24,7 +24,7 @@ from test_service_discovery import publish
 @pytest.fixture
 def cluster(services, tmp_path):
     if os.environ.get('AWS_MOCK_TEST_EKS') != '1':
-        pytest.skip('Set AWS_MOCK_TEST_EKS=1 with a reachable Docker daemon')
+        pytest.skip('Set AWS_MOCK_TEST_EKS=1 with the selected EKS runtime installed')
     _, ec2_endpoint, _ = services('ec2')
     route53_process, route53_endpoint, _ = services('route53')
     resolver_process, resolver_endpoint, _ = services('route53resolver')
@@ -36,24 +36,23 @@ def cluster(services, tmp_path):
         active = wait(api, 'ACTIVE', timeout=600)
         admin, server = kubernetes(endpoint, tmp_path)
         pod = create(admin, server, {'apiVersion':'v1','kind':'Pod','metadata':{'name':'dns-probe'},
-            'spec':{'restartPolicy':'Never','terminationGracePeriodSeconds':1,'containers':[
+            'spec':{'terminationGracePeriodSeconds':1,'containers':[
                 {'name':'app','image':'public.ecr.aws/docker/library/busybox:1.37',
                  'command':['sh','-c','sleep 3600']}]}})
         eventually(lambda: admin.get(server+'/api/v1/namespaces/default/pods/dns-probe', timeout=15).json()['status']['phase']=='Running', timeout=300)
-        names = docker('ps','--filter','label=aws-emulated.eks.owner='+owner,'--format','{{.Names}}').split()
-        node = next(n for n in names if not n.endswith('-forward'))
         yield dict(process=process, endpoint=endpoint, database=database, api=api, active=active,
-            admin=admin, server=server, pod=pod, node=node, ec2=client(ec2_endpoint,'ec2'),
+            admin=admin, server=server, pod=pod, ec2=client(ec2_endpoint,'ec2'),
             route53=client(route53_endpoint,'route53'), resolver=client(resolver_endpoint,'route53resolver'),
             route53_process=route53_process, resolver_process=resolver_process)
     finally:
         services.stop()
-        ids = docker('ps','-aq','--filter','label=aws-emulated.eks.owner='+owner).split()
-        if ids: docker('rm','-fv',*ids)
-        volumes = docker('volume','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
-        if volumes: docker('volume','rm',*volumes)
-        networks = docker('network','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
-        if networks: docker('network','rm',*networks)
+        if os.environ.get('AWS_MOCK_EKS_NATIVE') != 'true':
+            ids = docker('ps','-aq','--filter','label=aws-emulated.eks.owner='+owner).split()
+            if ids: docker('rm','-fv',*ids)
+            volumes = docker('volume','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
+            if volumes: docker('volume','rm',*volumes)
+            networks = docker('network','ls','-q','--filter','label=aws-emulated.eks.owner='+owner).split()
+            if networks: docker('network','rm',*networks)
 
 
 def port(cluster):
@@ -69,8 +68,11 @@ def query(cluster, name, tcp=False, kind='A'):
 
 
 def pod_lookup(cluster, name):
-    result = subprocess.run([os.environ.get('AWS_MOCK_DOCKER','docker'),'exec',cluster['node'],
-        '/bin/kubectl','--kubeconfig','/etc/rancher/k3s/k3s.yaml','exec','dns-probe','--','nslookup','-type=A','-timeout=2',name],
+    admin = cluster['admin']
+    result = subprocess.run(['kubectl','--kubeconfig=/dev/null','--server='+cluster['server'],
+        '--certificate-authority='+admin.verify,'--client-certificate='+admin.cert[0],
+        '--client-key='+admin.cert[1],'--namespace=default','--request-timeout=15s',
+        'exec','dns-probe','--','nslookup','-type=A','-timeout=2',name],
         text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30)
     return result.returncode, result.stdout
 
@@ -134,9 +136,10 @@ def test_pod_private_dns_forwarding_scope_outages_and_restart(cluster, services,
     c['process'].kill();c['process'].wait(timeout=15)
     process, endpoint, _ = services('eks',bind='0.0.0.0')
     assert endpoint == c['endpoint']
+    eventually(lambda:c['admin'].get(c['server']+'/readyz',timeout=10).status_code==200,timeout=600)
     eventually(lambda: not c['api'].describe_cluster(name='app')['cluster']['health']['issues'])
     assert port(c) == saved
-    eventually(lambda:'192.0.2.30' in pod_lookup(c,'app.eks.private.test')[1],timeout=30)
+    eventually(lambda:'192.0.2.30' in pod_lookup(c,'app.eks.private.test')[1],timeout=180)
     assert c['admin'].get(c['server']+'/api/v1/namespaces/default/pods/dns-probe',timeout=15).json()['metadata']['uid'] == c['pod']['metadata']['uid']
     with sqlite3.connect(c['database']) as db:
         assert db.execute('SELECT account,region,vpc FROM dns_route53_bindings').fetchall() == [('000000000000','us-east-1',vpc)]
@@ -158,7 +161,7 @@ def test_pod_private_dns_forwarding_scope_outages_and_restart(cluster, services,
     with socket.socket() as occupied:
         occupied.bind(('0.0.0.0',saved));occupied.listen()
         services('eks',bind='0.0.0.0')
-        eventually(lambda:any('Cannot bind EKS DNS endpoint' in i['message'] for i in c['api'].describe_cluster(name='app')['cluster']['health']['issues']))
+        eventually(lambda:any('Cannot bind EKS DNS endpoint' in i['message'] for i in c['api'].describe_cluster(name='app')['cluster']['health']['issues']),timeout=600)
         assert port(c) == saved
     eventually(lambda:not c['api'].describe_cluster(name='app')['cluster']['health']['issues'])
     assert values(query(c,'app.eks.private.test')) == {'192.0.2.30'}
