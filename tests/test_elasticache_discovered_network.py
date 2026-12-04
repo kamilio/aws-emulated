@@ -1,4 +1,5 @@
 """Native Redis uses independently owned EC2 references without copying its catalog."""
+import json
 import os
 import sqlite3
 import uuid
@@ -131,12 +132,15 @@ def test_replica_scaling_failover_and_restart_share_one_network_reservation(serv
     ec2.delete_security_group(GroupId=sg);ec2.delete_subnet(SubnetId=ids[0])
 
 
-@pytest.mark.parametrize('kind',['cluster','replicationgroup'])
+@pytest.mark.parametrize('kind',['cluster','replicationgroup','serverlesscache'])
 @pytest.mark.parametrize('fault',['lost','wrong','commit','crash'])
 def test_failed_creation_does_not_leak_network_references(services,tmp_path,kind,fault):
     _,endpoint,ec2db=services('ec2');ec2=client(endpoint,'ec2')
     source,api,database=owner(services);_,ids,sg=network(ec2);subnet_group(api,ids[:2])
     call=(lambda:create(api,CacheSubnetGroupName='cache',SecurityGroupIds=[sg])) if kind=='cluster' else (lambda:replicated(api,CacheSubnetGroupName='cache',SecurityGroupIds=[sg]))
+    if kind=='serverlesscache':
+        if not os.environ.get('AWS_MOCK_CACHE_CRYPTFS'):pytest.skip('Set AWS_MOCK_CACHE_CRYPTFS')
+        call=lambda:api.create_serverless_cache(ServerlessCacheName='serverless',Engine='redis',SubnetIds=ids[:2],SecurityGroupIds=[sg])
     if fault=='commit':
         with sqlite3.connect(database) as db:db.execute(f"CREATE TRIGGER fail_creation BEFORE INSERT ON elasticache_resources WHEN NEW.kind='{kind}' BEGIN SELECT RAISE(FAIL,'injected'); END")
         error('InternalError',call)
@@ -150,6 +154,7 @@ def test_failed_creation_does_not_leak_network_references(services,tmp_path,kind
     until(lambda:count(database,'elasticache_networks')==0)
     assert count(ec2db,'ec2_cache_networks','released=0')==0
     assert not api.describe_cache_clusters()['CacheClusters'] and not api.describe_replication_groups()['ReplicationGroups']
+    assert not api.describe_serverless_caches()['ServerlessCaches']
     ec2.delete_security_group(GroupId=sg)
 
 
@@ -268,3 +273,145 @@ def test_legacy_local_binding_survives_removing_ec2(services,emulator,tmp_path):
     cache=create(api,CacheSubnetGroupName='cache',SecurityGroupIds=[sg]);assert redis(cache['CacheNodes'][0]['Endpoint'],'SET','local','preserved')==b'OK'
     assert count(database,'elasticache_networks')==0
     api.delete_cache_cluster(CacheClusterId='cache')
+
+
+def test_serverless_native_tls_preserves_remote_network_through_outages_and_restart(services):
+    from test_elasticache_serverless import ready as serverless_ready
+    from test_elasticache_tls import connect, command
+    if not os.environ.get('AWS_MOCK_CACHE_CRYPTFS'):pytest.skip('Set AWS_MOCK_CACHE_CRYPTFS')
+    target,endpoint,ec2db=services('ec2')
+    account,region='111122223333','cn-north-1'
+    ec2=client(endpoint,'ec2',account=account,region=region)
+    source,base,database=owner(services)
+    api=client(base.meta.endpoint_url,'elasticache',account=account,region=region)
+    _,ids,sg=network(ec2)
+    request=dict(ServerlessCacheName='serverless',Engine='redis',MajorEngineVersion='7',SubnetIds=ids[:2],SecurityGroupIds=[sg],CacheUsageLimits={'DataStorage':{'Maximum':1,'Unit':'GB'}})
+    with ThreadPoolExecutor() as pool:
+        first=pool.submit(api.create_serverless_cache,**request)
+        second=pool.submit(api.create_serverless_cache,**request)
+        results=[]
+        for future in [first,second]:
+            try:results.append(future.result(timeout=15))
+            except Exception as error_value:
+                assert error_value.response['Error']['Code']=='ServerlessCacheAlreadyExistsFault'
+        assert len(results)==1
+    doc=serverless_ready(api);writer=doc['Endpoint'];reader=doc['ReaderEndpoint']
+    assert doc['ARN'].startswith('arn:aws-cn:elasticache:cn-north-1:'+account+':serverlesscache:')
+    ca=database.with_suffix('.elasticache')/'tls'/'ca.crt'
+    with connect(writer,ca) as conn:
+        assert command(conn,'SET','durable','independent-serverless')==b'+OK'
+        assert command(conn,'WAIT','1','5000')==b':1'
+    with connect(reader,ca) as conn:
+        assert command(conn,'READONLY')==b'+OK'
+        assert command(conn,'GET','durable')==b'independent-serverless'
+    with sqlite3.connect(database) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='ec2_resources'").fetchone()
+        nodes=[json.loads(row[0]) for row in db.execute("SELECT document FROM elasticache_resources WHERE kind='cluster'")]
+        tokens={node['Local']['NetworkToken'] for node in nodes}
+        assert len(nodes)==2 and len(tokens)==1
+    with sqlite3.connect(ec2db) as db:
+        owned=db.execute('SELECT owner FROM ec2_cache_networks WHERE released=0').fetchall()
+        assert owned==[(doc['ARN'],)]
+    error('DependencyViolation',ec2.delete_subnet,SubnetId=ids[0])
+    error('DependencyViolation',ec2.delete_security_group,GroupId=sg)
+    target.kill();target.wait(timeout=15)
+    error('InternalError',api.create_serverless_cache,**dict(request,ServerlessCacheName='offline'))
+    api.modify_serverless_cache(ServerlessCacheName='serverless',MajorEngineVersion='7',Description='updated offline',CacheUsageLimits={'DataStorage':{'Maximum':2,'Unit':'GB'}})
+    assert serverless_ready(api)['Endpoint']==writer
+    source.kill();source.wait(timeout=15);owner(services)
+    assert serverless_ready(api)['Endpoint']==writer
+    with connect(writer,ca) as conn:
+        assert command(conn,'GET','durable')==b'independent-serverless'
+        assert b'maxmemory:2147483648' in command(conn,'INFO','memory')
+    api.delete_serverless_cache(ServerlessCacheName='serverless')
+    until(lambda:not api.describe_serverless_caches()['ServerlessCaches'])
+    assert count(ec2db,'ec2_cache_networks','released=0')==1
+    assert count(database,'elasticache_networks')>=1
+    services('ec2');until(lambda:count(database,'elasticache_networks')==0)
+    assert count(ec2db,'ec2_cache_networks','released=0')==0
+    assert not api.describe_cache_clusters()['CacheClusters']
+    assert not api.describe_replication_groups()['ReplicationGroups']
+    assert not api.describe_cache_subnet_groups()['CacheSubnetGroups']
+    ec2.delete_security_group(GroupId=sg);ec2.delete_subnet(SubnetId=ids[0])
+
+
+def test_serverless_invalid_networks_and_dependency_outages_do_not_persist_resources(services,tmp_path):
+    if not os.environ.get('AWS_MOCK_CACHE_CRYPTFS'):pytest.skip('Set AWS_MOCK_CACHE_CRYPTFS')
+    _,endpoint,ec2db=services('ec2');ec2=client(endpoint,'ec2')
+    _,api,database=owner(services);_,ids,sg=network(ec2);_,other,other_sg=network(ec2,'10.94')
+    request=dict(ServerlessCacheName='serverless',Engine='redis',SubnetIds=ids[:2],SecurityGroupIds=[sg])
+    for version in ['7.0','not-a-version','999']:
+        error('InvalidParameterValue',api.create_serverless_cache,**dict(request,MajorEngineVersion=version))
+    for changes,code in [({'SubnetIds':[ids[0],ids[0]]},'InvalidParameterValue'),({'SubnetIds':[ids[0],other[0]]},'InvalidSubnet'),({'SubnetIds':['subnet-missing']},'InvalidParameterValue'),({'SecurityGroupIds':[other_sg]},'InvalidParameterValue'),({'SecurityGroupIds':[sg,sg]},'InvalidParameterValue'),({'SecurityGroupIds':['sg-missing']},'InvalidParameterValue')]:
+        error(code,api.create_serverless_cache,**{**request,**changes})
+    for scoped in [client(api.meta.endpoint_url,'elasticache',region='eu-west-1'),client(api.meta.endpoint_url,'elasticache',account='111111111111')]:
+        error('InvalidParameterValue',scoped.create_serverless_cache,**request)
+    publish(tmp_path,{'elasticache':api.meta.endpoint_url})
+    error('ServiceDisabled',api.create_serverless_cache,**request)
+    publish(tmp_path,services.endpoints)
+    until(lambda:count(database,'elasticache_networks')==0)
+    assert count(database,'elasticache_resources',"kind IN ('serverlesscache','replicationgroup','cluster','subnetgroup')")==0
+    assert count(ec2db,'ec2_cache_networks','released=0')==0
+    # A cache with no requested network resources does not invent an EC2 dependency.
+    publish(tmp_path,{'elasticache':api.meta.endpoint_url})
+    api.create_serverless_cache(ServerlessCacheName='unbound',Engine='redis')
+    assert count(database,'elasticache_networks')==0
+    api.delete_serverless_cache(ServerlessCacheName='unbound')
+
+
+def test_serverless_local_upgrade_and_remote_module_changes_preserve_ownership(services,emulator,tmp_path):
+    from test_elasticache_serverless import ready as serverless_ready
+    from test_elasticache_tls import connect, command
+    if not os.environ.get('AWS_MOCK_CACHE_CRYPTFS'):pytest.skip('Set AWS_MOCK_CACHE_CRYPTFS')
+    baseline=os.environ.get('AWS_MOCK_CACHE_BASELINE_BINARY')
+    combined=os.environ.get('AWS_MOCK_CACHE_EC2_BINARY')
+    if not baseline or not combined:pytest.skip('Set baseline and combined cache/EC2 binaries')
+    old,endpoint,database=emulator('--redis-server',str(runtime()),executable=baseline)
+    api=client(endpoint,'elasticache');local_ec2=client(endpoint,'ec2');_,local_ids,local_sg=network(local_ec2)
+    api.create_serverless_cache(ServerlessCacheName='legacy',Engine='redis',SubnetIds=local_ids[:2],SecurityGroupIds=[local_sg])
+    legacy=serverless_ready(api,'legacy');ca=database.with_suffix('.elasticache')/'tls'/'ca.crt'
+    with connect(legacy['Endpoint'],ca) as conn:assert command(conn,'SET','saved','legacy')==b'+OK'
+    _,remote_endpoint,remote_db=services('ec2');remote_ec2=client(remote_endpoint,'ec2');_,remote_ids,remote_sg=network(remote_ec2,'10.94')
+    old.terminate();old.wait(timeout=15)
+    native,_,_=emulator('--redis-server',str(runtime()),'--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_ELASTICACHE_BINARY'])
+    assert serverless_ready(api,'legacy')['Endpoint']==legacy['Endpoint']
+    with connect(legacy['Endpoint'],ca) as conn:assert command(conn,'GET','saved')==b'legacy'
+    # Retained local EC2 tables stay authoritative; discovery must not redirect new caches.
+    error('InvalidParameterValue',api.create_serverless_cache,ServerlessCacheName='wrong-owner',Engine='redis',SubnetIds=remote_ids[:2],SecurityGroupIds=[remote_sg])
+    assert count(database,'elasticache_networks')==0
+    assert count(remote_db,'ec2_cache_networks')==0
+    native.terminate();native.wait(timeout=15)
+    emulator(executable=combined)
+    error('DependencyViolation',client(endpoint,'ec2').delete_security_group,GroupId=local_sg)
+    api.delete_serverless_cache(ServerlessCacheName='legacy')
+    client(endpoint,'ec2').delete_security_group(GroupId=local_sg)
+
+
+def test_serverless_remote_binding_survives_local_ec2_catalog_added(services,emulator,tmp_path):
+    from test_elasticache_serverless import ready as serverless_ready
+    from test_elasticache_tls import connect, command
+    combined=os.environ.get('AWS_MOCK_CACHE_EC2_BINARY')
+    if not combined or not os.environ.get('AWS_MOCK_CACHE_CRYPTFS'):pytest.skip('Set combined cache/EC2 and cryptfs binaries')
+    _,endpoint,ec2db=services('ec2');ec2=client(endpoint,'ec2');_,ids,sg=network(ec2)
+    source,endpoint,database=emulator('--redis-server',str(runtime()),'--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_ELASTICACHE_BINARY'])
+    api=client(endpoint,'elasticache')
+    api.create_serverless_cache(ServerlessCacheName='remote',Engine='redis',SubnetIds=ids[:2],SecurityGroupIds=[sg])
+    original=serverless_ready(api,'remote');ca=database.with_suffix('.elasticache')/'tls'/'ca.crt'
+    with connect(original['Endpoint'],ca) as conn:assert command(conn,'SET','saved','remote')==b'+OK'
+    source.kill();source.wait(timeout=15)
+    omitted,_,_=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_EC2_BINARY'])
+    assert count(database,'elasticache_resources',"kind='serverlesscache'")==1
+    omitted.terminate();omitted.wait(timeout=15)
+    emulator('--redis-server',str(runtime()),'--service-endpoints',str(tmp_path/'endpoints.json'),executable=combined)
+    assert serverless_ready(api,'remote')['Endpoint']==original['Endpoint']
+    with connect(original['Endpoint'],ca) as conn:assert command(conn,'GET','saved')==b'remote'
+    with sqlite3.connect(ec2db) as db:
+        columns=[r[1] for r in db.execute('PRAGMA table_info(ec2_resources)')]
+        row=db.execute('SELECT * FROM ec2_resources WHERE id=?',[sg]).fetchone()
+    with sqlite3.connect(database) as db:db.execute(f"INSERT INTO ec2_resources({','.join(columns)}) VALUES({','.join('?' for _ in columns)})",row)
+    client(endpoint,'ec2').delete_security_group(GroupId=sg)
+    error('DependencyViolation',ec2.delete_security_group,GroupId=sg)
+    assert count(ec2db,'ec2_cache_networks','released=0')==1
+    api.delete_serverless_cache(ServerlessCacheName='remote')
+    until(lambda:count(database,'elasticache_networks')==0)
+    ec2.delete_security_group(GroupId=sg)

@@ -29,7 +29,7 @@ pub(crate) async fn handle(
     );
     let resource = owner.strip_prefix(&prefix).and_then(|v| v.split_once(':'));
     if resource.is_none_or(|(kind, name)| {
-        !matches!(kind, "cluster" | "replicationgroup")
+        !matches!(kind, "cluster" | "replicationgroup" | "serverlesscache")
             || name.is_empty()
             || name.len() > 50
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')

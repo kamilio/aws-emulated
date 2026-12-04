@@ -72,7 +72,11 @@ pub(super) async fn prepare(
     input: &Value,
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Option<Prepared>, Error> {
-    let creation = matches!(action, "CreateCacheCluster" | "CreateReplicationGroup");
+    let serverless = action == "CreateServerlessCache";
+    let creation = serverless || matches!(action, "CreateCacheCluster" | "CreateReplicationGroup");
+    if serverless && members(input, "SubnetIds")?.is_empty() {
+        return Ok(None);
+    }
     if !creation && !matches!(action, "CreateCacheSubnetGroup" | "ModifyCacheSubnetGroup") {
         return Ok(None);
     }
@@ -81,7 +85,7 @@ pub(super) async fn prepare(
     }
     let group = {
         let db = store.lock()?;
-        let group = if action == "ModifyCacheSubnetGroup" || creation {
+        let group = if action == "ModifyCacheSubnetGroup" || creation && !serverless {
             match text(input, "CacheSubnetGroupName") {
                 Some(name) => Some(load(&db, ctx, "subnetgroup", &name.to_lowercase())?),
                 None => return Ok(None),
@@ -105,7 +109,7 @@ pub(super) async fn prepare(
     };
     let services = services
         .ok_or_else(|| Error::new("ServiceDisabled", "The subnet group requires EC2 discovery"))?;
-    let ids: Vec<String> = if creation {
+    let ids: Vec<String> = if creation && !serverless {
         group.as_ref().expect("group")["Subnets"]
             .as_array()
             .ok_or_else(|| invalid("Invalid subnet group"))?
@@ -129,10 +133,10 @@ pub(super) async fn prepare(
             .into_values()
             .map(|v| Ok(required(&v, "Value")?.to_owned()))
             .collect::<Result<_, Error>>()?;
-        let (kind, key) = if action == "CreateCacheCluster" {
-            ("cluster", "CacheClusterId")
-        } else {
-            ("replicationgroup", "ReplicationGroupId")
+        let (kind, key) = match action {
+            "CreateCacheCluster" => ("cluster", "CacheClusterId"),
+            "CreateServerlessCache" => ("serverlesscache", "ServerlessCacheName"),
+            _ => ("replicationgroup", "ReplicationGroupId"),
         };
         let owner = arn(ctx, kind, &name(input, key)?);
         let token = uuid::Uuid::new_v4().to_string();

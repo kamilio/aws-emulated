@@ -1,6 +1,32 @@
 //! Serverless API resources backed by a private native cluster and replica.
 use super::{runtime::*, *};
 
+async fn engine<'a>(
+    caches: &'a Caches,
+    input: &Value,
+    engine: &str,
+) -> Result<&'a super::engine::Runtime, Error> {
+    let Some(major) = text(input, "MajorEngineVersion") else {
+        return caches.engine(&json!({"Engine":engine})).await;
+    };
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid("MajorEngineVersion must be a major version number"));
+    }
+    caches
+        .catalog()
+        .await?
+        .iter()
+        .rev()
+        .find(|runtime| {
+            runtime.engine == engine && runtime.version.split('.').next() == Some(major)
+        })
+        .ok_or_else(|| {
+            invalid(format!(
+                "No installed native {engine} runtime matches major version {major}"
+            ))
+        })
+}
+
 fn limits(input: &Value, previous: &Value) -> Result<Value, Error> {
     let mut result = previous.clone();
     for kind in ["DataStorage", "ECPUPerSecond"] {
@@ -104,6 +130,7 @@ pub(super) async fn dispatch(
     ctx: &Context,
     action: &str,
     input: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     let mut live = caches.children.lock().await;
     caches.refresh(store, &mut live).await?;
@@ -141,16 +168,16 @@ pub(super) async fn dispatch(
         return Err(invalid("ServerlessCacheName must not exceed 40 characters"));
     }
     if action == "CreateServerlessCache" {
-        let mut selection = json!({"Engine":required(input,"Engine")?});
-        if let Some(version) = text(input, "MajorEngineVersion") {
-            selection["EngineVersion"] = json!(version);
-        }
-        let engine = caches.engine(&selection).await?;
+        let engine = engine(caches, input, required(input, "Engine")?).await?;
         let usage = limits(input, &json!({}))?;
         let subnets = strings(input, "SubnetIds")?;
         let groups = strings(input, "SecurityGroupIds")?;
         // Serverless always encrypts data on disk, just as it always requires TLS.
         caches.encrypted.ensure(caches).await?;
+        #[cfg(feature = "discovery")]
+        let prepared = network::prepare(store, ctx, action, input, services).await?;
+        #[cfg(not(feature = "discovery"))]
+        let prepared: Option<network::Prepared> = None;
         let group_id = format!("sl-{}", uuid::Uuid::new_v4().simple());
         let mut base = json!({"ReplicationGroupId":group_id,"ReplicationGroupDescription":text(input,"Description").unwrap_or("Serverless cache"),"Engine":engine.engine,"EngineVersion":engine.version,"CacheNodeType":"cache.t3.micro","NumNodeGroups":"1","ReplicasPerNodeGroup":"1","AutomaticFailoverEnabled":"true","SnapshotRetentionLimit":"0","TransitEncryptionEnabled":"true","AtRestEncryptionEnabled":"true"});
         if let Some(users) = text(input, "UserGroupId") {
@@ -168,7 +195,7 @@ pub(super) async fn dispatch(
                     if !seen.insert(id) {
                         return Err(invalid("Duplicate subnet"));
                     }
-                    let subnet = network::resource(&tx, ctx, "subnet", id, None)?;
+                    let subnet = network::resource(&tx, ctx, "subnet", id, prepared.as_ref())?;
                     let current = required(&subnet, "vpcId")?.to_owned();
                     if vpc.as_ref().is_some_and(|v| v != &current) {
                         return Err(invalid("Subnets must share a VPC"));
@@ -181,14 +208,14 @@ pub(super) async fn dispatch(
                     ctx,
                     "subnetgroup",
                     &group_id,
-                    &json!({"CacheSubnetGroupName":group_id,"CacheSubnetGroupDescription":"Serverless cache","ARN":arn(ctx,"subnetgroup",&group_id),"VpcId":vpc,"Subnets":records,"Tags":{},"Local":{"Serverless":name,"NetworkSource":"local"}}),
+                    &json!({"CacheSubnetGroupName":group_id,"CacheSubnetGroupDescription":"Serverless cache","ARN":arn(ctx,"subnetgroup",&group_id),"VpcId":vpc,"Subnets":records,"Tags":{},"Local":{"Serverless":name,"NetworkSource":if prepared.is_some() {"ec2"} else {"local"}}}),
                 )?;
                 base["CacheSubnetGroupName"] = json!(group_id);
             }
             for (i, id) in groups.iter().enumerate() {
                 base[format!("SecurityGroupIds.SecurityGroupId.{}", i + 1)] = json!(id);
             }
-            let (mut group, mut nodes) = super::replication::create(&tx, ctx, &base, None)?;
+            let (mut group, mut nodes) = super::replication::create(&tx, ctx, &base, prepared.as_ref())?;
             super::rbac::create(&tx, ctx, &mut group, &mut nodes, &base)?;
             // Private identities protect the managed topology even without a custom user group.
             super::rbac::prepare_nodes(&mut group, &mut nodes);
@@ -244,12 +271,12 @@ pub(super) async fn dispatch(
     }
     let mut update = json!({"ApplyImmediately":"true"});
     if input.get("Engine").is_some() || input.get("MajorEngineVersion").is_some() {
-        let mut selection =
-            json!({"Engine":text(input,"Engine").unwrap_or(required(&group,"Engine")?)});
-        if let Some(version) = text(input, "MajorEngineVersion") {
-            selection["EngineVersion"] = json!(version);
-        }
-        let engine = caches.engine(&selection).await?;
+        let engine = engine(
+            caches,
+            input,
+            text(input, "Engine").unwrap_or(required(&group, "Engine")?),
+        )
+        .await?;
         update["Engine"] = json!(engine.engine);
         update["EngineVersion"] = json!(engine.version);
     }

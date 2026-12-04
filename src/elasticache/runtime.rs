@@ -816,7 +816,21 @@ pub async fn dispatch_discovered(
             | "ModifyServerlessCache"
             | "DeleteServerlessCache"
     ) {
-        return super::serverless::dispatch(store, caches, ctx, action, input).await;
+        let result = super::serverless::dispatch(
+            store,
+            caches,
+            ctx,
+            action,
+            input,
+            #[cfg(feature = "discovery")]
+            services,
+        )
+        .await;
+        #[cfg(feature = "discovery")]
+        if let Err(error) = caches.cleanup_networks(store, services).await {
+            tracing::warn!(%error,"ElastiCache network cleanup will retry");
+        }
+        return result;
     }
     // Backing nodes are private serverless implementation resources.
     for (key, kind) in [
