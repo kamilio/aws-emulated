@@ -77,11 +77,22 @@ output "endpoint" { value = data.aws_eks_cluster.app.endpoint }
 output "ca" { value = data.aws_eks_cluster.app.certificate_authority[0].data }
 output "arn" { value = aws_eks_cluster.app.arn }
 
-data "aws_eks_cluster_auth" "app" { name = "app" }
 provider "kubernetes" {
   host                   = aws_eks_cluster.app.endpoint
   cluster_ca_certificate = base64decode(aws_eks_cluster.app.certificate_authority[0].data)
-  token                  = data.aws_eks_cluster_auth.app.token
+  # Refresh credentials during slow VM boots and image pulls.
+  exec {
+    api_version = "client.authentication.k8s.io/v1beta1"
+    command     = "aws"
+    args        = ["eks", "get-token", "--cluster-name", "app", "--region", "us-east-1", "--output", "json"]
+    env = {
+      AWS_ACCESS_KEY_ID         = "000000000000"
+      AWS_SECRET_ACCESS_KEY     = "test"
+      AWS_SESSION_TOKEN         = ""
+      AWS_ENDPOINT_URL_STS      = lookup(var.service_endpoints, "sts", var.endpoint)
+      AWS_EC2_METADATA_DISABLED = "true"
+    }
+  }
 }
 resource "aws_iam_role" "workers" {
   name = "workers"
