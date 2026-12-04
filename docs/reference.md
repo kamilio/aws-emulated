@@ -84,7 +84,7 @@ Normal restarts preserve service URLs, existing SDK clients, queue URLs and SNS 
 
 State remains under `data/local-stack/s3/state.sqlite` and `data/local-stack/sqs/state.sqlite`. SIGINT/SIGTERM withdraws discovery, asks all owned children to stop, waits up to 15 seconds, then terminates any remaining children. A failed child stops the stack and returns an error. Linux also asks children to terminate if the launcher dies abruptly. A second launcher cannot own the same directory. Abrupt termination can leave stale announcement files; the next owner replaces them. Readiness describes the API servers, not the health of every provisioned workload.
 
-Each `--service` name must match the sole service reported by that executable's `/health` response. This prevents accidentally starting a full emulator for each requested service. Services with forced Cargo dependencies (currently EKS) still need dependency separation before they can use this launcher individually. Native runtime paths can be supplied through the existing `AWS_MOCK_*` environment variables.
+Each `--service` name must match the sole service reported by that executable's `/health` response. This prevents accidentally starting a full emulator for each requested service. EKS can also be built independently with `cli,eks`; its workload backend still requires Docker, while EC2, Auto Scaling, IAM and Logs can have separate discovered owners. Native runtime paths can be supplied through the existing `AWS_MOCK_*` environment variables.
 
 **S3 queue and topic notifications work across independent S3, SNS and SQS processes.** The launcher passes its discovery file to each child automatically. S3 validates destinations through the discovered SQS or SNS API, sends the ordinary test event, and delivers saved object notifications using AWS JSON or Query calls. Filters, account/region scope, and normal Terraform notification resources work across separate databases. Network requests release the source database lock; concurrent bucket changes remain intact. Failed deliveries remain queued and retry with bounded exponential backoff. A successful send followed by a lost source acknowledgement can produce a duplicate, matching S3's at-least-once notification contract.
 
@@ -1869,6 +1869,17 @@ This work source-reviewed Floci's [subscription delivery service](https://github
 Account-level/cross-account destinations, transformed logs, system-field emission/selection, delivery metrics, health probes and destination authorization remain unsupported. `tests/test_logs_subscriptions.py` checks payloads, filtering, quota, pagination, scope, rollback, retry expiry, destination updates and module removal. Set `AWS_MOCK_LOGS_BINARY` for a selected service build and `AWS_MOCK_LOGS_WITHOUT_KINESIS` / `AWS_MOCK_LOGS_WITHOUT_LOGS` for removal checks. Native tests cover Lambda aliases/shared log groups and Kafka broker output through Kinesis and Firehose to S3. The `logs-subscriptions` Terraform fixture covers Kinesis and Firehose forwarding, filter import/update, restart, unchanged plans and destruction. Both destination lifecycles passed on AWS providers 5.100.0, 6.70.0 and 6.74.0; provider 6.74.0 also passed with only `cli,logs,kinesis,firehose,s3,iam,sts`. The native Lambda subscription test passed in both the full build and `cli,logs,lambda`.
 
 ## Lambda
+
+The Docker-free image backend is under development. `guest` supplies a static Rust PID 1 for a small QEMU VM, with a read-only image filesystem, an ext4 temporary disk, an unprivileged workload user, memory-cgroup limits and orphan reaping. It runs without Docker, KVM or privileged host mounts. **This foundation is not yet connected to Lambda; image invocations still use Docker.** The current platform is Linux x86_64.
+
+Install the experimental kernel/init with `scripts/install-lambda-vm.sh`. The script checksums the pinned Alpine Linux kernel package and builds the guest using Rust's musl target. QEMU must already be installed. Real boot checks use the installed runtime, `cpio`, `mke2fs` and the musl toolchain:
+
+```sh
+AWS_MOCK_QEMU="$PWD/.tools/qemu/run" \
+  cargo test --locked -p aws-emulated-guest --test boot -- --ignored --test-threads=1
+```
+
+These tests execute a static Rust image program and verify mapped ownership/permissions, symbolic/hard links, read-only root, nonroot/setuid behavior, host callbacks, disk writes larger than the function memory allowance, cgroup OOM termination, orphan reaping and startup/exit errors. Their workspaces are removed after completion. They do not yet verify Lambda Runtime API invocation or OCI layer extraction.
 
 Function and layer ZIP uploads accept archives from streaming writers, including Java's `ZipOutputStream`. Their central-directory entry sizes are used when checking the combined deployment size; upload-time decompression, checksum, path and 250 MiB checks remain enforced. Native tests execute a function with a streamed layer, restart and update it, and reject corrupted or oversized entries.
 

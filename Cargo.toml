@@ -6,6 +6,7 @@ license = "MIT"
 description = "Persistent local AWS services in Rust"
 
 [workspace]
+members = ["guest"]
 
 [[bin]]
 name = "aws-mock"
