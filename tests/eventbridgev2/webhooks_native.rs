@@ -427,3 +427,55 @@ async fn native_webhook_owners_recover_supplied_credentials_and_survive_module_a
         404
     );
 }
+
+#[cfg(feature="sqs")]
+#[tokio::test]
+async fn native_webhook_ingestion_keeps_durable_delivery_and_original_owners() {
+    use super::super::subscriber_tests::sqs;
+    let names=["AWS_MOCK_EVENTSV2_BINARY","AWS_MOCK_SECRETSMANAGER_BINARY","AWS_MOCK_KMS_BINARY","AWS_MOCK_SQS_BINARY","AWS_MOCK_WEBHOOK_COMBINED_BINARY"];
+    let binaries:Option<Vec<_>>=names.into_iter().map(|name|std::env::var(name).ok()).collect();let Some(binaries)=binaries else{eprintln!("Set {names:?} for native webhook ingestion");return;};
+    let dir=Directory::new();let discovery=dir.0.join("endpoints.json");publish(&discovery,&json!({}));
+    let mut kms=launch(&dir.0.join("kms"),&binaries[2],&discovery,"kms").await;
+    let mut secrets=launch(&dir.0.join("secrets"),&binaries[1],&discovery,"secretsmanager").await;
+    let mut queue=launch(&dir.0.join("sqs"),&binaries[3],&discovery,"sqs").await;
+    let mut v2=launch(&dir.0.join("events"),&binaries[0],&discovery,"eventsv2").await;
+    let owners=json!({"kms":kms.endpoint,"secretsmanager":secrets.endpoint,"sqs":queue.endpoint,"eventsv2":v2.endpoint});publish(&discovery,&owners);
+    let bus=ok(&v2.endpoint,"CreateEventBus",json!({"Name":"native-http"})).await["EventBusArn"].clone();
+    let queue_url=sqs(&queue.endpoint,"CreateQueue",json!({"QueueName":"webhooks"})).await["QueueUrl"].clone();
+    let arn=sqs(&queue.endpoint,"GetQueueAttributes",json!({"QueueUrl":queue_url,"AttributeNames":["QueueArn"]})).await["Attributes"]["QueueArn"].clone();
+    ok(&v2.endpoint,"CreateSubscriber",json!({"EventBusArn":bus,"Name":"raw","InvokeConfiguration":{"TargetArn":arn,"RoleArn":"arn:aws:iam::111111111111:role/events"}})).await;
+    let created=ok(&v2.endpoint,"CreateEventSource",create(&bus,"native-http")).await;
+    let url=reqwest::Url::parse(created["EventSourceDetails"]["WebhookDetails"]["WebhookUrl"].as_str().unwrap()).unwrap();
+    let post=|endpoint:&str,body:&str|reqwest::Client::new().post(format!("{endpoint}{}",url.path())).header("host",url.host_str().unwrap()).header("X-Token","supplied-credential").body(body.to_owned());
+    assert_eq!(post(&v2.endpoint,"\"first\"").send().await.unwrap().status(),200);
+    let message=sqs(&queue.endpoint,"ReceiveMessage",json!({"QueueUrl":queue_url})).await;
+    assert_eq!(message["Messages"][0]["Body"],"\"first\"");sqs(&queue.endpoint,"DeleteMessage",json!({"QueueUrl":queue_url,"ReceiptHandle":message["Messages"][0]["ReceiptHandle"]})).await;
+    let database=rusqlite::Connection::open(dir.0.join("events/state.sqlite")).unwrap();
+    queue.stop();let body=" {\"pending\":true} \n";assert_eq!(post(&v2.endpoint,body).send().await.unwrap().status(),200);
+    assert_eq!(database.query_row("SELECT count(*) FROM eventbridgev2_deliveries",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert!(!database.query_row("SELECT document FROM eventbridgev2_deliveries",[],|r|r.get::<_,String>(0)).unwrap().contains("supplied-credential"));
+    v2.stop();v2=launch(&dir.0.join("events"),&binaries[0],&discovery,"eventsv2").await;assert_eq!(v2.endpoint,owners["eventsv2"]);
+    assert_eq!(post(&v2.endpoint,body).send().await.unwrap().status(),200);
+    assert_eq!(database.query_row("SELECT count(*) FROM eventbridgev2_deliveries",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    secrets.stop();assert_eq!(post(&v2.endpoint,"{}").send().await.unwrap().status(),403);
+    secrets=launch(&dir.0.join("secrets"),&binaries[1],&discovery,"secretsmanager").await;
+    kms.stop();assert_eq!(post(&v2.endpoint,"{}").send().await.unwrap().status(),403);
+    kms=launch(&dir.0.join("kms"),&binaries[2],&discovery,"kms").await;
+    v2.stop();v2=launch(&dir.0.join("events"),&binaries[4],&discovery,"eventsv2").await;
+    assert_eq!(post(&v2.endpoint,"{}").send().await.unwrap().status(),200);
+    assert_eq!(database.query_row("SELECT count(*) FROM secrets",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(database.query_row("SELECT count(*) FROM eventbridgev2_deliveries",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    queue=launch(&dir.0.join("sqs"),&binaries[3],&discovery,"sqs").await;
+    for _ in 0..200 {
+        if database.query_row("SELECT count(*) FROM eventbridgev2_deliveries",[],|r|r.get::<_,i64>(0)).unwrap()==0 {break;}
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(database.query_row("SELECT count(*) FROM eventbridgev2_deliveries",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    let messages=sqs(&queue.endpoint,"ReceiveMessage",json!({"QueueUrl":queue_url,"MaxNumberOfMessages":10})).await;
+    assert_eq!(messages["Messages"].as_array().unwrap().iter().map(|v|v["Body"].as_str().unwrap()).collect::<Vec<_>>(),vec![body,"{}"]);
+    ok(&v2.endpoint,"DeleteEventSource",json!({"EventSourceArn":created["EventSourceArn"]})).await;
+    assert_eq!(post(&v2.endpoint,"{}").send().await.unwrap().status(),403);
+    assert_eq!(database.query_row("SELECT count(*) FROM eventbridgev2_seen_webhooks",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert!(secret(&secrets.endpoint,"DescribeSecret",json!({"SecretId":created["EventSourceDetails"]["WebhookDetails"]["SecretArn"]})).await["DeletedDate"].as_f64().is_some());
+    assert!(kms.child.try_wait().unwrap().is_none());
+}

@@ -656,6 +656,7 @@ pub fn accept_service_event(db: &Connection, ctx: &Context, input: &Value) -> Re
         bus,
         id,
         &[json!({"Data":event,"Metadata":{},"SystemMetadata":system})],
+        None,
     )?;
     Ok(json!({}))
 }

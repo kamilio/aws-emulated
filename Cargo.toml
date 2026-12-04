@@ -31,7 +31,7 @@ cloudfront = ["dep:flate2", "dep:rsa", "dep:p256", "dep:sha2", "sha1/oid", "sha2
 pipes = ["discovery", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:regex", "dep:bigdecimal", "dep:ipnet", "dep:futures-util", "serde_json/arbitrary_precision"]
 appconfigdata = ["discovery", "dep:base64"]
 appconfig = ["serde_json/arbitrary_precision", "dep:base64", "dep:chrono", "dep:percent-encoding"]
-eventbridgev2 = ["discovery", "dep:rand", "dep:ciborium", "dep:base64", "dep:regex", "dep:bigdecimal", "dep:sha2", "dep:ipnet", "dep:futures-util", "serde_json/arbitrary_precision"]
+eventbridgev2 = ["discovery", "axum/http2", "reqwest/http2", "dep:serde", "serde_json/raw_value", "dep:subtle", "dep:hmac", "dep:sha1", "dep:rand", "dep:ciborium", "dep:base64", "dep:regex", "dep:bigdecimal", "dep:sha2", "dep:ipnet", "dep:futures-util", "serde_json/arbitrary_precision"]
 aps = ["discovery", "dep:base64", "dep:percent-encoding", "dep:chrono", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision"]
 rum = ["dep:base64", "dep:percent-encoding", "dep:chrono", "dep:regex"]
 oam = ["dep:base64", "dep:percent-encoding"]
@@ -146,6 +146,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 roxmltree = { version = "0.21", optional = true }
 crc = { version = "3", optional = true }
+subtle = { version = "2.6", optional = true }
 sha1 = { version = "0.10", optional = true }
 aes-kw = { version = "0.2", features = ["alloc"], optional = true }
 aes-gcm = { version = "0.10", optional = true }

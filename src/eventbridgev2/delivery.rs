@@ -17,9 +17,10 @@ fn parameter(params: &Value, key: &str, event: &Value) -> Result<Option<String>,
         .map(|v| filters::resolve(v, event))
         .transpose()
 }
-fn queue_input(subscriber: &Value, event: &Value) -> Result<Value, Error> {
+fn queue_input(subscriber: &Value, event: &Value, raw: Option<&str>) -> Result<Value, Error> {
     let value = body(subscriber, event);
-    let mut input = json!({"MessageBody":value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string())});
+    let raw = raw.filter(|_| subscriber["Transformer"]["Type"] != "WITH_METADATA");
+    let mut input = json!({"MessageBody":raw.map(str::to_owned).unwrap_or_else(||value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string()))});
     let params = &subscriber["InvokeConfiguration"]["SqsParameters"];
     for key in ["MessageGroupId", "MessageDeduplicationId"] {
         if let Some(v) = parameter(params, key, event)? {
@@ -57,8 +58,13 @@ fn enqueue(
     subscriber: &Value,
     owner: &str,
     kind: &str,
-    input: Value,
+    mut input: Value,
 ) -> Result<(), Error> {
+    if kind == "lambda" {
+        // Persist invocation bytes without reparsing arbitrary user JSON as our
+        // internal document (notably serde_json's private number marker).
+        input["Payload"] = Value::String(input["Payload"].to_string());
+    }
     let document = json!({"subscriber":subscriber,"owner":owner,"input":input});
     db.execute("INSERT INTO eventbridgev2_deliveries(account,region,bus,subscriber,kind,publish,document) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,subscriber["EventBusArn"].as_str(),subscriber["SubscriberArn"].as_str(),kind,request,document.to_string()])?;
     Ok(())
@@ -139,7 +145,7 @@ fn accept(
             json!({"EventId":id,"SequenceNumber":sequence.to_string(),"SuccessCode":"PUBLISHED"}),
         );
     }
-    let queues = enqueue_events(&tx,ctx,bus,&request,&events)?;
+    let queues = enqueue_events(&tx,ctx,bus,&request,&events,None)?;
     tx.execute("INSERT INTO eventbridgev2_sequences(bus,sequence) VALUES(?1,?2) ON CONFLICT(bus) DO UPDATE SET sequence=excluded.sequence",params![bus,sequence])?;
     let through = tx.query_row(
         "SELECT coalesce(max(id),0) FROM eventbridgev2_deliveries",
@@ -149,7 +155,7 @@ fn accept(
     tx.commit()?;
     Ok((output, request, queues, through))
 }
-pub(super) fn enqueue_events(tx:&Connection,ctx:&Context,bus:&str,request:&str,events:&[Value])->Result<Vec<String>,Error> {
+pub(super) fn enqueue_events(tx:&Connection,ctx:&Context,bus:&str,request:&str,events:&[Value],raw:Option<&str>)->Result<Vec<String>,Error> {
     let mut subscribers = Vec::new();
     {
         let mut statement=tx.prepare("SELECT document,owner FROM eventbridgev2_subscribers WHERE bus=?1 AND json_extract(document,'$.State')='RUNNING' AND coalesce(json_extract(document,'$.Revoked'),0)=0 ORDER BY name,arn")?;
@@ -178,7 +184,7 @@ pub(super) fn enqueue_events(tx:&Connection,ctx:&Context,bus:&str,request:&str,e
                 continue;
             }
             if !lambda {
-                match queue_input(&subscriber, event) {
+                match queue_input(&subscriber, event, raw) {
                     Ok(input) => enqueue(&tx, ctx, &request, &subscriber, &owner, "sqs", input)?,
                     Err(e) => {
                         tracing::warn!(subscriber=%subscriber["SubscriberArn"],error=%e,"EventBridge V2 target expression failed")
@@ -230,7 +236,11 @@ pub(super) async fn publish(
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
     let (output, request, queues, through) = accept(store, ctx, input)?;
-    // Admission is durable. Queue sends normally finish before PutEvents returns;
+    deliver_queues(store,ctx,services,queues,through,&request).await;
+    Ok(output)
+}
+pub(super) async fn deliver_queues(store:&Store,ctx:&Context,services:Option<&Discovery>,queues:Vec<String>,through:i64,request:&str) {
+    // Admission is durable. Queue sends normally finish before the publisher returns;
     // an unavailable destination keeps its immutable work for the background worker.
     let results = stream::iter(queues)
         .map(|subscriber| async move {
@@ -250,7 +260,6 @@ pub(super) async fn publish(
             tracing::warn!(publish=%request,error=%e,"EventBridge V2 accepted delivery will retry");
         }
     }
-    Ok(output)
 }
 struct Claim<'a> {
     store: &'a Store,
@@ -442,7 +451,9 @@ async fn send(
             .header("content-type", "application/json")
             .header("x-amz-invocation-type", invocation)
             .timeout(Duration::from_secs(910))
-            .body(document["input"]["Payload"].to_string())
+            .body(document["input"]["Payload"].as_str().map(str::to_owned)
+                // Older saved batches contain the array directly.
+                .unwrap_or_else(|| document["input"]["Payload"].to_string()))
             .send()
             .await
             .map_err(network)?;

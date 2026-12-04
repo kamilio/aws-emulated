@@ -6,23 +6,28 @@ fn create(bus: &Value, name: &str) -> Value {
     json!({"Name":name,"ClientToken":format!("token-{name}"),"EventBusArn":bus,"Configuration":configuration(),"Tags":{"team":"local"}})
 }
 #[cfg(all(feature = "secretsmanager", feature = "kms"))]
-async fn shared(database: &Path) -> (String, JoinHandle<()>, std::sync::Arc<aws_mock::Store>) {
+async fn shared(database: &Path, services: Option<Discovery>) -> (String, JoinHandle<()>, std::sync::Arc<aws_mock::Store>) {
     let store = std::sync::Arc::new(aws_mock::Store::open(database).unwrap());
     let target = store.clone();
+    let api_services = services.clone();
     let router = axum::Router::new().fallback(
         move |method: axum::http::Method,
               uri: axum::http::Uri,
               headers: axum::http::HeaderMap,
               body: axum::body::Bytes| {
             let target = target.clone();
+            let services = api_services.clone();
             async move {
                 aws_mock::eventbridgev2::wire::http(
-                    &target, "", None, &method, &uri, &headers, &body,
+                    &target, "", services.as_ref(), &method, &uri, &headers, &body,
                 )
                 .await
             }
         },
     );
+    let router=router.layer(axum::middleware::from_fn_with_state((store.clone(),services), |axum::extract::State((store,services)):axum::extract::State<(std::sync::Arc<aws_mock::Store>,Option<Discovery>)>,request:axum::extract::Request,next:axum::middleware::Next| async move {
+        if aws_mock::eventbridgev2::webhook_host_id(request.uri(),request.headers()).is_some() {aws_mock::eventbridgev2::webhook_http(&store,"",services.as_ref(),request).await} else {next.run(request).await}
+    }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     (
@@ -75,7 +80,7 @@ async fn webhook_validation_rejects_credentials_headers_and_auth_changes_before_
 async fn webhook_lifecycle_redacts_credentials_replays_and_preserves_identity() {
     let dir = Directory::new();
     let db = dir.0.join("state.sqlite");
-    let (endpoint, server, store) = shared(&db).await;
+    let (endpoint, server, store) = shared(&db,None).await;
     let bus = ok(&endpoint, "CreateEventBus", json!({"Name":"hooks"})).await["EventBusArn"].clone();
     let input = create(&bus, "hook");
     let created = ok(&endpoint, "CreateEventSource", input.clone()).await;
@@ -183,7 +188,7 @@ async fn webhook_lifecycle_redacts_credentials_replays_and_preserves_identity() 
     server.abort();
     let _ = server.await;
     drop(store);
-    let (endpoint, server, store) = shared(&db).await;
+    let (endpoint, server, store) = shared(&db,None).await;
     assert_eq!(
         ok(
             &endpoint,
@@ -222,7 +227,7 @@ async fn webhook_lifecycle_redacts_credentials_replays_and_preserves_identity() 
 async fn webhook_key_updates_and_rejected_configurations_preserve_the_secret() {
     let dir = Directory::new();
     let db = dir.0.join("state.sqlite");
-    let (endpoint, server, store) = shared(&db).await;
+    let (endpoint, server, store) = shared(&db,None).await;
     let bus = ok(&endpoint, "CreateEventBus", json!({"Name":"keys"})).await["EventBusArn"].clone();
     let created = ok(&endpoint, "CreateEventSource", create(&bus, "keyed")).await;
     let arn = &created["EventSourceArn"];
@@ -312,7 +317,7 @@ async fn webhook_key_updates_and_rejected_configurations_preserve_the_secret() {
 async fn webhook_rotation_replays_expires_and_recovers_after_a_lost_source_commit() {
     let dir = Directory::new();
     let db = dir.0.join("state.sqlite");
-    let (endpoint, server, store) = shared(&db).await;
+    let (endpoint, server, store) = shared(&db,None).await;
     let bus =
         ok(&endpoint, "CreateEventBus", json!({"Name":"rotate"})).await["EventBusArn"].clone();
     let mut input = create(&bus, "rotate");
@@ -430,3 +435,7 @@ async fn webhook_rotation_replays_expires_and_recovers_after_a_lost_source_commi
 
 #[path = "webhooks_native.rs"]
 mod native;
+
+#[cfg(all(feature="secretsmanager",feature="kms"))]
+#[path = "webhook_ingestion.rs"]
+mod ingestion;

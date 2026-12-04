@@ -1397,6 +1397,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (app.store.clone(), app.services.clone()),
         aws_mock::cloudfront::middleware_discovered,
     ));
+    #[cfg(feature = "eventbridgev2")]
+    let router = router.layer(axum::middleware::from_fn_with_state(app.clone(), eventbridgev2_webhook));
     endpoints::write(&address_path, &serde_json::json!(address))?;
     if let Some(publication) = &publication {
         let services = service_names()
@@ -1791,6 +1793,13 @@ async fn ecr_registry(
     } else {
         next.run(request).await
     }
+}
+
+#[cfg(feature = "eventbridgev2")]
+async fn eventbridgev2_webhook(State(app):State<Arc<App>>, request:axum::extract::Request, next:axum::middleware::Next)->Response {
+    if aws_mock::eventbridgev2::webhook_host_id(request.uri(),request.headers()).is_some() {
+        aws_mock::eventbridgev2::webhook_http(&app.store,&app.eventbridgev2_endpoint,app.services.as_ref(),request).await
+    } else { next.run(request).await }
 }
 
 async fn dispatch(

@@ -5,6 +5,7 @@ mod filters;
 mod delivery;
 pub mod sources;
 mod webhooks;
+pub use webhooks::ingest::{host_id as webhook_host_id, http as webhook_http};
 pub use sources::accept_service_event;
 pub use delivery::worker;
 use crate::{Context, Error, Store, discovery::Discovery};
@@ -37,6 +38,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
         arn TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS eventbridgev2_rotations(arn TEXT NOT NULL,token TEXT NOT NULL,request TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(arn,token));
         CREATE TABLE IF NOT EXISTS eventbridgev2_webhooks(arn TEXT PRIMARY KEY,token TEXT NOT NULL,host TEXT NOT NULL UNIQUE,path TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS eventbridgev2_seen_webhooks(arn TEXT NOT NULL REFERENCES eventbridgev2_webhooks(arn) ON DELETE CASCADE,hash TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(arn,hash));
         CREATE TABLE IF NOT EXISTS eventbridgev2_seen_service_events(bus TEXT NOT NULL,id TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(bus,id));")?;
     Ok(())
 }

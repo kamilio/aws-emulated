@@ -66,7 +66,7 @@ pub async fn http(
             .await?;
         let input = crate::rpc_cbor::decode(body)?;
         if ctx.endpoint.is_empty() && action == "CreateEventSource" && input["Configuration"].get("WebhookEventsConfiguration").is_some() {
-            if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()) {
+            if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()).or_else(||uri.authority().map(|v|v.as_str())) {
                 ctx.endpoint = format!("http://{host}");
             }
         }
@@ -121,6 +121,11 @@ pub fn router(
                 .await
             },
         )
+        .layer(axum::middleware::from_fn_with_state(state.clone(), |State(state):State<Arc<HttpState>>,request:axum::extract::Request,next:axum::middleware::Next| async move {
+            if super::webhook_host_id(request.uri(),request.headers()).is_some() {
+                super::webhook_http(&state.store,"",state.services.as_ref(),request).await
+            } else {next.run(request).await}
+        }))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .with_state(state))
