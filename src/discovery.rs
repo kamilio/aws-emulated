@@ -110,6 +110,7 @@ impl Discovery {
                 "ses" => &["SES", "SESV2"],
                 "aps" => &["AMP"],
                 "efs" => &["EFS"],
+                "servicequotas" => &["SERVICE_QUOTAS"],
                 "rum" => &["RUM"],
                 "oam" => &["OAM"],
                 "xray" => &["XRAY"],

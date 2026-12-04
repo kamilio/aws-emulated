@@ -63,6 +63,8 @@ impl Store {
         crate::aps::migrate(&connection)?;
         #[cfg(feature = "efs")]
         crate::efs::migrate(&connection)?;
+        #[cfg(feature = "servicequotas")]
+        crate::servicequotas::migrate(&connection)?;
         #[cfg(feature = "rum")]
         crate::rum::migrate(&connection)?;
         #[cfg(feature = "oam")]

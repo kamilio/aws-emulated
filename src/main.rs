@@ -68,6 +68,10 @@ struct Args {
         default_value = "127.0.0.1:4566"
     )]
     bind: SocketAddr,
+    /// Applied EC2 Standard On-Demand vCPU quota reported by Service Quotas.
+    #[cfg(feature = "servicequotas")]
+    #[arg(long, env = "AWS_MOCK_STANDARD_ON_DEMAND_VCPUS", default_value_t = 5)]
+    standard_on_demand_vcpus: u32,
     #[arg(long, env = "AWS_MOCK_DATA", default_value = "data/aws-mock.sqlite")]
     data: PathBuf,
     #[arg(long, env = "AWS_MOCK_ENDPOINT")]
@@ -180,6 +184,8 @@ enum Command {
 }
 
 struct App {
+    #[cfg(feature = "servicequotas")]
+    standard_on_demand_vcpus: u32,
     #[cfg(feature = "eventbridgev2")]
     eventbridgev2_endpoint: String,
     #[cfg(feature = "cloudfront")]
@@ -370,6 +376,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "cloudfront")]
     let cloudfront_viewer = aws_mock::cloudfront::bind_viewer(store.clone(),services.clone(),address.ip()).await?;
     let app = Arc::new(App {
+        #[cfg(feature = "servicequotas")]
+        standard_on_demand_vcpus: args.standard_on_demand_vcpus,
         #[cfg(feature = "eventbridgev2")]
         eventbridgev2_endpoint: format!("http://{}", SocketAddr::new(match address.ip() {
             std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
@@ -1758,6 +1766,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("eventsv2", cfg!(feature = "eventbridgev2")),
         ("aps", cfg!(feature = "aps")),
         ("efs", cfg!(feature = "efs")),
+        ("servicequotas", cfg!(feature = "servicequotas")),
         ("rum", cfg!(feature = "rum")),
         ("oam", cfg!(feature = "oam")),
         ("xray", cfg!(feature = "xray")),
@@ -2195,6 +2204,8 @@ async fn dispatch(
     let result = match request.service.as_str() {
         #[cfg(feature = "logs")]
         "AwsEmulatedLogs" if request.action == "CreateLogStream" => aws_mock::logs::handle_discovered(&app.store, app.services.as_ref(), &context, &request.action, &request.input).await,
+        #[cfg(feature = "servicequotas")]
+        "servicequotas" => aws_mock::servicequotas::handle(&app.store, &context, &request.action, &request.input, app.standard_on_demand_vcpus),
         #[cfg(feature = "cloudtrail")]
         "cloudtrail" => aws_mock::cloudtrail::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "cloudtrail")]

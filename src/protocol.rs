@@ -111,6 +111,7 @@ impl Request {
                 .ok_or_else(|| Error::new("InvalidAction", "Invalid X-Amz-Target"))?;
             let service = match prefix {
                 "AmazonSQS" => "sqs",
+                "ServiceQuotasV20190624" => "servicequotas",
                 "Route53Resolver" => "route53resolver",
                 "ResourceGroupsTaggingAPI_20170126" => "resourcegroupstaggingapi",
                 "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101" | "CloudTrail_20131101" => "cloudtrail",
