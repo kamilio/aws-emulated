@@ -40,11 +40,11 @@ resource "aws_cloudwatch_log_delivery_destination" "target" {
 resource "aws_cloudwatch_log_delivery" "connection" {
   delivery_source_name     = aws_cloudwatch_log_delivery_source.source.name
   delivery_destination_arn = aws_cloudwatch_log_delivery_destination.target.arn
-  field_delimiter         = var.updated ? "|" : ","
-  record_fields           = var.updated ? ["resource_arn", "message_timestamp_ms", "details"] : ["resource_arn", "message_timestamp_ms"]
+  field_delimiter          = var.updated ? "|" : ","
+  record_fields            = var.updated ? ["resource_arn", "message_timestamp_ms", "details"] : ["resource_arn", "message_timestamp_ms"]
   s3_delivery_configuration {
     enable_hive_compatible_path = var.updated
-    suffix_path                = var.updated ? "updated/{yyyy}/" : "initial/{yyyy}/"
+    suffix_path                 = var.updated ? "updated/{yyyy}/" : "initial/{yyyy}/"
   }
   tags = { Environment = var.updated ? "updated" : "initial" }
 }
