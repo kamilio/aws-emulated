@@ -186,11 +186,31 @@ async fn query(
         return None;
     }
     #[cfg(feature = "discovery")]
-    let forwarded = resolver::reply(store, services, account, vpc, request)
+    let forwarded = match resolver::reply(store, services, account, vpc, request)
         .await
-        .ok()?;
+        .ok()?
+    {
+        Some(reply) => Some(reply),
+        None => discovered::guest_answer(store, services, account, vpc, private_zones, request)
+            .await
+            .ok()?,
+    };
     #[cfg(not(feature = "discovery"))]
-    let forwarded: Option<Message> = None;
+    let forwarded: Option<Message> = {
+        let db = store.lock().ok()?;
+        let saved: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='dns_route53_bindings')",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        if saved && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dns_route53_bindings WHERE account=?1 AND region=?2 AND vpc=?3)",
+            rusqlite::params![account,vpc.0,vpc.1], |r| r.get::<_,bool>(0),
+        ).ok()? { return None; }
+        None
+    };
     let mut reply = if let Some(reply) = forwarded {
         reply
     } else {
@@ -267,7 +287,7 @@ pub async fn resolve(
     .await
 }
 
-/// Resolve VPC queries with independently owned Resolver rules when configured.
+/// Resolve VPC queries with independently owned Route 53 zones and Resolver rules.
 pub async fn resolve_discovered(
     store: &Store,
     account: &str,
@@ -451,4 +471,41 @@ pub(crate) fn answer_db(
         response.metadata.truncation = true;
     }
     response.to_vec().ok()
+}
+
+#[cfg(all(test, feature = "ec2", not(feature = "discovery")))]
+mod tests {
+    use super::*;
+    use hickory_proto::{op::Query, rr::Name};
+
+    #[tokio::test]
+    async fn removing_discovery_preserves_remote_zone_ownership() {
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join(".work")
+            .join(format!("dns-without-discovery-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&directory.join("state.sqlite")).unwrap();
+        store.lock().unwrap().execute_batch("CREATE TABLE dns_route53_bindings(account TEXT,region TEXT,vpc TEXT,PRIMARY KEY(account,region,vpc));
+            INSERT INTO dns_route53_bindings VALUES('000000000000','us-east-1','vpc-00000000000000001');").unwrap();
+        let mut request = Message::new(42, MessageType::Query, OpCode::Query);
+        request.queries.push(Query::query(
+            Name::from_ascii("localhost.").unwrap(),
+            RecordType::A,
+        ));
+        let bytes = resolve(
+            &store,
+            "000000000000",
+            &("us-east-1".into(), "vpc-00000000000000001".into()),
+            true,
+            &request.to_vec().unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+        let reply = Message::from_vec(&bytes).unwrap();
+        assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+        assert!(reply.answers.is_empty());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

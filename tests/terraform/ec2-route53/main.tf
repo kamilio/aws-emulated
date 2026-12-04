@@ -6,6 +6,10 @@ terraform {
 }
 variable "endpoint" { default = "http://127.0.0.1:4566" }
 variable "address" { default = "127.0.0.1" }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 provider "aws" {
   region                      = "us-east-1"
   access_key                  = "test"
@@ -14,9 +18,9 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    ec2     = var.endpoint
-    route53 = var.endpoint
-    sts     = var.endpoint
+    ec2     = lookup(var.service_endpoints, "ec2", var.endpoint)
+    route53 = lookup(var.service_endpoints, "route53", var.endpoint)
+    sts     = lookup(var.service_endpoints, "sts", var.endpoint)
   }
 }
 resource "aws_vpc" "app" {

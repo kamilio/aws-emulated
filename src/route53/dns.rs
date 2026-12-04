@@ -409,6 +409,15 @@ pub fn service(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
             json!({"Zones":visible_zones(&db,&ctx.account,Some(&scope))?.into_iter().map(|(_,name,doc)| json!({"Name":name,"PrivateZone":doc["Config"]["PrivateZone"]})).collect::<Vec<_>>()}),
         ),
         "ResolveVpcDns" => {
+            let private_zones = input
+                .get("PrivateZones")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or_else(|| invalid("PrivateZones must be a boolean"))
+                })
+                .transpose()?
+                .unwrap_or(true);
             let packet: Vec<u8> = serde_json::from_value(input["Packet"].clone())
                 .map_err(|_| invalid("Invalid DNS packet"))?;
             if packet.len() > 65535 {
@@ -420,20 +429,111 @@ pub fn service(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
                     &db,
                     &ctx.account,
                     Some(&scope),
-                    true,
+                    private_zones,
                     &request.queries[0].name.to_ascii().to_ascii_lowercase(),
                     None,
                 )?
             } else {
                 None
             };
-            let response =
-                crate::dns::answer_db(&db, &ctx.account, Some(&scope), true, &packet, true)
-                    .ok_or_else(|| invalid("DNS packet is not a query"))?;
+            let response = crate::dns::answer_db(
+                &db,
+                &ctx.account,
+                Some(&scope),
+                private_zones,
+                &packet,
+                true,
+            )
+            .ok_or_else(|| invalid("DNS packet is not a query"))?;
             Ok(
                 json!({"Packet":response,"Zone":zone.map(|(_,name,doc)| json!({"Name":name,"PrivateZone":doc["Config"]["PrivateZone"]}))}),
             )
         }
         _ => Err(Error::unsupported(action)),
+    }
+}
+
+#[cfg(all(test, feature = "discovery"))]
+mod tests {
+    use super::*;
+    use hickory_proto::op::{MessageType, OpCode};
+
+    #[tokio::test]
+    async fn embedded_router_serves_discovered_dns_from_live_records() {
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join(".work")
+            .join(format!("embedded-route53-dns-{}", uuid::Uuid::new_v4()));
+        let router = super::super::router(directory.join("state.sqlite")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let worker = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.post(format!("{endpoint}/2013-04-01/hostedzone"))
+            .body("<CreateHostedZoneRequest><Name>embedded.test</Name><CallerReference>embedded</CallerReference></CreateHostedZoneRequest>")
+            .send().await.unwrap();
+        assert!(response.status().is_success());
+        let text = response.text().await.unwrap();
+        let xml = roxmltree::Document::parse(&text).unwrap();
+        let zone = xml
+            .descendants()
+            .find(|v| v.has_tag_name("HostedZone"))
+            .unwrap()
+            .children()
+            .find(|v| v.has_tag_name("Id"))
+            .unwrap()
+            .text()
+            .unwrap();
+        let response = client.post(format!("{endpoint}/2013-04-01{zone}/rrset"))
+            .body("<ChangeResourceRecordSetsRequest><ChangeBatch><Changes><Change><Action>CREATE</Action><ResourceRecordSet><Name>app.embedded.test</Name><Type>A</Type><TTL>30</TTL><ResourceRecords><ResourceRecord><Value>192.0.2.80</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>")
+            .send().await.unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+        let path = directory.join("endpoints.json");
+        std::fs::write(&path, json!({"services":{"route53":endpoint}}).to_string()).unwrap();
+        let discovery = crate::discovery::Discovery::new(path).unwrap();
+        let context = Context {
+            account: "000000000000".into(),
+            region: "us-east-1".into(),
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let mut query = Message::new(42, MessageType::Query, OpCode::Query);
+        query.queries.push(hickory_proto::op::Query::query(
+            Name::from_ascii("app.embedded.test.").unwrap(),
+            RecordType::A,
+        ));
+        let response = discovery
+            .json(
+                &context,
+                "route53",
+                "AwsEmulatedRoute53.ResolveVpcDns",
+                &json!({"VpcId":"vpc-00000000000000001","Packet":query.to_vec().unwrap()}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response["Zone"],
+            json!({"Name":"embedded.test.","PrivateZone":false})
+        );
+        let bytes: Vec<u8> = serde_json::from_value(response["Packet"].clone()).unwrap();
+        let reply = Message::from_vec(&bytes).unwrap();
+        assert_eq!(reply.metadata.id, 42);
+        assert_eq!(
+            reply.answers[0].data,
+            RData::A(A("192.0.2.80".parse().unwrap()))
+        );
+        assert_eq!(reply.answers[0].ttl, 30);
+        worker.abort();
+        let _ = worker.await;
+        drop(discovery);
+        drop(client);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

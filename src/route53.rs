@@ -257,6 +257,23 @@ pub fn handle(
     body: Bytes,
 ) -> Response {
     let mut ctx = ctx.clone();
+    #[cfg(feature = "discovery")]
+    if *method == Method::POST
+        && uri.path() == "/"
+        && let Some(action) = headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("AwsEmulatedRoute53."))
+    {
+        let result = (|| {
+            ctx.resolve_credentials(store, headers, uri)?;
+            dns::service(store, &ctx, action, &serde_json::from_slice(&body)?)
+        })();
+        return match result {
+            Ok(output) => axum::Json(output).into_response(),
+            Err(error) => error.json_response(),
+        };
+    }
     let result: Result<(StatusCode, &'static str, Value), Error> = (|| {
         ctx.resolve_credentials(store, headers, uri)?;
         let input = decode(&body)?;

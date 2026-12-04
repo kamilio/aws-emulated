@@ -1,6 +1,7 @@
 //! VPC-scoped authoritative DNS across local and independently owned zones.
 use super::*;
 use crate::{Context, Error, discovery::Discovery};
+use rusqlite::params;
 use serde_json::{Value, json};
 
 pub(crate) fn enabled(store: &Store, account: &str) -> Result<bool, Error> {
@@ -119,6 +120,107 @@ fn priority(zone: &Value, name: &str) -> Result<Option<(bool, usize)>, Error> {
     )
 }
 
+async fn remote_answer(
+    services: &Discovery,
+    account: &str,
+    vpc: &(String, String),
+    private_zones: bool,
+    request: &Message,
+) -> Result<(Message, Value), Error> {
+    let packet = request
+        .to_vec()
+        .map_err(|e| Error::internal(e.to_string()))?;
+    let response = services
+        .json(
+            &context(account, vpc),
+            "route53",
+            "AwsEmulatedRoute53.ResolveVpcDns",
+            &json!({"VpcId":vpc.1,"PrivateZones":private_zones,"Packet":packet}),
+        )
+        .await?;
+    let remote: Vec<u8> = serde_json::from_value(response["Packet"].clone())?;
+    if remote.len() > 65535 {
+        return Err(Error::internal("Oversized discovered DNS response"));
+    }
+    let remote = Message::from_vec(&remote).map_err(|e| Error::internal(e.to_string()))?;
+    if remote.metadata.id != request.metadata.id
+        || remote.metadata.message_type != MessageType::Response
+        || remote.metadata.op_code != request.metadata.op_code
+        || remote.queries != request.queries
+        || remote.signature.is_some()
+    {
+        return Err(Error::internal("Mismatched discovered DNS response"));
+    }
+    if !private_zones && response["Zone"]["PrivateZone"] == true {
+        return Err(Error::internal(
+            "Discovered DNS returned a disabled private zone",
+        ));
+    }
+    Ok((remote, response["Zone"].clone()))
+}
+
+// A local catalog keeps its original ownership even when its module is absent.
+// Remote bindings survive adding a Route 53 module or losing discovery.
+fn guest_remote(
+    store: &Store,
+    services: Option<&Discovery>,
+    account: &str,
+    vpc: &(String, String),
+) -> Result<bool, Error> {
+    let db = store.lock()?;
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM dns_route53_bindings WHERE account=?1 AND region=?2 AND vpc=?3)",
+        params![account,vpc.0,vpc.1], |r| r.get::<_,bool>(0),
+    )? { return Ok(true); }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='route53_zones')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
+    let Some(services) = services else {
+        return Ok(false);
+    };
+    if services.publication()?["services"].get("route53").is_none() {
+        return Ok(false);
+    }
+    db.execute(
+        "INSERT INTO dns_route53_bindings(account,region,vpc) VALUES(?1,?2,?3)",
+        params![account, vpc.0, vpc.1],
+    )?;
+    Ok(true)
+}
+
+pub(super) async fn guest_answer(
+    store: &Store,
+    services: Option<&Discovery>,
+    account: &str,
+    vpc: &(String, String),
+    private_zones: bool,
+    request: &Message,
+) -> Result<Option<Message>, Error> {
+    if !guest_remote(store, services, account, vpc)? {
+        return Ok(None);
+    }
+    let services = services.ok_or_else(|| {
+        Error::unsupported("Restore service discovery for this VPC's Route 53 owner")
+    })?;
+    let (reply, zone) = remote_answer(services, account, vpc, private_zones, request).await?;
+    // Hosted zones have the same precedence over generated EC2 names as in a
+    // combined process, including private negative answers.
+    #[cfg(feature = "ec2")]
+    if zone.is_null()
+        && reply.metadata.response_code == ResponseCode::Refused
+        && let Some(reply) = crate::ec2_dns::lookup(&*store.lock()?, account, Some(vpc), request)?
+    {
+        return Ok(Some(reply));
+    }
+    #[cfg(not(feature = "ec2"))]
+    let _ = zone;
+    Ok(Some(reply))
+}
+
 async fn query(
     store: &Store,
     services: Option<&Discovery>,
@@ -151,30 +253,12 @@ async fn query(
         .map_err(|e| Error::internal(e.to_string()))?
     } else {
         let services = services.ok_or_else(|| Error::unsupported("Missing Route 53 discovery"))?;
+        let (remote, zone) = remote_answer(services, account, vpc, true, request).await?;
         let packet = request
             .to_vec()
             .map_err(|e| Error::internal(e.to_string()))?;
-        let response = services
-            .json(
-                &context(account, vpc),
-                "route53",
-                "AwsEmulatedRoute53.ResolveVpcDns",
-                &json!({"VpcId":vpc.1,"Packet":packet}),
-            )
-            .await?;
-        let remote: Vec<u8> = serde_json::from_value(response["Packet"].clone())?;
-        if remote.len() > 65535 {
-            return Err(Error::internal("Oversized discovered DNS response"));
-        }
-        let remote = Message::from_vec(&remote).map_err(|e| Error::internal(e.to_string()))?;
-        if remote.metadata.id != request.metadata.id
-            || remote.metadata.message_type != MessageType::Response
-            || remote.queries != request.queries
-        {
-            return Err(Error::internal("Mismatched discovered DNS response"));
-        }
         let name = request.queries[0].name.to_ascii().to_ascii_lowercase();
-        let remote_priority = priority(&response["Zone"], &name)?;
+        let remote_priority = priority(&zone, &name)?;
         let reply = {
             let db = store.lock()?;
             let local_priority = local_zones(&db, account, vpc)?
@@ -299,4 +383,94 @@ pub(super) async fn answer(
         reply.metadata.truncation = true;
     }
     reply.to_vec().ok()
+}
+
+#[cfg(all(test, feature = "ec2", not(feature = "route53")))]
+mod tests {
+    use super::*;
+    use hickory_proto::{op::Query, rr::Name};
+
+    #[tokio::test]
+    async fn guest_owner_checkpoint_failures_and_missing_discovery_fail_closed() {
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join(".work")
+            .join(format!("guest-dns-owner-{}", uuid::Uuid::new_v4()));
+        let database = directory.join("state.sqlite");
+        let store = Store::open(&database).unwrap();
+        let path = directory.join("endpoints.json");
+        std::fs::write(
+            &path,
+            json!({"services":{"route53":"http://127.0.0.1:9"}}).to_string(),
+        )
+        .unwrap();
+        let services = Discovery::new(&path).unwrap();
+        let scope = ("us-east-1".into(), "vpc-00000000000000001".into());
+        let account = "000000000000";
+        store.lock().unwrap().execute_batch("CREATE TRIGGER fail_binding BEFORE INSERT ON dns_route53_bindings BEGIN SELECT RAISE(FAIL,'checkpoint failed'); END;").unwrap();
+        let mut request = Message::new(1, MessageType::Query, OpCode::Query);
+        request.queries.push(Query::query(
+            Name::from_ascii("localhost.").unwrap(),
+            RecordType::A,
+        ));
+        let reply = super::super::resolve_discovered(
+            &store,
+            account,
+            &scope,
+            true,
+            &request.to_vec().unwrap(),
+            false,
+            Some(&services),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            Message::from_vec(&reply).unwrap().metadata.response_code,
+            ResponseCode::ServFail
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM dns_route53_bindings", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_binding")
+            .unwrap();
+        assert!(guest_remote(&store, Some(&services), account, &scope).unwrap());
+        drop(store);
+        let store = Store::open(&database).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(guest_remote(&store, None, account, &scope).unwrap());
+        assert!(
+            guest_answer(&store, None, account, &scope, true, &request)
+                .await
+                .is_err()
+        );
+        // A later local catalog must not replace a persisted remote owner.
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE route53_zones(id TEXT PRIMARY KEY)")
+            .unwrap();
+        assert!(guest_remote(&store, None, account, &scope).unwrap());
+        // Other accounts/VPCs retain their local catalogs and do not inherit it.
+        assert!(!guest_remote(&store, None, "111122223333", &scope).unwrap());
+        assert!(
+            !guest_remote(
+                &store,
+                None,
+                account,
+                &("eu-west-1".into(), scope.1.clone())
+            )
+            .unwrap()
+        );
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
