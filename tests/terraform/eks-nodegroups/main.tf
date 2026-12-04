@@ -51,8 +51,14 @@ resource "aws_cloudwatch_log_group" "runtime" {
   retention_in_days = var.label == "initial" ? 1 : 7
   tags              = { stage = var.label }
 }
+resource "aws_cloudwatch_log_group" "application" {
+  count             = var.manage_logs ? 1 : 0
+  name              = "/aws/containerinsights/app/application"
+  retention_in_days = var.label == "initial" ? 1 : 7
+  tags              = { stage = var.label }
+}
 resource "aws_eks_cluster" "app" {
-  depends_on                = [aws_cloudwatch_log_group.runtime]
+  depends_on                = [aws_cloudwatch_log_group.runtime, aws_cloudwatch_log_group.application]
   enabled_cluster_log_types = var.control_plane_logs
   name                      = "app"
   role_arn                  = "arn:aws:iam::000000000000:role/cluster"

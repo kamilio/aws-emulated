@@ -39,7 +39,7 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
     if logs_endpoint:
         from test_discovered_logs import events, until
         logs = client(logs_endpoint,'logs')
-        log_groups = ['/aws/eks/app/cluster','/aws/eks/app/nodegroup/workers']
+        log_groups = ['/aws/eks/app/cluster','/aws/eks/app/nodegroup/workers','/aws/containerinsights/app/application']
         for group in log_groups:
             until(lambda:events(logs,group),timeout=60)
         retained_event = events(logs,log_groups[0])[0]['eventId']
@@ -48,6 +48,8 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
             address = 'aws_cloudwatch_log_group.runtime['+json.dumps(key)+']'
             subprocess.check_call([terraform,'state','rm',address],cwd=work,stdout=subprocess.DEVNULL)
             run('import',address,'/aws/eks/app/'+key)
+        subprocess.check_call([terraform,'state','rm','aws_cloudwatch_log_group.application[0]'],cwd=work,stdout=subprocess.DEVNULL)
+        run('import','aws_cloudwatch_log_group.application[0]',log_groups[2])
         assert 'No changes' in run('plan','-detailed-exitcode')
     assert before['nodegroups'] == ['workers']
     assert len(before['worker_instance_ids']) == 1
@@ -86,6 +88,14 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
         assert value['method']=='assume-role-with-web-identity'
         assert value['arn'].startswith('arn:aws:sts::000000000000:assumed-role/workload/')
     workload_identity(deployed)
+    def application_logs(pod):
+        prefix='default/'+pod['metadata']['name']+'/'+pod['metadata']['uid']+'/'
+        output=until(lambda:[e for e in events(logs,log_groups[2]) if e['logStreamName']==prefix+'app/0/stdout' and e['message']=='terraform-workers\n'],timeout=90)
+        assert len(output)==1
+        identity=until(lambda:[e for e in events(logs,log_groups[2]) if e['logStreamName']==prefix+'identity/0/stdout'],timeout=90)
+        assert len(identity)==1 and json.loads(identity[0]['message'])['method']=='assume-role-with-web-identity'
+        return output[0]['eventId']
+    if logs_endpoint:retained_application=application_logs(deployed)
     subprocess.check_call([terraform,'state','rm','kubernetes_service_account_v1.workload'],cwd=work,stdout=subprocess.DEVNULL)
     run('import','kubernetes_service_account_v1.workload','default/workload')
 
@@ -135,6 +145,7 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
     assert all(n['metadata']['labels']['stage']=='updated' for n in nodes(admin,server,'workers'))
     assert 'No changes' in run('plan','-detailed-exitcode')
     workload_identity(eventually(workload))
+    if logs_endpoint:application_logs(eventually(workload))
     uid = eventually(workload)['metadata']['uid']
     if control_logs:
         variables += ['-var=control_plane_logs=[]']
@@ -153,6 +164,8 @@ def lifecycle(runtime,emulator,tmp_path,version,scaling_endpoint=None,restart_sc
     group_tag('updated')
     if logs_endpoint:
         assert retained_event in {e['eventId'] for e in events(logs,log_groups[0])}
+        assert retained_application in {e['eventId'] for e in events(logs,log_groups[2])}
+        application_logs(eventually(workload))
         for group in log_groups:assert events(logs,group)
     run('destroy','-auto-approve')
     assert api.list_clusters()['clusters'] == []
