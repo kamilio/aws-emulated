@@ -256,3 +256,6 @@ pub mod route53resolver;
 
 #[cfg(any(feature = "resourcegroupstaggingapi", feature = "route53resolver", feature = "eventbridgev2"))]
 mod rpc_cbor;
+
+#[cfg(feature = "efs")]
+pub mod efs;

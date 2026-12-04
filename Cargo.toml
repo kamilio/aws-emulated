@@ -22,7 +22,8 @@ name = "sqs"
 required-features = ["sqs"]
 
 [features]
-default = ["eventbridgev2", "aps", "rum", "oam", "route53resolver", "resourcegroupstaggingapi", "cloudtrail", "rdsdata", "cloudfrontkeyvaluestore", "cloudfront", "pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
+default = ["efs", "eventbridgev2", "aps", "rum", "oam", "route53resolver", "resourcegroupstaggingapi", "cloudtrail", "rdsdata", "cloudfrontkeyvaluestore", "cloudfront", "pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
+efs = ["dep:percent-encoding"]
 route53resolver = ["discovery", "dep:chrono", "dep:sha2", "dep:hickory-proto", "dep:ciborium"]
 resourcegroupstaggingapi = ["discovery", "dep:ciborium"]
 cloudtrail = ["discovery", "dep:base64", "dep:chrono", "dep:flate2"]

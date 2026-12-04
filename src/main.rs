@@ -1734,6 +1734,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("ses", cfg!(feature = "ses")),
         ("eventsv2", cfg!(feature = "eventbridgev2")),
         ("aps", cfg!(feature = "aps")),
+        ("efs", cfg!(feature = "efs")),
         ("rum", cfg!(feature = "rum")),
         ("oam", cfg!(feature = "oam")),
         ("xray", cfg!(feature = "xray")),
@@ -2033,6 +2034,10 @@ async fn dispatch(
     #[cfg(feature = "aps")]
     if aws_mock::aps::is_request(&uri, &headers) {
         return aws_mock::aps::http(&app.store, &context, &method, &uri, &headers, body, app.services.as_ref()).await;
+    }
+    #[cfg(feature = "efs")]
+    if aws_mock::efs::is_request(&uri, &headers) {
+        return aws_mock::efs::http(&app.store, &context, &method, &uri, &headers, body);
     }
     #[cfg(feature = "rum")]
     if aws_mock::rum::is_request(&uri, &headers) {

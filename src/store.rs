@@ -61,6 +61,8 @@ impl Store {
         crate::eventbridgev2::migrate(&connection)?;
         #[cfg(feature = "aps")]
         crate::aps::migrate(&connection)?;
+        #[cfg(feature = "efs")]
+        crate::efs::migrate(&connection)?;
         #[cfg(feature = "rum")]
         crate::rum::migrate(&connection)?;
         #[cfg(feature = "oam")]
