@@ -3,6 +3,8 @@ mod discovered;
 mod encryption;
 #[cfg(feature = "discovery")]
 pub use discovered::handle as handle_discovered;
+#[cfg(all(feature = "discovery", feature = "sns"))]
+pub(crate) use discovered::prepare_delivery;
 pub mod lambda;
 mod permissions;
 mod redrive;

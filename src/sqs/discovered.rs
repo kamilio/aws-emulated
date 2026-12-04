@@ -57,6 +57,38 @@ async fn prepare_send(
         .map(Some)
 }
 
+// A service producer prepares remote encryption outside its transaction, then
+// rechecks queue ownership/configuration while committing its own acknowledgement.
+#[cfg(feature = "sns")]
+pub(crate) struct PreparedDelivery {
+    queue: Queue,
+    encrypted: Option<encryption::PreparedSend>,
+}
+#[cfg(feature = "sns")]
+pub(crate) async fn prepare_delivery(
+    store: &Store,
+    arn: &str,
+    input: &Value,
+    services: &Discovery,
+) -> Result<PreparedDelivery, Error> {
+    let (ctx, queue) = queue_from_arn(&*store.lock()?, arn)?;
+    let encrypted = prepare_send(store, &ctx, &queue, input, Some(services)).await?;
+    Ok(PreparedDelivery { queue, encrypted })
+}
+#[cfg(feature = "sns")]
+impl PreparedDelivery {
+    pub(crate) fn send(&self, db: &Connection, arn: &str, input: &Value) -> Result<Value, Error> {
+        let (ctx, current) = queue_from_arn(db, arn)?;
+        if current.identity != self.queue.identity
+            || current.attributes != self.queue.attributes
+            || current.kms_remote != self.queue.kms_remote
+        {
+            return Err(encryption::changed());
+        }
+        send_prepared(db, &ctx, &current, input, self.encrypted.as_ref())
+    }
+}
+
 pub(super) async fn encrypt_message(
     ctx: &Context,
     queue: &Queue,

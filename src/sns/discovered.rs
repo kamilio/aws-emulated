@@ -26,6 +26,11 @@ pub async fn deliver(
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
+    // A retained queue catalog remains authoritative even if its module is omitted.
+    let local_queues: bool = store.lock()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='queues')",
+        [], |r| r.get(0),
+    )?;
     let mut count = 0;
     for (id, endpoint, document, attempts, subscription, chain_depth) in rows {
         let subscription: Value = serde_json::from_str(&subscription)?;
@@ -34,11 +39,17 @@ pub async fn deliver(
         let protocol = required(&subscription, "Protocol")?;
         let local = (protocol == "lambda" && cfg!(feature = "lambda"))
             || (protocol == "firehose" && cfg!(feature = "firehose"));
-        let result = if local {
+        let result = if protocol == "sqs" && local_queues {
+            match deliver_queue(store, services, id, &endpoint, &input, &subscription, attempts).await {
+                Ok(delivered) => { count += delivered; continue; }
+                Err(error) => Err(error),
+            }
+        } else if local {
             // Keep compiled destinations authoritative and commit their admission
             // with the source acknowledgement. Storage failures roll back both.
             let mut db = store.lock()?;
             let tx = db.transaction()?;
+            if !pending(&tx, id, attempts, &subscription)? { continue; }
             match super::send(&tx, &endpoint, &input, &subscription, chain_depth) {
                 Ok(()) => {
                     tx.execute("DELETE FROM sns_deliveries WHERE id=?1", [id])?;
@@ -75,10 +86,13 @@ pub async fn deliver(
                     let policy = parse_json(policy)?;
                     if let Some(target) = policy["deadLetterTargetArn"].as_str() {
                         dead_letter(&mut input, target, id, &subscription)?;
-                        if services.send_queue(target, &input).await.is_ok() {
-                            store
-                                .lock()?
-                                .execute("DELETE FROM sns_deliveries WHERE id=?1", [id])?;
+                        if local_queues {
+                            if let Ok(delivered) = deliver_queue(store, services, id, target, &input, &subscription, attempts).await {
+                                count += delivered;
+                                continue;
+                            }
+                        } else if services.send_queue(target, &input).await.is_ok() {
+                            store.lock()?.execute("DELETE FROM sns_deliveries WHERE id=?1", [id])?;
                             count += 1;
                             continue;
                         }
@@ -98,6 +112,42 @@ pub async fn deliver(
         }
     }
     Ok(count)
+}
+
+fn pending(db: &Connection, id: i64, attempts: u32, subscription: &Value) -> Result<bool, Error> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sns_deliveries d JOIN sns_subscriptions s ON s.arn=d.subscription WHERE d.id=?1 AND d.attempts=?2 AND s.document=?3 AND d.available<=?4)",
+        params![id, attempts, subscription.to_string(), now()], |r| r.get(0),
+    )?)
+}
+
+async fn deliver_queue(
+    store: &Store,
+    services: &Discovery,
+    id: i64,
+    endpoint: &str,
+    input: &Value,
+    subscription: &Value,
+    attempts: u32,
+) -> Result<usize, Error> {
+    #[cfg(feature = "sqs")]
+    {
+        let prepared = crate::sqs::prepare_delivery(store, endpoint, input, services).await?;
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        // Encryption can yield to another worker, unsubscription, or a policy change.
+        // Only the still-current delivery may write and acknowledge the local message.
+        if !pending(&tx, id, attempts, subscription)? { return Ok(0); }
+        prepared.send(&tx, endpoint, input)?;
+        tx.execute("DELETE FROM sns_deliveries WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(1)
+    }
+    #[cfg(not(feature = "sqs"))]
+    {
+        let _ = (store, services, id, endpoint, input, subscription, attempts);
+        Err(Error::new("ServiceDisabled", "The retained local SQS catalog requires the SQS module"))
+    }
 }
 
 async fn send(
