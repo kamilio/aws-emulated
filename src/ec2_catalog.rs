@@ -973,3 +973,106 @@ pub async fn forward_port(
     }
     Ok(address)
 }
+
+/// Change EC2 tags in the caller's transaction, preserving metadata and system-tag rules.
+pub fn change_tags(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if !matches!(action, "CreateTags" | "DeleteTags") {
+        return Err(Error::unsupported(action));
+    }
+    let resources = values(input, "ResourceId");
+    let changes = indexed(input, "Tag");
+    if resources.is_empty() {
+        return Err(Error::new("MissingParameter", "ResourceId is required"));
+    }
+    for id in resources {
+        let kind = kind_for_id(&id)?;
+        let mut resource = load(db, ctx, kind, &id)?;
+        if kind == "image" && resource["imageState"] == "deregistered" {
+            return Err(missing(kind, &id));
+        }
+        let mut tags = resource["tagSet"].as_array().cloned().unwrap_or_default();
+        if action == "DeleteTags" && changes.is_empty() {
+            tags.retain(|tag| text(tag, "key").to_ascii_lowercase().starts_with("aws:"));
+        }
+        for change in &changes {
+            let key = required(change, "Key")?;
+            if action == "CreateTags" {
+                validate_user_tag(key, change["Value"].as_str().unwrap_or_default())?;
+                tags.retain(|t| text(t, "key") != key);
+                tags.push(json!({"key":key,"value":change["Value"].as_str().unwrap_or_default()}));
+            } else {
+                if key.to_ascii_lowercase().starts_with("aws:") {
+                    return Err(invalid("The aws: tag prefix is reserved"));
+                }
+                tags.retain(|t| {
+                    text(t, "key") != key || change.get("Value").is_some_and(|v| v != &t["value"])
+                });
+            }
+        }
+        if action == "CreateTags" {
+            validate_tag_limit(&tags)?;
+        }
+        resource["tagSet"] = json!(tags);
+        if kind == "instance" {
+            validate_metadata_tags(&resource)?;
+        }
+        save(db, ctx, kind, &id, &resource)?;
+    }
+    Ok(json!({"return":true}))
+}
+
+pub fn kind_for_id(id: &str) -> Result<&'static str, Error> {
+    for (prefix, kind) in [
+        ("pl-", "prefix-list"),
+        ("pcx-", "vpc-peering-connection"),
+        ("vpce-", "vpc-endpoint"),
+        ("nat-", "natgateway"),
+        ("eipalloc-", "elastic-ip"),
+        ("vpc-", "vpc"),
+        ("dopt-", "dhcp-options"),
+        ("subnet-", "subnet"),
+        ("sg-", "security-group"),
+        ("sgr-", "security-group-rule"),
+        ("rtb-", "route-table"),
+        ("acl-", "network-acl"),
+        ("eni-", "network-interface"),
+        ("igw-", "internet-gateway"),
+        ("eigw-", "egress-only-internet-gateway"),
+        ("i-", "instance"),
+        ("vol-", "volume"),
+        ("snap-", "snapshot"),
+        ("ami-", "image"),
+        ("lt-", "launch-template"),
+        ("key-", "key-pair"),
+    ] {
+        if id.starts_with(prefix) {
+            return Ok(kind);
+        }
+    }
+    Err(Error::new(
+        "InvalidID",
+        format!("The ID '{id}' is not valid"),
+    ))
+}
+
+pub fn validate_metadata_tags(instance: &Value) -> Result<(), Error> {
+    if instance["metadataOptions"]["instanceMetadataTags"] == "enabled" {
+        for tag in instance["tagSet"].as_array().into_iter().flatten() {
+            let name = text(tag, "key");
+            if name.is_empty()
+                || [".", "..", "_index"].contains(&name)
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-=.,_:@".contains(&b))
+            {
+                return Err(invalid("Tag key is invalid for instance metadata"));
+            }
+        }
+    }
+    Ok(())
+}

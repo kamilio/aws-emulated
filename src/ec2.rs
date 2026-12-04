@@ -2,7 +2,7 @@ use aws_mock::ec2_catalog::{
     allocate_ips, boolean, check_eks_dependency, check_elasticache_dependency,
     check_elbv2_dependency, check_msk_dependency, check_rds_dependency, check_vpc_link_dependency,
     cidr, connection_tracking, create_group, create_interface, delete_group, indexed,
-    interface_groups, invalid, missing, new_id, normalize_security_group_rule, private_dns,
+    interface_groups, invalid, kind_for_id, missing, new_id, normalize_security_group_rule, private_dns,
     reject_unsupported_interface_fields, remove, required, security_group_protocol, tags, text,
     update_subnet_capacity, values,
 };
@@ -1569,51 +1569,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             }
             Ok(result)
         }
-        "CreateTags" | "DeleteTags" => {
-            let resources = values(input, "ResourceId");
-            let changes = indexed(input, "Tag");
-            if resources.is_empty() {
-                return Err(Error::new("MissingParameter", "ResourceId is required"));
-            }
-            for id in resources {
-                let kind = kind_for_id(&id)?;
-                let mut resource = load(&tx, ctx, kind, &id)?;
-                if kind == "image" && resource["imageState"] == "deregistered" {
-                    return Err(missing(kind, &id));
-                }
-                let mut tags = resource["tagSet"].as_array().cloned().unwrap_or_default();
-                if action == "DeleteTags" && changes.is_empty() {
-                    tags.retain(|tag| text(tag, "key").to_ascii_lowercase().starts_with("aws:"));
-                }
-                for change in &changes {
-                    let key = required(change, "Key")?;
-                    if action == "CreateTags" {
-                        aws_mock::ec2_catalog::validate_user_tag(key, change["Value"].as_str().unwrap_or_default())?;
-                        tags.retain(|t| text(t, "key") != key);
-                        tags.push(
-                            json!({"key":key,"value":change["Value"].as_str().unwrap_or_default()}),
-                        );
-                    } else {
-                        if key.to_ascii_lowercase().starts_with("aws:") {
-                            return Err(invalid("The aws: tag prefix is reserved"));
-                        }
-                        tags.retain(|t| {
-                            text(t, "key") != key
-                                || change.get("Value").is_some_and(|v| v != &t["value"])
-                        });
-                    }
-                }
-                if action == "CreateTags" {
-                    aws_mock::ec2_catalog::validate_tag_limit(&tags)?;
-                }
-                resource["tagSet"] = json!(tags);
-                if kind == "instance" {
-                    metadata::validate_tags(&resource)?;
-                }
-                save(&tx, ctx, kind, &id, &resource)?;
-            }
-            Ok(json!({"return":true}))
-        }
+        "CreateTags" | "DeleteTags" => aws_mock::ec2_catalog::change_tags(&tx, ctx, action, input),
         "DescribeRegions" => {
             if let Some(value) = input["AllRegions"].as_str() {
                 boolean(value)?;
@@ -2286,37 +2242,6 @@ fn regions(ctx: &Context) -> (Vec<&'static str>, &'static str) {
     names.sort_unstable();
 
     (names, suffix)
-}
-
-fn kind_for_id(id: &str) -> Result<&'static str, Error> {
-    for (prefix, kind) in [
-        ("pl-", "prefix-list"),
-        ("pcx-", "vpc-peering-connection"),
-        ("vpce-", "vpc-endpoint"),
-        ("nat-", "natgateway"),
-        ("eipalloc-", "elastic-ip"),
-        ("vpc-", "vpc"),
-        ("dopt-", "dhcp-options"),
-        ("subnet-", "subnet"),
-        ("sg-", "security-group"),
-        ("sgr-", "security-group-rule"),
-        ("rtb-", "route-table"),
-        ("acl-", "network-acl"),
-        ("eni-", "network-interface"),
-        ("igw-", "internet-gateway"),
-        ("eigw-", "egress-only-internet-gateway"),
-        ("i-", "instance"),
-        ("vol-", "volume"),
-        ("snap-", "snapshot"),
-        ("ami-", "image"),
-        ("lt-", "launch-template"),
-        ("key-", "key-pair"),
-    ] {
-        if id.starts_with(prefix) {
-            return Ok(kind);
-        }
-    }
-    Err(Error::new("InvalidID", format!("The ID '{id}' is not valid")))
 }
 
 pub fn respond(action: &str, request_id: &str, result: Result<Value, Error>) -> Response {

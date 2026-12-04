@@ -1558,63 +1558,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
             Ok(result)
         }
         "ListTagsForResource" | "TagResource" | "UntagResource" => {
-            let arn = required(input, "resourceArn")?;
-            let is_cluster = arn.contains(":cluster/");
-            let mut info = if is_cluster {
-                cluster(&tx, ctx, arn)?
-            } else {
-                configuration(&tx, ctx, arn)?
-            };
-            let mut tags = if is_cluster {
-                info["tags"].as_object().cloned().unwrap_or_default()
-            } else {
-                let tags: String = tx.query_row(
-                    "SELECT tags FROM msk_configurations WHERE arn=?1",
-                    [arn],
-                    |r| r.get(0),
-                )?;
-                serde_json::from_str(&tags)?
-            };
-            if action == "TagResource" {
-                let added = input["tags"]
-                    .as_object()
-                    .ok_or_else(|| bad("tags is required"))?;
-                for (key, value) in added {
-                    if key.is_empty()
-                        || key.len() > 128
-                        || value.as_str().is_none_or(|v| v.len() > 256)
-                    {
-                        return Err(bad("Invalid tags"));
-                    }
-                    tags.insert(key.clone(), value.clone());
-                }
-            } else if action == "UntagResource" {
-                for key in input["tagKeys"]
-                    .as_array()
-                    .ok_or_else(|| bad("tagKeys is required"))?
-                {
-                    tags.remove(key.as_str().ok_or_else(|| bad("Invalid tag key"))?);
-                }
-            }
-            if tags.len() > 50 {
-                return Err(bad("A resource supports at most 50 tags"));
-            }
-            if action != "ListTagsForResource" {
-                if is_cluster {
-                    info["tags"] = json!(tags);
-                    save_cluster(&tx, arn, &info)?;
-                } else {
-                    tx.execute(
-                        "UPDATE msk_configurations SET tags=?1 WHERE arn=?2",
-                        params![serde_json::to_string(&tags)?, arn],
-                    )?;
-                }
-            }
-            Ok(if action == "ListTagsForResource" {
-                json!({"tags":tags})
-            } else {
-                json!({})
-            })
+            aws_mock::msk_storage::tags(&tx, ctx, action, input)
         }
         "UpdateBrokerStorage" | "UpdateStorage" => {
             aws_mock::msk_storage::update(&tx, ctx, action, input)

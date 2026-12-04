@@ -386,6 +386,81 @@ pub async fn deliver_metrics(
     Ok(count)
 }
 
+/// Read or change MSK cluster/configuration tags in the caller's transaction.
+pub fn tags(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    if !matches!(
+        action,
+        "ListTagsForResource" | "TagResource" | "UntagResource"
+    ) {
+        return Err(Error::unsupported(action));
+    }
+    let arn = required(input, "resourceArn")?;
+    let is_cluster = arn.contains(":cluster/");
+    let mut info = if is_cluster {
+        cluster(db, ctx, arn)?
+    } else {
+        let raw: String = db
+            .query_row(
+                "SELECT info FROM msk_configurations WHERE account=?1 AND region=?2 AND arn=?3",
+                params![ctx.account, ctx.region, arn],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| bad("Configuration ARN does not exist"))?;
+        serde_json::from_str(&raw)?
+    };
+    let mut tags = if is_cluster {
+        info["tags"].as_object().cloned().unwrap_or_default()
+    } else {
+        let tags: String = db.query_row(
+            "SELECT tags FROM msk_configurations WHERE arn=?1",
+            [arn],
+            |r| r.get(0),
+        )?;
+        serde_json::from_str(&tags)?
+    };
+    if action == "TagResource" {
+        let added = input["tags"]
+            .as_object()
+            .ok_or_else(|| bad("tags is required"))?;
+        for (key, value) in added {
+            if key.is_empty() || key.len() > 128 || value.as_str().is_none_or(|v| v.len() > 256) {
+                return Err(bad("Invalid tags"));
+            }
+            tags.insert(key.clone(), value.clone());
+        }
+    } else if action == "UntagResource" {
+        for key in input["tagKeys"]
+            .as_array()
+            .ok_or_else(|| bad("tagKeys is required"))?
+        {
+            tags.remove(key.as_str().ok_or_else(|| bad("Invalid tag key"))?);
+        }
+    }
+    if tags.len() > 50 {
+        return Err(bad("A resource supports at most 50 tags"));
+    }
+    if action != "ListTagsForResource" {
+        if is_cluster {
+            info["tags"] = json!(tags);
+            db.execute(
+                "UPDATE msk_clusters SET info=?1 WHERE arn=?2",
+                params![info.to_string(), arn],
+            )?;
+        } else {
+            db.execute(
+                "UPDATE msk_configurations SET tags=?1 WHERE arn=?2",
+                params![serde_json::to_string(&tags)?, arn],
+            )?;
+        }
+    }
+    Ok(if action == "ListTagsForResource" {
+        json!({"tags":tags})
+    } else {
+        json!({})
+    })
+}
+
 #[cfg(test)]
 mod metric_tests {
     use super::*;

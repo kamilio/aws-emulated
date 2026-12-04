@@ -243,22 +243,7 @@ pub(super) fn options(previous: &Value, input: &Value, prefix: &str) -> Result<V
     }
     Ok(result)
 }
-pub(super) fn validate_tags(instance: &Value) -> Result<(), Error> {
-    if instance["metadataOptions"]["instanceMetadataTags"] == "enabled" {
-        for tag in instance["tagSet"].as_array().into_iter().flatten() {
-            let name = text(tag, "key");
-            if name.is_empty()
-                || [".", "..", "_index"].contains(&name)
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+-=.,_:@".contains(&b))
-            {
-                return Err(invalid("Tag key is invalid for instance metadata"));
-            }
-        }
-    }
-    Ok(())
-}
+pub(super) use aws_mock::ec2_catalog::validate_metadata_tags as validate_tags;
 
 pub(super) fn resolver_addresses(attrs: &Value) -> Vec<&str> {
     let mut addresses = vec!["169.254.169.253", "fd00:ec2::253"];
