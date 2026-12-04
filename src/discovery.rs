@@ -80,6 +80,7 @@ impl Discovery {
                 "autoscaling" => &["AUTO_SCALING"],
                 "application-autoscaling" => &["APPLICATION_AUTO_SCALING"],
                 "elasticloadbalancing" => &["ELASTIC_LOAD_BALANCING_V2"],
+                "cognito-identity" => &["COGNITO_IDENTITY"],
                 "cognito-idp" => &["COGNITO_IDENTITY_PROVIDER"],
                 "logs" => &["CLOUDWATCH_LOGS"],
                 "cloudwatch" => &["CLOUDWATCH"],

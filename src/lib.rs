@@ -72,6 +72,9 @@ pub mod eventbridgev2;
 #[cfg(feature = "aps")]
 pub mod aps;
 
+#[cfg(feature = "cognitoidentity")]
+pub mod cognitoidentity;
+
 #[cfg(feature = "servicequotas")]
 pub mod servicequotas;
 

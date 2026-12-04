@@ -1759,6 +1759,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("servicediscovery", cfg!(feature = "servicediscovery")),
         ("iam", cfg!(feature = "iam")),
         ("secretsmanager", cfg!(feature = "secretsmanager")),
+        ("cognito-identity", cfg!(feature = "cognitoidentity")),
         ("cognito-idp", cfg!(feature = "cognito")),
         ("sqs", cfg!(feature = "sqs")),
         ("sns", cfg!(feature = "sns")),
@@ -2206,6 +2207,8 @@ async fn dispatch(
         "AwsEmulatedLogs" if request.action == "CreateLogStream" => aws_mock::logs::handle_discovered(&app.store, app.services.as_ref(), &context, &request.action, &request.input).await,
         #[cfg(feature = "servicequotas")]
         "servicequotas" => aws_mock::servicequotas::handle(&app.store, &context, &request.action, &request.input, app.standard_on_demand_vcpus),
+        #[cfg(feature = "cognitoidentity")]
+        "cognito-identity" => aws_mock::cognitoidentity::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "cloudtrail")]
         "cloudtrail" => aws_mock::cloudtrail::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "cloudtrail")]

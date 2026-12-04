@@ -111,6 +111,7 @@ impl Request {
                 .ok_or_else(|| Error::new("InvalidAction", "Invalid X-Amz-Target"))?;
             let service = match prefix {
                 "AmazonSQS" => "sqs",
+                "AWSCognitoIdentityService" => "cognito-identity",
                 "ServiceQuotasV20190624" => "servicequotas",
                 "Route53Resolver" => "route53resolver",
                 "ResourceGroupsTaggingAPI_20170126" => "resourcegroupstaggingapi",
@@ -140,6 +141,8 @@ impl Request {
                 service: service.into(),
                 action: action.into(),
                 input: match service {
+                    #[cfg(feature = "cognitoidentity")]
+                    "cognito-identity" => crate::cognitoidentity::parse_input(body)?,
                     #[cfg(feature = "servicequotas")]
                     "servicequotas" => crate::servicequotas::parse_input(body)?,
                     _ => serde_json::from_slice(body)?,
