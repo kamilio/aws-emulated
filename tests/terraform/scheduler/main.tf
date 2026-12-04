@@ -4,6 +4,10 @@ terraform {
   }
 }
 variable "endpoint" { type = string }
+variable "service_endpoints" {
+  type    = map(string)
+  default = {}
+}
 variable "environment" { default = "development" }
 variable "enabled" { default = false }
 variable "start_date" {
@@ -18,8 +22,8 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
-    scheduler = var.endpoint
-    sqs       = var.endpoint
+    scheduler = lookup(var.service_endpoints, "scheduler", var.endpoint)
+    sqs       = lookup(var.service_endpoints, "sqs", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }

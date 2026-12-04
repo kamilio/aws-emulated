@@ -111,7 +111,7 @@ pub(super) async fn deliver(
             {
                 let terminal = json!({"Request":request,"Attributes":{"ERROR_CODE":error.code,"ERROR_MESSAGE":error.message,"EXECUTION_ID":execution,"EXHAUSTED_RETRY_CONDITION":if expired {"MaximumEventAgeInSeconds"} else {"MaximumRetryAttempts"},"IS_PAYLOAD_TRUNCATED":"false","RETRY_ATTEMPTS":attempts.to_string(),"SCHEDULED_TIME":stamp(*scheduled)?,"SCHEDULE_ARN":document["Arn"],"TARGET_ARN":target["Arn"]}});
                 // Persist terminal state before any dead-letter call. A retry of
-                // that call must never admit another ECS task.
+                // that call must never invoke the original target again.
                 tx.execute("UPDATE scheduler_deliveries SET terminal=?2,available=?3,last_error=?4 WHERE id=?1",params![id,terminal.to_string(),now(),error.to_string()])?;
             } else {
                 tx.execute("UPDATE scheduler_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![id,attempts+1,now()+(1i64<<(*attempts).min(6)).min(60) as f64,error.to_string()])?;
