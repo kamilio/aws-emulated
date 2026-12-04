@@ -2,6 +2,11 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import uuid
+from types import SimpleNamespace
+
+from test_autoscaling_discovered_tracking import cw_delay
+from test_ecs import definition
+from test_ecs_services import describe, settled
 
 import pytest
 from botocore.exceptions import ClientError
@@ -114,3 +119,42 @@ def test_drain_survives_restart_and_stale_release_preserves_replacement(services
     assert json.loads(raw)['targets'][0]['generation']==replacement
     assert 'removeAt' not in json.loads(raw)['targets'][0]
     call('ReleaseEcsTargets',reference)
+
+
+@pytest.mark.parametrize('failure', ['before-release', 'lost-acknowledgement', 'checkpoint'])
+def test_service_deletion_waits_for_reference_release(services, tmp_path, failure):
+    _, _, elb_database, elb, reference, _, listeners, _ = setup(services)
+    process, endpoint, database = services('ecs', '--docker', '/nonexistent/unused-docker')
+    api = client(endpoint, 'ecs'); ec2 = client(services.endpoints['ec2'], 'ec2')
+    subnet = ec2.describe_subnets(Filters=[{'Name': 'vpc-id', 'Values': [reference['vpc']]}])['Subnets'][0]['SubnetId']
+    group = ec2.describe_security_groups(Filters=[{'Name': 'vpc-id', 'Values': [reference['vpc']]}])['SecurityGroups'][0]['GroupId']
+    api.create_cluster(clusterName='app')
+    definition(api, networkMode='awsvpc', cpu='256', memory='512', requiresCompatibilities=['FARGATE'], containerDefinitions=[{'name': 'web', 'image': 'alpine:3.21', 'memory': 64, 'portMappings': [{'containerPort': 8080}]}])
+    api.create_service(cluster='app', serviceName='web', taskDefinition='app', desiredCount=0, launchType='FARGATE', networkConfiguration={'awsvpcConfiguration': {'subnets': [subnet], 'securityGroups': [group]}}, loadBalancers=[{'targetGroupArn': target, 'containerName': 'web', 'containerPort': 8080} for target in reference['groups']])
+    settled(api)
+    if failure == 'checkpoint':
+        execute(database,"CREATE TRIGGER fail_reference BEFORE DELETE ON ecs_balancer_requests BEGIN SELECT RAISE(FAIL,'failed reference checkpoint'); END")
+    with cw_delay(SimpleNamespace(root=tmp_path), services, 'ReleaseEcsTargets', service='elasticloadbalancing', before=failure == 'before-release', first_only=True) as (entered, resume, _):
+        api.delete_service(cluster='app', service='web')
+        assert entered.wait(10)
+        assert describe(api)['status'] == 'DRAINING'
+        assert records(database, 'SELECT token FROM ecs_balancer_requests')
+        api.create_cluster(clusterName='unrelated')
+        if failure == 'before-release':
+            assert records(elb_database, 'SELECT token FROM elbv2_ecs_references WHERE released=0')
+        else:
+            assert not records(elb_database, 'SELECT token FROM elbv2_ecs_references WHERE released=0')
+        if failure == 'checkpoint':
+            resume.set()
+            until(lambda: 'failed reference checkpoint' in database.with_name('server.log').read_text())
+            assert describe(api)['status'] == 'DRAINING'
+        process.kill(); process.wait(timeout=10); resume.set()
+    process, _, _ = services('ecs', '--docker', '/nonexistent/unused-docker')
+    if failure == 'checkpoint':
+        assert describe(api)['status'] == 'DRAINING'
+        execute(database, 'DROP TRIGGER fail_reference')
+    settled(api, inactive=True)
+    assert not records(database, 'SELECT token FROM ecs_balancer_requests')
+    assert not records(elb_database, 'SELECT token FROM elbv2_ecs_references WHERE released=0')
+    for listener in listeners: elb.delete_listener(ListenerArn=listener)
+    for target in reference['groups']: elb.delete_target_group(TargetGroupArn=target)

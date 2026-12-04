@@ -161,7 +161,7 @@ pub(in crate::ecs) async fn recover(tasks: &Tasks) -> Result<(), Error> {
     };
     let rows = {
         let db = tasks.store.lock()?;
-        let mut q=db.prepare("SELECT token,account,region,owner FROM ecs_balancer_requests r WHERE NOT EXISTS(SELECT 1 FROM ecs_services s WHERE json_extract(s.internal,'$.balancerToken')=r.token AND json_extract(s.document,'$.status')!='INACTIVE') AND NOT EXISTS(SELECT 1 FROM ecs_tasks t WHERE json_extract(t.internal,'$.balancerToken')=r.token AND json_extract(t.internal,'$.cleaned')=0) ORDER BY token LIMIT 10")?;
+        let mut q=db.prepare("SELECT token,account,region,owner FROM ecs_balancer_requests r WHERE NOT EXISTS(SELECT 1 FROM ecs_services s WHERE json_extract(s.internal,'$.balancerToken')=r.token AND json_extract(s.document,'$.status')='ACTIVE') AND NOT EXISTS(SELECT 1 FROM ecs_tasks t WHERE json_extract(t.internal,'$.balancerToken')=r.token AND json_extract(t.internal,'$.cleaned')=0) ORDER BY token LIMIT 10")?;
         q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,

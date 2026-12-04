@@ -647,7 +647,15 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                 .retain(|d| {
                     d["status"] == "PRIMARY" || live.iter().any(|t| t["startedBy"] == d["id"])
                 });
-            if doc["status"] == "DRAINING" && live.is_empty() {
+            // Terraform may delete target groups as soon as the service is inactive.
+            // Keep draining until the independent owner has acknowledged every reference.
+            if doc["status"] == "DRAINING" && live.is_empty()
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ecs_balancer_requests WHERE owner=?1)",
+                    [arn],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
                 doc["status"] = json!("INACTIVE");
                 doc["deployments"] = json!([]);
                 event(&mut doc, "Service has been deleted");
