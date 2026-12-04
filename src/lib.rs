@@ -185,7 +185,8 @@ pub mod elasticache;
 #[cfg(feature = "kinesis")]
 pub mod kinesis;
 
-#[cfg(any(feature = "pipes", feature = "eventbridge", feature = "lambda"))]
+#[cfg(any(feature = "pipes", feature = "eventbridge", feature = "eventbridgev2", feature = "lambda"))]
+#[cfg_attr(not(any(feature = "pipes", feature = "eventbridge", feature = "lambda")), allow(dead_code))]
 mod event_pattern;
 
 #[cfg(feature = "ecs")]

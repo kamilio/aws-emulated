@@ -37,6 +37,16 @@ pub async fn http(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Response {
+    if headers.get("x-amz-target").is_some_and(|v|v=="AwsEmulatedEventsV2.PutServiceEvent") {
+        use axum::response::IntoResponse;
+        let result=async {
+            if method!=Method::POST {return Err(Error::unsupported("V2 service event method"));}
+            let mut ctx=Context::from_request(headers,uri,endpoint);
+            ctx.resolve_credentials_discovered(store,services,headers,uri).await?;
+            sources::put_service_event(store,&ctx,&serde_json::from_slice(body)?)
+        }.await;
+        return match result {Ok(v)=>axum::Json(v).into_response(),Err(e)=>e.json_response()};
+    }
     let result = async {
         if method != Method::POST
             || headers
@@ -64,10 +74,12 @@ struct HttpState {
     store: Arc<Store>,
     services: Option<Discovery>,
     worker: tokio::task::JoinHandle<()>,
+    sources: tokio::task::JoinHandle<()>,
 }
 impl Drop for HttpState {
     fn drop(&mut self) {
         self.worker.abort();
+        self.sources.abort();
     }
 }
 /// Embed the V2 service and delivery worker; targets resolve through discovery.
@@ -78,7 +90,9 @@ pub fn router(
     tokio::runtime::Handle::try_current()?;
     let store = Arc::new(Store::open(data.as_ref())?);
     let worker = super::worker(&store, "", services.clone());
+    let sources = super::sources::worker(&store, services.clone());
     let state = Arc::new(HttpState {
+        sources,
         store,
         services,
         worker,

@@ -3,6 +3,8 @@ pub mod wire;
 mod subscribers;
 mod filters;
 mod delivery;
+pub mod sources;
+pub use sources::accept_service_event;
 pub use delivery::worker;
 use crate::{Context, Error, Store, discovery::Discovery};
 use axum::http::StatusCode;
@@ -26,6 +28,13 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
         bus TEXT NOT NULL,subscriber TEXT NOT NULL,kind TEXT NOT NULL,publish TEXT NOT NULL,document TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,available REAL NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS eventbridgev2_delivery_order ON eventbridgev2_deliveries(subscriber,id);")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS eventbridgev2_sources(
+        account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,arn TEXT PRIMARY KEY,bus TEXT NOT NULL,
+        document TEXT NOT NULL,tags TEXT NOT NULL,token TEXT NOT NULL,request TEXT NOT NULL,owner TEXT NOT NULL,revision INTEGER NOT NULL,
+        UNIQUE(account,region,name),UNIQUE(account,region,token));
+        CREATE TABLE IF NOT EXISTS eventbridgev2_source_changes(
+        arn TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS eventbridgev2_seen_service_events(bus TEXT NOT NULL,id TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(bus,id));")?;
     Ok(())
 }
 fn invalid(message: impl Into<String>) -> Error {
@@ -349,6 +358,12 @@ pub async fn handle(
     if !input.is_object() {
         return Err(invalid("Request must be a structure."));
     }
+    if matches!(action,"CreateEventSource"|"DescribeEventSource"|"ListEventSources"|"UpdateEventSource"|"DeleteEventSource") {
+        return sources::handle(store,ctx,action,input,services).await;
+    }
+    if action=="RevokeResource" && input["Arn"].as_str().is_some_and(|v|v.contains(":event-sourcev2/")) {
+        return sources::handle(store,ctx,action,input,services).await;
+    }
     if action == "PutEvents" {return delivery::publish(store,ctx,input,services).await;}
     if action == "CreateEventBus" {
         let (mut document, tags) = create_settings(input)?;
@@ -410,8 +425,10 @@ pub async fn handle(
             let arn = required(input, "EventBusArn")?;
             read(&tx, ctx, arn)?;
             let children:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM eventbridgev2_subscribers WHERE bus=?1 AND coalesce(json_extract(document,'$.Revoked'),0)=0)",[arn],|r|r.get(0))?;
-            if children {return Err(error("ResourceInUseException","Event bus still has subscribers; delete or revoke them first.",StatusCode::CONFLICT));}
+            let children = children || tx.query_row("SELECT EXISTS(SELECT 1 FROM eventbridgev2_sources WHERE bus=?1 AND coalesce(json_extract(document,'$.Revoked'),0)=0 AND json_extract(document,'$.State')!='CREATE_FAILED')",[arn],|r|r.get::<_,bool>(0))?;
+            if children {return Err(error("ResourceInUseException","Event bus still has subscribers or event sources; delete or revoke them first.",StatusCode::CONFLICT));}
             tx.execute("DELETE FROM eventbridgev2_deliveries WHERE bus=?1",[arn])?;
+            tx.execute("DELETE FROM eventbridgev2_seen_service_events WHERE bus=?1",[arn])?;
             tx.execute(
                 "DELETE FROM eventbridgev2_buses WHERE account=?1 AND region=?2 AND arn=?3",
                 params![ctx.account, ctx.region, arn],
@@ -458,7 +475,12 @@ pub async fn handle(
                 let document=subscribers::read(&tx,ctx,arn)?;
                 if action!="ListTagsForResource" && document["Revoked"]==true {return Err(error("InvalidStateException","Resource is revoked and cannot be tagged or untagged",StatusCode::CONFLICT));}
             }
-            let table=if subscriber {"eventbridgev2_subscribers"} else {"eventbridgev2_buses"};
+            let source=arn.contains(":event-sourcev2/");
+            if source {
+                let document=sources::read(&tx,ctx,arn)?;
+                if action!="ListTagsForResource" && document["Revoked"]==true {return Err(error("InvalidStateException","Resource is revoked and cannot be tagged or untagged",StatusCode::CONFLICT));}
+            }
+            let table=if subscriber {"eventbridgev2_subscribers"} else if source {"eventbridgev2_sources"} else {"eventbridgev2_buses"};
             let existing:Option<String>=tx.query_row(&format!("SELECT tags FROM {table} WHERE account=?1 AND region=?2 AND arn=?3"),params![ctx.account,ctx.region,arn],|r|r.get(0)).optional()?;
             let mut stored: Map<String, Value> =
                 serde_json::from_str(&existing.ok_or_else(|| missing(arn))?)?;

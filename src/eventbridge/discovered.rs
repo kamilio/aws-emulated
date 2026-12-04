@@ -21,6 +21,9 @@ async fn send(services: &Discovery, delivery: &Delivery, payload: &str) -> Resul
     let target = &delivery.target;
     let arn = required(target, "Arn")?;
     match targets::service(ctx, arn)? {
+        "eventsv2" => {
+            services.json(ctx,"eventsv2","AwsEmulatedEventsV2.PutServiceEvent",&json!({"SourceArn":target["_V2"]["SourceArn"],"RuleArn":target["_V2"]["RuleArn"],"EventBusArn":arn,"Event":delivery.event})).await?;
+        }
         "sqs" => {
             let mut input = json!({"MessageBody":payload});
             if let Some(group) = target["SqsParameters"].get("MessageGroupId") {
@@ -91,10 +94,8 @@ pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
         let outcome = match delivery.payload(clock) {
             Err(error) => Err(error),
             Ok(payload) => {
-                if local(targets::service(
-                    &delivery.ctx,
-                    required(&delivery.target, "Arn")?,
-                )?) {
+                let kind=targets::service(&delivery.ctx,required(&delivery.target,"Arn")?)?;
+                if if kind=="eventsv2" {delivery.target["_V2"]["Owner"]=="local"} else {local(kind)} {
                     match send_local(store, services, &delivery, &payload).await {
                         Ok(()) => {
                             sent += 1;
@@ -102,6 +103,8 @@ pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
                         }
                         Err(error) => Err(error),
                     }
+                } else if kind == "eventsv2" && !super::managed::accepts_delivery(&*store.lock()?, &delivery.ctx, &delivery.target)? {
+                    Ok(())
                 } else {
                     send(services, &delivery, &payload).await
                 }

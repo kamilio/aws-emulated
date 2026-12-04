@@ -862,6 +862,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     #[cfg(feature = "eventbridgev2")]
+    let eventbridgev2_sources = aws_mock::eventbridgev2::sources::worker(&app.store, app.services.clone());
+    #[cfg(feature = "eventbridgev2")]
     let eventbridgev2_worker = aws_mock::eventbridgev2::worker(&app.store, &app.eventbridgev2_endpoint, app.services.clone());
     #[cfg(feature = "pipes")]
     let pipes_worker = {
@@ -1547,7 +1549,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = firehose_worker.await;
     }
     #[cfg(feature = "eventbridgev2")]
-    {eventbridgev2_worker.abort();let _=eventbridgev2_worker.await;}
+    {eventbridgev2_worker.abort();let _=eventbridgev2_worker.await;eventbridgev2_sources.abort();let _=eventbridgev2_sources.await;}
     #[cfg(feature = "pipes")]
     pipes_worker.abort();
     #[cfg(feature = "pipes")]
@@ -2344,6 +2346,10 @@ async fn dispatch(
         "AwsEmulatedDynamoDb" => aws_mock::stream_source::handle(&app.store, &context, "dynamodb", &request.action, &request.input),
         #[cfg(feature = "kinesis")]
         "AwsEmulatedKinesis" => aws_mock::kinesis::service_source_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
+        #[cfg(feature = "eventbridgev2")]
+        "AwsEmulatedEventsV2" if request.action == "PutServiceEvent" => aws_mock::eventbridgev2::sources::put_service_event(&app.store, &context, &request.input),
+        #[cfg(feature = "eventbridge")]
+        "AwsEmulatedEvents" if request.action == "PutV2Rule" => aws_mock::eventbridge::managed::put_v2_rule(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutS3Event" => aws_mock::eventbridge::put_s3_event(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]

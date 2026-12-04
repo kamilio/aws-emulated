@@ -20,6 +20,15 @@ pub(super) fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, E
     {
         return Err(invalid("Targets must have a valid ARN in this partition"));
     }
+    if parts[2] == "events" && parts.len() == 6 && parts[5].starts_with("event-busv2/") {
+        let path: Vec<_> = parts[5].split('/').collect();
+        if parts[3]!=ctx.region || parts[4]!=ctx.account || path.len()!=3 || path[2].len()!=25
+            || !path[2].bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()) {
+            return Err(invalid("Invalid local V2 event bus target"));
+        }
+        name(path[1],256)?;
+        return Ok("eventsv2");
+    }
     if parts[2] == "events" && parts.len() == 6 {
         let selected = parts[5]
             .strip_prefix("event-bus/")
@@ -98,6 +107,7 @@ fn cross_account_bus(ctx: &Context, target: &Value) -> bool {
 }
 
 fn validate(ctx: &Context, target: &Value) -> Result<(), Error> {
+    if target.get("_V2").is_some() {return Err(invalid("Reserved target member"));}
     name(required(target, "Id")?, 64)?;
     let kind = service(ctx, required(target, "Arn")?)?;
     if cross_account_bus(ctx, target)
@@ -206,7 +216,8 @@ pub(super) fn handle(
     let selected = bus_name(ctx, input.get("EventBusName"))?;
     bus(db, ctx, &selected)?;
     let n = required(input, "Rule")?;
-    rule(db, ctx, &selected, n)?;
+    let managed_rule = rule(db, ctx, &selected, n)?;
+    if action != "ListTargetsByRule" {super::managed::protected(&managed_rule, action=="RemoveTargets" && input["Force"]==true)?;}
     if action == "ListTargetsByRule" {
         let mut stmt=db.prepare("SELECT document FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 ORDER BY id")?;
         let values = stmt
@@ -312,6 +323,14 @@ pub(super) fn enqueue(
         |r| r.get::<_, String>(0),
     )? {
         let target = target?;
+        let mut target: Value = serde_json::from_str(&target)?;
+        if service(ctx,required(&target,"Arn")?)? == "eventsv2" {
+            if selected != "default" || !rule["ManagedBy"].is_string() {continue;}
+            let binding:Option<(String,String)>=db.query_row("SELECT source,owner FROM eventbridge_v2_rules WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,rule["Name"].as_str()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let Some((source,owner))=binding else {continue};
+            target["_V2"]=json!({"SourceArn":source,"Owner":owner,"RuleArn":rule["Arn"]});
+        }
+        let target=target.to_string();
         // A forwarded event cannot be forwarded again. Filter before persisting immutable
         // target snapshots, so retries, rule edits and restarts cannot bypass this limit.
         if forwarded && service(ctx, required(&serde_json::from_str(&target)?, "Arn")?)? == "events"
@@ -345,6 +364,16 @@ pub(super) fn send(
     chain_depth: u32,
 ) -> Result<(), Error> {
     match service(ctx, required(target, "Arn")?)? {
+        "eventsv2" => {
+            if !super::managed::accepts_delivery(_db, ctx, target)? {return Ok(());}
+            if target["_V2"]["Owner"]!="local" {
+                return Err(Error::new("ServiceDisabled","V2 target requires its independent owner"));
+            }
+            #[cfg(feature="eventbridgev2")]
+            { crate::eventbridgev2::accept_service_event(_db,ctx,&json!({"SourceArn":target["_V2"]["SourceArn"],"RuleArn":target["_V2"]["RuleArn"],"EventBusArn":target["Arn"],"Event":_event}))?; Ok(()) }
+            #[cfg(not(feature="eventbridgev2"))]
+            { Err(Error::new("ServiceDisabled","The local V2 owner is disabled")) }
+        }
         "events" => {
             let parts: Vec<_> = required(target, "Arn")?.split(':').collect();
             let destination = Context {

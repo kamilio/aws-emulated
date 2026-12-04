@@ -297,7 +297,7 @@ async fn filters_expressions_and_partial_updates_are_validated_atomically() {
 }
 
 #[cfg(feature = "sqs")]
-async fn queue_server(database: &Path, address: Option<&str>) -> (String, JoinHandle<()>) {
+pub(super) async fn queue_server(database: &Path, address: Option<&str>) -> (String, JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind(address.unwrap_or("127.0.0.1:0"))
         .await
         .unwrap();
@@ -309,7 +309,7 @@ async fn queue_server(database: &Path, address: Option<&str>) -> (String, JoinHa
     )
 }
 #[cfg(feature = "sqs")]
-async fn sqs(endpoint: &str, action: &str, input: Value) -> Value {
+pub(super) async fn sqs(endpoint: &str, action: &str, input: Value) -> Value {
     let response=reqwest::Client::new().post(endpoint).header("x-amz-target",format!("AmazonSQS.{action}"))
         .header("authorization","AWS4-HMAC-SHA256 Credential=111111111111/20261204/us-east-1/sqs/aws4_request, SignedHeaders=host, Signature=local").json(&input).send().await.unwrap();
     let status = response.status();

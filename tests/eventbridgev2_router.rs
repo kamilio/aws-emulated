@@ -798,3 +798,6 @@ async fn cli_keeps_v1_v2_and_s3_operation_paths_separate() {
 
 #[path = "eventbridgev2/subscribers.rs"]
 mod subscriber_tests;
+
+#[path = "eventbridgev2/sources.rs"]
+mod source_tests;

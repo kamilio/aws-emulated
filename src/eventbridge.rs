@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "discovery")]
 mod discovered;
 mod input;
+pub mod managed;
 use crate::event_pattern as pattern;
 #[cfg(feature = "discovery")]
 pub use discovered::tick as tick_discovered;
@@ -399,6 +400,7 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
                 Err(e) if e.code == "ResourceNotFoundException" => None,
                 Err(e) => return Err(e),
             };
+            if let Some(previous) = &previous { managed::protected(previous, false)?; }
             let mut document =
                 json!({"Name":n,"Arn":arn(ctx,&path),"EventBusName":selected,"State":state});
             for key in ["EventPattern", "ScheduleExpression"] {
@@ -430,6 +432,7 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
             if action == "DescribeRule" {
                 return Ok(document);
             }
+            managed::protected(&document, action == "DeleteRule" && input["Force"] == true)?;
             if action == "DeleteRule" {
                 let count:i64=db.query_row("SELECT count(*) FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4",params![ctx.account,ctx.region,selected,n],|r|r.get(0))?;
                 if count > 0 {
@@ -522,6 +525,10 @@ fn tag_resource(
                 return Ok(
                     json!({"Tags":values.into_iter().map(|(k,v)|json!({"Key":k,"Value":v})).collect::<Vec<_>>()}),
                 );
+            }
+            if table=="eventbridge_rules" {
+                let document:String=db.query_row("SELECT document FROM eventbridge_rules WHERE rowid=?1",[id],|r|r.get(0))?;
+                managed::protected(&serde_json::from_str(&document)?,false)?;
             }
             if action == "TagResource" {
                 if input.get("Tags").is_none() {

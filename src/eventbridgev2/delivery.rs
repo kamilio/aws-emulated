@@ -97,16 +97,6 @@ fn accept(
         )
         .optional()?
         .unwrap_or(0);
-    let mut subscribers = Vec::new();
-    {
-        let mut statement=tx.prepare("SELECT document,owner FROM eventbridgev2_subscribers WHERE bus=?1 AND json_extract(document,'$.State')='RUNNING' AND coalesce(json_extract(document,'$.Revoked'),0)=0 ORDER BY name,arn")?;
-        for row in statement.query_map([bus], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })? {
-            let (document, owner) = row?;
-            subscribers.push((serde_json::from_str::<Value>(&document)?, owner));
-        }
-    }
     let mut output = json!({"Entries":[],"FailedEntryCount":0});
     let mut events = Vec::new();
     for (entry, time) in entries.iter().zip(times) {
@@ -149,6 +139,27 @@ fn accept(
             json!({"EventId":id,"SequenceNumber":sequence.to_string(),"SuccessCode":"PUBLISHED"}),
         );
     }
+    let queues = enqueue_events(&tx,ctx,bus,&request,&events)?;
+    tx.execute("INSERT INTO eventbridgev2_sequences(bus,sequence) VALUES(?1,?2) ON CONFLICT(bus) DO UPDATE SET sequence=excluded.sequence",params![bus,sequence])?;
+    let through = tx.query_row(
+        "SELECT coalesce(max(id),0) FROM eventbridgev2_deliveries",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.commit()?;
+    Ok((output, request, queues, through))
+}
+pub(super) fn enqueue_events(tx:&Connection,ctx:&Context,bus:&str,request:&str,events:&[Value])->Result<Vec<String>,Error> {
+    let mut subscribers = Vec::new();
+    {
+        let mut statement=tx.prepare("SELECT document,owner FROM eventbridgev2_subscribers WHERE bus=?1 AND json_extract(document,'$.State')='RUNNING' AND coalesce(json_extract(document,'$.Revoked'),0)=0 ORDER BY name,arn")?;
+        for row in statement.query_map([bus], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (document, owner) = row?;
+            subscribers.push((serde_json::from_str::<Value>(&document)?, owner));
+        }
+    }
     let mut queues = Vec::new();
     for (subscriber, owner) in subscribers {
         let lambda = subscriber["InvokeConfiguration"]["TargetArn"]
@@ -162,7 +173,7 @@ fn accept(
         let max = subscriber["BatchConfiguration"]["MaxBatchSize"]
             .as_u64()
             .unwrap_or(10) as usize;
-        for event in &events {
+        for event in events {
             if !filters::matches(&subscriber["FilterConfiguration"], event)? {
                 continue;
             }
@@ -210,14 +221,7 @@ fn accept(
             queues.push(subscriber["SubscriberArn"].as_str().unwrap().to_owned());
         }
     }
-    tx.execute("INSERT INTO eventbridgev2_sequences(bus,sequence) VALUES(?1,?2) ON CONFLICT(bus) DO UPDATE SET sequence=excluded.sequence",params![bus,sequence])?;
-    let through = tx.query_row(
-        "SELECT coalesce(max(id),0) FROM eventbridgev2_deliveries",
-        [],
-        |r| r.get(0),
-    )?;
-    tx.commit()?;
-    Ok((output, request, queues, through))
+    Ok(queues)
 }
 pub(super) async fn publish(
     store: &Store,
