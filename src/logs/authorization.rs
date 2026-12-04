@@ -368,6 +368,10 @@ fn targets(
                 .collect::<Result<Vec<_>, _>>()?
         }
         "GetLogRecord" => vec![insights::select_record(db, ctx, input)?.0.group],
+        "GetDataProtectionPolicy" => match data_protection_identifier(input) {
+            Some(name) if !name.is_empty() => vec![name],
+            _ => return Ok(vec![("*".into(), None)]),
+        },
         "DescribeMetricFilters" if input.get("logGroupName").is_none() => {
             return Ok(vec![("*".into(), None)]);
         }

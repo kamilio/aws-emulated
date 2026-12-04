@@ -246,17 +246,7 @@ fn dispatch_prepared(
                     )
                 })
                 .transpose()?;
-            let class = input
-                .get("logGroupClass")
-                .map(|v| v.as_str().ok_or_else(|| invalid("Invalid logGroupClass")))
-                .transpose()?
-                .unwrap_or("STANDARD");
-            if !matches!(class, "STANDARD" | "INFREQUENT_ACCESS" | "DELIVERY") {
-                return Err(invalid("Invalid logGroupClass"));
-            }
-            if class != "STANDARD" {
-                return Err(Error::unsupported("Non-standard log group classes"));
-            }
+            let class = log_group_class(input)?.unwrap_or("STANDARD");
             let protected = boolean(input, "deletionProtectionEnabled", false)?;
             let tags = input.get("tags").cloned().unwrap_or(json!({}));
             valid_tags(&tags)?;
@@ -451,6 +441,19 @@ fn dispatch_prepared(
         | "UpdateDeliveryConfiguration" | "DeleteDelivery" | "DescribeDeliveries" => {
             delivery::handle(db, ctx, action, input)?
         }
+        "GetDataProtectionPolicy" => {
+            // Floci deliberately reports no policy even for a missing group.
+            // Account-level policies do not create a group-level policy here.
+            let mut result = json!({});
+            if let Some(identifier) = data_protection_identifier(input) {
+                let name = identifier
+                    .split_once(":log-group:")
+                    .map(|(_, name)| name.strip_suffix(":*").unwrap_or(name))
+                    .unwrap_or(&identifier);
+                result["logGroupIdentifier"] = json!(name);
+            }
+            result
+        }
         "GetLogRecord" => insights::record(db, ctx, input, prepared)?,
         "GetLogEvents" | "FilterLogEvents" => events::read(db, ctx, action, input, prepared)?,
         _ => return Err(Error::unsupported(action)),
@@ -464,6 +467,32 @@ fn expire_events(db: &Connection, ctx: &Context) -> Result<(), Error> {
     Ok(())
 }
 
+fn log_group_class(input: &Value) -> Result<Option<&str>, Error> {
+    let Some(value) = input.get("logGroupClass").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let class = value
+        .as_str()
+        .ok_or_else(|| invalid("logGroupClass must be a string."))?;
+    if !matches!(class, "STANDARD" | "INFREQUENT_ACCESS" | "DELIVERY") {
+        return Err(invalid(format!("1 validation error detected: Value '{class}' at 'logGroupClass' failed to satisfy constraint: Member must satisfy enum value set: [STANDARD, INFREQUENT_ACCESS, DELIVERY]")));
+    }
+    Ok(Some(class))
+}
+
+fn data_protection_identifier(input: &Value) -> Option<String> {
+    // Match the pinned handler's JsonNode.asText(null) and name-first alias.
+    let text = |value: &Value| match value {
+        Value::Null => None,
+        Value::String(value) => Some(value.clone()),
+        Value::Bool(_) | Value::Number(_) => Some(value.to_string()),
+        _ => Some(String::new()),
+    };
+    text(&input["logGroupName"])
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| text(&input["logGroupIdentifier"]))
+}
+
 fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     if input["includeLinkedAccounts"] == true || input.get("accountIdentifiers").is_some() {
         return Err(Error::unsupported("Linked-account log groups"));
@@ -473,10 +502,7 @@ fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
     if prefix.is_some() && pattern.is_some() {
         return Err(invalid("Specify a name prefix or pattern, not both"));
     }
-    let class = optional(input, "logGroupClass")?;
-    if class.is_some_and(|class| !matches!(class, "STANDARD" | "INFREQUENT_ACCESS" | "DELIVERY")) {
-        return Err(invalid("Invalid logGroupClass"));
-    }
+    let class = log_group_class(input)?;
     let identifiers = input
         .get("logGroupIdentifiers")
         .map(|v| {
@@ -499,6 +525,9 @@ fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
     let mut values = Vec::new();
     for (name, document) in rows {
         let mut value: Value = serde_json::from_str(&document)?;
+        if value["logGroupClass"].is_null() {
+            value["logGroupClass"] = json!("STANDARD");
+        }
         if prefix.is_some_and(|p| !name.starts_with(p))
             || pattern.is_some_and(|p| !name.contains(p))
             || class.is_some_and(|c| value["logGroupClass"] != c)
@@ -764,6 +793,9 @@ fn scope(ctx: &Context, action: &str, input: &Value, id: &str) -> Value {
     let fields = input.as_object_mut().expect("input");
     fields.remove("nextToken");
     fields.remove("limit");
+    if action == "DescribeLogGroups" && fields.get("logGroupClass").is_some_and(Value::is_null) {
+        fields.remove("logGroupClass");
+    }
     if matches!(action, "GetLogEvents" | "FilterLogEvents") {
         fields.remove("startFromHead");
     }
