@@ -37,7 +37,7 @@ fn local(kind: &str) -> bool {
 fn excluded(input: &Value) -> Result<Vec<String>, Error> {
     let Some(selection) = input["selectionCriteria"]
         .as_str()
-        .filter(|v| !v.trim().is_empty())
+        .filter(|v| !account_policies::blank(v))
     else {
         return Ok(Vec::new());
     };

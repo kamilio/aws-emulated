@@ -142,7 +142,7 @@ fn text<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, Error> {
     }
 }
 // Match Java's String.isBlank, including its exclusion of non-breaking spaces.
-fn blank(value: &str) -> bool {
+pub(super) fn blank(value: &str) -> bool {
     value.chars().all(|c| matches!(c, '\u{9}'..='\u{d}' | '\u{1c}'..='\u{20}' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{205f}' | '\u{3000}'))
 }
 fn scoped(selection: Option<&str>) -> bool {

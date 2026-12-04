@@ -219,6 +219,9 @@ pub(super) fn check(
             if let Some(account) = destination.split(':').nth(4) {
                 destination_context.insert("aws:resourceaccount".into(), json!(account));
             }
+            for (key, value) in destinations::tags(db, ctx, destination)?.as_object().expect("tags") {
+                destination_context.insert(format!("aws:resourcetag/{}", key.to_lowercase()), value.clone());
+            }
             if !allowed(&snapshot, "logs:PutSubscriptionFilter", destination, &destination_context)? {
                 return Err(denied(ctx, "logs:PutSubscriptionFilter", destination));
             }

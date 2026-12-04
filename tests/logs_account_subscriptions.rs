@@ -385,6 +385,33 @@ fn configured_subscription_requires_pass_role_and_destination_condition() {
         json!([allowed,{"Effect":"Allow","Action":"iam:PassRole","Resource":"arn:aws:iam::111111111111:role/logs","Condition":{"StringEquals":{"iam:PassedToService":"logs.amazonaws.com"}}}]),
     );
     logs::handle(&store, &caller, "PutAccountPolicy", &input).unwrap();
+    let receiver = ctx("222222222222");
+    let target = stream(&store, &receiver, "cross-account");
+    let destination = call(&store, &receiver, "PutDestination", json!({"destinationName":"cross","targetArn":target,"roleArn":"arn:aws:iam::222222222222:role/logs","tags":{"blocked":"yes"}}))["destination"]["arn"].clone();
+    call(
+        &store,
+        &receiver,
+        "PutDestinationPolicy",
+        json!({"destinationName":"cross","accessPolicy":json!({"Statement":{"Effect":"Allow","Principal":{"AWS":root.account},"Action":"logs:PutSubscriptionFilter","Resource":destination}}).to_string()}),
+    );
+    grant(json!([
+        {"Effect":"Allow","Action":["logs:PutAccountPolicy","logs:PutSubscriptionFilter"],"Resource":"*"},
+        {"Effect":"Deny","Action":"logs:PutSubscriptionFilter","Resource":destination,"Condition":{"StringEquals":{"aws:ResourceTag/blocked":"yes"}}}
+    ]));
+    let input = json!({"policyName":"central","policyType":"SUBSCRIPTION_FILTER_POLICY","policyDocument":json!({"DestinationArn":destination}).to_string()});
+    assert_eq!(
+        logs::handle(&store, &caller, "PutAccountPolicy", &input)
+            .unwrap_err()
+            .code,
+        "AccessDeniedException"
+    );
+    call(
+        &store,
+        &receiver,
+        "UntagResource",
+        json!({"resourceArn":destination,"tagKeys":["blocked"]}),
+    );
+    logs::handle(&store, &caller, "PutAccountPolicy", &input).unwrap();
 }
 
 #[test]
@@ -427,6 +454,9 @@ fn upgrading_metadata_requires_explicit_binding_and_bad_updates_preserve_it() {
     let mut changed = input.clone();
     changed["selectionCriteria"] = json!("LogGroupName NOT IN [unparsed]");
     assert!(logs::handle(&store, &owner, "PutAccountPolicy", &changed).is_err());
+    let mut whitespace = input.clone();
+    whitespace["selectionCriteria"] = json!("\u{001c}");
+    call(&store, &owner, "PutAccountPolicy", whitespace);
     put(&store, &owner, "app", "ERROR after invalid updates");
     assert_eq!(logs::deliver_subscriptions(&store).unwrap(), 1);
     assert_eq!(
