@@ -11,9 +11,11 @@ from test_ecs_runtime import IMAGE, docker, empty, runtime, wait
 from test_ecs_services import settled
 from test_ecs_service_runtime import running
 from test_cloudwatch_metrics import client as cloudwatch
-from test_discovered_logs import services
+from test_discovered_logs import services, until
+from test_ecs_native import native
+from test_ecs_native_network import podman
 
-pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires Docker and cached Python 3.11 Lambda image')
+pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1' and os.environ.get('AWS_MOCK_TEST_ECS_NATIVE') != '1', reason='Requires an ECS container runtime')
 
 WORKLOAD = '''import pathlib,time
 memory=None
@@ -30,14 +32,14 @@ while True:
 DIMS = [{'Name': 'ClusterName', 'Value': 'app'}, {'Name': 'ServiceName', 'Value': 'web'}]
 
 
-def service(api):
+def service(api, timeout=150):
     api.create_cluster(clusterName='app')
     definition(api, cpu='256', memory='128', containerDefinitions=[{
         'name': 'worker', 'image': IMAGE, 'entryPoint': ['python3', '-u', '-c'],
         'command': [WORKLOAD], 'memory': 128, 'cpu': 256, 'stopTimeout': 1,
     }])
     api.create_service(cluster='app', serviceName='web', taskDefinition='app', desiredCount=1)
-    settled(api)
+    settled(api, timeout=timeout)
     return running(api)[0]['containers'][0]['runtimeId']
 
 
@@ -59,13 +61,25 @@ def measured(database, after=0, predicate=lambda values: True):
     raise AssertionError((values, database.with_name('server.log').read_text()))
 
 
-@pytest.fixture(params=['combined', 'independent'])
-def metrics_runtime(request, emulator, services):
+@pytest.fixture(params=['combined', 'independent', 'native'])
+def metrics_runtime(request, emulator, services, monkeypatch):
+    flag = 'AWS_MOCK_TEST_ECS_NATIVE' if request.param == 'native' else 'AWS_MOCK_TEST_ECS'
+    if os.environ.get(flag) != '1': pytest.skip('Requires the selected ECS runtime')
     if request.param == 'combined':
         process, endpoint, database, owner = request.getfixturevalue('runtime')
         yield process, endpoint, database, owner, endpoint, database, lambda: start(emulator)
         return
     _, destination, metrics_database = services('cloudwatch')
+    if request.param == 'native':
+        process, endpoint, _, root, launch = request.getfixturevalue('native')
+        database = root.with_suffix('')
+        owner = hashlib.sha256(str(database.resolve()).encode()).hexdigest()
+        monkeypatch.setattr(__name__+'.docker', lambda *args: podman(root, *args))
+        def restart():
+            process, endpoint = launch()
+            return process, endpoint, database
+        yield process, endpoint, database, owner, destination, metrics_database, restart
+        return
     process, endpoint, database = services('ecs')
     owner = hashlib.sha256(str(database.resolve()).encode()).hexdigest()
     try:
@@ -76,10 +90,11 @@ def metrics_runtime(request, emulator, services):
         if ids: docker('rm', '-fv', *ids)
 
 
-def test_native_load_metrics_sdk_scope_restart_and_zero_tasks(metrics_runtime):
+def test_native_load_metrics_sdk_scope_restart_and_zero_tasks(metrics_runtime, request):
+    native_mode = request.node.callspec.params['metrics_runtime'] == 'native'
     process, endpoint, database, owner, destination, metrics_database, restart = metrics_runtime
     ecs = client(endpoint); cw = cloudwatch(destination, account='000000000000')
-    native = service(ecs)
+    native = service(ecs, timeout=900 if native_mode else 150)
     docker('exec', native, 'touch', '/load-high')
     high = measured(metrics_database, time.time(), lambda v: v['CPUUtilization'] > 40 and v['MemoryUtilization'] > 25)
     assert high['CPUUtilization'] < 120 and high['MemoryUtilization'] < 100
@@ -115,9 +130,12 @@ def test_native_load_metrics_sdk_scope_restart_and_zero_tasks(metrics_runtime):
     before = samples(metrics_database)
     time.sleep(22)
     assert samples(metrics_database) == before
-    ecs.stop_task(cluster='app', task=standalone); wait(ecs, standalone, 'STOPPED'); empty(owner)
+    ecs.stop_task(cluster='app', task=standalone); wait(ecs, standalone, 'STOPPED')
+    if native_mode: until(lambda: (database.with_suffix('.sqlite.ecs')/'stopping').exists(), timeout=180)
+    else: empty(owner)
 
 
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS') != '1', reason='Requires Docker')
 def test_failed_checkpoint_rolls_back_metrics_then_recovers_and_preserves_module_state(runtime, emulator, services, tmp_path):
     process, endpoint, database, owner = runtime
     ecs = client(endpoint)

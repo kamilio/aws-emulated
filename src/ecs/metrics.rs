@@ -108,6 +108,18 @@ fn usage(stats: &Value) -> (Option<f64>, Option<f64>) {
     });
     (cpu, memory)
 }
+fn native_cpu(previous: &Value, current: &Value) -> Option<f64> {
+    let start = chrono::DateTime::parse_from_rfc3339(previous["read"].as_str()?).ok()?;
+    let end = chrono::DateTime::parse_from_rfc3339(current["read"].as_str()?).ok()?;
+    let elapsed = (end - start).num_nanoseconds()?;
+    if elapsed <= 0 {
+        return None;
+    }
+    let used = current["cpu_stats"]["cpu_usage"]["total_usage"]
+        .as_u64()?
+        .checked_sub(previous["cpu_stats"]["cpu_usage"]["total_usage"].as_u64()?)?;
+    Some(used as f64 / elapsed as f64 * 1024.0)
+}
 fn running(db: &Connection, ctx: &Context, service: &str) -> Result<Vec<Value>, Error> {
     let mut stmt = db.prepare("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.serviceArn')=?3 AND json_extract(document,'$.lastStatus')='RUNNING' ORDER BY arn")?;
     stmt.query_map(params![ctx.account, ctx.region, service], |r| {
@@ -216,36 +228,49 @@ impl Tasks {
                 let docker = self.docker.clone();
                 let id = id.clone();
                 requests.spawn(async move {
-                    let (status, bytes) = tokio::time::timeout(
-                        Duration::from_secs(10),
-                        crate::docker::request_engine(
-                            &docker,
-                            axum::http::Method::GET,
-                            &format!("/containers/{id}/stats?stream=false"),
-                            vec![],
-                        ),
-                    )
-                    .await
-                    .map_err(|_| {
-                        Error::new(
-                            "DockerOperationTimedOut",
-                            "Docker metric sampling timed out",
+                    let read = || async {
+                        let (status, bytes) = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            crate::docker::request_engine(
+                                &docker,
+                                axum::http::Method::GET,
+                                &format!("/containers/{id}/stats?stream=false"),
+                                vec![],
+                            ),
                         )
-                    })??;
-                    if !status.is_success() {
-                        return Err(Error::new(
-                            "DockerMetricUnavailable",
-                            format!("Docker stats returned {status}"),
-                        ));
-                    }
-                    let stats: Value = serde_json::from_slice(&bytes)?;
-                    if stats[if docker.native() { "Id" } else { "id" }] != id {
-                        return Err(Error::new(
-                            "DockerMetricUnavailable",
-                            "Docker returned statistics for another container",
-                        ));
-                    }
-                    Ok::<_, Error>((id, usage(&stats)))
+                        .await
+                        .map_err(|_| {
+                            Error::new(
+                                "DockerOperationTimedOut",
+                                "Docker metric sampling timed out",
+                            )
+                        })??;
+                        if !status.is_success() {
+                            return Err(Error::new(
+                                "DockerMetricUnavailable",
+                                format!("Docker stats returned {status}"),
+                            ));
+                        }
+                        let stats: Value = serde_json::from_slice(&bytes)?;
+                        if stats[if docker.native() { "Id" } else { "id" }] != id {
+                            return Err(Error::new(
+                                "DockerMetricUnavailable",
+                                "Docker returned statistics for another container",
+                            ));
+                        }
+                        Ok::<_, Error>(stats)
+                    };
+                    let first = read().await?;
+                    let sample = if docker.native() {
+                        // Podman omits Docker's previous counters and CPU count. Its
+                        // own percentage samples back-to-back, so measure a full interval.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let current = read().await?;
+                        (native_cpu(&first, &current), usage(&current).1)
+                    } else {
+                        usage(&first)
+                    };
+                    Ok::<_, Error>((id, sample))
                 });
             }
             while let Some(result) = requests.join_next().await {
