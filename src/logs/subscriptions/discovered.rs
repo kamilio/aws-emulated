@@ -31,36 +31,43 @@ pub async fn handle_discovered(
         return super::super::handle(store, ctx, action, input);
     }
     let arn = required(input, "destinationArn")?;
-    let (kind, destination) = target(ctx, arn)?;
     let name = required(input, "filterName")?;
     let group_name = required(input, "logGroupName")?;
-    let (group_id, saved) = {
+    let (group_id, saved, resolved) = {
         let mut db = store.lock()?;
         let (group_id, _) = group(&db, ctx, group_name)?;
         let saved = binding(&db, &group_id, name)?;
-        let remote = saved
+        let resolved = destinations::resolve(&db, ctx, arn, group_name)?;
+        let physical = resolved.as_ref().map(|v| v.1.as_str()).unwrap_or(arn);
+        let target_ctx = if resolved.is_some() { delivery_context(ctx.clone(), physical) } else { ctx.clone() };
+        let (kind, _) = target(&target_ctx, physical)?;
+
+        let remote = resolved.as_ref().map(|v| v.2).unwrap_or_else(|| saved
             .as_ref()
             .filter(|v| v.0 == arn)
             .map(|v| v.1)
-            .unwrap_or(!local(kind) && services.is_some());
+            .unwrap_or(!local(kind) && services.is_some()));
         if !remote {
             let tx = db.transaction()?;
             let result = handle_validated(&tx, ctx, action, input, Some(false))?;
             tx.commit()?;
             return Ok(result);
         }
-        (group_id, saved)
+        (group_id, saved, resolved)
     };
+    let physical = resolved.as_ref().map(|v| v.1.as_str()).unwrap_or(arn);
+    let target_ctx = if resolved.is_some() { delivery_context(ctx.clone(), physical) } else { ctx.clone() };
+    let (kind, destination) = target(&target_ctx, physical)?;
     let services = services
         .ok_or_else(|| Error::new("ServiceDisabled", "Subscription requires service discovery"))?;
     match kind {
         "kinesis" => {
             let response = services
                 .json(
-                    ctx,
+                    &target_ctx,
                     kind,
                     "Kinesis_20131202.DescribeStreamSummary",
-                    &json!({"StreamARN":arn}),
+                    &json!({"StreamARN":physical}),
                 )
                 .await?;
             if response["StreamDescriptionSummary"]["StreamStatus"] != "ACTIVE" {
@@ -70,7 +77,7 @@ pub async fn handle_discovered(
         "firehose" => {
             let response = services
                 .json(
-                    ctx,
+                    &target_ctx,
                     kind,
                     "Firehose_20150804.DescribeDeliveryStream",
                     &json!({"DeliveryStreamName":destination}),
@@ -83,10 +90,10 @@ pub async fn handle_discovered(
         "lambda" => {
             services
                 .json(
-                    ctx,
+                    &target_ctx,
                     kind,
                     "AwsEmulatedLambda.ValidateLogSubscription",
-                    &json!({"FunctionArn":arn}),
+                    &json!({"FunctionArn":physical}),
                 )
                 .await?;
         }
@@ -95,7 +102,8 @@ pub async fn handle_discovered(
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let current = group(&tx, ctx, group_name)?.0;
-    if current != group_id || binding(&tx, &current, name)? != saved {
+    if current != group_id || binding(&tx, &current, name)? != saved
+        || destinations::resolve(&tx, ctx, arn, group_name)? != resolved {
         return Err(Error::new(
             "OperationAbortedException",
             "Subscription changed during destination validation; retry the request",
@@ -153,6 +161,7 @@ pub async fn deliver_discovered(
             identity: None,
             access_key: String::new(),
         };
+        let ctx = delivery_context(ctx, &arn);
         let result = deliver(services, &ctx, &arn, &partition, &payload).await;
         let mut db = store.lock()?;
         let tx = db.transaction()?;

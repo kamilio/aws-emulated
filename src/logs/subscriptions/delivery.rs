@@ -51,6 +51,7 @@ fn deliver_one(
         identity: None,
         access_key: String::new(),
     };
+    let ctx = delivery_context(ctx, &destination);
     #[cfg(all(feature = "kinesis", feature = "discovery"))]
     let result = prepared.and_then(|prepared| {
         if let Some(prepared) = prepared {
@@ -152,7 +153,7 @@ pub(super) fn failed(
                 | "ServiceUnavailableException"
         );
     if !retryable {
-        tx.execute("UPDATE logs_subscription_filters SET disabled_until=?3,last_error=?4 WHERE group_id=?1 AND name=?2 AND json_extract(document,'$.destinationArn')=?5 AND revision=?6",params![group,name,now()+600000,error.to_string(),destination,revision])?;
+        tx.execute("UPDATE logs_subscription_filters SET disabled_until=?3,last_error=?4 WHERE group_id=?1 AND name=?2 AND revision=?5",params![group,name,now()+600000,error.to_string(),revision])?;
         tx.execute("DELETE FROM logs_subscription_pending WHERE group_id=?1 AND name=?2 AND destination=?3 AND revision=?4",params![group,name,destination,revision])?;
     } else {
         let delay = 1000 * (1_i64 << attempts.min(6));
@@ -175,6 +176,7 @@ pub(super) async fn tick_discovered(
             };
             let Some((arn,partition,payload,account,region))=selected else {return Ok(None);};
             let ctx=Context{account,region,endpoint:String::new(),identity:None,access_key:String::new()};
+            let ctx=delivery_context(ctx,&arn);
             if target(&ctx,&arn)?.0!="kinesis" {return Ok(None);}
             crate::kinesis::discovered::prepare_put(store,&ctx,"PutRecord",&json!({"StreamARN":arn,"PartitionKey":partition,"Data":STANDARD.encode(payload)}),services).await
         }.await;

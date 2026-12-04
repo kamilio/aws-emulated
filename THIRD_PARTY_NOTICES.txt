@@ -25,6 +25,13 @@ resource mapping also references ResourceArnBuilderTest and AWS Service Referenc
 Information for Logs (https://servicereference.us-east-1.amazonaws.com/v1/logs/logs.json).
 The Floci MIT license below applies to these references.
 
+CloudWatch Logs logical destination metadata, tagging and validation reference
+CloudWatchLogsCrossAccountService and CloudWatchLogsCrossAccountIntegrationTest
+at the same pinned Floci revision. CloudWatchLogsSubscriptionDeliveryService,
+ResourceArnBuilderTest and the vendored IAM resource/pass-role tables informed
+the subscription and authorization comparison. The Floci MIT license below also
+applies to these references.
+
 The X-Ray filter grammar, graph aggregation and trace-retention behavior
 reference Floci revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844.
 The Floci MIT license below also applies to that reference.

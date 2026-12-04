@@ -6,7 +6,7 @@ mod discovered;
 #[cfg(feature = "discovery")]
 pub use discovered::{deliver_discovered, handle_discovered};
 
-fn target<'a>(ctx: &Context, arn: &'a str) -> Result<(&'a str, &'a str), Error> {
+pub(super) fn target<'a>(ctx: &Context, arn: &'a str) -> Result<(&'a str, &'a str), Error> {
     let parts: Vec<_> = arn.splitn(6, ':').collect();
     if parts.len() != 6
         || parts[0] != "arn"
@@ -29,6 +29,16 @@ fn target<'a>(ctx: &Context, arn: &'a str) -> Result<(&'a str, &'a str), Error> 
         .filter(|v| !v.is_empty())
         .ok_or_else(|| invalid("Invalid destination ARN"))?;
     Ok((parts[2], name))
+}
+// Queue destinations are internal, validated physical ARNs. Keep the source account in
+// the compressed envelope while writing under the receiving stream's account/region.
+pub(super) fn delivery_context(mut ctx: Context, arn: &str) -> Context {
+    let parts: Vec<_> = arn.splitn(6, ':').collect();
+    if parts.len() == 6 {
+        ctx.account = parts[4].into();
+        ctx.region = parts[3].into();
+    }
+    ctx
 }
 fn validate_destination(_db: &Connection, ctx: &Context, arn: &str) -> Result<(), Error> {
     match target(ctx, arn)? {
@@ -124,7 +134,10 @@ fn handle_validated(
         }
     }
     let arn = required(input, "destinationArn")?;
-    let (kind, _) = target(ctx, arn)?;
+    let resolved = destinations::resolve(db, ctx, arn, required(input, "logGroupName")?)?;
+    let physical = resolved.as_ref().map(|v| v.1.as_str()).unwrap_or(arn);
+    let target_ctx = if resolved.is_some() { delivery_context(ctx.clone(), physical) } else { ctx.clone() };
+    let (kind, _) = target(&target_ctx, physical)?;
     let distribution = optional(input, "distribution")?.unwrap_or("ByLogStream");
     if !["ByLogStream", "Random"].contains(&distribution) {
         return Err(invalid("Invalid distribution"));
@@ -137,7 +150,7 @@ fn handle_validated(
     let role = optional(input, "roleArn")?;
     let role_prefix = format!("arn:{}:iam::{}:role/", ctx.partition(), ctx.account);
     if role.is_some_and(|v| !v.starts_with(&role_prefix) || v.len() <= role_prefix.len())
-        || (kind != "lambda" && role.is_none())
+        || (resolved.is_none() && kind != "lambda" && role.is_none())
     {
         return Err(invalid(
             "A local account roleArn is required for stream destinations",
@@ -154,7 +167,7 @@ fn handle_validated(
                 )
                 .optional()?
                 .unwrap_or(false);
-            if saved {
+            if saved || resolved.as_ref().is_some_and(|v| v.2) {
                 return Err(Error::new(
                     "ServiceDisabled",
                     "Subscription requires service discovery",
@@ -164,7 +177,7 @@ fn handle_validated(
         }
     };
     if !remote {
-        validate_destination(db, ctx, arn)?;
+        validate_destination(db, &target_ctx, physical)?;
     }
     let old: Option<String> = db
         .query_row(
@@ -207,7 +220,7 @@ fn handle_validated(
     if input.get("applyOnTransformedLogs").is_some() {
         doc["applyOnTransformedLogs"] = json!(false);
     }
-    db.execute("INSERT INTO logs_subscription_filters(group_id,name,document,remote,revision) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(group_id,name) DO UPDATE SET document=excluded.document,remote=excluded.remote,revision=excluded.revision,disabled_until=0,last_error=NULL",params![group_id,name,doc.to_string(),remote,uuid::Uuid::new_v4().to_string()])?;
+    db.execute("INSERT INTO logs_subscription_filters(group_id,name,document,remote,revision,destination_id) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(group_id,name) DO UPDATE SET document=excluded.document,remote=excluded.remote,revision=excluded.revision,destination_id=excluded.destination_id,disabled_until=0,last_error=NULL",params![group_id,name,doc.to_string(),remote,uuid::Uuid::new_v4().to_string(),resolved.as_ref().map(|v| &v.0)])?;
     Ok(json!({}))
 }
 
@@ -222,16 +235,22 @@ pub(super) fn ingest(
     if events.is_empty() {
         return Ok(());
     }
-    let mut stmt=db.prepare("SELECT document,remote FROM logs_subscription_filters WHERE group_id=?1 AND disabled_until<=?2 ORDER BY name")?;
+    let mut stmt=db.prepare("SELECT document,remote,destination_id FROM logs_subscription_filters WHERE group_id=?1 AND disabled_until<=?2 ORDER BY name")?;
     let configs = stmt
         .query_map(params![group_id, now()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<String>>(2)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (raw, _remote) in configs {
+    for (raw, _remote, destination_id) in configs {
         let config: Value = serde_json::from_str(&raw)?;
+        let physical: Option<String> = if let Some(id) = &destination_id {
+            let target = db.query_row("SELECT json_extract(document,'$.targetArn') FROM logs_destinations WHERE id=?1", [id], |r|r.get::<_,String>(0)).optional()?;
+            if target.is_none() { continue; }
+            target
+        } else { None };
+
         #[cfg(feature = "lambda")]
-        if !_remote
+        if destination_id.is_none() && !_remote
             && crate::lambda::own_subscription_logs(
                 db,
                 ctx,
@@ -267,7 +286,7 @@ pub(super) fn ingest(
             db,
             group_id,
             name,
-            required(&config, "destinationArn")?,
+            physical.as_deref().unwrap_or(required(&config, "destinationArn")?),
             &partition,
             &envelope,
             &matched,
@@ -316,6 +335,6 @@ fn queue(
             &events[middle..],
         );
     }
-    db.execute("INSERT INTO logs_subscription_pending(group_id,name,destination,partition_key,payload,created,available,remote,revision) SELECT ?1,?2,?3,?4,?5,?6,?6,remote,revision FROM logs_subscription_filters WHERE group_id=?1 AND name=?2",params![group,name,destination,partition,bytes,now()])?;
+    db.execute("INSERT INTO logs_subscription_pending(group_id,name,destination,partition_key,payload,created,available,remote,revision,destination_id) SELECT ?1,?2,?3,?4,?5,?6,?6,remote,revision,destination_id FROM logs_subscription_filters WHERE group_id=?1 AND name=?2",params![group,name,destination,partition,bytes,now()])?;
     Ok(())
 }

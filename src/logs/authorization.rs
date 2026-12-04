@@ -149,6 +149,9 @@ pub(super) fn check(
     if action == "PutDeliveryDestination" && input["deliveryDestinationConfiguration"]["destinationResourceArn"].is_string() {
         context.insert("logs:deliverydestinationresourcearn".into(), input["deliveryDestinationConfiguration"]["destinationResourceArn"].clone());
     }
+    if action == "PutSubscriptionFilter" && input["destinationArn"].is_string() {
+        context.insert("logs:destinationarn".into(), input["destinationArn"].clone());
+    }
     for (resource, group_name) in targets(db, ctx, action, input)? {
         let mut context = context.clone();
         context.insert("aws:resourceaccount".into(), json!(ctx.account));
@@ -171,6 +174,14 @@ pub(super) fn check(
                 context.insert(format!("aws:resourcetag/{}", key.to_lowercase()), value.clone());
             }
         }
+        if destinations::is_resource(&resource) {
+            if let Some(account) = resource.split(':').nth(4) {
+                context.insert("aws:resourceaccount".into(), json!(account));
+            }
+            for (key, value) in destinations::tags(db, ctx, &resource)?.as_object().expect("tags") {
+                context.insert(format!("aws:resourcetag/{}", key.to_lowercase()), value.clone());
+            }
+        }
         let operation = format!("logs:{action}");
         if !allowed(&snapshot, &operation, &resource, &context)? {
             return Err(denied(ctx, &operation, &resource));
@@ -183,7 +194,7 @@ pub(super) fn check(
                 return Err(denied(ctx, "logs:TagResource", bare));
             }
         }
-        if matches!(action, "PutDeliverySource" | "PutDeliveryDestination" | "CreateDelivery")
+        if matches!(action, "PutDeliverySource" | "PutDeliveryDestination" | "CreateDelivery" | "PutDestination")
             && input["tags"].as_object().is_some_and(|v| !v.is_empty())
             && (action != "CreateDelivery" || resource == delivery::arn(ctx, "delivery", "*"))
             && !allowed(&snapshot, "logs:TagResource", &resource, &context)?
@@ -199,7 +210,7 @@ pub(super) fn check(
                 return Err(denied(ctx, "logs:Unmask", &group_resource));
             }
         }
-        if action == "PutSubscriptionFilter" {
+        if matches!(action, "PutSubscriptionFilter" | "PutDestination") {
             if let Some(role) = input["roleArn"].as_str() {
                 context.retain(|key, _| !key.starts_with("aws:resourcetag/"));
                 context.insert(
@@ -252,6 +263,9 @@ fn targets(
     action: &str,
     input: &Value,
 ) -> Result<Vec<(String, Option<String>)>, Error> {
+    if let Some(resources) = destinations::targets(ctx, action, input) {
+        return Ok(resources.into_iter().map(|resource| (resource, None)).collect());
+    }
     if let Some(resources) = delivery::targets(db, ctx, action, input)? {
         return Ok(resources.into_iter().map(|resource| (resource, None)).collect());
     }
@@ -379,6 +393,9 @@ fn targets(
             format!("{base}:*")
         };
         targets.push((resource, Some(name)));
+    }
+    if action == "PutSubscriptionFilter" && input["destinationArn"].as_str().is_some_and(destinations::is_resource) {
+        targets.push((input["destinationArn"].as_str().expect("ARN").into(), None));
     }
     Ok(targets)
 }

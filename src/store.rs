@@ -822,6 +822,11 @@ impl Store {
                 message TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS logs_event_order ON logs_events(stream_id,timestamp,ingested,id);
+            CREATE TABLE IF NOT EXISTS logs_destinations (
+                id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
+                document TEXT NOT NULL,tags TEXT NOT NULL,remote INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(account,region,name)
+            );
             CREATE TABLE IF NOT EXISTS logs_subscription_filters (
                 group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,
                 name TEXT NOT NULL,document TEXT NOT NULL,disabled_until INTEGER NOT NULL DEFAULT 0,last_error TEXT,
@@ -892,6 +897,15 @@ impl Store {
             if !connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='remote')"), [], |r| r.get::<_,bool>(0))? {
                 connection.execute_batch(&format!("BEGIN; ALTER TABLE {table} ADD COLUMN remote INTEGER NOT NULL DEFAULT 0; ALTER TABLE {table} ADD COLUMN revision TEXT NOT NULL DEFAULT ''; COMMIT;"))?;
             }
+        }
+        #[cfg(feature = "logs")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_subscription_filters') WHERE name='destination_id')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("BEGIN;
+                ALTER TABLE logs_subscription_filters ADD COLUMN destination_id TEXT;
+                ALTER TABLE logs_subscription_pending ADD COLUMN destination_id TEXT REFERENCES logs_destinations(id) ON DELETE CASCADE;
+                CREATE INDEX logs_subscription_logical_destination ON logs_subscription_filters(destination_id);
+                CREATE INDEX logs_subscription_pending_destination ON logs_subscription_pending(destination_id);
+                COMMIT;")?;
         }
         #[cfg(all(feature = "ec2", any(feature = "logs", feature = "discovery")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ec2_log_sources (

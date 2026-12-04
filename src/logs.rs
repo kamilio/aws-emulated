@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 mod authorization;
 mod definitions;
 mod delivery;
+mod destinations;
 #[cfg(feature = "discovery")]
 mod discovered;
 mod encryption;
@@ -49,6 +50,14 @@ pub async fn handle_discovered(
             | "GetLogRecord"
     ) {
         return discovered::handle(store, services, ctx, action, input).await;
+    }
+    if action == "PutDestination" {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        authorization::check(&tx, ctx, action, input)?;
+        let result = destinations::handle(&tx, ctx, action, input, services.is_some())?;
+        tx.commit()?;
+        return Ok(result);
     }
     if action == "PutMetricFilter" {
         let mut db = store.lock()?;
@@ -314,6 +323,13 @@ fn dispatch_prepared(
             )?;
             json!({})
         }
+        "PutDestination" | "PutDestinationPolicy" | "DeleteDestination" | "DescribeDestinations" => {
+            destinations::handle(db, ctx, action, input, false)?
+        }
+        "TagResource" | "UntagResource" | "ListTagsForResource"
+            if input["resourceArn"].as_str().is_some_and(destinations::is_resource) => {
+                destinations::handle(db, ctx, action, input, false)?
+            }
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["resourceArn"].as_str().is_some_and(delivery::is_resource) => {
                 delivery::handle(db, ctx, action, input)?
