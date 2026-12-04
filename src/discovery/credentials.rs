@@ -143,13 +143,13 @@ pub async fn verify_eks_token(store: &Store, ctx: &Context, input: &Value) -> Re
     crate::eks_identity::verify(store, &caller, field("ClusterName")?, field("Token")?, None).await
 }
 
-/// Private Kafka authentication callback verifies only the receiving owner's keys.
+/// Private native-service authentication verifies only the receiving owner's keys.
 #[cfg(any(feature = "iam", feature = "sts"))]
 pub async fn verify_msk_token(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let field = |key| {
         input[key]
             .as_str()
-            .ok_or_else(|| rejected("Invalid MSK verification request"))
+            .ok_or_else(|| rejected("Invalid native-service verification request"))
     };
     crate::msk_identity::verify(
         store,
@@ -160,7 +160,7 @@ pub async fn verify_msk_token(store: &Store, ctx: &Context, input: &Value) -> Re
         None,
     )
     .await
-    .map_err(|_| rejected("Invalid MSK authentication token"))
+    .map_err(|_| rejected("Invalid native-service authentication token"))
 }
 
 /// Verify a Function URL request at its key owner; payload bytes stay in Lambda.

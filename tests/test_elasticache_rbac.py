@@ -59,7 +59,7 @@ def test_user_group_api_validation_hashes_tags_scope_and_restart(emulator):
     assert [u['UserId'] for u in api.describe_users()['Users']] == ['default']
     for password in ['short', 'x'*129, 'x'*16+'@', 'x'*16+'/', 'x'*16+'"', 'x'*16+',']:
         failure('InvalidParameterValue', user, api=api, Passwords=[password])
-    failure('NotImplemented', user, api=api, AuthenticationMode={'Type':'iam'})
+    failure('InvalidParameterValue', user, api=api, UserName='different', AuthenticationMode={'Type':'iam'})
     group = users(api)
     assert group['Status'] == 'active' and set(group['UserIds']) == {'disabled','app'}
     assert active(api)['UserGroupIds'] == ['applications']

@@ -96,6 +96,8 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "CacheNodes" => "CacheNode",
                 "CacheSubnetGroups" => "CacheSubnetGroup",
                 "Subnets" => "Subnet",
+                "SubnetIds" => "SubnetId",
+                "SecurityGroupIds" => "SecurityGroupId",
                 "CacheParameterGroups" => "CacheParameterGroup",
                 "Parameters" => "Parameter",
                 "CacheEngineVersions" => "CacheEngineVersion",

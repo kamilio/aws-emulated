@@ -70,6 +70,7 @@ pub(super) async fn bind(caches: &Caches, doc: &Value) -> Result<(), Error> {
         return Ok(());
     }
     let id = required(&doc["Local"], "Id")?;
+    super::serverless::rate(caches, doc)?;
     let preferred = doc["TransitEncryptionMode"] == "preferred";
     let alias = super::client::aliases_default(doc);
     let mut listeners = caches.transports.lock().await;

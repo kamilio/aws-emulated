@@ -25,6 +25,8 @@ pub(super) fn aliases_default(doc: &Value) -> bool {
 pub(super) struct Tls {
     acceptor: TlsAcceptor,
     connector: TlsConnector,
+    rate: Option<Arc<super::serverless::Rate>>,
+    iam: Option<super::iam::Cache>,
 }
 impl Tls {
     pub(super) fn load(caches: &Caches, doc: &Value) -> Result<Self, Error> {
@@ -57,6 +59,18 @@ impl Tls {
         Ok(Self {
             acceptor: TlsAcceptor::from(Arc::new(server)),
             connector: TlsConnector::from(Arc::new(client)),
+            rate: super::serverless::rate(caches, doc)?,
+            iam: if let (Some(identity), Some(group)) =
+                (&caches.identity, text(doc, "ReplicationGroupId"))
+            {
+                Some(super::iam::Cache {
+                    identity: identity.clone(),
+                    context: context(doc)?,
+                    group: group.into(),
+                })
+            } else {
+                None
+            },
         })
     }
     pub(super) async fn serve(
@@ -82,11 +96,32 @@ impl Tls {
         let (input, mut output) = tokio::io::split(client);
         let (mut responses, mut requests) = tokio::io::split(upstream);
         let mut input = BufReader::new(input);
+        let (expiration, mut deadline) = watch::channel(None::<tokio::time::Instant>);
         let forward = async {
+            let mut transaction = false;
             loop {
                 let mut request = Request::read(&mut input).await?;
+                let begin = request.arg(0).eq_ignore_ascii_case(b"MULTI");
+                let end = request.arg(0).eq_ignore_ascii_case(b"EXEC")
+                    || request.arg(0).eq_ignore_ascii_case(b"DISCARD");
+                if let Some(rate) = &self.rate {
+                    rate.acquire(request.wire_len).await;
+                }
+                if let Some(iam) = &self.iam {
+                    if request.iam(iam, transaction).await {
+                        expiration.send_replace(Some(
+                            tokio::time::Instant::now() + Duration::from_secs(12 * 60 * 60),
+                        ));
+                    }
+                }
                 if *access.borrow() {
                     request.authentication();
+                }
+                if begin {
+                    transaction = true;
+                }
+                if end {
+                    transaction = false;
                 }
                 requests
                     .write_all(&request.bytes[..request.wire_len])
@@ -99,6 +134,14 @@ impl Tls {
         // Responses stay native, including RESP3 pushes, subscriptions and RDB
         // replication streams. Request parsing is never cancelled mid-frame.
         tokio::select! {
+            _ = async {
+                loop {
+                    let until=*deadline.borrow_and_update();
+                    if let Some(until)=until {
+                        tokio::select! { _=tokio::time::sleep_until(until)=>break, changed=deadline.changed()=>if changed.is_err(){break;} }
+                    } else if deadline.changed().await.is_err() { break; }
+                }
+            } => Ok(()),
             result = forward => result,
             result = tokio::io::copy(&mut responses, &mut output) => result.map(|_| ()),
         }
@@ -209,6 +252,50 @@ impl Request {
         }
         self.wire_len = bytes.len();
         self.bytes = bytes;
+    }
+    async fn iam(&mut self, iam: &super::iam::Cache, transaction: bool) -> bool {
+        if !self.arg(0).eq_ignore_ascii_case(b"AUTH") && !self.arg(0).eq_ignore_ascii_case(b"HELLO")
+        {
+            return false;
+        }
+        let mut args = self
+            .args
+            .iter()
+            .map(|r| self.bytes[r.clone()].to_vec())
+            .collect::<Vec<_>>();
+        let position = if self.arg(0).eq_ignore_ascii_case(b"AUTH") && self.args.len() == 3 {
+            Some(1)
+        } else if self.arg(0).eq_ignore_ascii_case(b"HELLO") && matches!(self.arg(1), b"2" | b"3") {
+            let mut index = 2;
+            let mut auth = None;
+            while index < args.len() {
+                if args[index].eq_ignore_ascii_case(b"AUTH") && index + 2 < args.len() {
+                    if auth.replace(index + 1).is_some() {
+                        return false;
+                    }
+                    index += 3;
+                } else if args[index].eq_ignore_ascii_case(b"SETNAME") && index + 1 < args.len() {
+                    index += 2;
+                } else {
+                    return false;
+                }
+            }
+            auth
+        } else {
+            None
+        };
+        if let Some(index) = position {
+            if let Some((password, valid)) = iam.password(&args[index], &args[index + 1]).await {
+                args[index + 1] = if transaction {
+                    uuid::Uuid::new_v4().simple().to_string().into_bytes()
+                } else {
+                    password.into_bytes()
+                };
+                self.replace(&args.iter().map(Vec::as_slice).collect::<Vec<_>>());
+                return valid && !transaction;
+            }
+        }
+        false
     }
     fn authentication(&mut self) {
         if self.arg(0).eq_ignore_ascii_case(b"AUTH") && matches!(self.args.len(), 2 | 3) {

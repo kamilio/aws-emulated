@@ -260,6 +260,21 @@ async fn reconcile_group(
             names.into_iter().chain(removing(&group)).collect(),
         )
         .await?;
+        if let Some(name) = text(&group["Local"], "Serverless") {
+            let db = store.lock()?;
+            remove(&db, &ctx, "serverlesscache", name)?;
+            remove(
+                &db,
+                &ctx,
+                "subnetgroup",
+                required(&group, "ReplicationGroupId")?,
+            )?;
+            caches
+                .serverless_limits
+                .lock()
+                .map_err(runtime_error)?
+                .remove(required(&group, "ARN")?);
+        }
         remove(
             &*store.lock()?,
             &ctx,
@@ -532,7 +547,11 @@ pub(super) async fn dispatch(
                 action,
                 input,
                 "ReplicationGroups",
-                groups.into_iter().map(public).collect(),
+                groups
+                    .into_iter()
+                    .filter(|g| g["Local"].get("Serverless").is_none())
+                    .map(public)
+                    .collect(),
             )
         }
         "DeleteReplicationGroup" => {

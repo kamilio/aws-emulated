@@ -19,9 +19,12 @@ mod logging;
 /// Native Redis children and their persistent data directories.
 pub struct Caches {
     executables: Vec<PathBuf>,
+    pub(super) identity: Option<super::iam::Identity>,
     runtimes: tokio::sync::OnceCell<Vec<super::engine::Runtime>>,
     pub(super) root: PathBuf,
     memory_unit_mib: u64,
+    pub(super) serverless_limits:
+        std::sync::Mutex<HashMap<String, std::sync::Arc<super::serverless::Rate>>>,
     pub(super) encrypted: super::encryption::Storage,
     pub(super) children: Mutex<HashMap<String, Child>>,
     pub(super) transports: Mutex<HashMap<String, super::transport::Listener>>,
@@ -38,14 +41,29 @@ impl Caches {
         };
         Ok(Self {
             executables: vec![executable],
+            identity: None,
             runtimes: tokio::sync::OnceCell::new(),
             encrypted: super::encryption::Storage::new(&fs::canonicalize(&root)?),
             root: fs::canonicalize(root)?,
             memory_unit_mib: 128,
+            serverless_limits: std::sync::Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
             transports: Mutex::new(HashMap::new()),
         })
+    }
+    /// Bind IAM token verification to this runtime's credential store and discovery.
+    pub fn with_identity(
+        mut self,
+        store: std::sync::Arc<Store>,
+        #[cfg(feature = "discovery")] services: Option<crate::discovery::Discovery>,
+    ) -> Self {
+        self.identity = Some(super::iam::Identity {
+            store,
+            #[cfg(feature = "discovery")]
+            services,
+        });
+        self
     }
     /// Select the native gocryptfs executable for encrypted caches and backups.
     pub fn with_encryption_runtime(mut self, executable: PathBuf) -> Self {
@@ -61,6 +79,9 @@ impl Caches {
         Ok(self)
     }
     fn maxmemory(&self, doc: &Value) -> Result<u64, Error> {
+        if let Some(bytes) = doc["Local"]["MaxMemory"].as_u64() {
+            return Ok(bytes);
+        }
         Ok(
             super::engine::memory_units(required(doc, "CacheNodeType")?)?
                 * self.memory_unit_mib
@@ -483,6 +504,7 @@ impl Caches {
                     tracing::warn!(%error,cluster=%doc["CacheClusterId"],"Cache resize will retry");
                     continue;
                 }
+                super::transport::bind(self, &doc).await?;
                 doc["Local"]
                     .as_object_mut()
                     .expect("local")
@@ -789,6 +811,32 @@ pub async fn dispatch_discovered(
 ) -> Result<Value, Error> {
     if matches!(
         action,
+        "CreateServerlessCache"
+            | "DescribeServerlessCaches"
+            | "ModifyServerlessCache"
+            | "DeleteServerlessCache"
+    ) {
+        return super::serverless::dispatch(store, caches, ctx, action, input).await;
+    }
+    // Backing nodes are private serverless implementation resources.
+    for (key, kind) in [
+        ("ReplicationGroupId", "replicationgroup"),
+        ("CacheClusterId", "cluster"),
+        ("CacheSubnetGroupName", "subnetgroup"),
+    ] {
+        if let Some(id) = text(input, key) {
+            let db = store.lock()?;
+            if let Ok(doc) = load(&db, ctx, kind, id) {
+                if doc["Local"].get("Serverless").is_some() {
+                    return Err(invalid(
+                        "Manage this resource through the serverless cache API",
+                    ));
+                }
+            }
+        }
+    }
+    if matches!(
+        action,
         "CreateCacheSubnetGroup" | "ModifyCacheSubnetGroup" | "DeleteCacheSubnetGroup"
     ) {
         #[cfg(feature = "discovery")]
@@ -1020,7 +1068,10 @@ async fn dispatch_checked(
             let standalone = boolean(input, "ShowCacheClustersNotInReplicationGroups", false)?;
             let docs = docs
                 .into_iter()
-                .filter(|doc| !standalone || doc.get("ReplicationGroupId").is_none())
+                .filter(|doc| {
+                    doc["Local"].get("Serverless").is_none()
+                        && (!standalone || doc.get("ReplicationGroupId").is_none())
+                })
                 .map(|doc| {
                     let mut doc = public(doc);
                     if !nodes {

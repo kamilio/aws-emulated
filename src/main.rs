@@ -396,7 +396,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "lambda")]
         functions,
         #[cfg(feature = "elasticache")]
-        caches: aws_mock::elasticache::Caches::new(args.redis_server, &args.data)?.with_runtimes(args.cache_runtime)?.with_memory_unit_mib(args.cache_memory_unit_mib)?.with_encryption_runtime(args.cache_cryptfs),
+        caches: aws_mock::elasticache::Caches::new(args.redis_server, &args.data)?.with_runtimes(args.cache_runtime)?.with_memory_unit_mib(args.cache_memory_unit_mib)?.with_encryption_runtime(args.cache_cryptfs).with_identity(store.clone(), services.clone()),
         #[cfg(feature = "rdsdata")]
         rds_data: Arc::new(aws_mock::rdsdata::DataApi::default()),
         #[cfg(feature = "rds")]
@@ -2366,7 +2366,7 @@ async fn dispatch(
         #[cfg(any(feature = "iam", feature = "sts"))]
         "AwsEmulatedCredentials" if request.action == "VerifyEksToken" => aws_mock::discovery::verify_eks_token(&app.store, &context, &request.input).await,
         #[cfg(any(feature = "iam", feature = "sts"))]
-        "AwsEmulatedCredentials" if request.action == "VerifyMskToken" => aws_mock::discovery::verify_msk_token(&app.store, &context, &request.input).await,
+        "AwsEmulatedCredentials" if matches!(request.action.as_str(), "VerifyMskToken" | "VerifyCacheToken") => aws_mock::discovery::verify_msk_token(&app.store, &context, &request.input).await,
         #[cfg(any(feature = "iam", feature = "sts"))]
         "AwsEmulatedCredentials" if request.action == "VerifyFunctionUrlRequest" => aws_mock::discovery::verify_function_url_request(&app.store, &context, &request.input).await,
         #[cfg(feature = "sns")]

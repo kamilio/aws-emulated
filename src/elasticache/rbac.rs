@@ -91,10 +91,15 @@ pub(super) fn project(
         vec![required(&doc, "UserGroupId")?.to_owned()]
     };
     let mut replicas = BTreeSet::new();
+    let mut serverless = BTreeSet::new();
     let mut pending = false;
     for id in groups {
         for group in related(db, ctx, &id)? {
-            replicas.insert(required(&group, "ReplicationGroupId")?.to_owned());
+            if let Some(name) = text(&group["Local"], "Serverless") {
+                serverless.insert(name.to_owned());
+            } else {
+                replicas.insert(required(&group, "ReplicationGroupId")?.to_owned());
+            }
             pending |= group["Local"]["RbacUpdating"] == true;
         }
     }
@@ -103,6 +108,7 @@ pub(super) fn project(
     }
     if kind == "usergroup" {
         doc["ReplicationGroups"] = json!(replicas);
+        doc["ServerlessCaches"] = json!(serverless);
     }
     Ok(public(doc))
 }
@@ -170,14 +176,30 @@ fn authentication(doc: &mut Value, input: &Value, creating: bool) -> Result<(), 
                 Ok(format!("{:x}",Sha256::digest(password.as_bytes())))
             }).collect::<Result<Vec<_>,Error>>()?
         }
-        "iam" => return Err(Error::unsupported("ElastiCache IAM authentication")),
+        "iam" if passwords.is_empty() => {
+            if doc["UserName"] != doc["UserId"] {
+                return Err(invalid(
+                    "IAM authentication requires identical UserId and UserName",
+                ));
+            }
+            let password = uuid::Uuid::new_v4().simple().to_string();
+            let hashes = vec![format!("{:x}", Sha256::digest(password.as_bytes()))];
+            doc["Local"]["IamPassword"] = json!(password);
+            doc["MinimumEngineVersion"] = json!("7.0");
+            hashes
+        }
         _ => {
             return Err(invalid(
                 "Invalid authentication mode or password combination",
             ));
         }
     };
-    doc["Authentication"] = if kind == "password" {
+    if kind != "iam" {
+        doc["Local"].as_object_mut().unwrap().remove("IamPassword");
+    }
+    doc["Authentication"] = if kind == "iam" {
+        json!({"Type":"iam"})
+    } else if kind == "password" {
         json!({"Type":"password","PasswordCount":hashes.len()})
     } else {
         json!({"Type":"no-password"})
@@ -438,6 +460,11 @@ pub(super) async fn dispatch(
 ) -> Result<Value, Error> {
     let response = if matches!(action, "CreateUser" | "ModifyUser") {
         let doc = prepare_user(&*store.lock()?, ctx, action, input)?;
+        if doc["Authentication"]["Type"] == "iam" && caches.identity.is_none() {
+            return Err(Error::unsupported(
+                "Bind Caches::with_identity to enable IAM authentication",
+            ));
+        }
         caches.validate_acl(&doc).await?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;

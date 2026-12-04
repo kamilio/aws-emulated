@@ -12,6 +12,7 @@ mod cluster;
 mod encryption;
 mod endpoints;
 mod engine;
+mod iam;
 mod network;
 mod rbac;
 mod replication;
@@ -19,6 +20,7 @@ mod replication;
 mod role;
 mod runtime;
 mod scaling;
+mod serverless;
 mod snapshots;
 mod transport;
 pub use runtime::{Caches, dispatch, dispatch_discovered};
@@ -161,7 +163,11 @@ fn handle_checked(
                 action,
                 input,
                 &format!("{key}s"),
-                values.into_iter().map(public).collect(),
+                values
+                    .into_iter()
+                    .filter(|v| v["Local"].get("Serverless").is_none())
+                    .map(public)
+                    .collect(),
             )?
         }
         "DeleteCacheSubnetGroup" | "DeleteCacheParameterGroup" => {
@@ -429,6 +435,7 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
         let mut error = Error::new(
             match kind {
                 "snapshot" => "SnapshotNotFoundFault",
+                "serverlesscache" => "ServerlessCacheNotFoundFault",
                 "user" => "UserNotFound",
                 "usergroup" => "UserGroupNotFound",
                 "cluster" => "CacheClusterNotFound",
@@ -448,6 +455,7 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
         Ok(_) => Err(Error::new(
             match kind {
                 "snapshot" => "SnapshotAlreadyExistsFault",
+                "serverlesscache" => "ServerlessCacheAlreadyExistsFault",
                 "user" => "UserAlreadyExists",
                 "usergroup" => "UserGroupAlreadyExists",
                 "cluster" => "CacheClusterAlreadyExists",
@@ -514,6 +522,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
             | "user"
             | "usergroup"
             | "snapshot"
+            | "serverlesscache"
     ) || name.is_empty()
     {
         return Err(invalid("Invalid ElastiCache ARN"));
@@ -626,7 +635,16 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         .as_object()
         .ok_or_else(|| invalid("Expected Query fields"))?
     {
-        if let Some(tail) = key.strip_prefix(&format!("{prefix}.{member}.")) {
+        if let Some(tail) = key
+            .strip_prefix(&format!("{prefix}.{member}."))
+            .or_else(|| {
+                if prefix == "SubnetIds" {
+                    key.strip_prefix("SubnetIds.SubnetId.")
+                } else {
+                    None
+                }
+            })
+        {
             let (index, field) = tail.split_once('.').unwrap_or((tail, "Value"));
             let index = index
                 .parse::<usize>()

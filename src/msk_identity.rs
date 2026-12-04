@@ -1,4 +1,4 @@
-//! Verify Kafka SigV4 tokens at their IAM/STS owner without exporting secrets.
+//! Verify native-service SigV4 tokens at their IAM/STS owner without exporting secrets.
 use crate::{Context, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
@@ -26,7 +26,38 @@ pub async fn verify(
     payload: &[u8],
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> io::Result<Value> {
-    let (host, fields) = if mechanism == "OAUTHBEARER" {
+    let cache = mechanism == "ELASTICACHE_IAM";
+    let (host, fields) = if cache {
+        let raw = std::str::from_utf8(payload).map_err(|_| denied())?;
+        let url = url::Url::parse(&format!("http://{raw}")).map_err(|_| denied())?;
+        if url.host_str() != Some(expected_host)
+            || url.path() != "/"
+            || url.fragment().is_some()
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(denied());
+        }
+        let mut fields = BTreeMap::new();
+        for (key, value) in url.query_pairs() {
+            if !(FIELDS.contains(&key.as_ref()) || matches!(key.as_ref(), "User" | "ResourceType"))
+                || fields
+                    .insert(key.into_owned(), value.into_owned())
+                    .is_some()
+            {
+                return Err(denied());
+            }
+        }
+        if fields.get("User").is_none_or(|s| s.is_empty())
+            || fields
+                .get("ResourceType")
+                .is_some_and(|s| s != "ServerlessCache")
+        {
+            return Err(denied());
+        }
+        (expected_host.to_owned(), fields)
+    } else if mechanism == "OAUTHBEARER" {
         // RFC 7628: accept no channel binding or alternate authorization identity.
         let text = std::str::from_utf8(payload).map_err(|_| denied())?;
         let rest = text.strip_prefix("n,,\x01").ok_or_else(denied)?;
@@ -115,7 +146,12 @@ pub async fn verify(
     };
 
     let field = |name| fields.get(name).map(String::as_str).ok_or_else(denied);
-    if field("Action")? != "kafka-cluster:Connect"
+    if field("Action")?
+        != if cache {
+            "connect"
+        } else {
+            "kafka-cluster:Connect"
+        }
         || field("X-Amz-Algorithm")? != "AWS4-HMAC-SHA256"
         || field("X-Amz-SignedHeaders")? != "host"
     {
@@ -126,7 +162,12 @@ pub async fn verify(
     let date = field("X-Amz-Date")?;
     if scope.len() != 5
         || scope[2] != target.region
-        || scope[3] != "kafka-cluster"
+        || scope[3]
+            != if cache {
+                "elasticache"
+            } else {
+                "kafka-cluster"
+            }
         || scope[4] != "aws4_request"
         || date.len() != 16
         || !date.is_ascii()
@@ -174,7 +215,7 @@ pub async fn verify(
             None
         };
         if let Some(authority) = authority {
-            let identity = services.json(target, authority, "AwsEmulatedCredentials.VerifyMskToken",
+            let identity = services.json(target, authority, if cache {"AwsEmulatedCredentials.VerifyCacheToken"} else {"AwsEmulatedCredentials.VerifyMskToken"},
                     &serde_json::json!({"Host":host,"Mechanism":mechanism,"Payload":std::str::from_utf8(payload).map_err(|_|denied())?}))
                     .await.map_err(|_|denied())?;
             let expiration = identity["Expiration"].as_f64().ok_or_else(denied)?;
@@ -276,7 +317,7 @@ pub async fn verify(
         return Err(denied());
     }
     Ok(
-        serde_json::json!({"Principal":principal,"Expiration":expiration,"Account":account,"AccessKeyId":key}),
+        serde_json::json!({"Principal":principal,"Expiration":expiration,"Account":account,"AccessKeyId":key,"Identity":caller.identity}),
     )
 }
 
