@@ -517,6 +517,57 @@ fn concurrent_create_and_storage_failures_preserve_registry() {
     );
 }
 
+#[test]
+fn deletion_racing_creation_cannot_leave_dangling_deliveries() {
+    let dir = Directory::new();
+    let store = Arc::new(dir.open());
+    for index in 0..16 {
+        let name = format!("race-{index}");
+        let request = pair(&store, &name);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let create = {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                logs::handle(&store, &context(), "CreateDelivery", &request)
+            })
+        };
+        barrier.wait();
+        let deleted = logs::handle(
+            &store,
+            &context(),
+            "DeleteDeliverySource",
+            &json!({"name":name}),
+        );
+        match create.join().unwrap() {
+            Ok(created) => {
+                assert_eq!(deleted.unwrap_err().code, "ConflictException");
+                call(&store, "GetDeliverySource", json!({"name":name}));
+                call(
+                    &store,
+                    "DeleteDelivery",
+                    json!({"id":created["delivery"]["id"]}),
+                );
+                call(&store, "DeleteDeliverySource", json!({"name":name}));
+            }
+            Err(error) => {
+                deleted.unwrap();
+                assert_eq!(error.code, "ResourceNotFoundException");
+                assert_eq!(
+                    call(
+                        &store,
+                        "DescribeDeliveries",
+                        json!({"deliverySourceNames":[name]})
+                    )["deliveries"],
+                    json!([])
+                );
+            }
+        }
+        call(&store, "DeleteDeliveryDestination", json!({"name":name}));
+    }
+}
+
 #[cfg(feature = "iam")]
 #[test]
 fn delivery_permissions_check_targets_tags_boundaries_and_current_grants() {
@@ -567,6 +618,27 @@ fn delivery_permissions_check_targets_tags_boundaries_and_current_grants() {
             .unwrap_err()
             .code,
         "AccessDeniedException"
+    );
+    let target_arn = "arn:aws:logs:us-east-1:000000000000:delivery-destination:conditional";
+    policy(
+        json!([{"Effect":"Allow","Action":"logs:PutDeliveryDestination","Resource":target_arn,"Condition":{"ArnEquals":{"logs:DeliveryDestinationResourceArn":"arn:aws:s3:::permitted"}}}]),
+    );
+    let permitted = json!({"name":"conditional","deliveryDestinationConfiguration":{"destinationResourceArn":"arn:aws:s3:::permitted"}});
+    logs::handle(&store, &ctx, "PutDeliveryDestination", &permitted).unwrap();
+    let refused = json!({"name":"conditional","deliveryDestinationConfiguration":{"destinationResourceArn":"arn:aws:s3:::refused"}});
+    assert_eq!(
+        logs::handle(&store, &ctx, "PutDeliveryDestination", &refused)
+            .unwrap_err()
+            .code,
+        "AccessDeniedException"
+    );
+    assert_eq!(
+        call(
+            &store,
+            "GetDeliveryDestination",
+            json!({"name":"conditional"})
+        )["deliveryDestination"]["deliveryDestinationConfiguration"],
+        permitted["deliveryDestinationConfiguration"]
     );
     let request = pair(&store, "scoped");
     policy(
