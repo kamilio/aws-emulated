@@ -10,6 +10,7 @@ mod automatic;
 mod client;
 mod endpoints;
 mod engine;
+mod encryption;
 mod network;
 mod rbac;
 mod replication;

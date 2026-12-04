@@ -20,7 +20,9 @@ mod logging;
 pub struct Caches {
     executables: Vec<PathBuf>,
     runtimes: tokio::sync::OnceCell<Vec<super::engine::Runtime>>,
-    root: PathBuf,
+    pub(super) root: PathBuf,
+    memory_unit_mib: u64,
+    pub(super) encrypted: super::encryption::Storage,
     pub(super) children: Mutex<HashMap<String, Child>>,
     pub(super) transports: Mutex<HashMap<String, super::transport::Listener>>,
     pub(super) endpoints: Mutex<HashMap<String, super::endpoints::Endpoints>>,
@@ -37,17 +39,45 @@ impl Caches {
         Ok(Self {
             executables: vec![executable],
             runtimes: tokio::sync::OnceCell::new(),
+            encrypted: super::encryption::Storage::new(&fs::canonicalize(&root)?),
             root: fs::canonicalize(root)?,
+            memory_unit_mib: 128,
             children: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
             transports: Mutex::new(HashMap::new()),
         })
     }
+    /// Select the native gocryptfs executable for encrypted caches and backups.
+    pub fn with_encryption_runtime(mut self, executable: PathBuf) -> Self {
+        self.encrypted.executable = executable;
+        self
+    }
+    /// Local memory budget for a micro node; larger node sizes scale this unit.
+    pub fn with_memory_unit_mib(mut self, mib: u64) -> Result<Self, Error> {
+        if !(1..=1048576).contains(&mib) {
+            return Err(invalid("Cache memory unit must be 1 to 1048576 MiB"));
+        }
+        self.memory_unit_mib = mib;
+        Ok(self)
+    }
+    fn maxmemory(&self, doc: &Value) -> Result<u64, Error> {
+        Ok(
+            super::engine::memory_units(required(doc, "CacheNodeType")?)?
+                * self.memory_unit_mib
+                * 1024
+                * 1024,
+        )
+    }
     pub(super) fn directory(&self, doc: &Value) -> Result<PathBuf, Error> {
         let id = required(&doc["Local"], "Id")?;
         uuid::Uuid::parse_str(id)
             .map_err(|_| Error::internal("Invalid cache directory identifier"))?;
-        Ok(self.root.join(id))
+        let root = if doc["AtRestEncryptionEnabled"] == true {
+            self.encrypted.path()?
+        } else {
+            &self.root
+        };
+        Ok(root.join(id))
     }
     /// Add another installed Redis or Valkey version without changing existing caches.
     pub fn with_runtimes(
@@ -105,7 +135,7 @@ impl Caches {
                 ))
             })
     }
-    fn child_command(&self, executable: &Path) -> Command {
+    pub(super) fn child_command(&self, executable: &Path) -> Command {
         let mut cmd = Command::new(executable);
         cmd.kill_on_drop(true);
         #[cfg(target_os = "linux")]
@@ -161,6 +191,9 @@ impl Caches {
         doc: &Value,
     ) -> Result<bool, Error> {
         let id = required(&doc["Local"], "Id")?;
+        if doc["AtRestEncryptionEnabled"] == true {
+            self.encrypted.ensure(self).await?;
+        }
         let directory = self.directory(doc)?;
         if let Some(child) = live.get_mut(id) {
             if child.try_wait().map_err(runtime_error)?.is_none() {
@@ -186,11 +219,12 @@ impl Caches {
         )?;
         let node = &doc["CacheNodes"][0];
         let mut config = format!(
-            "daemonize no\nsupervised no\nbind {}\nport {}\nprotected-mode yes\ndir {}\npidfile {}\nlogfile \"\"\nappendonly yes\nappendfsync always\nsave \"\"\nmaxmemory 134217728\n",
+            "daemonize no\nsupervised no\nbind {}\nport {}\nprotected-mode yes\ndir {}\npidfile {}\nlogfile \"\"\nappendonly yes\nappendfsync always\nsave \"\"\nmaxmemory {}\n",
             required(&node["Endpoint"], "Address")?,
             super::transport::ports(doc)?.0,
             json!(directory.to_string_lossy()),
-            json!(directory.join("redis.pid").to_string_lossy())
+            json!(directory.join("redis.pid").to_string_lossy()),
+            self.maxmemory(doc)?
         );
         config.push_str("repl-diskless-sync-delay 0\nshutdown-on-sigterm force now\nunixsocket admin.sock\nunixsocketperm 700\n");
         if doc["TransitEncryptionEnabled"] == true {
@@ -308,6 +342,9 @@ impl Caches {
         ])
     }
     pub async fn recover(&self, store: &Store) -> Result<(), Error> {
+        if self.encrypted.exists() {
+            self.encrypted.ensure(self).await?;
+        }
         let mut live = self.children.lock().await;
         let clusters = all_clusters(store)?;
         for mut doc in clusters {
@@ -388,6 +425,9 @@ impl Caches {
     }
     /// Detect exited children and apply durable parameter updates.
     pub async fn tick(&self, store: &Store) -> Result<(), Error> {
+        if self.encrypted.exists() {
+            self.encrypted.ensure(self).await?;
+        }
         let mut live = self.children.lock().await;
         self.refresh(store, &mut live).await?;
         super::replication::reconcile(store, self, &mut live).await?;
@@ -407,6 +447,43 @@ impl Caches {
                     tracing::warn!(%error,"Cache deletion remains pending");
                 }
                 continue;
+            }
+            if doc["CacheClusterStatus"] == "deleting" {
+                continue;
+            }
+            if doc["Local"]["RestartRequired"] == true {
+                if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
+                    stop_child(&mut child).await;
+                }
+                if let Err(error) = self.start(store, live, &doc).await {
+                    tracing::warn!(%error,cluster=%doc["CacheClusterId"],"Cache upgrade will retry");
+                    continue;
+                }
+                available(&mut doc);
+                save_cluster(store, &doc)?;
+            }
+            if doc["Local"]["MemoryUpdating"] == true {
+                if let Err(error) = command(
+                    self,
+                    &doc,
+                    &[
+                        "CONFIG".into(),
+                        "SET".into(),
+                        "maxmemory".into(),
+                        self.maxmemory(&doc)?.to_string(),
+                    ],
+                )
+                .await
+                {
+                    tracing::warn!(%error,cluster=%doc["CacheClusterId"],"Cache resize will retry");
+                    continue;
+                }
+                doc["Local"]
+                    .as_object_mut()
+                    .expect("local")
+                    .remove("MemoryUpdating");
+                doc["CacheClusterStatus"] = json!("available");
+                save_cluster(store, &doc)?;
             }
             if doc["CacheClusterStatus"] != "available" {
                 continue;
@@ -451,6 +528,7 @@ impl Caches {
         for (_, mut child) in self.children.lock().await.drain() {
             stop_child(&mut child).await;
         }
+        self.encrypted.stop().await;
     }
 }
 pub(super) async fn stop_child(child: &mut Child) {
@@ -527,6 +605,14 @@ pub(super) fn save_cluster(store: &Store, doc: &Value) -> Result<(), Error> {
 pub(super) fn available(doc: &mut Value) {
     doc["CacheClusterStatus"] = json!("available");
     doc["Local"]["Initialized"] = json!(true);
+    doc["Local"]
+        .as_object_mut()
+        .expect("local")
+        .remove("RestartRequired");
+    doc["Local"]
+        .as_object_mut()
+        .expect("local")
+        .remove("MemoryUpdating");
     doc["Local"]
         .as_object_mut()
         .expect("local")
@@ -743,6 +829,9 @@ async fn dispatch_checked(
     input: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    if caches.encrypted.exists() || boolean(input, "AtRestEncryptionEnabled", false)? {
+        caches.encrypted.ensure(caches).await?;
+    }
     let mut resolved;
     let input = if matches!(action, "CreateCacheCluster" | "CreateReplicationGroup") {
         let runtime = caches.engine(input).await?;
@@ -772,6 +861,42 @@ async fn dispatch_checked(
         }
         tracing::warn!(%error, "Cache parameter application remains pending");
     }
+    let mut updated;
+    let input = if matches!(action, "ModifyCacheCluster" | "ModifyReplicationGroup")
+        && (input.get("Engine").is_some() || input.get("EngineVersion").is_some())
+    {
+        let source = {
+            let db = store.lock()?;
+            if action == "ModifyCacheCluster" {
+                load(&db, ctx, "cluster", required(input, "CacheClusterId")?)?
+            } else {
+                let group = load(
+                    &db,
+                    ctx,
+                    "replicationgroup",
+                    required(input, "ReplicationGroupId")?,
+                )?;
+                load(&db, ctx, "cluster", required(&group["Local"], "Primary")?)?
+            }
+        };
+        let mut target = source.clone();
+        if let Some(engine) = input.get("Engine") {
+            if engine != &source["Engine"] {
+                target.as_object_mut().unwrap().remove("EngineVersion");
+            }
+            target["Engine"] = engine.clone();
+        }
+        if let Some(version) = input.get("EngineVersion") {
+            target["EngineVersion"] = version.clone();
+        }
+        let engine = caches.engine(&target).await?;
+        updated = input.clone();
+        updated["Engine"] = json!(engine.engine);
+        updated["EngineVersion"] = json!(engine.version);
+        &updated
+    } else {
+        input
+    };
     #[cfg(feature = "discovery")]
     let prepared = network::prepare(store, ctx, action, input, services).await?;
     #[cfg(not(feature = "discovery"))]
@@ -954,8 +1079,7 @@ async fn dispatch_checked(
                     "Cache must be available",
                 ));
             }
-            // Supported settings are immediate; engine/node-type changes are
-            // still rejected below. Keep validating the caller's boolean.
+            super::engine::modify(&*store.lock()?, ctx, &mut doc, input)?;
             boolean(input, "ApplyImmediately", false)?;
             for (key, value) in input.as_object().expect("query") {
                 match key.as_str() {
@@ -990,11 +1114,7 @@ async fn dispatch_checked(
                         doc[key] = json!(super::automatic::retention(input, &doc)?);
                     }
                     "NumCacheNodes" if value == "1" => {}
-                    "EngineVersion"
-                        if value == &doc["EngineVersion"]
-                            || value == "7.0" && doc["EngineVersion"] == "7.0.15" => {}
-                    "Engine" if value == "redis" => {}
-                    "CacheNodeType" if value == &doc["CacheNodeType"] => {}
+                    "Engine" | "EngineVersion" | "CacheNodeType" => {}
                     _ => {
                         return Err(Error::unsupported(&format!(
                             "ElastiCache ModifyCacheCluster {key}"
@@ -1033,6 +1153,7 @@ pub(super) fn create(
     let version = required(input, "EngineVersion")?;
     let family = super::engine::family(engine, version)?;
     let class = required(input, "CacheNodeType")?;
+    super::engine::memory_units(class)?;
     if !class.starts_with("cache.")
         || !class
             .bytes()
@@ -1060,7 +1181,7 @@ pub(super) fn create(
             "AZMode" if value == "single-az" => {}
             "NetworkType" | "IpDiscovery" if value == "ipv4" => {}
             "TransitEncryptionEnabled" | "TransitEncryptionMode" | "AuthToken" => {}
-            "SnapshotRetentionLimit" => {}
+            "SnapshotRetentionLimit" | "AtRestEncryptionEnabled" => {}
             "SecurityGroupIds" if value == "" => {}
             _ if key.starts_with("Tags.Tag.")
                 || key.starts_with("SecurityGroupIds.SecurityGroupId.") => {}
@@ -1120,6 +1241,7 @@ pub(super) fn create(
     window(snapshot, false)?;
     let mut doc = json!({"CacheClusterId":name,"ARN":arn(ctx,"cluster",&name),"CacheNodeType":class,"Engine":engine,"EngineVersion":version,"CacheClusterStatus":"creating","NumCacheNodes":1,"PreferredAvailabilityZone":text(input,"PreferredAvailabilityZone").map(str::to_owned).unwrap_or_else(||format!("{}a",ctx.region)),"CacheClusterCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredMaintenanceWindow":maintenance,"PendingModifiedValues":{},"CacheSecurityGroups":[],"CacheParameterGroup":{"CacheParameterGroupName":group,"ParameterApplyStatus":"in-sync","CacheNodeIdsToReboot":[]},"CacheNodes":[{"CacheNodeId":"0001","CacheNodeStatus":"creating","CacheNodeCreateTime":chrono::Utc::now().to_rfc3339(),"Endpoint":{"Address":address,"Port":port},"ParameterGroupStatus":"in-sync"}],"AutoMinorVersionUpgrade":boolean(input,"AutoMinorVersionUpgrade",true)?,"SecurityGroups":[],"SnapshotRetentionLimit":0,"SnapshotWindow":snapshot,"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":false,"ReplicationGroupLogDeliveryEnabled":false,"LogDeliveryConfigurations":[],"NetworkType":"ipv4","IpDiscovery":"ipv4","Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":false,"SubnetIds":[]}});
     doc["SnapshotRetentionLimit"] = json!(super::automatic::retention(input, &doc)?);
+    doc["AtRestEncryptionEnabled"] = json!(boolean(input, "AtRestEncryptionEnabled", false)?);
     doc["TransitEncryptionEnabled"] = json!(encrypted);
     if encrypted {
         doc["TransitEncryptionMode"] =

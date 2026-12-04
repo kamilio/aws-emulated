@@ -104,6 +104,7 @@ pub(super) fn create(
         "ReplicationGroupId",
         "Engine",
         "EngineVersion",
+        "AtRestEncryptionEnabled",
         "CacheNodeType",
         "CacheClusterCreateTime",
         "PreferredAvailabilityZone",
@@ -421,7 +422,7 @@ async fn reconcile_one(store: &Store, caches: &Caches, doc: &mut Value) -> Resul
         let archive = directory.join("snapshot.rdb");
         if !archive.exists() {
             if let Some(id) = text(&doc["Local"], "CopySourceId") {
-                let source = caches.directory(&json!({"Local":{"Id":id}}))?;
+                let source = caches.directory(&json!({"Local":{"Id":id},"AtRestEncryptionEnabled":doc["AtRestEncryptionEnabled"]}))?;
                 copy_file(&source.join("snapshot.rdb"), &archive)?;
             } else {
                 let source = load(
@@ -487,7 +488,11 @@ pub(super) fn restore(
     let snapshot = load(db, ctx, "snapshot", &name.to_lowercase())?;
     ready(&snapshot)?;
     super::engine::compatible(&snapshot, doc)?;
+    if snapshot["AtRestEncryptionEnabled"] == true {
+        doc["AtRestEncryptionEnabled"] = json!(true);
+    }
     doc["Local"]["RestoreSnapshotId"] = snapshot["Local"]["Id"].clone();
+    doc["Local"]["RestoreSnapshotEncrypted"] = snapshot["AtRestEncryptionEnabled"].clone();
     Ok(())
 }
 pub(super) fn seed(caches: &Caches, doc: &Value) -> Result<(), Error> {
@@ -504,7 +509,7 @@ pub(super) fn seed(caches: &Caches, doc: &Value) -> Result<(), Error> {
     if manifest.exists() {
         return Ok(());
     }
-    let source = caches.directory(&json!({"Local":{"Id":id}}))?;
+    let source = caches.directory(&json!({"Local":{"Id":id},"AtRestEncryptionEnabled":doc["Local"]["RestoreSnapshotEncrypted"]}))?;
     copy_file(
         &source.join("snapshot.rdb"),
         &directory.join("appendonly.aof.1.base.rdb"),

@@ -96,6 +96,14 @@ struct Args {
     #[cfg(feature = "elasticache")]
     #[arg(long, env = "AWS_MOCK_CACHE_RUNTIMES", value_delimiter = ',')]
     cache_runtime: Vec<PathBuf>,
+    /// Native memory budget for a micro cache node, scaled for larger node sizes.
+    #[cfg(feature = "elasticache")]
+    #[arg(long, env = "AWS_MOCK_CACHE_MEMORY_UNIT_MIB", default_value_t = 128)]
+    cache_memory_unit_mib: u64,
+    /// Native gocryptfs executable for encrypted cache data and snapshots.
+    #[cfg(feature = "elasticache")]
+    #[arg(long, env = "AWS_MOCK_CACHE_CRYPTFS", default_value = "gocryptfs")]
+    cache_cryptfs: PathBuf,
     #[cfg(feature = "rds")]
     #[arg(long, env = "AWS_MOCK_POSTGRES_BIN")]
     postgres_bin: Option<PathBuf>,
@@ -388,7 +396,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "lambda")]
         functions,
         #[cfg(feature = "elasticache")]
-        caches: aws_mock::elasticache::Caches::new(args.redis_server, &args.data)?.with_runtimes(args.cache_runtime)?,
+        caches: aws_mock::elasticache::Caches::new(args.redis_server, &args.data)?.with_runtimes(args.cache_runtime)?.with_memory_unit_mib(args.cache_memory_unit_mib)?.with_encryption_runtime(args.cache_cryptfs),
         #[cfg(feature = "rdsdata")]
         rds_data: Arc::new(aws_mock::rdsdata::DataApi::default()),
         #[cfg(feature = "rds")]

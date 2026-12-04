@@ -83,3 +83,54 @@ def test_valkey_tls_pubsub_replication_failover_scaling_and_rbac(emulator):
         assert command(connection,'AUTH',TOKEN)==b'+OK'
         assert command(connection,'GET','durable')==b'valkey'
     api.delete_replication_group(ReplicationGroupId='replicated')
+
+
+def test_native_upgrades_and_live_resize_preserve_data_and_endpoints(emulator):
+    process, api, _ = engines(emulator)
+    versions = api.describe_cache_engine_versions()['CacheEngineVersions']
+    newer = next(v['EngineVersion'] for v in versions if v['Engine']=='redis' and v['EngineVersion']!='7.0.15')
+    cache = api.create_cache_cluster(CacheClusterId='upgrade', Engine='redis', EngineVersion='7.0', CacheNodeType='cache.t3.micro', NumCacheNodes=1)['CacheCluster']
+    node = cache['CacheNodes'][0]['Endpoint']
+    assert redis(node,'SET','durable','before-upgrade') == b'OK'
+    info = redis(node,'INFO','server')
+    pid = next(line for line in info.splitlines() if line.startswith(b'process_id:'))
+    api.modify_cache_cluster(CacheClusterId='upgrade', CacheNodeType='cache.t3.small',ApplyImmediately=True)
+    assert redis(node,'CONFIG','GET','maxmemory')==b'maxmemory\n268435456'
+    assert pid in redis(node,'INFO','server').splitlines()
+    with pytest.raises(ClientError, match='ApplyImmediately'):
+        api.modify_cache_cluster(CacheClusterId='upgrade', EngineVersion=newer)
+    api.modify_cache_cluster(CacheClusterId='upgrade', EngineVersion=newer,ApplyImmediately=True)
+    assert b'redis_version:'+newer.encode() in redis(node,'INFO','server')
+    with pytest.raises(ClientError, match='downgrades'):
+        api.modify_cache_cluster(CacheClusterId='upgrade', EngineVersion='7.0',ApplyImmediately=True)
+    api.modify_cache_cluster(CacheClusterId='upgrade', Engine='valkey',ApplyImmediately=True)
+    assert b'valkey_version:' in redis(node,'INFO','server')
+    assert redis(node,'GET','durable')==b'before-upgrade'
+    process.kill();process.wait(timeout=10);emulator()
+    current=api.describe_cache_clusters(CacheClusterId='upgrade',ShowCacheNodeInfo=True)['CacheClusters'][0]
+    assert current['Engine']=='valkey' and current['CacheNodeType']=='cache.t3.small'
+    assert current['CacheNodes'][0]['Endpoint']==node
+    assert redis(node,'GET','durable')==b'before-upgrade'
+    assert redis(node,'CONFIG','GET','maxmemory')==b'maxmemory\n268435456'
+    api.delete_cache_cluster(CacheClusterId='upgrade')
+
+
+def test_replication_group_engine_migration_preserves_tls_and_data(emulator):
+    _,api,database=engines(emulator)
+    create(api,NumCacheClusters=2,TransitEncryptionEnabled=True,AuthToken=TOKEN)
+    group=ready(api); writer=group['NodeGroups'][0]['PrimaryEndpoint']
+    ca=database.with_suffix('.elasticache')/'tls'/'ca.crt'
+    with connect(writer,ca) as connection:
+        assert command(connection,'AUTH',TOKEN)==b'+OK'
+        assert command(connection,'SET','durable','before-migration')==b'+OK'
+        assert command(connection,'WAIT','1','5000')==b':1'
+    api.modify_replication_group(ReplicationGroupId='replicated',Engine='valkey',CacheNodeType='cache.t3.small',ApplyImmediately=True)
+    group=ready(api)
+    assert group['Engine']=='valkey' and group['CacheNodeType']=='cache.t3.small'
+    assert group['NodeGroups'][0]['PrimaryEndpoint']==writer
+    for member in group['NodeGroups'][0]['NodeGroupMembers']:
+        with connect(member['ReadEndpoint'],ca) as connection:
+            assert command(connection,'AUTH',TOKEN)==b'+OK'
+            assert command(connection,'GET','durable')==b'before-migration'
+            assert b'valkey_version:' in command(connection,'INFO','server')
+    api.delete_replication_group(ReplicationGroupId='replicated')

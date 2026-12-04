@@ -58,7 +58,7 @@ def test_unsupported_or_invalid_mixed_updates_do_not_apply_immediate_settings(em
     api=client(endpoint,'elasticache');node=make(api,kind)
     assert redis(node,'SET','key','unchanged')==b'OK'
     original=cache(api) if kind=='cluster' else ready(api)
-    failure('NotImplemented',change,api=api,kind=kind,apply=False,SnapshotRetentionLimit=1,SnapshotWindow=window(),EngineVersion='8.0')
+    failure('InvalidParameterValue',change,api=api,kind=kind,apply=False,SnapshotRetentionLimit=1,SnapshotWindow=window(),EngineVersion='8.0')
     failure('InvalidParameterValue',change,api=api,kind=kind,apply=False,SnapshotRetentionLimit=1,SnapshotWindow='bad')
     if kind=='group':
         for pending in [dict(AutomaticFailoverEnabled=False),dict(TransitEncryptionEnabled=True,TransitEncryptionMode='preferred'),dict(AuthToken='not-a-valid-migration',AuthTokenUpdateStrategy='ROTATE'),dict(RemoveUserGroups=True),dict(UserGroupIdsToAdd=['missing'])]:

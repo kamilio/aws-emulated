@@ -17,7 +17,11 @@ pub(super) fn archive(
         return Ok(());
     }
     let id = required(&document["Local"], "Id")?;
-    let archive = caches.root.with_extension("elasticache-logs");
+    let archive = if document["AtRestEncryptionEnabled"] == true {
+        caches.encrypted.path()?.join("logs")
+    } else {
+        caches.root.with_extension("elasticache-logs")
+    };
     private_directory(&archive).map_err(runtime_error)?;
     store.lock()?.execute(
         "INSERT INTO elasticache_log_sources(account,region,instance,name,archived) VALUES(?1,?2,?3,?4,1)
@@ -114,10 +118,20 @@ impl Caches {
             };
             let result = (|| -> Result<(), Error> {
                 uuid::Uuid::parse_str(&id).map_err(runtime_error)?;
-                let file = self
+                let mut file = self
                     .root
                     .with_extension("elasticache-logs")
                     .join(format!("{id}.log"));
+                if !file.exists() && self.encrypted.exists() {
+                    let encrypted = self
+                        .encrypted
+                        .path()?
+                        .join("logs")
+                        .join(format!("{id}.log"));
+                    if encrypted.exists() {
+                        file = encrypted;
+                    }
+                }
                 if sync(store, discovered, &ctx, &id, &name, &file, true)? {
                     match fs::remove_file(file) {
                         Ok(()) => {}

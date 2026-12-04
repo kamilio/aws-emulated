@@ -390,6 +390,12 @@ async fn reconcile_group(
     if names.len() == 1 {
         readers.push(primary_target);
     }
+    for name in &names {
+        let doc = load(&*store.lock()?, &ctx, "cluster", name)?;
+        if doc["Local"]["RestartRequired"] == true || doc["Local"]["MemoryUpdating"] == true {
+            ready = false;
+        }
+    }
     if let Some(endpoints) = caches.endpoints.lock().await.get(required(&group, "ARN")?) {
         endpoints.update(vec![primary_target], readers);
     }
@@ -678,7 +684,10 @@ fn create(
             | "NumCacheClusters"
             | "AutomaticFailoverEnabled"
             | "MultiAZEnabled" => {}
-            "AtRestEncryptionEnabled" | "DataTieringEnabled" if value == "false" => {}
+            "DataTieringEnabled" if value == "false" => {}
+            "AtRestEncryptionEnabled" => {
+                base[key] = value.clone();
+            }
             "ClusterMode" if value == "disabled" => {}
             "Engine"
             | "EngineVersion"
@@ -769,7 +778,7 @@ fn create(
     let primary = json!({"Address":allocate_address(port)?,"Port":port});
     let reader = json!({"Address":allocate_address(port)?,"Port":port});
     Ok((
-        json!({"ReplicationGroupId":id,"Description":description,"ARN":arn(ctx,"replicationgroup",&id),"Status":"creating","PendingModifiedValues":{},"MemberClusters":clusters,"NodeGroups":[{"NodeGroupId":"0001","Status":"creating","PrimaryEndpoint":primary,"ReaderEndpoint":reader,"NodeGroupMembers":nodes}],"SnapshottingClusterId":clusters[0],"AutomaticFailover":if failover{"enabled"}else{"disabled"},"MultiAZ":if multi{"enabled"}else{"disabled"},"SnapshotRetentionLimit":first["SnapshotRetentionLimit"],"SnapshotWindow":first["SnapshotWindow"],"ClusterEnabled":false,"CacheNodeType":first["CacheNodeType"],"AuthTokenEnabled":first["AuthTokenEnabled"],"TransitEncryptionEnabled":first["TransitEncryptionEnabled"],"TransitEncryptionMode":first["TransitEncryptionMode"],"AtRestEncryptionEnabled":false,"MemberClustersOutpostArns":[],"UserGroupIds":[],"LogDeliveryConfigurations":[],"ReplicationGroupCreateTime":chrono::Utc::now().to_rfc3339(),"DataTiering":"disabled","AutoMinorVersionUpgrade":first["AutoMinorVersionUpgrade"],"NetworkType":"ipv4","IpDiscovery":"ipv4","ClusterMode":"disabled","Engine":first["Engine"],"EngineVersion":first["EngineVersion"],"Tags":tags(input)?,"Local":{"Primary":clusters[0]}}),
+        json!({"ReplicationGroupId":id,"Description":description,"ARN":arn(ctx,"replicationgroup",&id),"Status":"creating","PendingModifiedValues":{},"MemberClusters":clusters,"NodeGroups":[{"NodeGroupId":"0001","Status":"creating","PrimaryEndpoint":primary,"ReaderEndpoint":reader,"NodeGroupMembers":nodes}],"SnapshottingClusterId":clusters[0],"AutomaticFailover":if failover{"enabled"}else{"disabled"},"MultiAZ":if multi{"enabled"}else{"disabled"},"SnapshotRetentionLimit":first["SnapshotRetentionLimit"],"SnapshotWindow":first["SnapshotWindow"],"ClusterEnabled":false,"CacheNodeType":first["CacheNodeType"],"AuthTokenEnabled":first["AuthTokenEnabled"],"TransitEncryptionEnabled":first["TransitEncryptionEnabled"],"TransitEncryptionMode":first["TransitEncryptionMode"],"AtRestEncryptionEnabled":first["AtRestEncryptionEnabled"],"MemberClustersOutpostArns":[],"UserGroupIds":[],"LogDeliveryConfigurations":[],"ReplicationGroupCreateTime":chrono::Utc::now().to_rfc3339(),"DataTiering":"disabled","AutoMinorVersionUpgrade":first["AutoMinorVersionUpgrade"],"NetworkType":"ipv4","IpDiscovery":"ipv4","ClusterMode":"disabled","Engine":first["Engine"],"EngineVersion":first["EngineVersion"],"Tags":tags(input)?,"Local":{"Primary":clusters[0]}}),
         documents,
     ))
 }
@@ -804,6 +813,19 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         .into_iter()
         .map(|n| load(db, ctx, "cluster", &n))
         .collect::<Result<Vec<_>, _>>()?;
+    for doc in &mut clusters {
+        super::engine::modify(db, ctx, doc, input)?;
+    }
+    if clusters
+        .iter()
+        .any(|doc| doc["CacheClusterStatus"] == "modifying")
+    {
+        group["Status"] = json!("modifying");
+        group["NodeGroups"][0]["Status"] = json!("modifying");
+    }
+    for field in ["Engine", "EngineVersion", "CacheNodeType"] {
+        group[field] = clusters[0][field].clone();
+    }
     for (key, value) in input.as_object().expect("query") {
         match key.as_str() {
             "Action"
@@ -870,9 +892,7 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
                     doc[key] = json!(value);
                 }
             }
-            "Engine" if value == "redis" => {}
-            "EngineVersion" if value == "7.0" || value == "7.0.15" => {}
-            "CacheNodeType" if value == &group["CacheNodeType"] => {}
+            "Engine" | "EngineVersion" | "CacheNodeType" => {}
             "SnapshottingClusterId" => {
                 let name = required(input, key)?.to_lowercase();
                 load(db, ctx, "cluster", &name)?;

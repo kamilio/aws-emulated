@@ -52,6 +52,81 @@ pub(super) fn compatible(source: &Value, target: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+// Local memory budgets scale with node size. The unit is configurable; these
+// are intentionally not claims about AWS instance RAM or process overhead.
+pub(super) fn memory_units(class: &str) -> Result<u64, Error> {
+    let size = class.rsplit('.').next().unwrap_or_default();
+    match size {
+        "micro" => Ok(1),
+        "small" => Ok(2),
+        "medium" => Ok(4),
+        "large" => Ok(8),
+        "xlarge" => Ok(16),
+        _ => size
+            .strip_suffix("xlarge")
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|n| (2..=128).contains(n))
+            .map(|n| n * 16)
+            .ok_or_else(|| invalid("Unsupported cache node size")),
+    }
+}
+
+pub(super) fn modify(
+    db: &Connection,
+    ctx: &Context,
+    doc: &mut Value,
+    input: &Value,
+) -> Result<(), Error> {
+    let mut target = doc.clone();
+    for field in ["Engine", "EngineVersion", "CacheNodeType"] {
+        if let Some(value) = input.get(field) {
+            target[field] = value.clone();
+        }
+    }
+    let restart =
+        target["Engine"] != doc["Engine"] || target["EngineVersion"] != doc["EngineVersion"];
+    let resize = target["CacheNodeType"] != doc["CacheNodeType"];
+    if !restart && !resize {
+        return Ok(());
+    }
+    if !boolean(input, "ApplyImmediately", false)? {
+        return Err(invalid(
+            "Engine upgrades and node resizing require ApplyImmediately=true",
+        ));
+    }
+    memory_units(required(&target, "CacheNodeType")?)?;
+    if restart {
+        compatible(doc, &target)?;
+        let family = family(
+            required(&target, "Engine")?,
+            required(&target, "EngineVersion")?,
+        )?;
+        let old = required(&doc["CacheParameterGroup"], "CacheParameterGroupName")?;
+        let name = text(input, "CacheParameterGroupName")
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if old.starts_with("default.") {
+                    format!("default.{family}")
+                } else {
+                    old.into()
+                }
+            });
+        if load(db, ctx, "parametergroup", &name)?["CacheParameterGroupFamily"] != family {
+            return Err(invalid(
+                "Supply a parameter group matching the target engine family",
+            ));
+        }
+        target["CacheParameterGroup"]["CacheParameterGroupName"] = json!(name);
+        target["Local"]["RestartRequired"] = json!(true);
+    }
+    if resize {
+        target["Local"]["MemoryUpdating"] = json!(true);
+    }
+    target["CacheClusterStatus"] = json!("modifying");
+    *doc = target;
+    Ok(())
+}
+
 impl Runtime {
     pub async fn inspect(executable: &std::path::Path) -> Result<Self, Error> {
         let output = tokio::time::timeout(

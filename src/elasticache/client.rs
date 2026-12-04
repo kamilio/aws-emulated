@@ -37,10 +37,7 @@ impl Tls {
             &fs::read(directory.join("server.key")).map_err(runtime_error)?,
         )
         .map_err(runtime_error)?;
-        let authority = directory
-            .parent()
-            .ok_or_else(|| runtime_error("Missing cache root"))?
-            .join("tls/ca.crt");
+        let authority = caches.root.join("tls/ca.crt");
         let ca = CertificateDer::from_pem_slice(&fs::read(authority).map_err(runtime_error)?)
             .map_err(runtime_error)?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
