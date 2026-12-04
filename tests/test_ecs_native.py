@@ -183,3 +183,13 @@ def test_owner_crash_during_bootstrap_recovers_pending_task(native):
     until(lambda: state('RUNNING'), 900)
     api.stop_task(cluster='app', task=arn)
     until(lambda: state('STOPPED'))
+
+
+def test_transport_ports_are_reserved_before_the_first_task(native):
+    _, _, _, root, _ = native
+    saved = json.loads((root / 'runtime.json').read_text())
+    assert not (root / 'booted').exists()
+    for name in ['ssh', 'seed']:
+        with socket.socket() as contender:
+            with pytest.raises(OSError):
+                contender.bind(('127.0.0.1', saved[name]))

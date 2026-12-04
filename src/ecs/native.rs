@@ -28,6 +28,8 @@ pub(super) struct Native {
 }
 #[derive(Default)]
 struct State {
+    seed_listener: Option<TcpListener>,
+    ssh_listener: Option<TcpListener>,
     seed: Option<JoinHandle<()>>,
     install: Option<Child>,
     ready: Option<u32>,
@@ -93,6 +95,7 @@ impl Native {
             .mode(0o700)
             .create(&root)
             .map_err(io)?;
+        let mut state = State::default();
         let path = root.join("runtime.json");
         let saved: Value = if path.exists() {
             serde_json::from_slice(&fs::read(&path).map_err(io)?)?
@@ -106,6 +109,8 @@ impl Native {
             let seed = TcpListener::bind(("127.0.0.1", 0)).map_err(io)?;
             let saved = json!({"identity":format!("aws-emulated-ecs-{}",uuid::Uuid::new_v4().simple()),"ssh":ssh.local_addr().map_err(io)?.port(),"seed":seed.local_addr().map_err(io)?.port()});
             write(&path, saved.to_string().as_bytes())?;
+            state.ssh_listener = Some(ssh);
+            state.seed_listener = Some(seed);
             saved
         };
         let port = |key: &str| {
@@ -123,7 +128,7 @@ impl Native {
         {
             return Err(Error::internal("Invalid ECS runtime identity"));
         }
-        Ok(Self {
+        let mut native = Self {
             root,
             qemu,
             image_tool,
@@ -131,8 +136,17 @@ impl Native {
             identity,
             ssh: port("ssh")?,
             seed: port("seed")?,
-            state: Mutex::new(State::default()),
-        })
+            state: Mutex::new(state),
+        };
+        if native.state.get_mut().seed_listener.is_none() {
+            native.state.get_mut().seed_listener =
+                Some(TcpListener::bind(("127.0.0.1", native.seed)).map_err(io)?);
+        }
+        if native.pid()?.is_none() && native.state.get_mut().ssh_listener.is_none() {
+            native.state.get_mut().ssh_listener =
+                Some(TcpListener::bind(("127.0.0.1", native.ssh)).map_err(io)?);
+        }
+        Ok(native)
     }
     pub(super) fn engine(&self) -> crate::docker::Engine {
         crate::docker::Engine::Podman {
@@ -196,6 +210,9 @@ impl Native {
             state.ready = None;
             state.stopping = false;
             state.forwarded.clear();
+            if state.ssh_listener.is_none() {
+                state.ssh_listener = Some(TcpListener::bind(("127.0.0.1", self.ssh)).map_err(io)?);
+            }
             if let Some(mut install) = state.install.take() {
                 let _ = install.kill().await;
             }
@@ -256,9 +273,14 @@ impl Native {
                     &format!("/{}/vendor-data", self.identity),
                     axum::routing::get(|| async { "{}" }),
                 );
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.seed))
-                .await
-                .map_err(io)?;
+            let listener = if let Some(listener) = state.seed_listener.take() {
+                listener.set_nonblocking(true).map_err(io)?;
+                tokio::net::TcpListener::from_std(listener).map_err(io)?
+            } else {
+                tokio::net::TcpListener::bind(("127.0.0.1", self.seed))
+                    .await
+                    .map_err(io)?
+            };
             state.seed = Some(tokio::spawn(async move {
                 let _ = axum::serve(listener, router).await;
             }));
@@ -323,6 +345,8 @@ impl Native {
                 ))
                 .args(["-device", "virtio-net-pci,netdev=management,romfile="]);
             write(&self.root.join("booted"), b"")?;
+            // Keep the lazy runtime's chosen SSH port reserved until QEMU takes it.
+            drop(state.ssh_listener.take());
             output(command).await?;
         }
         if let Some(install) = &mut state.install {
