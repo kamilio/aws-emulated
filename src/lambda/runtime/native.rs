@@ -11,6 +11,7 @@ pub(super) struct Process {
     child: StdMutex<Option<Child>>,
     pid: std::sync::atomic::AtomicI32,
     pub directory: PathBuf,
+    virtualized: bool,
     log_start: StdMutex<u64>,
     #[cfg(target_os = "linux")]
     reclaimed: StdMutex<u64>,
@@ -111,11 +112,6 @@ impl Process {
                 },
             )
             .map_err(io_error)?;
-            let log = fs::OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .open(directory.join("output.log"))
-                .map_err(io_error)?;
             // Inherit only the search path. Host credentials, startup hooks and proxy
             // settings must not leak into a function's environment.
             let path =
@@ -157,48 +153,61 @@ impl Process {
             let extra = env.get(key).map(|v| format!(":{v}")).unwrap_or_default();
             env.insert(key.into(), format!("{paths}{extra}"));
             let mut command = Command::new(&executable);
-            command
-                .env_clear()
-                .envs(env)
-                .current_dir(&task)
-                .kill_on_drop(true)
-                .stdin(Stdio::null())
-                .stdout(log.try_clone().map_err(io_error)?)
-                .stderr(log)
-                .process_group(0);
+            command.env_clear().envs(env).current_dir(&task);
             if python {
                 command.arg("-u");
             }
             command.arg(bootstrap);
-            #[cfg(target_os = "linux")]
-            {
-                let parent = nix::unistd::getpid();
-                unsafe {
-                    command.pre_exec(move || {
-                        nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
-                            .map_err(std::io::Error::from)?;
-                        if nix::unistd::getppid() != parent {
-                            return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
-                        }
-                        Ok(())
-                    });
-                }
-            }
-            let child = command.spawn().map_err(io_error)?;
-            let pid = child.id().expect("child pid") as i32;
-            Ok(Self {
-                child: StdMutex::new(Some(child)),
-                pid: std::sync::atomic::AtomicI32::new(pid),
-                directory: directory.clone(),
-                log_start: StdMutex::new(0),
-                #[cfg(target_os = "linux")]
-                reclaimed: StdMutex::new(0),
-            })
+            Self::spawn(&mut command, &directory, false)
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(&directory);
         }
         result
+    }
+    pub(super) fn spawn(
+        command: &mut Command,
+        directory: &Path,
+        virtualized: bool,
+    ) -> Result<Self, Error> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let log = fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .mode(0o600)
+            .open(directory.join("output.log"))
+            .map_err(io_error)?;
+        command
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(io_error)?)
+            .stderr(log)
+            .process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            let parent = nix::unistd::getpid();
+            unsafe {
+                command.pre_exec(move || {
+                    nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
+                        .map_err(std::io::Error::from)?;
+                    if nix::unistd::getppid() != parent {
+                        return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = command.spawn().map_err(io_error)?;
+        let pid = child.id().expect("child pid") as i32;
+        Ok(Self {
+            child: StdMutex::new(Some(child)),
+            pid: std::sync::atomic::AtomicI32::new(pid),
+            directory: directory.to_owned(),
+            virtualized,
+            log_start: StdMutex::new(0),
+            #[cfg(target_os = "linux")]
+            reclaimed: StdMutex::new(0),
+        })
     }
     pub fn alive(&self) -> Result<bool, Error> {
         let mut child = self.child.lock().expect("native child");
@@ -221,6 +230,14 @@ impl Process {
         let child = self.child.lock().expect("native child").take();
         if let Some(mut child) = child {
             let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        if self.virtualized {
+            // Retain only the log and measurements if delivery is awaiting recovery.
+            let _ = fs::remove_dir_all(self.directory.join("image"));
+            for file in ["tmp.ext4", "initramfs.cpio"] {
+                let _ = fs::remove_file(self.directory.join(file));
+            }
         }
     }
     pub fn begin_logs(&self) {
@@ -279,7 +296,48 @@ impl Process {
         *reclaimed = end;
         Ok(())
     }
-    pub fn memory_used(&self) -> Option<u64> {
+    fn vm_metrics(&self) -> Option<(u64, u64)> {
+        if !self.virtualized {
+            return None;
+        }
+        let mut file = fs::File::open(self.directory.join("metrics.log")).ok()?;
+        let size = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(size.saturating_sub(4096))).ok()?;
+        let mut text = String::new();
+        file.take(4096).read_to_string(&mut text).ok()?;
+        text.split_inclusive('\n')
+            .rev()
+            .filter(|line| line.ends_with('\n'))
+            .find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let peak = fields.next()?.parse().ok()?;
+                let killed = fields.next()?.parse().ok()?;
+                if fields.next().is_some() {
+                    return None;
+                }
+                Some((peak, killed))
+            })
+    }
+    pub fn oom_killed(&self) -> bool {
+        self.vm_metrics().is_some_and(|(_, killed)| killed > 0)
+    }
+    pub async fn memory_used(&self) -> Option<u64> {
+        if self.virtualized {
+            // Wait for a report sampled after this invocation. memory.peak retains
+            // even short allocations; a prior report could otherwise undercount.
+            let path = self.directory.join("metrics.log");
+            let before = fs::metadata(&path).ok()?.len();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while self.alive().ok()? && fs::metadata(&path).ok()?.len() == before {
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            return self
+                .vm_metrics()
+                .map(|(bytes, _)| bytes.div_ceil(1024 * 1024));
+        }
         let status = fs::read_to_string(format!(
             "/proc/{}/status",
             self.pid.load(std::sync::atomic::Ordering::Relaxed)

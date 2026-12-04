@@ -98,7 +98,7 @@ struct Args {
     #[cfg(feature = "msk")]
     #[arg(long, env = "AWS_MOCK_REDPANDA", default_value = "redpanda")]
     redpanda: PathBuf,
-    #[cfg(feature = "ec2")]
+    #[cfg(any(feature = "ec2", feature = "lambda"))]
     #[arg(long, env = "AWS_MOCK_QEMU", default_value = "qemu-system-x86_64")]
     qemu: PathBuf,
     #[cfg(feature = "ec2")]
@@ -115,10 +115,14 @@ struct Args {
         default_value = "host.docker.internal"
     )]
     eks_runtime_host: String,
-    /// Use official Docker images instead of installed Python/Node for Lambda ZIP functions.
+    /// Use Docker for Lambda functions instead of native ZIP processes and image VMs.
     #[cfg(feature = "lambda")]
     #[arg(long, env = "AWS_MOCK_LAMBDA_DOCKER")]
     lambda_docker: bool,
+    /// Kernel/init directory installed by scripts/install-lambda-vm.sh.
+    #[cfg(feature = "lambda")]
+    #[arg(long, env = "AWS_MOCK_LAMBDA_VM", default_value = ".tools/lambda-vm")]
+    lambda_vm: PathBuf,
     /// Address of this process as seen from Lambda containers on the Docker host network.
     #[cfg(feature = "lambda")]
     #[arg(
@@ -243,6 +247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             store.clone(),
         )?
         .docker_for_zip(args.lambda_docker)
+        .native_images(args.qemu.clone(), args.lambda_vm)
         .discovered_logs(args.service_endpoints.is_some())
         .discovery(
             args.service_endpoints

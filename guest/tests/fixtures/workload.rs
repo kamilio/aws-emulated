@@ -26,6 +26,10 @@ fn main() {
     match mode.as_str() {
         "filesystem" => {
             identity();
+            assert_eq!(
+                fs::read_to_string("/etc/resolv.conf").unwrap(),
+                "nameserver 10.0.2.3\n"
+            );
             assert_eq!(std::env::current_dir().unwrap().to_str(), Some("/app"));
             assert_eq!(
                 std::env::var("IMAGE_ENV").unwrap(),

@@ -235,7 +235,7 @@ impl Runtimes {
                 )?);
             }
             let (config, code, _) = deployment.as_ref().expect("deployment");
-            if self.docker_zip || config["PackageType"] == "Image" {
+            if self.docker_zip || (config["PackageType"] == "Image" && self.image_vm.is_none()) {
                 self.recover().await?;
             }
             let runtime = self.start(&pool.ctx, config, code, true).await?;

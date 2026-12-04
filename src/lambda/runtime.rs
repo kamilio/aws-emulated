@@ -20,11 +20,14 @@ mod credentials;
 mod idle;
 mod native;
 mod provisioned;
+#[cfg(all(target_os = "linux", any(feature = "ecr", feature = "discovery")))]
+mod vm;
 
-/// Native ZIP handlers and optional Docker runtimes share a per-runtime Rust API.
+/// Native ZIP processes, image VMs and optional Docker runtimes share a Runtime API.
 pub struct Runtimes {
     docker: PathBuf,
     docker_zip: bool,
+    image_vm: Option<(PathBuf, PathBuf)>,
     discovered_logs: bool,
     #[cfg(feature = "discovery")]
     pub(super) services: Option<crate::discovery::Discovery>,
@@ -95,6 +98,7 @@ impl Runtimes {
         Ok(Self {
             docker,
             docker_zip: false,
+            image_vm: None,
             discovered_logs: false,
             #[cfg(feature = "discovery")]
             services: None,
@@ -113,9 +117,14 @@ impl Runtimes {
             functions: Mutex::new(BTreeMap::new()),
         })
     }
-    /// Select official Docker images for ZIP functions instead of installed interpreters.
+    /// Use Docker for ZIP functions and override native image execution when enabled.
     pub fn docker_for_zip(mut self, enabled: bool) -> Self {
         self.docker_zip = enabled;
+        self
+    }
+    /// Execute image functions in QEMU using the installed kernel/init directory.
+    pub fn native_images(mut self, qemu: PathBuf, runtime: PathBuf) -> Self {
+        self.image_vm = Some((qemu, runtime));
         self
     }
     /// Queue runtime output for a separate Logs service through service discovery.
@@ -184,7 +193,7 @@ impl Runtimes {
     }
     async fn running_state(&self, running: &Running) -> Result<Value, Error> {
         if let Some(native) = &running.native {
-            return Ok(json!({"Running":native.alive()?}));
+            return Ok(json!({"Running":native.alive()?,"OOMKilled":native.oom_killed()}));
         }
         self.container_state(&running.name).await
     }
@@ -409,7 +418,7 @@ impl Runtimes {
         )?;
         on_admitted()?;
         self.recover_native().await?;
-        if self.docker_zip || config["PackageType"] == "Image" {
+        if self.docker_zip || (config["PackageType"] == "Image" && self.image_vm.is_none()) {
             self.recover().await?;
         }
         let (mut slot, provisioned) = if let Some((guard, pooled)) = selected {
@@ -788,11 +797,13 @@ impl Runtimes {
             result = async {
             let image_package = config["PackageType"] == "Image";
             let runtime = config["Runtime"].as_str().unwrap_or_default();
+            let native_image = image_package && !self.docker_zip && self.image_vm.is_some();
+            let host = if native_image && (self.host == "localhost" || self.host.parse::<IpAddr>().is_ok_and(|ip|ip.is_loopback())) {"10.0.2.2"} else {&self.host};
             let deployment: Value = if image_package {serde_json::from_slice(code)?} else {Value::Null};
             let mut endpoint = url::Url::parse(&ctx.endpoint).map_err(|_| invalid("Invalid emulator endpoint"))?;
-            if endpoint.host_str().is_some_and(|h| h=="localhost" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())) { endpoint.set_host(Some(&self.host)).map_err(|_| invalid("Invalid Lambda runtime host"))?; }
+            if endpoint.host_str().is_some_and(|h| h=="localhost" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())) { endpoint.set_host(Some(host)).map_err(|_| invalid("Invalid Lambda runtime host"))?; }
             let mut env = BTreeMap::from([
-                ("AWS_LAMBDA_RUNTIME_API".to_string(),format!("{}:{}",self.host,address.port())),
+                ("AWS_LAMBDA_RUNTIME_API".to_string(),format!("{}:{}",host,address.port())),
                 ("AWS_LAMBDA_INITIALIZATION_TYPE".into(),if provisioned {"provisioned-concurrency"}else{"on-demand"}.into()),
                 ("AWS_LAMBDA_FUNCTION_NAME".into(),config["FunctionName"].as_str().expect("name").into()),
                 ("AWS_LAMBDA_FUNCTION_VERSION".into(),config["Version"].as_str().expect("version").into()),
@@ -815,10 +826,17 @@ impl Runtimes {
             if let Some(vars) = config["Environment"]["Variables"].as_object() { for (key,value) in vars { env.insert(key.clone(),value.as_str().expect("environment string").into()); } }
             running.credentials=self.execution_credentials(ctx,config,&execution_id,&mut env).await?;
             let initializing;
-            if !image_package && !self.docker_zip {
-                let layer_codes = { let db=self.store.lock()?; layers::archives(&db,ctx,config)? };
+            if native_image || (!image_package && !self.docker_zip) {
                 initializing=std::time::Instant::now();
-                running.native=Some(native::Process::start(&self.native_root,&name,config,code,layer_codes,env).await?);
+                if native_image {
+                    #[cfg(all(target_os="linux",any(feature="ecr",feature="discovery")))]
+                    { running.native=Some(tokio::time::timeout(Duration::from_secs(300),vm::start(self,&name,config,&deployment,env)).await.map_err(|_|Error::internal("Native image preparation timed out"))??); }
+                    #[cfg(not(all(target_os="linux",any(feature="ecr",feature="discovery"))))]
+                    return Err(Error::unsupported("Native image execution requires Linux and local or discovered ECR"));
+                } else {
+                    let layer_codes = { let db=self.store.lock()?; layers::archives(&db,ctx,config)? };
+                    running.native=Some(native::Process::start(&self.native_root,&name,config,code,layer_codes,env).await?);
+                }
                 #[cfg(any(feature="logs", feature="discovery"))]
                 if self.logging_enabled() {running.source=Some(logs::Source::register(self.docker.clone(),self.store.clone(),running.native.as_ref().expect("native runtime").directory.join("output.log").display().to_string(),ctx.clone(),log_group.clone(),log_stream.clone(),"lambda_native_log_sources",self.discovered_logs)?);}
             } else {
@@ -883,7 +901,7 @@ impl Runtimes {
     }
     async fn memory_used(&self, running: &Running) -> Option<u64> {
         if let Some(native) = &running.native {
-            return native.memory_used();
+            return native.memory_used().await;
         }
         let name = &running.name;
         let result=self.command(&["exec".into(),name.clone(),"sh".into(),"-c".into(),"cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes".into()],None,10).await.ok()?;

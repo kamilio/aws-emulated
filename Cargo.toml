@@ -60,7 +60,7 @@ ssm = ["dep:base64", "dep:regex", "dep:chrono"]
 sns = ["dep:reqwest", "dep:futures-util", "dep:base64", "dep:chrono", "dep:sha2", "sha2/oid", "dep:sha1", "sha1/oid", "dep:rsa", "dep:rand", "dep:rcgen", "dep:ipnet"]
 kinesis = ["dep:base64", "dep:md-5", "dep:ciborium", "dep:crc", "dep:futures-util", "axum/http2"]
 dynamodb = ["dep:chrono", "dep:base64", "dep:bigdecimal", "dep:crc", "dep:sha2"]
-lambda = ["dep:bytes", "dep:kafka-protocol", "dep:lz4", "dep:zstd", "dep:snap", "dep:flate2", "dep:ring", "dep:nix","kafka-protocol?/gzip", "kafka-protocol?/snappy", "kafka-protocol?/lz4", "kafka-protocol?/zstd", "serde_json/arbitrary_precision", "dep:bigdecimal", "dep:regex", "dep:hyper", "dep:hyper-util", "dep:ipnet", "dep:hmac", "dep:base64", "dep:chrono", "dep:sha2", "dep:percent-encoding", "dep:zip", "dep:tar", "tokio/process"]
+lambda = ["tokio/fs", "dep:bytes", "dep:kafka-protocol", "dep:lz4", "dep:zstd", "dep:snap", "dep:flate2", "dep:ring", "dep:nix","kafka-protocol?/gzip", "kafka-protocol?/snappy", "kafka-protocol?/lz4", "kafka-protocol?/zstd", "serde_json/arbitrary_precision", "dep:bigdecimal", "dep:regex", "dep:hyper", "dep:hyper-util", "dep:ipnet", "dep:hmac", "dep:base64", "dep:chrono", "dep:sha2", "dep:percent-encoding", "dep:zip", "dep:tar", "tokio/process"]
 
 rdsdata = ["discovery", "dep:tokio-postgres", "dep:bytes", "dep:base64", "dep:chrono", "dep:tokio-rustls", "dep:futures-util"]
 rds = ["dep:base64", "dep:quick-xml", "dep:chrono", "dep:nix", "tokio/process"]

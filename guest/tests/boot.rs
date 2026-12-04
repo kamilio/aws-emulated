@@ -88,7 +88,7 @@ fn boot(mode: &str) -> String {
     );
     let image = workspace.0.join("image");
     directory(&image);
-    for name in ["app", "etc", "tmp", "proc", "sys", "dev"] {
+    for name in ["app", "etc", "scratch", "run", "proc", "sys", "dev"] {
         directory(&image.join(name));
     }
     let output = Command::new("rustc")
@@ -107,12 +107,20 @@ fn boot(mode: &str) -> String {
     mapped(&image.join("workload"), 0, 0, libc::S_IFREG | 0o755);
     fs::copy(image.join("workload"), image.join("setuid-workload")).unwrap();
     mapped(&image.join("setuid-workload"), 0, 0, libc::S_IFREG | 0o4755);
+    file(&image.join("tmp"), b"/scratch", 0, 0, libc::S_IFLNK | 0o777);
     file(
-        &image.join("etc/resolv.conf"),
+        &image.join("run/resolv.conf"),
         b"",
         0,
         0,
         libc::S_IFREG | 0o644,
+    );
+    file(
+        &image.join("etc/resolv.conf"),
+        b"/run/resolv.conf",
+        0,
+        0,
+        libc::S_IFLNK | 0o777,
     );
     file(
         &image.join("app/data"),
@@ -235,6 +243,12 @@ fn boot(mode: &str) -> String {
                 image.display()
             ))
             .args(["-device", "virtio-9p-pci,fsdev=image,mount_tag=image"])
+            .arg("-chardev")
+            .arg(format!(
+                "file,id=metrics,path={}",
+                workspace.0.join("metrics.log").display()
+            ))
+            .args(["-device", "isa-serial,chardev=metrics,index=1"])
             .env("HOST_SECRET", "must-not-reach-the-image")
             .stdin(Stdio::null())
             .stdout(output.try_clone().unwrap())

@@ -7,6 +7,9 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[cfg(all(feature = "lambda", target_os = "linux"))]
+pub(crate) mod filesystem;
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("InvalidParameterException", message)
 }
@@ -167,14 +170,15 @@ async fn chunk(
     }
 }
 
-async fn archive(
+pub(crate) async fn archive(
     store: &Store,
     image: &Value,
     tag: &str,
-    mut stdin: tokio::process::ChildStdin,
+    mut stdin: impl tokio::io::AsyncWrite + Unpin,
     #[cfg(feature = "discovery")] services: Option<&Discovery>,
 ) -> Result<(), Error> {
     use tokio::io::AsyncWriteExt;
+    available(store, image, #[cfg(feature = "discovery")] services).await?;
     fn header(name: &str, size: u64) -> Result<[u8; 512], Error> {
         let mut header = tar::Header::new_gnu();
         header

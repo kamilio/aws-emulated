@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::{
     ffi::CString,
     fs,
-    io::{self, Read},
+    io::{self, Read, Seek, Write},
     net::Ipv4Addr,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -170,6 +170,14 @@ fn run() -> Result<()> {
         .write(true)
         .open("/sys/fs/cgroup/function/cgroup.procs")?;
     let mut peak = fs::File::open("/sys/fs/cgroup/function/memory.peak")?;
+    let metrics_peak = fs::File::open("/sys/fs/cgroup/function/memory.peak")?;
+    let metrics_events = fs::File::open("/sys/fs/cgroup/function/memory.events")?;
+    let metrics = fs::OpenOptions::new().write(true).open("/dev/ttyS1")?;
+    let metrics = std::sync::Arc::new(std::sync::Mutex::new((
+        metrics_peak,
+        metrics_events,
+        metrics,
+    )));
     mount(
         "image",
         "/root",
@@ -177,32 +185,39 @@ fn run() -> Result<()> {
         libc::MS_RDONLY | libc::MS_NODEV,
         "trans=virtio,version=9p2000.L,cache=mmap,msize=262144",
     )?;
+    // Resolve absolute image symlinks relative to the image for every mount.
+    // Keep the initrd DNS file open so it remains bind-mountable after chroot.
+    let resolver = fs::File::open("/resolv.conf")?;
+    if unsafe { libc::chroot(c"/root".as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    std::env::set_current_dir("/")?;
+    mount("devtmpfs", "/dev", "devtmpfs", libc::MS_NOSUID, "")?;
     mount(
         "/dev/vda",
-        "/root/tmp",
+        "/tmp",
         "ext4",
         libc::MS_NOSUID | libc::MS_NODEV,
         "",
     )?;
-    fs::set_permissions("/root/tmp", fs::Permissions::from_mode(0o1777))?;
+    fs::set_permissions("/tmp", fs::Permissions::from_mode(0o1777))?;
     mount(
         "proc",
-        "/root/proc",
+        "/proc",
         "proc",
         libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         "",
     )?;
     mount(
         "sysfs",
-        "/root/sys",
+        "/sys",
         "sysfs",
         libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         "",
     )?;
-    mount("devtmpfs", "/root/dev", "devtmpfs", libc::MS_NOSUID, "")?;
     mount(
-        "/resolv.conf",
-        "/root/etc/resolv.conf",
+        &format!("/proc/self/fd/{}", resolver.as_raw_fd()),
+        "/etc/resolv.conf",
         "",
         libc::MS_BIND,
         "",
@@ -213,7 +228,7 @@ fn run() -> Result<()> {
         ("stdout", "/proc/self/fd/1"),
         ("stderr", "/proc/self/fd/2"),
     ] {
-        std::os::unix::fs::symlink(target, format!("/root/dev/{name}"))?;
+        std::os::unix::fs::symlink(target, format!("/dev/{name}"))?;
     }
     let command = config["command"]
         .as_array()
@@ -231,10 +246,6 @@ fn run() -> Result<()> {
     let workdir = config["directory"]
         .as_str()
         .ok_or("missing working directory")?;
-    if unsafe { libc::chroot(c"/root".as_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    std::env::set_current_dir("/")?;
     let mut process = Command::new(executable);
     process
         .args(arguments)
@@ -258,6 +269,16 @@ fn run() -> Result<()> {
         });
     }
     let child = process.spawn()?;
+    let reporting = metrics.clone();
+    std::thread::spawn(move || {
+        loop {
+            if let Err(error) = report_memory(&reporting) {
+                eprintln!("AWS_EMULATED_GUEST_METRICS_ERROR {error}");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
     // PID 1 must also reap descendants orphaned by the image command.
     let status = loop {
         let mut status = 0;
@@ -273,10 +294,28 @@ fn run() -> Result<()> {
             break std::process::ExitStatus::from_raw(status);
         }
     };
+    report_memory(&metrics)?;
     let mut bytes = String::new();
     peak.read_to_string(&mut bytes)?;
     eprintln!("AWS_EMULATED_GUEST_MEMORY {}", bytes.trim());
     eprintln!("AWS_EMULATED_GUEST_EXIT {status}");
+    Ok(())
+}
+
+fn report_memory(metrics: &std::sync::Mutex<(fs::File, fs::File, fs::File)>) -> Result<()> {
+    let mut metrics = metrics.lock().expect("guest metrics");
+    let (peak, events, output) = &mut *metrics;
+    peak.rewind()?;
+    events.rewind()?;
+    let mut bytes = String::new();
+    peak.read_to_string(&mut bytes)?;
+    let mut values = String::new();
+    events.read_to_string(&mut values)?;
+    let killed = values
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill "))
+        .unwrap_or("0");
+    writeln!(output, "{} {}", bytes.trim(), killed)?;
     Ok(())
 }
 
