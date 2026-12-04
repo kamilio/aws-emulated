@@ -29,7 +29,10 @@ def test_cloudtrail_independent_terraform_lifecycle(services,tmp_path,version):
         return result.stdout+result.stderr
     run('init','-lockfile=readonly');run('apply','-auto-approve')
     arn=api.describe_trails()['trailList'][0]['TrailARN']
-    until(lambda:event(api,'CreateUser'))
+    created=until(lambda:event(api,'CreateUser'))[0]
+    assert created['requestParameters']['userName']=='terraform-cloudtrail-user'
+    assert created['responseElements']['user']['userName']=='terraform-cloudtrail-user'
+    assert created['responseElements']['user']['arn'].endswith(':user/terraform-cloudtrail-user')
     def exercise(prefix):
         s3.put_object(Bucket='terraform-cloudtrail-app',Key='selected/'+prefix,Body=b'private application bytes')
         found=until(lambda:[item for item in delivered(s3,'terraform-cloudtrail-audit','PutObject') if item[1]['requestParameters']['key']=='selected/'+prefix])
@@ -44,6 +47,8 @@ def test_cloudtrail_independent_terraform_lifecycle(services,tmp_path,version):
     run('state','rm','aws_cloudwatch_log_group.audit');run('import','aws_cloudwatch_log_group.audit','/aws/cloudtrail/terraform')
     assert 'No changes' in run('plan','-detailed-exitcode')
     variables['revision']='two';run('apply','-auto-approve');exercise('two')
+    changed=until(lambda:[e for e in event(api,'TagUser') if e['requestParameters'].get('tags')==[{'key':'Revision','value':'two'}]])
+    assert changed[0]['responseElements'] is None
     api.add_tags(ResourceId=arn,TagsList=[{'Key':'Revision','Value':'drift'}]);run('apply','-auto-approve')
     assert api.list_tags(ResourceIdList=[arn])['ResourceTagList'][0]['TagsList']==[{'Key':'Revision','Value':'two'}]
     for process in [cp,sp,ip,lp]:process.kill();process.wait(timeout=10)

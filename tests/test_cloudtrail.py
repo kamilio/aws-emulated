@@ -98,7 +98,8 @@ def test_independent_management_history_filters_restarts_and_outage_replay(servi
     assert api.lookup_events(EventCategory='insight')['Events']==[]
     assert client(api.meta.endpoint_url,'cloudtrail',region='us-west-2').lookup_events()['Events']==[]
     for e in event(api,'CreateUser'):
-        assert e['requestParameters'] is None and e['responseElements'] is None
+        assert e['requestParameters']['userName']==e['responseElements']['user']['userName']
+        assert e['requestParameters']['userName'].startswith(name)
         assert e['eventCategory']=='Management' and e['userIdentity']['accountId']=='000000000000'
         assert e['userIdentity']['userName']=='root'
     # Losing the source acknowledgement must not produce another history event.
@@ -192,8 +193,8 @@ def test_combined_management_and_data_delivery_and_failure_history(emulator,name
     s3.put_object(Bucket=source,Key='a',Body=b'actual bytes')
     assert until(lambda:delivered(s3,dest,'CreateUser'))
     assert until(lambda:delivered(s3,dest,'PutObject'))
-    assert event(api,'GetUser')[0]['errorCode']=='NoSuchEntity'
-    assert event(api,'CreateUser')[0]['responseElements'] is None
+    assert event(api,'GetUser')[0]['errorCode']=='NoSuchEntityException'
+    assert event(api,'CreateUser')[0]['responseElements']['user']['userName']==name
 
 
 @pytest.mark.parametrize('independent', [False, True])

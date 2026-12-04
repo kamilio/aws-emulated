@@ -1,4 +1,6 @@
 //! Persistent local IAM identities, policies, groups, and instance profiles.
+#[cfg(feature = "discovery")]
+pub mod audit;
 mod entities;
 mod certificates;
 mod oidc;

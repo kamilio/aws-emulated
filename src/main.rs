@@ -2110,7 +2110,13 @@ async fn dispatch(
             secretsmanager::handle_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await
         }
         #[cfg(feature = "iam")]
-        "iam" => iam::handle(&app.store, &context, &request.action, &request.input),
+        "iam" => {
+            let result = iam::handle(&app.store, &context, &request.action, &request.input);
+            if let Err(error) = iam::audit::record(&app.store, &context, &request.action, &request.input, &result) {
+                tracing::error!(%error, "CloudTrail IAM event capture failed");
+            }
+            return respond(result);
+        },
         #[cfg(feature = "acm")]
         "acm" => {
             aws_mock::acm::dispatch(

@@ -25,7 +25,7 @@ pub fn configure(store: &Store, services: Option<&Discovery>) -> Result<(), Erro
     Ok(())
 }
 
-/// Record an event without copying API request/response payloads into audit storage.
+/// Record the explicitly supplied audit parameters; response fields remain empty.
 pub fn record(
     store: &Store,
     ctx: &Context,
@@ -45,7 +45,7 @@ pub fn record(
     )
 }
 
-fn event(
+pub(crate) fn event(
     ctx: &Context,
     service: &str,
     action: &str,

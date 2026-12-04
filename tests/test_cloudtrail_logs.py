@@ -66,8 +66,8 @@ def test_independent_actual_api_capture_cli_scope_and_multiregion(services, name
     iam.create_user(UserName=name)
     output=until(lambda:captured(logs,group))
     assert len(output)==1 and output[0]['eventName']=='CreateUser'
-    assert output[0]['awsRegion']=='us-west-2' and output[0]['recipientAccountId']=='111122223333'
-    assert events(logs,group)[0]['logStreamName']=='111122223333_CloudTrail_us-west-2'
+    assert output[0]['awsRegion']=='us-east-1' and output[0]['recipientAccountId']=='111122223333'
+    assert events(logs,group)[0]['logStreamName']=='111122223333_CloudTrail_us-east-1'
     assert client(logs.meta.endpoint_url,'logs').describe_log_groups()['logGroups']==[]
     assert client(logs.meta.endpoint_url,'logs',account='111122223333',region='us-west-2').describe_log_groups()['logGroups']==[]
     until(lambda:api.get_trail_status(Name=name).get('LatestCloudWatchLogsDeliveryTime'))

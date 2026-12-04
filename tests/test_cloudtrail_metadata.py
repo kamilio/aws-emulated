@@ -50,8 +50,10 @@ def test_query_success_error_and_json_metadata_survive_handoff(emulator,services
         item=until(lambda:find(audit,request_id))
         assert_metadata(item,request_id,'audit-query-'+str(index))
         assert item['eventName']=='CreateUser'
-        assert item.get('errorCode')==(None if index==0 else 'EntityAlreadyExists')
-        assert item['requestParameters'] is None and item['responseElements'] is None
+        assert item.get('errorCode')==(None if index==0 else 'EntityAlreadyExistsException')
+        assert item['requestParameters']=={'userName':name}
+        if index==0:assert item['responseElements']['user']['userName']==name
+        else:assert item['responseElements'] is None
     response=requests.post(sqs_endpoint,headers={**headers('sqs','audit-json'),'x-amz-target':'AmazonSQS.CreateQueue'},json={'QueueName':name},timeout=10)
     assert response.status_code==200,response.text
     request_id=response.headers['x-amzn-requestid'];item=until(lambda:find(audit,request_id))
