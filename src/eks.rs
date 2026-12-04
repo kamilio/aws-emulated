@@ -1,4 +1,4 @@
-//! EKS cluster control plane backed by real, persistent k3s containers.
+//! EKS cluster control plane backed by real, persistent k3s nodes.
 use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -391,6 +391,7 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
             }
             let creator = auth::principal(&tx, ctx)?;
             let mut internal = json!({"id":uuid,"address":address,"token":input["clientRequestToken"],"request":request,"deadline":now()+600.0,"authSecret":uuid::Uuid::new_v4().simple().to_string(),"creator":{"arn":creator["arn"],"id":creator["id"]}});
+            internal["runtime"] = json!(if store.eks_native.load(std::sync::atomic::Ordering::Relaxed) { "native" } else { "docker" });
             if prepared.is_some() {
                 internal["networkOwner"] = json!(uuid);
             } else {

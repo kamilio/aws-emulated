@@ -25,6 +25,18 @@ impl Clusters {
             .host_str()
             .ok_or_else(|| Error::internal("Missing EKS callback host"))?
             .to_owned();
+        if self.machines(internal)?.is_some()
+            && (host == "host.docker.internal"
+                || host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|v| v.is_loopback()))
+        {
+            pod_endpoint
+                .set_host(Some("10.0.2.2"))
+                .map_err(|_| Error::internal("Invalid native callback"))?;
+            return Ok(pod_endpoint);
+        }
         if host == "host.docker.internal" {
             // Docker's host-gateway alias exists in the node's hosts file,
             // but Kubernetes pods do not inherit that file. Read the actual
@@ -72,8 +84,11 @@ impl Clusters {
 
     pub(super) async fn admission(&self, internal: &mut Value) -> Result<Value, Error> {
         let id = required(internal, "id")?.to_owned();
-        let mut url =
-            url::Url::parse(&self.callback).map_err(|e| Error::internal(e.to_string()))?;
+        let mut url = if self.machines(internal)?.is_some() {
+            self.pod_callback(internal).await?
+        } else {
+            url::Url::parse(&self.callback).map_err(|e| Error::internal(e.to_string()))?
+        };
         let host = url
             .host_str()
             .ok_or_else(|| Error::internal("Missing EKS callback host"))?

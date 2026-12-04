@@ -337,6 +337,61 @@ impl Source {
             |row| row.get::<_, i64>(0).map(|offset| offset.max(0) as u64),
         )?)
     }
+    #[cfg(feature = "eks")]
+    pub(crate) fn native_offset(&self) -> Result<u64, Error> {
+        Ok(self.store.lock()?.query_row(
+            &format!(
+                "SELECT COALESCE(json_extract(cursors,'$.offset'),0) FROM {} WHERE container=?1",
+                self.table
+            ),
+            [&self.container],
+            |r| r.get::<_, i64>(0).map(|v| v.max(0) as u64),
+        )?)
+    }
+    #[cfg(feature = "eks")]
+    pub(crate) fn native_chunk(
+        &self,
+        offset: u64,
+        chunk: &[u8],
+        finalize: bool,
+    ) -> Result<(), Error> {
+        let mut db = self.store.lock()?;
+        let tx = db.transaction()?;
+        let previous: String = tx.query_row(
+            &format!("SELECT cursors FROM {} WHERE container=?1", self.table),
+            [&self.container],
+            |r| r.get(0),
+        )?;
+        let previous: Value = serde_json::from_str(&previous)?;
+        if previous["offset"].as_u64().unwrap_or(0) != offset {
+            return Err(Error::internal(
+                "Native EKS log checkpoint changed during read",
+            ));
+        }
+        let mut pending = previous["pending"]
+            .as_str()
+            .map(|v| BASE64.decode(v))
+            .transpose()
+            .map_err(|_| Error::internal("Invalid native EKS log checkpoint"))?
+            .unwrap_or_default();
+        let timestamp = if pending.is_empty() {
+            chrono::Utc::now().timestamp_millis()
+        } else {
+            previous["timestamp"]
+                .as_i64()
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+        };
+        pending.extend_from_slice(chunk);
+        let mut events = Vec::new();
+        drain_events(&mut events, timestamp, &mut pending, finalize);
+        for (stream, events) in crate::eks::route(&tx, &self.container, &mut events)? {
+            self.write(&tx, &stream, &events)?;
+        }
+        self.write(&tx, &self.stream, &events)?;
+        tx.execute(&format!("UPDATE {} SET cursors=?2 WHERE container=?1",self.table),params![self.container,json!({"offset":offset+chunk.len() as u64,"pending":BASE64.encode(pending),"timestamp":timestamp}).to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
     async fn snapshot(&self) -> Result<Bytes, Error> {
         // Preserve the Engine's multiplexed frames and timestamps without CLI text conversion.
         let (status, bytes) = crate::docker::request(
@@ -358,7 +413,11 @@ impl Source {
     pub(crate) fn event(&self, timestamp: i64, message: &str) -> Result<(), Error> {
         let mut db = self.store.lock()?;
         let tx = db.transaction()?;
-        self.write(&tx, &self.stream, &[json!({"timestamp":timestamp,"message":message})])?;
+        self.write(
+            &tx,
+            &self.stream,
+            &[json!({"timestamp":timestamp,"message":message})],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -448,7 +507,12 @@ impl Source {
     }
 }
 
-pub(crate) fn drain_events(events: &mut Vec<Value>, timestamp: i64, bytes: &mut Vec<u8>, finalize: bool) {
+pub(crate) fn drain_events(
+    events: &mut Vec<Value>,
+    timestamp: i64,
+    bytes: &mut Vec<u8>,
+    finalize: bool,
+) {
     while !bytes.is_empty() {
         let newline = bytes.iter().position(|byte| *byte == b'\n');
         if newline.is_none() && bytes.len() < 256 * 1024 && !finalize {

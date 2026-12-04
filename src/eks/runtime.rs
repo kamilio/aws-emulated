@@ -16,10 +16,11 @@ use tokio::{
 
 mod admission;
 mod dns;
-mod nodes;
 pub(crate) mod logs;
+mod nodes;
 #[cfg(any(feature = "logs", feature = "discovery"))]
 mod pod_logs;
+mod vm;
 
 pub(super) use crate::ec2_catalog::eks_workers::IMAGE;
 const SOCAT: &str =
@@ -28,6 +29,8 @@ const SOCAT: &str =
 pub struct Clusters {
     pub(super) store: Arc<Store>,
     docker: PathBuf,
+    database: PathBuf,
+    native: Option<vm::Machines>,
     owner: String,
     callback: String,
     #[cfg(feature = "discovery")]
@@ -66,6 +69,8 @@ impl Clusters {
         Ok(Self {
             store,
             docker,
+            native: None,
+            database: path.clone(),
             callback,
             #[cfg(feature = "discovery")]
             services: None,
@@ -74,6 +79,37 @@ impl Clusters {
             admissions: Mutex::new(BTreeMap::new()),
             dns: Mutex::new(BTreeMap::new()),
             tick: tokio::sync::Mutex::new(()),
+        })
+    }
+    /// Select native VMs for newly created clusters. Existing clusters retain their backend.
+    pub fn native(
+        mut self,
+        qemu: PathBuf,
+        image_tool: PathBuf,
+        image: PathBuf,
+        runtime: PathBuf,
+    ) -> Result<Self, Error> {
+        self.native = Some(vm::Machines::new(
+            &self.database,
+            qemu,
+            image_tool,
+            image,
+            runtime,
+        )?);
+        self.store
+            .eks_native
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(self)
+    }
+    fn machines(&self, cluster: &Value) -> Result<Option<&vm::Machines>, Error> {
+        if cluster["runtime"] != "native" {
+            return Ok(None);
+        }
+        self.native.as_ref().map(Some).ok_or_else(|| {
+            Error::new(
+                "ServiceDisabled",
+                "Restore the native EKS runtime for this cluster",
+            )
         })
     }
     #[cfg(feature = "discovery")]
@@ -219,6 +255,9 @@ impl Clusters {
         doc: &Value,
         internal: &mut Value,
     ) -> Result<Option<(Value, Value)>, Error> {
+        if self.machines(internal)?.is_some() {
+            return self.prepare_native(account, region, doc, internal).await;
+        }
         let name = self.container(internal);
         let volume = format!("{name}-data");
         let forward = format!("{name}-forward");
@@ -233,7 +272,9 @@ impl Clusters {
         let audit = super::logging::enabled(&doc["logging"], "audit");
         let revision = format!(
             "{:x}",
-            Sha256::digest(format!("oidc-v1:{config}{}", if audit {":audit-v1"} else {""}).as_bytes())
+            Sha256::digest(
+                format!("oidc-v1:{config}{}", if audit { ":audit-v1" } else { "" }).as_bytes()
+            )
         );
         let network = format!("{name}-network");
         self.ensure_network(&network, id).await?;
@@ -276,9 +317,12 @@ impl Clusters {
                 "--hostname",
                 &format!("eks-{}", &id[..12]),
                 "--privileged",
-                "--log-driver", "local",
-                "--log-opt", "max-size=1m",
-                "--log-opt", "max-file=2",
+                "--log-driver",
+                "local",
+                "--log-opt",
+                "max-size=1m",
+                "--log-opt",
+                "max-file=2",
                 "--network",
                 &network,
                 "--network-alias",
@@ -340,12 +384,30 @@ impl Clusters {
                     .split(':')
                     .next()
                     .expect("address"),
-            ].into_iter().map(str::to_owned).collect();
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
             if audit {
-                arguments.extend(["--kube-apiserver-arg", "audit-policy-file=/etc/rancher/k3s/aws-emulated-audit.yaml", "--kube-apiserver-arg", "audit-log-path=-", "--kube-apiserver-arg", "audit-log-mode=blocking", "--kube-apiserver-arg", "audit-log-truncate-enabled=true", "--kube-apiserver-arg", "audit-log-truncate-max-event-size=245760"].into_iter().map(str::to_owned));
+                arguments.extend(
+                    [
+                        "--kube-apiserver-arg",
+                        "audit-policy-file=/etc/rancher/k3s/aws-emulated-audit.yaml",
+                        "--kube-apiserver-arg",
+                        "audit-log-path=-",
+                        "--kube-apiserver-arg",
+                        "audit-log-mode=blocking",
+                        "--kube-apiserver-arg",
+                        "audit-log-truncate-enabled=true",
+                        "--kube-apiserver-arg",
+                        "audit-log-truncate-max-event-size=245760",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned),
+                );
             }
             self.command(&arguments.iter().map(String::as_str).collect::<Vec<_>>())
-            .await?;
+                .await?;
         }
         if self
             .inspect("container", &name, id)
@@ -360,7 +422,12 @@ impl Clusters {
                 "anonymous":{"enabled":true,"conditions":[{"path":"/.well-known/openid-configuration"},{"path":"/openid/v1/jwks"}]}
             })).await?;
             if audit {
-                self.copy_config(&name, "rancher/k3s/aws-emulated-audit.yaml", &super::logging::audit_policy()).await?;
+                self.copy_config(
+                    &name,
+                    "rancher/k3s/aws-emulated-audit.yaml",
+                    &super::logging::audit_policy(),
+                )
+                .await?;
             }
             self.command(&["start", &name]).await?;
             // A restarted server has a new network namespace. Recreate the
@@ -408,8 +475,6 @@ impl Clusters {
             self.command(&["start", &forward]).await?;
         }
         self.forward(internal, &forward)?;
-        let admission = self.admission(internal).await?;
-        let id = required(internal, "id")?;
         // Docker cp does not exec inside the k3s cgroup during its startup reorganization.
         let raw = match self
             .command(&["cp", &format!("{name}:/etc/rancher/k3s/k3s.yaml"), "-"])
@@ -436,6 +501,18 @@ impl Clusters {
                     .map_err(|e| Error::internal(e.to_string()))?;
             }
         }
+        self.activate(account, region, doc, internal, &yaml).await
+    }
+    async fn activate(
+        &self,
+        account: &str,
+        region: &str,
+        doc: &Value,
+        internal: &mut Value,
+        yaml: &str,
+    ) -> Result<Option<(Value, Value)>, Error> {
+        let admission = self.admission(internal).await?;
+        let id = required(internal, "id")?;
         let mut config: Value = serde_yaml_ng::from_str(&yaml)
             .map_err(|_| Error::internal("Invalid k3s kubeconfig"))?;
         let endpoint = format!("https://{}", required(internal, "address")?);
@@ -486,6 +563,107 @@ impl Clusters {
                 "Kubernetes API did not become ready within 10 minutes",
             )),
         }
+    }
+    async fn prepare_native(
+        &self,
+        account: &str,
+        region: &str,
+        doc: &Value,
+        internal: &mut Value,
+    ) -> Result<Option<(Value, Value)>, Error> {
+        let machines = self.machines(internal)?.expect("native backend");
+        let name = self.container(internal);
+        let id = required(internal, "id")?;
+        let mut callback = self.pod_callback(internal).await?;
+        callback.set_path(&format!(
+            "/_aws/eks/auth/{id}/{}",
+            required(internal, "authSecret")?
+        ));
+        let auth = json!({"apiVersion":"v1","kind":"Config","clusters":[{"name":"local","cluster":{"server":callback.as_str()}}],"users":[],"contexts":[{"name":"local","context":{"cluster":"local"}}],"current-context":"local"});
+        let oidc = json!({"apiVersion":"apiserver.config.k8s.io/v1beta1","kind":"AuthenticationConfiguration","anonymous":{"enabled":true,"conditions":[{"path":"/.well-known/openid-configuration"},{"path":"/openid/v1/jwks"}]}});
+        let mut args = vec![
+            format!(
+                "service-account-issuer-=https://{}",
+                required(internal, "address")?
+            ),
+            format!(
+                "service-account-jwks-uri=https://{}/openid/v1/jwks",
+                required(internal, "address")?
+            ),
+            "authentication-config=/etc/rancher/k3s/aws-emulated-oidc.yaml".into(),
+            "authentication-token-webhook-config-file=/etc/rancher/k3s/aws-emulated-auth.yaml"
+                .into(),
+            "authentication-token-webhook-version=v1".into(),
+            "authentication-token-webhook-cache-ttl=0s".into(),
+            "authorization-mode=Node,RBAC,Webhook".into(),
+            "authorization-webhook-config-file=/etc/rancher/k3s/aws-emulated-auth.yaml".into(),
+            "authorization-webhook-version=v1".into(),
+            "authorization-webhook-cache-authorized-ttl=0s".into(),
+            "authorization-webhook-cache-unauthorized-ttl=0s".into(),
+        ];
+        let audit = super::logging::enabled(&doc["logging"], "audit");
+        let mut extra = vec![
+            ("etc/rancher/k3s/aws-emulated-auth.yaml", auth),
+            ("etc/rancher/k3s/aws-emulated-oidc.yaml", oidc),
+        ];
+        if audit {
+            args.extend(
+                [
+                    "audit-policy-file=/etc/rancher/k3s/aws-emulated-audit.yaml",
+                    "audit-log-path=-",
+                    "audit-log-mode=blocking",
+                    "audit-log-truncate-enabled=true",
+                    "audit-log-truncate-max-event-size=245760",
+                ]
+                .map(str::to_owned),
+            );
+            extra.push((
+                "etc/rancher/k3s/aws-emulated-audit.yaml",
+                super::logging::audit_policy(),
+            ));
+        }
+        let cidr = required(&doc["kubernetesNetworkConfig"], "serviceIpv4Cidr")?;
+        let net: ipnet::Ipv4Net = cidr
+            .parse()
+            .map_err(|_| Error::internal("Invalid service CIDR"))?;
+        let address: std::net::SocketAddr = required(internal, "address")?
+            .parse()
+            .map_err(|_| Error::internal("Invalid EKS address"))?;
+        let config = json!({"datastore-endpoint":"sqlite:///var/lib/rancher/k3s/server/db/state.db?_journal=WAL&cache=shared&_busy_timeout=30000&_txlock=immediate&_synchronous=FULL","node-name":format!("eks-{}",&id[..12]),"disable":["traefik","servicelb"],"service-cidr":cidr,"cluster-dns":std::net::Ipv4Addr::from(u32::from(net.network())+10).to_string(),"tls-san":[address.ip().to_string(),"198.18.0.1"],"kube-apiserver-arg":args,"kubelet-arg":["container-log-max-size=1Mi","container-log-max-files=2"]});
+        if !machines
+            .ensure(
+                &name,
+                id,
+                doc["status"] == "CREATING",
+                Some(required(internal, "address")?),
+                &config,
+                &extra,
+                true,
+            )
+            .await?
+        {
+            if doc["status"] == "CREATING"
+                && now() > internal["deadline"].as_f64().unwrap_or_default()
+            {
+                return Err(Error::internal(
+                    "Native EKS bootstrap did not become ready within 10 minutes",
+                ));
+            }
+            return Ok(None);
+        }
+        let raw = match machines.read(&name, "cat /etc/rancher/k3s/k3s.yaml").await {
+            Ok(raw) => raw,
+            Err(_)
+                if now() < internal["deadline"].as_f64().unwrap_or_default()
+                    || doc["status"] == "ACTIVE" =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let yaml =
+            std::str::from_utf8(&raw).map_err(|_| Error::internal("Invalid native kubeconfig"))?;
+        self.activate(account, region, doc, internal, yaml).await
     }
     fn forward(&self, internal: &Value, container: &str) -> Result<(), Error> {
         let id = required(internal, "id")?;
@@ -574,6 +752,13 @@ impl Clusters {
         {
             task.abort();
         }
+        if let Some(machines) = self.machines(internal)? {
+            let name = self.container(internal);
+            self.finish_logs(internal, &name, None).await?;
+            machines.remove(&name).await?;
+            self.forget_logs(&name)?;
+            return Ok(());
+        }
         let name = self.container(internal);
         for container in [format!("{name}-forward"), name.clone()] {
             if self.inspect("container", &container, id).await?.is_some() {
@@ -600,7 +785,7 @@ impl Clusters {
         #[cfg(feature = "discovery")]
         {
             let _change = self.store.eks_scaling.lock().await;
-            super::scaling::recover(&self.store,self.services.as_ref()).await?;
+            super::scaling::recover(&self.store, self.services.as_ref()).await?;
         }
         #[cfg(feature = "discovery")]
         super::compute_remote::cleanup(&self.store, self.services.as_ref()).await?;
@@ -662,22 +847,42 @@ impl Clusters {
                     {
                         match self.services.as_ref() {
                             Some(services) => super::network::release(services, &ctx, owner).await,
-                            None => Err(Error::new("ServiceDisabled", "Restore discovery to release the EKS network")),
+                            None => Err(Error::new(
+                                "ServiceDisabled",
+                                "Restore discovery to release the EKS network",
+                            )),
                         }
                     }
                     #[cfg(not(feature = "discovery"))]
-                    { let _ = owner; Err(Error::new("ServiceDisabled", "Restore discovery to release the EKS network")) }
-                } else { Ok(()) };
+                    {
+                        let _ = owner;
+                        Err(Error::new(
+                            "ServiceDisabled",
+                            "Restore discovery to release the EKS network",
+                        ))
+                    }
+                } else {
+                    Ok(())
+                };
                 let mut db = self.store.lock()?;
                 let tx = db.transaction()?;
-                let removed = remote.and_then(|()| if internal.get("networkOwner").is_some() { Ok(()) } else { super::security::remove(&tx, &ctx, &doc, &internal) });
+                let removed = remote.and_then(|()| {
+                    if internal.get("networkOwner").is_some() {
+                        Ok(())
+                    } else {
+                        super::security::remove(&tx, &ctx, &doc, &internal)
+                    }
+                });
                 if let Err(error) = removed {
                     tracing::warn!(%error,%name,"EKS security group cleanup will retry");
                     tx.rollback()?;
                     db.execute("UPDATE eks_clusters SET document=json_set(document,'$.health.issues',json(?1)) WHERE account=?2 AND region=?3 AND name=?4 AND json_extract(internal,'$.id')=?5",params![json!([{"code":if error.code == "DependencyViolation" {"ConfigurationConflict"} else {"InternalFailure"},"message":error.message,"resourceIds":[doc["resourcesVpcConfig"]["clusterSecurityGroupId"]]}]).to_string(),account,region,name,internal["id"].as_str()])?;
                     continue;
                 }
-                tx.execute("DELETE FROM eks_networks WHERE id=?1", [internal["networkOwner"].as_str()])?;
+                tx.execute(
+                    "DELETE FROM eks_networks WHERE id=?1",
+                    [internal["networkOwner"].as_str()],
+                )?;
                 tx.execute("DELETE FROM eks_clusters WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(internal,'$.id')=?4 AND json_extract(document,'$.status')='DELETING'",params![account,region,name,internal["id"].as_str()])?;
                 tx.commit()?;
                 continue;

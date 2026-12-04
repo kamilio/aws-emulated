@@ -6,7 +6,7 @@ impl Clusters {
         &self,
         cluster: &Value,
         container: &str,
-        native: &Value,
+        audit: bool,
         nodegroup: Option<&str>,
         finalize: bool,
     ) -> Result<(), Error> {
@@ -27,7 +27,7 @@ impl Clusters {
         }
         #[cfg(not(any(feature = "logs", feature = "discovery")))]
         let _ = (
-            account, region, name, nodegroup, finalize, container, native, logging,
+            account, region, name, nodegroup, finalize, container, audit, logging,
         );
         #[cfg(any(feature = "logs", feature = "discovery"))]
         {
@@ -45,7 +45,8 @@ impl Clusters {
                 container.rsplit('-').next().expect("container")
             );
             let logging: Value = serde_json::from_str(&logging)?;
-            let exports = json!({"api":super::super::logging::enabled(&logging,"api"),"audit":native["Config"]["Labels"]["aws-emulated.eks.audit"] == "true"});
+            let exports =
+                json!({"api":super::super::logging::enabled(&logging,"api"),"audit":audit});
             {
                 let mut db = self.store.lock()?;
                 let tx = db.transaction()?;
@@ -53,7 +54,7 @@ impl Clusters {
                 tx.execute("INSERT INTO eks_log_sources(container,cluster,account,region,log_group,log_stream,cursors,exports) VALUES(?1,?2,?3,?4,?5,?6,'{}',?7) ON CONFLICT(container) DO UPDATE SET exports=excluded.exports",params![container,cluster["id"].as_str(),account,region,group,stream,exports.to_string()])?;
                 tx.commit()?;
             }
-            crate::container_logs::Source::restore(
+            let source = crate::container_logs::Source::restore(
                 self.docker.clone(),
                 self.store.clone(),
                 container,
@@ -61,10 +62,29 @@ impl Clusters {
                 true,
                 remote,
             )?
-            .ok_or_else(|| Error::internal("Missing EKS log source"))?
-            .sync(finalize)
-            .await?;
-            self.capture_pod_logs(container, finalize).await?;
+            .ok_or_else(|| Error::internal("Missing EKS log source"))?;
+            if let Some(machines) = self.machines(cluster)? {
+                let mut batches = 0;
+                loop {
+                    let offset = source.native_offset()?;
+                    let chunk=machines.read(container,&format!("if test -f /var/log/aws-emulated-k3s.log; then dd if=/var/log/aws-emulated-k3s.log iflag=skip_bytes,count_bytes skip={offset} count=262144 status=none; fi")).await?;
+                    let end = chunk.len() < 262144;
+                    source.native_chunk(offset, &chunk, finalize && end)?;
+                    // Reclaim committed blocks without changing byte offsets or the writer's FD.
+                    let committed = (source.native_offset()? / 4096) * 4096;
+                    if committed > 0 {
+                        machines.read(container,&format!("fallocate --punch-hole --keep-size --offset 0 --length {committed} /var/log/aws-emulated-k3s.log")).await?;
+                    }
+                    batches += 1;
+                    if end || (!finalize && batches >= 16) {
+                        break;
+                    }
+                }
+            } else {
+                source.sync(finalize).await?;
+            }
+            self.capture_pod_logs(container, finalize, self.machines(cluster)?)
+                .await?;
         }
         Ok(())
     }
@@ -74,6 +94,25 @@ impl Clusters {
         container: &str,
         nodegroup: Option<&str>,
     ) -> Result<(), Error> {
+        if let Some(machines) = self.machines(cluster)? {
+            if machines.exists(container)? {
+                if !machines.recover(container).await? {
+                    return Err(Error::internal(
+                        "Waiting for native node to recover its retained logs",
+                    ));
+                }
+                machines.stop_service(container).await?;
+                self.capture_logs(
+                    cluster,
+                    container,
+                    machines.audit(container)?,
+                    nodegroup,
+                    true,
+                )
+                .await?;
+            }
+            return Ok(());
+        }
         if let Some(native) = self
             .inspect("container", container, required(cluster, "id")?)
             .await?
@@ -84,8 +123,14 @@ impl Clusters {
             if native["State"]["Running"] == true {
                 self.command(&["stop", "--time", "10", container]).await?;
             }
-            self.capture_logs(cluster, container, &native, nodegroup, true)
-                .await?;
+            self.capture_logs(
+                cluster,
+                container,
+                native["Config"]["Labels"]["aws-emulated.eks.audit"] == "true",
+                nodegroup,
+                true,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -100,18 +145,25 @@ impl Clusters {
     }
     pub(super) async fn collect_logs(&self, cluster: &Value) -> Result<(), Error> {
         let name = self.container(cluster);
-        if let Some(native) = self
-            .inspect("container", &name, required(cluster, "id")?)
-            .await?
-        {
-            self.capture_logs(
-                cluster,
-                &name,
-                &native,
-                None,
-                native["State"]["Running"] != true,
-            )
-            .await?;
+        if let Some(machines) = self.machines(cluster)? {
+            if machines.started(&name)?.is_some() && machines.read(&name, "true").await.is_ok() {
+                self.capture_logs(cluster, &name, machines.audit(&name)?, None, false)
+                    .await?;
+            }
+        } else {
+            if let Some(native) = self
+                .inspect("container", &name, required(cluster, "id")?)
+                .await?
+            {
+                self.capture_logs(
+                    cluster,
+                    &name,
+                    native["Config"]["Labels"]["aws-emulated.eks.audit"] == "true",
+                    None,
+                    native["State"]["Running"] != true,
+                )
+                .await?;
+            }
         }
         let workers = {
             let db = self.store.lock()?;
@@ -125,6 +177,20 @@ impl Clusters {
             let node: Value = serde_json::from_str(&node)?;
             let group: Value = serde_json::from_str(&group)?;
             let name = self.worker_name(cluster, &node);
+            if let Some(machines) = self.machines(cluster)? {
+                if machines.started(&name)?.is_some() && machines.read(&name, "true").await.is_ok()
+                {
+                    self.capture_logs(
+                        cluster,
+                        &name,
+                        false,
+                        Some(required(&group["request"], "nodegroupName")?),
+                        false,
+                    )
+                    .await?;
+                }
+                continue;
+            }
             if let Some(native) = self
                 .worker_object("container", &name, cluster, &group, &node)
                 .await?
@@ -134,7 +200,7 @@ impl Clusters {
                 self.capture_logs(
                     cluster,
                     &name,
-                    &native,
+                    false,
                     Some(group_name),
                     native["State"]["Running"] != true,
                 )
@@ -187,4 +253,85 @@ pub(crate) fn route(
         routed.push((format!("kube-apiserver-audit-{id}"), audit));
     }
     Ok(routed)
+}
+
+#[cfg(all(test, feature = "discovery"))]
+mod tests {
+    use super::*;
+    struct Workspace(PathBuf);
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn native_output_and_checkpoint_commit_together_and_preserve_split_utf8() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".work")
+            .join(format!("eks-native-logs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        let _workspace = Workspace(path.clone());
+        let store = Arc::new(Store::open(&path.join("state.sqlite")).unwrap());
+        store.lock().unwrap().execute("INSERT INTO eks_clusters(account,region,name,document,internal) VALUES('111122223333','eu-west-1','app','{}',?1)",[json!({"id":"cluster","authSecret":"private-callback"}).to_string()]).unwrap();
+        store.lock().unwrap().execute("INSERT INTO eks_log_sources(container,cluster,account,region,log_group,log_stream,cursors,exports) VALUES('native','cluster','111122223333','eu-west-1','/aws/eks/app/cluster','k3s-server-node','{}','{}')",[]).unwrap();
+        let source = crate::container_logs::Source::restore(
+            PathBuf::from("unused"),
+            store.clone(),
+            "native",
+            "eks_log_sources",
+            true,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        source.native_chunk(0, b"hello \xf0\x9f", false).unwrap();
+        assert_eq!(source.native_offset().unwrap(), 8);
+        store.lock().unwrap().execute_batch("CREATE TRIGGER fail_native_checkpoint BEFORE UPDATE ON eks_log_sources BEGIN SELECT RAISE(FAIL,'injected checkpoint failure'); END;").unwrap();
+        let tail = b"\x99\x82 private-callback\n";
+        assert!(source.native_chunk(8, tail, false).is_err());
+        assert_eq!(source.native_offset().unwrap(), 8);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM native_log_deliveries", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_native_checkpoint")
+            .unwrap();
+        source.native_chunk(8, tail, false).unwrap();
+        assert!(source.native_chunk(8, tail, false).is_err());
+        let (account, region, events): (String, String, String) = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT account,region,events FROM native_log_deliveries",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (account.as_str(), region.as_str()),
+            ("111122223333", "eu-west-1")
+        );
+        let events: Value = serde_json::from_str(&events).unwrap();
+        assert_eq!(events[0]["message"], "hello 🙂 [REDACTED]\n");
+        let offset = source.native_offset().unwrap();
+        source.native_chunk(offset, b"last line", false).unwrap();
+        source.native_chunk(offset + 9, b"", true).unwrap();
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM native_log_deliveries", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
 }

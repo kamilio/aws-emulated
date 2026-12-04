@@ -25,6 +25,9 @@ impl Clusters {
             (cluster, group, serde_json::from_str::<Value>(&raw)?)
         };
         let name = self.worker_name(&cluster, &node);
+        if let Some(machines) = self.machines(&cluster)? {
+            return machines.console(&name);
+        }
         if self
             .worker_object("container", &name, &cluster, &group, &node)
             .await?
@@ -203,121 +206,6 @@ impl Clusters {
         let node = allocated.as_ref().unwrap_or(node);
         let (instance, attrs) = self.worker_state(ctx, node).await?;
         let container = self.worker_name(cluster, node);
-        match instance["instanceState"]["name"].as_str() {
-            Some("stopping" | "stopped") => {
-                if let Some(native) = self
-                    .worker_object("container", &container, cluster, group, node)
-                    .await?
-                {
-                    if native["State"]["Paused"] == true {
-                        self.command(&["unpause", &container]).await?;
-                    }
-                    if native["State"]["Running"] == true {
-                        self.command(&["stop", "--time", "10", &container]).await?;
-                    }
-                }
-                self.worker_checkpoint(ctx, node, "stopped", "", "").await?;
-                return Ok(false);
-            }
-            Some("shutting-down" | "terminated") => return Ok(false),
-            _ => {}
-        }
-        if let Some(request) = attrs["restartRequested"].as_str() {
-            if let Some(native) = self
-                .worker_object("container", &container, cluster, group, node)
-                .await?
-            {
-                // Compare Docker's own start marker across retries, without
-                // depending on the remote daemon sharing the emulator's clock.
-                let started = required(&native["State"], "StartedAt")?;
-                let baseline = attrs["restartStartedAt"].as_str().unwrap_or(started);
-                if attrs["restartStartedAt"].is_null() {
-                    let saved = self
-                        .worker_checkpoint(ctx, node, "begin_restart", request, started)
-                        .await?;
-                    if !saved {
-                        return Ok(false);
-                    }
-                }
-                if started == baseline {
-                    if native["State"]["Paused"] == true {
-                        self.command(&["unpause", &container]).await?;
-                    }
-                    self.command(&["restart", "--time", "10", &container])
-                        .await?;
-                }
-            }
-            self.worker_checkpoint(ctx, node, "finish_restart", request, "")
-                .await?;
-        }
-
-        let volume = format!("{container}-data");
-        let cluster_id = required(cluster, "id")?;
-        let labels = self.labels(cluster_id);
-        let group_label = format!("aws-emulated.eks.nodegroup={}", required(group, "id")?);
-        let node_label = format!("aws-emulated.eks.node={}", required(node, "id")?);
-        if self
-            .worker_object("volume", &volume, cluster, group, node)
-            .await?
-            .is_none()
-        {
-            if node["state"] != "CREATING" {
-                return Err(Error::new(
-                    "WorkerDataMissing",
-                    "Worker data volume is missing",
-                ));
-            }
-            self.command(&[
-                "volume",
-                "create",
-                "--label",
-                &labels[0],
-                "--label",
-                &labels[1],
-                "--label",
-                &group_label,
-                "--label",
-                &node_label,
-                &volume,
-            ])
-            .await?;
-        }
-        if self
-            .worker_object("container", &container, cluster, group, node)
-            .await?
-            .is_none()
-        {
-            self.command(&[
-                "create",
-                "--name",
-                &container,
-                "--hostname",
-                required(node, "name")?,
-                "--privileged",
-                "--log-driver", "local",
-                "--log-opt", "max-size=1m",
-                "--log-opt", "max-file=2",
-                "--network",
-                &format!("{}-network", self.container(cluster)),
-                "--label",
-                &labels[0],
-                "--label",
-                &labels[1],
-                "--label",
-                &group_label,
-                "--label",
-                &node_label,
-                "--mount",
-                &format!("type=volume,src={volume},dst=/var/lib/rancher/k3s"),
-                // k3s stores its node password outside its data directory. Retain
-                // it in the same owned volume when the container is recreated.
-                "--mount",
-                &format!("type=volume,src={volume},dst=/etc/rancher/node"),
-                IMAGE,
-                "agent",
-            ])
-            .await?;
-        }
         let custom = doc["labels"].as_object().expect("labels");
         let mut managed = custom.clone();
         let ordinal = node["ordinal"].as_u64().unwrap_or(0) as usize;
@@ -349,34 +237,223 @@ impl Clusters {
             zones[ordinal % zones.len()].clone(),
         );
         let taints=doc["taints"].as_array().expect("taints").iter().map(|v|json!({"key":v["key"],"value":v["value"].as_str().unwrap_or_default(),"effect":nodegroups::effect(v["effect"].as_str().expect("effect"))})).collect::<Vec<_>>();
-        let mut native = self
-            .worker_object("container", &container, cluster, group, node)
-            .await?
-            .ok_or_else(|| Error::internal("Worker container disappeared"))?;
-        if native["State"]["Paused"] == true {
-            return Ok(false);
-        }
-        if native["State"]["Running"] != true {
-            let token = self
-                .command(&[
-                    "exec",
+        let started = if let Some(machines) = self.machines(cluster)? {
+            match instance["instanceState"]["name"].as_str() {
+                Some("stopping" | "stopped") => {
+                    if machines.started(&container)?.is_some() {
+                        self.finish_logs(
+                            cluster,
+                            &container,
+                            Some(required(doc, "nodegroupName")?),
+                        )
+                        .await?;
+                        machines.stop(&container).await?;
+                    }
+                    self.worker_checkpoint(ctx, node, "stopped", "", "").await?;
+                    return Ok(false);
+                }
+                Some("shutting-down" | "terminated") => return Ok(false),
+                _ => {}
+            }
+            if let Some(request) = attrs["restartRequested"].as_str() {
+                if let Some(started) = machines.started(&container)? {
+                    let baseline = attrs["restartStartedAt"].as_str().unwrap_or(&started);
+                    if attrs["restartStartedAt"].is_null()
+                        && !self
+                            .worker_checkpoint(ctx, node, "begin_restart", request, &started)
+                            .await?
+                    {
+                        return Ok(false);
+                    }
+                    if started == baseline {
+                        self.finish_logs(
+                            cluster,
+                            &container,
+                            Some(required(doc, "nodegroupName")?),
+                        )
+                        .await?;
+                        machines.stop(&container).await?;
+                    }
+                }
+                self.worker_checkpoint(ctx, node, "finish_restart", request, "")
+                    .await?;
+            }
+            let token = machines
+                .read(
                     &self.container(cluster),
-                    "cat",
-                    "/var/lib/rancher/k3s/server/agent-token",
-                ])
+                    "cat /var/lib/rancher/k3s/server/agent-token",
+                )
                 .await?;
             let token = std::str::from_utf8(&token)
-                .map_err(|_| Error::internal("Invalid worker join token"))?
+                .map_err(|_| Error::internal("Invalid worker token"))?
                 .trim();
-            let config = json!({"server":"https://control-plane:6443","token":token,"node-name":node["name"],"kubelet-arg":[format!("provider-id=aws:///{}/{}",managed["topology.kubernetes.io/zone"].as_str().expect("zone"),required(node,"instanceId")?)],"node-label":managed.iter().map(|(k,v)|format!("{k}={}",v.as_str().expect("label"))).collect::<Vec<_>>(),"node-taint":taints.iter().map(|v|format!("{}={}:{}",v["key"].as_str().expect("key"),v["value"].as_str().expect("value"),v["effect"].as_str().expect("effect"))).collect::<Vec<_>>()});
-            self.copy_config(&container, "rancher/k3s/config.yaml", &config)
+            let config = json!({"server":"https://198.18.0.1:6443","token":token,"node-name":node["name"],"kubelet-arg":[format!("provider-id=aws:///{}/{}",required(&Value::Object(managed.clone()),"topology.kubernetes.io/zone")?,required(node,"instanceId")?),"container-log-max-size=1Mi","container-log-max-files=2"],"node-label":managed.iter().map(|(k,v)|format!("{k}={}",v.as_str().expect("label"))).collect::<Vec<_>>(),"node-taint":taints.iter().map(|v|format!("{}={}:{}",v["key"].as_str().expect("key"),v["value"].as_str().expect("value"),v["effect"].as_str().expect("effect"))).collect::<Vec<_>>()});
+            if !machines
+                .ensure(
+                    &container,
+                    required(cluster, "id")?,
+                    node["state"] == "CREATING",
+                    None,
+                    &config,
+                    &[],
+                    true,
+                )
+                .await?
+            {
+                return Ok(false);
+            }
+            machines
+                .started(&container)?
+                .ok_or_else(|| Error::internal("EKS worker VM disappeared"))?
+        } else {
+            match instance["instanceState"]["name"].as_str() {
+                Some("stopping" | "stopped") => {
+                    if let Some(native) = self
+                        .worker_object("container", &container, cluster, group, node)
+                        .await?
+                    {
+                        if native["State"]["Paused"] == true {
+                            self.command(&["unpause", &container]).await?;
+                        }
+                        if native["State"]["Running"] == true {
+                            self.command(&["stop", "--time", "10", &container]).await?;
+                        }
+                    }
+                    self.worker_checkpoint(ctx, node, "stopped", "", "").await?;
+                    return Ok(false);
+                }
+                Some("shutting-down" | "terminated") => return Ok(false),
+                _ => {}
+            }
+            if let Some(request) = attrs["restartRequested"].as_str() {
+                if let Some(native) = self
+                    .worker_object("container", &container, cluster, group, node)
+                    .await?
+                {
+                    // Compare Docker's own start marker across retries, without
+                    // depending on the remote daemon sharing the emulator's clock.
+                    let started = required(&native["State"], "StartedAt")?;
+                    let baseline = attrs["restartStartedAt"].as_str().unwrap_or(started);
+                    if attrs["restartStartedAt"].is_null() {
+                        let saved = self
+                            .worker_checkpoint(ctx, node, "begin_restart", request, started)
+                            .await?;
+                        if !saved {
+                            return Ok(false);
+                        }
+                    }
+                    if started == baseline {
+                        if native["State"]["Paused"] == true {
+                            self.command(&["unpause", &container]).await?;
+                        }
+                        self.command(&["restart", "--time", "10", &container])
+                            .await?;
+                    }
+                }
+                self.worker_checkpoint(ctx, node, "finish_restart", request, "")
+                    .await?;
+            }
+
+            let volume = format!("{container}-data");
+            let cluster_id = required(cluster, "id")?;
+            let labels = self.labels(cluster_id);
+            let group_label = format!("aws-emulated.eks.nodegroup={}", required(group, "id")?);
+            let node_label = format!("aws-emulated.eks.node={}", required(node, "id")?);
+            if self
+                .worker_object("volume", &volume, cluster, group, node)
+                .await?
+                .is_none()
+            {
+                if node["state"] != "CREATING" {
+                    return Err(Error::new(
+                        "WorkerDataMissing",
+                        "Worker data volume is missing",
+                    ));
+                }
+                self.command(&[
+                    "volume",
+                    "create",
+                    "--label",
+                    &labels[0],
+                    "--label",
+                    &labels[1],
+                    "--label",
+                    &group_label,
+                    "--label",
+                    &node_label,
+                    &volume,
+                ])
                 .await?;
-            self.command(&["start", &container]).await?;
-            native = self
+            }
+            if self
                 .worker_object("container", &container, cluster, group, node)
                 .await?
-                .ok_or_else(|| Error::internal("Worker disappeared after start"))?;
-        }
+                .is_none()
+            {
+                self.command(&[
+                    "create",
+                    "--name",
+                    &container,
+                    "--hostname",
+                    required(node, "name")?,
+                    "--privileged",
+                    "--log-driver",
+                    "local",
+                    "--log-opt",
+                    "max-size=1m",
+                    "--log-opt",
+                    "max-file=2",
+                    "--network",
+                    &format!("{}-network", self.container(cluster)),
+                    "--label",
+                    &labels[0],
+                    "--label",
+                    &labels[1],
+                    "--label",
+                    &group_label,
+                    "--label",
+                    &node_label,
+                    "--mount",
+                    &format!("type=volume,src={volume},dst=/var/lib/rancher/k3s"),
+                    // k3s stores its node password outside its data directory. Retain
+                    // it in the same owned volume when the container is recreated.
+                    "--mount",
+                    &format!("type=volume,src={volume},dst=/etc/rancher/node"),
+                    IMAGE,
+                    "agent",
+                ])
+                .await?;
+            }
+            let mut native = self
+                .worker_object("container", &container, cluster, group, node)
+                .await?
+                .ok_or_else(|| Error::internal("Worker container disappeared"))?;
+            if native["State"]["Paused"] == true {
+                return Ok(false);
+            }
+            if native["State"]["Running"] != true {
+                let token = self
+                    .command(&[
+                        "exec",
+                        &self.container(cluster),
+                        "cat",
+                        "/var/lib/rancher/k3s/server/agent-token",
+                    ])
+                    .await?;
+                let token = std::str::from_utf8(&token)
+                    .map_err(|_| Error::internal("Invalid worker join token"))?
+                    .trim();
+                let config = json!({"server":"https://control-plane:6443","token":token,"node-name":node["name"],"kubelet-arg":[format!("provider-id=aws:///{}/{}",managed["topology.kubernetes.io/zone"].as_str().expect("zone"),required(node,"instanceId")?)],"node-label":managed.iter().map(|(k,v)|format!("{k}={}",v.as_str().expect("label"))).collect::<Vec<_>>(),"node-taint":taints.iter().map(|v|format!("{}={}:{}",v["key"].as_str().expect("key"),v["value"].as_str().expect("value"),v["effect"].as_str().expect("effect"))).collect::<Vec<_>>()});
+                self.copy_config(&container, "rancher/k3s/config.yaml", &config)
+                    .await?;
+                self.command(&["start", &container]).await?;
+                native = self
+                    .worker_object("container", &container, cluster, group, node)
+                    .await?
+                    .ok_or_else(|| Error::internal("Worker disappeared after start"))?;
+            }
+            required(&native["State"], "StartedAt")?.to_owned()
+        };
         let response = api
             .get(format!("{server}/api/v1/nodes/{}", required(node, "name")?))
             .send()
@@ -421,7 +498,7 @@ impl Clusters {
         let Some(renewed) = parse(&lease["spec"]["renewTime"]) else {
             return Ok(false);
         };
-        if renewed < parse(&native["State"]["StartedAt"]).unwrap_or(i64::MAX)
+        if renewed < parse(&json!(started)).unwrap_or(i64::MAX)
             || now() * 1000.0 - renewed as f64 > 60000.0
         {
             return Ok(false);
@@ -477,10 +554,12 @@ impl Clusters {
         // Refuse foreign runtime objects before draining any Kubernetes workloads.
         let container = self.worker_name(cluster, node);
         let volume = format!("{container}-data");
-        self.worker_object("container", &container, cluster, group, node)
-            .await?;
-        self.worker_object("volume", &volume, cluster, group, node)
-            .await?;
+        if self.machines(cluster)?.is_none() {
+            self.worker_object("container", &container, cluster, group, node)
+                .await?;
+            self.worker_object("volume", &volume, cluster, group, node)
+                .await?;
+        }
         let name = required(node, "name")?;
         let response = api
             .patch(format!("{server}/api/v1/nodes/{name}"))
@@ -551,13 +630,28 @@ impl Clusters {
             return Ok(false);
         }
         let container = self.worker_name(cluster, node);
-        if self
-            .worker_object("container", &container, cluster, group, node)
-            .await?
-            .is_some()
-        {
-            self.finish_logs(cluster, &container, Some(required(&group["request"], "nodegroupName")?)).await?;
-            self.command(&["rm", "-fv", &container]).await?;
+        if let Some(machines) = self.machines(cluster)? {
+            self.finish_logs(
+                cluster,
+                &container,
+                Some(required(&group["request"], "nodegroupName")?),
+            )
+            .await?;
+            machines.remove(&container).await?;
+        } else {
+            if self
+                .worker_object("container", &container, cluster, group, node)
+                .await?
+                .is_some()
+            {
+                self.finish_logs(
+                    cluster,
+                    &container,
+                    Some(required(&group["request"], "nodegroupName")?),
+                )
+                .await?;
+                self.command(&["rm", "-fv", &container]).await?;
+            }
         }
         self.forget_logs(&container)?;
         let response = api
@@ -588,12 +682,16 @@ impl Clusters {
         }
         // Removing the node also lets k3s retire its per-node password secret.
         let volume = format!("{container}-data");
-        if self
-            .worker_object("volume", &volume, cluster, group, node)
-            .await?
-            .is_some()
-        {
-            self.command(&["volume", "rm", &volume]).await?;
+        if let Some(machines) = self.machines(cluster)? {
+            machines.remove(&container).await?;
+        } else {
+            if self
+                .worker_object("volume", &volume, cluster, group, node)
+                .await?
+                .is_some()
+            {
+                self.command(&["volume", "rm", &volume]).await?;
+            }
         }
         Ok(true)
     }
@@ -779,10 +877,15 @@ impl Clusters {
                     "Restore discovery to reconcile the managed Auto Scaling owner",
                 ));
             }
-            if doc["status"] != "DELETING" && let Some(name) = internal["compute"]["group"].as_str() {
+            if doc["status"] != "DELETING"
+                && let Some(name) = internal["compute"]["group"].as_str()
+            {
                 let pending = self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_groups g LEFT JOIN autoscaling_roles r ON r.token=g.role_token WHERE g.account=?1 AND g.region=?2 AND g.name=?3 AND g.role_token IS NOT NULL AND r.role_id IS NULL AND json_extract(g.internal,'$.deleting') IS NOT 1)",params![ctx.account,ctx.region,name],|r|r.get::<_,bool>(0))?;
                 if pending {
-                    return Err(Error::new("ServiceDisabled", "Restore discovery to acquire the managed Auto Scaling role"));
+                    return Err(Error::new(
+                        "ServiceDisabled",
+                        "Restore discovery to acquire the managed Auto Scaling role",
+                    ));
                 }
             }
             operation()

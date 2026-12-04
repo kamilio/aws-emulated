@@ -98,16 +98,28 @@ struct Args {
     #[cfg(feature = "msk")]
     #[arg(long, env = "AWS_MOCK_REDPANDA", default_value = "redpanda")]
     redpanda: PathBuf,
-    #[cfg(any(feature = "ec2", feature = "lambda"))]
+    #[cfg(any(feature = "ec2", feature = "lambda", feature = "eks"))]
     #[arg(long, env = "AWS_MOCK_QEMU", default_value = "qemu-system-x86_64")]
     qemu: PathBuf,
-    #[cfg(feature = "ec2")]
+    #[cfg(any(feature = "ec2", feature = "eks"))]
     #[arg(long, env = "AWS_MOCK_QEMU_IMG", default_value = "qemu-img")]
     qemu_img: PathBuf,
     #[cfg(any(feature = "lambda", feature = "ecs", feature = "eks"))]
     #[arg(long, env = "AWS_MOCK_DOCKER", default_value = "docker")]
     docker: PathBuf,
-    /// Address of this process reachable from the Docker network running EKS.
+    /// Run newly created EKS clusters in native QEMU VMs.
+    #[cfg(feature = "eks")]
+    #[arg(long, env = "AWS_MOCK_EKS_NATIVE")]
+    eks_native: bool,
+    /// Pinned Debian cloud image used by native EKS nodes.
+    #[cfg(feature = "eks")]
+    #[arg(long, env = "AWS_MOCK_EKS_IMAGE", default_value = ".tools/images/debian-12-genericcloud-amd64.qcow2")]
+    eks_image: PathBuf,
+    /// k3s binary and airgap image archive installed by scripts/install-eks-runtime.sh.
+    #[cfg(feature = "eks")]
+    #[arg(long, env = "AWS_MOCK_EKS_RUNTIME", default_value = ".tools/eks")]
+    eks_runtime: PathBuf,
+    /// Address of this process reachable from EKS nodes; native VMs map the default to 10.0.2.2.
     #[cfg(feature = "eks")]
     #[arg(
         long,
@@ -302,6 +314,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "eks")]
     let clusters = {
         let mut clusters = aws_mock::eks::Clusters::new(store.clone(), args.docker.clone(), &args.data, eks_callback)?;
+        if args.eks_native {
+            clusters = clusters.native(args.qemu.clone(), args.qemu_img.clone(), args.eks_image, args.eks_runtime)?;
+        }
         if let Some(path) = &args.service_endpoints {
             clusters = clusters.discovered(aws_mock::discovery::Discovery::new(path)?);
         }

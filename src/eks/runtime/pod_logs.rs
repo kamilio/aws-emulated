@@ -4,7 +4,12 @@ use std::io::{BufRead, BufReader};
 use tokio_util::io::SyncIoBridge;
 
 impl Clusters {
-    pub(super) async fn capture_pod_logs(&self, node: &str, finalize: bool) -> Result<(), Error> {
+    pub(super) async fn capture_pod_logs(
+        &self,
+        node: &str,
+        finalize: bool,
+        machines: Option<&vm::Machines>,
+    ) -> Result<(), Error> {
         let last: f64 = self.store.lock()?.query_row(
             "SELECT pod_collected_at FROM eks_log_sources WHERE container=?1",
             [node],
@@ -15,17 +20,32 @@ impl Clusters {
         }
         // A newly created node may not have started kubelet yet. Distinguish
         // an absent directory from a daemon outage before attempting capture.
-        let (status, _) = tokio::time::timeout(
-            Duration::from_secs(10),
-            crate::docker::request(
-                &self.docker,
-                axum::http::Method::HEAD,
-                &format!("/containers/{node}/archive?path=/var/log/pods"),
-                Vec::new(),
-            ),
-        )
-        .await
-        .map_err(|_| Error::internal("Reading EKS pod-log metadata timed out"))??;
+        let status = if let Some(machines) = machines {
+            let bytes = machines
+                .read(
+                    node,
+                    "if test -d /var/log/pods; then echo yes; else echo no; fi",
+                )
+                .await?;
+            if bytes == b"yes\n" {
+                axum::http::StatusCode::OK
+            } else {
+                axum::http::StatusCode::NOT_FOUND
+            }
+        } else {
+            let (status, _) = tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::docker::request(
+                    &self.docker,
+                    axum::http::Method::HEAD,
+                    &format!("/containers/{node}/archive?path=/var/log/pods"),
+                    Vec::new(),
+                ),
+            )
+            .await
+            .map_err(|_| Error::internal("Reading EKS pod-log metadata timed out"))??;
+            status
+        };
         if status == axum::http::StatusCode::NOT_FOUND {
             publish(&self.store, node, true)?;
             self.store
@@ -41,8 +61,14 @@ impl Clusters {
             return Err(Error::internal("Cannot inspect EKS node pod logs"));
         }
         // Docker cp works on stopped containers, including final shutdown output.
-        let mut child = Command::new(&self.docker)
-            .args(["cp", &format!("{node}:/var/log/pods"), "-"])
+        let mut command = if let Some(machines) = machines {
+            machines.ssh(node, "tar -C /var/log -cf - pods")?
+        } else {
+            let mut command = Command::new(&self.docker);
+            command.args(["cp", &format!("{node}:/var/log/pods"), "-"]);
+            command
+        };
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
