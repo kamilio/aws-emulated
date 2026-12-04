@@ -21,7 +21,7 @@ AWS Emulated gives those interactions a persistent local environment. Restart it
 - **Rust at the core.** The AWS API server and state management run in Rust. No JVM required.
 - **Choose your services.** Build S3 alone, combine the services your application needs, or enable the full implemented set.
 - **Invoke functions locally.** Python and Node Lambda ZIP functions run as local processes; image functions run in native VMs. Both support warm reuse and logs.
-- **Run real workloads.** Kafka traffic runs through Redpanda, SQL through PostgreSQL, EC2 and image Lambda through QEMU, Kubernetes through k3s with native VM or Docker execution, and ECS through Docker.
+- **Run real workloads.** Kafka traffic runs through Redpanda, SQL through PostgreSQL, EC2 and image Lambda through QEMU, Kubernetes through k3s with native VM or Docker execution, and ECS through Docker or an opt-in native VM.
 - **See what happened.** Lambda and ECS output, EKS runtime and pod logs, workflow and Pipes execution events, CloudFront viewer requests, Kafka, PostgreSQL and Redis logs, and EC2 consoles arrive in CloudWatch Logs automatically. Read them with `aws logs tail`, and turn matching events into metrics. Keep CloudTrail audit events alongside application logs and in S3.
 - **Keep your local state.** Objects, queues, configuration and native runtime data persist across restarts.
 

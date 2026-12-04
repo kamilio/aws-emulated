@@ -244,7 +244,7 @@ pub(super) async fn load(
     #[cfg(any(feature = "ecr", feature = "discovery"))]
     {
         crate::container_image::load_image(
-            docker,
+            &docker.to_path_buf().into(),
             store,
             image,
             &format!("aws-emulated-lambda-{owner}"),

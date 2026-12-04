@@ -26,6 +26,7 @@ mod network;
 mod protection;
 mod restart;
 mod runtime;
+mod native;
 #[cfg(feature = "discovery")]
 mod role;
 #[cfg(feature = "discovery")]

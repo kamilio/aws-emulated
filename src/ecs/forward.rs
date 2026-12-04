@@ -6,7 +6,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 use tokio::{
-    process::Command,
     task::{JoinHandle, JoinSet},
 };
 
@@ -196,7 +195,7 @@ async fn accept(
                 let (name, arn) = (name.clone(), arn.clone());
                 connections.spawn(async move {
                     if !matches!(tasks.inspect(&name, &arn).await, Ok(Some(_))) { return; }
-                    let result = Command::new(&tasks.docker).args(["exec", "-i", &name, "socat", "-t", "60", "STDIO", &format!("TCP:127.0.0.1:{port},connect-timeout=10")])
+                    let result = tasks.docker.command(&["exec", "-i", &name, "socat", "-t", "60", "STDIO", &format!("TCP:127.0.0.1:{port},connect-timeout=10")])
                         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn();
                     let Ok(mut child) = result else { return; };
                     let mut io = tokio::io::join(child.stdout.take().expect("stdout"), child.stdin.take().expect("stdin"));

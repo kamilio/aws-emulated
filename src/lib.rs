@@ -35,7 +35,8 @@ mod certificates;
 pub mod dns;
 #[cfg(any(
     feature = "ecs",
-    all(any(feature = "lambda", feature = "eks"), any(feature = "logs", feature = "discovery"))
+    all(feature = "lambda", any(feature = "ecr", feature = "logs", feature = "discovery")),
+    all(feature = "eks", any(feature = "logs", feature = "discovery"))
 ))]
 mod docker;
 #[cfg(any(feature = "iam", feature = "lambda", feature = "logs"))]

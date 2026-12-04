@@ -269,7 +269,7 @@ pub(crate) async fn archive(
 }
 
 pub(crate) async fn load_image(
-    docker: &std::path::Path,
+    docker: &crate::docker::Engine,
     store: &Store,
     image: &Value,
     namespace: &str,
@@ -277,7 +277,6 @@ pub(crate) async fn load_image(
     #[cfg(feature = "discovery")] services: Option<&Discovery>,
 ) -> Result<String, Error> {
     use std::process::Stdio;
-    use tokio::process::Command;
     available(
         store,
         image,
@@ -291,8 +290,7 @@ pub(crate) async fn load_image(
     );
     let mut cache = cache.lock().await;
     let transfer = async {
-        let inspect = Command::new(docker)
-            .args(["image", "inspect", "--format", "{{.Id}}", &tag])
+        let inspect = docker.command(&["image", "inspect", "--format", "{{.Id}}", &tag])
             .kill_on_drop(true)
             .output()
             .await
@@ -307,8 +305,7 @@ pub(crate) async fn load_image(
             }
             return Ok(tag);
         }
-        let mut child = Command::new(docker)
-            .arg("load")
+        let mut child = docker.command(&["load"])
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -342,8 +339,7 @@ pub(crate) async fn load_image(
         }
         // Docker's classic store reports a config digest; its containerd store reports
         // a manifest/index digest. Record the identity returned by this successful load.
-        let inspect = Command::new(docker)
-            .args(["image", "inspect", "--format", "{{.Id}}", &tag])
+        let inspect = docker.command(&["image", "inspect", "--format", "{{.Id}}", &tag])
             .kill_on_drop(true)
             .output()
             .await

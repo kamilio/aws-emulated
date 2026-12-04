@@ -1,0 +1,185 @@
+"""Real ECS tasks, independent Logs and recovery with no Docker executable."""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+from test_logs_cli import cli
+import pytest
+import requests
+
+pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS_NATIVE') != '1', reason='Requires QEMU and the Debian cloud image')
+
+
+def until(check, timeout=180):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(.2)
+    raise AssertionError('Native ECS operation did not finish')
+
+
+def client(endpoint, service):
+    return boto3.client(service, endpoint_url=endpoint, region_name='us-east-1', aws_access_key_id='000000000000', aws_secret_access_key='test', config=Config(retries={'max_attempts': 0}, connect_timeout=3, read_timeout=10))
+
+
+def qmp(root, command):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(10)
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            sock.connect(f'/proc/self/fd/{directory}/qmp.sock')
+        finally:
+            os.close(directory)
+        stream = sock.makefile('rwb')
+        assert 'QMP' in json.loads(stream.readline())
+        for request in ['qmp_capabilities', command]:
+            stream.write((json.dumps({'execute': request}) + '\n').encode())
+            stream.flush()
+            while True:
+                response = json.loads(stream.readline())
+                assert 'error' not in response, response
+                if 'return' in response:
+                    break
+
+
+@pytest.fixture
+def native(tmp_path):
+    binary = os.environ['AWS_MOCK_ECS_BINARY']
+    processes = []
+    def launch(name, executable, *args):
+        directory = tmp_path / name
+        directory.mkdir(exist_ok=True)
+        with (directory / 'server.log').open('a') as log:
+            process = subprocess.Popen([executable, '--bind', '127.0.0.1:0', '--data', str(directory / 'state.sqlite'), '--endpoint-file', str(directory / 'endpoint.json'), *args], stdout=log, stderr=log, env={**os.environ, 'AWS_MOCK_ECS_NATIVE': 'false'})
+        processes.append(process)
+        def ready():
+            assert process.poll() is None, (directory / 'server.log').read_text()
+            try:
+                value = json.loads((directory / 'endpoint.json').read_text())
+                if value['pid'] == process.pid:
+                    return next(iter(value['services'].values()))
+            except (FileNotFoundError, json.JSONDecodeError):
+                pass
+        return process, until(ready, 30)
+    _, logs = launch('logs', os.environ['AWS_MOCK_LOGS_BINARY'])
+    discovery = tmp_path / 'endpoints.json'
+    discovery.write_text(json.dumps({'services': {'logs': logs}}))
+    args = ['--ecs-native', '--docker', '/nonexistent/native-ecs-docker', '--qemu', os.environ['AWS_MOCK_QEMU'], '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'], '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'], '--service-endpoints', str(discovery)]
+    def start(native_mode=True):
+        return launch('ecs', binary, *[v for v in args if native_mode or v != '--ecs-native'])
+    process, endpoint = start()
+    root = tmp_path / 'ecs' / 'state.sqlite.ecs'
+    try:
+        yield process, endpoint, logs, root, start
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=20)
+        # Only the VM whose private control socket this fixture created is stopped.
+        try:
+            qmp(root, 'quit')
+        except (OSError, ValueError):
+            pass
+
+
+def test_http_logs_volumes_owner_recovery_and_idle_shutdown(native):
+    process, endpoint, logs_endpoint, root, start = native
+    api = client(endpoint, 'ecs')
+    logs = client(logs_endpoint, 'logs')
+    api.create_cluster(clusterName='app')
+    code = r'''if ! test -f /data/value; then cat /proc/sys/kernel/random/uuid > /data/value; fi
+echo native-stdout; echo native-stderr >&2
+while true; do body=$(cat /data/value); printf 'HTTP/1.0 200 OK\r\nContent-Length: %s\r\n\r\n%s' "${#body}" "$body" | nc -l -p 8080 > /dev/null; done'''
+    definition = api.register_task_definition(family='app', networkMode='bridge', cpu='256', memory='128', volumes=[{'name': 'data', 'dockerVolumeConfiguration': {'scope': 'shared', 'autoprovision': True, 'driver': 'local'}}], containerDefinitions=[{'name': 'web', 'image': 'docker.io/library/alpine:3.21', 'entryPoint': ['sh', '-c'], 'command': [code], 'memory': 64, 'cpu': 128, 'stopTimeout': 2, 'mountPoints': [{'sourceVolume': 'data', 'containerPath': '/data'}], 'portMappings': [{'containerPort': 8080}], 'healthCheck': {'command': ['CMD-SHELL', 'test -f /data/value'], 'interval': 5, 'timeout': 2, 'retries': 2}}])['taskDefinition']
+    def state(arn, expected):
+        value = api.describe_tasks(cluster='app', tasks=[arn])['tasks'][0]
+        if expected == 'RUNNING':
+            assert value['lastStatus'] != 'STOPPED', value.get('stoppedReason')
+        return value if value['lastStatus'] == expected else None
+    def events():
+        try:
+            return logs.filter_log_events(logGroupName='/aws/ecs/app')['events']
+        except logs.exceptions.ResourceNotFoundException:
+            return []
+    arn = api.run_task(cluster='app', taskDefinition=definition['taskDefinitionArn'], clientToken='native')['tasks'][0]['taskArn']
+    task = until(lambda: state(arn, 'RUNNING'), 900)
+    cid = task['containers'][0]['runtimeId']
+    port = task['containers'][0]['networkBindings'][0]['hostPort']
+    payload = requests.get(f'http://127.0.0.1:{port}', timeout=10).text
+    assert len(payload.strip()) == 36
+    until(lambda: len(events()) == 2)
+    assert {e['message'] for e in events()} == {'native-stdout', 'native-stderr'}
+    assert 'native-stderr' in cli(logs_endpoint, 'logs', 'tail', '/aws/ecs/app', '--since', '1h')
+    before = events()
+    until(lambda: state(arn, 'RUNNING')['healthStatus'] == 'HEALTHY')
+    process.kill(); process.wait(timeout=15)
+    # VM and its existing published listener survive an abrupt owner exit.
+    assert requests.get(f'http://127.0.0.1:{port}', timeout=10).text == payload
+    wrong, _ = start(False)
+    with pytest.raises(ClientError, match='ContainerRuntimeConflict'):
+        api.run_task(cluster='app', taskDefinition='app')
+    assert requests.get(f'http://127.0.0.1:{port}', timeout=10).text == payload
+    wrong.terminate(); wrong.wait(timeout=15)
+    _, restored_endpoint = start()
+    assert restored_endpoint == endpoint
+    task = until(lambda: state(arn, 'RUNNING'))
+    assert task['containers'][0]['runtimeId'] == cid
+    assert task['containers'][0]['networkBindings'][0]['hostPort'] == port
+    assert requests.get(f'http://127.0.0.1:{port}', timeout=10).text == payload
+    assert events() == before
+    assert api.run_task(cluster='app', taskDefinition=definition['taskDefinitionArn'], clientToken='native')['tasks'][0]['taskArn'] == arn
+    api.stop_task(cluster='app', task=arn)
+    stopped = until(lambda: state(arn, 'STOPPED'))
+    assert stopped['containers'][0]['networkBindings'][0]['hostPort'] == port
+    def down():
+        try:
+            with socket.create_connection(('127.0.0.1', json.loads((root / 'runtime.json').read_text())['ssh']), timeout=1):
+                return False
+        except OSError:
+            return True
+    until(down, 90)
+    with pytest.raises(requests.ConnectionError):
+        requests.get(f'http://127.0.0.1:{port}', timeout=2)
+    # An idle shutdown retains the volume and existing image layers on the disk.
+    second = api.run_task(cluster='app', taskDefinition='app')['tasks'][0]['taskArn']
+    task = until(lambda: state(second, 'RUNNING'), 300)
+    port = task['containers'][0]['networkBindings'][0]['hostPort']
+    assert requests.get(f'http://127.0.0.1:{port}', timeout=10).text == payload
+    until(lambda: len(events()) == 4)
+    api.stop_task(cluster='app', task=second)
+    until(lambda: state(second, 'STOPPED'))
+    until(down, 90)
+
+
+def test_owner_crash_during_bootstrap_recovers_pending_task(native):
+    process, endpoint, _, root, start = native
+    api = client(endpoint, 'ecs')
+    api.create_cluster(clusterName='app')
+    api.register_task_definition(family='bootstrap', networkMode='bridge', containerDefinitions=[{'name': 'app', 'image': 'alpine:3.21', 'memory': 64, 'entryPoint': ['sh', '-c'], 'command': ['echo recovered-bootstrap; exec sleep infinity'], 'stopTimeout': 2}])
+    arn = api.run_task(cluster='app', taskDefinition='bootstrap')['tasks'][0]['taskArn']
+    def installing():
+        try:
+            return 'Unpacking ' in (root / 'install.log').read_text()
+        except FileNotFoundError:
+            return False
+    until(installing, 300)
+    process.kill(); process.wait(timeout=15)
+    _, restored = start()
+    assert restored == endpoint
+    def state(expected):
+        value = api.describe_tasks(cluster='app', tasks=[arn])['tasks'][0]
+        if expected == 'RUNNING':
+            assert value['lastStatus'] != 'STOPPED', value.get('stoppedReason')
+        return value if value['lastStatus'] == expected else None
+    until(lambda: state('RUNNING'), 900)
+    api.stop_task(cluster='app', task=arn)
+    until(lambda: state('STOPPED'))

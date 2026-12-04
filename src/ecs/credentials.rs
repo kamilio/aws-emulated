@@ -397,7 +397,7 @@ pub(super) async fn prepare(
     let owner = format!("credentials:{}", required(network, "name")?);
     let mut state = tasks.inspect(&name, &owner).await?;
     if state.is_none() {
-        let endpoint = url::Url::parse(required(internal, "endpoint")?)
+        let endpoint = url::Url::parse(&tasks.runtime_endpoint(required(internal, "endpoint")?)?)
             .map_err(|_| invalid("Invalid ECS endpoint"))?;
         if endpoint.scheme() != "http" {
             return Err(Error::unsupported(

@@ -3,19 +3,118 @@ use axum::{
     body::{Body, Bytes},
     http::{Method, Request, StatusCode},
 };
-use std::{path::Path, process::Stdio};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 use tokio::process::Command;
+
+/// Container commands and HTTP use the same transport, including streamed image and log data.
+#[derive(Clone)]
+pub(crate) enum Engine {
+    Docker(PathBuf),
+    #[cfg(feature = "ecs")]
+    Podman {
+        root: PathBuf,
+        port: u16,
+    },
+}
+impl From<PathBuf> for Engine {
+    fn from(path: PathBuf) -> Self {
+        Self::Docker(path)
+    }
+}
+impl Engine {
+    pub(crate) fn command(&self, args: &[impl AsRef<str>]) -> Command {
+        match self {
+            Self::Docker(path) => {
+                let mut command = Command::new(path);
+                command.args(args.iter().map(AsRef::as_ref));
+                command
+            }
+            #[cfg(feature = "ecs")]
+            Self::Podman { root, port } => {
+                let mut command = ssh(root, *port);
+                let script = if args.len() == 2
+                    && args[0].as_ref() == "system"
+                    && args[1].as_ref() == "dial-stdio"
+                {
+                    "exec socat STDIO UNIX-CONNECT:/run/podman/podman.sock".into()
+                } else {
+                    let mut script = String::from("exec podman");
+                    for arg in args {
+                        script.push_str(" '");
+                        script.push_str(&arg.as_ref().replace('\'', "'\"'\"'"));
+                        script.push('\'');
+                    }
+                    script
+                };
+                command.arg(script);
+                command
+            }
+        }
+    }
+    #[cfg(feature = "ecs")]
+    pub(crate) fn native(&self) -> bool {
+        matches!(self, Self::Podman { .. })
+    }
+}
+#[cfg(feature = "ecs")]
+pub(crate) fn ssh(root: &Path, port: u16) -> Command {
+    let mut command = Command::new("ssh");
+    command
+        .arg("-T")
+        .arg("-i")
+        .arg(root.join("key"))
+        .args([
+            "-p",
+            &port.to_string(),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=3",
+            "-o",
+            "ConnectionAttempts=1",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=2",
+        ])
+        .arg("-o")
+        .arg(format!(
+            "UserKnownHostsFile={}",
+            root.join("known_hosts").display()
+        ))
+        .arg("root@127.0.0.1");
+    command
+}
 
 // Dial through the CLI so Engine requests retain the user's Docker context/TLS/SSH settings.
 // Request bodies, including application environment values, never enter process arguments.
+#[cfg(all(feature = "eks", any(feature = "logs", feature = "discovery")))]
 pub(crate) async fn request(
     docker: &Path,
     method: Method,
     path: &str,
     body: Vec<u8>,
 ) -> Result<(StatusCode, Bytes), Error> {
-    let mut child = Command::new(docker)
-        .args(["system", "dial-stdio"])
+    request_engine(&Engine::Docker(docker.into()), method, path, body).await
+}
+
+pub(crate) async fn request_engine(
+    engine: &Engine,
+    method: Method,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<(StatusCode, Bytes), Error> {
+    let mut child = engine
+        .command(&["system", "dial-stdio"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

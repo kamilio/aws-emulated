@@ -256,26 +256,49 @@ fn attach(
 
 async fn native_network(tasks: &Tasks, network: &Value) -> Result<Option<Value>, Error> {
     let name = required(network, "name")?;
-    let found = tasks
-        .command(&[
-            "network".into(),
-            "ls".into(),
-            "-q".into(),
-            "--filter".into(),
-            format!("name=^{name}$"),
-        ])
-        .await?;
-    if found.is_empty() {
-        return Ok(None);
-    }
-    let bytes = tasks
-        .command(&["network".into(), "inspect".into(), name.into()])
-        .await?;
-    let values: Vec<Value> = serde_json::from_slice(&bytes)?;
-    let saved = values
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::internal("Missing Docker network inspection"))?;
+    let saved = if tasks.docker.native() {
+        let (status, bytes) = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            crate::docker::request_engine(
+                &tasks.docker,
+                axum::http::Method::GET,
+                &format!("/networks/{name}"),
+                Vec::new(),
+            ),
+        )
+        .await
+        .map_err(|_| Error::new("DockerOperationTimedOut", "Network inspection timed out"))??;
+        if status == axum::http::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(Error::internal(format!("Network inspection returned {status}")));
+        }
+        let saved: Value = serde_json::from_slice(&bytes)?;
+        saved
+    } else {
+        let found = tasks
+            .command(&[
+                "network".into(),
+                "ls".into(),
+                "-q".into(),
+                "--filter".into(),
+                format!("name=^{name}$"),
+            ])
+            .await?;
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let bytes = tasks
+            .command(&["network".into(), "inspect".into(), name.into()])
+            .await?;
+        let values: Vec<Value> = serde_json::from_slice(&bytes)?;
+        let saved = values
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::internal("Missing Docker network inspection"))?;
+        saved
+    };
     let scope = if network["vpcBridge"] == true {
         "vpc"
     } else {

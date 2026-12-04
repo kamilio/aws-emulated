@@ -5,13 +5,13 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::process::Command;
 
 type StopRequest = tokio::task::JoinHandle<Result<(), Error>>;
 
 pub struct Tasks {
+    pub(super) native: Option<native::Native>,
     pub(super) store: Arc<Store>,
-    pub(super) docker: PathBuf,
+    pub(super) docker: crate::docker::Engine,
     #[cfg(feature = "discovery")]
     pub(super) discovered: Option<crate::discovery::Discovery>,
     pub(super) owner: String,
@@ -32,8 +32,9 @@ impl Tasks {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let path = std::fs::canonicalize(database)?;
         Ok(Self {
+            native: None,
             store,
-            docker,
+            docker: docker.into(),
             #[cfg(feature = "discovery")]
             discovered: None,
             #[cfg(feature = "discovery")]
@@ -45,6 +46,20 @@ impl Tasks {
             images: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
         })
+    }
+    /// Run containers in a persistent Podman/QEMU VM without a host container daemon.
+    pub fn native(mut self, database: &Path, qemu: PathBuf, image_tool: PathBuf, image: PathBuf) -> Result<Self, Error> {
+        let recorded: bool = self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE json_extract(internal,'$.native')=1)", [], |r| r.get(0))?;
+        let native = native::Native::new(database, qemu, image_tool, image, recorded)?;
+        self.docker = native.engine();
+        self.native = Some(native);
+        self.check_engine(&*self.store.lock()?)?;
+        Ok(self)
+    }
+    fn check_engine(&self, db: &Connection) -> Result<(), Error> {
+        let conflict: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE coalesce(json_extract(internal,'$.native'),0) != ?1)", [self.docker.native()], |r| r.get(0))?;
+        if conflict { return Err(Error::new("ContainerRuntimeConflict", "This ECS database belongs to another runtime; restart with its original runtime or use a separate state directory")) }
+        Ok(())
     }
     /// Discover independent services used by ECS secrets, networking, logs and metrics.
     #[cfg(feature = "discovery")]
@@ -165,6 +180,7 @@ impl Tasks {
         };
         let result = match action {
             "RunTask" => {
+                self.check_engine(tx)?;
                 if cluster["status"] != "ACTIVE" {
                     return Err(missing_cluster());
                 }
@@ -379,6 +395,7 @@ impl Tasks {
                         }
                     }
                     let mut internal = json!({"registrySource":registry_source,"balancerSource":balancer_source,"balancerToken":balancer_token,"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
+                    internal["native"] = json!(self.docker.native());
                     if let Some(service) = &service_arn {
                         internal["serviceArn"] = json!(service);
                     }
@@ -523,10 +540,17 @@ impl Tasks {
         };
         Ok(result)
     }
+    pub(super) fn runtime_endpoint(&self, endpoint: &str) -> Result<String, Error> {
+        let mut url = url::Url::parse(endpoint).map_err(|_| invalid("Invalid ECS endpoint"))?;
+        if self.docker.native() && url.host_str().is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())) {
+            url.set_host(Some("10.0.2.2")).map_err(|_| invalid("Invalid ECS endpoint"))?;
+        }
+        Ok(url.to_string().trim_end_matches('/').to_owned())
+    }
     pub(super) async fn command(&self, args: &[String]) -> Result<Vec<u8>, Error> {
         Self::docker_command(&self.docker, args).await
     }
-    async fn docker_command(docker: &Path, args: &[String]) -> Result<Vec<u8>, Error> {
+    async fn docker_command(docker: &crate::docker::Engine, args: &[String]) -> Result<Vec<u8>, Error> {
         // A configured stop grace can exceed the ordinary Docker request limit.
         // Leave time for the native grace period and force-kill cleanup to finish.
         let timeout = if args.first().is_some_and(|v| v == "stop") {
@@ -538,8 +562,7 @@ impl Tasks {
         };
         let output = tokio::time::timeout(
             Duration::from_secs(timeout),
-            Command::new(docker)
-                .args(args)
+            docker.command(args)
                 .kill_on_drop(true)
                 .stdin(std::process::Stdio::null())
                 .output(),
@@ -559,22 +582,45 @@ impl Tasks {
         Ok(output.stdout)
     }
     pub(super) async fn inspect(&self, name: &str, task: &str) -> Result<Option<Value>, Error> {
-        let found = self
-            .command(&[
-                "ps".into(),
-                "-aq".into(),
-                "--filter".into(),
-                format!("name=^/{name}$"),
-            ])
-            .await?;
-        if found.is_empty() {
-            return Ok(None);
-        }
-        let data = self.command(&["inspect".into(), name.into()]).await?;
-        let mut values: Vec<Value> = serde_json::from_slice(&data)?;
-        let value = values
-            .pop()
-            .ok_or_else(|| Error::internal("Missing Docker inspection"))?;
+        let mut value = if self.docker.native() {
+            let (status, data) = tokio::time::timeout(
+                Duration::from_secs(120),
+                crate::docker::request_engine(
+                    &self.docker,
+                    axum::http::Method::GET,
+                    &format!("/containers/{name}/json"),
+                    Vec::new(),
+                ),
+            )
+            .await
+            .map_err(|_| Error::new("DockerOperationTimedOut", "Container inspection timed out"))??;
+            if status == axum::http::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(Error::internal(format!("Container inspection returned {status}")));
+            }
+            let value: Value = serde_json::from_slice(&data)?;
+            value
+        } else {
+            let found = self
+                .command(&[
+                    "ps".into(),
+                    "-aq".into(),
+                    "--filter".into(),
+                    format!("name=^/{name}$"),
+                ])
+                .await?;
+            if found.is_empty() {
+                return Ok(None);
+            }
+            let data = self.command(&["inspect".into(), name.into()]).await?;
+            let mut values: Vec<Value> = serde_json::from_slice(&data)?;
+            let value = values
+                .pop()
+                .ok_or_else(|| Error::internal("Missing Docker inspection"))?;
+            value
+        };
         if value["Config"]["Labels"]["aws-emulated.ecs.owner"] != self.owner
             || value["Config"]["Labels"]["aws-emulated.ecs.task"] != task
         {
@@ -583,9 +629,11 @@ impl Tasks {
                 "Docker container name belongs to another owner",
             ));
         }
+        if let Some(native) = &self.native { native.publish(task, &mut value).await?; }
         Ok(Some(value))
     }
     pub async fn tick(&self) -> Result<(), Error> {
+        self.check_engine(&*self.store.lock()?)?;
         // Docker owns the accepted grace period. Observe its completion without
         // holding up other tasks or serializing unrelated container shutdowns.
         let finished = {
@@ -631,6 +679,10 @@ impl Tasks {
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
+        if let Some(native) = &self.native {
+            if rows.is_empty() { native.stop_idle().await?; return Ok(()) }
+            if !native.ensure().await? { return Ok(()) }
+        }
         for (arn, doc, internal) in rows {
             let task: Value = serde_json::from_str(&doc)?;
             let internal: Value = serde_json::from_str(&internal)?;
@@ -1175,6 +1227,7 @@ impl Tasks {
             }
             credentials::cleanup_bridge(self, &task, &internal).await?;
             images::cleanup(self, &task).await?;
+            if let Some(native) = &self.native { native.release(&arn).await?; }
             #[cfg(feature = "discovery")]
             network::release_discovered(self, &task, &internal["network"]).await?;
             let mut db = self.store.lock()?;
@@ -1231,7 +1284,7 @@ impl Tasks {
             let size = container["logConfiguration"]["options"]["max-buffer-size"]
                 .as_str()
                 .unwrap_or("10m");
-            config["HostConfig"]["LogConfig"] = json!({"Type":"local","Config":{"max-size":"1m","max-file":"2","mode":"non-blocking","max-buffer-size":size}});
+            config["HostConfig"]["LogConfig"] = json!({"Type":if self.docker.native() { "json-file" } else { "local" },"Config":{"max-size":"1m","max-file":"2","mode":"non-blocking","max-buffer-size":size}});
         }
         let container_override = overrides["containerOverrides"]
             .as_array()
@@ -1314,7 +1367,7 @@ impl Tasks {
             ),
         ];
         if let Some(endpoint) = internal["endpoint"].as_str() {
-            defaults.push(("AWS_ENDPOINT_URL", endpoint.to_owned()));
+            defaults.push(("AWS_ENDPOINT_URL", self.runtime_endpoint(endpoint)?));
         }
         let custom_credentials_endpoint = environment.iter().any(|v| {
             matches!(
@@ -1356,7 +1409,7 @@ impl Tasks {
         #[cfg(feature = "discovery")]
         if !environment.iter().any(|v|v["name"] == "AWS_ENDPOINT_URL") {
             if let (Some(services), Some(endpoint)) = (&self.discovered, internal["endpoint"].as_str()) {
-                for (key,value) in services.environment(endpoint)? {
+                for (key,value) in services.environment(&self.runtime_endpoint(endpoint)?)? {
                     if !environment.iter().any(|v|v["name"] == key) {
                         environment.push(json!({"name":key,"value":value}));
                     }
@@ -1393,6 +1446,9 @@ impl Tasks {
         }
         config["Labels"]["aws-emulated.ecs.owner"] = json!(self.owner);
         config["Labels"]["aws-emulated.ecs.task"] = json!(arn);
+        if self.docker.native() {
+            config["Labels"]["aws-emulated.ecs.ports"] = json!(container["portMappings"].to_string());
+        }
         if definition["networkMode"] == "bridge" {
             for port in container["portMappings"].as_array().expect("ports") {
                 let key = format!(
@@ -1401,7 +1457,7 @@ impl Tasks {
                     required(port, "protocol")?
                 );
                 config["ExposedPorts"][&key] = json!({});
-                config["HostConfig"]["PortBindings"][&key] = json!([{"HostIp":"127.0.0.1","HostPort":port["hostPort"].as_u64().unwrap_or(0).to_string()}]);
+                config["HostConfig"]["PortBindings"][&key] = json!([{"HostIp":if self.docker.native() { "0.0.0.0" } else { "127.0.0.1" },"HostPort":port["hostPort"].as_u64().unwrap_or(0).to_string()}]);
             }
         }
         if let Some(entry) = container.get("entryPoint") {
@@ -1441,7 +1497,7 @@ impl Tasks {
         loop {
             let (status, bytes) = tokio::time::timeout(
                 Duration::from_secs(120),
-                crate::docker::request(
+                crate::docker::request_engine(
                     &self.docker,
                     axum::http::Method::POST,
                     &path,
@@ -1460,7 +1516,7 @@ impl Tasks {
             if !pulled
                 && local_image.is_none()
                 && status == axum::http::StatusCode::NOT_FOUND
-                && message.starts_with("No such image:")
+                && message.to_ascii_lowercase().starts_with("no such image:")
             {
                 let mut args = vec!["pull".into()];
                 if let Some(platform) = platform {

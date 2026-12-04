@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 #[cfg(feature = "lambda")]
 use tokio::task::JoinHandle;
@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 /// Checkpoints only retain the currently buffered Docker records, keeping their size bounded.
 pub(crate) struct Source {
     table: &'static str,
-    docker: PathBuf,
+    docker: crate::docker::Engine,
     store: Arc<Store>,
     container: String,
     ctx: Context,
@@ -27,7 +27,7 @@ pub(crate) struct Source {
 impl Source {
     #[cfg(feature = "lambda")]
     pub(crate) fn register(
-        docker: PathBuf,
+        docker: std::path::PathBuf,
         store: Arc<Store>,
         container: String,
         ctx: Context,
@@ -48,7 +48,7 @@ impl Source {
         }
         Ok(Arc::new(Self {
             table,
-            docker,
+            docker: docker.into(),
             store,
             container,
             ctx,
@@ -60,7 +60,7 @@ impl Source {
         }))
     }
     pub(crate) fn restore(
-        docker: PathBuf,
+        docker: impl Into<crate::docker::Engine>,
         store: Arc<Store>,
         container: &str,
         table: &'static str,
@@ -80,7 +80,7 @@ impl Source {
         Ok(row.map(|(account, region, group, stream)| {
             Arc::new(Self {
                 table,
-                docker,
+                docker: docker.into(),
                 store,
                 container: container.into(),
                 ctx: Context {
@@ -394,7 +394,7 @@ impl Source {
     }
     async fn snapshot(&self) -> Result<Bytes, Error> {
         // Preserve the Engine's multiplexed frames and timestamps without CLI text conversion.
-        let (status, bytes) = crate::docker::request(
+        let (status, bytes) = crate::docker::request_engine(
             &self.docker,
             axum::http::Method::GET,
             &format!(

@@ -98,15 +98,23 @@ struct Args {
     #[cfg(feature = "msk")]
     #[arg(long, env = "AWS_MOCK_REDPANDA", default_value = "redpanda")]
     redpanda: PathBuf,
-    #[cfg(any(feature = "ec2", feature = "lambda", feature = "eks"))]
+    #[cfg(any(feature = "ec2", feature = "lambda", feature = "eks", feature = "ecs"))]
     #[arg(long, env = "AWS_MOCK_QEMU", default_value = "qemu-system-x86_64")]
     qemu: PathBuf,
-    #[cfg(any(feature = "ec2", feature = "eks"))]
+    #[cfg(any(feature = "ec2", feature = "eks", feature = "ecs"))]
     #[arg(long, env = "AWS_MOCK_QEMU_IMG", default_value = "qemu-img")]
     qemu_img: PathBuf,
     #[cfg(any(feature = "lambda", feature = "ecs", feature = "eks"))]
     #[arg(long, env = "AWS_MOCK_DOCKER", default_value = "docker")]
     docker: PathBuf,
+    /// Run ECS tasks in an unprivileged Podman/QEMU VM without Docker.
+    #[cfg(feature = "ecs")]
+    #[arg(long, env = "AWS_MOCK_ECS_NATIVE")]
+    ecs_native: bool,
+    /// Debian cloud image used by the native ECS runtime.
+    #[cfg(feature = "ecs")]
+    #[arg(long, env = "AWS_MOCK_ECS_IMAGE", default_value = ".tools/images/debian-12-genericcloud-amd64.qcow2")]
+    ecs_image: PathBuf,
     /// Run newly created EKS clusters in native QEMU VMs.
     #[cfg(feature = "eks")]
     #[arg(long, env = "AWS_MOCK_EKS_NATIVE")]
@@ -280,6 +288,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "ecs")]
     let tasks = {
         let mut tasks = aws_mock::ecs::Tasks::new(store.clone(), args.docker.clone(), &args.data)?;
+        if args.ecs_native { tasks = tasks.native(&args.data, args.qemu.clone(), args.qemu_img.clone(), args.ecs_image)?; }
         if let Some(path) = &args.service_endpoints {
             tasks = tasks.discovery(aws_mock::discovery::Discovery::new(path)?);
         }

@@ -297,7 +297,7 @@ pub(super) async fn cleanup(tasks: &Tasks, task: &Value) -> Result<(), Error> {
         images
     };
     for tag in images {
-        let (status, _) = crate::docker::request(
+        let (status, _) = crate::docker::request_engine(
             &tasks.docker,
             axum::http::Method::DELETE,
             &format!("/images/{tag}"),

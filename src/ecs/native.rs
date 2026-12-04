@@ -1,0 +1,597 @@
+//! One persistent, unprivileged Podman VM per ECS database. The VM survives owner
+//! restarts, like a container daemon; deleting its last task shuts it down.
+use super::*;
+use std::{
+    fs,
+    net::TcpListener,
+    os::fd::AsRawFd,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    process::{Child, Command},
+    sync::Mutex,
+    task::JoinHandle,
+};
+
+pub(super) struct Native {
+    root: PathBuf,
+    qemu: PathBuf,
+    image_tool: PathBuf,
+    image: PathBuf,
+    identity: String,
+    ssh: u16,
+    seed: u16,
+    state: Mutex<State>,
+}
+#[derive(Default)]
+struct State {
+    seed: Option<JoinHandle<()>>,
+    install: Option<Child>,
+    ready: Option<u32>,
+    stopping: bool,
+    forwarded: BTreeSet<String>,
+}
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(seed) = &self.seed {
+            seed.abort();
+        }
+    }
+}
+fn io(error: std::io::Error) -> Error {
+    Error::internal(format!("ECS VM: {error}"))
+}
+fn write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    use std::io::Write;
+    let pending = path.with_added_extension("new");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&pending)
+        .map_err(io)?;
+    file.write_all(bytes).map_err(io)?;
+    file.sync_all().map_err(io)?;
+    fs::rename(pending, path).map_err(io)
+}
+async fn output(mut command: Command) -> Result<Vec<u8>, Error> {
+    let result = tokio::time::timeout(Duration::from_secs(30), command.kill_on_drop(true).output())
+        .await
+        .map_err(|_| Error::internal("ECS VM command timed out"))?
+        .map_err(io)?;
+    if !result.status.success() {
+        return Err(Error::internal(format!(
+            "ECS VM command failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+                .chars()
+                .take(2000)
+                .collect::<String>()
+        )));
+    }
+    Ok(result.stdout)
+}
+impl Native {
+    pub(super) fn new(
+        database: &Path,
+        qemu: PathBuf,
+        image_tool: PathBuf,
+        image: PathBuf,
+        recorded: bool,
+    ) -> Result<Self, Error> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err(Error::unsupported("Native ECS requires Linux x86_64"));
+        }
+        let root = fs::canonicalize(database)
+            .map_err(io)?
+            .with_added_extension("ecs");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .map_err(io)?;
+        let path = root.join("runtime.json");
+        let saved: Value = if path.exists() {
+            serde_json::from_slice(&fs::read(&path).map_err(io)?)?
+        } else {
+            if recorded || root.join("disk.qcow2").exists() {
+                return Err(Error::internal(
+                    "ECS runtime identity is missing; refusing to replace existing data",
+                ));
+            }
+            let ssh = TcpListener::bind(("127.0.0.1", 0)).map_err(io)?;
+            let seed = TcpListener::bind(("127.0.0.1", 0)).map_err(io)?;
+            let saved = json!({"identity":format!("aws-emulated-ecs-{}",uuid::Uuid::new_v4().simple()),"ssh":ssh.local_addr().map_err(io)?.port(),"seed":seed.local_addr().map_err(io)?.port()});
+            write(&path, saved.to_string().as_bytes())?;
+            saved
+        };
+        let port = |key: &str| {
+            saved[key]
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|v| *v > 0)
+                .ok_or_else(|| Error::internal("Invalid ECS runtime port"))
+        };
+        let identity = required(&saved, "identity")?.to_owned();
+        if !identity.starts_with("aws-emulated-ecs-")
+            || !identity
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::internal("Invalid ECS runtime identity"));
+        }
+        Ok(Self {
+            root,
+            qemu,
+            image_tool,
+            image,
+            identity,
+            ssh: port("ssh")?,
+            seed: port("seed")?,
+            state: Mutex::new(State::default()),
+        })
+    }
+    pub(super) fn engine(&self) -> crate::docker::Engine {
+        crate::docker::Engine::Podman {
+            root: self.root.clone(),
+            port: self.ssh,
+        }
+    }
+    // Match both the private instance token and exact disk path, never a reused PID.
+    fn pid(&self) -> Result<Option<u32>, Error> {
+        let disk = format!(
+            "file={},format=qcow2,if=virtio",
+            self.root
+                .join("disk.qcow2")
+                .display()
+                .to_string()
+                .replace(',', ",,")
+        );
+        for entry in fs::read_dir("/proc").map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|v| v.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let args = bytes.split(|b| *b == 0).collect::<Vec<_>>();
+            if args
+                .windows(2)
+                .any(|v| v[0] == b"-name" && v[1] == self.identity.as_bytes())
+                && args
+                    .windows(2)
+                    .any(|v| v[0] == b"-drive" && v[1] == disk.as_bytes())
+            {
+                return Ok(Some(pid));
+            }
+        }
+        Ok(None)
+    }
+    pub(super) async fn ensure(&self) -> Result<bool, Error> {
+        let mut state = self.state.lock().await;
+        if self.root.join("stopping").exists() {
+            if self.pid()?.is_some() {
+                self.monitor("system_powerdown", None).await?;
+                return Ok(false);
+            }
+            fs::remove_file(self.root.join("stopping")).map_err(io)?;
+            state.stopping = false;
+        }
+        if let Some(pid) = self.pid()? {
+            if state.stopping {
+                return Ok(false);
+            }
+            if state.ready == Some(pid) {
+                return Ok(true);
+            }
+        } else {
+            state.ready = None;
+            state.stopping = false;
+            state.forwarded.clear();
+            if let Some(mut install) = state.install.take() {
+                let _ = install.kill().await;
+            }
+            let disk = self.root.join("disk.qcow2");
+            if !disk.exists() {
+                if self.root.join("booted").exists() {
+                    return Err(Error::internal(
+                        "ECS VM disk is missing; refusing to replace task data",
+                    ));
+                }
+                let pending = self.root.join("disk.new.qcow2");
+                let mut command = Command::new(&self.image_tool);
+                command
+                    .args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
+                    .arg(fs::canonicalize(&self.image).map_err(io)?)
+                    .arg(&pending)
+                    .arg("16G");
+                output(command).await?;
+                fs::rename(pending, &disk).map_err(io)?;
+            }
+            if !self.root.join("key").exists() {
+                if self.root.join("booted").exists() {
+                    return Err(Error::internal(
+                        "ECS SSH key is missing; refusing to replace runtime identity",
+                    ));
+                }
+                let mut command = Command::new("ssh-keygen");
+                command
+                    .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                    .arg(self.root.join("key"));
+                output(command).await?;
+            }
+        }
+        if state.seed.as_ref().is_none_or(JoinHandle::is_finished) {
+            let public_key = fs::read_to_string(self.root.join("key.pub")).map_err(io)?;
+            let meta = json!({"instance-id":self.identity,"local-hostname":"aws-emulated-ecs"})
+                .to_string();
+            let user = format!(
+                "#cloud-config\n{}",
+                json!({"disable_root":false,"ssh_pwauth":false,"users":[{"name":"root","ssh_authorized_keys":[public_key.trim()]}]})
+            );
+            let router = axum::Router::new()
+                .route(
+                    &format!("/{}/meta-data", self.identity),
+                    axum::routing::get(move || {
+                        let value = meta.clone();
+                        async move { value }
+                    }),
+                )
+                .route(
+                    &format!("/{}/user-data", self.identity),
+                    axum::routing::get(move || {
+                        let value = user.clone();
+                        async move { value }
+                    }),
+                )
+                .route(
+                    &format!("/{}/vendor-data", self.identity),
+                    axum::routing::get(|| async { "{}" }),
+                );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.seed))
+                .await
+                .map_err(io)?;
+            state.seed = Some(tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            }));
+        }
+        if self.pid()?.is_none() {
+            let kvm = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/kvm")
+                .is_ok();
+            let directory = fs::File::open(&self.root).map_err(io)?;
+            let control = format!(
+                "/proc/{}/fd/{}/qmp.sock",
+                std::process::id(),
+                directory.as_raw_fd()
+            );
+            let mut command = Command::new(&self.qemu);
+            command
+                .args([
+                    "-accel",
+                    if kvm { "kvm" } else { "tcg,thread=multi" },
+                    "-machine",
+                    "q35",
+                    "-cpu",
+                    if kvm { "host" } else { "max" },
+                    "-m",
+                    "2048",
+                    "-smp",
+                    "2",
+                    "-nodefaults",
+                    "-no-reboot",
+                    "-display",
+                    "none",
+                    "-monitor",
+                    "none",
+                    "-daemonize",
+                    "-name",
+                    &self.identity,
+                ])
+                .arg("-drive")
+                .arg(format!(
+                    "file={},format=qcow2,if=virtio",
+                    self.root
+                        .join("disk.qcow2")
+                        .display()
+                        .to_string()
+                        .replace(',', ",,")
+                ))
+                .arg("-serial")
+                .arg(format!("file:{}", self.root.join("console.log").display()))
+                .arg("-qmp")
+                .arg(format!("unix:{control},server=on,wait=off"))
+                .arg("-smbios")
+                .arg(format!(
+                    "type=1,serial=ds=nocloud-net;s=http://10.0.2.2:{}/{}/",
+                    self.seed, self.identity
+                ))
+                .arg("-netdev")
+                .arg(format!(
+                    "user,id=management,hostfwd=tcp:127.0.0.1:{}-:22",
+                    self.ssh
+                ))
+                .args(["-device", "virtio-net-pci,netdev=management,romfile="]);
+            write(&self.root.join("booted"), b"")?;
+            output(command).await?;
+        }
+        if let Some(install) = &mut state.install {
+            match install.try_wait().map_err(io)? {
+                None => return Ok(false),
+                Some(status) => {
+                    state.install = None;
+                    if !status.success() {
+                        return Err(Error::internal(format!(
+                            "ECS runtime installation failed; inspect {}",
+                            self.root.join("install.log").display()
+                        )));
+                    }
+                }
+            }
+        }
+        let mut check = crate::docker::ssh(&self.root, self.ssh);
+        check.arg("test -f /var/lib/aws-emulated-ecs-ready && test -S /run/podman/podman.sock");
+        if output(check).await.is_ok() {
+            state.ready = self.pid()?;
+            return Ok(state.ready.is_some());
+        }
+        let mut connected = crate::docker::ssh(&self.root, self.ssh);
+        connected.arg("true");
+        if output(connected).await.is_err() {
+            return Ok(false);
+        }
+        let mut install = crate::docker::ssh(&self.root, self.ssh);
+        // Only the isolated guest is modified. Repeated bootstrap is idempotent.
+        install.arg(r#"set -eu
+export DEBIAN_FRONTEND=noninteractive
+exec 9>/run/aws-emulated-ecs-install.lock
+flock -w 300 9
+if ! test -f /var/lib/aws-emulated-ecs-ready; then
+    dpkg --configure -a || apt-get -y -f install
+    apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update
+    apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends podman socat iproute2
+fi
+mkdir -p /etc/containers/registries.conf.d
+printf '%s\n' 'unqualified-search-registries = ["docker.io"]' 'short-name-mode = "permissive"' > /etc/containers/registries.conf.d/99-aws-emulated.conf
+systemctl enable --now podman.socket
+touch /var/lib/aws-emulated-ecs-ready
+sync"#);
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(self.root.join("install.log"))
+            .map_err(io)?;
+        state.install = Some(
+            install
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log.try_clone().map_err(io)?))
+                .stderr(Stdio::from(log))
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(io)?,
+        );
+        Ok(false)
+    }
+    pub(super) async fn stop_idle(&self) -> Result<(), Error> {
+        let mut state = self.state.lock().await;
+        if self.pid()?.is_some() && !state.stopping {
+            // QMP addresses this exact VM, without a PID-reuse signal race.
+            write(&self.root.join("stopping"), b"")?;
+            self.monitor("system_powerdown", None).await?;
+            state.stopping = true;
+        }
+        state.ready = None;
+        Ok(())
+    }
+    async fn human(&self, command: String) -> Result<String, Error> {
+        let value = self
+            .monitor(
+                "human-monitor-command",
+                Some(json!({"command-line":command})),
+            )
+            .await?;
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::internal("Invalid ECS monitor response"))
+    }
+    fn ports(&self) -> Result<serde_json::Map<String, Value>, Error> {
+        match fs::read(self.root.join("ports.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(Error::from),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+            Err(e) => Err(io(e)),
+        }
+    }
+    pub(super) async fn publish(&self, task: &str, container: &mut Value) -> Result<(), Error> {
+        let running = container["State"]["Running"] == true;
+        // Helpers publish ports only inside the guest (for example task credentials).
+        let Some(definitions) = container["Config"]["Labels"]["aws-emulated.ecs.ports"].as_str()
+        else {
+            return Ok(());
+        };
+        let definitions: Vec<Value> = serde_json::from_str(definitions)?;
+        let id = required(container, "Id")?.to_owned();
+        let mut state = self.state.lock().await;
+        let mut saved = self.ports()?;
+        for definition in definitions {
+            let protocol = required(&definition, "protocol")?;
+            if !matches!(protocol, "tcp" | "udp") {
+                return Err(Error::internal("Invalid ECS forwarding protocol"));
+            }
+            let key = format!("{}/{}", definition["containerPort"], protocol);
+            let host_mode = container["HostConfig"]["NetworkMode"] == "host";
+            let guest = if host_mode {
+                definition["containerPort"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+            } else {
+                container["NetworkSettings"]["Ports"][&key][0]["HostPort"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u16>().ok())
+            };
+            let Some(guest) = guest.filter(|v| *v > 0) else {
+                continue;
+            };
+            let name = format!("{id}/{key}");
+            let requested = definition["hostPort"].as_u64().unwrap_or(0);
+            let entry = if let Some(entry) = saved.get(&name) {
+                entry.clone()
+            } else {
+                if !running {
+                    continue;
+                }
+                let port =
+                    u16::try_from(requested).map_err(|_| Error::internal("Invalid host port"))?;
+                let port = if protocol == "tcp" {
+                    TcpListener::bind(("127.0.0.1", port))
+                        .and_then(|v| v.local_addr())
+                        .map_err(io)?
+                        .port()
+                } else {
+                    std::net::UdpSocket::bind(("127.0.0.1", port))
+                        .and_then(|v| v.local_addr())
+                        .map_err(io)?
+                        .port()
+                };
+                let entry = json!({"task":task,"host":port,"guest":guest,"protocol":protocol});
+                saved.insert(name.clone(), entry.clone());
+                // Intent precedes QMP, so lost responses and failed writes can be reconciled.
+                write(
+                    &self.root.join("ports.json"),
+                    serde_json::to_vec(&saved)?.as_slice(),
+                )?;
+                entry
+            };
+            if entry["task"] != task || entry["guest"] != guest || entry["protocol"] != protocol {
+                return Err(Error::internal("ECS published port ownership changed"));
+            }
+            let host = entry["host"]
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|v| *v > 0)
+                .ok_or_else(|| Error::internal("Invalid saved host port"))?;
+            if running && !state.forwarded.contains(&name) {
+                let rules = self.human("info usernet".into()).await?;
+                let present = rules.lines().any(|line| {
+                    let fields = line.split_whitespace().collect::<Vec<_>>();
+                    fields.len() >= 6
+                        && fields[0] == format!("{}[HOST_FORWARD]", protocol.to_ascii_uppercase())
+                        && fields[2] == "127.0.0.1"
+                        && fields[3] == host.to_string()
+                        && fields[4] == "10.0.2.15"
+                        && fields[5] == guest.to_string()
+                });
+                if !present {
+                    let result = self
+                        .human(format!(
+                            "hostfwd_add management {protocol}:127.0.0.1:{host}-10.0.2.15:{guest}"
+                        ))
+                        .await?;
+                    if !result.trim().is_empty() {
+                        return Err(Error::internal(format!("ECS port forwarding: {result}")));
+                    }
+                }
+                state.forwarded.insert(name);
+            }
+            container["NetworkSettings"]["Ports"][&key] =
+                json!([{"HostIp":"127.0.0.1","HostPort":host.to_string()}]);
+        }
+        Ok(())
+    }
+    pub(super) async fn release(&self, task: &str) -> Result<(), Error> {
+        let mut state = self.state.lock().await;
+        let mut saved = self.ports()?;
+        let names = saved
+            .iter()
+            .filter(|(_, v)| v["task"] == task)
+            .map(|(k, _)| k.clone())
+            .collect::<Vec<_>>();
+        for name in names {
+            let entry = &saved[&name];
+            let protocol = required(entry, "protocol")?;
+            let host = entry["host"]
+                .as_u64()
+                .filter(|v| *v > 0 && *v <= 65535)
+                .ok_or_else(|| Error::internal("Invalid saved host port"))?;
+            if !matches!(protocol, "tcp" | "udp") {
+                return Err(Error::internal("Invalid ECS forwarding protocol"));
+            }
+            let result = self
+                .human(format!(
+                    "hostfwd_remove management {protocol}:127.0.0.1:{host}"
+                ))
+                .await?;
+            if !result.contains("removed") && !result.contains("not found") {
+                return Err(Error::internal(format!("ECS port cleanup: {result}")));
+            }
+            saved.remove(&name);
+            write(
+                &self.root.join("ports.json"),
+                serde_json::to_vec(&saved)?.as_slice(),
+            )?;
+            state.forwarded.remove(&name);
+        }
+        Ok(())
+    }
+    async fn monitor(&self, command: &str, arguments: Option<Value>) -> Result<Value, Error> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let operation = async {
+            // A directory descriptor avoids Unix socket path limits in deep workspaces.
+            let directory = fs::File::open(&self.root).map_err(io)?;
+            let stream = tokio::net::UnixStream::connect(format!(
+                "/proc/self/fd/{}/qmp.sock",
+                directory.as_raw_fd()
+            ))
+            .await
+            .map_err(io)?;
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            lines
+                .next_line()
+                .await
+                .map_err(io)?
+                .ok_or_else(|| Error::internal("ECS QMP greeting missing"))?;
+            let mut result = Value::Null;
+            let mut request = json!({"execute":command});
+            if let Some(arguments) = arguments {
+                request["arguments"] = arguments;
+            }
+            for request in [json!({"execute":"qmp_capabilities"}), request] {
+                write
+                    .write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .map_err(io)?;
+                loop {
+                    let line = lines
+                        .next_line()
+                        .await
+                        .map_err(io)?
+                        .ok_or_else(|| Error::internal("ECS QMP closed"))?;
+                    let value: Value = serde_json::from_str(&line)?;
+                    if value.get("error").is_some() {
+                        return Err(Error::internal(format!("ECS QMP: {}", value["error"])));
+                    }
+                    if let Some(returned) = value.get("return") {
+                        result = returned.clone();
+                        break;
+                    }
+                }
+            }
+            Ok(result)
+        };
+        tokio::time::timeout(Duration::from_secs(10), operation)
+            .await
+            .map_err(|_| Error::internal("ECS VM control timed out"))?
+    }
+}

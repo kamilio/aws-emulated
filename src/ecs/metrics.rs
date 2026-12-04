@@ -218,7 +218,7 @@ impl Tasks {
                 requests.spawn(async move {
                     let (status, bytes) = tokio::time::timeout(
                         Duration::from_secs(10),
-                        crate::docker::request(
+                        crate::docker::request_engine(
                             &docker,
                             axum::http::Method::GET,
                             &format!("/containers/{id}/stats?stream=false"),
@@ -239,7 +239,7 @@ impl Tasks {
                         ));
                     }
                     let stats: Value = serde_json::from_slice(&bytes)?;
-                    if stats["id"] != id {
+                    if stats[if docker.native() { "Id" } else { "id" }] != id {
                         return Err(Error::new(
                             "DockerMetricUnavailable",
                             "Docker returned statistics for another container",
