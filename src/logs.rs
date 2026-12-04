@@ -3,6 +3,7 @@ use crate::{Context, Error, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+mod account_policies;
 mod authorization;
 mod definitions;
 mod delivery;
@@ -322,6 +323,9 @@ fn dispatch_prepared(
                 params![id, value.to_string()],
             )?;
             json!({})
+        }
+        "PutAccountPolicy" | "DescribeAccountPolicies" | "DeleteAccountPolicy" => {
+            account_policies::handle(db, ctx, action, input)?
         }
         "PutDestination" | "PutDestinationPolicy" | "DeleteDestination" | "DescribeDestinations" => {
             destinations::handle(db, ctx, action, input, false)?

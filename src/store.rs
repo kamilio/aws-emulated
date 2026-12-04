@@ -772,6 +772,10 @@ impl Store {
                 account TEXT NOT NULL,region TEXT NOT NULL,prefix TEXT NOT NULL,issued INTEGER NOT NULL,
                 PRIMARY KEY(account,region)
             );
+            CREATE TABLE IF NOT EXISTS logs_account_policies (
+                account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,
+                document TEXT NOT NULL,PRIMARY KEY(account,region,kind,name)
+            );
             CREATE TABLE IF NOT EXISTS logs_resource_policies (
                 account TEXT NOT NULL,region TEXT NOT NULL,scope TEXT NOT NULL,
                 name TEXT NOT NULL,document TEXT NOT NULL,

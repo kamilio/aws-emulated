@@ -186,6 +186,27 @@ pub(super) fn check(
         if !allowed(&snapshot, &operation, &resource, &context)? {
             return Err(denied(ctx, &operation, &resource));
         }
+        // Account policy administration also requires the corresponding per-type permission.
+        let dependency = match (action, input["policyType"].as_str().unwrap_or("")) {
+            ("PutAccountPolicy", "DATA_PROTECTION_POLICY") => Some("logs:PutDataProtectionPolicy"),
+            ("DescribeAccountPolicies", "DATA_PROTECTION_POLICY") => Some("logs:GetDataProtectionPolicy"),
+            ("DeleteAccountPolicy", "DATA_PROTECTION_POLICY") => Some("logs:DeleteDataProtectionPolicy"),
+            ("PutAccountPolicy", "SUBSCRIPTION_FILTER_POLICY") => Some("logs:PutSubscriptionFilter"),
+            ("DescribeAccountPolicies", "SUBSCRIPTION_FILTER_POLICY") => Some("logs:DescribeSubscriptionFilters"),
+            ("DeleteAccountPolicy", "SUBSCRIPTION_FILTER_POLICY") => Some("logs:DeleteSubscriptionFilter"),
+            ("PutAccountPolicy", "TRANSFORMER_POLICY") => Some("logs:PutTransformer"),
+            ("DescribeAccountPolicies", "TRANSFORMER_POLICY") => Some("logs:GetTransformer"),
+            ("DeleteAccountPolicy", "TRANSFORMER_POLICY") => Some("logs:DeleteTransformer"),
+            ("PutAccountPolicy", "FIELD_INDEX_POLICY") => Some("logs:PutIndexPolicy"),
+            ("DescribeAccountPolicies", "FIELD_INDEX_POLICY") => Some("logs:DescribeIndexPolicies"),
+            ("DeleteAccountPolicy", "FIELD_INDEX_POLICY") => Some("logs:DeleteIndexPolicy"),
+            _ => None,
+        };
+        if let Some(dependency) = dependency {
+            if !allowed(&snapshot, dependency, "*", &context)? {
+                return Err(denied(ctx, dependency, "*"));
+            }
+        }
         if action == "CreateLogGroup" && input["tags"].as_object().is_some_and(|v| !v.is_empty()) {
             let bare = resource.strip_suffix(":*").unwrap_or(&resource);
             if !allowed(&snapshot, "logs:TagResource", bare, &context)?
@@ -274,6 +295,9 @@ fn targets(
         | "DescribeQueries"
         | "StopQuery"
         | "TestMetricFilter"
+        | "PutAccountPolicy"
+        | "DescribeAccountPolicies"
+        | "DeleteAccountPolicy"
         | "PutResourcePolicy"
         | "DescribeResourcePolicies"
         | "DeleteResourcePolicy"
