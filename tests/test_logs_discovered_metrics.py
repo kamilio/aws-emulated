@@ -1,4 +1,4 @@
-"""Metric filters publish to independent CloudWatch with replay-safe default replacement."""
+"""Metric filters publish to independent CloudWatch with replay-safe per-event samples."""
 import datetime as dt
 import json
 import os
@@ -46,10 +46,11 @@ def private(cw,key,datum,account='000000000000',region='us-east-1'):
 
 def test_independent_counts_dimensions_scope_alarms_and_restart(services):
     source,target,logs,cw,db,cdb=stack(services)
+    at=int(recent().timestamp()*1000)
     assert not rows(db,"SELECT 1 FROM sqlite_master WHERE name='cloudwatch_samples'")
     assert not rows(cdb,"SELECT 1 FROM sqlite_master WHERE name='logs_groups'")
     cw.put_metric_alarm(AlarmName='errors',Namespace='Application',MetricName='Errors',Statistic='Sum',Period=60,EvaluationPeriods=1,ComparisonOperator='GreaterThanThreshold',Threshold=1)
-    put(logs,['INFO skip','ERROR first','ERROR second']);sample(cw,2,2);state(cw,'ALARM','errors')
+    put(logs,['INFO skip','ERROR first','ERROR second'],at=at);sample(cw,2,2);state(cw,'ALARM','errors')
     config=definition(name='bytes',pattern='{ $.amount = * && $.region = * }',dimensions={'Region':'$.region'},unit='Bytes')
     config['metricTransformations'][0].update(metricValue='$.amount',metricName='Bytes')
     logs.put_metric_filter(**config);put(logs,['{"amount":2.5,"region":"界"}','{"amount":3,"region":"界"}','{"amount":"bad","region":"界"}'])
@@ -60,19 +61,19 @@ def test_independent_counts_dimensions_scope_alarms_and_restart(services):
     until(lambda:not pending(db))
     source.kill();source.wait(timeout=10);target.kill();target.wait(timeout=10)
     services('cloudwatch');services('logs');sample(cw,2,2)
-    put(logs,['ERROR restart']);sample(cw,3,3)
+    put(logs,['ERROR restart'],at=at+3);sample(cw,3,3)
 
 
-def test_defaults_replace_once_across_batches_and_restarts(services):
+def test_defaults_and_matches_accumulate_across_batches_and_restarts(services):
     source,target,logs,cw,db,_=stack(services,defaultValue=7)
     at=int(recent().timestamp()*1000)
-    put(logs,['INFO first','INFO second'],at=at);sample(cw,7)
-    put(logs,['INFO another'],at=at+2);sample(cw,7)
+    put(logs,['INFO first','INFO second'],at=at);sample(cw,14,2)
+    put(logs,['INFO another'],at=at+2);sample(cw,21,3)
     until(lambda:not pending(db));source.kill();source.wait(timeout=10);target.kill();target.wait(timeout=10)
     services('logs');services('cloudwatch')
-    put(logs,['ERROR later'],at=at+3);sample(cw,1)
-    put(logs,['INFO ignored','ERROR again'],at=at+4);sample(cw,2,2)
-    assert rows(db,'SELECT remote_sample,pending_id,sample_id FROM logs_metric_windows')==[(None,None,None)]
+    put(logs,['ERROR later'],at=at+3);sample(cw,22,4)
+    put(logs,['INFO default','ERROR again'],at=at+4);sample(cw,30,6)
+    assert rows(db,'SELECT remote_sample,pending_id,sample_id FROM logs_metric_windows')==[]
 
 
 def test_missing_discovery_outage_and_deleted_source_preserve_samples(services,tmp_path):
@@ -89,20 +90,20 @@ def test_missing_discovery_outage_and_deleted_source_preserve_samples(services,t
     sample(cw,1);sample(cw,1,name='Updated');until(lambda:not pending(db))
 
 
-def test_atomic_ingestion_and_failed_remote_replacement(services):
+def test_atomic_ingestion_and_failed_remote_publication(services):
     _,_,logs,cw,db,cdb=stack(services,defaultValue=7)
     at=int(recent().timestamp()*1000);put(logs,['INFO default'],at=at);sample(cw,7);until(lambda:not pending(db))
     with sqlite3.connect(db) as sql:sql.execute("CREATE TRIGGER refuse BEFORE INSERT ON logs_metric_pending BEGIN SELECT RAISE(ABORT,'ingestion failed'); END")
     with pytest.raises(ClientError):put(logs,['ERROR rolled back'],at=at+1)
     assert len(logs.filter_log_events(logGroupName='application')['events'])==1
-    assert rows(db,'SELECT remote_sample IS NOT NULL FROM logs_metric_windows')==[(1,)]
+    assert rows(db,'SELECT count(*) FROM logs_metric_windows')==[(0,)]
     with sqlite3.connect(db) as sql:sql.execute('DROP TRIGGER refuse')
     with sqlite3.connect(cdb) as sql:sql.execute("CREATE TRIGGER refuse BEFORE INSERT ON cloudwatch_log_samples WHEN NEW.document IS NOT NULL BEGIN SELECT RAISE(ABORT,'receipt failed'); END")
     put(logs,['ERROR measured'],at=at+2);until(lambda:pending(db) and pending(db)[0][1]>0)
     sample(cw,7)
     assert rows(cdb,'SELECT count(*) FROM cloudwatch_log_samples')==[(1,)]
     with sqlite3.connect(cdb) as sql:sql.execute('DROP TRIGGER refuse')
-    resume(db);sample(cw,1);until(lambda:not pending(db))
+    resume(db);sample(cw,8,2);until(lambda:not pending(db))
 
 
 def test_lost_ack_does_not_duplicate_metric_or_stream_records(services):
@@ -119,17 +120,17 @@ def test_lost_ack_does_not_duplicate_metric_or_stream_records(services):
     assert rows(cdb,'SELECT count(*) FROM cloudwatch_stream_records')==[(stream_count,)]
 
 
-def test_late_original_default_cannot_resurrect_replaced_sample(services,tmp_path):
+def test_late_original_default_does_not_duplicate_retained_sample(services,tmp_path):
     _,_,logs,cw,db,cdb=stack(services,defaultValue=7)
     publish(tmp_path,{'logs':logs.meta.endpoint_url})
     at=int(recent().timestamp()*1000);put(logs,['INFO default'],at=at)
     original=pending(db)[0];key,datum=original[3],json.loads(original[4])
     put(logs,['ERROR measurement'],at=at+1)
-    publish(tmp_path,services.endpoints);resume(db);sample(cw,1);until(lambda:not pending(db))
+    publish(tmp_path,services.endpoints);resume(db);sample(cw,8,2);until(lambda:not pending(db))
     for _ in range(2):assert private(cw,key,datum).status_code==200
-    sample(cw,1)
-    assert rows(cdb,'SELECT sample,document FROM cloudwatch_log_samples WHERE id=?',[key])==[(None,None)]
-    # The same opaque ID in another account does not suppress that account's sample.
+    sample(cw,8,2)
+    assert rows(cdb,'SELECT sample IS NOT NULL,document IS NOT NULL FROM cloudwatch_log_samples WHERE id=?',[key])==[(1,1)]
+    # The same opaque ID in another account has its own receipt.
     assert private(cw,key,datum,account='111122223333').status_code==200
     sample(client(cw.meta.endpoint_url,'cloudwatch',account='111122223333'),7)
 
@@ -143,7 +144,7 @@ def test_inflight_default_response_and_concurrent_matching_logs(services,tmp_pat
         put(logs,['ERROR while publishing'],at=at+1)
         logs.tag_log_group(logGroupName='application',tags={'concurrent':'saved'})
         release.set()
-    sample(cw,1);until(lambda:not pending(db))
+    sample(cw,8,2);until(lambda:not pending(db))
     assert logs.list_tags_log_group(logGroupName='application')['tags']=={'concurrent':'saved'}
 
 
@@ -176,7 +177,7 @@ def test_remote_filter_remains_remote_when_cloudwatch_is_added(emulator,services
     at=int(recent().timestamp()*1000);put(logs,['INFO default'],at=at);sample(cw,7);until(lambda:not pending(db))
     process.kill();process.wait(timeout=10);emulator(executable=full)
     logs.put_metric_filter(**definition(defaultValue=7))
-    put(logs,['ERROR replacement'],at=at+1);sample(cw,1);until(lambda:not pending(db))
+    put(logs,['ERROR additional'],at=at+1);sample(cw,8,2);until(lambda:not pending(db))
     assert points(client(endpoint,'cloudwatch'))==[]
     assert rows(db,'SELECT remote FROM logs_metric_filters')==[(1,)]
 
@@ -190,12 +191,12 @@ def test_legacy_filter_and_published_default_stay_local_through_module_removal(e
     at=int(recent().timestamp()*1000);put(logs,['INFO original'],at=at);sample(cw,7)
     process.kill();process.wait(timeout=10)
     process,_,_=emulator(executable=os.environ['AWS_MOCK_LOGS_BINARY'])
-    logs.put_metric_filter(**definition(defaultValue=7));put(logs,['ERROR replacement'],at=at+1)
-    assert len(pending(db))==2 and all(v[3] is None for v in pending(db))
+    logs.put_metric_filter(**definition(defaultValue=7));put(logs,['ERROR additional'],at=at+1)
+    assert len(pending(db))==1 and all(v[3] is None for v in pending(db))
     assert rows(db,'SELECT remote FROM logs_metric_filters')==[(0,)]
     assert points(remote)==[]
     process.kill();process.wait(timeout=10);emulator(executable=full)
-    sample(cw,1);assert points(remote)==[]
+    sample(cw,8,2);assert points(remote)==[]
 
 
 def test_receiver_failure_does_not_block_other_accounts(services):
@@ -212,15 +213,15 @@ def test_receiver_failure_does_not_block_other_accounts(services):
 
 def test_sample_ids_reject_changed_payload_and_bad_private_requests(services):
     _,_,logs,cw,db,cdb=stack(services,defaultValue=7)
-    put(logs,['INFO provisional','ERROR same batch']);sample(cw,1);until(lambda:not pending(db))
+    put(logs,['INFO default','ERROR same batch']);sample(cw,8,2);until(lambda:not pending(db))
     key,raw=rows(cdb,'SELECT id,document FROM cloudwatch_log_samples WHERE document IS NOT NULL')[0]
     datum=json.loads(raw)
     assert private(cw,key,datum).status_code==200
     assert private(cw,key,dict(datum,Value=99)).status_code==400
     for invalid in [dict(datum,Dimensions=[{'Name':'x','Value':'a'},{'Name':'x','Value':'b'}]),dict(datum,Timestamp=-1),dict(datum,RemoveRemoteSample=key),dict(datum,Unit='invalid')]:
         assert private(cw,key,invalid).status_code==400
-    sample(cw,1)
-    assert rows(cdb,'SELECT count(*) FROM cloudwatch_samples')==[(1,)]
+    sample(cw,8,2)
+    assert rows(cdb,'SELECT count(*) FROM cloudwatch_samples')==[(2,)]
 
 
 def test_filter_replacement_while_default_is_inflight_preserves_both_generations(services,tmp_path):
@@ -232,8 +233,8 @@ def test_filter_replacement_while_default_is_inflight_preserves_both_generations
         logs.put_metric_filter(**definition(defaultValue=9))
         put(logs,['INFO new default','ERROR new measurement'],at=at+1)
         release.set()
-    sample(cw,8,2);until(lambda:not pending(db))
-    put(logs,['INFO after measurement'],at=at+3);sample(cw,8,2)
+    sample(cw,17,3);until(lambda:not pending(db))
+    put(logs,['INFO after measurement'],at=at+3);sample(cw,26,4)
 
 
 def test_remote_receipts_survive_destination_feature_upgrade(emulator,services,tmp_path):
@@ -251,3 +252,57 @@ def test_remote_receipts_survive_destination_feature_upgrade(emulator,services,t
     with sqlite3.connect(db) as sql:sql.execute('DROP TRIGGER refuse')
     resume(db);until(lambda:not pending(db));sample(cw,1.23456789012345e-90)
     assert rows(cdb,'SELECT count(*) FROM cloudwatch_samples')==[(1,)]
+
+
+@pytest.mark.parametrize('published',[False,True])
+def test_legacy_remote_replacement_queue_and_tombstone_survive_upgrade(emulator,services,tmp_path,published):
+    legacy=os.environ.get('AWS_MOCK_LOGS_LEGACY_BINARY')
+    if not legacy:pytest.skip('Set AWS_MOCK_LOGS_LEGACY_BINARY')
+    _,endpoint,cdb=services('cloudwatch');cw=client(endpoint,'cloudwatch')
+    source,endpoint,db=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=legacy)
+    logs=client(endpoint,'logs');setup(logs,'application');logs.put_metric_filter(**definition(defaultValue=7))
+    if not published:publish(tmp_path,{'logs':endpoint})
+    at=int(recent().timestamp()*1000);put(logs,['INFO legacy default'],at=at)
+    if published:
+        sample(cw,7);until(lambda:not pending(db))
+        key,raw=rows(cdb,'SELECT id,document FROM cloudwatch_log_samples')[0]
+        publish(tmp_path,{'logs':endpoint})
+    else:
+        original=pending(db)[0];key,raw=original[3],original[4]
+    put(logs,['ERROR legacy replacement'],at=at+1)
+    queued=pending(db)
+    assert len(queued)==1 and json.loads(queued[0][4])['RemoveRemoteSample']==key
+    source.kill();source.wait(timeout=10)
+    emulator(executable=os.environ['AWS_MOCK_LOGS_BINARY'])
+    publish(tmp_path,services.endpoints);resume(db);sample(cw,1);until(lambda:not pending(db))
+    for _ in range(2):assert private(cw,key,json.loads(raw)).status_code==200
+    sample(cw,1)
+    assert rows(cdb,'SELECT sample FROM cloudwatch_log_samples WHERE id=?',[key])==[(None,)]
+    put(logs,['INFO new default'],at=at+2);sample(cw,8,2)
+
+
+def test_system_dimensions_scope_fallback_updates_and_lost_ack(services):
+    source,target,logs,cw,db,cdb=stack(services)
+    config=dict(definition(pattern='{ $.amount = * || $.region = * }',dimensions={'Region':'$.region'}),emitSystemFieldDimensions=['@aws.region','@aws.account'])
+    config['metricTransformations'][0]['metricValue']='$.amount'
+    logs.put_metric_filter(**config)
+    with sqlite3.connect(db) as sql:sql.execute("CREATE TRIGGER refuse BEFORE DELETE ON logs_metric_pending BEGIN SELECT RAISE(ABORT,'ack lost'); END")
+    put(logs,['{"amount":3,"region":"eu"}','{"amount":2}'])
+    dimensions=[{'Name':'Region','Value':'eu'},{'Name':'@aws.region','Value':'us-east-1'},{'Name':'@aws.account','Value':'000000000000'}]
+    sample(cw,3,dimensions=dimensions)
+    # Failed acknowledgement holds later samples in the same account/region.
+    until(lambda:pending(db) and pending(db)[0][1]>0)
+    source.kill();source.wait(timeout=10);target.kill();target.wait(timeout=10)
+    with sqlite3.connect(db) as sql:sql.execute('DROP TRIGGER refuse')
+    services('cloudwatch');services('logs');resume(db);until(lambda:not pending(db))
+    sample(cw,3,dimensions=list(reversed(dimensions)));sample(cw,2,dimensions=dimensions[1:])
+    assert rows(cdb,'SELECT count(*) FROM cloudwatch_samples')==[(2,)]
+    for account,region in [('111122223333','us-east-1'),('000000000000','eu-west-1')]:
+        other=client(logs.meta.endpoint_url,'logs',account=account,region=region);setup(other,'application')
+        other.put_metric_filter(**config);put(other,['{"amount":4,"region":"eu"}'])
+        scoped=[{'Name':'Region','Value':'eu'},{'Name':'@aws.region','Value':region},{'Name':'@aws.account','Value':account}]
+        sample(client(cw.meta.endpoint_url,'cloudwatch',account=account,region=region),4,dimensions=scoped)
+    logs.put_metric_filter(**dict(definition(defaultValue=7),emitSystemFieldDimensions=['@aws.region']))
+    put(logs,['ERROR updated','INFO default'])
+    sample(cw,1,dimensions=[dimensions[1]]);sample(cw,7)
+    sample(cw,3,dimensions=dimensions)

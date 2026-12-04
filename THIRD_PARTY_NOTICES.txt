@@ -10,6 +10,11 @@ The recorded AWS responses in tests/fixtures/logs-patterns-*.json are selected
 from its CloudWatch Logs fixtures at the same revision. The Floci MIT license
 below also applies to that parser reference and fixture data.
 
+The recorded metric-filter responses in tests/fixtures/logs-metric-publishing-aws.json
+come from Floci revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844. Its
+CloudWatchLogsMetricFilterService and MetricFilterRules informed the comparison.
+The Floci MIT license below also applies to that fixture and reference.
+
 The X-Ray filter grammar, graph aggregation and trace-retention behavior
 reference Floci revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844.
 The Floci MIT license below also applies to that reference.

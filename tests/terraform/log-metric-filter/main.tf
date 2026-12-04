@@ -51,7 +51,7 @@ resource "aws_cloudwatch_log_metric_filter" "errors" {
     name          = "Errors"
     namespace     = "Application"
     value         = var.metric_value
-    default_value = "0"
+    default_value = "7"
     unit          = "Count"
   }
 }

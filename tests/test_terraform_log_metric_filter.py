@@ -7,8 +7,8 @@ import pytest
 from test_logs import client
 from test_cloudwatch_metrics import client as metrics
 from test_cloudwatch_alarms import recent, state
-from test_logs_metrics import points
-from test_discovered_logs import services, until
+from test_logs_discovered_metrics import sample
+from test_discovered_logs import services
 
 
 def test_terraform_log_metrics_updates_import_restart_and_alarm_evaluation(emulator,tmp_path):
@@ -54,8 +54,9 @@ def lifecycle(emulator,tmp_path,services=None,version='6.70.0'):
         api.put_log_events(logGroupName=outputs['group_name'],logStreamName=outputs['stream_name'],
             logEvents=[{'timestamp':at+i,'message':message} for i,message in enumerate(messages)])
     logs('ERROR first','ERROR second','{"bytes":42,"region":"eu"}')
-    until(lambda:points(cw) and points(cw)[0]['Sum']==2)
-    until(lambda:points(cw,name='Bytes',dimensions=[{'Name':'Region','Value':'eu'}]) and points(cw,name='Bytes',dimensions=[{'Name':'Region','Value':'eu'}])[0]['Sum']==42)
+    result=sample(cw,9,3)
+    assert result['Minimum']==1 and result['Maximum']==7
+    sample(cw,42,name='Bytes',dimensions=[{'Name':'Region','Value':'eu'}])
     state(cw,'ALARM','application-log-errors')
     subprocess.run([terraform,'state','rm','aws_cloudwatch_log_metric_filter.errors'],cwd=work,check=True,capture_output=True,timeout=30)
     result=subprocess.run([terraform,'import','-input=false','-no-color',*variables,'aws_cloudwatch_log_metric_filter.errors',outputs['group_name']+':application-errors'],cwd=work,text=True,capture_output=True,timeout=120)
@@ -65,15 +66,15 @@ def lifecycle(emulator,tmp_path,services=None,version='6.70.0'):
     run('apply','-auto-approve',*variables)
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     logs('WARN after update')
-    until(lambda:points(cw) and points(cw)[0]['Sum']==5)
+    sample(cw,12,4)
     if services:
         for service,process in processes.items():
             process.kill();process.wait(timeout=10);services(service)
     else:
         process.kill();process.wait(timeout=10);emulator()
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
-    until(lambda:points(cw) and points(cw)[0]['Sum']==5)
+    sample(cw,12,4)
     run('destroy','-auto-approve',*variables)
     assert api.describe_metric_filters()['metricFilters']==[]
     assert cw.describe_alarms()['MetricAlarms']==[]
-    until(lambda:points(cw) and points(cw)[0]['Sum']==5)
+    sample(cw,12,4)

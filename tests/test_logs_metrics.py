@@ -108,7 +108,7 @@ def test_defaults_rejected_events_and_invalid_filters_are_atomic(emulator):
     api.put_metric_filter(**definition(defaultValue=0))
     put(api,['INFO normal','ERROR bad'])
     result = points(cw)[0]
-    assert result['Sum'] == 1 and result['Minimum'] == 1 and result['SampleCount'] == 1
+    assert result['Sum'] == 1 and result['Minimum'] == 0 and result['SampleCount'] == 2
     rejected = put(api,['ERROR expired'],at=int((time.time()-15*86400)*1000))
     assert 'rejectedLogEventsInfo' in rejected
     assert points(cw)[0]['Sum'] == 1
@@ -157,29 +157,29 @@ def test_logs_only_retains_pending_metrics_across_restart_and_deletion(emulator)
     assert points(cw)[0]['Sum'] == 1
 
 
-def test_default_value_is_once_per_minute_and_replaced_by_later_matches(emulator):
+def test_defaults_and_matches_each_contribute_across_batches_and_restart(emulator):
     process,endpoint,_=emulator();api,cw=client(endpoint),metrics(endpoint);setup(api,'application')
     api.put_metric_filter(**definition(defaultValue=7))
     at=int(recent().timestamp()*1000)
     put(api,['INFO first','INFO second'],at=at)
     put(api,['INFO third'],at=at+3)
-    assert points(cw)[0]['Sum'] == 7 and points(cw)[0]['SampleCount'] == 1
+    assert points(cw)[0]['Sum'] == 21 and points(cw)[0]['SampleCount'] == 3
     process.kill();process.wait(timeout=10);emulator()
     put(api,['ERROR later'],at=at+4)
-    assert points(cw)[0]['Sum'] == 1 and points(cw)[0]['SampleCount'] == 1
+    assert points(cw)[0]['Sum'] == 22 and points(cw)[0]['SampleCount'] == 4
     put(api,['INFO after match'],at=at+5)
-    assert points(cw)[0]['Sum'] == 1
+    assert points(cw)[0]['Sum'] == 29 and points(cw)[0]['SampleCount'] == 5
     put(api,['ERROR another'],at=at+6)
-    assert points(cw)[0]['Sum'] == 2 and points(cw)[0]['SampleCount'] == 2
+    assert points(cw)[0]['Sum'] == 30 and points(cw)[0]['SampleCount'] == 6
 
 
-def test_logs_only_can_replace_an_already_published_default(emulator):
+def test_logs_only_preserves_an_already_published_default(emulator):
     binary=os.environ.get('AWS_MOCK_LOGS_ONLY_BINARY')
     if not binary: pytest.skip('Set AWS_MOCK_LOGS_ONLY_BINARY')
     process,endpoint,_=emulator();api,cw=client(endpoint),metrics(endpoint);setup(api,'application')
     api.put_metric_filter(**definition(defaultValue=7))
     at=int(recent().timestamp()*1000)
-    put(api,['INFO provisional'],at=at)
+    put(api,['INFO default'],at=at)
     assert points(cw)[0]['Sum']==7
     process.kill();process.wait(timeout=10)
     process,_,_=emulator(executable=binary)
@@ -187,8 +187,8 @@ def test_logs_only_can_replace_an_already_published_default(emulator):
     process.kill();process.wait(timeout=10)
     emulator()
     deadline=time.monotonic()+5
-    while points(cw)[0]['Sum']!=1 and time.monotonic()<deadline:time.sleep(.05)
-    assert points(cw)[0]['Sum']==1 and points(cw)[0]['SampleCount']==1
+    while points(cw)[0]['Sum']!=8 and time.monotonic()<deadline:time.sleep(.05)
+    assert points(cw)[0]['Sum']==8 and points(cw)[0]['SampleCount']==2
 
 
 def test_regex_filter_quota_and_declared_fields(emulator):
@@ -204,14 +204,86 @@ def test_regex_filter_quota_and_declared_fields(emulator):
     assert len(api.describe_metric_filters()['metricFilters'])==5
 
 
-def test_missing_extracted_value_uses_minute_default_but_invalid_numbers_are_skipped(emulator):
+def test_missing_extracted_value_uses_default_per_event_but_invalid_numbers_are_skipped(emulator):
     _,endpoint,_=emulator();api,cw=client(endpoint),metrics(endpoint);setup(api,'application')
+    at=int(recent().timestamp()*1000)
     config=definition(pattern='{ $.amount = * || $.message = * }',defaultValue=7)
     config['metricTransformations'][0]['metricValue']='$.amount'
     api.put_metric_filter(**config)
-    put(api,['{"message":"missing amount"}','{"message":"still missing"}'])
-    assert points(cw)[0]['Sum']==7 and points(cw)[0]['SampleCount']==1
-    put(api,['{"amount":"invalid"}'])
+    put(api,['{"message":"missing amount"}','{"message":"still missing"}'],at=at)
+    assert points(cw)[0]['Sum']==14 and points(cw)[0]['SampleCount']==2
+    put(api,['{"amount":"invalid"}'],at=at)
+    assert points(cw)[0]['Sum']==14
+    put(api,['{"amount":3}'],at=at)
+    assert points(cw)[0]['Sum']==17 and points(cw)[0]['SampleCount']==3
+
+
+def test_system_dimensions_validation_updates_and_restart(emulator):
+    process,endpoint,_=emulator();api,cw=client(endpoint),metrics(endpoint);setup(api,'application')
+    at=int(recent().timestamp()*1000)
+    config=dict(definition(defaultValue=7),emitSystemFieldDimensions=['@aws.region','@aws.account'])
+    api.put_metric_filter(**config)
+    saved=api.describe_metric_filters()['metricFilters'][0]
+    assert saved['emitSystemFieldDimensions']==config['emitSystemFieldDimensions']
+    invalids=[dict(config,emitSystemFieldDimensions=['@aws.account','@aws.account']),
+        dict(config,emitSystemFieldDimensions=['@aws.unknown']),
+        dict(definition(pattern='{ $.a = * || $.b = * }',dimensions={'A':'$.a','B':'$.b'}),emitSystemFieldDimensions=['@aws.account','@aws.region']),
+        dict(definition(pattern='{ $.a = * }',dimensions={'@aws.account':'$.a'}),emitSystemFieldDimensions=['@aws.account'])]
+    for invalid in invalids:
+        with pytest.raises(ClientError,match='InvalidParameterException'):api.put_metric_filter(**invalid)
+        assert api.describe_metric_filters()['metricFilters'][0]==saved
+    put(api,['ERROR scoped','INFO default'],at=at)
+    dimensions=[{'Name':'@aws.account','Value':'000000000000'},{'Name':'@aws.region','Value':'us-east-1'}]
+    assert points(cw,dimensions=dimensions)[0]['Sum']==1
     assert points(cw)[0]['Sum']==7
-    put(api,['{"amount":3}'])
-    assert points(cw)[0]['Sum']==3 and points(cw)[0]['SampleCount']==1
+    process.kill();process.wait(timeout=10);emulator()
+    assert api.describe_metric_filters()['metricFilters'][0]==saved
+    put(api,['ERROR after restart'],at=at)
+    assert points(cw,dimensions=list(reversed(dimensions)))[0]['SampleCount']==2
+    api.put_metric_filter(**dict(config,emitSystemFieldDimensions=['@aws.region']))
+    put(api,['ERROR after update'],at=at)
+    assert points(cw,dimensions=[dimensions[1]])[0]['Sum']==1
+    api.put_metric_filter(**definition(defaultValue=7))
+    assert 'emitSystemFieldDimensions' not in api.describe_metric_filters()['metricFilters'][0]
+    put(api,['ERROR no dimensions'],at=at)
+    assert points(cw)[0]['Sum']==8 and points(cw)[0]['SampleCount']==2
+
+
+def test_system_dimensions_with_extraction_fallback_and_incomplete_ordinary_dimensions(emulator):
+    _,endpoint,_=emulator();api,cw=client(endpoint),metrics(endpoint);setup(api,'application')
+    at=int(recent().timestamp()*1000)
+    config=dict(definition(pattern='{ $.amount = * || $.message = * }',defaultValue=7),emitSystemFieldDimensions=['@aws.region'])
+    config['metricTransformations'][0]['metricValue']='$.amount'
+    api.put_metric_filter(**config)
+    put(api,['{"message":"matching but missing value"}','{"message":"matching null","amount":null}','{"amount":"invalid"}','{"unmatched":true}'],at=at)
+    region=[{'Name':'@aws.region','Value':'us-east-1'}]
+    assert points(cw,dimensions=region)[0]['Sum']==14 and points(cw,dimensions=region)[0]['SampleCount']==2
+    assert points(cw)[0]['Sum']==7
+    config=dict(definition(pattern='{ $.a = * || $.b = * }',dimensions={'A':'$.a','B':'$.b'}),emitSystemFieldDimensions=['@aws.region'])
+    api.put_metric_filter(**config)
+    put(api,['{"a":"one","b":"two"}','{"a":"one"}','{"b":"two"}'],at=at)
+    assert points(cw,dimensions=region)[0]['Sum']==16 and points(cw,dimensions=region)[0]['SampleCount']==4
+    assert points(cw,dimensions=[{'Name':'B','Value':'two'},*region,{'Name':'A','Value':'one'}])[0]['Sum']==1
+    assert points(cw,dimensions=[*region,{'Name':'A','Value':'one'}])==[]
+
+
+def test_legacy_local_replacement_queue_survives_upgrade(emulator):
+    legacy=os.environ.get('AWS_MOCK_METRICS_LEGACY_BINARY')
+    logs_only=os.environ.get('AWS_MOCK_LOGS_LEGACY_BINARY')
+    if not legacy or not logs_only:pytest.skip('Set legacy metrics and Logs executables')
+    process,endpoint,db=emulator(executable=legacy);api,cw=client(endpoint),metrics(endpoint);setup(api,'application')
+    api.put_metric_filter(**definition(defaultValue=7))
+    at=int(recent().timestamp()*1000);put(api,['INFO old default'],at=at)
+    assert points(cw)[0]['Sum']==7
+    process.kill();process.wait(timeout=10)
+    process,_,_=emulator(executable=logs_only);put(api,['ERROR old replacement'],at=at+1)
+    process.kill();process.wait(timeout=10)
+    with sqlite3.connect(db) as sql:
+        queued=[json.loads(row[0]) for row in sql.execute('SELECT document FROM logs_metric_pending ORDER BY id')]
+    assert len(queued)==2 and 'RemoveSample' in queued[0]
+    emulator()
+    deadline=time.monotonic()+5
+    while points(cw)[0]['Sum']!=1 and time.monotonic()<deadline:time.sleep(.05)
+    assert points(cw)[0]['Sum']==1 and points(cw)[0]['SampleCount']==1
+    put(api,['INFO new default'],at=at+2)
+    assert points(cw)[0]['Sum']==8 and points(cw)[0]['SampleCount']==2

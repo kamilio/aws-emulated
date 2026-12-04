@@ -191,10 +191,8 @@ pub(super) fn handle_bound(
     if boolean(input, "applyOnTransformedLogs", false)? {
         return Err(Error::unsupported("Log transformers"));
     }
-    for field in ["fieldSelectionCriteria", "emitSystemFieldDimensions"] {
-        if input.get(field).is_some() {
-            return Err(Error::unsupported(&format!("Metric filter {field}")));
-        }
+    if input.get("fieldSelectionCriteria").is_some() {
+        return Err(Error::unsupported("Metric filter fieldSelectionCriteria"));
     }
     let source =
         optional(input, "filterPattern")?.ok_or_else(|| invalid("filterPattern is required"))?;
@@ -210,6 +208,30 @@ pub(super) fn handle_bound(
     }
 
     let transformation = transformation(input, &pattern)?;
+    if let Some(fields) = input.get("emitSystemFieldDimensions") {
+        let fields = fields
+            .as_array()
+            .ok_or_else(|| invalid("Invalid emitSystemFieldDimensions"))?;
+        let mut names = transformation["dimensions"]
+            .as_object()
+            .into_iter()
+            .flat_map(|v| v.keys().map(String::as_str))
+            .collect::<std::collections::BTreeSet<_>>();
+        for field in fields {
+            let name = field
+                .as_str()
+                .filter(|v| matches!(*v, "@aws.account" | "@aws.region"))
+                .ok_or_else(|| invalid("System dimensions must be @aws.account or @aws.region"))?;
+            if !names.insert(name) {
+                return Err(invalid("Metric dimensions must have distinct names"));
+            }
+        }
+        if names.len() > 3 {
+            return Err(invalid(
+                "At most three ordinary and system dimensions are allowed",
+            ));
+        }
+    }
     let existing: Option<String> = db
         .query_row(
             "SELECT document FROM logs_metric_filters WHERE group_id=?1 AND name=?2",
@@ -237,6 +259,9 @@ pub(super) fn handle_bound(
     if input.get("applyOnTransformedLogs").is_some() {
         document["applyOnTransformedLogs"] = json!(false);
     }
+    if let Some(fields) = input.get("emitSystemFieldDimensions") {
+        document["emitSystemFieldDimensions"] = fields.clone();
+    }
     db.execute("DELETE FROM logs_metric_windows WHERE group_id=?1 AND name=?2 AND EXISTS(SELECT 1 FROM logs_metric_filters WHERE group_id=?1 AND name=?2 AND document<>?3)",params![id,name,document.to_string()])?;
     db.execute("INSERT INTO logs_metric_filters(group_id,name,document,remote) VALUES(?1,?2,?3,?4) ON CONFLICT(group_id,name) DO UPDATE SET document=excluded.document",params![id,name,document.to_string(),discovery && !cfg!(feature = "cloudwatch")])?;
     Ok(json!({}))
@@ -248,10 +273,6 @@ pub(super) fn ingest(
     group: &str,
     events: &[(i64, &str)],
 ) -> Result<(), Error> {
-    db.execute(
-        "DELETE FROM logs_metric_windows WHERE minute<?1",
-        [now() / 60000 - 14 * 24 * 60 - 1],
-    )?;
     let mut stmt = db.prepare(
         "SELECT document,remote FROM logs_metric_filters WHERE group_id=?1 ORDER BY name",
     )?;
@@ -262,7 +283,6 @@ pub(super) fn ingest(
         .collect::<Result<Vec<_>, _>>()?;
     for (document, remote) in filters {
         let config: Value = serde_json::from_str(&document)?;
-        let name = required(&config, "filterName")?;
         let pattern = filter::Pattern::parse(optional(&config, "filterPattern")?.unwrap_or(""))?;
         let t = &config["metricTransformations"][0];
         let expression = required(t, "metricValue")?;
@@ -288,59 +308,42 @@ pub(super) fn ingest(
                 }
             });
             let Some(value) = value else { continue };
-            let is_default = measurement.is_none();
             let mut dimensions = Vec::new();
-            let mut complete = true;
-            if let Some(dims) = t["dimensions"].as_object() {
-                for (name, reference) in dims {
-                    let value =
-                        pattern.value(message, reference.as_str().expect("dimension reference"));
-                    if let Some(value) = value.filter(|v| {
-                        !v.is_empty() && v.len() <= 1024 && !v.chars().any(char::is_control)
-                    }) {
-                        dimensions.push(json!({"Name":name,"Value":value}));
-                    } else {
-                        complete = false;
-                        break;
+            if matched {
+                if let Some(dims) = t["dimensions"].as_object() {
+                    for (name, reference) in dims {
+                        let value = pattern
+                            .value(message, reference.as_str().expect("dimension reference"));
+                        if let Some(value) = value.filter(|v| {
+                            !v.is_empty() && v.len() <= 1024 && !v.chars().any(char::is_control)
+                        }) {
+                            dimensions.push(json!({"Name":name,"Value":value}));
+                        } else {
+                            // A missing field drops the complete ordinary dimension
+                            // set; the event still contributes its measurement.
+                            dimensions.clear();
+                            break;
+                        }
+                    }
+                }
+                if let Some(fields) = config["emitSystemFieldDimensions"].as_array() {
+                    for field in fields {
+                        let name = field.as_str().expect("validated system dimension");
+                        dimensions.push(json!({"Name":name,"Value":match name {
+                            "@aws.account" => &ctx.account,
+                            "@aws.region" => &ctx.region,
+                            _ => return Err(Error::internal("Invalid stored system dimension")),
+                        }}));
                     }
                 }
             }
-            if !complete {
-                continue;
-            }
-            let minute = timestamp / 60000;
-            let mut remove_remote = None;
-            if default.is_some() {
-                let window: Option<(Option<i64>,Option<i64>,Option<String>)> = db.query_row("SELECT pending_id,sample_id,remote_sample FROM logs_metric_windows WHERE group_id=?1 AND name=?2 AND minute=?3",params![group,name,minute],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-                if is_default && window.is_some() {
-                    continue;
-                }
-                if !is_default {
-                    if let Some((pending, sample, remote_sample)) = window {
-                        remove_remote = remote_sample;
-                        if let Some(pending) = pending {
-                            db.execute("DELETE FROM logs_metric_pending WHERE id=?1", [pending])?;
-                        }
-                        if let Some(sample) = sample {
-                            db.execute("INSERT INTO logs_metric_pending(account,region,document) VALUES(?1,?2,?3)",params![ctx.account,ctx.region,json!({"RemoveSample":sample}).to_string()])?;
-                        }
-                    }
-                    db.execute("INSERT INTO logs_metric_windows(group_id,name,minute) VALUES(?1,?2,?3) ON CONFLICT(group_id,name,minute) DO UPDATE SET pending_id=NULL,sample_id=NULL,remote_sample=NULL",params![group,name,minute])?;
-                }
-            }
-            let mut datum = json!({"Namespace":t["metricNamespace"],"MetricName":t["metricName"],"Value":value,"Unit":t["unit"].as_str().unwrap_or("None"),"Dimensions":dimensions,"Timestamp":*timestamp as f64 / 1000.0});
-            if let Some(sample) = remove_remote {
-                datum["RemoveRemoteSample"] = json!(sample);
-            }
+            dimensions.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
+            let datum = json!({"Namespace":t["metricNamespace"],"MetricName":t["metricName"],"Value":value,"Unit":t["unit"].as_str().unwrap_or("None"),"Dimensions":dimensions,"Timestamp":*timestamp as f64 / 1000.0});
             let remote_sample = remote.then(|| uuid::Uuid::new_v4().to_string());
             db.execute(
                 "INSERT INTO logs_metric_pending(account,region,document,remote_sample) VALUES(?1,?2,?3,?4)",
                 params![ctx.account, ctx.region, datum.to_string(),remote_sample],
             )?;
-            if is_default && default.is_some() {
-                let pending = db.last_insert_rowid();
-                db.execute("INSERT INTO logs_metric_windows(group_id,name,minute,pending_id,remote_sample) VALUES(?1,?2,?3,?4,?5)",params![group,name,minute,pending,remote_sample])?;
-            }
         }
     }
     #[cfg(feature = "cloudwatch")]
@@ -370,6 +373,7 @@ pub(super) fn publish(db: &Connection) -> Result<(), Error> {
     >::new();
     for (id, account, region, document) in rows {
         let v: Value = serde_json::from_str(&document)?;
+        // Honor replacement requests already queued by older releases.
         if let Some(sample) = v["RemoveSample"].as_i64() {
             let removed: Option<(i64,i64,String)> = db.query_row("SELECT CAST(s.timestamp/60 AS INTEGER)*60,s.metric,s.unit FROM cloudwatch_samples s JOIN cloudwatch_metrics m ON m.id=s.metric WHERE s.id=?1 AND m.account=?2 AND m.region=?3",params![sample,account,region],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
             if let Some(key) = removed {
