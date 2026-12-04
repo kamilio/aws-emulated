@@ -9,12 +9,13 @@ mod auth;
 mod automatic;
 mod client;
 mod endpoints;
+mod engine;
 mod network;
 mod rbac;
 mod replication;
-mod runtime;
 #[cfg(feature = "discovery")]
 mod role;
+mod runtime;
 mod scaling;
 mod snapshots;
 mod transport;
@@ -118,13 +119,12 @@ fn handle_checked(
         }
         "CreateCacheParameterGroup" => {
             let name = name(input, "CacheParameterGroupName")?;
-            if required(input, "CacheParameterGroupFamily")? != "redis7" {
-                return Err(Error::unsupported(
-                    "Only redis7 parameter groups are implemented",
-                ));
+            let family = required(input, "CacheParameterGroupFamily")?;
+            if !engine::FAMILIES.contains(&family) {
+                return Err(invalid("Unsupported parameter group family"));
             }
             absent(&tx, ctx, "parametergroup", &name)?;
-            let doc = json!({"CacheParameterGroupName":name,"CacheParameterGroupFamily":"redis7","Description":description(input,"Description")?,"IsGlobal":false,"ARN":arn(ctx,"parametergroup",&name),"Tags":tags(input)?,"Parameters":{}});
+            let doc = json!({"CacheParameterGroupName":name,"CacheParameterGroupFamily":family,"Description":description(input,"Description")?,"IsGlobal":false,"ARN":arn(ctx,"parametergroup",&name),"Tags":tags(input)?,"Parameters":{}});
             save(&tx, ctx, "parametergroup", &name, &doc)?;
             json!({"CacheParameterGroup":public(doc)})
         }
@@ -139,7 +139,11 @@ fn handle_checked(
             } else {
                 let mut values = list(&tx, ctx, kind)?;
                 if kind == "parametergroup" {
-                    values.push(default_group(ctx));
+                    values.extend(
+                        engine::FAMILIES
+                            .iter()
+                            .map(|family| default_group(ctx, family)),
+                    );
                 }
                 values
             };
@@ -179,19 +183,13 @@ fn handle_checked(
             check_group_use(&tx, ctx, "parametergroup", &name)?;
             parameter_change(&tx, ctx, action, input)?
         }
-        "DescribeCacheEngineVersions" => {
-            let version = json!({"Engine":"redis","EngineVersion":"7.0.15","CacheParameterGroupFamily":"redis7","CacheEngineDescription":"Redis","CacheEngineVersionDescription":"Redis 7.0.15"});
-            let values = if ["Engine", "CacheParameterGroupFamily"]
-                .iter()
-                .any(|k| text(input, k).is_some_and(|v| version[*k] != v))
-                || text(input, "EngineVersion").is_some_and(|v| !matches!(v, "7.0" | "7.0.15"))
-            {
-                vec![]
-            } else {
-                vec![version]
-            };
-            page(ctx, action, input, "CacheEngineVersions", values)?
-        }
+        "DescribeCacheEngineVersions" => engine::describe(
+            ctx,
+            input,
+            vec![
+                json!({"Engine":"redis","EngineVersion":"7.0.15","CacheParameterGroupFamily":"redis7","CacheEngineDescription":"Redis","CacheEngineVersionDescription":"Redis 7.0.15"}),
+            ],
+        )?,
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" => {
             let (kind, name) = resource(ctx, required(input, "ResourceName")?)?;
             let mut doc = load(&tx, ctx, kind, name)?;
@@ -257,8 +255,9 @@ fn handle_checked(
     tx.commit()?;
     Ok(result)
 }
-fn default_group(ctx: &Context) -> Value {
-    json!({"CacheParameterGroupName":"default.redis7","CacheParameterGroupFamily":"redis7","Description":"Default parameter group for redis7","IsGlobal":false,"ARN":arn(ctx,"parametergroup","default.redis7"),"Tags":{},"Parameters":{}})
+fn default_group(ctx: &Context, family: &str) -> Value {
+    let name = format!("default.{family}");
+    json!({"CacheParameterGroupName":name,"CacheParameterGroupFamily":family,"Description":format!("Default parameter group for {family}"),"IsGlobal":false,"ARN":arn(ctx,"parametergroup",&name),"Tags":{},"Parameters":{}})
 }
 fn defaults() -> BTreeMap<String, Value> {
     [("maxmemory-policy","volatile-lru","string","volatile-lru,allkeys-lru,volatile-lfu,allkeys-lfu,volatile-random,allkeys-random,volatile-ttl,noeviction"),("timeout","0","integer","0-31536000"),("tcp-keepalive","300","integer","0-300"),("notify-keyspace-events","","string","AKEg$lshztdxe"),("maxmemory-samples","5","integer","1-10")].into_iter().map(|(n,v,t,a)|(n.into(),json!({"ParameterName":n,"ParameterValue":v,"Source":"system","DataType":t,"AllowedValues":a,"IsModifiable":true,"MinimumEngineVersion":"7.0","ChangeType":"immediate"}))).collect()
@@ -285,7 +284,7 @@ fn parameter_read(
     let engine = action == "DescribeEngineDefaultParameters";
     let mut values = defaults();
     if engine {
-        if required(input, "CacheParameterGroupFamily")? != "redis7" {
+        if !engine::FAMILIES.contains(&required(input, "CacheParameterGroupFamily")?) {
             return Err(invalid("Unsupported parameter group family"));
         }
     } else {
@@ -315,7 +314,7 @@ fn parameter_read(
     )?;
     result["CacheNodeTypeSpecificParameters"] = json!([]);
     if engine {
-        result["CacheParameterGroupFamily"] = json!("redis7");
+        result["CacheParameterGroupFamily"] = input["CacheParameterGroupFamily"].clone();
         Ok(json!({"EngineDefaults":result}))
     } else {
         Ok(result)
@@ -399,8 +398,11 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
     if kind == "user" && name == "default" {
         return Ok(rbac::default_user(ctx));
     }
-    if kind == "parametergroup" && name == "default.redis7" {
-        return Ok(default_group(ctx));
+    if kind == "parametergroup"
+        && let Some(family) = name.strip_prefix("default.")
+        && engine::FAMILIES.contains(&family)
+    {
+        return Ok(default_group(ctx, family));
     }
     let doc:Option<String>=db.query_row("SELECT document FROM elasticache_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;
     let doc = doc.ok_or_else(|| {

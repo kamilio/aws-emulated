@@ -112,7 +112,9 @@ def test_elasticache_groups_tags_scope_pagination_and_validation(emulator):
         api.create_cache_parameter_group(CacheParameterGroupName=f'parameters-{index:02}', CacheParameterGroupFamily='redis7', Description='Application', Tags=[{'Key': 'env', 'Value': 'dev'}])
     first = api.describe_cache_parameter_groups(MaxRecords=20)
     second = api.describe_cache_parameter_groups(MaxRecords=20, Marker=first['Marker'])
-    assert len(first['CacheParameterGroups']) == 20 and len(second['CacheParameterGroups']) == 2
+    assert len(first['CacheParameterGroups']) == 20
+    groups = first['CacheParameterGroups'] + second['CacheParameterGroups']
+    assert {g['CacheParameterGroupName'] for g in groups if not g['CacheParameterGroupName'].startswith('default.')} == {f'parameters-{i:02}' for i in range(21)}
     group = api.describe_cache_parameter_groups(CacheParameterGroupName='parameters-00')['CacheParameterGroups'][0]
     api.add_tags_to_resource(ResourceName=group['ARN'], Tags=[{'Key': 'env', 'Value': 'staging'}, {'Key': 'team', 'Value': 'cache'}])
     api.remove_tags_from_resource(ResourceName=group['ARN'], TagKeys=['team'])

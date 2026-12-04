@@ -18,7 +18,8 @@ mod logging;
 
 /// Native Redis children and their persistent data directories.
 pub struct Caches {
-    executable: PathBuf,
+    executables: Vec<PathBuf>,
+    runtimes: tokio::sync::OnceCell<Vec<super::engine::Runtime>>,
     root: PathBuf,
     pub(super) children: Mutex<HashMap<String, Child>>,
     pub(super) transports: Mutex<HashMap<String, super::transport::Listener>>,
@@ -34,7 +35,8 @@ impl Caches {
             executable
         };
         Ok(Self {
-            executable,
+            executables: vec![executable],
+            runtimes: tokio::sync::OnceCell::new(),
             root: fs::canonicalize(root)?,
             children: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
@@ -47,24 +49,64 @@ impl Caches {
             .map_err(|_| Error::internal("Invalid cache directory identifier"))?;
         Ok(self.root.join(id))
     }
-    pub(super) async fn version(&self) -> Result<(), Error> {
-        let mut cmd = Command::new(&self.executable);
-        cmd.kill_on_drop(true).arg("--version");
-        let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
-            .await
-            .map_err(|_| runtime_error("Redis version check timed out"))?
-            .map_err(runtime_error)?;
-        if !output.status.success()
-            || !String::from_utf8_lossy(&output.stdout).contains("v=7.0.15 ")
-        {
-            return Err(invalid(
-                "The configured native runtime must be Redis 7.0.15",
-            ));
+    /// Add another installed Redis or Valkey version without changing existing caches.
+    pub fn with_runtimes(
+        mut self,
+        paths: Vec<PathBuf>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        for path in paths {
+            self.executables.push(if path.components().count() > 1 {
+                fs::canonicalize(path)?
+            } else {
+                path
+            });
         }
-        Ok(())
+        Ok(self)
     }
-    fn child_command(&self) -> Command {
-        let mut cmd = Command::new(&self.executable);
+    pub(super) async fn catalog(&self) -> Result<&Vec<super::engine::Runtime>, Error> {
+        self.runtimes
+            .get_or_try_init(|| async {
+                let mut runtimes = vec![];
+                for (index, path) in self.executables.iter().enumerate() {
+                    match super::engine::Runtime::inspect(path).await {
+                        Ok(runtime) => runtimes.push(runtime),
+                        // The legacy default need not be installed for a Valkey-only host.
+                        Err(_)
+                            if index == 0
+                                && path == Path::new("redis-server")
+                                && self.executables.len() > 1 => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                runtimes.sort_by_key(|r| super::engine::version(&r.version).unwrap_or_default());
+                Ok(runtimes)
+            })
+            .await
+    }
+    pub(super) async fn engine(&self, input: &Value) -> Result<&super::engine::Runtime, Error> {
+        let engine = text(input, "Engine").unwrap_or("redis");
+        let requested = text(input, "EngineVersion");
+        if let Some(version) = requested {
+            super::engine::version(version)?;
+        }
+        self.catalog()
+            .await?
+            .iter()
+            .rev()
+            .find(|r| {
+                r.engine == engine
+                    && requested
+                        .is_none_or(|v| r.version == v || r.version.starts_with(&format!("{v}.")))
+            })
+            .ok_or_else(|| {
+                invalid(format!(
+                    "No installed native {engine} runtime matches {}",
+                    requested.unwrap_or("the requested engine")
+                ))
+            })
+    }
+    fn child_command(&self, executable: &Path) -> Command {
+        let mut cmd = Command::new(executable);
         cmd.kill_on_drop(true);
         #[cfg(target_os = "linux")]
         {
@@ -84,7 +126,7 @@ impl Caches {
         cmd
     }
     pub(super) async fn validate_acl(&self, user: &Value) -> Result<(), Error> {
-        self.version().await?;
+        let engine = self.engine(user).await?;
         let doc = json!({"Local":{"Id":uuid::Uuid::new_v4().to_string()}});
         let directory = self.directory(&doc)?;
         private_directory(&directory).map_err(runtime_error)?;
@@ -94,7 +136,7 @@ impl Caches {
             // selector validation. This process has no network listener or data.
             fs::write(directory.join("redis.conf"),format!("port 0\nunixsocket admin.sock\nunixsocketperm 700\nsave \"\"\nappendonly no\nuser validation {rules}\n")).map_err(runtime_error)?;
             let log=OpenOptions::new().create(true).append(true).open(directory.join("redis.log")).map_err(runtime_error)?;
-            let mut child=self.child_command().arg(directory.join("redis.conf")).current_dir(&directory).stdin(Stdio::null()).stdout(log.try_clone().map_err(runtime_error)?).stderr(log).spawn().map_err(runtime_error)?;
+            let mut child=self.child_command(&engine.executable).arg(directory.join("redis.conf")).current_dir(&directory).stdin(Stdio::null()).stdout(log.try_clone().map_err(runtime_error)?).stderr(log).spawn().map_err(runtime_error)?;
             let result=async {
                 for _ in 0..100 {
                     if child.try_wait().map_err(runtime_error)?.is_some() {
@@ -186,7 +228,7 @@ impl Caches {
             .append(true)
             .open(directory.join("redis.log"))
             .map_err(runtime_error)?;
-        let mut cmd = self.child_command();
+        let mut cmd = self.child_command(&self.engine(doc).await?.executable);
         cmd.arg(directory.join("redis.conf"))
             .current_dir(&directory)
             .stdin(Stdio::null())
@@ -268,12 +310,6 @@ impl Caches {
     pub async fn recover(&self, store: &Store) -> Result<(), Error> {
         let mut live = self.children.lock().await;
         let clusters = all_clusters(store)?;
-        if clusters.iter().any(|doc| {
-            doc["CacheClusterStatus"] != "deleting"
-                && (doc["CacheClusterStatus"] != "failed" || doc["Local"]["Initialized"] == true)
-        }) {
-            self.version().await?;
-        }
         for mut doc in clusters {
             let ctx = context(&doc)?;
             if doc["CacheClusterStatus"] == "deleting" {
@@ -707,6 +743,28 @@ async fn dispatch_checked(
     input: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    let mut resolved;
+    let input = if matches!(action, "CreateCacheCluster" | "CreateReplicationGroup") {
+        let runtime = caches.engine(input).await?;
+        resolved = input.clone();
+        resolved["Engine"] = json!(runtime.engine);
+        resolved["EngineVersion"] = json!(runtime.version);
+        &resolved
+    } else {
+        input
+    };
+    if action == "DescribeCacheEngineVersions" {
+        return super::engine::describe(
+            ctx,
+            input,
+            caches
+                .catalog()
+                .await?
+                .iter()
+                .map(super::engine::Runtime::description)
+                .collect(),
+        );
+    }
     let mut live = caches.children.lock().await;
     if let Err(error) = caches.refresh(store, &mut live).await {
         if error.code != "CacheRuntimeError" {
@@ -762,7 +820,6 @@ async fn dispatch_checked(
     }
     match action {
         "CreateCacheCluster" => {
-            caches.version().await?;
             #[cfg(feature = "discovery")]
             let remote_role = role::selected(&*store.lock()?, services)?;
             #[cfg(not(feature = "discovery"))]
@@ -905,7 +962,16 @@ async fn dispatch_checked(
                     "Action" | "Version" | "CacheClusterId" | "ApplyImmediately" => {}
                     "CacheParameterGroupName" => {
                         let group = required(input, key)?.to_lowercase();
-                        load(&*store.lock()?, ctx, "parametergroup", &group)?;
+                        if load(&*store.lock()?, ctx, "parametergroup", &group)?["CacheParameterGroupFamily"]
+                            != super::engine::family(
+                                required(&doc, "Engine")?,
+                                required(&doc, "EngineVersion")?,
+                            )?
+                        {
+                            return Err(invalid(
+                                "Parameter group family does not match the cache engine",
+                            ));
+                        }
                         doc["CacheParameterGroup"][key] = json!(group);
                         doc["CacheParameterGroup"]["ParameterApplyStatus"] = json!("applying");
                     }
@@ -924,7 +990,9 @@ async fn dispatch_checked(
                         doc[key] = json!(super::automatic::retention(input, &doc)?);
                     }
                     "NumCacheNodes" if value == "1" => {}
-                    "EngineVersion" if value == "7.0" || value == "7.0.15" => {}
+                    "EngineVersion"
+                        if value == &doc["EngineVersion"]
+                            || value == "7.0" && doc["EngineVersion"] == "7.0.15" => {}
                     "Engine" if value == "redis" => {}
                     "CacheNodeType" if value == &doc["CacheNodeType"] => {}
                     _ => {
@@ -961,11 +1029,9 @@ pub(super) fn create(
     network::recheck(db, ctx, prepared)?;
     let name = name(input, "CacheClusterId")?;
     absent(db, ctx, "cluster", &name)?;
-    if required(input, "Engine")? != "redis" {
-        return Err(Error::unsupported(
-            "Only single-node Redis 7 cache clusters are implemented",
-        ));
-    }
+    let engine = required(input, "Engine")?;
+    let version = required(input, "EngineVersion")?;
+    let family = super::engine::family(engine, version)?;
     let class = required(input, "CacheNodeType")?;
     if !class.starts_with("cache.")
         || !class
@@ -989,7 +1055,7 @@ pub(super) fn create(
             | "PreferredMaintenanceWindow"
             | "SnapshotWindow"
             | "SnapshotName" => {}
-            "EngineVersion" if value == "7.0" || value == "7.0.15" => {}
+            "EngineVersion" => {}
             "NumCacheNodes" if value == "1" => {}
             "AZMode" if value == "single-az" => {}
             "NetworkType" | "IpDiscovery" if value == "ipv4" => {}
@@ -1029,10 +1095,15 @@ pub(super) fn create(
             text(input, "TransitEncryptionMode").unwrap_or("required"),
         )?;
     }
+    let default = format!("default.{family}");
     let group = text(input, "CacheParameterGroupName")
-        .unwrap_or("default.redis7")
+        .unwrap_or(&default)
         .to_lowercase();
-    load(db, ctx, "parametergroup", &group)?;
+    if load(db, ctx, "parametergroup", &group)?["CacheParameterGroupFamily"] != family {
+        return Err(invalid(
+            "Parameter group family does not match the cache engine",
+        ));
+    }
     let port = text(input, "Port")
         .map(|v| {
             v.parse::<u16>()
@@ -1047,7 +1118,7 @@ pub(super) fn create(
     window(maintenance, true)?;
     let snapshot = text(input, "SnapshotWindow").unwrap_or("00:00-01:00");
     window(snapshot, false)?;
-    let mut doc = json!({"CacheClusterId":name,"ARN":arn(ctx,"cluster",&name),"CacheNodeType":class,"Engine":"redis","EngineVersion":"7.0.15","CacheClusterStatus":"creating","NumCacheNodes":1,"PreferredAvailabilityZone":text(input,"PreferredAvailabilityZone").map(str::to_owned).unwrap_or_else(||format!("{}a",ctx.region)),"CacheClusterCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredMaintenanceWindow":maintenance,"PendingModifiedValues":{},"CacheSecurityGroups":[],"CacheParameterGroup":{"CacheParameterGroupName":group,"ParameterApplyStatus":"in-sync","CacheNodeIdsToReboot":[]},"CacheNodes":[{"CacheNodeId":"0001","CacheNodeStatus":"creating","CacheNodeCreateTime":chrono::Utc::now().to_rfc3339(),"Endpoint":{"Address":address,"Port":port},"ParameterGroupStatus":"in-sync"}],"AutoMinorVersionUpgrade":boolean(input,"AutoMinorVersionUpgrade",true)?,"SecurityGroups":[],"SnapshotRetentionLimit":0,"SnapshotWindow":snapshot,"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":false,"ReplicationGroupLogDeliveryEnabled":false,"LogDeliveryConfigurations":[],"NetworkType":"ipv4","IpDiscovery":"ipv4","Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":false,"SubnetIds":[]}});
+    let mut doc = json!({"CacheClusterId":name,"ARN":arn(ctx,"cluster",&name),"CacheNodeType":class,"Engine":engine,"EngineVersion":version,"CacheClusterStatus":"creating","NumCacheNodes":1,"PreferredAvailabilityZone":text(input,"PreferredAvailabilityZone").map(str::to_owned).unwrap_or_else(||format!("{}a",ctx.region)),"CacheClusterCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredMaintenanceWindow":maintenance,"PendingModifiedValues":{},"CacheSecurityGroups":[],"CacheParameterGroup":{"CacheParameterGroupName":group,"ParameterApplyStatus":"in-sync","CacheNodeIdsToReboot":[]},"CacheNodes":[{"CacheNodeId":"0001","CacheNodeStatus":"creating","CacheNodeCreateTime":chrono::Utc::now().to_rfc3339(),"Endpoint":{"Address":address,"Port":port},"ParameterGroupStatus":"in-sync"}],"AutoMinorVersionUpgrade":boolean(input,"AutoMinorVersionUpgrade",true)?,"SecurityGroups":[],"SnapshotRetentionLimit":0,"SnapshotWindow":snapshot,"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":false,"ReplicationGroupLogDeliveryEnabled":false,"LogDeliveryConfigurations":[],"NetworkType":"ipv4","IpDiscovery":"ipv4","Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":false,"SubnetIds":[]}});
     doc["SnapshotRetentionLimit"] = json!(super::automatic::retention(input, &doc)?);
     doc["TransitEncryptionEnabled"] = json!(encrypted);
     if encrypted {

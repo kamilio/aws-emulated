@@ -279,7 +279,6 @@ pub(super) async fn finish_final(
         if source["Local"]["Id"] != snapshot["Local"]["SourceId"] {
             return Err(runtime_error("The final snapshot source was replaced"));
         }
-        caches.version().await?;
         caches.start(store, live, &source).await?;
         reconcile_one(store, caches, &mut snapshot).await?;
     }
@@ -294,18 +293,17 @@ pub(super) async fn finish_final(
 }
 pub(super) fn guard_delete(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
     if list(db, ctx, "snapshot")?.iter().any(|s| {
-        s["SnapshotStatus"] == "creating"
-            && s["Local"]["CopySourceId"] == doc["Local"]["Id"]
+        s["SnapshotStatus"] == "creating" && s["Local"]["CopySourceId"] == doc["Local"]["Id"]
     }) || list(db, ctx, "cluster")?.iter().any(|c| {
-        c["Local"]["Initialized"] != true
-            && c["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"]
+        c["Local"]["Initialized"] != true && c["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"]
     }) {
         return Err(state("A pending copy or restore still uses this snapshot"));
     }
     for kind in ["cluster", "replicationgroup"] {
-        if list(db, ctx, kind)?.iter().any(|resource| {
-            resource["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"]
-        }) {
+        if list(db, ctx, kind)?
+            .iter()
+            .any(|resource| resource["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"])
+        {
             return Err(state(
                 "A pending cache deletion still needs this final snapshot",
             ));
@@ -488,6 +486,7 @@ pub(super) fn restore(
 ) -> Result<(), Error> {
     let snapshot = load(db, ctx, "snapshot", &name.to_lowercase())?;
     ready(&snapshot)?;
+    super::engine::compatible(&snapshot, doc)?;
     doc["Local"]["RestoreSnapshotId"] = snapshot["Local"]["Id"].clone();
     Ok(())
 }

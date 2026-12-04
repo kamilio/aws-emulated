@@ -43,10 +43,14 @@ fn identifier(input: &Value, key: &str) -> Result<String, Error> {
 }
 fn engine(input: &Value, required_engine: bool) -> Result<(), Error> {
     match text(input, "Engine") {
-        Some(value) if value.eq_ignore_ascii_case("redis") => Ok(()),
+        Some(value)
+            if value.eq_ignore_ascii_case("redis") || value.eq_ignore_ascii_case("valkey") =>
+        {
+            Ok(())
+        }
         None if !required_engine => Ok(()),
         _ => Err(Error::unsupported(
-            "ElastiCache RBAC supports the redis engine",
+            "ElastiCache RBAC supports redis and valkey engines",
         )),
     }
 }
@@ -210,7 +214,7 @@ fn prepare_user(
         {
             return Err(invalid("Invalid or reserved UserName"));
         }
-        json!({"UserId":id,"UserName":username,"Engine":"redis","Status":"active","MinimumEngineVersion":"6.0","ARN":arn(ctx,"user",&id),"Tags":tags(input)?,"Local":{}})
+        json!({"UserId":id,"UserName":username,"Engine":required(input,"Engine")?.to_ascii_lowercase(),"Status":"active","MinimumEngineVersion":"6.0","ARN":arn(ctx,"user",&id),"Tags":tags(input)?,"Local":{}})
     } else {
         let doc = load(db, ctx, "user", &id)?;
         if id == "default" {
@@ -332,7 +336,7 @@ pub(super) fn handle(
                         "At most 100 user groups",
                     ));
                 }
-                json!({"UserGroupId":id,"Engine":"redis","Status":"active","MinimumEngineVersion":"6.0","UserIds":ids(input,"UserIds")?,"ARN":arn(ctx,"usergroup",&id),"Tags":tags(input)?,"PendingChanges":{"UserIdsToAdd":[],"UserIdsToRemove":[]},"ServerlessCaches":[]})
+                json!({"UserGroupId":id,"Engine":required(input,"Engine")?.to_ascii_lowercase(),"Status":"active","MinimumEngineVersion":"6.0","UserIds":ids(input,"UserIds")?,"ARN":arn(ctx,"usergroup",&id),"Tags":tags(input)?,"PendingChanges":{"UserIdsToAdd":[],"UserIdsToRemove":[]},"ServerlessCaches":[]})
             } else {
                 let doc = load(db, ctx, "usergroup", &id)?;
                 active(db, ctx, "usergroup", &doc)?;
@@ -372,6 +376,11 @@ pub(super) fn handle(
                 doc["UserIds"] = json!(users);
             }
             validate_group(db, ctx, &strings(&doc, "UserIds"))?;
+            for user in strings(&doc, "UserIds") {
+                if doc["Engine"] == "redis" && load(db, ctx, "user", &user)?["Engine"] == "valkey" {
+                    return Err(invalid("Redis user groups cannot contain Valkey users"));
+                }
+            }
             save(db, ctx, "usergroup", &id, &doc)?;
             mark(db, ctx, &id)?;
             project(db, ctx, "usergroup", doc)
@@ -615,6 +624,9 @@ fn association(db: &Connection, ctx: &Context, group: &Value, ids: &[String]) ->
         }
         let users = load(db, ctx, "usergroup", &ids[0])?;
         active(db, ctx, "usergroup", &users)?;
+        if group["Engine"] == "redis" && users["Engine"] == "valkey" {
+            return Err(invalid("Redis caches cannot use a Valkey user group"));
+        }
     }
     Ok(())
 }

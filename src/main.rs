@@ -92,6 +92,10 @@ struct Args {
     #[cfg(feature = "elasticache")]
     #[arg(long, env = "AWS_MOCK_REDIS_SERVER", default_value = "redis-server")]
     redis_server: PathBuf,
+    /// Additional native Redis/Valkey server binaries; repeat for multiple versions.
+    #[cfg(feature = "elasticache")]
+    #[arg(long, env = "AWS_MOCK_CACHE_RUNTIMES", value_delimiter = ',')]
+    cache_runtime: Vec<PathBuf>,
     #[cfg(feature = "rds")]
     #[arg(long, env = "AWS_MOCK_POSTGRES_BIN")]
     postgres_bin: Option<PathBuf>,
@@ -384,7 +388,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "lambda")]
         functions,
         #[cfg(feature = "elasticache")]
-        caches: aws_mock::elasticache::Caches::new(args.redis_server, &args.data)?,
+        caches: aws_mock::elasticache::Caches::new(args.redis_server, &args.data)?.with_runtimes(args.cache_runtime)?,
         #[cfg(feature = "rdsdata")]
         rds_data: Arc::new(aws_mock::rdsdata::DataApi::default()),
         #[cfg(feature = "rds")]
