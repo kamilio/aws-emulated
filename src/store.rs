@@ -98,6 +98,9 @@ impl Store {
                 retry_at REAL NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS cloudtrail_logs_due ON cloudtrail_log_deliveries(retry_at,id);")?;
         }
+        #[cfg(feature = "resourcegroupstaggingapi")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS tagging_sources(service TEXT PRIMARY KEY,source TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS tagging_pages(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,action TEXT NOT NULL,request TEXT NOT NULL,last TEXT NOT NULL,expires INTEGER NOT NULL);")?;
         #[cfg(feature = "appconfigdata")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_sessions(
             token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,expires REAL NOT NULL);

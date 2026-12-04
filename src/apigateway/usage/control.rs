@@ -508,6 +508,7 @@ pub(in crate::apigateway) fn tags(
             for (k, v) in input["tags"].as_object().expect("tags") {
                 value["tags"][k] = v.clone();
             }
+            validation::tags(&value["tags"])?;
         }
         Method::DELETE => {
             for (_, k) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())

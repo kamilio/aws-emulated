@@ -230,3 +230,8 @@ pub mod cloudfrontkeyvaluestore;
 pub mod cloudtrail;
 #[cfg(feature = "discovery")]
 pub mod cloudtrail_capture;
+
+#[cfg(feature = "discovery")]
+pub mod tagging_catalog;
+#[cfg(feature = "resourcegroupstaggingapi")]
+pub mod resourcegroupstaggingapi;

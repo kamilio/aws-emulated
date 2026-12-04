@@ -6,7 +6,7 @@ fn strings(value: &Value) -> bool {
 }
 pub(super) fn tags(value: &Value) -> Result<(), Error> {
     if value.as_object().is_none_or(|v| {
-        v.iter()
+        v.len() > 50 || v.iter()
             .any(|(k, v)| k.is_empty() || k.len() > 128 || v.as_str().is_none_or(|s| s.len() > 256))
     }) {
         return Err(invalid("Invalid tags"));

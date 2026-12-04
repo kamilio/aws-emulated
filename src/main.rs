@@ -1644,6 +1644,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("sns", cfg!(feature = "sns")),
         ("ses", cfg!(feature = "ses")),
         ("xray", cfg!(feature = "xray")),
+        ("resourcegroupstaggingapi", cfg!(feature = "resourcegroupstaggingapi")),
         ("cloudtrail", cfg!(feature = "cloudtrail")),
         ("appconfig", cfg!(feature = "appconfig")),
         ("appconfigdata", cfg!(feature = "appconfigdata")),
@@ -1851,6 +1852,15 @@ async fn dispatch(
     let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
     if let Err(error) = context.resolve_credentials_discovered(&app.store, app.services.as_ref(), &headers, &uri).await {
         return credential_error(&method, &uri, &headers, &body, error);
+    }
+    #[cfg(feature = "resourcegroupstaggingapi")]
+    if let Some(action) = aws_mock::resourcegroupstaggingapi::cbor::action(&uri) {
+        let result = async {
+            if method != Method::POST || action.is_empty() || action.contains('/') { return Err(protocol::Error::new("InvalidAction", "Invalid Tagging operation")); }
+            let input = aws_mock::resourcegroupstaggingapi::cbor::decode(&body)?;
+            aws_mock::resourcegroupstaggingapi::handle(&app.store, &context, action, &input, app.services.as_ref(), &headers).await
+        }.await;
+        return aws_mock::resourcegroupstaggingapi::cbor::respond(result);
     }
     #[cfg(feature = "cloudwatch")]
     if aws_mock::cloudwatch::is_query_get(&method, &uri, &headers) {
@@ -2127,6 +2137,9 @@ async fn dispatch(
             )
             .await
         }
+        "AwsEmulatedTagging" => aws_mock::tagging_catalog::handle(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
+        #[cfg(feature = "resourcegroupstaggingapi")]
+        "resourcegroupstaggingapi" => aws_mock::resourcegroupstaggingapi::handle(&app.store, &context, &request.action, &request.input, app.services.as_ref(), &headers).await,
         #[cfg(feature = "ecr")]
         "ecr" => aws_mock::ecr::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "kms")]
@@ -2321,6 +2334,10 @@ fn credential_error(
     body: &[u8],
     error: aws_mock::Error,
 ) -> Response {
+    #[cfg(feature = "resourcegroupstaggingapi")]
+    if aws_mock::resourcegroupstaggingapi::cbor::action(uri).is_some() {
+        return aws_mock::resourcegroupstaggingapi::cbor::respond(Err(error));
+    }
     #[cfg(feature = "cloudwatch")]
     if let Some(action) = aws_mock::cloudwatch::cbor::action(uri) {
         return aws_mock::cloudwatch::cbor::respond(action, Err(error));

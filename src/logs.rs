@@ -123,6 +123,14 @@ fn router_bound(
                         if method != Method::POST {
                             return Err(Error::unsupported("Logs HTTP method"));
                         }
+                        #[cfg(feature = "discovery")]
+                        if let Some(action) = headers.get("x-amz-target").and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("AwsEmulatedTagging.")) {
+                            let input: Value = serde_json::from_slice(&body)?;
+                            if input["Service"] != "logs" { return Err(Error::unsupported("Logs catalog request")); }
+                            let mut ctx = Context::from_request(&headers, &uri, "");
+                            ctx.resolve_credentials_discovered(&store, services.as_ref(), &headers, &uri).await?;
+                            return crate::tagging_catalog::handle(&store, &ctx, action, &input, services.as_ref()).await;
+                        }
                         let action = headers
                             .get("x-amz-target")
                             .and_then(|v| v.to_str().ok())

@@ -4,7 +4,7 @@ pub(super) fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
     uri.path().starts_with("/v20180820/tags/") && headers.contains_key("x-amz-account-id")
 }
 
-pub(super) fn dispatch(
+pub(crate) fn dispatch(
     store: &Store,
     ctx: &Context,
     method: &Method,

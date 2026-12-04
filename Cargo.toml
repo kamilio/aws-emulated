@@ -21,7 +21,8 @@ name = "sqs"
 required-features = ["sqs"]
 
 [features]
-default = ["cloudtrail", "rdsdata", "cloudfrontkeyvaluestore", "cloudfront", "pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
+default = ["resourcegroupstaggingapi", "cloudtrail", "rdsdata", "cloudfrontkeyvaluestore", "cloudfront", "pipes", "appconfigdata", "appconfig", "xray", "eks", "firehose", "ses", "scheduler", "cognito", "servicediscovery", "applicationautoscaling", "ecr", "ecs", "cli", "s3", "sqs", "ec2", "autoscaling", "elbv2", "acm", "route53", "elasticache", "msk", "sts", "kms", "secretsmanager", "iam", "ssm", "sns", "dynamodb", "kinesis", "lambda", "logs", "rds", "cloudwatch", "eventbridge", "stepfunctions", "apigatewayv2", "apigateway"]
+resourcegroupstaggingapi = ["discovery", "dep:ciborium"]
 cloudtrail = ["discovery", "dep:base64", "dep:chrono", "dep:flate2"]
 cloudfrontkeyvaluestore = ["dep:base64", "dep:chrono", "dep:percent-encoding"]
 cloudfront = ["dep:flate2", "dep:rsa", "dep:p256", "dep:sha2", "sha1/oid", "sha2/oid", "dep:percent-encoding", "dep:sha1", "dep:base64", "dep:rcgen", "hyper-util/server-auto", "axum/http2", "dep:x509-parser", "discovery", "dep:roxmltree", "dep:chrono", "dep:hyper", "dep:hyper-util", "dep:tokio-rustls", "dep:webpki-roots"]

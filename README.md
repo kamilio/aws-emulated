@@ -81,7 +81,7 @@ install scripts are disabled, run `npm run prepare` inside the installed package
 
 ## Keep your Terraform workflow
 
-Use the Terraform AWS provider to provision local infrastructure. Configure local endpoints and a separate local state, then apply, update, import and destroy resources through the workflow you already know.
+Use the Terraform AWS provider to provision local infrastructure. Find supported resources by tag with the Resource Groups Tagging API, including across separate service processes. Configure local endpoints and a separate local state, then apply, update, import and destroy resources through the workflow you already know.
 
 The repository's lifecycle fixtures exercise real data, restart recovery, drift repair and unchanged plans across AWS provider versions **5.100.0, 6.70.0 and 6.74.0**. They include published S3, SQS and MSK modules, alongside application configurations that combine multiple services.
 

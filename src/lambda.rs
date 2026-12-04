@@ -429,34 +429,7 @@ async fn dispatch(
         if parts[2].contains(":event-source-mapping:") {
             return mappings::tags(&db, ctx, &parts[2], method, uri, &input);
         }
-        let (name, qualifier) = resolve(ctx, &parts[2], None)?;
-        if qualifier != "$LATEST" {
-            return Err(invalid("Tags apply to unqualified functions"));
-        }
-        let (_, _, mut tags) = load(&db, ctx, &name, "$LATEST", false)?;
-        match *method {
-            Method::GET => return Ok(axum::Json(json!({"Tags": tags})).into_response()),
-            Method::POST => {
-                validate_tags(&input["Tags"])?;
-                tags.as_object_mut()
-                    .expect("tags object")
-                    .extend(input["Tags"].as_object().expect("validated tags").clone());
-                validate_tags(&tags)?;
-            }
-            Method::DELETE => {
-                for (_, key) in
-                    url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
-                        .filter(|(k, _)| k == "tagKeys")
-                {
-                    tags.as_object_mut()
-                        .expect("tags object")
-                        .remove(key.as_ref());
-                }
-            }
-            _ => return Err(Error::unsupported("Lambda tags method")),
-        }
-        db.execute("UPDATE lambda_functions SET tags=?1 WHERE account=?2 AND region=?3 AND name=?4 AND version='$LATEST'", params![tags.to_string(),ctx.account,ctx.region,name])?;
-        return Ok(StatusCode::NO_CONTENT.into_response());
+        return tag_function(&db, ctx, &parts[2], method, uri, &input);
     }
     if parts[1] != "functions" {
         return Err(Error::unsupported("Lambda path"));
@@ -1293,4 +1266,42 @@ pub(crate) fn own_subscription_logs(
         return Ok(false);
     }
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM lambda_log_provenance WHERE account=?1 AND region=?2 AND log_group=?3 AND log_stream=?4)",params![ctx.account,ctx.region,group,stream],|r|r.get(0))?)
+}
+
+// Shared by the public Lambda API and Resource Groups Tagging owner dispatch.
+pub(crate) fn tag_function(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    method: &Method,
+    uri: &Uri,
+    input: &Value,
+) -> Result<Response, Error> {
+    let (name, qualifier) = resolve(ctx, arn, None)?;
+    if qualifier != "$LATEST" {
+        return Err(invalid("Tags apply to unqualified functions"));
+    }
+    let (_, _, mut tags) = load(db, ctx, &name, "$LATEST", false)?;
+    match *method {
+        Method::GET => return Ok(axum::Json(json!({"Tags": tags})).into_response()),
+        Method::POST => {
+            validate_tags(&input["Tags"])?;
+            tags.as_object_mut()
+                .expect("tags object")
+                .extend(input["Tags"].as_object().expect("validated tags").clone());
+            validate_tags(&tags)?;
+        }
+        Method::DELETE => {
+            for (_, key) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                .filter(|(k, _)| k == "tagKeys")
+            {
+                tags.as_object_mut()
+                    .expect("tags object")
+                    .remove(key.as_ref());
+            }
+        }
+        _ => return Err(Error::unsupported("Lambda tags method")),
+    }
+    db.execute("UPDATE lambda_functions SET tags=?1 WHERE account=?2 AND region=?3 AND name=?4 AND version='$LATEST'", params![tags.to_string(),ctx.account,ctx.region,name])?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }

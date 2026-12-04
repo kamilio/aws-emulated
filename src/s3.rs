@@ -5,7 +5,7 @@ mod storage;
 mod chunked;
 pub mod cloudfront;
 pub(crate) mod cloudfront_logs;
-mod control;
+pub(crate) mod control;
 mod cors;
 mod encryption;
 #[cfg(any(
@@ -75,6 +75,17 @@ pub fn router(
              uri: Uri,
              headers: HeaderMap,
              body: Bytes| async move {
+                #[cfg(feature = "discovery")]
+                if let Some(action) = header(&headers, "x-amz-target").strip_prefix("AwsEmulatedTagging.") {
+                    let result = async {
+                        let mut ctx = Context::from_request(&headers, &uri, &state.1);
+                        ctx.resolve_credentials(&state.0, &headers, &uri)?;
+                        let input: Value = serde_json::from_slice(&body)?;
+                        if method != Method::POST || input["Service"] != "s3" { return Err(Error::unsupported("S3 catalog request")); }
+                        crate::tagging_catalog::handle(&state.0, &ctx, action, &input, None).await
+                    }.await;
+                    return match result { Ok(value) => axum::Json(value).into_response(), Err(error) => error.json_response() };
+                }
                 if !is_request(&method, &uri, &headers) {
                     return Error::unsupported("Only S3 is enabled on this router").json_response();
                 }
@@ -91,6 +102,7 @@ pub fn router(
 }
 
 pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    if header(headers, "x-amz-target").starts_with("AwsEmulatedTagging.") { return false; }
     if website::bucket(uri, headers).is_some() {
         return true;
     }
@@ -2339,7 +2351,7 @@ fn decode(value: &str) -> Result<String, Error> {
         .map_err(|_| invalid("Invalid UTF-8 path"))
 }
 fn escape(value: &str) -> String {
-    quick_xml::escape::escape(value).into_owned()
+    quick_xml::escape::escape(value).replace('\r', "&#13;")
 }
 fn field(name: &str, value: &str) -> String {
     format!("<{name}>{}</{name}>", escape(value))

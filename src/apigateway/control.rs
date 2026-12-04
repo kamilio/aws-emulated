@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn dispatch(
+pub(crate) fn dispatch(
     db: &Connection,
     ctx: &Context,
     method: &Method,
@@ -678,6 +678,7 @@ fn tags(
             for (key, v) in input["tags"].as_object().expect("tags") {
                 value["tags"][key] = v.clone();
             }
+            validation::tags(&value["tags"])?;
         }
         Method::DELETE => {
             for (_, key) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())

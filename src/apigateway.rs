@@ -1,6 +1,6 @@
 //! REST API Gateway control plane and deployed HTTP, Lambda and AWS service integrations.
 mod authorizers;
-mod control;
+pub(crate) mod control;
 mod models;
 mod openapi;
 mod runtime;

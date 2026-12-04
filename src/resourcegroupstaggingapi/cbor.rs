@@ -1,0 +1,108 @@
+//! Smithy RPC v2 transport used by current AWS SDK clients.
+use crate::Error;
+use axum::{
+    http::{StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use ciborium::Value as Cbor;
+use serde_json::{Value, json};
+
+pub fn action(uri: &Uri) -> Option<&str> {
+    uri.path()
+        .strip_prefix("/service/ResourceGroupsTaggingAPI_20170126/operation/")
+}
+pub fn decode(body: &[u8]) -> Result<Value, Error> {
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    let mut reader = std::io::Cursor::new(body);
+    let value: Cbor = ciborium::de::from_reader(&mut reader)
+        .map_err(|_| Error::new("SerializationException", "Invalid CBOR body"))?;
+    if reader.position() != body.len() as u64 {
+        return Err(Error::new("SerializationException", "Trailing CBOR data"));
+    }
+    convert(value, 0)
+}
+fn convert(value: Cbor, depth: usize) -> Result<Value, Error> {
+    let invalid = || Error::new("SerializationException", "Invalid tagging CBOR value");
+    if depth > 128 {
+        return Err(invalid());
+    }
+    Ok(match value {
+        Cbor::Null => Value::Null,
+        Cbor::Bool(v) => json!(v),
+        Cbor::Text(v) => json!(v),
+        Cbor::Integer(v) => {
+            let n: i128 = v.into();
+            if let Ok(n) = i64::try_from(n) {
+                json!(n)
+            } else {
+                json!(u64::try_from(n).map_err(|_| invalid())?)
+            }
+        }
+        Cbor::Array(v) => Value::Array(
+            v.into_iter()
+                .map(|v| convert(v, depth + 1))
+                .collect::<Result<_, _>>()?,
+        ),
+        Cbor::Map(v) => {
+            let mut map = serde_json::Map::new();
+            for (key, v) in v {
+                let Cbor::Text(key) = key else {
+                    return Err(invalid());
+                };
+                if map.insert(key, convert(v, depth + 1)?).is_some() {
+                    return Err(invalid());
+                }
+            }
+            Value::Object(map)
+        }
+        _ => return Err(invalid()),
+    })
+}
+fn encode(value: Value) -> Result<Cbor, Error> {
+    Ok(match value {
+        Value::Null => Cbor::Null,
+        Value::Bool(v) => Cbor::Bool(v),
+        Value::String(v) => Cbor::Text(v),
+        Value::Number(v) => {
+            if let Some(n) = v.as_u64() {
+                Cbor::Integer(n.into())
+            } else if let Some(n) = v.as_i64() {
+                Cbor::Integer(n.into())
+            } else {
+                return Err(Error::internal("Invalid tagging response number"));
+            }
+        }
+        Value::Array(v) => Cbor::Array(v.into_iter().map(encode).collect::<Result<_, _>>()?),
+        Value::Object(v) => Cbor::Map(
+            v.into_iter()
+                .map(|(k, v)| Ok((Cbor::Text(k), encode(v)?)))
+                .collect::<Result<_, Error>>()?,
+        ),
+    })
+}
+pub fn respond(result: Result<Value, Error>) -> Response {
+    let (status, value) = match result {
+        Ok(v) => (StatusCode::OK, v),
+        Err(e) => (e.status, json!({"__type":e.code,"message":e.message})),
+    };
+    let value = match encode(value) {
+        Ok(value) => value,
+        Err(error) => return error.json_response(),
+    };
+    let mut body = Vec::new();
+    if ciborium::ser::into_writer(&value, &mut body).is_err() {
+        return Error::internal("Cannot encode CBOR response").json_response();
+    }
+    (
+        status,
+        [
+            ("content-type", "application/cbor"),
+            ("smithy-protocol", "rpc-v2-cbor"),
+            ("x-amzn-requestid", &crate::request_metadata::id()),
+        ],
+        body,
+    )
+        .into_response()
+}

@@ -128,6 +128,13 @@ fn router_inner(
                     .await;
                 #[cfg(not(feature = "discovery"))]
                 let credentials = ctx.resolve_credentials(&state.store, &headers, &uri);
+                #[cfg(feature = "discovery")]
+                if request.service == "AwsEmulatedTagging" {
+                    let result = if let Err(error) = credentials { Err(error) }
+                    else if request.input["Service"] != "sqs" { Err(Error::unsupported("SQS catalog request")) }
+                    else { crate::tagging_catalog::handle(&state.store, &ctx, &request.action, &request.input, state.services.as_ref()).await };
+                    return crate::protocol::respond(&request.service, &request.action, false, result);
+                }
                 let result = if !matches!(request.service.as_str(), "sqs" | "AwsEmulatedSqs") {
                     Err(Error::unsupported("Only SQS is enabled on this router"))
                 } else if let Err(error) = credentials {

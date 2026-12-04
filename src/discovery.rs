@@ -108,6 +108,7 @@ impl Discovery {
                 "apigatewayv2" => &["APIGATEWAYV2"],
                 "ses" => &["SES", "SESV2"],
                 "xray" => &["XRAY"],
+                "resourcegroupstaggingapi" => &["RESOURCE_GROUPS_TAGGING_API"],
                 "cloudtrail" => &["CLOUDTRAIL"],
                 "appconfig" => &["APPCONFIG"],
                 "appconfigdata" => &["APPCONFIGDATA"],
@@ -190,8 +191,27 @@ impl Discovery {
         target: &str,
         input: &Value,
     ) -> Result<Value, Error> {
-        let response = self
-            .request(ctx, service)?
+        self.json_with_headers(ctx, service, target, input, None).await
+    }
+
+    /// Forward the original caller credentials for operations performed on their behalf.
+    pub(crate) async fn json_with_headers(
+        &self, ctx: &Context, service: &str, target: &str, input: &Value,
+        headers: Option<&axum::http::HeaderMap>,
+    ) -> Result<Value, Error> {
+        let mut request = self.request(ctx, service)?;
+        if let Some(headers) = headers {
+            // Never replace an issued identity with the account's bootstrap credentials.
+            if ctx.identity.is_some() && !headers.contains_key("authorization") {
+                return Err(Error::new("AccessDeniedException", "Caller authorization is required"));
+            }
+            let mut forwarded = axum::http::HeaderMap::new();
+            for name in ["authorization", "x-amz-security-token", "x-amz-date", "user-agent"] {
+                if let Some(value) = headers.get(name) { forwarded.insert(name, value.clone()); }
+            }
+            request = request.headers(forwarded);
+        }
+        let response = request
             .header("content-type", "application/x-amz-json-1.0")
             .header("x-amz-target", target)
             .json(input)
