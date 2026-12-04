@@ -365,6 +365,9 @@ impl Machines {
                     "-smp",
                     "2",
                     "-nodefaults",
+                    // Reconcile a guest reboot through a new process: k3s is
+                    // disabled at boot, and configuration is cached per process.
+                    "-no-reboot",
                     "-display",
                     "none",
                     "-monitor",

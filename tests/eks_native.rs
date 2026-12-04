@@ -283,6 +283,100 @@ async fn native_cluster_workers_network_logs_and_restart() {
     request(&client,"POST",&format!("{endpoint}/clusters"),json!({"name":"app","roleArn":"arn:aws:iam::000000000000:role/cluster","version":"1.35","resourcesVpcConfig":{"subnetIds":subnets}})).await;
     active(&client, &endpoint, "/clusters/app", "cluster").await;
     let (kube, api) = admin(&client, &endpoint).await;
+    // An in-guest reboot must return control to the owner so it can configure
+    // and start k3s again. The guest keeps k3s disabled for final-log recovery.
+    let before = request(&kube, "GET", &format!("{api}/api/v1/nodes"), json!({})).await;
+    let control = &before["items"][0];
+    let marker = request(&kube, "POST", &format!("{api}/api/v1/namespaces/default/configmaps"),
+        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"guest-reboot"},"data":{"value":"retained"}})).await;
+    let pids = qemu_pids(&root);
+    assert_eq!(pids.len(), 1);
+    let command = fs::read(format!("/proc/{}/cmdline", pids[0])).unwrap();
+    let command = String::from_utf8_lossy(&command);
+    let ssh_port = command
+        .split("hostfwd=tcp:127.0.0.1:")
+        .nth(1)
+        .unwrap()
+        .split("-:22")
+        .next()
+        .unwrap();
+    let machine = fs::read_dir(root.join("state.sqlite.eks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+            ])
+            .arg(format!(
+                "UserKnownHostsFile={}",
+                machine.join("known_hosts").display()
+            ))
+            .arg("-i")
+            .arg(machine.join("key"))
+            .args([
+                "-p",
+                ssh_port,
+                "root@127.0.0.1",
+                "systemd-run --quiet --on-active=1s /sbin/reboot",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(240);
+    loop {
+        if let Ok(response) = kube.get(format!("{api}/api/v1/nodes")).send().await {
+            if response.status().is_success() {
+                let nodes: Value = response.json().await.unwrap();
+                if let Some(node) = nodes["items"].as_array().unwrap().first() {
+                    assert_eq!(node["metadata"]["uid"], control["metadata"]["uid"]);
+                    if node["status"]["nodeInfo"]["bootID"]
+                        != control["status"]["nodeInfo"]["bootID"]
+                        && node["status"]["conditions"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|c| c["type"] == "Ready" && c["status"] == "True")
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Kubernetes did not recover after an in-guest reboot"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let retained = request(
+        &kube,
+        "GET",
+        &format!("{api}/api/v1/namespaces/default/configmaps/guest-reboot"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(retained["metadata"]["uid"], marker["metadata"]["uid"]);
+    assert_eq!(retained["data"]["value"], "retained");
+    eprintln!("native EKS: in-guest reboot preserves Kubernetes data and node identity");
     let trust=json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}).to_string();
     let role = query(
         &client,
