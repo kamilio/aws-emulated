@@ -1,3 +1,5 @@
+#[cfg(feature = "discovery")]
+mod audit;
 mod acl;
 mod storage;
 mod chunked;
@@ -7,6 +9,7 @@ mod control;
 mod cors;
 mod encryption;
 #[cfg(any(
+    feature = "cloudtrail",
     feature = "msk",
     all(any(feature = "firehose", feature = "lambda"), feature = "discovery")
 ))]
@@ -166,6 +169,10 @@ fn handle_prepared(
             }
         })
     };
+    #[cfg(feature = "discovery")]
+    if website_bucket.is_none() && let Err(error) = audit::record(store, &ctx, method, uri, headers, result.as_ref().err()) {
+        tracing::error!(%error, "CloudTrail S3 event capture failed");
+    }
     let mut response = result.unwrap_or_else(|error| {
         if website_bucket.is_some() {
             website::error_response(error)
@@ -690,7 +697,7 @@ fn load_object(
     .transpose()
 }
 
-#[cfg(any(feature = "msk", feature = "firehose", feature = "lambda"))]
+#[cfg(any(feature = "cloudtrail", feature = "msk", feature = "firehose", feature = "lambda"))]
 pub(crate) fn destination_bucket(
     db: &Connection,
     ctx: &Context,
@@ -753,7 +760,7 @@ pub(crate) fn put_lambda_failure(
     Ok(())
 }
 
-#[cfg(any(feature = "firehose", feature = "msk"))]
+#[cfg(any(feature = "cloudtrail", feature = "firehose", feature = "msk"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put_delivery_object(
     db: &Connection,
@@ -785,6 +792,7 @@ pub(crate) fn put_delivery_object(
 }
 
 #[cfg(any(
+    feature = "cloudtrail",
     feature = "firehose",
     feature = "msk",
     all(feature = "lambda", feature = "discovery")
@@ -823,7 +831,7 @@ fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderM
 
 /// Prepare encryption for a local S3 delivery before starting its checkpoint transaction.
 #[cfg(all(
-    any(feature = "firehose", feature = "lambda", feature = "msk"),
+    any(feature = "cloudtrail", feature = "firehose", feature = "lambda", feature = "msk"),
     feature = "discovery"
 ))]
 pub async fn prepare_delivery_object(

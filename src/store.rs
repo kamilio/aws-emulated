@@ -78,6 +78,17 @@ impl Store {
         }
         #[cfg(any(feature="kinesis",feature="dynamodb"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS stream_source_pins(reader TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,request TEXT NOT NULL,snapshot TEXT);")?;
+        #[cfg(feature = "discovery")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS cloudtrail_capture_owner(id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS cloudtrail_capture_pending(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);")?;
+        #[cfg(feature = "cloudtrail")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS cloudtrail_trails(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,arn TEXT NOT NULL UNIQUE,document TEXT NOT NULL,tags TEXT NOT NULL,selectors TEXT NOT NULL,status TEXT NOT NULL,s3_owner TEXT NOT NULL,UNIQUE(account,region,name));
+            CREATE TABLE IF NOT EXISTS cloudtrail_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,time REAL NOT NULL,document TEXT NOT NULL,UNIQUE(account,region,id));
+            CREATE INDEX IF NOT EXISTS cloudtrail_history ON cloudtrail_events(account,region,sequence DESC);
+            CREATE INDEX IF NOT EXISTS cloudtrail_history_expiry ON cloudtrail_events(time);
+            CREATE TABLE IF NOT EXISTS cloudtrail_receipts(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(account,region,id));
+            CREATE INDEX IF NOT EXISTS cloudtrail_receipts_expiry ON cloudtrail_receipts(created);
+            CREATE TABLE IF NOT EXISTS cloudtrail_deliveries(id TEXT PRIMARY KEY,trail TEXT NOT NULL REFERENCES cloudtrail_trails(id) ON DELETE CASCADE,account TEXT NOT NULL,region TEXT NOT NULL,event_region TEXT NOT NULL,destination TEXT NOT NULL,owner TEXT NOT NULL,key TEXT NOT NULL,body BLOB NOT NULL,retry_at REAL NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0);")?;
         #[cfg(feature = "appconfigdata")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_sessions(
             token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,expires REAL NOT NULL);

@@ -821,6 +821,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         aws_mock::pipes::worker(&app.store, &pipes_endpoint, app.services.clone())
     };
+    let cloudtrail_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break; };
+                if let Err(error) = aws_mock::cloudtrail_capture::deliver(&app.store, app.services.as_ref()).await {
+                    tracing::debug!(%error, "CloudTrail event handoff pending");
+                }
+                #[cfg(feature = "cloudtrail")]
+                if let Err(error) = aws_mock::cloudtrail::deliver(&app.store, app.services.as_ref()).await {
+                    tracing::error!(%error, "CloudTrail S3 delivery failed");
+                }
+            }
+        })
+    };
     #[cfg(feature = "scheduler")]
     let scheduler_worker = {
         let app = Arc::downgrade(&app);
@@ -1461,6 +1478,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     pipes_worker.abort();
     #[cfg(feature = "pipes")]
     let _ = pipes_worker.await;
+    cloudtrail_worker.abort();
     #[cfg(feature = "scheduler")]
     scheduler_worker.abort();
     #[cfg(feature = "scheduler")]
@@ -1609,6 +1627,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("sns", cfg!(feature = "sns")),
         ("ses", cfg!(feature = "ses")),
         ("xray", cfg!(feature = "xray")),
+        ("cloudtrail", cfg!(feature = "cloudtrail")),
         ("appconfig", cfg!(feature = "appconfig")),
         ("appconfigdata", cfg!(feature = "appconfigdata")),
         ("ec2", cfg!(feature = "ec2")),
@@ -1682,6 +1701,9 @@ async fn dispatch(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(error) = aws_mock::cloudtrail_capture::configure(&app.store, app.services.as_ref()) {
+        tracing::error!(%error, "CloudTrail capture setup failed");
+    }
     #[cfg(feature = "sns")]
     if uri.path().starts_with(sns::signing::CERTIFICATE_PREFIX) {
         use axum::{http::StatusCode, response::IntoResponse};
@@ -1977,6 +1999,10 @@ async fn dispatch(
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
+        #[cfg(feature = "cloudtrail")]
+        "cloudtrail" => aws_mock::cloudtrail::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "cloudtrail")]
+        "AwsEmulatedCloudTrail" if request.action == "RecordEvents" => aws_mock::cloudtrail::ingest(&app.store, &context, &request.input),
         #[cfg(feature = "rds")]
         "AwsEmulatedRds" if request.action == "DataApiTarget" => app.databases.data_api_target(&app.store, &context, &request.input),
         #[cfg(feature = "elasticache")]
@@ -2253,6 +2279,9 @@ async fn dispatch(
         "sts" => sts::handle_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         _ => Err(protocol::Error::unsupported(&request.action)),
     };
+    if let Err(error) = aws_mock::cloudtrail_capture::management(&app.store, &context, &request.service, &request.action, result.as_ref().err()) {
+        tracing::error!(%error, "CloudTrail management event capture failed");
+    }
     respond(result)
 }
 

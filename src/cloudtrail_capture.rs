@@ -1,0 +1,229 @@
+//! Durable handoff of local API activity to the selected CloudTrail owner.
+use crate::{Context, Error, Store, discovery::Discovery};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+
+/// Select the owner once. Removing discovery or changing compiled modules does not retarget history.
+pub fn configure(store: &Store, services: Option<&Discovery>) -> Result<(), Error> {
+    let db = store.lock()?;
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cloudtrail_capture_owner WHERE id=1)",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let owner = if cfg!(feature = "cloudtrail") {
+        "local"
+    } else if services.is_some_and(|s| s.endpoint("cloudtrail").is_ok()) {
+        "remote"
+    } else {
+        return Ok(());
+    };
+    db.execute(
+        "INSERT OR IGNORE INTO cloudtrail_capture_owner(id,owner) VALUES(1,?1)",
+        [owner],
+    )?;
+    Ok(())
+}
+
+/// Record an event without copying API request/response payloads into audit storage.
+pub fn record(
+    store: &Store,
+    ctx: &Context,
+    service: &str,
+    action: &str,
+    read_only: bool,
+    resources: Value,
+    parameters: Value,
+    error: Option<&Error>,
+) -> Result<(), Error> {
+    configure(store, None)?;
+    let owner: Option<String> = store
+        .lock()?
+        .query_row(
+            "SELECT owner FROM cloudtrail_capture_owner WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(owner) = owner else {
+        return Ok(());
+    };
+    let arn = ctx
+        .identity
+        .as_ref()
+        .and_then(|v| v["Arn"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("arn:{}:iam::{}:root", ctx.partition(), ctx.account));
+    let user = if arn.ends_with(":root") {
+        "root"
+    } else {
+        arn.rsplit('/').next().unwrap_or("root")
+    };
+    let identity = json!({"type":if arn.contains(":assumed-role/"){"AssumedRole"}else if arn.contains(":user/"){"IAMUser"}else{"Root"},"principalId":ctx.account,"arn":arn,"accountId":ctx.account,"accessKeyId":ctx.access_key,"userName":user});
+    let data = !resources.is_null();
+    let mut event = json!({"eventVersion":"1.11","eventTime":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"eventSource":format!("{service}.amazonaws.com"),"eventName":action,"awsRegion":ctx.region,"recipientAccountId":ctx.account,"eventType":"AwsApiCall","eventCategory":if data{"Data"}else{"Management"},"managementEvent":!data,"readOnly":read_only,"eventID":uuid::Uuid::new_v4().to_string(),"requestID":uuid::Uuid::new_v4().to_string(),"userIdentity":identity,"requestParameters":parameters,"responseElements":Value::Null});
+    if data {
+        event["resources"] = resources;
+    }
+    if let Some(error) = error {
+        event["errorCode"] = json!(error.code);
+    }
+    #[cfg(feature = "cloudtrail")]
+    if owner == "local" {
+        crate::cloudtrail::ingest(store, ctx, &json!({"Events":[event]}))?;
+        return Ok(());
+    }
+    let _ = owner;
+    store.lock()?.execute(
+        "INSERT INTO cloudtrail_capture_pending(id,account,region,document) VALUES(?1,?2,?3,?4)",
+        params![
+            event["eventID"].as_str(),
+            ctx.account,
+            ctx.region,
+            event.to_string()
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn management(
+    store: &Store,
+    ctx: &Context,
+    service: &str,
+    action: &str,
+    error: Option<&Error>,
+) -> Result<(), Error> {
+    if service.starts_with("AwsEmulated")
+        || !service.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')
+    {
+        return Ok(());
+    }
+    // These are data-plane calls, not management history. Their own integrations
+    // must supply resource identities before they can enter a trail's data selectors.
+    if matches!(
+        (service, action),
+        (
+            "sqs",
+            "SendMessage"
+                | "SendMessageBatch"
+                | "ReceiveMessage"
+                | "DeleteMessage"
+                | "DeleteMessageBatch"
+                | "ChangeMessageVisibility"
+                | "ChangeMessageVisibilityBatch"
+        ) | (
+            "dynamodb",
+            "PutItem"
+                | "GetItem"
+                | "UpdateItem"
+                | "DeleteItem"
+                | "Query"
+                | "Scan"
+                | "BatchGetItem"
+                | "BatchWriteItem"
+                | "TransactGetItems"
+                | "TransactWriteItems"
+                | "ExecuteStatement"
+                | "BatchExecuteStatement"
+                | "ExecuteTransaction"
+        ) | ("dynamodbstreams", _)
+            | (
+                "kinesis",
+                "PutRecord" | "PutRecords" | "GetRecords" | "SubscribeToShard"
+            )
+            | ("logs", "PutLogEvents" | "GetLogEvents" | "FilterLogEvents")
+    ) {
+        return Ok(());
+    }
+    let source = match service {
+        "elbv2" => "elasticloadbalancing",
+        "states" => "states",
+        "cloudwatch" => "monitoring",
+        other => other,
+    };
+    let read = [
+        "Get", "List", "Describe", "Lookup", "Check", "Validate", "BatchGet",
+    ]
+    .iter()
+    .any(|prefix| action.starts_with(prefix));
+    record(
+        store,
+        ctx,
+        source,
+        action,
+        read,
+        Value::Null,
+        Value::Null,
+        error,
+    )
+}
+
+pub async fn deliver(store: &Store, services: Option<&Discovery>) -> Result<usize, Error> {
+    let owner: Option<String> = store
+        .lock()?
+        .query_row(
+            "SELECT owner FROM cloudtrail_capture_owner WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(owner) = owner else {
+        return Ok(0);
+    };
+    let rows = {
+        let db = store.lock()?;
+        let mut stmt=db.prepare("SELECT id,account,region,document FROM cloudtrail_capture_pending ORDER BY rowid LIMIT 100")?;
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut delivered = 0;
+    for (id, account, region, raw) in rows {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let input = json!({"Events":[serde_json::from_str::<Value>(&raw)?]});
+        let response = if owner == "local" {
+            #[cfg(feature = "cloudtrail")]
+            {
+                crate::cloudtrail::ingest(store, &ctx, &input)?
+            }
+            #[cfg(not(feature = "cloudtrail"))]
+            {
+                return Ok(delivered);
+            }
+        } else {
+            let Some(services) = services else {
+                return Ok(delivered);
+            };
+            services
+                .json(
+                    &ctx,
+                    "cloudtrail",
+                    "AwsEmulatedCloudTrail.RecordEvents",
+                    &input,
+                )
+                .await?
+        };
+        if response["Accepted"] != 1 {
+            return Err(Error::internal("CloudTrail did not acknowledge the event"));
+        }
+        store
+            .lock()?
+            .execute("DELETE FROM cloudtrail_capture_pending WHERE id=?1", [id])?;
+        delivered += 1;
+    }
+    Ok(delivered)
+}

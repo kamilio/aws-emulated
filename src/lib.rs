@@ -220,3 +220,8 @@ mod websocket;
 
 #[cfg(feature = "cloudfrontkeyvaluestore")]
 pub mod cloudfrontkeyvaluestore;
+
+#[cfg(feature = "cloudtrail")]
+pub mod cloudtrail;
+#[cfg(feature = "discovery")]
+pub mod cloudtrail_capture;
