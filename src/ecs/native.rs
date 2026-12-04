@@ -35,6 +35,7 @@ struct State {
     ready: Option<u32>,
     stopping: bool,
     forwarded: BTreeSet<String>,
+    credentials: Option<String>,
 }
 impl Drop for State {
     fn drop(&mut self) {
@@ -210,6 +211,7 @@ impl Native {
             state.ready = None;
             state.stopping = false;
             state.forwarded.clear();
+            state.credentials = None;
             if state.ssh_listener.is_none() {
                 state.ssh_listener = Some(TcpListener::bind(("127.0.0.1", self.ssh)).map_err(io)?);
             }
@@ -407,6 +409,53 @@ sync"#);
         );
         Ok(false)
     }
+    /// Keep AWS's container credential address reachable from every task network,
+    /// including host mode, without giving application containers network privileges.
+    pub(super) async fn credentials(&self, endpoint: &str) -> Result<(), Error> {
+        let endpoint = url::Url::parse(endpoint).map_err(|_| invalid("Invalid ECS endpoint"))?;
+        if endpoint.scheme() != "http" {
+            return Err(Error::unsupported(
+                "Native ECS credential routing requires an HTTP endpoint",
+            ));
+        }
+        let ip = endpoint
+            .host_str()
+            .and_then(|v| v.parse::<std::net::Ipv4Addr>().ok())
+            .ok_or_else(|| {
+                Error::unsupported("Native ECS credential routing requires an IPv4 endpoint")
+            })?;
+        let target = format!(
+            "{ip}:{}",
+            endpoint
+                .port_or_known_default()
+                .ok_or_else(|| invalid("Invalid ECS endpoint port"))?
+        );
+        let mut state = self.state.lock().await;
+        if state.credentials.as_ref() == Some(&target) {
+            return Ok(());
+        }
+        let mut command = crate::docker::ssh(&self.root, self.ssh);
+        // The chain belongs to this dedicated VM. Replace its destination atomically;
+        // the ordinary ECS token and STS checks still authorize every credential read.
+        command.arg(format!(r#"set -eu
+iptables -w -t nat -N AWS_EMULATED_ECS 2>/dev/null || iptables -w -t nat -S AWS_EMULATED_ECS >/dev/null
+if ! iptables -w -t nat -C AWS_EMULATED_ECS -p tcp -j DNAT --to-destination {target} 2>/dev/null; then
+iptables-restore --wait --noflush <<'RULES'
+*nat
+-F AWS_EMULATED_ECS
+-A AWS_EMULATED_ECS -p tcp -j DNAT --to-destination {target}
+COMMIT
+RULES
+fi
+for chain in PREROUTING OUTPUT; do
+    iptables -w -t nat -C "$chain" -d 169.254.170.2/32 -p tcp --dport 80 -j AWS_EMULATED_ECS 2>/dev/null || iptables -w -t nat -A "$chain" -d 169.254.170.2/32 -p tcp --dport 80 -j AWS_EMULATED_ECS
+done"#));
+        output(command)
+            .await
+            .map_err(|error| Error::new("TaskCredentialStateUnavailable", error.message))?;
+        state.credentials = Some(target);
+        Ok(())
+    }
     pub(super) async fn stop_idle(&self) -> Result<(), Error> {
         let mut state = self.state.lock().await;
         if self.pid()?.is_some() && !state.stopping {
@@ -445,6 +494,16 @@ sync"#);
             return Ok(());
         };
         let definitions: Vec<Value> = serde_json::from_str(definitions)?;
+        let address = container["Config"]["Labels"]["aws-emulated.ecs.public-ip"]
+            .as_str()
+            .unwrap_or("127.0.0.1")
+            .parse::<std::net::Ipv4Addr>()
+            .ok()
+            .filter(|ip| ip.is_loopback())
+            .ok_or_else(|| {
+                Error::internal("Native ECS public addresses must be local loopback addresses")
+            })?;
+        let bind = address.to_string();
         let id = required(container, "Id")?.to_owned();
         let mut state = self.state.lock().await;
         let mut saved = self.ports()?;
@@ -478,17 +537,18 @@ sync"#);
                 let port =
                     u16::try_from(requested).map_err(|_| Error::internal("Invalid host port"))?;
                 let port = if protocol == "tcp" {
-                    TcpListener::bind(("127.0.0.1", port))
+                    TcpListener::bind((address, port))
                         .and_then(|v| v.local_addr())
                         .map_err(io)?
                         .port()
                 } else {
-                    std::net::UdpSocket::bind(("127.0.0.1", port))
+                    std::net::UdpSocket::bind((address, port))
                         .and_then(|v| v.local_addr())
                         .map_err(io)?
                         .port()
                 };
-                let entry = json!({"task":task,"host":port,"guest":guest,"protocol":protocol});
+                let entry =
+                    json!({"task":task,"host":port,"guest":guest,"protocol":protocol,"ip":bind});
                 saved.insert(name.clone(), entry.clone());
                 // Intent precedes QMP, so lost responses and failed writes can be reconciled.
                 write(
@@ -497,7 +557,11 @@ sync"#);
                 )?;
                 entry
             };
-            if entry["task"] != task || entry["guest"] != guest || entry["protocol"] != protocol {
+            if entry["task"] != task
+                || entry["guest"] != guest
+                || entry["protocol"] != protocol
+                || entry["ip"].as_str().unwrap_or("127.0.0.1") != bind
+            {
                 return Err(Error::internal("ECS published port ownership changed"));
             }
             let host = entry["host"]
@@ -511,7 +575,7 @@ sync"#);
                     let fields = line.split_whitespace().collect::<Vec<_>>();
                     fields.len() >= 6
                         && fields[0] == format!("{}[HOST_FORWARD]", protocol.to_ascii_uppercase())
-                        && fields[2] == "127.0.0.1"
+                        && fields[2] == bind
                         && fields[3] == host.to_string()
                         && fields[4] == "10.0.2.15"
                         && fields[5] == guest.to_string()
@@ -519,7 +583,7 @@ sync"#);
                 if !present {
                     let result = self
                         .human(format!(
-                            "hostfwd_add management {protocol}:127.0.0.1:{host}-10.0.2.15:{guest}"
+                            "hostfwd_add management {protocol}:{bind}:{host}-10.0.2.15:{guest}"
                         ))
                         .await?;
                     if !result.trim().is_empty() {
@@ -529,7 +593,7 @@ sync"#);
                 state.forwarded.insert(name);
             }
             container["NetworkSettings"]["Ports"][&key] =
-                json!([{"HostIp":"127.0.0.1","HostPort":host.to_string()}]);
+                json!([{"HostIp":bind,"HostPort":host.to_string()}]);
         }
         Ok(())
     }
@@ -543,6 +607,13 @@ sync"#);
             .collect::<Vec<_>>();
         for name in names {
             let entry = &saved[&name];
+            let bind = entry["ip"]
+                .as_str()
+                .unwrap_or("127.0.0.1")
+                .parse::<std::net::Ipv4Addr>()
+                .ok()
+                .filter(|ip| ip.is_loopback())
+                .ok_or_else(|| Error::internal("Invalid saved native ECS public address"))?;
             let protocol = required(entry, "protocol")?;
             let host = entry["host"]
                 .as_u64()
@@ -553,7 +624,7 @@ sync"#);
             }
             let result = self
                 .human(format!(
-                    "hostfwd_remove management {protocol}:127.0.0.1:{host}"
+                    "hostfwd_remove management {protocol}:{bind}:{host}"
                 ))
                 .await?;
             if !result.contains("removed") && !result.contains("not found") {

@@ -10,6 +10,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from test_logs_cli import cli
+from test_discovered_logs import services
 import pytest
 import requests
 
@@ -51,7 +52,7 @@ def qmp(root, command):
 
 
 @pytest.fixture
-def native(tmp_path):
+def native(tmp_path, services):
     binary = os.environ['AWS_MOCK_ECS_BINARY']
     processes = []
     def launch(name, executable, *args):
@@ -69,9 +70,8 @@ def native(tmp_path):
             except (FileNotFoundError, json.JSONDecodeError):
                 pass
         return process, until(ready, 30)
-    _, logs = launch('logs', os.environ['AWS_MOCK_LOGS_BINARY'])
+    _, logs, _ = services('logs')
     discovery = tmp_path / 'endpoints.json'
-    discovery.write_text(json.dumps({'services': {'logs': logs}}))
     args = ['--ecs-native', '--docker', '/nonexistent/native-ecs-docker', '--qemu', os.environ['AWS_MOCK_QEMU'], '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'], '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'], '--service-endpoints', str(discovery)]
     def start(native_mode=True):
         return launch('ecs', binary, *[v for v in args if native_mode or v != '--ecs-native'])

@@ -1259,6 +1259,7 @@ impl Tasks {
         let network_mode = if network.is_object() {
             format!("container:{}", required(network, "anchor")?)
         } else if definition["networkMode"] == "bridge"
+            && self.native.is_none()
             && internal["credentials"]["network"].is_object()
         {
             required(&internal["credentials"]["network"], "name")?.into()
@@ -1273,12 +1274,19 @@ impl Tasks {
         volumes::mounts(container, internal, &mut config);
         if let Some(address) =
             internal["credentials"]["containerAddresses"][required(container, "name")?].as_str()
+            && self.native.is_none()
         {
             config["NetworkingConfig"] =
                 json!({"EndpointsConfig":{network_mode:{"IPAMConfig":{"LinkLocalIPs":[address]}}}});
         }
         if let Some(check) = container.get("healthCheck") {
             config["Healthcheck"] = health::docker(check);
+            let command = check["command"].as_array().expect("validated health command");
+            if self.docker.native() && command[0] == "CMD" && command.len() > 2 {
+                // Podman's compatibility API joins Test and splits CMD on whitespace.
+                // Its JSON argv input preserves arguments and keeps direct execution.
+                config["Healthcheck"]["Test"] = json!([serde_json::to_string(&command[1..])?]);
+            }
         }
         if self.logging_enabled() || container.get("logConfiguration").is_some() {
             let size = container["logConfiguration"]["options"]["max-buffer-size"]
@@ -1383,7 +1391,7 @@ impl Tasks {
                     "/__aws-emulated/ecs/credentials/{}",
                     required(&internal["credentials"], "id")?
                 );
-                if definition["networkMode"] == "host" {
+                if definition["networkMode"] == "host" && self.native.is_none() {
                     let port = internal["credentials"]["proxyPort"]
                         .as_u64()
                         .ok_or_else(|| Error::internal("Missing credential proxy port"))?;
@@ -1446,7 +1454,9 @@ impl Tasks {
         }
         config["Labels"]["aws-emulated.ecs.owner"] = json!(self.owner);
         config["Labels"]["aws-emulated.ecs.task"] = json!(arn);
-        if self.docker.native() {
+        if self.docker.native()
+            && matches!(definition["networkMode"].as_str(), Some("bridge" | "host"))
+        {
             config["Labels"]["aws-emulated.ecs.ports"] = json!(container["portMappings"].to_string());
         }
         if definition["networkMode"] == "bridge" {

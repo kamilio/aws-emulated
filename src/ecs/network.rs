@@ -395,11 +395,14 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
         if network["dns"] == true {
             args.extend(["--dns".into(), dns::address(network)?]);
         }
-        if let Some(address) = internal["credentials"]["linkLocal"].as_str() {
+        if let Some(address) = internal["credentials"]["linkLocal"].as_str()
+            && tasks.native.is_none()
+        {
             args.extend(["--link-local-ip".into(), address.into()]);
         }
         if let Some(public) = network["publicIp"].as_str() {
             let mut published = BTreeSet::new();
+            let mut ports = vec![];
             for container in internal["definition"]["containerDefinitions"]
                 .as_array()
                 .expect("containers")
@@ -412,10 +415,23 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
                     if published.insert((port_number, protocol)) {
                         args.extend([
                             "--publish".into(),
-                            format!("{public}:{port_number}:{port_number}/{protocol}"),
+                            if tasks.native.is_some() {
+                                format!("0.0.0.0::{port_number}/{protocol}")
+                            } else {
+                                format!("{public}:{port_number}:{port_number}/{protocol}")
+                            },
                         ]);
+                        ports.push(json!({"containerPort":port_number,"hostPort":port_number,"protocol":protocol}));
                     }
                 }
+            }
+            if tasks.native.is_some() {
+                args.extend([
+                    "--label".into(),
+                    format!("aws-emulated.ecs.public-ip={public}"),
+                    "--label".into(),
+                    format!("aws-emulated.ecs.ports={}", json!(ports)),
+                ]);
             }
         }
         args.push(PAUSE.into());
@@ -449,6 +465,11 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
             "TaskNetworkLost",
             "Task network namespace container stopped",
         ));
+    }
+    if tasks.native.is_some() && network["publicIp"].is_string() {
+        tasks.inspect(anchor, arn).await?.ok_or_else(|| {
+            Error::new("TaskNetworkSetupFailed", "Missing task network namespace")
+        })?;
     }
     Ok(())
 }

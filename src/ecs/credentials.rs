@@ -365,6 +365,12 @@ pub(super) async fn prepare(
                 }
             })?;
     }
+    if let Some(native) = &tasks.native {
+        native
+            .credentials(&tasks.runtime_endpoint(required(internal, "endpoint")?)?)
+            .await?;
+        return Ok(None);
+    }
     let separate = internal["credentials"]["network"].is_object();
     let network = if separate {
         &internal["credentials"]["network"]
@@ -525,6 +531,9 @@ pub(super) async fn prepare(
 }
 
 pub(super) async fn cleanup(tasks: &Tasks, network: &Value) -> Result<(), Error> {
+    if tasks.native.is_some() {
+        return Ok(());
+    }
     let name = proxy_name(network)?;
     let owner = format!("credentials:{}", required(network, "name")?);
     match tasks.inspect(&name, &owner).await {
@@ -576,6 +585,9 @@ pub(super) async fn cleanup_bridge(
     task: &Value,
     internal: &Value,
 ) -> Result<(), Error> {
+    if tasks.native.is_some() {
+        return Ok(());
+    }
     let network = &internal["credentials"]["network"];
     if !network.is_object() {
         return Ok(());
