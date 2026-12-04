@@ -351,12 +351,21 @@ pub(super) fn extract(code: &[u8], directory: &std::path::Path) -> Result<(), Er
 // Archives are validated on upload. Read their declared size again when combining
 // previously accepted function and layer artifacts, without expanding their bytes.
 pub(super) fn uncompressed_size(code: &[u8]) -> Result<i64, Error> {
-    let zip =
+    let mut zip =
         zip::ZipArchive::new(Cursor::new(code)).map_err(|_| invalid("Invalid deployment ZIP"))?;
-    let size = zip
-        .decompressed_size()
-        .filter(|v| *v <= 250 * 1024 * 1024)
-        .ok_or_else(|| invalid("Uncompressed deployment exceeds 250 MiB"))?;
+    let mut size = 0u64;
+    // Streaming ZIP writers put sizes in data descriptors. ZipArchive's aggregate
+    // helper returns None for those entries; their central-directory sizes are
+    // available individually and were checked against the actual bytes on upload.
+    for index in 0..zip.len() {
+        let file = zip
+            .by_index(index)
+            .map_err(|_| invalid("Invalid deployment ZIP entry"))?;
+        size = size
+            .checked_add(file.size())
+            .filter(|v| *v <= 250 * 1024 * 1024)
+            .ok_or_else(|| invalid("Uncompressed deployment exceeds 250 MiB"))?;
+    }
     Ok(size as i64)
 }
 
