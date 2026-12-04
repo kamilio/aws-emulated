@@ -32,7 +32,7 @@ impl Gate {
 }
 struct Fixture {
     root: PathBuf,
-    store: Store,
+    store: Arc<Store>,
     ctx: Context,
     services: Discovery,
     key: String,
@@ -109,7 +109,7 @@ impl Fixture {
             &"/".parse().unwrap(),
             "http://127.0.0.1:4566",
         );
-        let store = Store::open(&root.join("source.sqlite")).unwrap();
+        let store = Arc::new(Store::open(&root.join("source.sqlite")).unwrap());
         let topic=sns::handle(&store,&ctx,"CreateTopic",&json!({"Name":"events"})).unwrap()["TopicArn"].as_str().unwrap().to_string();
         Self {
             root,
@@ -412,4 +412,167 @@ async fn local_fifo_dead_letters_retry_encryption_without_losing_source() {
     assert_eq!(f.deliver().await, 1);
     assert_eq!(f.count("sns_deliveries"), 0);
     assert_eq!(f.receive(&url).await[0]["Body"], "dead letter payload");
+}
+struct HttpDelivery {
+    subscription: String,
+    inbox: tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
+    worker: tokio::task::JoinHandle<()>,
+    server: tokio::task::JoinHandle<()>,
+}
+impl Drop for HttpDelivery {
+    fn drop(&mut self) {
+        self.worker.abort();
+        self.server.abort();
+    }
+}
+impl HttpDelivery {
+    async fn new(f: &Fixture, target: &str, raw: bool) -> Self {
+        sns::signing::initialize(&f.store).unwrap();
+        let (sender, inbox) = tokio::sync::mpsc::unbounded_channel();
+        let router = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |headers: HeaderMap, body: String| {
+                let sender = sender.clone();
+                async move {
+                    let kind = headers["x-amz-sns-message-type"]
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    let status = if kind == "Notification" {
+                        axum::http::StatusCode::BAD_REQUEST
+                    } else {
+                        axum::http::StatusCode::OK
+                    };
+                    let _ = sender.send((kind, body));
+                    status
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let subscription = f.sns("Subscribe",json!({"TopicArn":f.topic,"Protocol":"http","Endpoint":endpoint,"ReturnSubscriptionArn":"true",
+            "Attributes.entry.1.key":"RedrivePolicy","Attributes.entry.1.value":json!({"deadLetterTargetArn":target}).to_string(),
+            "Attributes.entry.2.key":"RawMessageDelivery","Attributes.entry.2.value":raw.to_string(),
+            "Attributes.entry.3.key":"DeliveryPolicy","Attributes.entry.3.value":"{\"healthyRetryPolicy\":{\"numRetries\":0}}"}))["SubscriptionArn"].as_str().unwrap().to_owned();
+        let worker = tokio::spawn(sns::http::run_discovered(
+            Arc::downgrade(&f.store),
+            f.ctx.endpoint.clone(),
+            sns::http::client().unwrap(),
+            Some(f.services.clone()),
+        ));
+        let mut result = Self {
+            subscription,
+            inbox,
+            worker,
+            server,
+        };
+        let confirmation: Value =
+            serde_json::from_str(&result.message("SubscriptionConfirmation").await).unwrap();
+        f.sns(
+            "ConfirmSubscription",
+            json!({"TopicArn":f.topic,"Token":confirmation["Token"]}),
+        );
+        result
+    }
+    async fn message(&mut self, kind: &str) -> String {
+        loop {
+            let (received, body) = tokio::time::timeout(Duration::from_secs(10), self.inbox.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if received == kind {
+                return body;
+            }
+        }
+    }
+}
+async fn wait_http(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn http_dead_letters_commit_encrypted_queue_and_ack_atomically() {
+    for (table, event, raw) in [
+        ("messages", "INSERT", true),
+        ("sns_http_deliveries", "DELETE", false),
+    ] {
+        let f = Fixture::new().await;
+        let (url, arn) = f.queue("http-dead.fifo").await;
+        let mut http = HttpDelivery::new(&f, &arn, raw).await;
+        f.store.lock().unwrap().execute_batch(&format!("CREATE TRIGGER fail_http BEFORE {event} ON {table} BEGIN SELECT RAISE(FAIL,'dead letter checkpoint failure'); END;")).unwrap();
+        f.publish("HTTP dead letter encrypted through independent KMS 界");
+        let body = http.message("Notification").await;
+        wait_http(|| f.store.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM sns_http_deliveries WHERE terminal=1 AND lease IS NULL)",[],|r|r.get::<_,bool>(0)).unwrap()).await;
+        assert_eq!(f.count("messages"), 0);
+        assert_eq!(f.count("sns_http_deliveries"), 1);
+        f.store
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_http")
+            .unwrap();
+        wait_http(|| f.count("sns_http_deliveries") == 0).await;
+        assert_eq!(f.count("messages"), 1);
+        assert_eq!(f.receive(&url).await[0]["Body"], body);
+        assert!(
+            http.inbox.try_recv().is_err(),
+            "A queue retry resent the webhook"
+        );
+    }
+}
+#[tokio::test]
+async fn http_dead_letters_recheck_redrive_policy_and_queue_replacement_after_kms() {
+    for change in ["redrive", "replace"] {
+        let f = Fixture::new().await;
+        let (url, arn) = f.queue("http-original").await;
+        let (other_url, other_arn) = f.queue("http-other").await;
+        let mut http = HttpDelivery::new(&f, &arn, false).await;
+        f.gate.hold.store(true, Ordering::SeqCst);
+        f.publish("Prepared under previous destination configuration");
+        let body = http.message("Notification").await;
+        f.gate.wait(1).await;
+        if change == "redrive" {
+            f.sns("SetSubscriptionAttributes",json!({"SubscriptionArn":http.subscription,"AttributeName":"RedrivePolicy","AttributeValue":json!({"deadLetterTargetArn":other_arn}).to_string()}));
+        } else {
+            f.sqs("DeleteQueue", json!({"QueueUrl":url})).await;
+            f.queue("http-original").await;
+        }
+        f.gate.release.add_permits(1);
+        f.gate.wait(1).await;
+        assert_eq!(f.count("messages"), 0, "Stale prepared work committed");
+        assert_eq!(f.count("sns_http_deliveries"), 1);
+        f.gate.hold.store(false, Ordering::SeqCst);
+        f.gate.release.add_permits(1);
+        wait_http(|| f.count("sns_http_deliveries") == 0).await;
+        let expected = if change == "redrive" {
+            &other_url
+        } else {
+            &url
+        };
+        assert_eq!(f.receive(expected).await[0]["Body"], body);
+        assert!(http.inbox.try_recv().is_err());
+    }
+}
+#[tokio::test]
+async fn recovered_http_lease_cannot_duplicate_prepared_encrypted_dead_letter() {
+    let f = Fixture::new().await;
+    let (url, arn) = f.queue("http-recovered").await;
+    let mut http = HttpDelivery::new(&f, &arn, true).await;
+    f.gate.hold.store(true, Ordering::SeqCst);
+    f.publish("One notification after lease recovery");
+    let body = http.message("Notification").await;
+    f.gate.wait(1).await;
+    sns::http::recover(&f.store).unwrap();
+    f.gate.wait(1).await;
+    f.gate.hold.store(false, Ordering::SeqCst);
+    f.gate.release.add_permits(2);
+    wait_http(|| f.count("sns_http_deliveries") == 0).await;
+    assert_eq!(f.count("messages"), 1);
+    assert_eq!(f.receive(&url).await[0]["Body"], body);
+    assert!(http.inbox.try_recv().is_err());
 }

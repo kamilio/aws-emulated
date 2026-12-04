@@ -1258,10 +1258,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "sns")]
     let notification_http_worker = {
         sns::http::recover(&app.store)?;
-        tokio::spawn(sns::http::run(
+        tokio::spawn(sns::http::run_discovered(
             Arc::downgrade(&app.store),
             app.endpoint.clone(),
             sns::http::client()?,
+            app.services.clone(),
         ))
     };
     #[cfg(feature = "lambda")]

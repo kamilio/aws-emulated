@@ -178,7 +178,7 @@ async fn send(client: &reqwest::Client, job: &Job) -> Result<(), (bool, String)>
     }
 }
 
-fn finish(store: &Store, job: Job, result: Result<(), (bool, String)>) -> Result<(), Error> {
+fn finish(store: &Store, job: &Job, result: Result<(), (bool, String)>) -> Result<Option<(String, Value)>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let owned: bool = tx.query_row(
@@ -187,8 +187,9 @@ fn finish(store: &Store, job: Job, result: Result<(), (bool, String)>) -> Result
         |row| row.get(0),
     )?;
     if !owned {
-        return Ok(());
+        return Ok(None);
     }
+    let mut dead_letter = None;
     match result {
         Ok(()) => {
             tx.execute("DELETE FROM sns_http_deliveries WHERE id=?1", [job.id])?;
@@ -209,38 +210,19 @@ fn finish(store: &Store, job: Job, result: Result<(), (bool, String)>) -> Result
                     .transpose()?
                     .and_then(|v| v["deadLetterTargetArn"].as_str().map(str::to_owned));
                 if let Some(target) = target.filter(|_| job.input["HttpType"] == "Notification") {
-                    let delivered = {
-                        #[cfg(feature = "sqs")]
-                        {
-                            let mut input = json!({"MessageBody":job.input["MessageBody"]});
-                            if target.ends_with(".fifo") {
-                                input["MessageGroupId"] = json!(format!("sns-http-{}", job.id));
-                                input["MessageDeduplicationId"] =
-                                    json!(format!("sns-http-{}", job.id));
-                            }
-                            tx.execute_batch("SAVEPOINT sns_http_deadletter")?;
-                            match crate::sqs::send_to_arn(&tx, &target, &input) {
-                                Ok(_) => {
-                                    tx.execute_batch("RELEASE sns_http_deadletter")?;
-                                    true
-                                }
-                                Err(_) => {
-                                    tx.execute_batch("ROLLBACK TO sns_http_deadletter; RELEASE sns_http_deadletter")?;
-                                    false
-                                }
-                            }
-                        }
-                        #[cfg(not(feature = "sqs"))]
-                        {
-                            let _ = target;
-                            false
-                        }
-                    };
-                    if delivered {
-                        tx.execute("DELETE FROM sns_http_deliveries WHERE id=?1", [job.id])?;
-                    } else {
-                        tx.execute("UPDATE sns_http_deliveries SET terminal=1,lease=NULL,available=?2,last_error=?3 WHERE id=?1",params![job.id,now()+1000,message])?;
+                    let mut input = json!({"MessageBody":job.input["MessageBody"]});
+                    if target.ends_with(".fifo") {
+                        let identity = format!("sns-http-{:x}", Sha256::digest(format!(
+                            "{}\0{}", required(&job.input, "HttpMessageId")?,
+                            required(&job.subscription, "SubscriptionArn")?
+                        )));
+                        input["MessageGroupId"] = json!(identity);
+                        input["MessageDeduplicationId"] = json!(identity);
                     }
+                    // Persist exhaustion before any queue/KMS I/O. Recovery must
+                    // retry the dead letter, never the failed webhook.
+                    tx.execute("UPDATE sns_http_deliveries SET terminal=1,last_error=?3 WHERE id=?1 AND lease=?2",params![job.id,job.lease,message])?;
+                    dead_letter = Some((target, input));
                 } else {
                     tx.execute("DELETE FROM sns_http_deliveries WHERE id=?1", [job.id])?;
                 }
@@ -248,11 +230,80 @@ fn finish(store: &Store, job: Job, result: Result<(), (bool, String)>) -> Result
         }
     }
     tx.commit()?;
-    Ok(())
+    Ok(dead_letter)
 }
 
-/// Run up to sixteen HTTP deliveries concurrently, without holding the state lock over I/O.
+// A subscription change or expired lease cannot commit stale prepared work.
+fn current(db: &Connection, job: &Job) -> Result<bool, Error> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sns_http_deliveries d JOIN sns_subscriptions s ON s.arn=d.subscription WHERE d.id=?1 AND d.lease=?2 AND s.document=?3)",
+        params![job.id, job.lease, job.subscription.to_string()], |r| r.get(0),
+    )?)
+}
+
+async fn deliver_dead_letter(
+    store: &Store, job: &Job, target: &str, input: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<bool, Error> {
+    if !current(&*store.lock()?, job)? { return Ok(false); }
+    #[cfg(feature = "discovery")]
+    if let Some(services) = services {
+        let local: bool = store.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='queues')",
+            [], |r| r.get(0),
+        )?;
+        if !local {
+            services.send_queue(target, input).await?;
+            let db = store.lock()?;
+            if !current(&db, job)? { return Ok(false); }
+            db.execute("DELETE FROM sns_http_deliveries WHERE id=?1 AND lease=?2", params![job.id, job.lease])?;
+            return Ok(true);
+        }
+        // Retained local catalogs remain authoritative even if SQS is omitted.
+        #[cfg(feature = "sqs")]
+        {
+            let prepared = crate::sqs::prepare_delivery(store, target, input, services).await?;
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            if !current(&tx, job)? { return Ok(false); }
+            prepared.send(&tx, target, input)?;
+            tx.execute("DELETE FROM sns_http_deliveries WHERE id=?1", [job.id])?;
+            tx.commit()?;
+            return Ok(true);
+        }
+    }
+    #[cfg(feature = "sqs")]
+    {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        if !current(&tx, job)? { return Ok(false); }
+        crate::sqs::send_to_arn(&tx, target, input)?;
+        tx.execute("DELETE FROM sns_http_deliveries WHERE id=?1", [job.id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+    #[cfg(not(feature = "sqs"))]
+    {
+        let _ = (target, input);
+        Err(Error::new("ServiceDisabled", "HTTP dead letters require local SQS or an independent queue without a retained local catalog"))
+    }
+}
+
+/// Run HTTP deliveries with local dead-letter queues.
 pub async fn run(store: Weak<Store>, endpoint: String, client: reqwest::Client) {
+    run_inner(store, endpoint, client, #[cfg(feature = "discovery")] None).await;
+}
+
+/// Run HTTP deliveries with local or independently discovered SQS/KMS owners.
+#[cfg(feature = "discovery")]
+pub async fn run_discovered(store: Weak<Store>, endpoint: String, client: reqwest::Client, services: Option<crate::discovery::Discovery>) {
+    run_inner(store, endpoint, client, services).await;
+}
+
+// Run up to sixteen deliveries concurrently, without holding the state lock over I/O.
+async fn run_inner(store: Weak<Store>, endpoint: String, client: reqwest::Client,
+    #[cfg(feature = "discovery")] services: Option<crate::discovery::Discovery>,
+) {
     let mut interval = tokio::time::interval(Duration::from_millis(100));
     let mut pending = FuturesUnordered::new();
     loop {
@@ -263,9 +314,24 @@ pub async fn run(store: Weak<Store>, endpoint: String, client: reqwest::Client) 
                 match claim(&store,&endpoint,16-pending.len()) {
                     Ok(jobs)=>for job in jobs {
                         let store=Arc::clone(&store); let client=client.clone();
+                        #[cfg(feature = "discovery")]
+                        let services = services.clone();
                         pending.push(async move {
                             let result=if job.terminal {Err((false,"HTTP delivery exhausted; awaiting dead letter queue".into()))} else {send(&client,&job).await};
-                            finish(&store,job,result)
+                            if let Some((target, input)) = finish(&store, &job, result)? {
+                                let delivered = deliver_dead_letter(&store, &job, &target, &input,
+                                    #[cfg(feature = "discovery")] services.as_ref(),
+                                ).await;
+                                if !matches!(delivered, Ok(true)) {
+                                    let message = match delivered {
+                                        Err(error) => error.to_string(),
+                                        _ => "Subscription changed while preparing dead letter".into(),
+                                    };
+                                    store.lock()?.execute("UPDATE sns_http_deliveries SET lease=NULL,available=?3,last_error=?4 WHERE id=?1 AND lease=?2",
+                                        params![job.id, job.lease, now()+1000, message])?;
+                                }
+                            }
+                            Ok::<(), Error>(())
                         });
                     },
                     Err(error)=>tracing::warn!(%error,"Cannot claim SNS HTTP deliveries"),

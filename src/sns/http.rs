@@ -4,6 +4,8 @@ mod worker;
 use super::*;
 pub(super) use policy::{effective, subscription_policy, topic_policy};
 pub use worker::{client, recover, run};
+#[cfg(feature = "discovery")]
+pub use worker::run_discovered;
 
 pub(super) fn is_http(subscription: &Value) -> bool {
     matches!(subscription["Protocol"].as_str(), Some("http" | "https"))
