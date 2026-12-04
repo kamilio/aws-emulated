@@ -140,7 +140,7 @@ def test_node_runtime_receives_sdk_service_names_and_reachable_callback_host(ser
     _,s3_endpoint,_=services('s3');client(s3_endpoint,'s3').create_bucket(Bucket='node-discovery')
     _,endpoint,_=services('lambda','--docker','/does-not-exist','--lambda-runtime-host','127.0.0.1');api=client(endpoint,'lambda')
     # The discovery origin is translated to the workload's configured callback host.
-    publish(tmp_path,services.endpoints | {name:s3_endpoint.replace('127.0.0.1','127.0.0.2') for name in ['s3','secretsmanager','logs','dynamodb','ses','states']})
+    publish(tmp_path,services.endpoints | {name:s3_endpoint.replace('127.0.0.1','127.0.0.2') for name in ['s3','secretsmanager','logs','dynamodb','ses','states','servicequotas']})
     source='''exports.handler = async () => {
  const response = await fetch(process.env.AWS_ENDPOINT_URL_S3+'/node-discovery');
  return {status:response.status, body:await response.text(), endpoints:Object.fromEntries(Object.entries(process.env).filter(([key])=>key.startsWith('AWS_ENDPOINT_URL')))};
@@ -148,5 +148,5 @@ def test_node_runtime_receives_sdk_service_names_and_reachable_callback_host(ser
     native_create(api,'node-discovery',source,runtime='nodejs22.x',path='app.js')
     result=success(api,'node-discovery')
     assert result['status']==200 and 'ListBucketResult' in result['body']
-    for service in ['S3','SECRETS_MANAGER','CLOUDWATCH_LOGS','DYNAMODB','DYNAMODB_STREAMS','SES','SESV2','SFN']:
+    for service in ['S3','SECRETS_MANAGER','CLOUDWATCH_LOGS','DYNAMODB','DYNAMODB_STREAMS','SES','SESV2','SFN','SERVICE_QUOTAS']:
         assert result['endpoints']['AWS_ENDPOINT_URL_'+service]==s3_endpoint

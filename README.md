@@ -35,7 +35,7 @@ AWS Emulated gives those interactions a persistent local environment. Restart it
 | Application compute | EC2, Lambda, ECS, EKS, ECR, Auto Scaling |
 | APIs and event flows | CloudFront, API Gateway, EventBridge, Pipes, Scheduler, Step Functions |
 | Networking and discovery | VPC resources, load balancers, Route 53 & Resolver, Cloud Map, ACM |
-| Identity and operations | IAM, STS, Cognito, KMS, Secrets Manager, SSM, AppConfig, CloudWatch Metrics & Logs, CloudTrail, X-Ray, SES |
+| Identity and operations | IAM, STS, Cognito, KMS, Secrets Manager, SSM, AppConfig, Service Quotas, CloudWatch Metrics & Logs, CloudTrail, X-Ray, SES |
 
 Each service has its own supported APIs and runtime requirements. **[See current coverage →](docs/reference.md#implemented-coverage)**
 
