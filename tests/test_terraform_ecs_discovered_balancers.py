@@ -11,36 +11,53 @@ import requests
 from test_discovered_logs import services, until, events
 from test_ecs_discovered_credentials import independent
 from test_ecs_runtime import empty
+from test_ecs_native import native
+from test_service_discovery import publish
 from test_ecs_services import settled
 from test_scheduler import records
 from test_sns import client
 
-pytestmark=pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS')!='1' or not os.environ.get('AWS_MOCK_TEST_ECS_HOST'),reason='Requires native ECS test runtime and reachable host address')
-
-
+@pytest.mark.parametrize('native_mode',[False,True],ids=['docker','native'])
 @pytest.mark.parametrize('version',['5.100.0','6.74.0'])
 @pytest.mark.parametrize('network',[False,True])
-def test_independent_gateway_balancer_service_lifecycle(independent,services,tmp_path,monkeypatch,version,network):
-    s=independent;peers={name:services(name) for name in ['ec2','elasticloadbalancing','apigatewayv2']}
+def test_independent_gateway_balancer_service_lifecycle(request,services,tmp_path,monkeypatch,version,network,native_mode):
+    flag = 'AWS_MOCK_TEST_ECS_NATIVE' if native_mode else 'AWS_MOCK_TEST_ECS'
+    if os.environ.get(flag) != '1': pytest.skip('Requires the selected ECS runtime')
+    if native_mode:
+        process,endpoint,logs_endpoint,root,start = request.getfixturevalue('native')
+        api,logs,database = client(endpoint,'ecs'),client(logs_endpoint,'logs'),root.with_suffix('')
+        services('sts')
+    else:
+        if not os.environ.get('AWS_MOCK_TEST_ECS_HOST'): pytest.skip('Requires a Docker-reachable host address')
+        s=request.getfixturevalue('independent')
+        endpoint,api,logs,database = s.endpoint,s.api,s.logs,s.database
+    peers={name:services(name) for name in ['ec2','elasticloadbalancing','apigatewayv2']}
+    services.endpoints['ecs']=endpoint;publish(tmp_path,services.endpoints)
     ec2=client(peers['ec2'][1],'ec2');elb=client(peers['elasticloadbalancing'][1],'elbv2');gateway=client(peers['apigatewayv2'][1],'apigatewayv2')
     temporary=tmp_path.parent/'terraform-tmp';temporary.mkdir(exist_ok=True);monkeypatch.setenv('TMPDIR',str(temporary))
     work=tmp_path/'terraform';work.mkdir()
-    (work/'main.tf').write_text(Path('tests/terraform/ecs-balancer/main.tf').read_text().replace('= 6.70.0','= '+version))
+    configuration=Path('tests/terraform/ecs-balancer/main.tf').read_text().replace('= 6.70.0','= '+version)
+    if native_mode: configuration=configuration.replace('= "2m"','= "15m"')
+    (work/'main.tf').write_text(configuration)
     shutil.copyfile(f'tests/terraform/provider-compatibility/{version}.lock.hcl',work/'.terraform.lock.hcl')
     terraform=str(Path('.tools/terraform').resolve())
-    variables=['-var=endpoint='+s.endpoint,'-var=service_endpoints='+json.dumps(services.endpoints),'-var=network_balancer='+str(network).lower()]
+    variables=['-var=endpoint='+endpoint,'-var=service_endpoints='+json.dumps(services.endpoints),'-var=network_balancer='+str(network).lower()]
     def run(*args):
-        result=subprocess.run([terraform,args[0],'-input=false','-no-color',*args[1:]],cwd=work,capture_output=True,text=True,timeout=360)
+        result=subprocess.run([terraform,args[0],'-input=false','-no-color',*args[1:]],cwd=work,capture_output=True,text=True,timeout=1000 if native_mode else 360)
         assert result.returncode==0,result.stdout+result.stderr
         return result.stdout
     def outputs():
         return {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
     def tasks():
-        arns=s.api.list_tasks(cluster='local-service',serviceName='app')['taskArns']
-        return s.api.describe_tasks(cluster='local-service',tasks=arns)['tasks'] if arns else []
+        arns=api.list_tasks(cluster='local-service',serviceName='app')['taskArns']
+        return api.describe_tasks(cluster='local-service',tasks=arns)['tasks'] if arns else []
     session=requests.Session();session.trust_env=False
     def verify(count,label):
         current=tasks();assert len(current)==count
+        stopped=api.list_tasks(cluster='local-service',desiredStatus='STOPPED')['taskArns']
+        if stopped:
+            history=api.describe_tasks(cluster='local-service',tasks=stopped)['tasks']
+            assert all(t.get('stoppedReason')!='Task failed load balancer health checks' for t in history),history
         output=outputs()
         for key in ['url','gateway_url']:
             response=session.get(output[key],timeout=20);assert response.status_code==200,response.text
@@ -50,7 +67,7 @@ def test_independent_gateway_balancer_service_lifecycle(independent,services,tmp
         assert {v['Target']['Id'] for v in registered}=={v['containers'][0]['networkInterfaces'][0]['privateIpv4Address'] for v in current}
         return {v['taskArn']:v['containers'][0]['runtimeId'] for v in current}
     run('init','-lockfile=readonly');run('apply','-auto-approve',*variables)
-    settled(s.api,'app',cluster='local-service');before=verify(1,'development');original=outputs()
+    settled(api,'app',cluster='local-service');before=verify(1,'development');original=outputs()
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     lb=elb.describe_load_balancers()['LoadBalancers'][0]['LoadBalancerArn']
     listener=elb.describe_listeners(LoadBalancerArn=lb)['Listeners'][0]['ListenerArn']
@@ -71,17 +88,20 @@ def test_independent_gateway_balancer_service_lifecycle(independent,services,tmp
     assert verify(1,'development')==before and outputs()==original
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
     variables+=['-var=environment=staging','-var=desired_count=2']
-    run('apply','-auto-approve',*variables);settled(s.api,'app',cluster='local-service')
+    run('apply','-auto-approve',*variables);settled(api,'app',cluster='local-service')
     before=verify(2,'staging');assert outputs()['definition_arn']!=original['definition_arn']
-    until(lambda:any('staging' in e['message'] for e in events(s.logs,'/ecs/local-service')))
-    s.restart()
+    until(lambda:any('staging' in e['message'] for e in events(logs,'/ecs/local-service')))
+    if native_mode:
+        process.kill();process.wait(timeout=15);start()
+    else: s.restart()
     for name,(process,_,_) in peers.items():process.kill();process.wait(timeout=10);services(name)
-    settled(s.api,'app',cluster='local-service');assert verify(2,'staging')==before
+    settled(api,'app',cluster='local-service');assert verify(2,'staging')==before
     assert 'No changes' in run('plan','-detailed-exitcode',*variables)
-    assert not records(s.database,"SELECT name FROM sqlite_master WHERE name IN ('elbv2_resources','ec2_resources')")
+    assert not records(database,"SELECT name FROM sqlite_master WHERE name IN ('elbv2_resources','ec2_resources')")
     run('destroy','-auto-approve',*variables)
-    until(lambda:not records(s.database,'SELECT token FROM ecs_balancer_requests') and not records(s.database,'SELECT task FROM ecs_network_requests'))
-    empty(s.owner)
+    until(lambda:not records(database,'SELECT token FROM ecs_balancer_requests') and not records(database,'SELECT task FROM ecs_network_requests'))
+    if native_mode: until(lambda:(root/'stopping').exists(),timeout=180)
+    else: empty(s.owner)
     assert not elb.describe_target_groups()['TargetGroups'] and not elb.describe_load_balancers()['LoadBalancers']
     assert not ec2.describe_network_interfaces()['NetworkInterfaces']
     assert not gateway.get_apis()['Items']

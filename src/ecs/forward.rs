@@ -186,17 +186,32 @@ async fn accept(
     port: u16,
 ) {
     let mut connections = JoinSet::new();
+    // Native helpers share the task's persistent network namespace. Its named
+    // handle lasts until task cleanup, which also aborts this listener. Keeping
+    // that exact handle avoids Podman exec/inspect contention on every probe
+    // without routing by an IP that another VPC can also use.
+    let mut namespace = None;
     loop {
         tokio::select! {
             _ = connections.join_next(), if !connections.is_empty() => {}
             result = listener.accept() => {
                 let Ok((mut stream, _)) = result else { break; };
                 let Some(tasks) = tasks.upgrade() else { break; };
-                let (name, arn) = (name.clone(), arn.clone());
+                if tasks.native.is_some() && namespace.is_none() {
+                    let Ok(Some(helper)) = tasks.inspect(&name, &arn).await else { continue; };
+                    namespace = helper["NetworkSettings"]["SandboxKey"].as_str()
+                        .filter(|value| !value.is_empty()).map(str::to_owned);
+                    if namespace.is_none() { continue; }
+                }
+                let (name, arn, namespace) = (name.clone(), arn.clone(), namespace.clone());
                 connections.spawn(async move {
-                    if !matches!(tasks.inspect(&name, &arn).await, Ok(Some(_))) { return; }
-                    let result = tasks.docker.command(&["exec", "-i", &name, "socat", "-t", "60", "STDIO", &format!("TCP:127.0.0.1:{port},connect-timeout=10")])
-                        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn();
+                    let mut command = if let (Some(native), Some(namespace)) = (&tasks.native, namespace) {
+                        native.forward(&namespace, port)
+                    } else {
+                        if !matches!(tasks.inspect(&name, &arn).await, Ok(Some(_))) { return; }
+                        tasks.docker.command(&["exec", "-i", &name, "socat", "-t", "60", "STDIO", &format!("TCP:127.0.0.1:{port},connect-timeout=10")])
+                    };
+                    let result = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn();
                     let Ok(mut child) = result else { return; };
                     let mut io = tokio::io::join(child.stdout.take().expect("stdout"), child.stdin.take().expect("stdin"));
                     let _ = tokio::io::copy_bidirectional(&mut stream, &mut io).await;

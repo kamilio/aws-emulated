@@ -415,6 +415,14 @@ sync"#);
         );
         Ok(false)
     }
+    pub(super) fn forward(&self, namespace: &str, port: u16) -> Command {
+        let mut command = crate::docker::ssh(&self.root, self.ssh);
+        command.arg(format!(
+            "exec nsenter --net='{}' socat -t 60 STDIO TCP:127.0.0.1:{port},connect-timeout=10",
+            namespace.replace('\'', "'\"'\"'")
+        ));
+        command
+    }
     pub(super) async fn dns_image(&self) -> Result<bool, Error> {
         let mut state = self.state.lock().await;
         if let Some(install) = &mut state.dns_install {
