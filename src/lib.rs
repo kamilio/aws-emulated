@@ -39,11 +39,11 @@ pub mod dns;
     all(feature = "eks", any(feature = "logs", feature = "discovery"))
 ))]
 mod docker;
-#[cfg(any(feature = "iam", feature = "lambda", feature = "logs"))]
+#[cfg(any(feature = "iam", feature = "lambda", feature = "logs", feature = "aps"))]
 mod iam_catalog;
-#[cfg(any(feature = "iam", feature = "lambda", feature = "logs"))]
+#[cfg(any(feature = "iam", feature = "lambda", feature = "logs", feature = "aps"))]
 mod iam_identity;
-#[cfg(any(feature = "iam", feature = "lambda", feature = "logs"))]
+#[cfg(any(feature = "iam", feature = "lambda", feature = "logs", feature = "aps"))]
 mod iam_policy;
 #[cfg(any(feature = "pipes", feature = "sqs", all(feature = "lambda", feature = "discovery")))]
 mod sqs_event;
@@ -65,6 +65,9 @@ pub mod appconfigdata;
 
 #[cfg(feature = "appconfig")]
 pub mod appconfig;
+
+#[cfg(feature = "aps")]
+pub mod aps;
 
 #[cfg(feature = "rum")]
 pub mod rum;

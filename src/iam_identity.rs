@@ -141,7 +141,7 @@ pub(crate) async fn policies_discovered(
     remote(services, caller, id).await
 }
 
-#[cfg(all(any(feature = "lambda", feature = "logs"), feature = "discovery"))]
+#[cfg(all(any(feature = "lambda", feature = "logs", feature = "aps"), feature = "discovery"))]
 pub(crate) async fn remote(
     services: Option<&crate::discovery::Discovery>,
     caller: &Context,
@@ -178,7 +178,7 @@ pub(crate) async fn remote(
     Ok(result)
 }
 
-#[cfg(all(any(feature = "lambda", feature = "logs"), feature = "discovery"))]
+#[cfg(all(any(feature = "lambda", feature = "logs", feature = "aps"), feature = "discovery"))]
 fn denied() -> Error {
     let mut error = Error::new("AccessDeniedException", "Forbidden");
     error.status = axum::http::StatusCode::FORBIDDEN;

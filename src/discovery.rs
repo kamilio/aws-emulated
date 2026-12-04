@@ -107,6 +107,7 @@ impl Discovery {
                 "apigateway" => &["API_GATEWAY"],
                 "apigatewayv2" => &["APIGATEWAYV2"],
                 "ses" => &["SES", "SESV2"],
+                "aps" => &["AMP"],
                 "rum" => &["RUM"],
                 "oam" => &["OAM"],
                 "xray" => &["XRAY"],

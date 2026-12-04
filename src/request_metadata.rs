@@ -57,7 +57,7 @@ pub(crate) fn audit(event: &mut serde_json::Value) {
     });
 }
 
-#[cfg(any(feature = "iam", feature = "logs"))]
+#[cfg(any(feature = "iam", feature = "logs", feature = "aps"))]
 pub(crate) fn policy_context(context: &mut std::collections::BTreeMap<String, serde_json::Value>) {
     let _ = REQUEST.try_with(|metadata| {
         if let Some(peer) = metadata.peer {

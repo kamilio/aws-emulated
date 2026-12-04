@@ -563,7 +563,7 @@ mod tests {
     }
 }
 
-#[cfg(any(feature = "iam", feature = "logs"))]
+#[cfg(any(feature = "iam", feature = "logs", feature = "aps"))]
 pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, Value> {
     use serde_json::json;
     let identity = ctx.identity.as_ref().expect("resolved caller");
