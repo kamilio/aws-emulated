@@ -1,6 +1,7 @@
 //! EventBridge V2 buses, subscribers and delivery, isolated from the original API.
 pub mod wire;
 mod subscribers;
+mod shapes;
 mod filters;
 mod delivery;
 pub mod sources;
@@ -366,14 +367,25 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    shapes::check(action, &crate::rpc_cbor::encode(input.clone(), "", &[])?)?;
+    let empty = json!({});
+    dispatch(store, ctx, action, if input.is_null() { &empty } else { input }, services).await
+}
+async fn dispatch(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    services: Option<&Discovery>,
+) -> Result<Value, Error> {
     if !input.is_object() {
         return Err(invalid("Request must be a structure."));
     }
     if matches!(action,"CreateEventSource"|"DescribeEventSource"|"ListEventSources"|"UpdateEventSource"|"DeleteEventSource") {
-        return sources::handle(store,ctx,action,input,services).await;
+        return sources::dispatch(store,ctx,action,input,services).await;
     }
     if action=="RevokeResource" && input["Arn"].as_str().is_some_and(|v|v.contains(":event-sourcev2/")) {
-        return sources::handle(store,ctx,action,input,services).await;
+        return sources::dispatch(store,ctx,action,input,services).await;
     }
     if action == "RotateWebhookCredentials" { return webhooks::handle(store,ctx,action,input,services).await; }
     if action == "PutEvents" {return delivery::publish(store,ctx,input,services).await;}
@@ -451,11 +463,7 @@ pub async fn handle(
         "ListEventBuses" => list(&tx, ctx, input)?,
         "TagResource" | "UntagResource" | "ListTagsForResource" => {
             let added = if action == "TagResource" {
-                tags(
-                    input
-                        .get("Tags")
-                        .ok_or_else(|| invalid("Tags is required."))?,
-                )?
+                input["Tags"].as_object().unwrap().clone()
             } else {
                 Map::new()
             };
@@ -466,7 +474,6 @@ pub async fn handle(
                     .iter()
                     .map(|v| {
                         v.as_str()
-                            .filter(|v| tag_string(v, 128, false))
                             .map(str::to_owned)
                             .ok_or_else(|| invalid("Invalid tag key."))
                     })

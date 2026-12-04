@@ -161,8 +161,8 @@ pub(super) async fn handle(
                 let tags = input
                     .get("Tags")
                     .filter(|v| !v.is_null())
-                    .map(tags)
-                    .transpose()?
+                    .and_then(Value::as_object)
+                    .cloned()
                     .unwrap_or_default();
                 reserved(tags.keys())?;
                 tag_limit(tags.len())?;

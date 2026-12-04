@@ -11,6 +11,11 @@ pub fn action(uri: &Uri) -> Option<&str> {
     uri.path().strip_prefix("/service/AWSEventsV2/operation/")
 }
 pub fn respond(result: Result<Value, Error>) -> Response {
+    if let Err(error) = &result {
+        if error.code == "SerializationException" {
+            return crate::rpc_cbor::respond_value(error.status, json!({"__type":error.code}), &[]);
+        }
+    }
     let result = result.map_err(|mut e| {
         if e.code == "InternalError" {
             e.code = "InternalException".into();
@@ -64,13 +69,16 @@ pub async fn http(
         let mut ctx = Context::from_request(headers, uri, endpoint);
         ctx.resolve_credentials_discovered(store, services, headers, uri)
             .await?;
-        let input = crate::rpc_cbor::decode(body)?;
+        let raw = crate::rpc_cbor::parse(body)?;
+        let mut input = crate::rpc_cbor::convert(raw.clone(), 0)?;
+        shapes::check(action, &raw)?;
+        if input.is_null() { input = json!({}); }
         if ctx.endpoint.is_empty() && action == "CreateEventSource" && input["Configuration"].get("WebhookEventsConfiguration").is_some() {
             if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()).or_else(||uri.authority().map(|v|v.as_str())) {
                 ctx.endpoint = format!("http://{host}");
             }
         }
-        handle(store, &ctx, action, &input, services).await
+        dispatch(store, &ctx, action, &input, services).await
     }
     .await;
     respond(result)

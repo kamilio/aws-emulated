@@ -1,0 +1,787 @@
+[
+  {
+    "test": "badCompositionListsItsValuesInTheMeasuredOrder",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"HmacAuthConfiguration\":{\"Algorithm\":\"SHA256\",\"Encoding\":\"HEX\",\"SignatureHttpHeader\":\"X-Sig\",\"SignedMessageComposition\":\"X\"}}}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value 'X' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.signedMessageComposition' failed to satisfy constraint: Member must satisfy enum value set: [TIMESTAMP_DOT_BODY, BODY, MESSAGE_ID_DOT_TIMESTAMP_DOT_BODY]"
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26hdUhtYWNBdXRoQ29uZmlndXJhdGlvbqRpQWxnb3JpdGhtZlNIQTI1NmhFbmNvZGluZ2NIRVhzU2lnbmF0dXJlSHR0cEhlYWRlcmVYLVNpZ3gYU2lnbmVkTWVzc2FnZUNvbXBvc2l0aW9uYVg="
+  },
+  {
+    "test": "clientTokenBreakingPatternAndLengthAnswersTheLengthFirst",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"ClientToken\":\"                                                                 \"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value '                                                                 ' at 'clientToken' failed to satisfy constraint: Member must have length less than or equal to 64; Value '                                                                 ' at 'clientToken' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\u0021-\\u007E]+"
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBrQ2xpZW50VG9rZW54QSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg"
+  },
+  {
+    "test": "configurationAsAStringIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":\"x\"}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbmF4"
+  },
+  {
+    "test": "createEmptyNameBreaksLengthThenPattern",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value '' at 'name' failed to satisfy constraint: Member must have length greater than or equal to 1; Value '' at 'name' failed to satisfy constraint: Member must satisfy regular expression pattern: (?!aws\\.)[A-Za-z0-9][\\.\\-_A-Za-z0-9]*"
+    },
+    "cbor": "o2ROYW1lYGtFdmVudEJ1c0FybnhSYXJuOmF3czpldmVudHM6dXMtZWFzdC0xOjEyMzQ1Njc4OTAxMjpldmVudC1idXN2Mi9vcmRlcnMvYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eW1Db25maWd1cmF0aW9uoA=="
+  },
+  {
+    "test": "deleteWithoutAnArnNamesTheMissingMember",
+    "operation": "DeleteEventSource",
+    "request": "{}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value null at 'eventSourceArn' failed to satisfy constraint: Member must not be null"
+    },
+    "cbor": "oA=="
+  },
+  {
+    "test": "describeArnBreakingItsPattern",
+    "operation": "DescribeEventSource",
+    "request": "{\"EventSourceArn\":\"x\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value 'x' at 'eventSourceArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):event-sourcev2\\/(aws\\.service|aws\\.partner|webhook)\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}"
+    },
+    "cbor": "oW5FdmVudFNvdXJjZUFybmF4"
+  },
+  {
+    "test": "describeEmptyEventSourceArnBreaksLengthThenPattern",
+    "operation": "DescribeEventSource",
+    "request": "{\"EventSourceArn\":\"\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value '' at 'eventSourceArn' failed to satisfy constraint: Member must have length greater than or equal to 1; Value '' at 'eventSourceArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):event-sourcev2\\/(aws\\.service|aws\\.partner|webhook)\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}"
+    },
+    "cbor": "oW5FdmVudFNvdXJjZUFybmA="
+  },
+  {
+    "test": "descriptionComesBeforeTags",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\" k\":\" v\"},\"Description\":\"a\\u0001b\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "3 validation errors detected: Value 'a\u0001b' at 'description' failed to satisfy constraint: Member must satisfy regular expression pattern: [^\\u0000-\\u001F\\u007F-\\u009F\\u2028\\u2029]*(?![\\s\\S]).*; Value '{ k= v}' at 'tags' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: \\S([\\s\\S]*\\S)?(?![\\s\\S]).*]; Value '{ k= v}' at 'tags' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 256, Member must have length greater than or equal to 0, Member must satisfy regular expression pattern: (\\S([\\s\\S]*\\S)?)?(?![\\s\\S]).*, Member must not be null]"
+    },
+    "cbor": "pWROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc6FiIGtiIHZrRGVzY3JpcHRpb25jYQFi"
+  },
+  {
+    "test": "elevenViolationsAreCutToTheFirstTen",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"bad name\",\"EventBusArn\":\"x\",\"Description\":\"a\\u0001b\",\"ClientToken\":\"a b\",\"Tags\":{\" k\":\" v\"},\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"r\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}},\"KmsKeyIdentifier\":\"a b\",\"MetadataHttpHeaders\":[\"bad header\"],\"DeduplicationConfiguration\":{\"DeduplicationType\":\"X\"},\"LogConfiguration\":{\"Level\":\"X\",\"IncludePayload\":\"X\"}}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "10 validation errors detected: Value 'X' at 'configuration.webhookEventsConfiguration.deduplicationConfiguration.deduplicationType' failed to satisfy constraint: Member must satisfy enum value set: [CONTENT_BASED]; Value 'a b' at 'configuration.webhookEventsConfiguration.kmsKeyIdentifier' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_\\-/:]*; Value 'r' at 'configuration.webhookEventsConfiguration.roleArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:iam::\\d{12}:role\\/[\\w+=,.@/-]+; Value 'X' at 'configuration.webhookEventsConfiguration.logConfiguration.level' failed to satisfy constraint: Member must satisfy enum value set: [ERROR, INFO, OFF]; Value 'X' at 'configuration.webhookEventsConfiguration.logConfiguration.includePayload' failed to satisfy constraint: Member must satisfy enum value set: [ON_ERROR_ONLY, FULL]; Value '[bad header]' at 'configuration.webhookEventsConfiguration.metadataHttpHeaders' failed to satisfy constraint: Member must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: [!#$%&'*+\\-.^_`|~0-9A-Za-z]+, Member must not be null]; Value 'a b' at 'clientToken' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\u0021-\\u007E]+; Value 'bad name' at 'name' failed to satisfy constraint: Member must satisfy regular expression pattern: (?!aws\\.)[A-Za-z0-9][\\.\\-_A-Za-z0-9]*; Value 'a\u0001b' at 'description' failed to satisfy constraint: Member must satisfy regular expression pattern: [^\\u0000-\\u001F\\u007F-\\u009F\\u2028\\u2029]*(?![\\s\\S]).*; Value 'x' at 'eventBusArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):event-busv2\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}"
+    },
+    "cbor": "pmROYW1laGJhZCBuYW1la0V2ZW50QnVzQXJuYXhrRGVzY3JpcHRpb25jYQFia0NsaWVudFRva2VuY2EgYmRUYWdzoWIga2Igdm1Db25maWd1cmF0aW9uoXgaV2ViaG9va0V2ZW50c0NvbmZpZ3VyYXRpb26mZ1JvbGVBcm5hcnFBdXRoQ29uZmlndXJhdGlvbqF4GkJhc2ljSHR0cEF1dGhDb25maWd1cmF0aW9uoHBLbXNLZXlJZGVudGlmaWVyY2EgYnNNZXRhZGF0YUh0dHBIZWFkZXJzgWpiYWQgaGVhZGVyeBpEZWR1cGxpY2F0aW9uQ29uZmlndXJhdGlvbqFxRGVkdXBsaWNhdGlvblR5cGVhWHBMb2dDb25maWd1cmF0aW9uomVMZXZlbGFYbkluY2x1ZGVQYXlsb2FkYVg="
+  },
+  {
+    "test": "emptyBodyAnswersTheSameAsAnEmptyRequest",
+    "operation": "CreateEventSource",
+    "request": "{}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "3 validation errors detected: Value null at 'configuration' failed to satisfy constraint: Member must not be null; Value null at 'name' failed to satisfy constraint: Member must not be null; Value null at 'eventBusArn' failed to satisfy constraint: Member must not be null"
+    },
+    "cbor": "oA=="
+  },
+  {
+    "test": "emptyHmacNamesItsFourRequiredMembersInWalkOrder",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"HmacAuthConfiguration\":{}}}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "4 validation errors detected: Value null at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.signedMessageComposition' failed to satisfy constraint: Member must not be null; Value null at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.signatureHttpHeader' failed to satisfy constraint: Member must not be null; Value null at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.encoding' failed to satisfy constraint: Member must not be null; Value null at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.algorithm' failed to satisfy constraint: Member must not be null"
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26hdUhtYWNBdXRoQ29uZmlndXJhdGlvbqA="
+  },
+  {
+    "test": "emptyRequestNamesTheThreeRequiredMembersInWalkOrder",
+    "operation": "CreateEventSource",
+    "request": "{}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "3 validation errors detected: Value null at 'configuration' failed to satisfy constraint: Member must not be null; Value null at 'name' failed to satisfy constraint: Member must not be null; Value null at 'eventBusArn' failed to satisfy constraint: Member must not be null"
+    },
+    "cbor": "oA=="
+  },
+  {
+    "test": "emptyWebhookNamesRoleArnThenAuthConfiguration",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value null at 'configuration.webhookEventsConfiguration.roleArn' failed to satisfy constraint: Member must not be null; Value null at 'configuration.webhookEventsConfiguration.authConfiguration' failed to satisfy constraint: Member must not be null"
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uoA=="
+  },
+  {
+    "test": "everythingBrokenAnswersTheFirstTenOfTheWalk",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"bad name\",\"EventBusArn\":\"x\",\"Description\":\"a\\u0001b\",\"ClientToken\":\"a b\",\"Tags\":{\" k\":\" v\"},\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"r\",\"KmsKeyIdentifier\":\"a b\",\"MetadataHttpHeaders\":[\"bad header\"],\"DeduplicationConfiguration\":{\"DeduplicationType\":\"X\"},\"LogConfiguration\":{\"Level\":\"X\",\"IncludePayload\":\"X\"},\"AuthConfiguration\":{\"HmacAuthConfiguration\":{\"Algorithm\":\"X\",\"Encoding\":\"X\",\"SignatureHttpHeader\":\"bad header\",\"SignaturePrefix\":\"\",\"Delimiter\":\"\",\"TimestampHttpHeader\":\"bad header\",\"TimestampPrefix\":\"\",\"TimestampToleranceInSeconds\":0,\"MessageIdHttpHeader\":\"bad header\",\"SignedMessageComposition\":\"X\",\"SecretValue\":\"abc\",\"SecretEncoding\":\"X\"}}}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "10 validation errors detected: Value 'X' at 'configuration.webhookEventsConfiguration.deduplicationConfiguration.deduplicationType' failed to satisfy constraint: Member must satisfy enum value set: [CONTENT_BASED]; Value 'a b' at 'configuration.webhookEventsConfiguration.kmsKeyIdentifier' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_\\-/:]*; Value 'r' at 'configuration.webhookEventsConfiguration.roleArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:iam::\\d{12}:role\\/[\\w+=,.@/-]+; Value 'X' at 'configuration.webhookEventsConfiguration.logConfiguration.level' failed to satisfy constraint: Member must satisfy enum value set: [ERROR, INFO, OFF]; Value 'X' at 'configuration.webhookEventsConfiguration.logConfiguration.includePayload' failed to satisfy constraint: Member must satisfy enum value set: [ON_ERROR_ONLY, FULL]; Value '[bad header]' at 'configuration.webhookEventsConfiguration.metadataHttpHeaders' failed to satisfy constraint: Member must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: [!#$%&'*+\\-.^_`|~0-9A-Za-z]+, Member must not be null]; Value 'X' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.secretEncoding' failed to satisfy constraint: Member must satisfy enum value set: [RAW, BASE64]; Value '' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.timestampPrefix' failed to satisfy constraint: Member must have length greater than or equal to 1; Value '' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.timestampPrefix' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\u0020-\\u007E]+; Value 'bad header' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.messageIdHttpHeader' failed to satisfy constraint: Member must satisfy regular expression pattern: [!#$%&'*+\\-.^_`|~0-9A-Za-z]+"
+    },
+    "cbor": "pmROYW1laGJhZCBuYW1la0V2ZW50QnVzQXJuYXhrRGVzY3JpcHRpb25jYQFia0NsaWVudFRva2VuY2EgYmRUYWdzoWIga2Igdm1Db25maWd1cmF0aW9uoXgaV2ViaG9va0V2ZW50c0NvbmZpZ3VyYXRpb26mZ1JvbGVBcm5hcnBLbXNLZXlJZGVudGlmaWVyY2EgYnNNZXRhZGF0YUh0dHBIZWFkZXJzgWpiYWQgaGVhZGVyeBpEZWR1cGxpY2F0aW9uQ29uZmlndXJhdGlvbqFxRGVkdXBsaWNhdGlvblR5cGVhWHBMb2dDb25maWd1cmF0aW9uomVMZXZlbGFYbkluY2x1ZGVQYXlsb2FkYVhxQXV0aENvbmZpZ3VyYXRpb26hdUhtYWNBdXRoQ29uZmlndXJhdGlvbqxpQWxnb3JpdGhtYVhoRW5jb2RpbmdhWHNTaWduYXR1cmVIdHRwSGVhZGVyamJhZCBoZWFkZXJvU2lnbmF0dXJlUHJlZml4YGlEZWxpbWl0ZXJgc1RpbWVzdGFtcEh0dHBIZWFkZXJqYmFkIGhlYWRlcm9UaW1lc3RhbXBQcmVmaXhgeBtUaW1lc3RhbXBUb2xlcmFuY2VJblNlY29uZHMAc01lc3NhZ2VJZEh0dHBIZWFkZXJqYmFkIGhlYWRlcngYU2lnbmVkTWVzc2FnZUNvbXBvc2l0aW9uYVhrU2VjcmV0VmFsdWVjYWJjblNlY3JldEVuY29kaW5nYVg="
+  },
+  {
+    "test": "hmacEnumsListTheirValuesInTheMeasuredOrder",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"HmacAuthConfiguration\":{\"Algorithm\":\"X\",\"Encoding\":\"X\",\"SignatureHttpHeader\":\"X-Sig\",\"SignedMessageComposition\":\"X\",\"SecretEncoding\":\"X\"}}}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "4 validation errors detected: Value 'X' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.secretEncoding' failed to satisfy constraint: Member must satisfy enum value set: [RAW, BASE64]; Value 'X' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.signedMessageComposition' failed to satisfy constraint: Member must satisfy enum value set: [TIMESTAMP_DOT_BODY, BODY, MESSAGE_ID_DOT_TIMESTAMP_DOT_BODY]; Value 'X' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.encoding' failed to satisfy constraint: Member must satisfy enum value set: [BASE64, HEX]; Value 'X' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.algorithm' failed to satisfy constraint: Member must satisfy enum value set: [SHA1, SHA256]"
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26hdUhtYWNBdXRoQ29uZmlndXJhdGlvbqVpQWxnb3JpdGhtYVhoRW5jb2RpbmdhWHNTaWduYXR1cmVIdHRwSGVhZGVyZVgtU2lneBhTaWduZWRNZXNzYWdlQ29tcG9zaXRpb25hWG5TZWNyZXRFbmNvZGluZ2FY"
+  },
+  {
+    "test": "hmacMembersBrokenInTheFirstHalfAreWalkedInHashOrder",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"HmacAuthConfiguration\":{\"Algorithm\":\"SHA256\",\"Encoding\":\"HEX\",\"SignatureHttpHeader\":\"X-Sig\",\"SignedMessageComposition\":\"BODY\",\"SignaturePrefix\":\"é\",\"Delimiter\":\"é\",\"TimestampHttpHeader\":\"bad header\",\"TimestampPrefix\":\"é\",\"TimestampToleranceInSeconds\":0,\"MessageIdHttpHeader\":\"bad header\",\"SecretValue\":\"abc\"}}}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "7 validation errors detected: Value 'é' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.timestampPrefix' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\u0020-\\u007E]+; Value 'bad header' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.messageIdHttpHeader' failed to satisfy constraint: Member must satisfy regular expression pattern: [!#$%&'*+\\-.^_`|~0-9A-Za-z]+; Value at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.secretValue' failed to satisfy constraint: Member must have length greater than or equal to 6; Value 'é' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.signaturePrefix' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\u0020-\\u007E]+; Value 'é' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.delimiter' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\u0020-\\u007E]+; Value '0' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.timestampToleranceInSeconds' failed to satisfy constraint: Member must have value greater than or equal to 1; Value 'bad header' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.timestampHttpHeader' failed to satisfy constraint: Member must satisfy regular expression pattern: [!#$%&'*+\\-.^_`|~0-9A-Za-z]+"
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26hdUhtYWNBdXRoQ29uZmlndXJhdGlvbqtpQWxnb3JpdGhtZlNIQTI1NmhFbmNvZGluZ2NIRVhzU2lnbmF0dXJlSHR0cEhlYWRlcmVYLVNpZ3gYU2lnbmVkTWVzc2FnZUNvbXBvc2l0aW9uZEJPRFlvU2lnbmF0dXJlUHJlZml4YsOpaURlbGltaXRlcmLDqXNUaW1lc3RhbXBIdHRwSGVhZGVyamJhZCBoZWFkZXJvVGltZXN0YW1wUHJlZml4YsOpeBtUaW1lc3RhbXBUb2xlcmFuY2VJblNlY29uZHMAc01lc3NhZ2VJZEh0dHBIZWFkZXJqYmFkIGhlYWRlcmtTZWNyZXRWYWx1ZWNhYmM="
+  },
+  {
+    "test": "hmacMembersBrokenInTheSecondHalfAreWalkedInHashOrder",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"HmacAuthConfiguration\":{\"Algorithm\":\"X\",\"Encoding\":\"X\",\"SignatureHttpHeader\":\"bad header\",\"SignedMessageComposition\":\"X\",\"SecretEncoding\":\"X\",\"SecretValue\":\"abc\",\"TimestampToleranceInSeconds\":901}}}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "7 validation errors detected: Value 'X' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.secretEncoding' failed to satisfy constraint: Member must satisfy enum value set: [RAW, BASE64]; Value at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.secretValue' failed to satisfy constraint: Member must have length greater than or equal to 6; Value 'X' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.signedMessageComposition' failed to satisfy constraint: Member must satisfy enum value set: [TIMESTAMP_DOT_BODY, BODY, MESSAGE_ID_DOT_TIMESTAMP_DOT_BODY]; Value '901' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.timestampToleranceInSeconds' failed to satisfy constraint: Member must have value less than or equal to 900; Value 'bad header' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.signatureHttpHeader' failed to satisfy constraint: Member must satisfy regular expression pattern: [!#$%&'*+\\-.^_`|~0-9A-Za-z]+; Value 'X' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.encoding' failed to satisfy constraint: Member must satisfy enum value set: [BASE64, HEX]; Value 'X' at 'configuration.webhookEventsConfiguration.authConfiguration.hmacAuthConfiguration.algorithm' failed to satisfy constraint: Member must satisfy enum value set: [SHA1, SHA256]"
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26hdUhtYWNBdXRoQ29uZmlndXJhdGlvbqdpQWxnb3JpdGhtYVhoRW5jb2RpbmdhWHNTaWduYXR1cmVIdHRwSGVhZGVyamJhZCBoZWFkZXJ4GFNpZ25lZE1lc3NhZ2VDb21wb3NpdGlvbmFYblNlY3JldEVuY29kaW5nYVhrU2VjcmV0VmFsdWVjYWJjeBtUaW1lc3RhbXBUb2xlcmFuY2VJblNlY29uZHMZA4U="
+  },
+  {
+    "test": "listEmptyNamePrefixBreaksLengthThenPattern",
+    "operation": "ListEventSources",
+    "request": "{\"NamePrefix\":\"\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value '' at 'namePrefix' failed to satisfy constraint: Member must have length greater than or equal to 1; Value '' at 'namePrefix' failed to satisfy constraint: Member must satisfy regular expression pattern: (?!aws\\.)[A-Za-z0-9][\\.\\-_A-Za-z0-9]*"
+    },
+    "cbor": "oWpOYW1lUHJlZml4YA=="
+  },
+  {
+    "test": "listEmptyNextTokenIsTooShort",
+    "operation": "ListEventSources",
+    "request": "{\"NextToken\":\"\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value '' at 'nextToken' failed to satisfy constraint: Member must have length greater than or equal to 1"
+    },
+    "cbor": "oWlOZXh0VG9rZW5g"
+  },
+  {
+    "test": "listEventBusArnBreakingItsPattern",
+    "operation": "ListEventSources",
+    "request": "{\"EventBusArn\":\"x\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value 'x' at 'eventBusArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):event-busv2\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}"
+    },
+    "cbor": "oWtFdmVudEJ1c0FybmF4"
+  },
+  {
+    "test": "listEverythingBrokenIsWalkedInTheOrderAwsMeasured",
+    "operation": "ListEventSources",
+    "request": "{\"EventBusArn\":\"x\",\"NamePrefix\":\"bad name\",\"MaxResults\":0,\"NextToken\":\"\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "4 validation errors detected: Value '0' at 'maxResults' failed to satisfy constraint: Member must have value greater than or equal to 1; Value '' at 'nextToken' failed to satisfy constraint: Member must have length greater than or equal to 1; Value 'bad name' at 'namePrefix' failed to satisfy constraint: Member must satisfy regular expression pattern: (?!aws\\.)[A-Za-z0-9][\\.\\-_A-Za-z0-9]*; Value 'x' at 'eventBusArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):event-busv2\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}"
+    },
+    "cbor": "pGtFdmVudEJ1c0FybmF4ak5hbWVQcmVmaXhoYmFkIG5hbWVqTWF4UmVzdWx0cwBpTmV4dFRva2VuYA=="
+  },
+  {
+    "test": "listMaxResultsAboveOneHundred",
+    "operation": "ListEventSources",
+    "request": "{\"MaxResults\":101}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value '101' at 'maxResults' failed to satisfy constraint: Member must have value less than or equal to 100"
+    },
+    "cbor": "oWpNYXhSZXN1bHRzGGU="
+  },
+  {
+    "test": "listMaxResultsAsAStringIsASerializationExceptionWithNoMessage",
+    "operation": "ListEventSources",
+    "request": "{\"MaxResults\":\"5\"}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "oWpNYXhSZXN1bHRzYTU="
+  },
+  {
+    "test": "listMaxResultsBelowOne",
+    "operation": "ListEventSources",
+    "request": "{\"MaxResults\":0}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value '0' at 'maxResults' failed to satisfy constraint: Member must have value greater than or equal to 1"
+    },
+    "cbor": "oWpNYXhSZXN1bHRzAA=="
+  },
+  {
+    "test": "listNamePrefixBreakingItsPatternIsOneViolation",
+    "operation": "ListEventSources",
+    "request": "{\"NamePrefix\":\"bad name\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value 'bad name' at 'namePrefix' failed to satisfy constraint: Member must satisfy regular expression pattern: (?!aws\\.)[A-Za-z0-9][\\.\\-_A-Za-z0-9]*"
+    },
+    "cbor": "oWpOYW1lUHJlZml4aGJhZCBuYW1l"
+  },
+  {
+    "test": "metadataHeaderAsANumberIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}},\"MetadataHttpHeaders\":[5]}}}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uo2dSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBzTWV0YWRhdGFIdHRwSGVhZGVyc4EF"
+  },
+  {
+    "test": "metadataHeadersAsAStringIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}},\"MetadataHttpHeaders\":\"x\"}}}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uo2dSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBzTWV0YWRhdGFIdHRwSGVhZGVyc2F4"
+  },
+  {
+    "test": "metadataListBreakingItsSizeAndAMemberAnswersTheSizeFirst",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}},\"MetadataHttpHeaders\":[\"bad header\",\"h0\",\"h1\",\"h2\",\"h3\",\"h4\",\"h5\",\"h6\",\"h7\",\"h8\",\"h9\",\"h10\",\"h11\",\"h12\",\"h13\",\"h14\",\"h15\",\"h16\",\"h17\",\"h18\",\"h19\"]}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value '[bad header, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19]' at 'configuration.webhookEventsConfiguration.metadataHttpHeaders' failed to satisfy constraint: Member must have length less than or equal to 20; Value '[bad header, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19]' at 'configuration.webhookEventsConfiguration.metadataHttpHeaders' failed to satisfy constraint: Member must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: [!#$%&'*+\\-.^_`|~0-9A-Za-z]+, Member must not be null]"
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uo2dSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBzTWV0YWRhdGFIdHRwSGVhZGVyc5VqYmFkIGhlYWRlcmJoMGJoMWJoMmJoM2JoNGJoNWJoNmJoN2JoOGJoOWNoMTBjaDExY2gxMmNoMTNjaDE0Y2gxNWNoMTZjaDE3Y2gxOGNoMTk="
+  },
+  {
+    "test": "nameAsABooleanIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":true,\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}}}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "o2ROYW1l9WtFdmVudEJ1c0FybnhSYXJuOmF3czpldmVudHM6dXMtZWFzdC0xOjEyMzQ1Njc4OTAxMjpldmVudC1idXN2Mi9vcmRlcnMvYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eW1Db25maWd1cmF0aW9uoXgaV2ViaG9va0V2ZW50c0NvbmZpZ3VyYXRpb26iZ1JvbGVBcm54JGFybjphd3M6aWFtOjoxMjM0NTY3ODkwMTI6cm9sZS9wcm9iZXFBdXRoQ29uZmlndXJhdGlvbqF4GkJhc2ljSHR0cEF1dGhDb25maWd1cmF0aW9uoA=="
+  },
+  {
+    "test": "nameAsAListIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":[\"a\"],\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}}}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "o2ROYW1lgWFha0V2ZW50QnVzQXJueFJhcm46YXdzOmV2ZW50czp1cy1lYXN0LTE6MTIzNDU2Nzg5MDEyOmV2ZW50LWJ1c3YyL29yZGVycy9hYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5bUNvbmZpZ3VyYXRpb26heBpXZWJob29rRXZlbnRzQ29uZmlndXJhdGlvbqJnUm9sZUFybngkYXJuOmF3czppYW06OjEyMzQ1Njc4OTAxMjpyb2xlL3Byb2JlcUF1dGhDb25maWd1cmF0aW9uoXgaQmFzaWNIdHRwQXV0aENvbmZpZ3VyYXRpb26g"
+  },
+  {
+    "test": "nameAsANumberIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":5,\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}}}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "o2ROYW1lBWtFdmVudEJ1c0FybnhSYXJuOmF3czpldmVudHM6dXMtZWFzdC0xOjEyMzQ1Njc4OTAxMjpldmVudC1idXN2Mi9vcmRlcnMvYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eW1Db25maWd1cmF0aW9uoXgaV2ViaG9va0V2ZW50c0NvbmZpZ3VyYXRpb26iZ1JvbGVBcm54JGFybjphd3M6aWFtOjoxMjM0NTY3ODkwMTI6cm9sZS9wcm9iZXFBdXRoQ29uZmlndXJhdGlvbqF4GkJhc2ljSHR0cEF1dGhDb25maWd1cmF0aW9uoA=="
+  },
+  {
+    "test": "nameBreakingPatternAndLengthAnswersTheLengthFirst",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value ' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' at 'name' failed to satisfy constraint: Member must have length less than or equal to 256; Value ' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' at 'name' failed to satisfy constraint: Member must satisfy regular expression pattern: (?!aws\\.)[A-Za-z0-9][\\.\\-_A-Za-z0-9]*"
+    },
+    "cbor": "o2ROYW1leQECIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFha0V2ZW50QnVzQXJueFJhcm46YXdzOmV2ZW50czp1cy1lYXN0LTE6MTIzNDU2Nzg5MDEyOmV2ZW50LWJ1c3YyL29yZGVycy9hYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5bUNvbmZpZ3VyYXRpb26heBpXZWJob29rRXZlbnRzQ29uZmlndXJhdGlvbqJnUm9sZUFybngkYXJuOmF3czppYW06OjEyMzQ1Njc4OTAxMjpyb2xlL3Byb2JlcUF1dGhDb25maWd1cmF0aW9uoXgaQmFzaWNIdHRwQXV0aENvbmZpZ3VyYXRpb26g"
+  },
+  {
+    "test": "nullMetadataHeaderIsQuotedAsNull",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}},\"MetadataHttpHeaders\":[\"ok\",null]}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value '[ok, null]' at 'configuration.webhookEventsConfiguration.metadataHttpHeaders' failed to satisfy constraint: Member must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: [!#$%&'*+\\-.^_`|~0-9A-Za-z]+, Member must not be null]"
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uo2dSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBzTWV0YWRhdGFIdHRwSGVhZGVyc4Jib2v2"
+  },
+  {
+    "test": "nullNameIsAnAbsentMember",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":null,\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value null at 'name' failed to satisfy constraint: Member must not be null"
+    },
+    "cbor": "o2ROYW1l9mtFdmVudEJ1c0FybnhSYXJuOmF3czpldmVudHM6dXMtZWFzdC0xOjEyMzQ1Njc4OTAxMjpldmVudC1idXN2Mi9vcmRlcnMvYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eW1Db25maWd1cmF0aW9uoXgaV2ViaG9va0V2ZW50c0NvbmZpZ3VyYXRpb26iZ1JvbGVBcm54JGFybjphd3M6aWFtOjoxMjM0NTY3ODkwMTI6cm9sZS9wcm9iZXFBdXRoQ29uZmlndXJhdGlvbqF4GkJhc2ljSHR0cEF1dGhDb25maWd1cmF0aW9uoA=="
+  },
+  {
+    "test": "nullTagValueIsQuotedAsNull",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\"k\":null}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value '{k=null}' at 'tags' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 256, Member must have length greater than or equal to 0, Member must satisfy regular expression pattern: (\\S([\\s\\S]*\\S)?)?(?![\\s\\S]).*, Member must not be null]"
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc6Fha/Y="
+  },
+  {
+    "test": "otherConfigurationVariantsPassTheShapes",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"AwsServiceEventsConfiguration\":{\"AwsService\":\"aws.s3\"}}}",
+    "error": null,
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4HUF3c1NlcnZpY2VFdmVudHNDb25maWd1cmF0aW9uoWpBd3NTZXJ2aWNlZmF3cy5zMw=="
+  },
+  {
+    "test": "revokeResourceABusArnFailsThePattern",
+    "operation": "RevokeResource",
+    "request": "{\"Arn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value 'arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy' at 'arn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):(subscriber|event-sourcev2\\/(aws\\.service|aws\\.partner|webhook))\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}"
+    },
+    "cbor": "oWNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHk="
+  },
+  {
+    "test": "revokeResourceAMissingArnIsRefusedAsNullAndANumberIsASerializationException",
+    "operation": "RevokeResource",
+    "request": "{}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value null at 'arn' failed to satisfy constraint: Member must not be null"
+    },
+    "cbor": "oA=="
+  },
+  {
+    "test": "revokeResourceAMissingArnIsRefusedAsNullAndANumberIsASerializationException",
+    "operation": "RevokeResource",
+    "request": "{\"Arn\":1}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "oWNBcm4B"
+  },
+  {
+    "test": "revokeResourceATooLongArnFailsTheLengthOnly",
+    "operation": "RevokeResource",
+    "request": "{\"Arn\":\"arn:aws:events:us-east-1:123456789012:subscriber/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/abcdefghijklmnopqrstuvwxy\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value 'arn:aws:events:us-east-1:123456789012:subscriber/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/abcdefghijklmnopqrstuvwxy' at 'arn' failed to satisfy constraint: Member must have length less than or equal to 1011; Value 'arn:aws:events:us-east-1:123456789012:subscriber/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/abcdefghijklmnopqrstuvwxy' at 'arn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):(subscriber|event-sourcev2\\/(aws\\.service|aws\\.partner|webhook))\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}"
+    },
+    "cbor": "oWNBcm55BDNhcm46YXdzOmV2ZW50czp1cy1lYXN0LTE6MTIzNDU2Nzg5MDEyOnN1YnNjcmliZXIvYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYS9hYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5"
+  },
+  {
+    "test": "revokeResourceAcceptsSourceAndSubscriberArnsOfEveryPartitionAndType",
+    "operation": "RevokeResource",
+    "request": "{\"Arn\":\"arn:aws:events:us-east-1:123456789012:event-sourcev2/webhook/x/abcdefghijklmnopqrstuvwxy\"}",
+    "error": null,
+    "cbor": "oWNBcm54WGFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtc291cmNldjIvd2ViaG9vay94L2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHk="
+  },
+  {
+    "test": "revokeResourceAcceptsSourceAndSubscriberArnsOfEveryPartitionAndType",
+    "operation": "RevokeResource",
+    "request": "{\"Arn\":\"arn:aws:events:us-east-1:123456789012:event-sourcev2/aws.service/x/abcdefghijklmnopqrstuvwxy\"}",
+    "error": null,
+    "cbor": "oWNBcm54XGFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtc291cmNldjIvYXdzLnNlcnZpY2UveC9hYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5"
+  },
+  {
+    "test": "revokeResourceAcceptsSourceAndSubscriberArnsOfEveryPartitionAndType",
+    "operation": "RevokeResource",
+    "request": "{\"Arn\":\"arn:aws:events:us-east-1:123456789012:event-sourcev2/aws.partner/x/abcdefghijklmnopqrstuvwxy\"}",
+    "error": null,
+    "cbor": "oWNBcm54XGFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtc291cmNldjIvYXdzLnBhcnRuZXIveC9hYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5"
+  },
+  {
+    "test": "revokeResourceAcceptsSourceAndSubscriberArnsOfEveryPartitionAndType",
+    "operation": "RevokeResource",
+    "request": "{\"Arn\":\"arn:aws-us-gov:events:us-gov-west-1:123456789012:subscriber/x/abcdefghijklmnopqrstuvwxy\"}",
+    "error": null,
+    "cbor": "oWNBcm54V2Fybjphd3MtdXMtZ292OmV2ZW50czp1cy1nb3Ytd2VzdC0xOjEyMzQ1Njc4OTAxMjpzdWJzY3JpYmVyL3gvYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eQ=="
+  },
+  {
+    "test": "revokeResourceAnEmptyArnFailsLengthBeforePattern",
+    "operation": "RevokeResource",
+    "request": "{\"Arn\":\"\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value '' at 'arn' failed to satisfy constraint: Member must have length greater than or equal to 1; Value '' at 'arn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):(subscriber|event-sourcev2\\/(aws\\.service|aws\\.partner|webhook))\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}"
+    },
+    "cbor": "oWNBcm5g"
+  },
+  {
+    "test": "rotateWebhookCredentialsAcceptsANullCredentialAndANullMember",
+    "operation": "RotateWebhookCredentials",
+    "request": "{\"EventSourceArn\":\"arn:aws:events:us-east-1:123456789012:event-sourcev2/webhook/x/abcdefghijklmnopqrstuvwxy\",\"Credential\":null}",
+    "error": null,
+    "cbor": "om5FdmVudFNvdXJjZUFybnhYYXJuOmF3czpldmVudHM6dXMtZWFzdC0xOjEyMzQ1Njc4OTAxMjpldmVudC1zb3VyY2V2Mi93ZWJob29rL3gvYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eWpDcmVkZW50aWFs9g=="
+  },
+  {
+    "test": "rotateWebhookCredentialsAcceptsANullCredentialAndANullMember",
+    "operation": "RotateWebhookCredentials",
+    "request": "{\"EventSourceArn\":\"arn:aws:events:us-east-1:123456789012:event-sourcev2/webhook/x/abcdefghijklmnopqrstuvwxy\",\"Credential\":{\"StaticTokenSecretValue\":\"abcdef\",\"HmacSecretValue\":null}}",
+    "error": null,
+    "cbor": "om5FdmVudFNvdXJjZUFybnhYYXJuOmF3czpldmVudHM6dXMtZWFzdC0xOjEyMzQ1Njc4OTAxMjpldmVudC1zb3VyY2V2Mi93ZWJob29rL3gvYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eWpDcmVkZW50aWFsonZTdGF0aWNUb2tlblNlY3JldFZhbHVlZmFiY2RlZm9IbWFjU2VjcmV0VmFsdWX2"
+  },
+  {
+    "test": "rotateWebhookCredentialsAnswersSerializationExceptionForACredentialOfTheWrongType",
+    "operation": "RotateWebhookCredentials",
+    "request": "{\"EventSourceArn\":\"arn:aws:events:us-east-1:123456789012:event-sourcev2/webhook/x/abcdefghijklmnopqrstuvwxy\",\"Credential\":\"secret\"}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "om5FdmVudFNvdXJjZUFybnhYYXJuOmF3czpldmVudHM6dXMtZWFzdC0xOjEyMzQ1Njc4OTAxMjpldmVudC1zb3VyY2V2Mi93ZWJob29rL3gvYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eWpDcmVkZW50aWFsZnNlY3JldA=="
+  },
+  {
+    "test": "rotateWebhookCredentialsMissingArnAndOversizeMembers",
+    "operation": "RotateWebhookCredentials",
+    "request": "{}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value null at 'eventSourceArn' failed to satisfy constraint: Member must not be null"
+    },
+    "cbor": "oA=="
+  },
+  {
+    "test": "rotateWebhookCredentialsMissingArnAndOversizeMembers",
+    "operation": "RotateWebhookCredentials",
+    "request": "{\"EventSourceArn\":\"arn:aws:events:us-east-1:123456789012:event-sourcev2/webhook/x/abcdefghijklmnopqrstuvwxy\",\"Credential\":{\"StaticTokenSecretValue\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value at 'credential.staticTokenSecretValue' failed to satisfy constraint: Member must have length less than or equal to 512"
+    },
+    "cbor": "om5FdmVudFNvdXJjZUFybnhYYXJuOmF3czpldmVudHM6dXMtZWFzdC0xOjEyMzQ1Njc4OTAxMjpldmVudC1zb3VyY2V2Mi93ZWJob29rL3gvYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eWpDcmVkZW50aWFsoXZTdGF0aWNUb2tlblNlY3JldFZhbHVleQIBYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh"
+  },
+  {
+    "test": "rotateWebhookCredentialsMissingArnAndOversizeMembers",
+    "operation": "RotateWebhookCredentials",
+    "request": "{\"EventSourceArn\":\"arn:aws:events:us-east-1:123456789012:event-sourcev2/webhook/x/abcdefghijklmnopqrstuvwxy\",\"ClientToken\":\"ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value 'ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' at 'clientToken' failed to satisfy constraint: Member must have length less than or equal to 64"
+    },
+    "cbor": "om5FdmVudFNvdXJjZUFybnhYYXJuOmF3czpldmVudHM6dXMtZWFzdC0xOjEyMzQ1Njc4OTAxMjpldmVudC1zb3VyY2V2Mi93ZWJob29rL3gvYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eWtDbGllbnRUb2tlbnhBY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2M="
+  },
+  {
+    "test": "rotateWebhookCredentialsPrintsLengthBeforePatternForAnEmptyClientToken",
+    "operation": "RotateWebhookCredentials",
+    "request": "{\"EventSourceArn\":\"bad\",\"ClientToken\":\"\",\"Credential\":{\"StaticTokenSecretValue\":\"bad\",\"BasicHttpPassword\":\"bad\",\"HmacSecretValue\":\"bad\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "6 validation errors detected: Value at 'credential.staticTokenSecretValue' failed to satisfy constraint: Member must have length greater than or equal to 6; Value at 'credential.basicHttpPassword' failed to satisfy constraint: Member must have length greater than or equal to 6; Value at 'credential.hmacSecretValue' failed to satisfy constraint: Member must have length greater than or equal to 6; Value 'bad' at 'eventSourceArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):event-sourcev2\\/webhook\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}; Value '' at 'clientToken' failed to satisfy constraint: Member must have length greater than or equal to 1; Value '' at 'clientToken' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\u0021-\\u007E]+"
+    },
+    "cbor": "o25FdmVudFNvdXJjZUFybmNiYWRrQ2xpZW50VG9rZW5gakNyZWRlbnRpYWyjdlN0YXRpY1Rva2VuU2VjcmV0VmFsdWVjYmFkcUJhc2ljSHR0cFBhc3N3b3JkY2JhZG9IbWFjU2VjcmV0VmFsdWVjYmFk"
+  },
+  {
+    "test": "rotateWebhookCredentialsWalksCredentialThenArnThenClientToken",
+    "operation": "RotateWebhookCredentials",
+    "request": "{\"EventSourceArn\":\"bad\",\"ClientToken\":\"a b\",\"Credential\":{\"StaticTokenSecretValue\":\"bad\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "3 validation errors detected: Value at 'credential.staticTokenSecretValue' failed to satisfy constraint: Member must have length greater than or equal to 6; Value 'bad' at 'eventSourceArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):event-sourcev2\\/webhook\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}; Value 'a b' at 'clientToken' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\u0021-\\u007E]+"
+    },
+    "cbor": "o25FdmVudFNvdXJjZUFybmNiYWRrQ2xpZW50VG9rZW5jYSBiakNyZWRlbnRpYWyhdlN0YXRpY1Rva2VuU2VjcmV0VmFsdWVjYmFk"
+  },
+  {
+    "test": "sixTopLevelMembersBrokenAreWalkedInHashOrder",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"bad name\",\"EventBusArn\":\"x\",\"Description\":\"a\\u0001b\",\"ClientToken\":\"a b\",\"Tags\":{\" k\":\"v\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "6 validation errors detected: Value null at 'configuration' failed to satisfy constraint: Member must not be null; Value 'a b' at 'clientToken' failed to satisfy constraint: Member must satisfy regular expression pattern: [\\u0021-\\u007E]+; Value 'bad name' at 'name' failed to satisfy constraint: Member must satisfy regular expression pattern: (?!aws\\.)[A-Za-z0-9][\\.\\-_A-Za-z0-9]*; Value 'a\u0001b' at 'description' failed to satisfy constraint: Member must satisfy regular expression pattern: [^\\u0000-\\u001F\\u007F-\\u009F\\u2028\\u2029]*(?![\\s\\S]).*; Value 'x' at 'eventBusArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):event-busv2\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}; Value '{ k=v}' at 'tags' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: \\S([\\s\\S]*\\S)?(?![\\s\\S]).*]"
+    },
+    "cbor": "pWROYW1laGJhZCBuYW1la0V2ZW50QnVzQXJuYXhrRGVzY3JpcHRpb25jYQFia0NsaWVudFRva2VuY2EgYmRUYWdzoWIga2F2"
+  },
+  {
+    "test": "staticTokenAndBasicBrokenAreWalkedInThatOrder",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"StaticTokenAuthConfiguration\":{\"TokenHttpHeader\":\"bad header\",\"SecretValue\":\"abc\"},\"BasicHttpAuthConfiguration\":{\"Username\":\"a:b\",\"Password\":\"abc\"}}}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "4 validation errors detected: Value at 'configuration.webhookEventsConfiguration.authConfiguration.staticTokenAuthConfiguration.secretValue' failed to satisfy constraint: Member must have length greater than or equal to 6; Value 'bad header' at 'configuration.webhookEventsConfiguration.authConfiguration.staticTokenAuthConfiguration.tokenHttpHeader' failed to satisfy constraint: Member must satisfy regular expression pattern: [!#$%&'*+\\-.^_`|~0-9A-Za-z]+; Value at 'configuration.webhookEventsConfiguration.authConfiguration.basicHttpAuthConfiguration.password' failed to satisfy constraint: Member must have length greater than or equal to 6; Value 'a:b' at 'configuration.webhookEventsConfiguration.authConfiguration.basicHttpAuthConfiguration.username' failed to satisfy constraint: Member must satisfy regular expression pattern: [^:\\s]+"
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26ieBxTdGF0aWNUb2tlbkF1dGhDb25maWd1cmF0aW9uom9Ub2tlbkh0dHBIZWFkZXJqYmFkIGhlYWRlcmtTZWNyZXRWYWx1ZWNhYmN4GkJhc2ljSHR0cEF1dGhDb25maWd1cmF0aW9uomhVc2VybmFtZWNhOmJoUGFzc3dvcmRjYWJj"
+  },
+  {
+    "test": "tagKeyAndValueBothBrokenAreTwoViolationsKeysFirst",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\" k\":\" v\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value '{ k= v}' at 'tags' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: \\S([\\s\\S]*\\S)?(?![\\s\\S]).*]; Value '{ k= v}' at 'tags' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 256, Member must have length greater than or equal to 0, Member must satisfy regular expression pattern: (\\S([\\s\\S]*\\S)?)?(?![\\s\\S]).*, Member must not be null]"
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc6FiIGtiIHY="
+  },
+  {
+    "test": "tagKeyOverTheLengthLimitIsAKeyViolation",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\":\"v\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value '{kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk=v}' at 'tags' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: \\S([\\s\\S]*\\S)?(?![\\s\\S]).*]"
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc6F4gWtra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2F2"
+  },
+  {
+    "test": "tagKeyWithALeadingSpaceQuotesTheMapInHashMapOrder",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\" lead\":\"v\",\"ok\":\"v2\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value '{ok=v2,  lead=v}' at 'tags' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: \\S([\\s\\S]*\\S)?(?![\\s\\S]).*]"
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc6JlIGxlYWRhdmJva2J2Mg=="
+  },
+  {
+    "test": "tagValueAsANumberIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\"k\":5}}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc6FhawU="
+  },
+  {
+    "test": "tagValueOverTheLengthLimitIsAValueViolation",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\"k\":\"vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value '{k=vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv}' at 'tags' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 256, Member must have length greater than or equal to 0, Member must satisfy regular expression pattern: (\\S([\\s\\S]*\\S)?)?(?![\\s\\S]).*, Member must not be null]"
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc6Fha3kBAXZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2"
+  },
+  {
+    "test": "tagValueWithALeadingSpaceIsAValueViolation",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\"k\":\" lead\",\"ok\":\"v2\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value '{ok=v2, k= lead}' at 'tags' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 256, Member must have length greater than or equal to 0, Member must satisfy regular expression pattern: (\\S([\\s\\S]*\\S)?)?(?![\\s\\S]).*, Member must not be null]"
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc6Jha2UgbGVhZGJva2J2Mg=="
+  },
+  {
+    "test": "tagsAsAListIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":[\"a\"]}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc4FhYQ=="
+  },
+  {
+    "test": "tagsBreakingSizeKeysAndValuesAreThreeViolationsInThatOrder",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\"k0\":\"v\",\"k1\":\"v\",\"k2\":\"v\",\"k3\":\"v\",\"k4\":\"v\",\"k5\":\"v\",\"k6\":\"v\",\"k7\":\"v\",\"k8\":\"v\",\"k9\":\"v\",\"k10\":\"v\",\"k11\":\"v\",\"k12\":\"v\",\"k13\":\"v\",\"k14\":\"v\",\"k15\":\"v\",\"k16\":\"v\",\"k17\":\"v\",\"k18\":\"v\",\"k19\":\"v\",\"k20\":\"v\",\"k21\":\"v\",\"k22\":\"v\",\"k23\":\"v\",\"k24\":\"v\",\"k25\":\"v\",\"k26\":\"v\",\"k27\":\"v\",\"k28\":\"v\",\"k29\":\"v\",\"k30\":\"v\",\"k31\":\"v\",\"k32\":\"v\",\"k33\":\"v\",\"k34\":\"v\",\"k35\":\"v\",\"k36\":\"v\",\"k37\":\"v\",\"k38\":\"v\",\"k39\":\"v\",\"k40\":\"v\",\"k41\":\"v\",\"k42\":\"v\",\"k43\":\"v\",\"k44\":\"v\",\"k45\":\"v\",\"k46\":\"v\",\"k47\":\"v\",\"k48\":\"v\",\"k49\":\"v\",\"k50\":\"v\",\"k51\":\"v\",\"k52\":\"v\",\"k53\":\"v\",\"k54\":\"v\",\"k55\":\"v\",\"k56\":\"v\",\"k57\":\"v\",\"k58\":\"v\",\"k59\":\"v\",\"k60\":\"v\",\"k61\":\"v\",\"k62\":\"v\",\"k63\":\"v\",\"k64\":\"v\",\"k65\":\"v\",\"k66\":\"v\",\"k67\":\"v\",\"k68\":\"v\",\"k69\":\"v\",\"k70\":\"v\",\"k71\":\"v\",\"k72\":\"v\",\"k73\":\"v\",\"k74\":\"v\",\"k75\":\"v\",\"k76\":\"v\",\"k77\":\"v\",\"k78\":\"v\",\"k79\":\"v\",\"k80\":\"v\",\"k81\":\"v\",\"k82\":\"v\",\"k83\":\"v\",\"k84\":\"v\",\"k85\":\"v\",\"k86\":\"v\",\"k87\":\"v\",\"k88\":\"v\",\"k89\":\"v\",\"k90\":\"v\",\"k91\":\"v\",\"k92\":\"v\",\"k93\":\"v\",\"k94\":\"v\",\"k95\":\"v\",\"k96\":\"v\",\"k97\":\"v\",\"k98\":\"v\",\"k99\":\"v\",\"k100\":\"v\",\"k101\":\"v\",\"k102\":\"v\",\"k103\":\"v\",\"k104\":\"v\",\"k105\":\"v\",\"k106\":\"v\",\"k107\":\"v\",\"k108\":\"v\",\"k109\":\"v\",\"k110\":\"v\",\"k111\":\"v\",\"k112\":\"v\",\"k113\":\"v\",\"k114\":\"v\",\"k115\":\"v\",\"k116\":\"v\",\"k117\":\"v\",\"k118\":\"v\",\"k119\":\"v\",\"k120\":\"v\",\"k121\":\"v\",\"k122\":\"v\",\"k123\":\"v\",\"k124\":\"v\",\"k125\":\"v\",\"k126\":\"v\",\"k127\":\"v\",\"k128\":\"v\",\"k129\":\"v\",\"k130\":\"v\",\"k131\":\"v\",\"k132\":\"v\",\"k133\":\"v\",\"k134\":\"v\",\"k135\":\"v\",\"k136\":\"v\",\"k137\":\"v\",\"k138\":\"v\",\"k139\":\"v\",\"k140\":\"v\",\"k141\":\"v\",\"k142\":\"v\",\"k143\":\"v\",\"k144\":\"v\",\"k145\":\"v\",\"k146\":\"v\",\"k147\":\"v\",\"k148\":\"v\",\"k149\":\"v\",\"k150\":\"v\",\"k151\":\"v\",\"k152\":\"v\",\"k153\":\"v\",\"k154\":\"v\",\"k155\":\"v\",\"k156\":\"v\",\"k157\":\"v\",\"k158\":\"v\",\"k159\":\"v\",\"k160\":\"v\",\"k161\":\"v\",\"k162\":\"v\",\"k163\":\"v\",\"k164\":\"v\",\"k165\":\"v\",\"k166\":\"v\",\"k167\":\"v\",\"k168\":\"v\",\"k169\":\"v\",\"k170\":\"v\",\"k171\":\"v\",\"k172\":\"v\",\"k173\":\"v\",\"k174\":\"v\",\"k175\":\"v\",\"k176\":\"v\",\"k177\":\"v\",\"k178\":\"v\",\"k179\":\"v\",\"k180\":\"v\",\"k181\":\"v\",\"k182\":\"v\",\"k183\":\"v\",\"k184\":\"v\",\"k185\":\"v\",\"k186\":\"v\",\"k187\":\"v\",\"k188\":\"v\",\"k189\":\"v\",\"k190\":\"v\",\"k191\":\"v\",\"k192\":\"v\",\"k193\":\"v\",\"k194\":\"v\",\"k195\":\"v\",\"k196\":\"v\",\"k197\":\"v\",\"k198\":\"v\",\" a\":\"v\",\"b\":\" v\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "3 validation errors detected: Value '{k31=v, k30=v, k33=v, k32=v, k35=v, k34=v, k37=v, k36=v, k39=v, k38=v, k141=v, k140=v, k143=v, k142=v, k145=v, k144=v, k147=v, k146=v, k149=v, k148=v, k40=v, k42=v, k41=v, k44=v, k43=v, k46=v, k45=v, k48=v, k47=v, k49=v, k130=v, k132=v, k131=v, k134=v, k133=v, k136=v, k135=v, k138=v, k137=v, k139=v,  a=v, k51=v, k50=v, k53=v, k52=v, k55=v, k54=v, k57=v, k56=v, k59=v, k170=v, k58=v, k161=v, k160=v, k163=v, k162=v, k165=v, k164=v, k167=v, k166=v, k169=v, k168=v, b= v, k60=v, k62=v, k61=v, k64=v, k63=v, k66=v, k65=v, k68=v, k67=v, k69=v, k150=v, k152=v, k151=v, k154=v, k153=v, k156=v, k155=v, k158=v, k157=v, k159=v, k71=v, k70=v, k73=v, k72=v, k75=v, k74=v, k77=v, k76=v, k79=v, k190=v, k78=v, k192=v, k191=v, k183=v, k182=v, k185=v, k184=v, k187=v, k186=v, k189=v, k188=v, k80=v, k82=v, k81=v, k84=v, k83=v, k86=v, k85=v, k88=v, k87=v, k89=v, k181=v, k180=v, k172=v, k171=v, k174=v, k173=v, k176=v, k175=v, k178=v, k177=v, k179=v, k91=v, k90=v, k93=v, k92=v, k95=v, k94=v, k97=v, k96=v, k99=v, k98=v, k194=v, k193=v, k196=v, k195=v, k198=v, k197=v, k0=v, k1=v, k2=v, k3=v, k4=v, k5=v, k6=v, k7=v, k8=v, k9=v, k101=v, k100=v, k103=v, k102=v, k105=v, k104=v, k107=v, k106=v, k109=v, k108=v, k11=v, k10=v, k13=v, k12=v, k15=v, k14=v, k17=v, k16=v, k19=v, k18=v, k121=v, k120=v, k123=v, k122=v, k125=v, k124=v, k127=v, k126=v, k129=v, k128=v, k20=v, k22=v, k21=v, k24=v, k23=v, k26=v, k25=v, k28=v, k27=v, k29=v, k110=v, k112=v, k111=v, k114=v, k113=v, k116=v, k115=v, k118=v, k117=v, k119=v}' at 'tags' failed to satisfy constraint: Member must have length less than or equal to 200; Value '{k31=v, k30=v, k33=v, k32=v, k35=v, k34=v, k37=v, k36=v, k39=v, k38=v, k141=v, k140=v, k143=v, k142=v, k145=v, k144=v, k147=v, k146=v, k149=v, k148=v, k40=v, k42=v, k41=v, k44=v, k43=v, k46=v, k45=v, k48=v, k47=v, k49=v, k130=v, k132=v, k131=v, k134=v, k133=v, k136=v, k135=v, k138=v, k137=v, k139=v,  a=v, k51=v, k50=v, k53=v, k52=v, k55=v, k54=v, k57=v, k56=v, k59=v, k170=v, k58=v, k161=v, k160=v, k163=v, k162=v, k165=v, k164=v, k167=v, k166=v, k169=v, k168=v, b= v, k60=v, k62=v, k61=v, k64=v, k63=v, k66=v, k65=v, k68=v, k67=v, k69=v, k150=v, k152=v, k151=v, k154=v, k153=v, k156=v, k155=v, k158=v, k157=v, k159=v, k71=v, k70=v, k73=v, k72=v, k75=v, k74=v, k77=v, k76=v, k79=v, k190=v, k78=v, k192=v, k191=v, k183=v, k182=v, k185=v, k184=v, k187=v, k186=v, k189=v, k188=v, k80=v, k82=v, k81=v, k84=v, k83=v, k86=v, k85=v, k88=v, k87=v, k89=v, k181=v, k180=v, k172=v, k171=v, k174=v, k173=v, k176=v, k175=v, k178=v, k177=v, k179=v, k91=v, k90=v, k93=v, k92=v, k95=v, k94=v, k97=v, k96=v, k99=v, k98=v, k194=v, k193=v, k196=v, k195=v, k198=v, k197=v, k0=v, k1=v, k2=v, k3=v, k4=v, k5=v, k6=v, k7=v, k8=v, k9=v, k101=v, k100=v, k103=v, k102=v, k105=v, k104=v, k107=v, k106=v, k109=v, k108=v, k11=v, k10=v, k13=v, k12=v, k15=v, k14=v, k17=v, k16=v, k19=v, k18=v, k121=v, k120=v, k123=v, k122=v, k125=v, k124=v, k127=v, k126=v, k129=v, k128=v, k20=v, k22=v, k21=v, k24=v, k23=v, k26=v, k25=v, k28=v, k27=v, k29=v, k110=v, k112=v, k111=v, k114=v, k113=v, k116=v, k115=v, k118=v, k117=v, k119=v}' at 'tags' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: \\S([\\s\\S]*\\S)?(?![\\s\\S]).*]; Value '{k31=v, k30=v, k33=v, k32=v, k35=v, k34=v, k37=v, k36=v, k39=v, k38=v, k141=v, k140=v, k143=v, k142=v, k145=v, k144=v, k147=v, k146=v, k149=v, k148=v, k40=v, k42=v, k41=v, k44=v, k43=v, k46=v, k45=v, k48=v, k47=v, k49=v, k130=v, k132=v, k131=v, k134=v, k133=v, k136=v, k135=v, k138=v, k137=v, k139=v,  a=v, k51=v, k50=v, k53=v, k52=v, k55=v, k54=v, k57=v, k56=v, k59=v, k170=v, k58=v, k161=v, k160=v, k163=v, k162=v, k165=v, k164=v, k167=v, k166=v, k169=v, k168=v, b= v, k60=v, k62=v, k61=v, k64=v, k63=v, k66=v, k65=v, k68=v, k67=v, k69=v, k150=v, k152=v, k151=v, k154=v, k153=v, k156=v, k155=v, k158=v, k157=v, k159=v, k71=v, k70=v, k73=v, k72=v, k75=v, k74=v, k77=v, k76=v, k79=v, k190=v, k78=v, k192=v, k191=v, k183=v, k182=v, k185=v, k184=v, k187=v, k186=v, k189=v, k188=v, k80=v, k82=v, k81=v, k84=v, k83=v, k86=v, k85=v, k88=v, k87=v, k89=v, k181=v, k180=v, k172=v, k171=v, k174=v, k173=v, k176=v, k175=v, k178=v, k177=v, k179=v, k91=v, k90=v, k93=v, k92=v, k95=v, k94=v, k97=v, k96=v, k99=v, k98=v, k194=v, k193=v, k196=v, k195=v, k198=v, k197=v, k0=v, k1=v, k2=v, k3=v, k4=v, k5=v, k6=v, k7=v, k8=v, k9=v, k101=v, k100=v, k103=v, k102=v, k105=v, k104=v, k107=v, k106=v, k109=v, k108=v, k11=v, k10=v, k13=v, k12=v, k15=v, k14=v, k17=v, k16=v, k19=v, k18=v, k121=v, k120=v, k123=v, k122=v, k125=v, k124=v, k127=v, k126=v, k129=v, k128=v, k20=v, k22=v, k21=v, k24=v, k23=v, k26=v, k25=v, k28=v, k27=v, k29=v, k110=v, k112=v, k111=v, k114=v, k113=v, k116=v, k115=v, k118=v, k117=v, k119=v}' at 'tags' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 256, Member must have length greater than or equal to 0, Member must satisfy regular expression pattern: (\\S([\\s\\S]*\\S)?)?(?![\\s\\S]).*, Member must not be null]"
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc7jJYmswYXZiazFhdmJrMmF2YmszYXZiazRhdmJrNWF2Yms2YXZiazdhdmJrOGF2Yms5YXZjazEwYXZjazExYXZjazEyYXZjazEzYXZjazE0YXZjazE1YXZjazE2YXZjazE3YXZjazE4YXZjazE5YXZjazIwYXZjazIxYXZjazIyYXZjazIzYXZjazI0YXZjazI1YXZjazI2YXZjazI3YXZjazI4YXZjazI5YXZjazMwYXZjazMxYXZjazMyYXZjazMzYXZjazM0YXZjazM1YXZjazM2YXZjazM3YXZjazM4YXZjazM5YXZjazQwYXZjazQxYXZjazQyYXZjazQzYXZjazQ0YXZjazQ1YXZjazQ2YXZjazQ3YXZjazQ4YXZjazQ5YXZjazUwYXZjazUxYXZjazUyYXZjazUzYXZjazU0YXZjazU1YXZjazU2YXZjazU3YXZjazU4YXZjazU5YXZjazYwYXZjazYxYXZjazYyYXZjazYzYXZjazY0YXZjazY1YXZjazY2YXZjazY3YXZjazY4YXZjazY5YXZjazcwYXZjazcxYXZjazcyYXZjazczYXZjazc0YXZjazc1YXZjazc2YXZjazc3YXZjazc4YXZjazc5YXZjazgwYXZjazgxYXZjazgyYXZjazgzYXZjazg0YXZjazg1YXZjazg2YXZjazg3YXZjazg4YXZjazg5YXZjazkwYXZjazkxYXZjazkyYXZjazkzYXZjazk0YXZjazk1YXZjazk2YXZjazk3YXZjazk4YXZjazk5YXZkazEwMGF2ZGsxMDFhdmRrMTAyYXZkazEwM2F2ZGsxMDRhdmRrMTA1YXZkazEwNmF2ZGsxMDdhdmRrMTA4YXZkazEwOWF2ZGsxMTBhdmRrMTExYXZkazExMmF2ZGsxMTNhdmRrMTE0YXZkazExNWF2ZGsxMTZhdmRrMTE3YXZkazExOGF2ZGsxMTlhdmRrMTIwYXZkazEyMWF2ZGsxMjJhdmRrMTIzYXZkazEyNGF2ZGsxMjVhdmRrMTI2YXZkazEyN2F2ZGsxMjhhdmRrMTI5YXZkazEzMGF2ZGsxMzFhdmRrMTMyYXZkazEzM2F2ZGsxMzRhdmRrMTM1YXZkazEzNmF2ZGsxMzdhdmRrMTM4YXZkazEzOWF2ZGsxNDBhdmRrMTQxYXZkazE0MmF2ZGsxNDNhdmRrMTQ0YXZkazE0NWF2ZGsxNDZhdmRrMTQ3YXZkazE0OGF2ZGsxNDlhdmRrMTUwYXZkazE1MWF2ZGsxNTJhdmRrMTUzYXZkazE1NGF2ZGsxNTVhdmRrMTU2YXZkazE1N2F2ZGsxNThhdmRrMTU5YXZkazE2MGF2ZGsxNjFhdmRrMTYyYXZkazE2M2F2ZGsxNjRhdmRrMTY1YXZkazE2NmF2ZGsxNjdhdmRrMTY4YXZkazE2OWF2ZGsxNzBhdmRrMTcxYXZkazE3MmF2ZGsxNzNhdmRrMTc0YXZkazE3NWF2ZGsxNzZhdmRrMTc3YXZkazE3OGF2ZGsxNzlhdmRrMTgwYXZkazE4MWF2ZGsxODJhdmRrMTgzYXZkazE4NGF2ZGsxODVhdmRrMTg2YXZkazE4N2F2ZGsxODhhdmRrMTg5YXZkazE5MGF2ZGsxOTFhdmRrMTkyYXZkazE5M2F2ZGsxOTRhdmRrMTk1YXZkazE5NmF2ZGsxOTdhdmRrMTk4YXZiIGFhdmFiYiB2"
+  },
+  {
+    "test": "tagsOfSixEntriesQuoteTheMapInHashMapOrder",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\" zeta\":\"v\",\"alpha\":\" v\",\"Mid\":\"v\",\"b\":\"v\",\"aa\":\"v\",\"BB\":\"v\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value '{aa=v, BB=v, Mid=v, b=v,  zeta=v, alpha= v}' at 'tags' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: \\S([\\s\\S]*\\S)?(?![\\s\\S]).*]; Value '{aa=v, BB=v, Mid=v, b=v,  zeta=v, alpha= v}' at 'tags' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 256, Member must have length greater than or equal to 0, Member must satisfy regular expression pattern: (\\S([\\s\\S]*\\S)?)?(?![\\s\\S]).*, Member must not be null]"
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc6ZlIHpldGFhdmVhbHBoYWIgdmNNaWRhdmFiYXZiYWFhdmJCQmF2"
+  },
+  {
+    "test": "tagsWithALeadingSpaceKeyAndAnOkKey",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\" lead\":\"v\",\"ok\":\"v2\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value '{ok=v2,  lead=v}' at 'tags' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 128, Member must have length greater than or equal to 1, Member must satisfy regular expression pattern: \\S([\\s\\S]*\\S)?(?![\\s\\S]).*]"
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc6JlIGxlYWRhdmJva2J2Mg=="
+  },
+  {
+    "test": "tokenHeaderBreakingPatternAndLengthAnswersTheLengthFirst",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"StaticTokenAuthConfiguration\":{\"TokenHttpHeader\":\"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 \"}}}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "2 validation errors detected: Value '                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 ' at 'configuration.webhookEventsConfiguration.authConfiguration.staticTokenAuthConfiguration.tokenHttpHeader' failed to satisfy constraint: Member must have length less than or equal to 512; Value '                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 ' at 'configuration.webhookEventsConfiguration.authConfiguration.staticTokenAuthConfiguration.tokenHttpHeader' failed to satisfy constraint: Member must satisfy regular expression pattern: [!#$%&'*+\\-.^_`|~0-9A-Za-z]+"
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBxTdGF0aWNUb2tlbkF1dGhDb25maWd1cmF0aW9uoW9Ub2tlbkh0dHBIZWFkZXJ5AgEgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA="
+  },
+  {
+    "test": "toleranceAsAFloatIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"HmacAuthConfiguration\":{\"Algorithm\":\"SHA256\",\"Encoding\":\"HEX\",\"SignatureHttpHeader\":\"X-Sig\",\"SignedMessageComposition\":\"BODY\",\"TimestampToleranceInSeconds\":5.5}}}}}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26hdUhtYWNBdXRoQ29uZmlndXJhdGlvbqVpQWxnb3JpdGhtZlNIQTI1NmhFbmNvZGluZ2NIRVhzU2lnbmF0dXJlSHR0cEhlYWRlcmVYLVNpZ3gYU2lnbmVkTWVzc2FnZUNvbXBvc2l0aW9uZEJPRFl4G1RpbWVzdGFtcFRvbGVyYW5jZUluU2Vjb25kc/tAFgAAAAAAAA=="
+  },
+  {
+    "test": "toleranceAsAStringIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"HmacAuthConfiguration\":{\"Algorithm\":\"SHA256\",\"Encoding\":\"HEX\",\"SignatureHttpHeader\":\"X-Sig\",\"SignedMessageComposition\":\"BODY\",\"TimestampToleranceInSeconds\":\"5\"}}}}}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26hdUhtYWNBdXRoQ29uZmlndXJhdGlvbqVpQWxnb3JpdGhtZlNIQTI1NmhFbmNvZGluZ2NIRVhzU2lnbmF0dXJlSHR0cEhlYWRlcmVYLVNpZ3gYU2lnbmVkTWVzc2FnZUNvbXBvc2l0aW9uZEJPRFl4G1RpbWVzdGFtcFRvbGVyYW5jZUluU2Vjb25kc2E1"
+  },
+  {
+    "test": "toleranceBeyond32BitsIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"HmacAuthConfiguration\":{\"Algorithm\":\"SHA256\",\"Encoding\":\"HEX\",\"SignatureHttpHeader\":\"X-Sig\",\"SignedMessageComposition\":\"BODY\",\"TimestampToleranceInSeconds\":99999999999999999999}}}}}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26hdUhtYWNBdXRoQ29uZmlndXJhdGlvbqVpQWxnb3JpdGhtZlNIQTI1NmhFbmNvZGluZ2NIRVhzU2lnbmF0dXJlSHR0cEhlYWRlcmVYLVNpZ3gYU2lnbmVkTWVzc2FnZUNvbXBvc2l0aW9uZEJPRFl4G1RpbWVzdGFtcFRvbGVyYW5jZUluU2Vjb25kc8JJBWvHXi1jD///"
+  },
+  {
+    "test": "twoHundredAndOneTagsQuoteTheWholeMapInHashMapOrder",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Tags\":{\"k0\":\"v\",\"k1\":\"v\",\"k2\":\"v\",\"k3\":\"v\",\"k4\":\"v\",\"k5\":\"v\",\"k6\":\"v\",\"k7\":\"v\",\"k8\":\"v\",\"k9\":\"v\",\"k10\":\"v\",\"k11\":\"v\",\"k12\":\"v\",\"k13\":\"v\",\"k14\":\"v\",\"k15\":\"v\",\"k16\":\"v\",\"k17\":\"v\",\"k18\":\"v\",\"k19\":\"v\",\"k20\":\"v\",\"k21\":\"v\",\"k22\":\"v\",\"k23\":\"v\",\"k24\":\"v\",\"k25\":\"v\",\"k26\":\"v\",\"k27\":\"v\",\"k28\":\"v\",\"k29\":\"v\",\"k30\":\"v\",\"k31\":\"v\",\"k32\":\"v\",\"k33\":\"v\",\"k34\":\"v\",\"k35\":\"v\",\"k36\":\"v\",\"k37\":\"v\",\"k38\":\"v\",\"k39\":\"v\",\"k40\":\"v\",\"k41\":\"v\",\"k42\":\"v\",\"k43\":\"v\",\"k44\":\"v\",\"k45\":\"v\",\"k46\":\"v\",\"k47\":\"v\",\"k48\":\"v\",\"k49\":\"v\",\"k50\":\"v\",\"k51\":\"v\",\"k52\":\"v\",\"k53\":\"v\",\"k54\":\"v\",\"k55\":\"v\",\"k56\":\"v\",\"k57\":\"v\",\"k58\":\"v\",\"k59\":\"v\",\"k60\":\"v\",\"k61\":\"v\",\"k62\":\"v\",\"k63\":\"v\",\"k64\":\"v\",\"k65\":\"v\",\"k66\":\"v\",\"k67\":\"v\",\"k68\":\"v\",\"k69\":\"v\",\"k70\":\"v\",\"k71\":\"v\",\"k72\":\"v\",\"k73\":\"v\",\"k74\":\"v\",\"k75\":\"v\",\"k76\":\"v\",\"k77\":\"v\",\"k78\":\"v\",\"k79\":\"v\",\"k80\":\"v\",\"k81\":\"v\",\"k82\":\"v\",\"k83\":\"v\",\"k84\":\"v\",\"k85\":\"v\",\"k86\":\"v\",\"k87\":\"v\",\"k88\":\"v\",\"k89\":\"v\",\"k90\":\"v\",\"k91\":\"v\",\"k92\":\"v\",\"k93\":\"v\",\"k94\":\"v\",\"k95\":\"v\",\"k96\":\"v\",\"k97\":\"v\",\"k98\":\"v\",\"k99\":\"v\",\"k100\":\"v\",\"k101\":\"v\",\"k102\":\"v\",\"k103\":\"v\",\"k104\":\"v\",\"k105\":\"v\",\"k106\":\"v\",\"k107\":\"v\",\"k108\":\"v\",\"k109\":\"v\",\"k110\":\"v\",\"k111\":\"v\",\"k112\":\"v\",\"k113\":\"v\",\"k114\":\"v\",\"k115\":\"v\",\"k116\":\"v\",\"k117\":\"v\",\"k118\":\"v\",\"k119\":\"v\",\"k120\":\"v\",\"k121\":\"v\",\"k122\":\"v\",\"k123\":\"v\",\"k124\":\"v\",\"k125\":\"v\",\"k126\":\"v\",\"k127\":\"v\",\"k128\":\"v\",\"k129\":\"v\",\"k130\":\"v\",\"k131\":\"v\",\"k132\":\"v\",\"k133\":\"v\",\"k134\":\"v\",\"k135\":\"v\",\"k136\":\"v\",\"k137\":\"v\",\"k138\":\"v\",\"k139\":\"v\",\"k140\":\"v\",\"k141\":\"v\",\"k142\":\"v\",\"k143\":\"v\",\"k144\":\"v\",\"k145\":\"v\",\"k146\":\"v\",\"k147\":\"v\",\"k148\":\"v\",\"k149\":\"v\",\"k150\":\"v\",\"k151\":\"v\",\"k152\":\"v\",\"k153\":\"v\",\"k154\":\"v\",\"k155\":\"v\",\"k156\":\"v\",\"k157\":\"v\",\"k158\":\"v\",\"k159\":\"v\",\"k160\":\"v\",\"k161\":\"v\",\"k162\":\"v\",\"k163\":\"v\",\"k164\":\"v\",\"k165\":\"v\",\"k166\":\"v\",\"k167\":\"v\",\"k168\":\"v\",\"k169\":\"v\",\"k170\":\"v\",\"k171\":\"v\",\"k172\":\"v\",\"k173\":\"v\",\"k174\":\"v\",\"k175\":\"v\",\"k176\":\"v\",\"k177\":\"v\",\"k178\":\"v\",\"k179\":\"v\",\"k180\":\"v\",\"k181\":\"v\",\"k182\":\"v\",\"k183\":\"v\",\"k184\":\"v\",\"k185\":\"v\",\"k186\":\"v\",\"k187\":\"v\",\"k188\":\"v\",\"k189\":\"v\",\"k190\":\"v\",\"k191\":\"v\",\"k192\":\"v\",\"k193\":\"v\",\"k194\":\"v\",\"k195\":\"v\",\"k196\":\"v\",\"k197\":\"v\",\"k198\":\"v\",\"k199\":\"v\",\"k200\":\"v\"}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "1 validation error detected: Value '{k31=v, k30=v, k33=v, k32=v, k35=v, k34=v, k37=v, k36=v, k39=v, k38=v, k141=v, k140=v, k143=v, k142=v, k145=v, k144=v, k147=v, k146=v, k149=v, k148=v, k40=v, k42=v, k41=v, k44=v, k43=v, k46=v, k45=v, k48=v, k47=v, k49=v, k130=v, k132=v, k131=v, k134=v, k133=v, k136=v, k135=v, k138=v, k137=v, k139=v, k51=v, k50=v, k53=v, k52=v, k55=v, k54=v, k57=v, k56=v, k59=v, k170=v, k58=v, k161=v, k160=v, k163=v, k162=v, k165=v, k164=v, k167=v, k166=v, k169=v, k168=v, k60=v, k62=v, k61=v, k64=v, k63=v, k66=v, k65=v, k68=v, k67=v, k69=v, k150=v, k152=v, k151=v, k154=v, k153=v, k156=v, k155=v, k158=v, k157=v, k159=v, k71=v, k70=v, k73=v, k72=v, k75=v, k74=v, k77=v, k76=v, k79=v, k190=v, k78=v, k192=v, k191=v, k183=v, k182=v, k185=v, k184=v, k187=v, k186=v, k189=v, k188=v, k80=v, k82=v, k81=v, k84=v, k83=v, k86=v, k85=v, k88=v, k87=v, k89=v, k181=v, k180=v, k172=v, k171=v, k174=v, k173=v, k176=v, k175=v, k178=v, k177=v, k179=v, k91=v, k90=v, k93=v, k92=v, k95=v, k94=v, k97=v, k96=v, k99=v, k98=v, k194=v, k193=v, k196=v, k195=v, k198=v, k197=v, k199=v, k0=v, k1=v, k2=v, k3=v, k4=v, k5=v, k6=v, k7=v, k8=v, k9=v, k200=v, k101=v, k100=v, k103=v, k102=v, k105=v, k104=v, k107=v, k106=v, k109=v, k108=v, k11=v, k10=v, k13=v, k12=v, k15=v, k14=v, k17=v, k16=v, k19=v, k18=v, k121=v, k120=v, k123=v, k122=v, k125=v, k124=v, k127=v, k126=v, k129=v, k128=v, k20=v, k22=v, k21=v, k24=v, k23=v, k26=v, k25=v, k28=v, k27=v, k29=v, k110=v, k112=v, k111=v, k114=v, k113=v, k116=v, k115=v, k118=v, k117=v, k119=v}' at 'tags' failed to satisfy constraint: Member must have length less than or equal to 200"
+    },
+    "cbor": "pGROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBkVGFnc7jJYmswYXZiazFhdmJrMmF2YmszYXZiazRhdmJrNWF2Yms2YXZiazdhdmJrOGF2Yms5YXZjazEwYXZjazExYXZjazEyYXZjazEzYXZjazE0YXZjazE1YXZjazE2YXZjazE3YXZjazE4YXZjazE5YXZjazIwYXZjazIxYXZjazIyYXZjazIzYXZjazI0YXZjazI1YXZjazI2YXZjazI3YXZjazI4YXZjazI5YXZjazMwYXZjazMxYXZjazMyYXZjazMzYXZjazM0YXZjazM1YXZjazM2YXZjazM3YXZjazM4YXZjazM5YXZjazQwYXZjazQxYXZjazQyYXZjazQzYXZjazQ0YXZjazQ1YXZjazQ2YXZjazQ3YXZjazQ4YXZjazQ5YXZjazUwYXZjazUxYXZjazUyYXZjazUzYXZjazU0YXZjazU1YXZjazU2YXZjazU3YXZjazU4YXZjazU5YXZjazYwYXZjazYxYXZjazYyYXZjazYzYXZjazY0YXZjazY1YXZjazY2YXZjazY3YXZjazY4YXZjazY5YXZjazcwYXZjazcxYXZjazcyYXZjazczYXZjazc0YXZjazc1YXZjazc2YXZjazc3YXZjazc4YXZjazc5YXZjazgwYXZjazgxYXZjazgyYXZjazgzYXZjazg0YXZjazg1YXZjazg2YXZjazg3YXZjazg4YXZjazg5YXZjazkwYXZjazkxYXZjazkyYXZjazkzYXZjazk0YXZjazk1YXZjazk2YXZjazk3YXZjazk4YXZjazk5YXZkazEwMGF2ZGsxMDFhdmRrMTAyYXZkazEwM2F2ZGsxMDRhdmRrMTA1YXZkazEwNmF2ZGsxMDdhdmRrMTA4YXZkazEwOWF2ZGsxMTBhdmRrMTExYXZkazExMmF2ZGsxMTNhdmRrMTE0YXZkazExNWF2ZGsxMTZhdmRrMTE3YXZkazExOGF2ZGsxMTlhdmRrMTIwYXZkazEyMWF2ZGsxMjJhdmRrMTIzYXZkazEyNGF2ZGsxMjVhdmRrMTI2YXZkazEyN2F2ZGsxMjhhdmRrMTI5YXZkazEzMGF2ZGsxMzFhdmRrMTMyYXZkazEzM2F2ZGsxMzRhdmRrMTM1YXZkazEzNmF2ZGsxMzdhdmRrMTM4YXZkazEzOWF2ZGsxNDBhdmRrMTQxYXZkazE0MmF2ZGsxNDNhdmRrMTQ0YXZkazE0NWF2ZGsxNDZhdmRrMTQ3YXZkazE0OGF2ZGsxNDlhdmRrMTUwYXZkazE1MWF2ZGsxNTJhdmRrMTUzYXZkazE1NGF2ZGsxNTVhdmRrMTU2YXZkazE1N2F2ZGsxNThhdmRrMTU5YXZkazE2MGF2ZGsxNjFhdmRrMTYyYXZkazE2M2F2ZGsxNjRhdmRrMTY1YXZkazE2NmF2ZGsxNjdhdmRrMTY4YXZkazE2OWF2ZGsxNzBhdmRrMTcxYXZkazE3MmF2ZGsxNzNhdmRrMTc0YXZkazE3NWF2ZGsxNzZhdmRrMTc3YXZkazE3OGF2ZGsxNzlhdmRrMTgwYXZkazE4MWF2ZGsxODJhdmRrMTgzYXZkazE4NGF2ZGsxODVhdmRrMTg2YXZkazE4N2F2ZGsxODhhdmRrMTg5YXZkazE5MGF2ZGsxOTFhdmRrMTkyYXZkazE5M2F2ZGsxOTRhdmRrMTk1YXZkazE5NmF2ZGsxOTdhdmRrMTk4YXZkazE5OWF2ZGsyMDBhdg=="
+  },
+  {
+    "test": "unknownMembersAreIgnoredAndNullMembersAreAbsent",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}},\"Bogus\":\"x\",\"Description\":null}",
+    "error": null,
+    "cbor": "pWROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqBlQm9ndXNheGtEZXNjcmlwdGlvbvY="
+  },
+  {
+    "test": "updateEverythingBrokenIsWalkedConfigurationFirst",
+    "operation": "UpdateEventSource",
+    "request": "{\"EventSourceArn\":\"x\",\"Description\":\"a\\u0001b\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"r\"}}}",
+    "error": {
+      "code": "InvalidInputException",
+      "status": 400,
+      "message": "4 validation errors detected: Value 'r' at 'configuration.webhookEventsConfiguration.roleArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:iam::\\d{12}:role\\/[\\w+=,.@/-]+; Value null at 'configuration.webhookEventsConfiguration.authConfiguration' failed to satisfy constraint: Member must not be null; Value 'x' at 'eventSourceArn' failed to satisfy constraint: Member must satisfy regular expression pattern: arn:aws(-[a-z0-9]+)*:events:[a-z][a-z0-9]*(-[a-z0-9]+)*:([0-9]{12}):event-sourcev2\\/(aws\\.service|aws\\.partner|webhook)\\/[A-Za-z0-9][\\.\\-_A-Za-z0-9]{0,255}\\/[a-z0-9]{25}; Value 'a\u0001b' at 'description' failed to satisfy constraint: Member must satisfy regular expression pattern: [^\\u0000-\\u001F\\u007F-\\u009F\\u2028\\u2029]*(?![\\s\\S]).*"
+    },
+    "cbor": "o25FdmVudFNvdXJjZUFybmF4a0Rlc2NyaXB0aW9uY2EBYm1Db25maWd1cmF0aW9uoXgaV2ViaG9va0V2ZW50c0NvbmZpZ3VyYXRpb26hZ1JvbGVBcm5hcg=="
+  },
+  {
+    "test": "validRequestsHaveNoViolations",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":{\"RoleArn\":\"arn:aws:iam::123456789012:role/probe\",\"AuthConfiguration\":{\"BasicHttpAuthConfiguration\":{}}}}}",
+    "error": null,
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uomdSb2xlQXJueCRhcm46YXdzOmlhbTo6MTIzNDU2Nzg5MDEyOnJvbGUvcHJvYmVxQXV0aENvbmZpZ3VyYXRpb26heBpCYXNpY0h0dHBBdXRoQ29uZmlndXJhdGlvbqA="
+  },
+  {
+    "test": "validRequestsHaveNoViolations",
+    "operation": "ListEventSources",
+    "request": "{}",
+    "error": null,
+    "cbor": "oA=="
+  },
+  {
+    "test": "webhookConfigurationAsAStringIsASerializationExceptionWithNoMessage",
+    "operation": "CreateEventSource",
+    "request": "{\"Name\":\"n\",\"EventBusArn\":\"arn:aws:events:us-east-1:123456789012:event-busv2/orders/abcdefghijklmnopqrstuvwxy\",\"Configuration\":{\"WebhookEventsConfiguration\":\"x\"}}",
+    "error": {
+      "code": "SerializationException",
+      "status": 400,
+      "message": null
+    },
+    "cbor": "o2ROYW1lYW5rRXZlbnRCdXNBcm54UmFybjphd3M6ZXZlbnRzOnVzLWVhc3QtMToxMjM0NTY3ODkwMTI6ZXZlbnQtYnVzdjIvb3JkZXJzL2FiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHltQ29uZmlndXJhdGlvbqF4GldlYmhvb2tFdmVudHNDb25maWd1cmF0aW9uYXg="
+  }
+]

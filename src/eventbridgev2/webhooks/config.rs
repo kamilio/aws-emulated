@@ -56,12 +56,6 @@ fn header(value: &str, max: usize, metadata: bool) -> Result<(), Error> {
     }
     Ok(())
 }
-fn secret(value: &str) -> Result<(), Error> {
-    if !(6..=512).contains(&value.encode_utf16().count()) {
-        return Err(invalid("Credential must contain 6 to 512 characters"));
-    }
-    Ok(())
-}
 pub(super) fn auth(webhook: &Value) -> Result<&'static str, Error> {
     let value = structure(webhook, "AuthConfiguration")?
         .ok_or_else(|| invalid("AuthConfiguration is required"))?;
@@ -77,7 +71,6 @@ pub(super) fn auth(webhook: &Value) -> Result<&'static str, Error> {
     Ok(present[0])
 }
 pub(super) fn hmac_secret(value: &str, config: &Value) -> Result<String, Error> {
-    secret(value)?;
     let base64 = config["SecretEncoding"] == "BASE64";
     let value = if base64 {
         value.strip_prefix("whsec_").unwrap_or(value)
@@ -189,15 +182,6 @@ pub(super) fn validate(
             ));
         }
         if let Some(username) = username {
-            if username.is_empty()
-                || username.encode_utf16().count() > 512
-                || username
-                    .chars()
-                    .any(|c| c == ':' || matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
-            {
-                return Err(invalid("Invalid webhook username"));
-            }
-            secret(password.unwrap())?;
             credential["Username"] = json!(username);
             credential["SecretValue"] = json!(password.unwrap());
         }
@@ -212,7 +196,6 @@ pub(super) fn validate(
         auth_header = Some(selected);
         echoed_auth[field] = json!(selected);
         if let Some(value) = text(settings, "SecretValue")? {
-            secret(value)?;
             credential["SecretValue"] = json!(if kind == HMAC {
                 hmac_secret(value, settings)?
             } else {
@@ -354,7 +337,6 @@ pub(super) fn rotation(webhook: &Value, input: &Value) -> Result<Option<String>,
         )));
     }
     let value = required(credential, field)?;
-    secret(value)?;
     Ok(Some(if kind == HMAC {
         hmac_secret(value, &webhook["AuthConfiguration"][HMAC])?
     } else {

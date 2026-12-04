@@ -442,7 +442,7 @@ async fn validation_limits_and_error_precedence() {
     rejected(
         &endpoint,
         "TagResource",
-        json!({"ResourceArn":foreign,"Tags":{}}),
+        json!({"ResourceArn":foreign,"Tags":{"team":"local"}}),
         403,
         "AccessDeniedException",
     )
@@ -458,7 +458,7 @@ async fn validation_limits_and_error_precedence() {
     rejected(
         &endpoint,
         "TagResource",
-        json!({"ResourceArn":arn.as_str().unwrap().replace("us-east-1","us-west-2"),"Tags":{}}),
+        json!({"ResourceArn":arn.as_str().unwrap().replace("us-east-1","us-west-2"),"Tags":{"team":"local"}}),
         400,
         "InvalidInputException",
     )
@@ -804,3 +804,6 @@ mod source_tests;
 
 #[path = "eventbridgev2/webhooks.rs"]
 mod webhook_tests;
+
+#[path = "eventbridgev2/shapes.rs"]
+mod shape_tests;

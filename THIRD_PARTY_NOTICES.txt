@@ -46,6 +46,16 @@ resource shapes and compatibility behavior reference Floci's Route53ResolverServ
 and handler at revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844. The Floci MIT
 license below also applies to that reference.
 
+EventBridge V2 request-shapes.json and tests/fixtures/eventbridgev2-shapes.json
+come from Floci revision 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844:
+aws/eventbridgev2-request-shapes.json and EventBridgeV2RequestShapesTest.
+Model member objects are stored as ordered pairs. The test fixtures retain
+requests, wire encodings and results from all 67 upstream tests, executed with
+their original assertions. shapes.rs references RequestConstraintCheck,
+VendoredShapes and SmithyValidationErrors. The map-order fixture captures 57
+additional calls to RequestConstraintCheck.hashOrderedMapText, including
+collisions and resize splits. The Floci MIT license below applies.
+
 MIT License
 
 Copyright (c) 2025 Floci and its contributors.

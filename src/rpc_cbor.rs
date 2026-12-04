@@ -7,9 +7,13 @@ use axum::{
 use ciborium::Value as Cbor;
 use serde_json::{Value, json};
 
+#[cfg(feature = "route53resolver")]
 pub fn decode(body: &[u8]) -> Result<Value, Error> {
+    convert(parse(body)?, 0)
+}
+pub(crate) fn parse(body: &[u8]) -> Result<Cbor, Error> {
     if body.is_empty() {
-        return Ok(json!({}));
+        return Ok(Cbor::Map(Vec::new()));
     }
     let mut reader = std::io::Cursor::new(body);
     let value: Cbor = ciborium::de::from_reader(&mut reader)
@@ -17,9 +21,9 @@ pub fn decode(body: &[u8]) -> Result<Value, Error> {
     if reader.position() != body.len() as u64 {
         return Err(Error::new("SerializationException", "Trailing CBOR data"));
     }
-    convert(value, 0)
+    Ok(value)
 }
-fn convert(value: Cbor, depth: usize) -> Result<Value, Error> {
+pub(crate) fn convert(value: Cbor, depth: usize) -> Result<Value, Error> {
     let invalid = || Error::new("SerializationException", "Invalid Smithy CBOR value");
     if depth > 128 {
         return Err(invalid());
@@ -60,7 +64,7 @@ fn convert(value: Cbor, depth: usize) -> Result<Value, Error> {
         _ => return Err(invalid()),
     })
 }
-fn encode(value: Value, key: &str, timestamps: &[&str]) -> Result<Cbor, Error> {
+pub(crate) fn encode(value: Value, key: &str, timestamps: &[&str]) -> Result<Cbor, Error> {
     if timestamps.contains(&key) && let Some(n) = value.as_f64() {
         return Ok(Cbor::Tag(1, Box::new(Cbor::Float(n))));
     }
@@ -94,6 +98,9 @@ pub fn respond_with_timestamps(result: Result<Value, Error>, timestamps: &[&str]
         Ok(v) => (StatusCode::OK, v),
         Err(e) => (e.status, json!({"__type":e.code,"message":e.message})),
     };
+    respond_value(status, value, timestamps)
+}
+pub(crate) fn respond_value(status: StatusCode, value: Value, timestamps: &[&str]) -> Response {
     let value = match encode(value, "", timestamps) {
         Ok(value) => value,
         Err(error) => return error.json_response(),

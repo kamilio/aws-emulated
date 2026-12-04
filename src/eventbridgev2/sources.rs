@@ -78,9 +78,6 @@ fn config(ctx: &Context, input: &Value) -> Result<(Value, Option<String>), Error
         echoed["PartnerEventSourceArn"] = json!(required(value, "PartnerEventSourceArn")?);
     }
     let source = text(value, "Pattern")?;
-    if source.is_some_and(|v| v.encode_utf16().count() > 3753) {
-        return Err(invalid("Pattern exceeds 3753 characters."));
-    }
     let pattern = match source.filter(|v| !v.is_empty()) {
         Some(source) => serde_json::from_str::<Value>(source)
             .map_err(|_| invalid("Pattern is not valid JSON"))?,
@@ -175,13 +172,6 @@ pub(super) fn identity(document: &Value, time: &str) -> Value {
 }
 pub(super) fn description(input: &Value, doc: &mut Value) -> Result<(), Error> {
     if let Some(value) = text(input, "Description")? {
-        if value.encode_utf16().count() > 512
-            || value
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        {
-            return Err(invalid("Description exceeds 512 characters."));
-        }
         doc["Description"] = json!(value);
     }
     Ok(())
@@ -241,8 +231,8 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     let tags = input
         .get("Tags")
         .filter(|v| !v.is_null())
-        .map(tags)
-        .transpose()?
+        .and_then(Value::as_object)
+        .cloned()
         .unwrap_or_default();
     reserved(tags.keys())?;
     let (config, pattern) = config(ctx, input)?;
@@ -345,6 +335,17 @@ fn update(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     Ok(doc)
 }
 pub async fn handle(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    services: Option<&Discovery>,
+) -> Result<Value, Error> {
+    shapes::check(action, &crate::rpc_cbor::encode(input.clone(), "", &[])?)?;
+    let empty = json!({});
+    dispatch(store, ctx, action, if input.is_null() { &empty } else { input }, services).await
+}
+pub(super) async fn dispatch(
     store: &Store,
     ctx: &Context,
     action: &str,
