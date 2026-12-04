@@ -437,3 +437,151 @@ fn identity_policies_require_both_group_and_destination_grants_and_pass_role() {
     );
     call(&store, &principal, "PutDestination", request);
 }
+
+#[cfg(all(feature = "discovery", not(feature = "kinesis")))]
+#[tokio::test]
+async fn remote_admission_rechecks_destination_identity_target_and_policy() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    for change in ["target", "recreate", "policy"] {
+        let dir = Directory::new();
+        let store = Arc::new(dir.open());
+        let sender = ctx("111111111111");
+        let owner = ctx("222222222222");
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/",
+            axum::routing::post({
+                let entered = entered.clone();
+                let release = release.clone();
+                move |headers: axum::http::HeaderMap| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        assert!(
+                            headers["authorization"]
+                                .to_str()
+                                .unwrap()
+                                .contains("Credential=222222222222/")
+                        );
+                        entered.notify_one();
+                        release.notified().await;
+                        axum::Json(json!({"StreamDescriptionSummary":{"StreamStatus":"ACTIVE"}}))
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let file = dir.0.join("endpoints.json");
+        std::fs::write(
+            &file,
+            json!({"services":{"kinesis":format!("http://{address}")}}).to_string(),
+        )
+        .unwrap();
+        let discovery = aws_mock::discovery::Discovery::new(file).unwrap();
+        call(
+            &store,
+            &sender,
+            "CreateLogGroup",
+            json!({"logGroupName":"application"}),
+        );
+        let mut destination_request = json!({"destinationName":"central","targetArn":"arn:aws:kinesis:us-east-1:222222222222:stream/original","roleArn":"arn:aws:iam::222222222222:role/delivery"});
+        let destination = logs::handle_discovered(
+            &store,
+            Some(&discovery),
+            &owner,
+            "PutDestination",
+            &destination_request,
+        )
+        .await
+        .unwrap()["destination"]
+            .clone();
+        let allow = json!({"destinationName":"central","accessPolicy":json!({"Statement":[{"Effect":"Allow","Principal":{"AWS":sender.account},"Action":"logs:PutSubscriptionFilter","Resource":destination["arn"]}]}).to_string()});
+        call(&store, &owner, "PutDestinationPolicy", allow.clone());
+        let pending = tokio::spawn({
+            let store = store.clone();
+            let discovery = discovery.clone();
+            let sender = sender.clone();
+            let request = json!({"logGroupName":"application","filterName":"central","filterPattern":"","destinationArn":destination["arn"]});
+            async move {
+                logs::handle_discovered(
+                    &store,
+                    Some(&discovery),
+                    &sender,
+                    "PutSubscriptionFilter",
+                    &request,
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        match change {
+            "target" => {
+                destination_request["targetArn"] =
+                    json!("arn:aws:kinesis:us-east-1:222222222222:stream/changed");
+                logs::handle_discovered(
+                    &store,
+                    Some(&discovery),
+                    &owner,
+                    "PutDestination",
+                    &destination_request,
+                )
+                .await
+                .unwrap();
+            }
+            "recreate" => {
+                call(
+                    &store,
+                    &owner,
+                    "DeleteDestination",
+                    json!({"destinationName":"central"}),
+                );
+                logs::handle_discovered(
+                    &store,
+                    Some(&discovery),
+                    &owner,
+                    "PutDestination",
+                    &destination_request,
+                )
+                .await
+                .unwrap();
+                call(&store, &owner, "PutDestinationPolicy", allow);
+            }
+            _ => {
+                call(
+                    &store,
+                    &owner,
+                    "PutDestinationPolicy",
+                    json!({"destinationName":"central","accessPolicy":"{}"}),
+                );
+            }
+        }
+        release.notify_one();
+        let error = pending.await.unwrap().unwrap_err();
+        assert_eq!(
+            error.code,
+            if change == "policy" {
+                "AccessDeniedException"
+            } else {
+                "OperationAbortedException"
+            },
+            "{change}: {error}"
+        );
+        assert_eq!(
+            call(
+                &store,
+                &sender,
+                "DescribeSubscriptionFilters",
+                json!({"logGroupName":"application"})
+            )["subscriptionFilters"],
+            json!([])
+        );
+        server.abort();
+        let _ = server.await;
+    }
+}
