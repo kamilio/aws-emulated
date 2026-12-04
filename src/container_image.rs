@@ -277,13 +277,7 @@ pub(crate) async fn load_image(
     #[cfg(feature = "discovery")] services: Option<&Discovery>,
 ) -> Result<String, Error> {
     use std::process::Stdio;
-    available(
-        store,
-        image,
-        #[cfg(feature = "discovery")]
-        services,
-    )
-    .await?;
+    available(store, image, #[cfg(feature = "discovery")] services).await?;
     let tag = format!(
         "{namespace}:{}",
         required(image, "Digest")?.trim_start_matches("sha256:")
@@ -338,15 +332,24 @@ pub(crate) async fn load_image(
             )));
         }
         // Docker's classic store reports a config digest; its containerd store reports
-        // a manifest/index digest. Record the identity returned by this successful load.
+        // a manifest/index digest. Podman reports its config digest without the algorithm
+        // prefix. Preserve the runtime identity for subsequent cached-tag checks.
         let inspect = docker.command(&["image", "inspect", "--format", "{{.Id}}", &tag])
             .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| Error::internal(format!("Unable to inspect loaded image: {e}")))?;
         let id = String::from_utf8_lossy(&inspect.stdout).trim().to_owned();
-        if !inspect.status.success() || !id.starts_with("sha256:") {
-            return Err(Error::internal("Docker did not retain the loaded image"));
+        let hash = id.strip_prefix("sha256:").unwrap_or(&id);
+        if !inspect.status.success()
+            || hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Error::internal(
+                "Container runtime did not retain the loaded image",
+            ));
         }
         cache.insert(tag.clone(), id);
         Ok(tag)
