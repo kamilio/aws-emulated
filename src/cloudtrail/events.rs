@@ -103,19 +103,30 @@ pub(crate) fn record(db: &Connection, ctx: &Context, event: &Value) -> Result<()
 }
 
 pub(super) fn lookup(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    let max = input.get("MaxResults").map_or(Ok(50), |v| {
-        v.as_u64()
-            .filter(|n| *n > 0)
-            .map(|n| n.min(50) as usize)
-            .ok_or_else(|| Error::new("InvalidMaxResultsException", "MaxResults must be positive"))
-    })?;
+    let max = input
+        .get("MaxResults")
+        .filter(|v| !v.is_null())
+        .map_or(Ok(50), |v| {
+            let n = v.as_f64().ok_or_else(|| {
+                Error::new("SerializationException", "MaxResults must be a number")
+            })?;
+            if n.trunc() < 1. {
+                return Err(Error::new(
+                    "InvalidMaxResultsException",
+                    "MaxResults must be positive",
+                ));
+            }
+            Ok(n.min(50.) as usize)
+        })?;
     let start = input
         .get("StartTime")
-        .map(|v| v.as_f64().ok_or_else(|| invalid("Invalid StartTime")))
+        .filter(|v| !v.is_null())
+        .map(timestamp)
         .transpose()?;
     let end = input
         .get("EndTime")
-        .map(|v| v.as_f64().ok_or_else(|| invalid("Invalid EndTime")))
+        .filter(|v| !v.is_null())
+        .map(timestamp)
         .transpose()?;
     if start.zip(end).is_some_and(|(a, b)| a > b) {
         return Err(Error::new(
@@ -123,7 +134,14 @@ pub(super) fn lookup(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             "StartTime must not exceed EndTime",
         ));
     }
-    if input.get("EventCategory").is_some_and(|v| v != "insight") {
+    let category = input.get("EventCategory").filter(|v| !v.is_null());
+    if category.is_some_and(|v| !v.is_string()) {
+        return Err(Error::new(
+            "SerializationException",
+            "EventCategory must be a string",
+        ));
+    }
+    if category.is_some_and(|v| v != "insight") {
         return Err(Error::new(
             "InvalidEventCategoryException",
             "Invalid event category",
@@ -131,8 +149,12 @@ pub(super) fn lookup(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
     }
     let attributes = input
         .get("LookupAttributes")
+        .filter(|v| !v.is_null())
         .map(|v| {
-            v.as_array().filter(|v| v.len() <= 1).ok_or_else(|| {
+            let values = v.as_array().ok_or_else(|| {
+                Error::new("SerializationException", "LookupAttributes must be a list")
+            })?;
+            (values.len() <= 1).then_some(values).ok_or_else(|| {
                 Error::new(
                     "InvalidLookupAttributesException",
                     "At most one lookup attribute is allowed",
@@ -142,6 +164,12 @@ pub(super) fn lookup(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         .transpose()?;
     let attribute = attributes.and_then(|v| v.first());
     if let Some(a) = attribute {
+        if !a.is_object() {
+            return Err(Error::new(
+                "SerializationException",
+                "Lookup attribute must be an object",
+            ));
+        }
         if !matches!(
             a["AttributeKey"].as_str(),
             Some(
@@ -155,6 +183,8 @@ pub(super) fn lookup(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
                     | "AccessKeyId"
             )
         ) || a["AttributeValue"].as_str().is_none_or(str::is_empty)
+            || (a["AttributeKey"] == "ReadOnly"
+                && !matches!(a["AttributeValue"].as_str(), Some("true" | "false")))
         {
             return Err(Error::new(
                 "InvalidLookupAttributesException",
@@ -162,14 +192,7 @@ pub(super) fn lookup(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             ));
         }
     }
-    let scope = json!([
-        ctx.account,
-        ctx.region,
-        attribute,
-        start,
-        end,
-        input.get("EventCategory")
-    ]);
+    let scope = json!([ctx.account, ctx.region, attribute, start, end, category]);
     let token_error = || {
         Error::new(
             "InvalidNextTokenException",
@@ -177,7 +200,7 @@ pub(super) fn lookup(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         )
     };
     let mut before = i64::MAX;
-    if let Some(token) = input.get("NextToken") {
+    if let Some(token) = input.get("NextToken").filter(|v| !v.is_null()) {
         let data = URL_SAFE_NO_PAD
             .decode(token.as_str().ok_or_else(token_error)?)
             .map_err(|_| token_error())?;
@@ -193,7 +216,7 @@ pub(super) fn lookup(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
     let mut out = Vec::new();
     let mut next = None;
     let mut more = false;
-    if input.get("EventCategory").is_none() {
+    if category.is_none() {
         let cutoff = (now() - 90. * 86400.).max(start.unwrap_or(f64::MIN));
         let mut stmt=db.prepare("SELECT sequence,time,document FROM cloudtrail_events WHERE account=?1 AND region=?2 AND sequence<?3 AND time>=?4 AND time<=?5 ORDER BY sequence DESC")?;
         for row in stmt.query_map(
@@ -247,4 +270,18 @@ pub(super) fn lookup(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             json!(URL_SAFE_NO_PAD.encode(json!({"scope":scope,"before":before}).to_string()));
     }
     Ok(result)
+}
+
+fn timestamp(value: &Value) -> Result<f64, Error> {
+    let invalid = || {
+        Error::new(
+            "SerializationException",
+            "Expected an epoch timestamp within the supported range",
+        )
+    };
+    let millis = value.as_f64().ok_or_else(invalid)? * 1000.;
+    if !millis.is_finite() || millis < i64::MIN as f64 || millis >= -(i64::MIN as f64) {
+        return Err(invalid());
+    }
+    Ok((millis + 0.5).floor() / 1000.)
 }

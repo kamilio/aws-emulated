@@ -1,4 +1,5 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 pub(super) fn handle(
     db: &Connection,
@@ -9,7 +10,7 @@ pub(super) fn handle(
     match action {
         "CreateTrail" => create(db, ctx, input),
         "UpdateTrail" => {
-            let (id, mut trail) = get(db, ctx, required(input, "Name")?)?;
+            let (id, mut trail) = get(db, ctx, input["Name"].as_str().unwrap_or_default())?;
             settings(ctx, &mut trail, input)?;
             db.execute(
                 "UPDATE cloudtrail_trails SET document=?2 WHERE id=?1",
@@ -17,13 +18,16 @@ pub(super) fn handle(
             )?;
             Ok(trail)
         }
-        "GetTrail" => Ok(json!({"Trail":get(db,ctx,required(input,"Name")?)?.1})),
+        "GetTrail" => {
+            Ok(json!({"Trail":get(db,ctx,input["Name"].as_str().unwrap_or_default())?.1}))
+        }
         "DeleteTrail" => {
-            let (id, _) = get(db, ctx, required(input, "Name")?)?;
+            let (id, _) = get(db, ctx, input["Name"].as_str().unwrap_or_default())?;
             db.execute("DELETE FROM cloudtrail_trails WHERE id=?1", [id])?;
             Ok(json!({}))
         }
-        "DescribeTrails" | "ListTrails" => {
+        "ListTrails" => list(db, ctx, input),
+        "DescribeTrails" => {
             let mut stmt =
                 db.prepare("SELECT document FROM cloudtrail_trails WHERE account=?1 ORDER BY arn")?;
             let mut trails = Vec::new();
@@ -48,17 +52,13 @@ pub(super) fn handle(
                     },
                 );
                 if selected {
-                    trails.push(if action=="ListTrails" {json!({"Name":trail["Name"],"TrailARN":trail["TrailARN"],"HomeRegion":trail["HomeRegion"]})} else {trail});
+                    trails.push(trail);
                 }
             }
-            Ok(if action == "DescribeTrails" {
-                json!({"trailList":trails})
-            } else {
-                json!({"Trails":trails})
-            })
+            Ok(json!({"trailList":trails}))
         }
         "StartLogging" | "StopLogging" | "GetTrailStatus" => {
-            let (id, _) = get(db, ctx, required(input, "Name")?)?;
+            let (id, _) = get(db, ctx, input["Name"].as_str().unwrap_or_default())?;
             let raw: String = db.query_row(
                 "SELECT status FROM cloudtrail_trails WHERE id=?1",
                 [&id],
@@ -82,7 +82,7 @@ pub(super) fn handle(
             Ok(json!({}))
         }
         "GetEventSelectors" | "PutEventSelectors" => {
-            let (id, mut trail) = get(db, ctx, required(input, "TrailName")?)?;
+            let (id, mut trail) = get(db, ctx, input["TrailName"].as_str().unwrap_or_default())?;
             let mut selected: Value = if action == "PutEventSelectors" {
                 let selected = selectors::parse(input)?;
                 trail["HasCustomEventSelectors"] = json!(true);
@@ -103,17 +103,14 @@ pub(super) fn handle(
             Ok(selected)
         }
         "AddTags" | "RemoveTags" => {
-            let arn = required(input, "ResourceId")?;
-            if !arn.starts_with("arn:") {
-                return Err(invalid("ResourceId must be a trail ARN"));
-            }
-            let (id, _) = get(db, ctx, arn)?;
+            let arn = input["ResourceId"].as_str().unwrap_or_default();
+            let (id, _) = tag_resource(db, ctx, arn)?;
             let raw: String = db.query_row(
                 "SELECT tags FROM cloudtrail_trails WHERE id=?1",
                 [&id],
                 |r| r.get(0),
             )?;
-            let mut tags: BTreeMap<String, String> = serde_json::from_str(&raw)?;
+            let mut tags: BTreeMap<String, Option<String>> = serde_json::from_str(&raw)?;
             let changes = parse_tags(
                 input.get("TagsList").unwrap_or(&json!([])),
                 action == "RemoveTags",
@@ -140,17 +137,14 @@ pub(super) fn handle(
         "ListTags" => {
             let mut result = Vec::new();
             for arn in string_list(&input["ResourceIdList"], 20)? {
-                if !arn.starts_with("arn:") {
-                    return Err(invalid("ResourceIdList requires trail ARNs"));
-                }
-                let (id, _) = get(db, ctx, &arn)?;
+                let (id, _) = tag_resource(db, ctx, &arn)?;
                 let raw: String = db.query_row(
                     "SELECT tags FROM cloudtrail_trails WHERE id=?1",
                     [id],
                     |r| r.get(0),
                 )?;
-                let tags: BTreeMap<String, String> = serde_json::from_str(&raw)?;
-                result.push(json!({"ResourceId":arn,"TagsList":tags.into_iter().map(|(k,v)|json!({"Key":k,"Value":v})).collect::<Vec<_>>()}));
+                let tags: BTreeMap<String, Option<String>> = serde_json::from_str(&raw)?;
+                result.push(json!({"ResourceId":arn,"TagsList":tags.into_iter().map(|(k,v)|{ let mut tag=json!({"Key":k}); if let Some(v)=v {tag["Value"]=json!(v);} tag }).collect::<Vec<_>>()}));
             }
             Ok(json!({"ResourceTagList":result}))
         }
@@ -158,7 +152,7 @@ pub(super) fn handle(
     }
 }
 fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    let name = required(input, "Name")?;
+    let name = input["Name"].as_str().unwrap_or_default();
     if !(3..=128).contains(&name.len())
         || !name.as_bytes()[0].is_ascii_alphanumeric()
         || !name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
@@ -285,28 +279,123 @@ pub(super) fn string_list(value: &Value, max: usize) -> Result<Vec<String>, Erro
         })
         .collect()
 }
-fn parse_tags(value: &Value, remove: bool) -> Result<BTreeMap<String, String>, Error> {
-    let values = value
-        .as_array()
-        .filter(|v| v.len() <= 50)
-        .ok_or_else(|| invalid("TagsList must contain at most 50 tags"))?;
+fn parse_tags(value: &Value, remove: bool) -> Result<BTreeMap<String, Option<String>>, Error> {
+    let invalid_tag = || Error::new("InvalidTagParameterException", "Invalid or duplicate tag");
+    let values = value.as_array().ok_or_else(invalid_tag)?;
+    if values.len() > 50 {
+        return Err(Error::new(
+            "TagsLimitExceededException",
+            "At most 50 tags are allowed",
+        ));
+    }
     let mut tags = BTreeMap::new();
     for tag in values {
-        let key = required(tag, "Key")?;
+        let key = tag["Key"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid_tag)?;
         let value = if remove {
-            ""
+            None
         } else {
-            tag["Value"]
-                .as_str()
-                .ok_or_else(|| invalid("Tag Value is required"))?
+            tag.get("Value")
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_str().ok_or_else(invalid_tag))
+                .transpose()?
         };
         if key.chars().count() > 128
-            || value.chars().count() > 256
+            || value.is_some_and(|s| s.chars().count() > 256)
             || key.starts_with("aws:")
-            || tags.insert(key.into(), value.into()).is_some()
+            || tags
+                .insert(key.to_owned(), value.map(str::to_owned))
+                .is_some()
         {
-            return Err(invalid("Invalid or duplicate tag"));
+            return Err(invalid_tag());
         }
     }
     Ok(tags)
+}
+
+fn tag_resource(db: &Connection, ctx: &Context, arn: &str) -> Result<(String, Value), Error> {
+    let parts: Vec<_> = arn.splitn(6, ':').collect();
+    if parts.len() != 6
+        || parts[0] != "arn"
+        || parts[1].is_empty()
+        || parts[2] != "cloudtrail"
+        || parts[3].is_empty()
+        || parts[4].len() != 12
+        || !parts[4].bytes().all(|b| b.is_ascii_digit())
+        || !parts[5]
+            .strip_prefix("trail/")
+            .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+    {
+        return Err(Error::new(
+            "CloudTrailARNInvalidException",
+            "ResourceId must be a valid trail ARN",
+        ));
+    }
+    get(db, ctx, arn).map_err(|error| {
+        if error.code == "TrailNotFoundException" {
+            Error::new(
+                "ResourceNotFoundException",
+                "The trail resource does not exist",
+            )
+        } else {
+            error
+        }
+    })
+}
+
+fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let scope = json!(["ListTrails", ctx.account, ctx.region, ctx.partition()]);
+    let invalid_token = || {
+        Error::new(
+            "InvalidNextTokenException",
+            "Token does not match this trail listing",
+        )
+    };
+    let mut after = String::new();
+    if let Some(token) = input.get("NextToken").filter(|v| !v.is_null()) {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(token.as_str().ok_or_else(invalid_token)?)
+            .map_err(|_| invalid_token())?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_token())?;
+        if value["scope"] != scope {
+            return Err(invalid_token());
+        }
+        after = value["after"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(invalid_token)?
+            .to_owned();
+    }
+    let mut statement = db.prepare(
+        "SELECT document FROM cloudtrail_trails WHERE account=?1 AND arn>?2 ORDER BY arn",
+    )?;
+    let mut trails = Vec::new();
+    let mut more = false;
+    for raw in statement.query_map(params![ctx.account, after], |r| r.get::<_, String>(0))? {
+        let trail: Value = serde_json::from_str(&raw?)?;
+        if context(&ctx.account, trail["HomeRegion"].as_str().expect("home")).partition()
+            != ctx.partition()
+        {
+            continue;
+        }
+        if trails.len() == 100 {
+            more = true;
+            break;
+        }
+        trails.push(json!({"Name":trail["Name"],"TrailARN":trail["TrailARN"],"HomeRegion":trail["HomeRegion"]}));
+    }
+    let token = if more {
+        Some(URL_SAFE_NO_PAD.encode(
+            json!({"scope":scope,"after":trails.last().expect("page")["TrailARN"]}).to_string(),
+        ))
+    } else {
+        None
+    };
+    let mut result = json!({"Trails":trails});
+    if let Some(token) = token {
+        result["NextToken"] = json!(token);
+    }
+    Ok(result)
 }

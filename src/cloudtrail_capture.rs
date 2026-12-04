@@ -158,7 +158,8 @@ pub fn management(
     action: &str,
     error: Option<&Error>,
 ) -> Result<(), Error> {
-    if service.starts_with("AwsEmulated")
+    if (service == "cloudtrail" && action == "LookupEvents")
+        || service.starts_with("AwsEmulated")
         || !service.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')
     {
         return Ok(());
