@@ -410,7 +410,7 @@ async fn initialize(
         {
             tasks.command(&["pull".into(), INIT_IMAGE.into()]).await?;
         }
-        let script = "chown \"$1:$2\" /efs && chmod \"$3\" /efs";
+        let script = "chown \"$1:$2\" /efs && test \"$(stat -c %u:%g /efs)\" = \"$1:$2\" && chmod \"$3\" /efs";
         let (created, _) = request(tasks, Method::POST, &format!("/containers/create?name={helper}"), json!({"Image":INIT_IMAGE,"User":"0","Entrypoint":["/bin/sh"],"Cmd":["-c",script,"efs-init",creation["uid"].to_string(),creation["gid"].to_string(),creation["mode"]],"Labels":{"aws-emulated.ecs.owner":tasks.owner,"aws-emulated.ecs.efs":name,"aws-emulated.ecs.efs-token":token},"HostConfig":{"NetworkMode":"none","ReadonlyRootfs":true,"Mounts":[{"Type":"volume","Source":name,"Target":"/efs","VolumeOptions":{"NoCopy":true}}]}})).await?;
         if !created.is_success() && created != StatusCode::CONFLICT {
             return Err(Error::internal("Cannot create EFS initialization helper"));
@@ -447,6 +447,20 @@ async fn initialize(
         return Err(Error::internal("Cannot wait for EFS initialization helper"));
     }
     if result["StatusCode"] != 0 {
+        // Keep the shared files, but do not leak a terminal helper when task
+        // startup fails. Ownership was verified above under the setup lock.
+        let (removed, _) = request(
+            tasks,
+            Method::DELETE,
+            &format!("/containers/{helper}?force=true"),
+            Value::Null,
+        )
+        .await?;
+        if !removed.is_success() && removed != StatusCode::NOT_FOUND {
+            return Err(Error::internal(
+                "Cannot remove failed EFS initialization helper",
+            ));
+        }
         return Err(failed(
             "EFS root ownership/permission initialization failed",
         ));

@@ -68,6 +68,9 @@ EFS metadata operations and REST routes reference EfsService, EfsController,
 EfsException, AvailabilityZoneIds and their model classes at Floci revision
 5e0ab8d7b78b393e4a414b9c1ae60a71caeb6844. EFS regression cases reference
 EfsServiceTest, EfsIntegrationTest and EfsPaginationIssueIntegrationTest.
+ECS EFS volume naming, initialization and regression cases also reference
+EcsContainerManager, ContainerLifecycleManager, EcsContainerManagerEfsVolumeNamingTest
+and EcsContainerManagerEfsIsolationDockerIntegrationTest at that revision.
 The Floci MIT license below applies to these references as well.
 
 MIT License

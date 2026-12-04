@@ -98,6 +98,27 @@ fn validation_and_access_point_posix_scope() {
     let config = json!({"fileSystemId":"fs-one","rootDirectory":"/team"});
     let root = settings("owner", &f.ctx, "efs", &config, &f.fs(), None).unwrap();
     assert_ne!(root["name"], a["name"]);
+    for spelling in ["team", "/team/", "//team///", " /team "] {
+        let equivalent = json!({"fileSystemId":"fs-one","rootDirectory":spelling});
+        assert_eq!(
+            settings("owner", &f.ctx, "efs", &equivalent, &f.fs(), None).unwrap()["name"],
+            root["name"]
+        );
+    }
+    let mut elsewhere = f.ctx.clone();
+    elsewhere.region = "us-west-2".into();
+    assert_ne!(
+        settings("owner", &elsewhere, "efs", &config, &f.fs(), None).unwrap()["name"],
+        root["name"]
+    );
+    elsewhere.account = "222222222222".into();
+    elsewhere.region = f.ctx.region.clone();
+    let mut other_fs = f.fs();
+    other_fs["OwnerId"] = json!(elsewhere.account);
+    assert_ne!(
+        settings("owner", &elsewhere, "efs", &config, &other_fs, None).unwrap()["name"],
+        root["name"]
+    );
     assert_ne!(
         root["name"],
         settings("owner", &f.ctx, "local", &config, &f.fs(), None).unwrap()["name"]
@@ -106,6 +127,12 @@ fn validation_and_access_point_posix_scope() {
     let mut ap = json!({"AccessPointId":"fsap-one","FileSystemId":"fs-one","OwnerId":f.ctx.account,"LifeCycleState":"available","RootDirectory":{"Path":"/team","CreationInfo":{"OwnerUid":4294967294u64,"OwnerGid":2000,"Permissions":"2770"}},"PosixUser":{"Uid":1000,"Gid":2000,"SecondaryGids":[3000,2000]}});
     let scoped = settings("owner", &f.ctx, "efs", &config, &f.fs(), Some(&ap)).unwrap();
     assert_ne!(scoped["name"], root["name"]);
+    let mut ignored_root = config.clone();
+    ignored_root["rootDirectory"] = json!("/ignored");
+    assert_eq!(
+        settings("owner", &f.ctx, "efs", &ignored_root, &f.fs(), Some(&ap)).unwrap()["name"],
+        scoped["name"]
+    );
     assert_eq!(scoped["creation"]["uid"], 4294967294u64);
     assert_eq!(scoped["groups"], json!(["2000", "3000"]));
     ap["FileSystemId"] = json!("fs-other");
