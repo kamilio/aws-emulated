@@ -4,7 +4,7 @@ const IMAGE: &str = "aws-emulated-ecs-dns:1";
 
 pub(super) fn allocate(tasks: &Tasks, ctx: &Context, internal: &mut Value) -> Result<(), Error> {
     if tasks.dns_bind.is_some() {
-        upstream(ctx.endpoint.as_str())?;
+        upstream(&tasks.runtime_endpoint(&ctx.endpoint)?)?;
         internal["network"]["dns"] = json!(true);
     }
     Ok(())
@@ -15,7 +15,7 @@ fn upstream(endpoint: &str) -> Result<std::net::Ipv4Addr, Error> {
         .and_then(|v| v.host_str()?.parse::<std::net::Ipv4Addr>().ok())
         .filter(|v| !v.is_loopback() && !v.is_unspecified() && !v.is_multicast())
         .ok_or_else(|| {
-            invalid("ECS DNS requires --endpoint with an IPv4 address reachable from Docker")
+            invalid("ECS DNS requires --endpoint with an IPv4 address reachable from the container runtime")
         })
 }
 pub(super) fn address(network: &Value) -> Result<String, Error> {
@@ -43,7 +43,7 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
         let bind = tasks
             .dns_bind
             .ok_or_else(|| Error::unsupported("Restart with --dns-bind to restore ECS task DNS"))?;
-        let endpoint = upstream(required(internal, "endpoint")?)?;
+        let endpoint = upstream(&tasks.runtime_endpoint(required(internal, "endpoint")?)?)?;
         let account = required(network, "account")?;
         let scope = (
             required(network, "region")?.to_owned(),
@@ -70,6 +70,11 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
         };
         let name = name(network)?;
         let owner = owner(network)?;
+        let image = if tasks.native.is_some() {
+            native::DNS_IMAGE
+        } else {
+            IMAGE
+        };
         let mut state = tasks.inspect(&name, &owner).await?;
         #[cfg(feature = "discovery")]
         let fetched =
@@ -118,7 +123,7 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
             .collect::<Vec<_>>();
         let configuration = format!(
             "{:x}",
-            Sha256::digest(json!([IMAGE, forward]).to_string().as_bytes())
+            Sha256::digest(json!([image, forward]).to_string().as_bytes())
         );
         if state
             .as_ref()
@@ -130,7 +135,16 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
             state = None;
         }
         if state.is_none() {
-            tasks.command(&["image".into(),"inspect".into(),IMAGE.into()]).await.map_err(|_| Error::new("TaskNetworkSetupFailed","Build the local DNS runtime first: docker build -t aws-emulated-ecs-dns:1 runtime/ecs-dns"))?;
+            if let Some(native) = &tasks.native {
+                if !native.dns_image().await? {
+                    return Err(Error::new(
+                        "TaskDnsRuntimeUnavailable",
+                        "Native ECS DNS runtime is installing",
+                    ));
+                }
+            } else {
+                tasks.command(&["image".into(),"inspect".into(),image.into()]).await.map_err(|_| Error::new("TaskNetworkSetupFailed","Build the local DNS runtime first: docker build -t aws-emulated-ecs-dns:1 runtime/ecs-dns"))?;
+            }
             let hash = Sha256::digest(name.as_bytes());
             let mac = format!(
                 "02:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -154,7 +168,7 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
                 format!("aws-emulated.ecs.task={owner}"),
                 "--label".into(),
                 format!("aws-emulated.ecs.dns-config={configuration}"),
-                IMAGE.into(),
+                image.into(),
             ];
             args.extend(forward);
             if let Err(error) = tasks.command(&args).await

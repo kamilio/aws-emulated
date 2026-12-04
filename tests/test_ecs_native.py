@@ -73,8 +73,8 @@ def native(tmp_path, services):
     _, logs, _ = services('logs')
     discovery = tmp_path / 'endpoints.json'
     args = ['--ecs-native', '--docker', '/nonexistent/native-ecs-docker', '--qemu', os.environ['AWS_MOCK_QEMU'], '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'], '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'], '--service-endpoints', str(discovery)]
-    def start(native_mode=True):
-        return launch('ecs', binary, *[v for v in args if native_mode or v != '--ecs-native'])
+    def start(native_mode=True, *extra):
+        return launch('ecs', binary, *[v for v in args if native_mode or v != '--ecs-native'], *extra)
     process, endpoint = start()
     root = tmp_path / 'ecs' / 'state.sqlite.ecs'
     try:

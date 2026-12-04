@@ -16,6 +16,8 @@ use tokio::{
     task::JoinHandle,
 };
 
+pub(super) const DNS_IMAGE: &str = "aws-emulated-ecs-dns-native:1";
+
 pub(super) struct Native {
     root: PathBuf,
     qemu: PathBuf,
@@ -32,6 +34,7 @@ struct State {
     ssh_listener: Option<TcpListener>,
     seed: Option<JoinHandle<()>>,
     install: Option<Child>,
+    dns_install: Option<Child>,
     ready: Option<u32>,
     stopping: bool,
     forwarded: BTreeSet<String>,
@@ -216,6 +219,9 @@ impl Native {
                 state.ssh_listener = Some(TcpListener::bind(("127.0.0.1", self.ssh)).map_err(io)?);
             }
             if let Some(mut install) = state.install.take() {
+                let _ = install.kill().await;
+            }
+            if let Some(mut install) = state.dns_install.take() {
                 let _ = install.kill().await;
             }
             let disk = self.root.join("disk.qcow2");
@@ -409,6 +415,58 @@ sync"#);
         );
         Ok(false)
     }
+    pub(super) async fn dns_image(&self) -> Result<bool, Error> {
+        let mut state = self.state.lock().await;
+        if let Some(install) = &mut state.dns_install {
+            match install.try_wait().map_err(io)? {
+                None => return Ok(false),
+                Some(status) => {
+                    state.dns_install = None;
+                    if !status.success() {
+                        return Err(Error::internal(format!(
+                            "ECS DNS runtime installation failed; inspect {}",
+                            self.root.join("dns-install.log").display()
+                        )));
+                    }
+                }
+            }
+        }
+        let mut inspect = crate::docker::ssh(&self.root, self.ssh);
+        inspect.arg(format!("podman image exists {DNS_IMAGE}"));
+        if output(inspect).await.is_ok() {
+            return Ok(true);
+        }
+        let dockerfile = include_str!("../../runtime/ecs-dns/Dockerfile")
+            .replace("--server=127.0.0.11", "--server=10.0.2.3");
+        let mut install = crate::docker::ssh(&self.root, self.ssh);
+        // The guest lock also covers a build surviving an abrupt owner exit.
+        install.arg(format!(
+            r#"set -eu
+exec 9>/run/aws-emulated-ecs-dns.lock
+flock -w 300 9
+if ! podman image exists {DNS_IMAGE}; then
+podman build --network=host --tag {DNS_IMAGE} --file - <<'AWS_EMULATED_DNS_IMAGE'
+{dockerfile}AWS_EMULATED_DNS_IMAGE
+fi
+sync"#
+        ));
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(self.root.join("dns-install.log"))
+            .map_err(io)?;
+        state.dns_install = Some(
+            install
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log.try_clone().map_err(io)?))
+                .stderr(Stdio::from(log))
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(io)?,
+        );
+        Ok(false)
+    }
     /// Keep AWS's container credential address reachable from every task network,
     /// including host mode, without giving application containers network privileges.
     pub(super) async fn credentials(&self, endpoint: &str) -> Result<(), Error> {
@@ -458,6 +516,9 @@ done"#));
     }
     pub(super) async fn stop_idle(&self) -> Result<(), Error> {
         let mut state = self.state.lock().await;
+        if let Some(mut install) = state.dns_install.take() {
+            let _ = install.kill().await;
+        }
         if self.pid()?.is_some() && !state.stopping {
             // QMP addresses this exact VM, without a PID-reuse signal race.
             write(&self.root.join("stopping"), b"")?;
