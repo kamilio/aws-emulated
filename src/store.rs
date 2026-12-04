@@ -131,6 +131,10 @@ impl Store {
         #[cfg(feature = "eks")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS eks_scaling_tasks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL UNIQUE,sequence INTEGER NOT NULL,result TEXT);
             CREATE TABLE IF NOT EXISTS eks_log_sources(container TEXT PRIMARY KEY,cluster TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,log_group TEXT NOT NULL,log_stream TEXT NOT NULL,cursors TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS eks_pod_log_files(node TEXT NOT NULL,file TEXT NOT NULL,container TEXT NOT NULL,offset INTEGER NOT NULL,seen TEXT NOT NULL,PRIMARY KEY(node,file));
+            CREATE TABLE IF NOT EXISTS eks_pod_log_records(id INTEGER PRIMARY KEY,node TEXT NOT NULL,file TEXT NOT NULL,container TEXT NOT NULL,time TEXT NOT NULL,generation TEXT NOT NULL,offset INTEGER NOT NULL,stream TEXT NOT NULL,complete INTEGER NOT NULL,message BLOB NOT NULL,UNIQUE(node,file,offset));
+            CREATE INDEX IF NOT EXISTS eks_pod_log_order ON eks_pod_log_records(node,container,generation,offset);
+            CREATE TABLE IF NOT EXISTS eks_pod_log_pending(node TEXT NOT NULL,container TEXT NOT NULL,stream TEXT NOT NULL,time INTEGER NOT NULL,message BLOB NOT NULL,PRIMARY KEY(node,container,stream));
             CREATE TABLE IF NOT EXISTS eks_role_owners(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS eks_compute_owners(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS eks_networks(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
@@ -144,6 +148,10 @@ impl Store {
         #[cfg(feature = "eks")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('eks_log_sources') WHERE name='exports')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE eks_log_sources ADD COLUMN exports TEXT NOT NULL DEFAULT '{}'")?;
+        }
+        #[cfg(feature = "eks")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('eks_log_sources') WHERE name='pod_collected_at')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE eks_log_sources ADD COLUMN pod_collected_at REAL NOT NULL DEFAULT 0")?;
         }
         #[cfg(feature = "ecr")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecr_repositories (

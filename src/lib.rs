@@ -18,6 +18,7 @@ mod eks_identity;
         feature = "discovery",
         any(
             feature = "cloudfront",
+            feature = "eks",
             feature = "lambda",
             feature = "ec2",
             feature = "rds",

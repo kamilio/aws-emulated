@@ -448,7 +448,7 @@ impl Source {
     }
 }
 
-fn drain_events(events: &mut Vec<Value>, timestamp: i64, bytes: &mut Vec<u8>, finalize: bool) {
+pub(crate) fn drain_events(events: &mut Vec<Value>, timestamp: i64, bytes: &mut Vec<u8>, finalize: bool) {
     while !bytes.is_empty() {
         let newline = bytes.iter().position(|byte| *byte == b'\n');
         if newline.is_none() && bytes.len() < 256 * 1024 && !finalize {

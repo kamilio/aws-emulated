@@ -174,6 +174,7 @@ mod tests {
 /// The matching `discovery` or `logs` Cargo feature must be enabled.
 #[cfg(any(
     feature = "cloudfront",
+    feature = "eks",
     feature = "lambda",
     feature = "ec2",
     feature = "rds",

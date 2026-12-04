@@ -64,6 +64,7 @@ impl Clusters {
             .ok_or_else(|| Error::internal("Missing EKS log source"))?
             .sync(finalize)
             .await?;
+            self.capture_pod_logs(container, finalize).await?;
         }
         Ok(())
     }
@@ -89,6 +90,8 @@ impl Clusters {
         Ok(())
     }
     pub(super) fn forget_logs(&self, container: &str) -> Result<(), Error> {
+        #[cfg(any(feature = "logs", feature = "discovery"))]
+        pod_logs::forget(&self.store, container)?;
         self.store.lock()?.execute(
             "DELETE FROM eks_log_sources WHERE container=?1",
             [container],

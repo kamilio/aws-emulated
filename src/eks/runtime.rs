@@ -18,6 +18,8 @@ mod admission;
 mod dns;
 mod nodes;
 pub(crate) mod logs;
+#[cfg(any(feature = "logs", feature = "discovery"))]
+mod pod_logs;
 
 pub(super) use crate::ec2_catalog::eks_workers::IMAGE;
 const SOCAT: &str =
