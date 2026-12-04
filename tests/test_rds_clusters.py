@@ -80,7 +80,7 @@ def test_cluster_scope_validation_password_and_protection(services, postgres, re
         error('DBClusterNotFoundFault', scoped.describe_db_clusters, DBClusterIdentifier='application')
     error('DBClusterAlreadyExistsFault', lambda: create(api))
     error('InvalidParameterCombination', api.delete_db_cluster, DBClusterIdentifier='application', SkipFinalSnapshot=True)
-    error('NotImplemented', api.modify_db_cluster, DBClusterIdentifier='application', MasterUserPassword='new-password-123', BackupRetentionPeriod=7)
+    error('NotImplemented', api.modify_db_cluster, DBClusterIdentifier='application', MasterUserPassword='new-password-123', EngineVersion='17')
     assert sql(postgres, cluster, state, 'SELECT 42') == '42'
     api.modify_db_cluster(DBClusterIdentifier='application', MasterUserPassword='rotated-password', ApplyImmediately=True, DeletionProtection=False)
     assert 'password authentication failed' in sql(postgres, cluster, state, 'SELECT 1', success=False)

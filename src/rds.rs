@@ -12,6 +12,7 @@ pub use instances::{Databases, dispatch, dispatch_discovered};
 mod parameters;
 mod protocol;
 mod snapshots;
+mod backups;
 pub use protocol::{respond, router};
 
 #[cfg(any(feature = "discovery", all(feature = "secretsmanager", feature = "kms")))]
@@ -73,6 +74,7 @@ fn handle_checked(
             }
             json!({"GlobalClusters":[]})
         }
+        "DescribeDBClusterAutomatedBackups" => backups::describe(&tx, ctx, input)?,
         "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" => {
             snapshots::describe(&tx, ctx, action, input)?
         }
@@ -314,6 +316,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
         let mut error = Error::new(
             if matches!(kind, "pg" | "cluster-pg") {
                 "DBParameterGroupNotFound"
+            } else if kind == "cluster-auto-backup" || kind == "cluster-restore" {
+                "DBClusterAutomatedBackupNotFoundFault"
             } else if kind == "cluster-snapshot" {
                 "DBClusterSnapshotNotFoundFault"
             } else if kind == "snapshot" {
@@ -374,6 +378,13 @@ fn save(
     Ok(())
 }
 fn public(mut document: Value) -> Value {
+    if document.get("DBClusterArn").is_some() && document["Status"] == "available"
+        && document["BackupRetentionPeriod"].as_u64().unwrap_or(0) > 0
+        && let Ok(window) = backups::window(&document)
+    {
+        document["EarliestRestorableTime"] = window["EarliestTime"].clone();
+        document["LatestRestorableTime"] = window["LatestTime"].clone();
+    }
     if let Some(map) = document.as_object_mut() {
         if let Some(tags) = map.remove("Tags")
             && (map.contains_key("DBInstanceIdentifier") || map.contains_key("DBClusterIdentifier"))

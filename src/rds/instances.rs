@@ -26,6 +26,7 @@ mod clusters;
 mod members;
 mod pglite;
 mod snapshots;
+mod backups;
 
 /// PostgreSQL runtime settings and owned child processes.
 pub struct Databases {
@@ -229,6 +230,7 @@ impl Databases {
         clusters::recover(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, true).await?;
         snapshots::recover(store, self).await?;
+        backups::cleanup(store, self)?;
         Ok(())
     }
     async fn complete_creation(
@@ -344,6 +346,7 @@ impl Databases {
         let mut live = self.children.lock().await;
         clusters::delete_pending(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, false).await?;
+        backups::cleanup(store, self)?;
         for (account, region, name) in rows {
             let ctx = Context {
                 account,
@@ -720,7 +723,7 @@ pub async fn dispatch_discovered(
     }
     if matches!(
         action,
-        "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
+        "DescribeDBClusterAutomatedBackups" | "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
     ) {
         return handle(store, ctx, action, input);
     }
@@ -732,6 +735,7 @@ pub async fn dispatch_discovered(
     #[cfg(not(feature = "discovery"))]
     let prepared: Option<network::Prepared> = None;
     let result = match action {
+        "DeleteDBClusterAutomatedBackup" => backups::delete(store, databases, ctx, input),
         "CreateDBSnapshot" | "DeleteDBSnapshot" | "CopyDBSnapshot" | "CreateDBClusterSnapshot" | "DeleteDBClusterSnapshot" | "CopyDBClusterSnapshot" => {
             snapshots::dispatch(store, databases, ctx, action, input).await
         }

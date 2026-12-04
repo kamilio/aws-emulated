@@ -6,6 +6,7 @@ pub(super) fn is_action(action: &str) -> bool {
         action,
         "CreateDBCluster"
             | "RestoreDBClusterFromSnapshot"
+            | "RestoreDBClusterToPointInTime"
             | "DescribeDBClusters"
             | "ModifyDBCluster"
             | "DeleteDBCluster"
@@ -107,7 +108,7 @@ fn create(
             | "PreferredBackupWindow"
             | "PreferredMaintenanceWindow" => {}
             "EngineMode" if value == "provisioned" => {}
-            "BackupRetentionPeriod" if value == "0" => {}
+            "BackupRetentionPeriod" => { crate::rds::backups::retention(input, 1)?; }
             "StorageEncrypted"
             | "EnableIAMDatabaseAuthentication"
             | "EnableGlobalWriteForwarding"
@@ -177,7 +178,7 @@ fn create(
     let mut doc = json!({"DBClusterIdentifier":name,"DBClusterArn":arn(ctx,"cluster",&name),"DbClusterResourceId":format!("cluster-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),
         "Status":"creating","Engine":"aurora-postgresql","EngineVersion":version,"EngineMode":"provisioned","MasterUsername":username,"DatabaseName":database,
         "Endpoint":runtime.host,"ReaderEndpoint":runtime.host,"Port":port,"HostedZoneId":"LOCAL","DBClusterMembers":[],"VpcSecurityGroups":[],"AvailabilityZones":[],
-        "DBClusterParameterGroup":group_name,"BackupRetentionPeriod":0,"AllocatedStorage":1,"StorageEncrypted":false,"IAMDatabaseAuthenticationEnabled":false,"MultiAZ":false,
+        "DBClusterParameterGroup":group_name,"BackupRetentionPeriod":crate::rds::backups::retention(input,1)?,"AllocatedStorage":1,"StorageEncrypted":false,"IAMDatabaseAuthenticationEnabled":false,"MultiAZ":false,
         "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
         "AssociatedRoles":[],"EnabledCloudwatchLogsExports":[],"PendingModifiedValues":{},"NetworkType":"IPV4","ClusterCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
@@ -312,6 +313,7 @@ pub(super) async fn finish(
     let id = required(&doc["Local"], "Id")?.to_owned();
     if status == "deleting" {
         snapshots::finish_final(store, runtime, ctx, live, doc).await?;
+        backups::finish(store, runtime, ctx, live, doc).await?;
     }
     if matches!(
         status.as_str(),
@@ -540,8 +542,10 @@ pub(super) async fn dispatch(
     }
     let mut live = runtime.children.lock().await;
     let result = async {
-        if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot") {
+        if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime") {
             let version = runtime.version().await?;
+            let point_restore = if action == "RestoreDBClusterToPointInTime" { Some(backups::restore_source(store,runtime,ctx,input).await?) } else { None };
+            let input = point_restore.as_ref().map(|(_,fields)|fields).unwrap_or(input);
             let snapshot = if action == "RestoreDBClusterFromSnapshot" {
                 let db = store.lock()?;
                 let name = crate::rds::snapshots::identifier(ctx, required(input, "SnapshotIdentifier")?, "cluster-snapshot")?;
@@ -556,7 +560,7 @@ pub(super) async fn dispatch(
                     return Err(Error::unsupported("Only native PostgreSQL 16 snapshots can be restored"));
                 }
                 Some(snapshot)
-            } else { None };
+            } else { point_restore.as_ref().map(|(backup,_)|backup.clone()) };
             #[cfg(feature = "discovery")]
             let prepared = network::prepare(store, ctx, action, input, services).await?;
             #[cfg(not(feature = "discovery"))]
@@ -604,8 +608,12 @@ pub(super) async fn dispatch(
                 let tx = db.transaction()?;
                 network::recheck(&tx, ctx, prepared.as_ref())?;
                 if let Some(previous) = snapshot.as_ref() {
-                    let current = load(&tx, ctx, "cluster-snapshot", required(previous, "DBClusterSnapshotIdentifier")?)?;
-                    if current["Status"] != "available" || current["Local"]["Id"] != previous["Local"]["Id"] {
+                    let (kind,name,status) = if action == "RestoreDBClusterToPointInTime" {
+                        if previous["Local"]["RestoreCopy"] == true { ("cluster-restore",required(&previous["Local"],"Id")?.to_owned(),"retained") }
+                        else { ("cluster-auto-backup",required(previous,"DbClusterResourceId")?.to_lowercase(),"retained") }
+                    } else { ("cluster-snapshot",required(previous,"DBClusterSnapshotIdentifier")?.to_owned(),"available") };
+                    let current = load(&tx, ctx, kind, &name)?;
+                    if current["Status"] != status || current["Local"]["Id"] != previous["Local"]["Id"] {
                         return Err(Error::new("InvalidDBClusterSnapshotStateFault", "Original restore snapshot is no longer available"));
                     }
                 }
@@ -771,7 +779,7 @@ pub(super) async fn dispatch(
                     "PreferredBackupWindow" | "PreferredMaintenanceWindow" => {
                         doc[key] = json!(required(input, key)?)
                     }
-                    "BackupRetentionPeriod" if value == "0" => {}
+                    "BackupRetentionPeriod" => { doc[key] = json!(crate::rds::backups::retention(input,1)?); }
                     "EngineVersion"
                         if *value == doc["EngineVersion"]
                             || value.as_str()
@@ -856,15 +864,20 @@ pub(super) async fn dispatch(
             {
                 return Err(state_error("Delete the cluster instances first"));
             }
-            if !skip {
-                let snapshot = super::name(input, "FinalDBSnapshotIdentifier")?;
+            {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
-                snapshots::prepare_final(&tx, ctx, &mut doc, &snapshot)?;
+                let retain = backups::prepare(&tx, ctx, &mut doc, input)?;
+                if !skip {
+                    let snapshot = super::name(input, "FinalDBSnapshotIdentifier")?;
+                    snapshots::prepare_final(&tx, ctx, &mut doc, &snapshot)?;
+                } else {
+                    doc["Status"] = json!("deleting");
+                    save(&tx,ctx,"cluster",&name,&doc)?;
+                }
                 tx.commit()?;
-                return Ok(json!({"DBCluster":public(doc)}));
+                if !skip || retain { return Ok(json!({"DBCluster":public(doc)})); }
             }
-            doc["Status"] = json!("deleting");
         } else {
             let valid = match action {
                 "StopDBCluster" | "RebootDBCluster" => doc["Status"] == "available",
@@ -890,7 +903,7 @@ pub(super) async fn dispatch(
         Ok(json!({"DBCluster":public(doc)}))
     }.await;
     #[cfg(feature = "discovery")]
-    if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "DeleteDBCluster")
+    if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime" | "DeleteDBCluster")
         && let Err(error) = network::cleanup(store, services).await
     {
         tracing::warn!(%error,"Cluster network cleanup will retry");

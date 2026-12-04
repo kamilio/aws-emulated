@@ -570,7 +570,17 @@ async fn capture_copy(
             "Original copy source is not available",
         ));
     }
-    let source = runtime.directory(&source)?.join("backup");
+    copy_archive(runtime, &runtime.directory(&source)?.join("backup"), doc).await
+}
+
+pub(super) async fn copy_archive(runtime: &Databases, source: &Path, doc: &Value) -> Result<(), Error> {
+    let directory = runtime.directory(doc)?;
+    let archive = directory.join("backup");
+    if archive.exists() {
+        output(runtime.command("pg_verifybackup").arg(&archive)).await?;
+        return Ok(());
+    }
+    let source = source.to_path_buf();
     output(runtime.command("pg_verifybackup").arg(&source)).await?;
     private_directory(&directory).map_err(runtime_error)?;
     let staging = directory.join("backup.partial");
@@ -681,6 +691,16 @@ async fn capture(
             },
             "Original snapshot source is not available",
         ));
+    }
+    capture_native(runtime, &source, doc).await
+}
+
+pub(super) async fn capture_native(runtime: &Databases, source: &Value, doc: &Value) -> Result<(), Error> {
+    let directory = runtime.directory(doc)?;
+    let archive = directory.join("backup");
+    if archive.exists() {
+        output(runtime.command("pg_verifybackup").arg(&archive)).await?;
+        return Ok(());
     }
     private_directory(&directory).map_err(runtime_error)?;
     let staging = directory.join("backup.partial");
