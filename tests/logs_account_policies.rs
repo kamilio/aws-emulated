@@ -499,3 +499,49 @@ fn account_administration_needs_current_global_and_type_permissions() {
         }
     }
 }
+
+#[test]
+fn adding_account_policies_preserves_existing_log_events() {
+    let dir = Directory::new();
+    let store = dir.open();
+    call(
+        &store,
+        "CreateLogGroup",
+        json!({"logGroupName":"application"}),
+    );
+    call(
+        &store,
+        "CreateLogStream",
+        json!({"logGroupName":"application","logStreamName":"worker"}),
+    );
+    let timestamp = chrono::Utc::now().timestamp_millis();
+    call(
+        &store,
+        "PutLogEvents",
+        json!({"logGroupName":"application","logStreamName":"worker","logEvents":[{"timestamp":timestamp,"message":"before upgrade"}]}),
+    );
+    // A database from before this feature has no account-policy table.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TABLE logs_account_policies")
+        .unwrap();
+    drop(store);
+    let store = dir.open();
+    put(&store, "DATA_PROTECTION_POLICY", "global", None);
+    let input = json!({"logGroupName":"application","logStreamName":"worker","startFromHead":true});
+    assert_eq!(
+        call(&store, "GetLogEvents", input.clone())["events"][0]["message"],
+        "before upgrade"
+    );
+    drop(store);
+    let store = dir.open();
+    assert_eq!(
+        describe(&store, "DATA_PROTECTION_POLICY")[0]["policyName"],
+        "global"
+    );
+    assert_eq!(
+        call(&store, "GetLogEvents", input)["events"][0]["message"],
+        "before upgrade"
+    );
+}
