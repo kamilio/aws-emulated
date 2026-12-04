@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod accounts;
 mod delivery;
 pub use delivery::tick;
 #[cfg(feature = "discovery")]
@@ -87,7 +88,7 @@ fn handle_validated(
     if action == "DescribeSubscriptionFilters" {
         let prefix = optional(input, "filterNamePrefix")?.unwrap_or("");
         let mut stmt = db.prepare(
-            "SELECT name,document FROM logs_subscription_filters WHERE group_id=?1 ORDER BY name",
+            "SELECT name,document FROM logs_subscription_filters WHERE group_id=?1 AND name NOT LIKE ':account:%' ORDER BY name",
         )?;
         let mut values = Vec::new();
         for row in stmt.query_map([&group_id], |r| {
@@ -188,7 +189,7 @@ fn handle_validated(
         .optional()?;
     if old.is_none()
         && db.query_row(
-            "SELECT count(*) FROM logs_subscription_filters WHERE group_id=?1",
+            "SELECT count(*) FROM logs_subscription_filters WHERE group_id=?1 AND name NOT LIKE ':account:%'",
             [&group_id],
             |r| r.get::<_, i64>(0),
         )? >= 5
@@ -199,7 +200,7 @@ fn handle_validated(
         ));
     }
     if pattern.contains('%') {
-        let count:i64=db.query_row("SELECT (SELECT count(*) FROM logs_subscription_filters WHERE group_id=?1 AND name<>?2 AND instr(json_extract(document,'$.filterPattern'),'%')>0)+(SELECT count(*) FROM logs_metric_filters WHERE group_id=?1 AND instr(json_extract(document,'$.filterPattern'),'%')>0)",params![group_id,name],|r|r.get(0))?;
+        let count:i64=db.query_row("SELECT (SELECT count(*) FROM logs_subscription_filters WHERE group_id=?1 AND name<>?2 AND name NOT LIKE ':account:%' AND instr(json_extract(document,'$.filterPattern'),'%')>0)+(SELECT count(*) FROM logs_metric_filters WHERE group_id=?1 AND instr(json_extract(document,'$.filterPattern'),'%')>0)",params![group_id,name],|r|r.get(0))?;
         if count >= 5 {
             return Err(Error::new(
                 "LimitExceededException",
@@ -235,13 +236,14 @@ pub(super) fn ingest(
     if events.is_empty() {
         return Ok(());
     }
-    let mut stmt=db.prepare("SELECT document,remote,destination_id FROM logs_subscription_filters WHERE group_id=?1 AND disabled_until<=?2 ORDER BY name")?;
+    let account_filter = accounts::materialize(db, ctx, group_id, group_name)?;
+    let mut stmt=db.prepare("SELECT document,remote,destination_id,name FROM logs_subscription_filters WHERE group_id=?1 AND disabled_until<=?2 AND (name NOT LIKE ':account:%' OR name=?3) ORDER BY name")?;
     let configs = stmt
-        .query_map(params![group_id, now()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<String>>(2)?))
+        .query_map(params![group_id, now(), account_filter], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (raw, _remote, destination_id) in configs {
+    for (raw, _remote, destination_id, key) in configs {
         let config: Value = serde_json::from_str(&raw)?;
         let physical: Option<String> = if let Some(id) = &destination_id {
             let target = db.query_row("SELECT json_extract(document,'$.targetArn') FROM logs_destinations WHERE id=?1", [id], |r|r.get::<_,String>(0)).optional()?;
@@ -285,7 +287,7 @@ pub(super) fn ingest(
         queue(
             db,
             group_id,
-            name,
+            &key,
             physical.as_deref().unwrap_or(required(&config, "destinationArn")?),
             &partition,
             &envelope,

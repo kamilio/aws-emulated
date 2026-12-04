@@ -6,6 +6,7 @@ terraform {
 }
 variable "logs_endpoint" { type = string }
 variable "sts_endpoint" { type = string }
+variable "kinesis_endpoint" { type = string }
 variable "updated" { default = false }
 variable "replace_selection" { default = false }
 variable "include_metric" { default = true }
@@ -18,13 +19,18 @@ provider "aws" {
   endpoints {
     cloudwatchlogs = var.logs_endpoint
     sts            = var.sts_endpoint
+    kinesis        = var.kinesis_endpoint
   }
+}
+resource "aws_kinesis_stream" "target" {
+  name        = "account-policy-target"
+  shard_count = 1
 }
 locals {
   policies = merge({
     SUBSCRIPTION_FILTER_POLICY = {
       document = jsonencode({
-        DestinationArn = "arn:aws:kinesis:us-east-1:000000000000:stream/central-logs"
+        DestinationArn = aws_kinesis_stream.target.arn
         FilterPattern  = var.updated ? "ERROR" : ""
         Distribution   = "Random"
         RoleArn        = "arn:aws:iam::000000000000:role/logs"

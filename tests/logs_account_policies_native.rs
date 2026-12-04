@@ -135,7 +135,7 @@ fn terraform(work: &Path, args: &[&str], variables: &[String]) -> String {
 }
 
 #[tokio::test]
-#[ignore = "Requires standalone Logs/IAM/STS binaries, AWS CLI and Terraform; no Docker"]
+#[ignore = "Requires standalone Logs/IAM/STS/Kinesis binaries, AWS CLI and Terraform; no Docker"]
 async fn account_policies_cli_terraform_and_independent_authorization() {
     let root = Directory(std::env::current_dir().unwrap().join(".work").join(format!(
         "la-{}",
@@ -145,9 +145,10 @@ async fn account_policies_cli_terraform_and_independent_authorization() {
     let (mut logs_process, endpoint) = start(&root.0, "logs").await;
     let (iam_process, iam) = start(&root.0, "iam").await;
     let (_sts_process, sts) = start(&root.0, "sts").await;
+    let (_kinesis_process, kinesis) = start(&root.0, "kinesis").await;
     std::fs::write(
         root.0.join("endpoints.json"),
-        json!({"services":{"logs":endpoint,"iam":iam,"sts":sts}}).to_string(),
+        json!({"services":{"logs":endpoint,"iam":iam,"sts":sts,"kinesis":kinesis}}).to_string(),
     )
     .unwrap();
     let types = [
@@ -299,6 +300,7 @@ async fn account_policies_cli_terraform_and_independent_authorization() {
         let mut variables = vec![
             format!("-var=logs_endpoint={endpoint}"),
             format!("-var=sts_endpoint={sts}"),
+            format!("-var=kinesis_endpoint={kinesis}"),
             format!("-var=include_metric={}", version != "5.100.0"),
         ];
         terraform(&work, &["init", "-lockfile=readonly"], &variables);

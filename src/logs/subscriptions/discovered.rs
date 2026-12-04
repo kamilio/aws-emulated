@@ -57,9 +57,26 @@ pub async fn handle_discovered(
     };
     let physical = resolved.as_ref().map(|v| v.1.as_str()).unwrap_or(arn);
     let target_ctx = if resolved.is_some() { delivery_context(ctx.clone(), physical) } else { ctx.clone() };
-    let (kind, destination) = target(&target_ctx, physical)?;
     let services = services
         .ok_or_else(|| Error::new("ServiceDisabled", "Subscription requires service discovery"))?;
+    validate(services, &target_ctx, physical).await?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let current = group(&tx, ctx, group_name)?.0;
+    if current != group_id || binding(&tx, &current, name)? != saved
+        || destinations::resolve(&tx, ctx, arn, group_name)? != resolved {
+        return Err(Error::new(
+            "OperationAbortedException",
+            "Subscription changed during destination validation; retry the request",
+        ));
+    }
+    let result = handle_validated(&tx, ctx, action, input, Some(true))?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(super) async fn validate(services: &Discovery, target_ctx: &Context, physical: &str) -> Result<(), Error> {
+    let (kind, destination) = target(target_ctx, physical)?;
     match kind {
         "kinesis" => {
             let response = services
@@ -99,19 +116,7 @@ pub async fn handle_discovered(
         }
         _ => unreachable!(),
     }
-    let mut db = store.lock()?;
-    let tx = db.transaction()?;
-    let current = group(&tx, ctx, group_name)?.0;
-    if current != group_id || binding(&tx, &current, name)? != saved
-        || destinations::resolve(&tx, ctx, arn, group_name)? != resolved {
-        return Err(Error::new(
-            "OperationAbortedException",
-            "Subscription changed during destination validation; retry the request",
-        ));
-    }
-    let result = handle_validated(&tx, ctx, action, input, Some(true))?;
-    tx.commit()?;
-    Ok(result)
+    Ok(())
 }
 
 /// Remote admissions are at least once; immutable batches survive response loss.

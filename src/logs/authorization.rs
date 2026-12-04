@@ -152,6 +152,13 @@ pub(super) fn check(
     if action == "PutSubscriptionFilter" && input["destinationArn"].is_string() {
         context.insert("logs:destinationarn".into(), input["destinationArn"].clone());
     }
+    let account_subscription = if action == "PutAccountPolicy" && input["policyType"] == "SUBSCRIPTION_FILTER_POLICY" {
+        input["policyDocument"].as_str().and_then(|v|serde_json::from_str::<Value>(v).ok())
+            .filter(|v|v["DestinationArn"].is_string())
+    } else { None };
+    if let Some(document) = &account_subscription {
+        context.insert("logs:destinationarn".into(), document["DestinationArn"].clone());
+    }
     for (resource, group_name) in targets(db, ctx, action, input)? {
         let mut context = context.clone();
         context.insert("aws:resourceaccount".into(), json!(ctx.account));
@@ -207,6 +214,15 @@ pub(super) fn check(
                 return Err(denied(ctx, dependency, "*"));
             }
         }
+        if let Some(destination) = account_subscription.as_ref().and_then(|v|v["DestinationArn"].as_str()).filter(|v|destinations::is_resource(v)) {
+            let mut destination_context = context.clone();
+            if let Some(account) = destination.split(':').nth(4) {
+                destination_context.insert("aws:resourceaccount".into(), json!(account));
+            }
+            if !allowed(&snapshot, "logs:PutSubscriptionFilter", destination, &destination_context)? {
+                return Err(denied(ctx, "logs:PutSubscriptionFilter", destination));
+            }
+        }
         if action == "CreateLogGroup" && input["tags"].as_object().is_some_and(|v| !v.is_empty()) {
             let bare = resource.strip_suffix(":*").unwrap_or(&resource);
             if !allowed(&snapshot, "logs:TagResource", bare, &context)?
@@ -231,8 +247,9 @@ pub(super) fn check(
                 return Err(denied(ctx, "logs:Unmask", &group_resource));
             }
         }
-        if matches!(action, "PutSubscriptionFilter" | "PutDestination") {
-            if let Some(role) = input["roleArn"].as_str() {
+        if matches!(action, "PutSubscriptionFilter" | "PutDestination") || account_subscription.is_some() {
+            let role = account_subscription.as_ref().and_then(|v|v["RoleArn"].as_str()).or_else(||input["roleArn"].as_str());
+            if let Some(role) = role {
                 context.retain(|key, _| !key.starts_with("aws:resourcetag/"));
                 context.insert(
                     "iam:passedtoservice".into(),

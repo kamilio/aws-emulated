@@ -8,6 +8,16 @@ pub(super) fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    handle_bound(db, ctx, action, input, None)
+}
+
+pub(super) fn handle_bound(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    prepared: Option<&subscriptions::accounts::Prepared>,
+) -> Result<Value, Error> {
     let name = text(input, "policyName")?;
     if action != "DescribeAccountPolicies"
         && name.is_none_or(|v| blank(v) || v.starts_with("aws/") || v.encode_utf16().count() > 256)
@@ -66,6 +76,7 @@ pub(super) fn handle(
     }
     let name = name.expect("validated name");
     if action == "DeleteAccountPolicy" {
+        subscriptions::accounts::remove(db, ctx, kind, name)?;
         if db.execute("DELETE FROM logs_account_policies WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4", params![ctx.account,ctx.region,kind,name])? == 0 {
             return Err(missing());
         }
@@ -97,7 +108,12 @@ pub(super) fn handle(
     if let Some(selection) = selection {
         policy["selectionCriteria"] = json!(selection);
     }
-    db.execute("INSERT INTO logs_account_policies(account,region,kind,name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,kind,name) DO UPDATE SET document=excluded.document", params![ctx.account,ctx.region,kind,name,policy.to_string()])?;
+    let subscription = if kind == "SUBSCRIPTION_FILTER_POLICY" {
+        Some(subscriptions::accounts::bind(db, ctx, input, prepared)?)
+    } else {
+        None
+    };
+    db.execute("INSERT INTO logs_account_policies(account,region,kind,name,document,subscription) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,kind,name) DO UPDATE SET document=excluded.document,subscription=excluded.subscription", params![ctx.account,ctx.region,kind,name,policy.to_string(),subscription.map(|v|v.to_string())])?;
     Ok(json!({"accountPolicy":policy}))
 }
 fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error> {

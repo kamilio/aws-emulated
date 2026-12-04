@@ -52,6 +52,9 @@ pub async fn handle_discovered(
     ) {
         return discovered::handle(store, services, ctx, action, input).await;
     }
+    if action == "PutAccountPolicy" && input["policyType"] == "SUBSCRIPTION_FILTER_POLICY" {
+        return subscriptions::accounts::put_discovered(store, services, ctx, input).await;
+    }
     if action == "PutDestination" {
         let mut db = store.lock()?;
         let tx = db.transaction()?;

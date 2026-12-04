@@ -545,3 +545,187 @@ fn adding_account_policies_preserves_existing_log_events() {
         "before upgrade"
     );
 }
+
+#[cfg(all(feature = "discovery", not(feature = "kinesis")))]
+#[tokio::test]
+async fn account_admission_rechecks_destination_and_concurrent_policy_changes() {
+    fn scoped_call(store: &Store, ctx: &Context, action: &str, input: Value) -> Value {
+        logs::handle(store, ctx, action, &input).unwrap()
+    }
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    for change in [
+        "target",
+        "recreate",
+        "policy",
+        "account",
+        "account-recreate",
+    ] {
+        let dir = Directory::new();
+        let store = Arc::new(dir.open());
+        let sender = ctx();
+        let mut owner = ctx();
+        owner.account = "222222222222".into();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/",
+            axum::routing::post({
+                let entered = entered.clone();
+                let release = release.clone();
+                move |headers: axum::http::HeaderMap| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        assert!(
+                            headers["authorization"]
+                                .to_str()
+                                .unwrap()
+                                .contains("Credential=222222222222/")
+                        );
+                        entered.notify_one();
+                        release.notified().await;
+                        axum::Json(json!({"StreamDescriptionSummary":{"StreamStatus":"ACTIVE"}}))
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let file = dir.0.join("endpoints.json");
+        std::fs::write(
+            &file,
+            json!({"services":{"kinesis":format!("http://{address}")}}).to_string(),
+        )
+        .unwrap();
+        let discovery = aws_mock::discovery::Discovery::new(file).unwrap();
+        scoped_call(
+            &store,
+            &sender,
+            "CreateLogGroup",
+            json!({"logGroupName":"application"}),
+        );
+        let mut destination_request = json!({"destinationName":"central","targetArn":"arn:aws:kinesis:us-east-1:222222222222:stream/original","roleArn":"arn:aws:iam::222222222222:role/delivery"});
+        let destination = logs::handle_discovered(
+            &store,
+            Some(&discovery),
+            &owner,
+            "PutDestination",
+            &destination_request,
+        )
+        .await
+        .unwrap()["destination"]
+            .clone();
+        let allow = json!({"destinationName":"central","accessPolicy":json!({"Statement":[{"Effect":"Allow","Principal":{"AWS":sender.account},"Action":"logs:PutSubscriptionFilter","Resource":destination["arn"]}]}).to_string()});
+        scoped_call(&store, &owner, "PutDestinationPolicy", allow.clone());
+        let original = json!({"policyName":"central","policyType":"SUBSCRIPTION_FILTER_POLICY","policyDocument":"{}"});
+        scoped_call(&store, &sender, "PutAccountPolicy", original.clone());
+        let pending = tokio::spawn({
+            let store = store.clone();
+            let discovery = discovery.clone();
+            let sender = sender.clone();
+            let request = json!({"policyName":"central","policyType":"SUBSCRIPTION_FILTER_POLICY","policyDocument":json!({"DestinationArn":destination["arn"],"FilterPattern":""}).to_string()});
+            async move {
+                logs::handle_discovered(
+                    &store,
+                    Some(&discovery),
+                    &sender,
+                    "PutAccountPolicy",
+                    &request,
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        match change {
+            "target" => {
+                destination_request["targetArn"] =
+                    json!("arn:aws:kinesis:us-east-1:222222222222:stream/changed");
+                logs::handle_discovered(
+                    &store,
+                    Some(&discovery),
+                    &owner,
+                    "PutDestination",
+                    &destination_request,
+                )
+                .await
+                .unwrap();
+            }
+            "recreate" => {
+                scoped_call(
+                    &store,
+                    &owner,
+                    "DeleteDestination",
+                    json!({"destinationName":"central"}),
+                );
+                logs::handle_discovered(
+                    &store,
+                    Some(&discovery),
+                    &owner,
+                    "PutDestination",
+                    &destination_request,
+                )
+                .await
+                .unwrap();
+                scoped_call(&store, &owner, "PutDestinationPolicy", allow);
+            }
+            "account" | "account-recreate" => {
+                if change == "account-recreate" {
+                    scoped_call(&store, &sender, "DeleteAccountPolicy", original.clone());
+                }
+                scoped_call(
+                    &store,
+                    &sender,
+                    "PutAccountPolicy",
+                    json!({"policyName":"central","policyType":"SUBSCRIPTION_FILTER_POLICY","policyDocument":"{\"marker\":\"concurrent\"}"}),
+                );
+            }
+            _ => {
+                scoped_call(
+                    &store,
+                    &owner,
+                    "PutDestinationPolicy",
+                    json!({"destinationName":"central","accessPolicy":"{}"}),
+                );
+            }
+        }
+        release.notify_one();
+        let error = pending.await.unwrap().unwrap_err();
+        assert_eq!(
+            error.code,
+            if change == "policy" {
+                "AccessDeniedException"
+            } else {
+                "OperationAbortedException"
+            },
+            "{change}: {error}"
+        );
+        let policies = scoped_call(
+            &store,
+            &sender,
+            "DescribeAccountPolicies",
+            json!({"policyType":"SUBSCRIPTION_FILTER_POLICY"}),
+        );
+        assert_eq!(
+            policies["accountPolicies"][0]["policyDocument"],
+            if change.starts_with("account") {
+                json!({"marker":"concurrent"}).to_string()
+            } else {
+                "{}".into()
+            }
+        );
+        let bindings: i64 = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM logs_subscription_filters", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(bindings, 0);
+        server.abort();
+        let _ = server.await;
+    }
+}

@@ -911,6 +911,10 @@ impl Store {
                 CREATE INDEX logs_subscription_pending_destination ON logs_subscription_pending(destination_id);
                 COMMIT;")?;
         }
+        #[cfg(feature = "logs")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_account_policies') WHERE name='subscription')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE logs_account_policies ADD COLUMN subscription TEXT")?;
+        }
         #[cfg(all(feature = "ec2", any(feature = "logs", feature = "discovery")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ec2_log_sources (
             account TEXT NOT NULL, region TEXT NOT NULL, instance TEXT NOT NULL,
