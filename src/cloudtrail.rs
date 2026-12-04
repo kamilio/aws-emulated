@@ -1,11 +1,13 @@
-//! CloudTrail trails, persistent event history and durable S3 delivery.
+//! CloudTrail trails, persistent event history and durable S3 and CloudWatch Logs delivery.
 mod control;
 mod delivery;
 mod events;
+mod logging;
 mod selectors;
 use crate::{Context, Error, Store, discovery::Discovery};
 pub use delivery::deliver;
 pub(crate) use events::record as record_event;
+pub use logging::deliver as deliver_logs;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -84,7 +86,7 @@ pub fn ingest(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     Ok(json!({"Accepted":records.len()}))
 }
 
-/// Embed CloudTrail alone; use `deliver` periodically for configured S3 destinations.
+/// Embed CloudTrail alone; run `deliver` and `deliver_logs` for configured destinations.
 pub fn router(
     data: impl AsRef<std::path::Path>,
 ) -> Result<axum::Router, Box<dyn std::error::Error>> {

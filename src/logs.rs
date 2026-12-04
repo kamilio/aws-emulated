@@ -125,6 +125,7 @@ fn router_bound(
                             .and_then(|v| {
                                 v.strip_prefix("Logs_20140328.")
                                     .or_else(|| v.strip_prefix("Logs."))
+                                    .or_else(|| (v == "AwsEmulatedLogs.CreateLogStream").then_some("CreateLogStream"))
                             })
                             .ok_or_else(|| invalid("Missing Logs action"))?;
                         let input: Value = serde_json::from_slice(&body)?;

@@ -838,6 +838,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "cloudtrail")]
+    let cloudtrail_logs_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break; };
+                if let Err(error) = aws_mock::cloudtrail::deliver_logs(&app.store, app.services.as_ref()).await {
+                    tracing::error!(%error, "CloudTrail Logs delivery failed");
+                }
+            }
+        })
+    };
     #[cfg(feature = "scheduler")]
     let scheduler_worker = {
         let app = Arc::downgrade(&app);
@@ -1479,6 +1493,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "pipes")]
     let _ = pipes_worker.await;
     cloudtrail_worker.abort();
+    #[cfg(feature = "cloudtrail")]
+    cloudtrail_logs_worker.abort();
     #[cfg(feature = "scheduler")]
     scheduler_worker.abort();
     #[cfg(feature = "scheduler")]
@@ -1999,6 +2015,8 @@ async fn dispatch(
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
+        #[cfg(feature = "logs")]
+        "AwsEmulatedLogs" if request.action == "CreateLogStream" => aws_mock::logs::handle_discovered(&app.store, app.services.as_ref(), &context, &request.action, &request.input).await,
         #[cfg(feature = "cloudtrail")]
         "cloudtrail" => aws_mock::cloudtrail::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "cloudtrail")]

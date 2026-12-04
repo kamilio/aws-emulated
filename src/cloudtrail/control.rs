@@ -16,6 +16,7 @@ pub(super) fn handle(
                 "UPDATE cloudtrail_trails SET document=?2 WHERE id=?1",
                 params![id, trail.to_string()],
             )?;
+            logging::bind(db, &id, &trail)?;
             Ok(trail)
         }
         "GetTrail" => {
@@ -188,6 +189,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         )?;
     let id = uuid::Uuid::new_v4().to_string();
     db.execute("INSERT INTO cloudtrail_trails(id,account,region,name,arn,document,tags,selectors,status,s3_owner) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,ctx.account,ctx.region,name,trail["TrailARN"].as_str(),trail.to_string(),serde_json::to_string(&tags)?,r#"{"EventSelectors":[]}"#,r#"{"IsLogging":false}"#,if local {"local"}else{"remote"}])?;
+    logging::bind(db, &id, &trail)?;
     Ok(trail)
 }
 fn settings(ctx: &Context, trail: &mut Value, input: &Value) -> Result<(), Error> {
@@ -257,6 +259,17 @@ fn settings(ctx: &Context, trail: &mut Value, input: &Value) -> Result<(), Error
             },
             "CloudWatch Logs group and role must be configured together",
         ));
+    }
+    if group {
+        let home = context(&ctx.account, trail["HomeRegion"].as_str().expect("home"));
+        logging::group(
+            &home,
+            trail["CloudWatchLogsLogGroupArn"].as_str().expect("group"),
+        )?;
+        logging::role(
+            &home,
+            trail["CloudWatchLogsRoleArn"].as_str().expect("role"),
+        )?;
     }
     Ok(())
 }

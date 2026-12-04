@@ -86,6 +86,18 @@ impl Store {
             CREATE TABLE IF NOT EXISTS cloudtrail_receipts(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(account,region,id));
             CREATE INDEX IF NOT EXISTS cloudtrail_receipts_expiry ON cloudtrail_receipts(created);
             CREATE TABLE IF NOT EXISTS cloudtrail_deliveries(id TEXT PRIMARY KEY,trail TEXT NOT NULL REFERENCES cloudtrail_trails(id) ON DELETE CASCADE,account TEXT NOT NULL,region TEXT NOT NULL,event_region TEXT NOT NULL,destination TEXT NOT NULL,owner TEXT NOT NULL,key TEXT NOT NULL,body BLOB NOT NULL,retry_at REAL NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0);")?;
+        #[cfg(feature = "cloudtrail")]
+        {
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cloudtrail_trails') WHERE name='logs_owner')", [], |r| r.get::<_, bool>(0))? {
+                connection.execute("ALTER TABLE cloudtrail_trails ADD COLUMN logs_owner TEXT", [])?;
+            }
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS cloudtrail_log_deliveries(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,trail TEXT NOT NULL REFERENCES cloudtrail_trails(id) ON DELETE CASCADE,
+                account TEXT NOT NULL,region TEXT NOT NULL,group_arn TEXT NOT NULL,owner TEXT NOT NULL,
+                stream TEXT NOT NULL,timestamp INTEGER NOT NULL,message TEXT NOT NULL,
+                retry_at REAL NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS cloudtrail_logs_due ON cloudtrail_log_deliveries(retry_at,id);")?;
+        }
         #[cfg(feature = "appconfigdata")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_sessions(
             token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,expires REAL NOT NULL);

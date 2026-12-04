@@ -16,9 +16,10 @@ provider "aws" {
   skip_requesting_account_id  = true
   s3_use_path_style           = true
   endpoints {
-    s3         = var.endpoints["s3"]
-    iam        = var.endpoints["iam"]
-    cloudtrail = var.endpoints["cloudtrail"]
+    s3             = var.endpoints["s3"]
+    iam            = var.endpoints["iam"]
+    cloudtrail     = var.endpoints["cloudtrail"]
+    cloudwatchlogs = var.endpoints["logs"]
   }
 }
 resource "aws_s3_bucket" "audit" {
@@ -33,11 +34,33 @@ resource "aws_iam_user" "app" {
   name = "terraform-cloudtrail-user"
   tags = { Revision = var.revision }
 }
+resource "aws_cloudwatch_log_group" "audit" {
+  name              = "/aws/cloudtrail/terraform"
+  retention_in_days = 7
+  tags              = { Revision = var.revision }
+}
+resource "aws_iam_role" "audit" {
+  name = "terraform-cloudtrail-logs"
+  assume_role_policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "cloudtrail.amazonaws.com" } }]
+  })
+}
+resource "aws_iam_role_policy" "audit" {
+  name = "logs"
+  role = aws_iam_role.audit.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.audit.arn}:*" }]
+  })
+}
 resource "aws_cloudtrail" "app" {
   name                          = "terraform-cloudtrail"
   s3_bucket_name                = aws_s3_bucket.audit.id
   s3_key_prefix                 = var.revision
   enable_logging                = var.logging
+  cloud_watch_logs_group_arn    = "${aws_cloudwatch_log_group.audit.arn}:*"
+  cloud_watch_logs_role_arn     = aws_iam_role.audit.arn
   include_global_service_events = true
   is_multi_region_trail         = true
   tags                          = { Revision = var.revision }

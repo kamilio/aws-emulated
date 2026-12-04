@@ -72,6 +72,14 @@ pub(crate) fn record(db: &Connection, ctx: &Context, event: &Value) -> Result<()
         if !selectors::matches(&serde_json::from_str(&selected)?, &trail, event) {
             continue;
         }
+        logging::record(
+            db,
+            &context(&ctx.account, home),
+            &trail_id,
+            &trail,
+            event,
+            (time * 1000.).round() as i64,
+        )?;
         let at = chrono::Utc::now();
         let batch = uuid::Uuid::new_v4().to_string();
         let prefix = trail["S3KeyPrefix"]
