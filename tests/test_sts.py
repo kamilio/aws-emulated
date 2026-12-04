@@ -185,3 +185,39 @@ def test_role_deletion_prevents_new_sessions_but_preserves_existing_identity(emu
     process.wait(timeout=10)
     emulator()
     assert temporary.get_caller_identity()["Arn"].endswith("/ephemeral-role/existing-session")
+
+
+def test_query_json_negotiation_preserves_identity_errors_and_xml(emulator):
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    _, endpoint, _ = emulator()
+    temporary = client("sts", endpoint).get_session_token()["Credentials"]
+
+    def request(accept, token):
+        signed = AWSRequest(method="POST", url=endpoint,
+            data="Action=GetCallerIdentity&Version=2011-06-15",
+            headers={"Accept": accept, "Content-Type": "application/x-www-form-urlencoded"})
+        SigV4Auth(Credentials(temporary["AccessKeyId"], temporary["SecretAccessKey"], token),
+                  "sts", "us-east-1").add_auth(signed)
+        return requests.post(endpoint, data=signed.body, headers=dict(signed.headers), timeout=5)
+
+    for accept in ("application/json", "application/json; charset=utf-8", "text/xml, application/json"):
+        response = request(accept, temporary["SessionToken"])
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"] == "application/json"
+        envelope = response.json()["GetCallerIdentityResponse"]
+        assert envelope["GetCallerIdentityResult"]["Account"] == "000000000000"
+        assert envelope["GetCallerIdentityResult"]["Arn"].endswith(":root")
+        assert envelope["ResponseMetadata"]["RequestId"] == response.headers["x-amzn-requestid"]
+    invalid = request("application/json", "invalid-token")
+    assert invalid.status_code == 403
+    assert invalid.json()["Error"]["Code"] == "InvalidClientTokenId"
+    assert invalid.json()["RequestId"] == invalid.headers["x-amzn-requestid"]
+    for accept in ("*/*", "text/xml", "application/json;q=0"):
+        response = request(accept, temporary["SessionToken"])
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "text/xml"
+        assert "<GetCallerIdentityResult>" in response.text
+    assert client("sts", endpoint, temporary).get_caller_identity()["Account"] == "000000000000"

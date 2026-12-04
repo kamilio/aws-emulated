@@ -28,6 +28,39 @@ pub use web_identity::assume_role_with_web_identity;
 #[cfg(all(feature = "sts", feature = "discovery"))]
 pub use web_identity::assume_role_with_web_identity_discovered;
 
+/// STS also supports JSON envelopes for Query requests that explicitly accept JSON.
+pub fn respond(action: &str, query: bool, headers: &axum::http::HeaderMap, result: Result<Value, Error>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let accepts_json = headers.get_all("accept").iter().filter_map(|value| value.to_str().ok()).any(|value| {
+        value.split(',').any(|media| {
+            let mut parts = media.split(';').map(str::trim);
+            parts.next().is_some_and(|kind| kind.eq_ignore_ascii_case("application/json"))
+                && !parts.any(|parameter| parameter.strip_prefix("q=").is_some_and(|q| q.parse::<f32>().unwrap_or(0.0) <= 0.0))
+        })
+    });
+    if !query || !accepts_json {
+        return crate::protocol::respond("sts", action, query, result);
+    }
+    let request_id = crate::request_metadata::id();
+    let (status, body) = match result {
+        Ok(body) => (StatusCode::OK, json!({
+            format!("{action}Response"): {
+                format!("{action}Result"): body,
+                "ResponseMetadata": { "RequestId": request_id }
+            }
+        })),
+        Err(error) => (error.status, json!({
+            "Error": {
+                "Type": if error.status.is_server_error() { "Receiver" } else { "Sender" },
+                "Code": error.code,
+                "Message": error.message
+            },
+            "RequestId": request_id
+        })),
+    };
+    (status, [("x-amzn-requestid", request_id)], axum::Json(body)).into_response()
+}
+
 /// Handle an STS Query action using locally resolved caller credentials.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     handle_inner(store, ctx, action, input, None)

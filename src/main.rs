@@ -2182,6 +2182,10 @@ async fn dispatch(
         if request.service == "ec2" {
             return ec2::respond(&request.action, &aws_mock::request_metadata::id(), result);
         }
+        #[cfg(feature = "sts")]
+        if request.service == "sts" {
+            return aws_mock::sts::respond(&request.action, request.query, &headers, result);
+        }
         protocol::respond(&request.service, &request.action, request.query, result)
     };
     if let Err(error) = context.resolve_credentials(&app.store, &headers, &uri) {
@@ -2569,6 +2573,10 @@ fn credential_error(
                 &uuid::Uuid::new_v4().to_string(),
                 Err(error),
             );
+        }
+        #[cfg(feature = "sts")]
+        if request.service == "sts" {
+            return aws_mock::sts::respond(&request.action, request.query, headers, Err(error));
         }
         return protocol::respond(&request.service, &request.action, request.query, Err(error));
     }
