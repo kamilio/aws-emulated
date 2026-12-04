@@ -66,6 +66,8 @@ def native_images(request, services, tmp_path):
                 archive.addfile(entry, io.BytesIO(content))
         docker('build', '--pull=never', '--format=docker', '-t', target+':latest', '-', input=context.getvalue())
         docker('push', '--tls-verify=false', target+':latest')
+        # Workloads must import the built image from ECR after the fixture removes it.
+        docker('image', 'rm', target+':latest')
         return ecr.describe_images(repositoryName=s.repo, imageIds=[{'imageTag': 'latest'}])['imageDetails'][0]['imageDigest']
     s.push = push
     def restart():

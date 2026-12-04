@@ -68,7 +68,7 @@ def task(api,image,family='app'):
 
 
 def http(docker,task):
-    return docker('exec','-i',task['containers'][0]['runtimeId'],'socat','-','TCP:127.0.0.1:8080',input='GET / HTTP/1.1\r\nHost: localhost\r\n\r\n').stdout
+    return docker('exec','-i',task['containers'][0]['runtimeId'],'socat','-t','10','-','TCP:127.0.0.1:8080',input='GET / HTTP/1.1\r\nHost: localhost\r\n\r\n').stdout
 
 
 def cleaned(docker,owner,digest):
