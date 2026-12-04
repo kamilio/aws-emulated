@@ -143,7 +143,7 @@ pub fn respond(action: &str, result: Result<Value, Error>) -> Response {
             status,
             [
                 ("content-type", "application/x-amz-cbor-1.1"),
-                ("x-amzn-requestid", &uuid::Uuid::new_v4().to_string()),
+                ("x-amzn-requestid", &crate::request_metadata::id()),
             ],
             bytes,
         )

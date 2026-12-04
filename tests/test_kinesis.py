@@ -142,7 +142,8 @@ def test_kinesis_independent_module_and_database_preservation(emulator):
     api.put_record(StreamName='events',PartitionKey='p',Data=b'preserved');saved=iterator(api,shard)
     with sqlite3.connect(database) as db:
         tables=[r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        assert all(t.startswith(('kinesis_','sqlite_')) for t in tables)
+        # Shared source ownership and discovery metadata are part of the standalone service.
+        assert all(t.startswith(('kinesis_','sqlite_')) or t in {'stream_source_pins','discovered_credentials'} for t in tables), tables
     process.terminate();process.wait(timeout=10)
     process,_,_=emulator(executable=s3_binary)
     s3=client(endpoint,'s3');s3.create_bucket(Bucket='kinesis-module-switch')

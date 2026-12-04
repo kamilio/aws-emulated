@@ -196,7 +196,12 @@ pub fn management(
         ) | ("dynamodbstreams", _)
             | (
                 "kinesis",
-                "PutRecord" | "PutRecords" | "GetRecords" | "SubscribeToShard"
+                "PutRecord" | "PutRecords" | "GetRecords" | "GetShardIterator" | "SubscribeToShard"
+            )
+            | ("firehose", "PutRecord" | "PutRecordBatch")
+            | (
+                "servicediscovery",
+                "DiscoverInstances" | "DiscoverInstancesRevision" | "GetServiceAttributes"
             )
             | ("logs", "PutLogEvents" | "GetLogEvents" | "FilterLogEvents")
     ) {

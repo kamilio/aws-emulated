@@ -44,7 +44,14 @@ pub fn http(
             .map_err(|_| Error::new("SerializationException", "Invalid JSON"))?;
         let mut ctx = ctx.clone();
         ctx.resolve_credentials(store, headers, uri)?;
-        handle(store, &ctx, action, &input)
+        let result = handle(store, &ctx, action, &input);
+        #[cfg(feature = "discovery")]
+        if let Err(error) = crate::cloudtrail_capture::management(
+            store, &ctx, "firehose", action, result.as_ref().err(),
+        ) {
+            tracing::error!(%error, "CloudTrail Firehose capture failed");
+        }
+        result
     })();
     response(result)
 }
@@ -61,7 +68,7 @@ fn response(result: Result<Value, Error>) -> Response {
         status,
         [
             ("content-type", "application/x-amz-json-1.1"),
-            ("x-amzn-requestid", &uuid::Uuid::new_v4().to_string()),
+            ("x-amzn-requestid", &crate::request_metadata::id()),
         ],
         axum::Json(value),
     )

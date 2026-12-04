@@ -77,6 +77,7 @@ fn router_bound(
             },
         )
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .with_state(store))
 }
 
@@ -133,7 +134,14 @@ pub fn http(
                 None,
             );
         }
-        let value = handle(store, &ctx, action, &input)?;
+        let result = handle(store, &ctx, action, &input);
+        #[cfg(feature = "discovery")]
+        if let Err(error) = crate::cloudtrail_capture::management(
+            store, &ctx, "kinesis", action, result.as_ref().err(),
+        ) {
+            tracing::error!(%error, "CloudTrail Kinesis capture failed");
+        }
+        let value = result?;
         Ok(if binary {
             cbor::respond(action, Ok(value))
         } else {
@@ -201,7 +209,7 @@ pub fn respond(result: Result<Value, Error>) -> axum::response::Response {
         status,
         [
             ("content-type", "application/x-amz-json-1.1"),
-            ("x-amzn-requestid", &uuid::Uuid::new_v4().to_string()),
+            ("x-amzn-requestid", &crate::request_metadata::id()),
         ],
         axum::Json(value),
     )
@@ -734,6 +742,9 @@ pub async fn http_discovered(
     body: axum::body::Bytes,
     services: Option<&crate::discovery::Discovery>,
 ) -> axum::response::Response {
+    if let Err(error) = crate::cloudtrail_capture::configure(store, services) {
+        tracing::error!(%error, "CloudTrail Kinesis capture setup failed");
+    }
     let binary = cbor::requested(headers);
     let target = headers
         .get("x-amz-target")
@@ -770,7 +781,13 @@ pub async fn http_discovered(
         if action == "SubscribeToShard" {
             return subscription::subscribe(store.clone(), &ctx, &input, binary, services.cloned());
         }
-        let value = handle_discovered(store, &ctx, action, &input, services).await?;
+        let result = handle_discovered(store, &ctx, action, &input, services).await;
+        if let Err(error) = crate::cloudtrail_capture::management(
+            store, &ctx, "kinesis", action, result.as_ref().err(),
+        ) {
+            tracing::error!(%error, "CloudTrail Kinesis capture failed");
+        }
+        let value = result?;
         Ok(if binary {
             cbor::respond(action, Ok(value))
         } else {

@@ -159,8 +159,7 @@ pub fn respond(result: Result<Value, Error>, cbor: bool) -> Response {
     };
     response.headers_mut().insert(
         "x-amzn-requestid",
-        uuid::Uuid::new_v4()
-            .to_string()
+        crate::request_metadata::id()
             .parse()
             .expect("request ID"),
     );
@@ -206,7 +205,14 @@ pub fn http(
         let mut ctx = ctx.clone();
         ctx.resolve_credentials(store, headers, uri)?;
         let (action, input) = request(method, uri, headers, &body)?;
-        handle(store, &ctx, action, &input)
+        let result = handle(store, &ctx, action, &input);
+        #[cfg(feature = "discovery")]
+        if let Err(error) = crate::cloudtrail_capture::management(
+            store, &ctx, "servicediscovery", action, result.as_ref().err(),
+        ) {
+            tracing::error!(%error, "CloudTrail Cloud Map capture failed");
+        }
+        result
     })();
     respond(result, uri.path().starts_with(PATH))
 }
@@ -221,6 +227,9 @@ pub async fn http_discovered(
     body: Bytes,
     services: Option<&crate::discovery::Discovery>,
 ) -> Response {
+    if let Err(error) = crate::cloudtrail_capture::configure(store, services) {
+        tracing::error!(%error, "CloudTrail Cloud Map capture setup failed");
+    }
     let result = async {
         let mut ctx = ctx.clone();
         ctx.resolve_credentials_discovered(store, services, headers, uri)
@@ -240,7 +249,14 @@ pub async fn http_discovered(
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
-                result => break result,
+                result => {
+                    if let Err(error) = crate::cloudtrail_capture::management(
+                        store, &ctx, "servicediscovery", action, result.as_ref().err(),
+                    ) {
+                        tracing::error!(%error, "CloudTrail Cloud Map capture failed");
+                    }
+                    break result;
+                }
             }
         }
     }
@@ -264,5 +280,6 @@ pub fn router(
                 http(&store, &ctx, &method, &uri, &headers, body)
             },
         )
+        .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .with_state(store))
 }

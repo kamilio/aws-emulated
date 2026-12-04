@@ -110,6 +110,9 @@ pub async fn http(
     body: Bytes,
     services: Option<&Discovery>,
 ) -> Response {
+    if let Err(error) = crate::cloudtrail_capture::configure(store, services) {
+        tracing::error!(%error, "CloudTrail Firehose capture setup failed");
+    }
     let result = async {
         if *method != Method::POST {
             return Err(invalid("Firehose requires POST"));
@@ -124,7 +127,13 @@ pub async fn http(
         let mut ctx = ctx.clone();
         ctx.resolve_credentials_discovered(store, services, headers, uri)
             .await?;
-        handle(store, &ctx, action, &input, services).await
+        let result = handle(store, &ctx, action, &input, services).await;
+        if let Err(error) = crate::cloudtrail_capture::management(
+            store, &ctx, "firehose", action, result.as_ref().err(),
+        ) {
+            tracing::error!(%error, "CloudTrail Firehose capture failed");
+        }
+        result
     }
     .await;
     response(result)
