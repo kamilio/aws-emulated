@@ -296,7 +296,7 @@ impl Process {
         *reclaimed = end;
         Ok(())
     }
-    fn vm_metrics(&self) -> Option<(u64, u64)> {
+    fn vm_metrics(&self) -> Option<(u64, u64, u64)> {
         if !self.virtualized {
             return None;
         }
@@ -305,21 +305,24 @@ impl Process {
         file.seek(SeekFrom::Start(size.saturating_sub(4096))).ok()?;
         let mut text = String::new();
         file.take(4096).read_to_string(&mut text).ok()?;
-        text.split_inclusive('\n')
-            .rev()
-            .filter(|line| line.ends_with('\n'))
-            .find_map(|line| {
-                let mut fields = line.split_whitespace();
-                let peak = fields.next()?.parse().ok()?;
-                let killed = fields.next()?.parse().ok()?;
-                if fields.next().is_some() {
-                    return None;
-                }
-                Some((peak, killed))
-            })
+        let mut end = size.saturating_sub(4096) + text.len() as u64;
+        for line in text.split_inclusive('\n').rev() {
+            end -= line.len() as u64;
+            if !line.ends_with('\n') {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            if let (Some(peak), Some(killed), None) = (fields.next(), fields.next(), fields.next())
+                && let (Ok(peak), Ok(killed)) = (peak.parse(), killed.parse())
+            {
+                return Some((peak, killed, end));
+            }
+        }
+        None
     }
+
     pub fn oom_killed(&self) -> bool {
-        self.vm_metrics().is_some_and(|(_, killed)| killed > 0)
+        self.vm_metrics().is_some_and(|(_, killed, _)| killed > 0)
     }
     pub async fn memory_used(&self) -> Option<u64> {
         if self.virtualized {
@@ -328,15 +331,18 @@ impl Process {
             let path = self.directory.join("metrics.log");
             let before = fs::metadata(&path).ok()?.len();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-            while self.alive().ok()? && fs::metadata(&path).ok()?.len() == before {
-                if tokio::time::Instant::now() >= deadline {
+            loop {
+                let alive = self.alive().ok()?;
+                if let Some((bytes, _, position)) = self.vm_metrics()
+                    && (!alive || position >= before)
+                {
+                    return Some(bytes.div_ceil(1024 * 1024));
+                }
+                if !alive || tokio::time::Instant::now() >= deadline {
                     return None;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            return self
-                .vm_metrics()
-                .map(|(bytes, _)| bytes.div_ceil(1024 * 1024));
         }
         let status = fs::read_to_string(format!(
             "/proc/{}/status",

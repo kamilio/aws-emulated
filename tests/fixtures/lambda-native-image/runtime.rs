@@ -32,6 +32,22 @@ fn main() {
             })
             .unwrap();
         count += 1;
+        if payload == "\"discovery\"" {
+            let endpoint = std::env::var("AWS_ENDPOINT_URL_ECR").unwrap();
+            assert!(endpoint.starts_with("http://10.0.2.2:"), "{endpoint}");
+            let (headers, body) = request(
+                endpoint.strip_prefix("http://").unwrap(),
+                "GET",
+                "/health",
+                "",
+            );
+            assert!(
+                headers.starts_with("HTTP/1.1 200") && body.contains("ecr"),
+                "{headers} {body}"
+            );
+            println!("discovered-ecr-reachable");
+        }
+
         println!("native-image-log-{count}");
         if payload == "\"timeout\"" {
             std::thread::sleep(Duration::from_secs(120));
@@ -51,6 +67,15 @@ fn main() {
                 allocations.push(bytes);
                 std::hint::black_box(&allocations);
             }
+        }
+        if payload == "\"peak\"" {
+            let mut bytes = vec![0u8; 80 * 1024 * 1024];
+            for n in (0..bytes.len()).step_by(4096) {
+                unsafe {
+                    std::ptr::write_volatile(bytes.as_mut_ptr().add(n), 1);
+                }
+            }
+            drop(bytes);
         }
         let readonly = fs::write("/outside", b"bad").is_err();
         let previous = fs::read_to_string("/tmp/count").unwrap_or_else(|_| "0".into());

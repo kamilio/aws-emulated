@@ -33,10 +33,18 @@ impl Drop for Server {
     }
 }
 impl Server {
-    async fn start(path: &Path) -> Self {
+    async fn start(path: &Path, service: Option<&str>, discovery: Option<&Path>) -> Self {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        fs::create_dir_all(path).unwrap();
         let log = fs::File::create(path.join("server.log")).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_aws-mock"))
+        let binary = service
+            .map(|service| {
+                std::env::var_os(format!("AWS_MOCK_{}_BINARY", service.to_uppercase()))
+                    .expect("set independent service binary")
+            })
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_aws-mock").into());
+        let mut command = Command::new(binary);
+        command
             .args(["--bind", "127.0.0.1:0", "--data"])
             .arg(path.join("state.sqlite"))
             .arg("--endpoint-file")
@@ -60,9 +68,11 @@ impl Server {
             .env_remove("AWS_MOCK_LAMBDA_RUNTIME_HOST")
             .stdout(log.try_clone().unwrap())
             .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+            .kill_on_drop(true);
+        if let Some(path) = discovery {
+            command.env("AWS_MOCK_SERVICE_ENDPOINTS", path);
+        }
+        let mut child = command.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         let endpoint = loop {
             assert!(
@@ -73,7 +83,13 @@ impl Server {
             if let Ok(bytes) = fs::read(path.join("endpoint.json")) {
                 if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
                     if value["pid"].as_u64() == child.id().map(u64::from) {
-                        break value["services"]["lambda"].as_str().unwrap().to_owned();
+                        if service.is_some() {
+                            assert_eq!(value["services"].as_object().unwrap().len(), 1);
+                        }
+                        break value["services"][service.unwrap_or("lambda")]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
                     }
                 }
             }
@@ -166,6 +182,7 @@ async fn image(client: &reqwest::Client, endpoint: &str, path: &Path, version: &
     for (name, bytes, mode) in [
         ("runtime", fs::read(binary).unwrap(), 0o755),
         ("app/fixture", b"image".to_vec(), 0o644),
+        ("var/task/fixture", b"image".to_vec(), 0o644),
     ] {
         let mut header = tar::Header::new_gnu();
         header.set_mode(mode);
@@ -245,7 +262,7 @@ async fn image_invocation_warm_state_versions_logs_failures_and_restart_without_
             .join(format!("lambda-native-image-{}", uuid::Uuid::new_v4())),
     );
     fs::create_dir_all(&workspace.0).unwrap();
-    let mut server = Server::start(&workspace.0).await;
+    let mut server = Server::start(&workspace.0, None, None).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(90))
@@ -292,6 +309,27 @@ async fn image_invocation_warm_state_versions_logs_failures_and_restart_without_
             "Report must measure the guest workload, not QEMU: {log}"
         );
     }
+    let (headers, value) = invoke(&client, &server.endpoint, json!("peak")).await;
+    assert!(!headers.contains_key("x-amz-function-error"), "{value}");
+    let log = String::from_utf8(
+        STANDARD
+            .decode(headers["x-amz-log-result"].as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
+    let used: u64 = log
+        .split("Max Memory Used: ")
+        .nth(1)
+        .expect(&log)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (80..=128).contains(&used),
+        "Short-lived allocations must be in the current report: {log}"
+    );
     image(&client, &server.endpoint, &workspace.0, "two").await;
     assert_eq!(
         invoke(&client, &server.endpoint, json!(null)).await.1["imageVersion"],
@@ -344,7 +382,7 @@ async fn image_invocation_warm_state_versions_logs_failures_and_restart_without_
     }
     let previous = server.endpoint.clone();
     server.stop().await;
-    server = Server::start(&workspace.0).await;
+    server = Server::start(&workspace.0, None, None).await;
     assert_eq!(server.endpoint, previous);
     assert_eq!(
         invoke(&client, &server.endpoint, json!(null)).await.1["imageVersion"],
@@ -406,7 +444,7 @@ async fn official_python_image_runs_its_interpreter_and_shared_libraries() {
             .join(format!("lambda-native-python-{}", uuid::Uuid::new_v4())),
     );
     fs::create_dir_all(&workspace.0).unwrap();
-    let mut server = Server::start(&workspace.0).await;
+    let mut server = Server::start(&workspace.0, None, None).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(180))
@@ -504,4 +542,414 @@ async fn official_python_image_runs_its_interpreter_and_shared_libraries() {
     )
     .await;
     server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires standalone AWS_MOCK_LAMBDA_BINARY, AWS_MOCK_ECR_BINARY, AWS_MOCK_LOGS_BINARY and the native guest runtime"]
+async fn independent_image_and_logs_owners_survive_outages_and_restarts() {
+    let workspace = Workspace(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".work")
+            .join(format!(
+                "lambda-native-independent-{}",
+                uuid::Uuid::new_v4()
+            )),
+    );
+    fs::create_dir_all(&workspace.0).unwrap();
+    let discovery = workspace.0.join("endpoints.json");
+    fs::write(&discovery, r#"{"services":{}}"#).unwrap();
+    let mut registry = Server::start(&workspace.0.join("ecr"), Some("ecr"), Some(&discovery)).await;
+    let mut logs = Server::start(&workspace.0.join("logs"), Some("logs"), Some(&discovery)).await;
+    let mut functions = Server::start(
+        &workspace.0.join("lambda"),
+        Some("lambda"),
+        Some(&discovery),
+    )
+    .await;
+    let publication = json!({"services":{"lambda":functions.endpoint,"ecr":registry.endpoint,"logs":logs.endpoint}});
+    fs::write(workspace.0.join("endpoints.new"), publication.to_string()).unwrap();
+    fs::rename(workspace.0.join("endpoints.new"), &discovery).unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .unwrap();
+    let repo = ecr(
+        &client,
+        &registry.endpoint,
+        "CreateRepository",
+        json!({"repositoryName":"native"}),
+    )
+    .await;
+    let uri = format!(
+        "{}:latest",
+        repo["repository"]["repositoryUri"].as_str().unwrap()
+    );
+    image(&client, &registry.endpoint, &workspace.0, "independent").await;
+    api(&client,&functions.endpoint,reqwest::Method::POST,"/2015-03-31/functions",json!({"FunctionName":"native","PackageType":"Image","Code":{"ImageUri":uri},"Role":"arn:aws:iam::000000000000:role/test","MemorySize":128,"Timeout":5})).await;
+    let (headers, value) = invoke(&client, &functions.endpoint, json!("discovery")).await;
+    assert_eq!(value["count"], 1, "{value}");
+    let tail = String::from_utf8(
+        STANDARD
+            .decode(headers["x-amz-log-result"].as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(tail.contains("discovered-ecr-reachable"), "{tail}");
+    registry.stop().await;
+    assert_eq!(
+        invoke(&client, &functions.endpoint, json!(null)).await.1["count"],
+        2
+    );
+    logs.stop().await;
+    assert_eq!(
+        invoke(&client, &functions.endpoint, json!(null)).await.1["count"],
+        3
+    );
+    functions.stop().await;
+    functions = Server::start(
+        &workspace.0.join("lambda"),
+        Some("lambda"),
+        Some(&discovery),
+    )
+    .await;
+    assert_eq!(functions.endpoint, publication["services"]["lambda"]);
+    let response = client
+        .post(format!(
+            "{}/2015-03-31/functions/native/invocations",
+            functions.endpoint
+        ))
+        .body("null")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !response.status().is_success(),
+        "cold starts must not bypass a missing ECR owner"
+    );
+    registry = Server::start(&workspace.0.join("ecr"), Some("ecr"), Some(&discovery)).await;
+    assert_eq!(registry.endpoint, publication["services"]["ecr"]);
+    assert_eq!(
+        invoke(&client, &functions.endpoint, json!("discovery"))
+            .await
+            .1["count"],
+        1
+    );
+    logs = Server::start(&workspace.0.join("logs"), Some("logs"), Some(&discovery)).await;
+    assert_eq!(logs.endpoint, publication["services"]["logs"]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let response = client
+            .post(&logs.endpoint)
+            .header("x-amz-target", "Logs_20140328.FilterLogEvents")
+            .body(json!({"logGroupName":"/aws/lambda/native"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        let body = response.text().await.unwrap();
+        if body.contains("native-image-log-3") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "outage output was not delivered: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let db = rusqlite::Connection::open(workspace.0.join("lambda/state.sqlite")).unwrap();
+    let foreign: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('ecr_repositories','logs_groups')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(foreign, 0, "Lambda must not duplicate destination catalogs");
+    drop(db);
+    api(
+        &client,
+        &functions.endpoint,
+        reqwest::Method::DELETE,
+        "/2015-03-31/functions/native",
+        json!({}),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs::read_dir(workspace.0.join("lambda/state.lambda"))
+        .unwrap()
+        .next()
+        .is_some()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "native files were not cleaned after delivery"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    functions.stop().await;
+    registry.stop().await;
+    logs.stop().await;
+}
+
+async fn terraform(work: &Path, args: &[&str], variables: &[String]) -> String {
+    let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join(".tools/terraform");
+    let mut command = Command::new(binary);
+    command.arg(args[0]);
+    if args[0] != "state" {
+        command.args(["-input=false", "-no-color"]).args(variables);
+    }
+    command
+        .args(&args[1..])
+        .current_dir(work)
+        .env("TMPDIR", work.join("t"))
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(180), command.output())
+        .await
+        .expect("Terraform timed out")
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "terraform {args:?}: {text}");
+    text
+}
+async fn terraform_image_lifecycle(version: &str) {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace = Workspace(
+        repo.join(".work")
+            .join(format!("tf-{}", uuid::Uuid::new_v4())),
+    );
+    fs::create_dir_all(&workspace.0).unwrap();
+    let discovery = workspace.0.join("endpoints.json");
+    fs::write(&discovery, r#"{"services":{}}"#).unwrap();
+    let mut registry = Server::start(&workspace.0.join("ecr"), Some("ecr"), Some(&discovery)).await;
+    let mut logs = Server::start(&workspace.0.join("logs"), Some("logs"), Some(&discovery)).await;
+    let mut functions = Server::start(
+        &workspace.0.join("lambda"),
+        Some("lambda"),
+        Some(&discovery),
+    )
+    .await;
+    let endpoints =
+        json!({"lambda":functions.endpoint,"ecr":registry.endpoint,"logs":logs.endpoint});
+    fs::write(&discovery, json!({"services":endpoints}).to_string()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .unwrap();
+    ecr(
+        &client,
+        &registry.endpoint,
+        "CreateRepository",
+        json!({"repositoryName":"native"}),
+    )
+    .await;
+    image(&client, &registry.endpoint, &workspace.0, "one").await;
+    let details = ecr(
+        &client,
+        &registry.endpoint,
+        "DescribeImages",
+        json!({"repositoryName":"native","imageIds":[{"imageTag":"latest"}]}),
+    )
+    .await;
+    let first = details["imageDetails"][0]["imageDigest"].as_str().unwrap();
+    let work = workspace.0.join("terraform");
+    fs::create_dir_all(work.join("t")).unwrap();
+    let main = fs::read_to_string(repo.join("tests/terraform/lambda-image/main.tf"))
+        .unwrap()
+        .replace("= 6.70.0", &format!("= {version}"));
+    fs::write(work.join("main.tf"), main).unwrap();
+    fs::copy(
+        repo.join(format!(
+            "tests/terraform/provider-compatibility/{version}.lock.hcl"
+        )),
+        work.join(".terraform.lock.hcl"),
+    )
+    .unwrap();
+    let mut variables = vec![
+        format!("-var=endpoint={}", functions.endpoint),
+        format!("-var=service_endpoints={endpoints}"),
+        "-var=repository=native".into(),
+        format!("-var=digest={first}"),
+    ];
+    terraform(&work, &["init", "-lockfile=readonly"], &[]).await;
+    terraform(&work, &["apply", "-auto-approve"], &variables).await;
+    assert!(
+        terraform(&work, &["plan", "-detailed-exitcode"], &variables)
+            .await
+            .contains("No changes")
+    );
+    let (_, alias) = api(
+        &client,
+        &functions.endpoint,
+        reqwest::Method::GET,
+        "/2015-03-31/functions/terraform-image/aliases/live",
+        Value::Null,
+    )
+    .await;
+    let old = alias["FunctionVersion"].as_str().unwrap();
+    let path = "/2015-03-31/functions/terraform-image/invocations?Qualifier=live";
+    let value = api(
+        &client,
+        &functions.endpoint,
+        reqwest::Method::POST,
+        path,
+        json!(null),
+    )
+    .await
+    .1;
+    assert_eq!(value["imageVersion"], "one", "{value}");
+    assert_eq!(value["argument"], "app.handler");
+    assert_eq!(value["greeting"], "development");
+    for (resource, id) in [
+        ("aws_lambda_function.app", "terraform-image"),
+        ("aws_lambda_alias.live", "terraform-image/live"),
+    ] {
+        terraform(&work, &["state", "rm", resource], &[]).await;
+        terraform(&work, &["import", resource, id], &variables).await;
+    }
+    terraform(&work, &["apply", "-auto-approve"], &variables).await;
+    assert!(
+        terraform(&work, &["plan", "-detailed-exitcode"], &variables)
+            .await
+            .contains("No changes")
+    );
+    image(&client, &registry.endpoint, &workspace.0, "two").await;
+    let details = ecr(
+        &client,
+        &registry.endpoint,
+        "DescribeImages",
+        json!({"repositoryName":"native","imageIds":[{"imageTag":"latest"}]}),
+    )
+    .await;
+    variables[3] = format!(
+        "-var=digest={}",
+        details["imageDetails"][0]["imageDigest"].as_str().unwrap()
+    );
+    variables.extend([
+        "-var=command=app.alternate".into(),
+        "-var=environment=staging".into(),
+    ]);
+    terraform(&work, &["apply", "-auto-approve"], &variables).await;
+    let value = api(
+        &client,
+        &functions.endpoint,
+        reqwest::Method::POST,
+        path,
+        json!(null),
+    )
+    .await
+    .1;
+    assert_eq!(value["imageVersion"], "two");
+    assert_eq!(value["argument"], "app.alternate");
+    assert_eq!(value["greeting"], "staging");
+    let old_path = format!("/2015-03-31/functions/terraform-image/invocations?Qualifier={old}");
+    assert_eq!(
+        api(
+            &client,
+            &functions.endpoint,
+            reqwest::Method::POST,
+            &old_path,
+            json!(null)
+        )
+        .await
+        .1["imageVersion"],
+        "one"
+    );
+    functions.stop().await;
+    registry.stop().await;
+    logs.stop().await;
+    registry = Server::start(&workspace.0.join("ecr"), Some("ecr"), Some(&discovery)).await;
+    logs = Server::start(&workspace.0.join("logs"), Some("logs"), Some(&discovery)).await;
+    functions = Server::start(
+        &workspace.0.join("lambda"),
+        Some("lambda"),
+        Some(&discovery),
+    )
+    .await;
+    assert_eq!(
+        api(
+            &client,
+            &functions.endpoint,
+            reqwest::Method::POST,
+            path,
+            json!(null)
+        )
+        .await
+        .1["imageVersion"],
+        "two"
+    );
+    assert_eq!(
+        api(
+            &client,
+            &functions.endpoint,
+            reqwest::Method::POST,
+            &old_path,
+            json!(null)
+        )
+        .await
+        .1["imageVersion"],
+        "one"
+    );
+    assert!(
+        terraform(&work, &["plan", "-detailed-exitcode"], &variables)
+            .await
+            .contains("No changes")
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let logs = rpc(
+            &client,
+            &logs.endpoint,
+            "Logs_20140328",
+            "FilterLogEvents",
+            json!({"logGroupName":"/aws/lambda/terraform-image"}),
+        )
+        .await;
+        if logs["events"].as_array().unwrap().iter().any(|v| {
+            v["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("native-image-log-")
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{logs}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    terraform(&work, &["destroy", "-auto-approve"], &variables).await;
+    let (_, remaining) = api(
+        &client,
+        &functions.endpoint,
+        reqwest::Method::GET,
+        "/2015-03-31/functions",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(remaining["Functions"], json!([]));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs::read_dir(workspace.0.join("lambda/state.lambda"))
+        .unwrap()
+        .next()
+        .is_some()
+    {
+        assert!(Instant::now() < deadline, "destroy left native image files");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    functions.stop().await;
+    registry.stop().await;
+    logs.stop().await;
+}
+#[tokio::test]
+#[ignore = "requires independent Lambda/ECR/Logs binaries, native guest runtime and Terraform"]
+async fn terraform_native_image_provider_5() {
+    terraform_image_lifecycle("5.100.0").await;
+}
+#[tokio::test]
+#[ignore = "requires independent Lambda/ECR/Logs binaries, native guest runtime and Terraform"]
+async fn terraform_native_image_provider_6() {
+    terraform_image_lifecycle("6.74.0").await;
 }
