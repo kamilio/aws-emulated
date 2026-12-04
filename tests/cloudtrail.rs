@@ -68,7 +68,11 @@ async fn embedded_history_selectors_and_pending_delivery_survive_restart() {
         .unwrap()["LatestDeliveryError"]
             .as_str()
             .unwrap()
-            .contains("discovery")
+            .contains(if cfg!(feature = "s3") {
+                "NoSuchBucket"
+            } else {
+                "discovery"
+            })
     );
     cloudtrail::handle(
         &store,
@@ -175,6 +179,180 @@ fn history_retention_and_receipts_are_scoped() {
             .len(),
         1
     );
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn local_self_capture_failure_rolls_back_object_and_acknowledgement() {
+    use axum::{
+        body::Bytes,
+        http::{HeaderMap, Method},
+    };
+    let root = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("cloudtrail-self-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&root.join("state.sqlite")).unwrap();
+    let ctx = Context {
+        account: "000000000000".into(),
+        region: "us-east-1".into(),
+        endpoint: "http://localhost".into(),
+        identity: None,
+        access_key: String::new(),
+    };
+    assert_eq!(
+        aws_mock::s3::handle(
+            &store,
+            &ctx,
+            &Method::PUT,
+            &"/audit-bucket".parse().unwrap(),
+            &HeaderMap::new(),
+            Bytes::new()
+        )
+        .status(),
+        200
+    );
+    cloudtrail::handle(
+        &store,
+        &ctx,
+        "CreateTrail",
+        &json!({"Name":"audit-trail","S3BucketName":"audit-bucket"}),
+    )
+    .unwrap();
+    cloudtrail::handle(&store,&ctx,"PutEventSelectors",&json!({"TrailName":"audit-trail","EventSelectors":[{"IncludeManagementEvents":false,"DataResources":[{"Type":"AWS::S3::Object","Values":["arn:aws:s3:::*/*"]}]}]})).unwrap();
+    cloudtrail::handle(&store, &ctx, "StartLogging", &json!({"Name":"audit-trail"})).unwrap();
+    let record = json!({"eventID":uuid::Uuid::new_v4().to_string(),"recipientAccountId":ctx.account,"awsRegion":ctx.region,"eventTime":chrono::Utc::now().to_rfc3339(),"eventSource":"s3.amazonaws.com","eventName":"PutObject","eventCategory":"Data","readOnly":false,"resources":[{"type":"AWS::S3::Object","ARN":"arn:aws:s3:::source/seed"}]});
+    cloudtrail::ingest(&store, &ctx, &json!({"Events":[record]})).unwrap();
+    store.lock().unwrap().execute_batch("CREATE TRIGGER fail_self BEFORE INSERT ON cloudtrail_receipts BEGIN SELECT RAISE(ABORT,'self capture failed'); END;").unwrap();
+    assert_eq!(cloudtrail::deliver(&store, None).await.unwrap(), 0);
+    {
+        let db = store.lock().unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM s3_objects", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM cloudtrail_deliveries", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        db.execute_batch("DROP TRIGGER fail_self; UPDATE cloudtrail_deliveries SET retry_at=0;")
+            .unwrap();
+    }
+    assert_eq!(cloudtrail::deliver(&store, None).await.unwrap(), 1);
+    {
+        let db = store.lock().unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM s3_objects", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM cloudtrail_deliveries", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+    cloudtrail::handle(&store, &ctx, "StopLogging", &json!({"Name":"audit-trail"})).unwrap();
+    assert_eq!(cloudtrail::deliver(&store, None).await.unwrap(), 1);
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM cloudtrail_deliveries", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn s3_selector_forms_keep_bucket_boundaries_and_literal_key_prefixes() {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("cloudtrail-selectors-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&root.join("state.sqlite")).unwrap();
+    // These cases follow Floci's CloudTrailSelectorMatchingTest, including its
+    // permissive whole-bucket forms and the object-only wildcard.
+    for (region, partition) in [
+        ("us-east-1", "aws"),
+        ("cn-north-1", "aws-cn"),
+        ("us-gov-west-1", "aws-us-gov"),
+    ] {
+        let ctx = Context {
+            account: "000000000000".into(),
+            region: region.into(),
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        cloudtrail::handle(
+            &store,
+            &ctx,
+            "CreateTrail",
+            &json!({"Name":"selector-trail","S3BucketName":"audit-bucket"}),
+        )
+        .unwrap();
+        cloudtrail::handle(
+            &store,
+            &ctx,
+            "StartLogging",
+            &json!({"Name":"selector-trail"}),
+        )
+        .unwrap();
+        for (tail, bucket, key, expected) in [
+            ("", "source", Some("a"), true),
+            ("::: /", "source", Some("a"), false),
+            (":::", "source", None, true),
+            (":::/", "source", Some("a"), true),
+            (":::*", "source", None, true),
+            (":::*/*", "source", None, false),
+            (":::*/*", "source", Some("a/b"), true),
+            (":::source", "source-other", Some("a"), false),
+            (":::source", "source", None, true),
+            (":::source/", "source", None, true),
+            (":::source/", "other", Some("a"), false),
+            (":::source/logs", "source", Some("logs-v2/a"), true),
+            (":::source/logs/", "source", Some("logs-v2/a"), false),
+            (":::source/logs/", "source", None, false),
+            (":::source/logs/", "source", Some("logs/a"), true),
+            (":::source/log*", "source", Some("logs/a"), false),
+        ] {
+            let selector = format!("arn:{partition}:s3{tail}");
+            cloudtrail::handle(&store,&ctx,"PutEventSelectors",&json!({"TrailName":"selector-trail","EventSelectors":[{"IncludeManagementEvents":false,"DataResources":[{"Type":"AWS::S3::Object","Values":[selector]}]}]})).unwrap();
+            let resource = format!(
+                "arn:{partition}:s3:::{bucket}{}",
+                key.map_or(String::new(), |key| format!("/{key}"))
+            );
+            let record = json!({"eventID":uuid::Uuid::new_v4().to_string(),"recipientAccountId":ctx.account,"awsRegion":ctx.region,"eventTime":chrono::Utc::now().to_rfc3339(),"eventSource":"s3.amazonaws.com","eventName":"GetObject","eventCategory":"Data","readOnly":true,"resources":[{"type":if key.is_some(){"AWS::S3::Object"}else{"AWS::S3::Bucket"},"ARN":resource}]});
+            cloudtrail::ingest(&store, &ctx, &json!({"Events":[record]})).unwrap();
+            let db = store.lock().unwrap();
+            let count = db
+                .query_row("SELECT count(*) FROM cloudtrail_deliveries", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap();
+            assert_eq!(count, i64::from(expected), "{selector}, {resource}");
+            db.execute("DELETE FROM cloudtrail_deliveries", []).unwrap();
+        }
+        cloudtrail::handle(
+            &store,
+            &ctx,
+            "DeleteTrail",
+            &json!({"Name":"selector-trail"}),
+        )
+        .unwrap();
+    }
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -174,6 +174,7 @@ pub(in crate::lambda::mappings) async fn finish(
                     None,
                     None,
                     "application/json",
+                    None,
                 )
                 .await
         }

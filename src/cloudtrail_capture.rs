@@ -6,11 +6,7 @@ use serde_json::{Value, json};
 /// Select the owner once. Removing discovery or changing compiled modules does not retarget history.
 pub fn configure(store: &Store, services: Option<&Discovery>) -> Result<(), Error> {
     let db = store.lock()?;
-    if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM cloudtrail_capture_owner WHERE id=1)",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
+    if owner(&db)?.is_some() {
         return Ok(());
     }
     let owner = if cfg!(feature = "cloudtrail") {
@@ -20,6 +16,8 @@ pub fn configure(store: &Store, services: Option<&Discovery>) -> Result<(), Erro
     } else {
         return Ok(());
     };
+    db.execute_batch("CREATE TABLE IF NOT EXISTS cloudtrail_capture_owner(id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS cloudtrail_capture_pending(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);")?;
     db.execute(
         "INSERT OR IGNORE INTO cloudtrail_capture_owner(id,owner) VALUES(1,?1)",
         [owner],
@@ -38,18 +36,24 @@ pub fn record(
     parameters: Value,
     error: Option<&Error>,
 ) -> Result<(), Error> {
-    configure(store, None)?;
-    let owner: Option<String> = store
-        .lock()?
-        .query_row(
-            "SELECT owner FROM cloudtrail_capture_owner WHERE id=1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(owner) = owner else {
-        return Ok(());
-    };
+    capture(
+        store,
+        ctx,
+        &event(
+            ctx, service, action, read_only, resources, parameters, error,
+        ),
+    )
+}
+
+fn event(
+    ctx: &Context,
+    service: &str,
+    action: &str,
+    read_only: bool,
+    resources: Value,
+    parameters: Value,
+    error: Option<&Error>,
+) -> Value {
     let arn = ctx
         .identity
         .as_ref()
@@ -70,13 +74,35 @@ pub fn record(
     if let Some(error) = error {
         event["errorCode"] = json!(error.code);
     }
+    event
+}
+
+pub(crate) fn capture(store: &Store, ctx: &Context, event: &Value) -> Result<(), Error> {
+    configure(store, None)?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    persist(&tx, ctx, event)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Capture alongside a service write when both live in the same database.
+pub(crate) fn persist(
+    db: &rusqlite::Connection,
+    ctx: &Context,
+    event: &Value,
+) -> Result<(), Error> {
+    let owner = owner(db)?;
+    let Some(owner) = owner else {
+        return Ok(());
+    };
     #[cfg(feature = "cloudtrail")]
     if owner == "local" {
-        crate::cloudtrail::ingest(store, ctx, &json!({"Events":[event]}))?;
+        crate::cloudtrail::record_event(db, ctx, event)?;
         return Ok(());
     }
     let _ = owner;
-    store.lock()?.execute(
+    db.execute(
         "INSERT INTO cloudtrail_capture_pending(id,account,region,document) VALUES(?1,?2,?3,?4)",
         params![
             event["eventID"].as_str(),
@@ -86,6 +112,43 @@ pub fn record(
         ],
     )?;
     Ok(())
+}
+
+#[cfg(feature = "s3")]
+pub(crate) fn s3_event(
+    ctx: &Context,
+    action: &str,
+    read_only: bool,
+    bucket: &str,
+    key: Option<&str>,
+    user_agent: &str,
+    error: Option<&Error>,
+) -> Value {
+    let arn = format!("arn:{}:s3:::{bucket}", ctx.partition());
+    let mut resources = vec![json!({"type":"AWS::S3::Bucket","ARN":arn,"accountId":ctx.account})];
+    if let Some(key) = key {
+        resources.push(json!({"type":"AWS::S3::Object","ARN":format!("{arn}/{key}")}));
+    }
+    let suffix = if ctx.partition() == "aws-cn" {
+        "amazonaws.com.cn"
+    } else {
+        "amazonaws.com"
+    };
+    let mut parameters = json!({"bucketName":bucket,"Host":format!("{bucket}.s3.{suffix}")});
+    if let Some(key) = key {
+        parameters["key"] = json!(key);
+    }
+    let mut record = event(
+        ctx,
+        "s3",
+        action,
+        read_only,
+        json!(resources),
+        parameters,
+        error,
+    );
+    record["userAgent"] = json!(user_agent);
+    record
 }
 
 pub fn management(
@@ -161,14 +224,7 @@ pub fn management(
 }
 
 pub async fn deliver(store: &Store, services: Option<&Discovery>) -> Result<usize, Error> {
-    let owner: Option<String> = store
-        .lock()?
-        .query_row(
-            "SELECT owner FROM cloudtrail_capture_owner WHERE id=1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let owner = owner(&*store.lock()?)?;
     let Some(owner) = owner else {
         return Ok(0);
     };
@@ -226,4 +282,17 @@ pub async fn deliver(store: &Store, services: Option<&Discovery>) -> Result<usiz
         delivered += 1;
     }
     Ok(delivered)
+}
+
+fn owner(db: &rusqlite::Connection) -> Result<Option<String>, Error> {
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloudtrail_capture_owner')", [], |r| r.get::<_,bool>(0))? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT owner FROM cloudtrail_capture_owner WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
 }

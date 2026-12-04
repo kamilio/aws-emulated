@@ -122,7 +122,7 @@ def test_selected_s3_events_deliver_gzip_retry_outages_and_preserve_destinations
     s3.get_object(Bucket=source,Key='selected/a')['Body'].read()
     records=until(lambda:delivered(s3,dest,'PutObject'))
     assert len(records)==1 and records[0][0].startswith('one/AWSLogs/000000000000/CloudTrail/us-east-1/')
-    record=records[0][1];assert record['requestParameters']=={'bucketName':source,'key':'selected/a'}
+    record=records[0][1];assert record['requestParameters']=={'bucketName':source,'key':'selected/a','Host':source+'.s3.amazonaws.com'}
     assert 'never log this body' not in json.dumps(record)
     assert api.lookup_events(LookupAttributes=[{'AttributeKey':'EventName','AttributeValue':'PutObject'}])['Events']==[]
     # A destination outage retains immutable gzip bytes and its original prefix.
@@ -304,3 +304,89 @@ def test_s3_delivery_ack_failure_preserves_pending_payload(emulator,services,nam
         assert version['Key']==key
         assert s3.get_object(Bucket=dest,Key=key,VersionId=version['VersionId'])['Body'].read()==body
     assert not api.get_trail_status(Name=name)['LatestDeliveryError']
+
+
+@pytest.mark.parametrize('independent', [False, True])
+@pytest.mark.parametrize('home,region,partition,suffix', [('us-east-1','us-west-2','aws','amazonaws.com'),('cn-north-1','cn-northwest-1','aws-cn','amazonaws.com.cn')])
+def test_circular_s3_delivery_preserves_event_region_and_partition(emulator,services,name,independent,home,region,partition,suffix):
+    if independent:
+        _,endpoint,database=services('cloudtrail');api=client(endpoint,'cloudtrail',region=home)
+        _,endpoint,_=services('s3')
+    else:
+        _,endpoint,database=emulator();api=client(endpoint,'cloudtrail',region=home)
+    s3=client(endpoint,'s3',region=home);source_api=client(endpoint,'s3',region=region)
+    source=name+'-app';dest=name+'-audit'
+    s3.create_bucket(Bucket=dest,**({'CreateBucketConfiguration':{'LocationConstraint':home}} if home!='us-east-1' else {}))
+    source_api.create_bucket(Bucket=source,CreateBucketConfiguration={'LocationConstraint':region})
+    api.create_trail(Name=name,S3BucketName=dest,IsMultiRegionTrail=True)
+    api.put_event_selectors(TrailName=name,EventSelectors=[{'ReadWriteType':'WriteOnly','IncludeManagementEvents':False,'DataResources':[{'Type':'AWS::S3::Object','Values':[f'arn:{partition}:s3:::*/*']}]}])
+    api.start_logging(Name=name)
+    source_api.put_object(Bucket=source,Key='seed',Body=b'seed')
+    try:
+        records=until(lambda:[(key,record) for key,record in delivered(s3,dest,'PutObject') if record['requestParameters']['bucketName']==dest])
+        for key,record in records:
+            assert '/CloudTrail/'+region+'/' in key
+            assert record['awsRegion']==region and record['userAgent']=='cloudtrail.amazonaws.com'
+            assert record['requestParameters']['Host']==dest+'.s3.'+suffix
+            assert {r['type'] for r in record['resources']}=={'AWS::S3::Bucket','AWS::S3::Object'}
+            assert all(r['ARN'].startswith(f'arn:{partition}:s3:::{dest}') for r in record['resources'])
+    finally:api.stop_logging(Name=name)
+    def drained():
+        with sqlite3.connect(database) as db:return db.execute('SELECT count(*) FROM cloudtrail_deliveries').fetchone()[0]==0
+    until(drained)
+    before=len(s3.list_objects_v2(Bucket=dest)['Contents']);time.sleep(.5)
+    assert len(s3.list_objects_v2(Bucket=dest)['Contents'])==before
+
+
+def test_s3_bucket_data_events_retention_alias_and_failed_reads(emulator,name):
+    from datetime import datetime,timedelta,timezone
+    import requests
+    _,endpoint,database=emulator();api=client(endpoint,'cloudtrail');s3=client(endpoint,'s3')
+    source=name+'-app';dest=name+'-audit';s3.create_bucket(Bucket=source,ObjectLockEnabledForBucket=True);s3.create_bucket(Bucket=dest)
+    version=s3.put_object(Bucket=source,Key='data',Body=b'payload')['VersionId']
+    api.create_trail(Name=name,S3BucketName=dest)
+    api.put_event_selectors(TrailName=name,EventSelectors=[{'IncludeManagementEvents':False,'DataResources':[{'Type':'AWS::S3::Object','Values':[f'arn:aws:s3:::{source}']}]}])
+    api.start_logging(Name=name)
+    s3.head_bucket(Bucket=source)
+    s3.list_object_versions(Bucket=source)
+    s3.list_objects(Bucket=source,MaxKeys=1,Marker='a')
+    s3.list_objects_v2(Bucket=source,MaxKeys=1)
+    s3.put_object_retention(Bucket=source,Key='data',VersionId=version,Retention={'Mode':'GOVERNANCE','RetainUntilDate':datetime.now(timezone.utc)+timedelta(days=1)})
+    s3.get_object_retention(Bucket=source,Key='data',VersionId=version)
+    with pytest.raises(ClientError):s3.head_object(Bucket=source,Key='missing')
+    response=requests.post(endpoint+'/'+source+'/data?select&select-type=2',data='<SelectObjectContentRequest/>',timeout=5)
+    assert response.status_code>=400
+    api.stop_logging(Name=name)
+    def drained():
+        with sqlite3.connect(database) as db:return db.execute('SELECT count(*) FROM cloudtrail_deliveries').fetchone()[0]==0
+    until(drained)
+    records=[]
+    for item in s3.list_objects_v2(Bucket=dest)['Contents']:
+        records+=json.loads(gzip.decompress(s3.get_object(Bucket=dest,Key=item['Key'])['Body'].read()))['Records']
+    assert sorted(r['eventName'] for r in records)==sorted(['HeadBucket','ListObjectVersions','ListObjects','ListObjects','PutObjectLockRetention','GetObjectRetention','HeadObject','SelectObjectContent'])
+    for record in records:
+        assert record['eventCategory']=='Data'
+        assert record['readOnly']==(record['eventName']!='PutObjectLockRetention')
+        bucket_call=record['eventName'] in ['HeadBucket','ListObjectVersions','ListObjects']
+        assert ('key' not in record['requestParameters'])==bucket_call
+        assert len(record['resources'])==(1 if bucket_call else 2)
+        if record['eventName'] in ['HeadObject','SelectObjectContent']:assert record['errorCode']
+    for action in ['HeadBucket','ListObjectVersions','PutObjectLockRetention']:
+        assert event(api,action)==[]
+
+
+def test_independent_self_capture_failure_rolls_back_s3_delivery(services,name):
+    _,endpoint,_=services('cloudtrail');api=client(endpoint,'cloudtrail')
+    _,endpoint,database=services('s3');s3=client(endpoint,'s3')
+    source=name+'-app';dest=name+'-audit';s3.create_bucket(Bucket=source);s3.create_bucket(Bucket=dest)
+    api.create_trail(Name=name,S3BucketName=dest)
+    api.put_event_selectors(TrailName=name,EventSelectors=[{'ReadWriteType':'WriteOnly','IncludeManagementEvents':False,'DataResources':[{'Type':'AWS::S3::Object','Values':['arn:aws:s3:::*/*']}]}])
+    api.start_logging(Name=name)
+    with sqlite3.connect(database) as db:db.execute("CREATE TRIGGER fail_self BEFORE INSERT ON cloudtrail_capture_pending WHEN json_extract(NEW.document,'$.userAgent')='cloudtrail.amazonaws.com' BEGIN SELECT RAISE(ABORT,'injected self capture failure'); END")
+    s3.put_object(Bucket=source,Key='seed',Body=b'payload')
+    until(lambda:api.get_trail_status(Name=name).get('LatestDeliveryError'))
+    assert s3.list_objects_v2(Bucket=dest).get('Contents',[])==[]
+    with sqlite3.connect(database) as db:db.execute('DROP TRIGGER fail_self')
+    try:
+        until(lambda:[record for _,record in delivered(s3,dest,'PutObject') if record.get('userAgent')=='cloudtrail.amazonaws.com'])
+    finally:api.stop_logging(Name=name)

@@ -135,7 +135,9 @@ def test_s3_cors_virtual_host_presigned_requests_and_independent_build(emulator,
     assert preflight(endpoint,name).status_code==200
     with sqlite3.connect(database) as db:
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert all(table.startswith(('s3_','sqlite_')) for table in tables)
+        # The CLI's existing discovery layer tracks remote credential identities.
+        assert all(table.startswith(('s3_','sqlite_')) or table=='discovered_credentials' for table in tables)
+        assert db.execute('SELECT count(*) FROM discovered_credentials').fetchone()[0]==0
 
 
 def test_s3_cors_embedded_router_preflight_and_object_errors(tmp_path,name):

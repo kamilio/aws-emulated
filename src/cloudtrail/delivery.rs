@@ -2,9 +2,11 @@ use super::*;
 
 /// Deliver bounded persisted batches. Local writes and acknowledgements share a transaction.
 pub async fn deliver(store: &Store, services: Option<&Discovery>) -> Result<usize, Error> {
+    #[cfg(feature = "s3")]
+    crate::cloudtrail_capture::configure(store, None)?;
     let rows = {
         let db = store.lock()?;
-        let mut stmt=db.prepare("SELECT id,trail,account,region,destination,owner,key,body,attempts FROM cloudtrail_deliveries WHERE retry_at<=?1 ORDER BY retry_at,rowid LIMIT 100")?;
+        let mut stmt=db.prepare("SELECT id,trail,account,region,destination,owner,key,body,attempts,event_region FROM cloudtrail_deliveries WHERE retry_at<=?1 ORDER BY retry_at,rowid LIMIT 100")?;
         stmt.query_map([now()], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -16,12 +18,13 @@ pub async fn deliver(store: &Store, services: Option<&Discovery>) -> Result<usiz
                 r.get::<_, String>(6)?,
                 r.get::<_, Vec<u8>>(7)?,
                 r.get::<_, u32>(8)?,
+                r.get::<_, String>(9)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
     let mut count = 0;
-    for (id, trail, account, region, raw, owner, key, body, attempts) in rows {
+    for (id, trail, account, region, raw, owner, key, body, attempts, event_region) in rows {
         let destination: Value = serde_json::from_str(&raw)?;
         let ctx = context(&account, &region);
         let bucket = destination["S3BucketName"].as_str().expect("bucket");
@@ -66,6 +69,17 @@ pub async fn deliver(store: &Store, services: Option<&Discovery>) -> Result<usiz
                         prepared.as_ref(),
                     )?;
                     acknowledge(&tx, &id, &trail)?;
+                    let event_ctx = context(&account, &event_region);
+                    let event = crate::cloudtrail_capture::s3_event(
+                        &event_ctx,
+                        "PutObject",
+                        false,
+                        bucket,
+                        Some(&key),
+                        "cloudtrail.amazonaws.com",
+                        None,
+                    );
+                    crate::cloudtrail_capture::persist(&tx, &event_ctx, &event)?;
                     tx.commit()?;
                     return Ok(true);
                 }
@@ -86,6 +100,7 @@ pub async fn deliver(store: &Store, services: Option<&Discovery>) -> Result<usiz
                     Some("gzip"),
                     kms,
                     "application/x-gzip",
+                    Some(&event_region),
                 )
                 .await?;
             let mut db = store.lock()?;

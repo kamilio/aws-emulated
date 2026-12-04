@@ -170,7 +170,9 @@ fn handle_prepared(
         })
     };
     #[cfg(feature = "discovery")]
-    if website_bucket.is_none() && let Err(error) = audit::record(store, &ctx, method, uri, headers, result.as_ref().err()) {
+    if website_bucket.is_none()
+        && !(method == Method::PUT && headers.contains_key("x-aws-emulated-cloudtrail-event-region") && result.as_ref().is_ok_and(|r| r.status().is_success()))
+        && let Err(error) = audit::record(store, &ctx, method, uri, headers, result.as_ref().err().or_else(|| result.as_ref().ok()?.extensions().get::<std::sync::Arc<Error>>().map(std::sync::Arc::as_ref))) {
         tracing::error!(%error, "CloudTrail S3 event capture failed");
     }
     let mut response = result.unwrap_or_else(|error| {
@@ -187,7 +189,7 @@ fn handle_prepared(
 }
 
 pub fn error_response(error: Error) -> Response {
-    xml_response(
+    let mut response = xml_response(
         error.status,
         "Error",
         &format!(
@@ -196,7 +198,10 @@ pub fn error_response(error: Error) -> Response {
             field("Message", &error.message),
             field("RequestId", &uuid::Uuid::new_v4().to_string())
         ),
-    )
+    );
+    // Preserve the structured failure for audit capture after CORS handling.
+    response.extensions_mut().insert(std::sync::Arc::new(error));
+    response
 }
 
 fn dispatch(
@@ -328,6 +333,10 @@ fn dispatch(
         cors::apply(&config, method, headers, &mut response)?;
         response
     };
+    #[cfg(feature = "discovery")]
+    if method == Method::PUT && headers.contains_key("x-aws-emulated-cloudtrail-event-region") {
+        audit::record_delivery(&tx, ctx, headers, bucket, key)?;
+    }
     tx.commit()?;
     Ok(result)
 }
@@ -1311,7 +1320,7 @@ fn object_operation(
         } else {
             StatusCode::NOT_FOUND
         };
-        let mut response = xml_response(status, "Error", &field("Code", "NoSuchKey"));
+        let mut response = error_response(s3_error(status, "NoSuchKey", "The requested version is a delete marker"));
         response
             .headers_mut()
             .insert("x-amz-delete-marker", "true".parse().expect("header"));

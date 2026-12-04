@@ -14,6 +14,9 @@ pub async fn handle(
 ) -> Response {
     let mut resolved = ctx.clone();
     if let Err(error) = resolved.resolve_credentials_discovered(store, Some(services), headers, uri).await {
+        if let Err(capture_error) = audit::record(store, &resolved, method, uri, headers, Some(&error)) {
+            tracing::error!(%capture_error, "CloudTrail S3 failure capture failed");
+        }
         let mut response = error_response(error);
         if *method == Method::HEAD { *response.body_mut() = axum::body::Body::empty(); }
         return response;
@@ -45,6 +48,9 @@ pub async fn handle(
         return match prepared {
             Ok((headers, body, prepared)) => super::handle_prepared(store, ctx, method, uri, &headers, body, Some(&prepared)),
             Err(error) => {
+                if let Err(capture_error) = audit::record(store, ctx, method, uri, headers, Some(&error)) {
+                    tracing::error!(%capture_error, "CloudTrail S3 failure capture failed");
+                }
                 let mut response = error_response(error);
                 let config = (|| {
                     let path = decode(uri.path().strip_prefix('/').unwrap_or_default())?;

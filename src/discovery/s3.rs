@@ -145,6 +145,7 @@ impl Discovery {
             encoding,
             kms,
             "application/octet-stream",
+            None,
         )
         .await
     }
@@ -158,6 +159,7 @@ impl Discovery {
         encoding: Option<&str>,
         kms: Option<&str>,
         content_type: &str,
+        cloudtrail_region: Option<&str>,
     ) -> Result<(), Error> {
         let mut builder = self
             .request(ctx, "s3")?
@@ -168,6 +170,11 @@ impl Discovery {
             .header("content-type", content_type)
             .header("x-amz-checksum-algorithm", "CRC32")
             .body(data);
+        if let Some(region) = cloudtrail_region {
+            builder = builder
+                .header("x-aws-emulated-cloudtrail-event-region", region)
+                .header("user-agent", "cloudtrail.amazonaws.com");
+        }
         if let Some(encoding) = encoding {
             builder = builder.header("content-encoding", encoding);
         }

@@ -5,6 +5,7 @@ mod events;
 mod selectors;
 use crate::{Context, Error, Store, discovery::Discovery};
 pub use delivery::deliver;
+pub(crate) use events::record as record_event;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

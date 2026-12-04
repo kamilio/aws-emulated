@@ -2,7 +2,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::io::Write;
 
-pub(super) fn record(db: &Connection, ctx: &Context, event: &Value) -> Result<(), Error> {
+pub(crate) fn record(db: &Connection, ctx: &Context, event: &Value) -> Result<(), Error> {
     let id = required(event, "eventID")?;
     if uuid::Uuid::parse_str(id).is_err()
         || event["recipientAccountId"] != ctx.account

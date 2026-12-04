@@ -429,22 +429,11 @@ pub(super) fn object(
         )
     })?;
     if object.deleted {
-        let mut result = xml_response(
-            if version.is_some() {
-                StatusCode::METHOD_NOT_ALLOWED
-            } else {
-                StatusCode::NOT_FOUND
-            },
-            "Error",
-            &field(
-                "Code",
-                if version.is_some() {
-                    "MethodNotAllowed"
-                } else {
-                    "NoSuchKey"
-                },
-            ),
-        );
+        let mut result = error_response(s3_error(
+            if version.is_some() { StatusCode::METHOD_NOT_ALLOWED } else { StatusCode::NOT_FOUND },
+            if version.is_some() { "MethodNotAllowed" } else { "NoSuchKey" },
+            "The requested version is a delete marker",
+        ));
         result
             .headers_mut()
             .insert("x-amz-delete-marker", "true".parse().expect("header"));

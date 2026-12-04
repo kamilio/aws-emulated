@@ -218,19 +218,63 @@ pub(super) fn matches(selected: &Value, trail: &Value, event: &Value) -> bool {
                         .into_iter()
                         .flatten()
                         .any(|actual| {
-                            r["Type"] == actual["type"]
+                            let s3 = r["Type"] == "AWS::S3::Object"
+                                && event["eventSource"] == "s3.amazonaws.com"
+                                && matches!(
+                                    actual["type"].as_str(),
+                                    Some("AWS::S3::Object" | "AWS::S3::Bucket")
+                                );
+                            (s3 || r["Type"] == actual["type"])
                                 && r["Values"]
                                     .as_array()
                                     .into_iter()
                                     .flatten()
                                     .filter_map(Value::as_str)
                                     .any(|prefix| {
-                                        actual["ARN"]
-                                            .as_str()
-                                            .is_some_and(|arn| arn.starts_with(prefix))
+                                        actual["ARN"].as_str().is_some_and(|arn| {
+                                            if s3 {
+                                                s3_resource_matches(prefix, arn)
+                                            } else {
+                                                arn.starts_with(prefix)
+                                            }
+                                        })
                                     })
                         })
                 })
         }
     })
+}
+
+// Floci accepts the console's bare S3 ARN and whole-bucket wildcard forms.
+// Key prefixes are literal; a bucket name is always matched as a complete name.
+fn s3_resource_matches(configured: &str, actual: &str) -> bool {
+    let Some((head, resource)) = actual.split_once(":::") else {
+        return false;
+    };
+    if !head.ends_with(":s3") {
+        return false;
+    }
+    if configured == head {
+        return true;
+    }
+    let Some(tail) = configured.strip_prefix(&format!("{head}:::")) else {
+        return false;
+    };
+    if matches!(tail, "" | "/" | "*") {
+        return true;
+    }
+    let (bucket, key) = resource
+        .split_once('/')
+        .map_or((resource, None), |(b, k)| (b, Some(k)));
+    let (wanted, prefix) = tail
+        .split_once('/')
+        .map_or((tail, None), |(b, k)| (b, Some(k)));
+    if wanted != "*" && wanted != bucket {
+        return false;
+    }
+    match prefix {
+        None | Some("") => true,
+        Some("*" | "*/*") => key.is_some(),
+        Some(prefix) => key.is_some_and(|key| key.starts_with(prefix)),
+    }
 }
