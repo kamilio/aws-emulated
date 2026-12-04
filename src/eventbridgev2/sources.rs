@@ -10,24 +10,34 @@ fn now() -> f64 {
 fn failed() -> Error {
     invalid("EventSource forwarding could not be provisioned: InvalidEventPatternException")
 }
-fn own_arn(ctx: &Context, arn: &str) -> Result<(), Error> {
-    let prefix = format!(
-        "arn:{}:events:{}:{}:event-sourcev2/",
-        ctx.partition(),
-        ctx.region,
-        ctx.account
-    );
-    if !arn.starts_with(&prefix) {
-        return Err(error(
-            "ResourceNotFoundException",
-            "Resource does not exist",
-            StatusCode::NOT_FOUND,
-        ));
+pub(super) fn endpoint_region(ctx: &Context, arn: &str, member: &str) -> Result<(), Error> {
+    let parts: Vec<_> = arn.splitn(6, ':').collect();
+    if parts.get(1).copied() != Some(ctx.partition()) || parts.get(3).copied() != Some(ctx.region.as_str()) {
+        return Err(invalid(format!("The region or partition in {member} does not match this endpoint")));
     }
     Ok(())
 }
+pub(super) fn own_account(ctx: &Context, arn: &str) -> Result<(), Error> {
+    if arn.split(':').nth(4) != Some(ctx.account.as_str()) {
+        return Err(error("AccessDeniedException", "Access denied.", StatusCode::FORBIDDEN));
+    }
+    Ok(())
+}
+pub(super) fn check_arn(ctx: &Context, arn: &str, member: &str) -> Result<(), Error> {
+    endpoint_region(ctx, arn, member)?;
+    own_account(ctx, arn)
+}
+pub(super) fn require_bus(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    let name = arn.rsplit('/').nth(1).unwrap_or_default();
+    let saved: Option<String> = db.query_row("SELECT document FROM eventbridgev2_buses WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|r.get(0)).optional()?;
+    let doc: Value = serde_json::from_str(&saved.ok_or_else(||error("ResourceNotFoundException", "Resource does not exist", StatusCode::NOT_FOUND))?)?;
+    if doc["EventBusArn"] != arn {
+        return Err(error("ResourceNotFoundException",format!("Event bus not found: {name}"),StatusCode::NOT_FOUND));
+    }
+    Ok(doc)
+}
 pub(super) fn read(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
-    own_arn(ctx, arn)?;
+    check_arn(ctx, arn, "EventSourceArn")?;
     let value: Option<String> = db
         .query_row(
             "SELECT document FROM eventbridgev2_sources WHERE account=?1 AND region=?2 AND arn=?3",
@@ -38,7 +48,7 @@ pub(super) fn read(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, E
     serde_json::from_str(&value.ok_or_else(|| {
         error(
             "ResourceNotFoundException",
-            "Resource does not exist",
+            format!("EventSource not found: {arn}"),
             StatusCode::NOT_FOUND,
         )
     })?)
@@ -250,7 +260,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         }
         return Ok(serde_json::from_str(&document)?);
     }
-    super::read(db, ctx, bus)?;
+    require_bus(db, ctx, bus)?;
     if let Some(partner) = config[PARTNER]["PartnerEventSourceArn"].as_str() {
         let source = partner
             .splitn(6, ':')
@@ -304,7 +314,7 @@ fn update(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             StatusCode::CONFLICT,
         ));
     }
-    super::read(db, ctx, required(&doc, "EventBusArn")?)?;
+    require_bus(db, ctx, required(&doc, "EventBusArn")?)?;
     not_busy(db, arn)?;
     description(input, &mut doc)?;
     doc["LastModifiedTime"] = json!(now());
@@ -352,6 +362,21 @@ pub(super) async fn dispatch(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    if action == "CreateEventSource" {
+        let bus = required(input, "EventBusArn")?;
+        endpoint_region(ctx, bus, "EventBusArn")?;
+        let webhook = &input["Configuration"]["WebhookEventsConfiguration"];
+        if let Some(role) = text(webhook, "RoleArn")? { own_account(ctx, role)?; }
+        if let Some(tags) = input.get("Tags").and_then(Value::as_object) { reserved(tags.keys())?; }
+        own_account(ctx, bus)?;
+        webhooks::key_scope(ctx, webhook)?;
+        text(input, "ClientToken")?.ok_or_else(|| invalid("ClientToken is required"))?;
+    } else if action == "UpdateEventSource" {
+        check_arn(ctx, required(input, "EventSourceArn")?, "EventSourceArn")?;
+        if let Some(role) = text(&input["Configuration"]["WebhookEventsConfiguration"], "RoleArn")? { own_account(ctx, role)?; }
+    } else if action == "RevokeResource" {
+        check_arn(ctx, required(input, "Arn")?, "Arn")?;
+    }
     if (action == "CreateEventSource" && input["Configuration"].get("WebhookEventsConfiguration").is_some_and(|v| !v.is_null()))
         || (matches!(action, "UpdateEventSource" | "DeleteEventSource") && input["EventSourceArn"].as_str().is_some_and(|v| v.contains(":event-sourcev2/webhook/")))
     {
@@ -443,6 +468,7 @@ pub(super) async fn dispatch(
 }
 fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let bus = text(input, "EventBusArn")?;
+    if let Some(bus) = bus { endpoint_region(ctx, bus, "EventBusArn")?; }
     let prefix = text(input, "NamePrefix")?;
     if let Some(prefix) = prefix {
         name(prefix, "NamePrefix")?;
@@ -461,21 +487,22 @@ fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let mut last = String::new();
     if let Some(token) = text(input, "NextToken")? {
         if token.len() > 4096 {
-            return Err(invalid("Invalid NextToken"));
+            return Err(invalid("Invalid nextToken"));
         }
         let value: Value = serde_json::from_slice(
             &URL_SAFE_NO_PAD
                 .decode(token)
-                .map_err(|_| invalid("Invalid NextToken"))?,
+                .map_err(|_| invalid("Invalid nextToken"))?,
         )
-        .map_err(|_| invalid("Invalid NextToken"))?;
+        .map_err(|_| invalid("Invalid nextToken"))?;
         if value["scope"] != binding {
-            return Err(invalid("Invalid NextToken"));
+            return Err(invalid("Invalid nextToken"));
         }
         last = required(&value, "last")?.into();
     }
     if let Some(bus) = bus {
-        super::read(db, ctx, bus)?;
+        if bus.split(':').nth(4) != Some(ctx.account.as_str()) { return Err(error("ResourceNotFoundException","Resource does not exist",StatusCode::NOT_FOUND)); }
+        require_bus(db, ctx, bus)?;
     }
     let mut statement=db.prepare("SELECT document FROM eventbridgev2_sources WHERE account=?1 AND region=?2 AND (?3 IS NULL OR bus=?3) AND substr(name,1,length(?4))=?4 AND substr(arn,-25)>?5 ORDER BY substr(arn,-25) LIMIT ?6")?;
     let mut sources = Vec::new();
@@ -625,7 +652,7 @@ pub fn accept_service_event(db: &Connection, ctx: &Context, input: &Value) -> Re
     if input["RuleArn"] != rule {
         return Err(invalid("Invalid source rule"));
     }
-    super::read(db, ctx, bus)?;
+    require_bus(db, ctx, bus)?;
     let event = &input["Event"];
     if event["account"] != ctx.account
         || event["region"] != ctx.region

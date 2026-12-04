@@ -1,5 +1,6 @@
 //! Durable webhook source management with separately owned encrypted credentials.
 mod config;
+pub(super) use config::key_scope;
 mod auth;
 mod json;
 pub(super) mod ingest;
@@ -69,7 +70,7 @@ fn url(ctx: &Context) -> Result<(String, String, String), Error> {
 fn mismatch() -> Error {
     error(
         "IdempotentParameterMismatchException",
-        "ClientToken was reused with different parameters",
+        "ClientToken was used by a previous request with different parameters",
         StatusCode::CONFLICT,
     )
 }
@@ -165,8 +166,7 @@ pub(super) async fn handle(
                     .cloned()
                     .unwrap_or_default();
                 reserved(tags.keys())?;
-                tag_limit(tags.len())?;
-                super::read(&tx, ctx, bus)?;
+                sources::require_bus(&tx, ctx, bus)?;
                 let hash = fingerprint(input);
                 let previous: Option<(String,String)> = tx.query_row("SELECT arn,request FROM eventbridgev2_sources WHERE account=?1 AND region=?2 AND token=?3",params![ctx.account,ctx.region,token],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
                 if let Some((previous, saved)) = previous {
@@ -176,6 +176,7 @@ pub(super) async fn handle(
                     arn = previous;
                 } else {
                     if tx.query_row("SELECT EXISTS(SELECT 1 FROM eventbridgev2_sources WHERE account=?1 AND region=?2 AND name=?3)",params![ctx.account,ctx.region,source_name],|r|r.get::<_,bool>(0))? { return Err(error("ResourceAlreadyExistsException", "Resource already exists", StatusCode::CONFLICT)); }
+                    tag_limit(tags.len())?;
                     arn = format!(
                         "arn:{}:events:{}:{}:event-sourcev2/webhook/{source_name}/{}",
                         ctx.partition(),
@@ -215,6 +216,12 @@ pub(super) async fn handle(
             "UpdateEventSource" => {
                 arn = required(input, "EventSourceArn")?.to_owned();
                 let mut doc = sources::read(&tx, ctx, &arn)?;
+                let previous = &doc["Configuration"][WEBHOOK];
+                let replacement = input
+                    .get("Configuration")
+                    .filter(|v| !v.is_null())
+                    .map(|c| config::validate(ctx, c, Some(previous)))
+                    .transpose()?;
                 if doc["Revoked"] == true {
                     return Err(error(
                         "InvalidStateException",
@@ -223,12 +230,6 @@ pub(super) async fn handle(
                     ));
                 }
                 sources::not_busy(&tx, &arn)?;
-                let previous = &doc["Configuration"][WEBHOOK];
-                let replacement = input
-                    .get("Configuration")
-                    .filter(|v| !v.is_null())
-                    .map(|c| config::validate(ctx, c, Some(previous)))
-                    .transpose()?;
                 let old_key = text(previous, "KmsKeyIdentifier")?.unwrap_or("").to_owned();
                 sources::description(input, &mut doc)?;
                 doc["LastModifiedTime"] = json!(now());
@@ -268,15 +269,11 @@ pub(super) async fn handle(
             }
             "RotateWebhookCredentials" => {
                 arn = required(input, "EventSourceArn")?.to_owned();
+                sources::check_arn(ctx, &arn, "EventSourceArn")?;
+                let client = text(input, "ClientToken")?.ok_or_else(|| invalid("ClientToken is required"))?;
+                let credential = config::rotation_member(input)?;
                 let doc = sources::read(&tx, ctx, &arn)?;
-                if doc["Configuration"].get(WEBHOOK).is_none() {
-                    return Err(invalid("Source is not a webhook"));
-                }
-                let client = required(input, "ClientToken")?;
-                if client.len() > 64 || !client.bytes().all(|b| (33..=126).contains(&b)) {
-                    return Err(invalid("Invalid ClientToken"));
-                }
-                let value = config::rotation(&doc["Configuration"][WEBHOOK], input)?;
+                let value = config::rotation(&doc["Configuration"][WEBHOOK], credential)?;
                 let hash = fingerprint(input);
                 tx.execute("DELETE FROM eventbridgev2_rotations WHERE arn=?1 AND expires>0 AND expires<=?2",params![arn,now()])?;
                 let previous:Option<(String,f64)>=tx.query_row("SELECT request,expires FROM eventbridgev2_rotations WHERE arn=?1 AND token=?2",params![arn,client],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;

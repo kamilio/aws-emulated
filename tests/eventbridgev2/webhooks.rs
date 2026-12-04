@@ -439,3 +439,7 @@ mod native;
 #[cfg(all(feature="secretsmanager",feature="kms"))]
 #[path = "webhook_ingestion.rs"]
 mod ingestion;
+
+#[cfg(all(feature="secretsmanager",feature="kms"))]
+#[path = "webhook_semantics.rs"]
+mod semantics;

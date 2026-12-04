@@ -1,0 +1,986 @@
+[ {
+  "test" : "authConfigurationMustSetExactlyOneMember",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : { },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration must set exactly one of StaticTokenAuthConfiguration, BasicHttpAuthConfiguration or HmacAuthConfiguration"
+}, {
+  "test" : "authConfigurationMustSetExactlyOneMember",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "X-T"
+        },
+        "BasicHttpAuthConfiguration" : { }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration must set exactly one of StaticTokenAuthConfiguration, BasicHttpAuthConfiguration or HmacAuthConfiguration"
+}, {
+  "test" : "basicAuthNeedsBothCredentialsOrNeither",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "BasicHttpAuthConfiguration" : {
+          "Username" : "u"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.BasicHttpAuthConfiguration must set both Username and Password, or neither. Supplying only one is not valid; omit both to have EventBridge generate the credential."
+}, {
+  "test" : "basicAuthNeedsBothCredentialsOrNeither",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "BasicHttpAuthConfiguration" : {
+          "Password" : "secret1"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.BasicHttpAuthConfiguration must set both Username and Password, or neither. Supplying only one is not valid; omit both to have EventBridge generate the credential."
+}, {
+  "test" : "basicAuthNeedsBothCredentialsOrNeither",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "BasicHttpAuthConfiguration" : { }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "echo" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "BasicHttpAuthConfiguration" : { }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "error" : null
+}, {
+  "test" : "configurationMustHoldExactlyOneMember",
+  "configuration" : { },
+  "previous" : null,
+  "error" : "Exactly one Configuration sub-field must be provided"
+}, {
+  "test" : "configurationMustHoldExactlyOneMember",
+  "configuration" : {
+    "WebhookEventsConfiguration" : { },
+    "PartnerEventsConfiguration" : { }
+  },
+  "previous" : null,
+  "error" : "Exactly one Configuration sub-field must be provided"
+}, {
+  "test" : "hmacAcceptsTheCombinationsAwsAccepts",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "MessageIdHttpHeader" : "X-Id",
+          "Delimiter" : ",",
+          "TimestampPrefix" : "t="
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "echo" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "MessageIdHttpHeader" : "X-Id",
+          "Delimiter" : ",",
+          "TimestampPrefix" : "t="
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "error" : null
+}, {
+  "test" : "hmacAcceptsTheCombinationsAwsAccepts",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "TIMESTAMP_DOT_BODY",
+          "TimestampHttpHeader" : "X-SIG",
+          "Delimiter" : ",",
+          "SignaturePrefix" : "p=",
+          "TimestampPrefix" : "p="
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "echo" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "TIMESTAMP_DOT_BODY",
+          "TimestampHttpHeader" : "X-SIG",
+          "Delimiter" : ",",
+          "SignaturePrefix" : "p=",
+          "TimestampPrefix" : "p="
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "error" : null
+}, {
+  "test" : "hmacAcceptsTheCombinationsAwsAccepts",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "MESSAGE_ID_DOT_TIMESTAMP_DOT_BODY",
+          "TimestampHttpHeader" : "X-Ts",
+          "MessageIdHttpHeader" : "X-Sig"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "echo" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "MESSAGE_ID_DOT_TIMESTAMP_DOT_BODY",
+          "TimestampHttpHeader" : "X-Ts",
+          "MessageIdHttpHeader" : "X-Sig"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "error" : null
+}, {
+  "test" : "hmacBase64SecretMustBeStandardBase64",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretEncoding" : "BASE64",
+          "SecretValue" : "abc-_abc-_abc-_abc-_abc-_"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration.SecretValue must be standard Base64 when SecretEncoding is BASE64"
+}, {
+  "test" : "hmacBase64SecretMustBeStandardBase64",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretEncoding" : "BASE64",
+          "SecretValue" : "whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "echo" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretEncoding" : "BASE64"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "error" : null
+}, {
+  "test" : "hmacReservedHeadersAreCheckedAfterTheOtherRulesInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "Cookie",
+          "SignedMessageComposition" : "BODY"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration.SignatureHttpHeader can't be the header Cookie: it is not allowed. Header names are case-insensitive."
+}, {
+  "test" : "hmacReservedHeadersAreCheckedAfterTheOtherRulesInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "TIMESTAMP_DOT_BODY",
+          "TimestampHttpHeader" : "Via"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration.TimestampHttpHeader can't be the header Via: it is not allowed. Header names are case-insensitive."
+}, {
+  "test" : "hmacReservedHeadersAreCheckedAfterTheOtherRulesInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "MessageIdHttpHeader" : "Host"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration.MessageIdHttpHeader can't be the header Host: it is not allowed. Header names are case-insensitive."
+}, {
+  "test" : "hmacRulesAreCheckedInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretValue" : "short-secret"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: SecretValue must be at least 16 bytes (for BASE64, after decoding)"
+}, {
+  "test" : "hmacRulesAreCheckedInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretEncoding" : "BASE64",
+          "SecretValue" : "c2hvcnQ=",
+          "TimestampToleranceInSeconds" : 5
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: SecretValue must be at least 16 bytes (for BASE64, after decoding)"
+}, {
+  "test" : "hmacRulesAreCheckedInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "TimestampToleranceInSeconds" : 5
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: TimestampToleranceInSeconds requires TimestampHttpHeader to be set"
+}, {
+  "test" : "hmacRulesAreCheckedInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "TimestampHttpHeader" : "X-Ts"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: TimestampHttpHeader and TimestampToleranceInSeconds require a SignedMessageComposition that signs the timestamp (TIMESTAMP_DOT_BODY or MESSAGE_ID_DOT_TIMESTAMP_DOT_BODY)"
+}, {
+  "test" : "hmacRulesAreCheckedInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "TIMESTAMP_DOT_BODY"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: TIMESTAMP_DOT_BODY requires TimestampHttpHeader to be set"
+}, {
+  "test" : "hmacRulesAreCheckedInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "MESSAGE_ID_DOT_TIMESTAMP_DOT_BODY"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: MESSAGE_ID_DOT_TIMESTAMP_DOT_BODY requires TimestampHttpHeader to be set"
+}, {
+  "test" : "hmacRulesAreCheckedInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "MESSAGE_ID_DOT_TIMESTAMP_DOT_BODY",
+          "TimestampHttpHeader" : "X-Ts"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: MESSAGE_ID_DOT_TIMESTAMP_DOT_BODY requires MessageIdHttpHeader to be set"
+}, {
+  "test" : "hmacRulesAreCheckedInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "TIMESTAMP_DOT_BODY",
+          "TimestampHttpHeader" : "x-sig"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: Delimiter is required when SignatureHttpHeader and TimestampHttpHeader are the same"
+}, {
+  "test" : "hmacRulesAreCheckedInOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "TIMESTAMP_DOT_BODY",
+          "TimestampHttpHeader" : "X-SIG",
+          "Delimiter" : ",",
+          "SignaturePrefix" : "v1="
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: SignaturePrefix and TimestampPrefix are both required when SignatureHttpHeader and TimestampHttpHeader are the same"
+}, {
+  "test" : "hmacSecretBoundCountsWhsecPrefixForRawOnly",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretValue" : "whsec_ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "TimestampToleranceInSeconds" : 5
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: TimestampToleranceInSeconds requires TimestampHttpHeader to be set"
+}, {
+  "test" : "hmacSecretBoundCountsWhsecPrefixForRawOnly",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretValue" : "whsec_éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "TimestampToleranceInSeconds" : 5
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: SecretValue must be at most 512 bytes (for BASE64, after decoding)"
+}, {
+  "test" : "hmacSecretBoundCountsWhsecPrefixForRawOnly",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretEncoding" : "BASE64",
+          "SecretValue" : "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration.SecretValue must be standard Base64 when SecretEncoding is BASE64"
+}, {
+  "test" : "hmacSecretIsBoundedAbove512Bytes",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretValue" : "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééék",
+          "TimestampToleranceInSeconds" : 5
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: SecretValue must be at most 512 bytes (for BASE64, after decoding)"
+}, {
+  "test" : "hmacSecretIsBoundedAbove512Bytes",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretValue" : "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: SecretValue must be at most 512 bytes (for BASE64, after decoding)"
+}, {
+  "test" : "hmacSecretIsBoundedAbove512Bytes",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretValue" : "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "TimestampToleranceInSeconds" : 5
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: TimestampToleranceInSeconds requires TimestampHttpHeader to be set"
+}, {
+  "test" : "hmacSecretIsBoundedAbove512Bytes",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretValue" : "\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00",
+          "TimestampToleranceInSeconds" : 5
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: SecretValue must be at most 512 bytes (for BASE64, after decoding)"
+}, {
+  "test" : "hmacSecretIsBoundedAbove512Bytes",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY",
+          "SecretValue" : "\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00",
+          "TimestampToleranceInSeconds" : 5
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.HmacAuthConfiguration is invalid: TimestampToleranceInSeconds requires TimestampHttpHeader to be set"
+}, {
+  "test" : "metadataHeaderCannotBeTheHmacSignatureHeader",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "HmacAuthConfiguration" : {
+          "Algorithm" : "SHA256",
+          "Encoding" : "HEX",
+          "SignatureHttpHeader" : "X-Sig",
+          "SignedMessageComposition" : "BODY"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook",
+      "MetadataHttpHeaders" : [ "x-SIG" ]
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.MetadataHttpHeaders can't include the header x-SIG because it is HmacAuthConfiguration.SignatureHttpHeader"
+}, {
+  "test" : "metadataHeadersAreCheckedOneByOneInListOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "x-token"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook",
+      "MetadataHttpHeaders" : [ "X-Ok", "Authorization" ]
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.MetadataHttpHeaders can't include the header Authorization: it is not allowed"
+}, {
+  "test" : "metadataHeadersAreCheckedOneByOneInListOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "x-token"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook",
+      "MetadataHttpHeaders" : [ "x-token" ]
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.MetadataHttpHeaders can't include the header x-token because it is StaticTokenAuthConfiguration.TokenHttpHeader"
+}, {
+  "test" : "metadataHeadersAreCheckedOneByOneInListOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "x-token"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook",
+      "MetadataHttpHeaders" : [ "X-A", "x-A" ]
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.MetadataHttpHeaders lists the header x-A more than once. Header names are case-insensitive."
+}, {
+  "test" : "metadataHeadersAreCheckedOneByOneInListOrder",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "x-token"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook",
+      "MetadataHttpHeaders" : [ "X-A", "X-A", "Cookie" ]
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.MetadataHttpHeaders lists the header X-A more than once. Header names are case-insensitive."
+}, {
+  "test" : "metadataHeadersMayRepeatNamesAwsAllows",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "X-Token"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook",
+      "MetadataHttpHeaders" : [ "Content-Length", "Set-Cookie", "Content-Type" ]
+    }
+  },
+  "previous" : null,
+  "echo" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "X-Token"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook",
+      "MetadataHttpHeaders" : [ "Content-Length", "Set-Cookie", "Content-Type" ]
+    }
+  },
+  "error" : null
+}, {
+  "test" : "staticTokenHeaderCannotBeAReservedName/Host",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "Host"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.StaticTokenAuthConfiguration.TokenHttpHeader can't be the header Host: it is not allowed. Header names are case-insensitive."
+}, {
+  "test" : "staticTokenHeaderCannotBeAReservedName/host",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "host"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.StaticTokenAuthConfiguration.TokenHttpHeader can't be the header host: it is not allowed. Header names are case-insensitive."
+}, {
+  "test" : "staticTokenHeaderCannotBeAReservedName/X-Forwarded-For",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "X-Forwarded-For"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.StaticTokenAuthConfiguration.TokenHttpHeader can't be the header X-Forwarded-For: it is not allowed. Header names are case-insensitive."
+}, {
+  "test" : "staticTokenHeaderCannotBeAReservedName/Content-Length",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "Content-Length"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.StaticTokenAuthConfiguration.TokenHttpHeader can't be the header Content-Length: it is not allowed. Header names are case-insensitive."
+}, {
+  "test" : "staticTokenHeaderCannotBeAReservedName/Set-Cookie",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "Set-Cookie"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.StaticTokenAuthConfiguration.TokenHttpHeader can't be the header Set-Cookie: it is not allowed. Header names are case-insensitive."
+}, {
+  "test" : "staticTokenHeaderCannotBeAReservedName/TE",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "TE"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.StaticTokenAuthConfiguration.TokenHttpHeader can't be the header TE: it is not allowed. Header names are case-insensitive."
+}, {
+  "test" : "staticTokenHeaderCannotBeAReservedName/Trailer",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "Trailer"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.StaticTokenAuthConfiguration.TokenHttpHeader can't be the header Trailer: it is not allowed. Header names are case-insensitive."
+}, {
+  "test" : "staticTokenHeaderMayBeAnyOtherName/Authorization",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "Authorization"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "echo" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "Authorization"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "error" : null
+}, {
+  "test" : "staticTokenHeaderMayBeAnyOtherName/X-Forwarded-Port",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "X-Forwarded-Port"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "echo" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "X-Forwarded-Port"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "error" : null
+}, {
+  "test" : "staticTokenHeaderMayBeAnyOtherName/Content-Type",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "Content-Type"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "echo" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "Content-Type"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "error" : null
+}, {
+  "test" : "staticTokenHeaderMayBeAnyOtherName/Expect",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "Expect"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "echo" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "Expect"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "error" : null
+}, {
+  "test" : "staticTokenHeaderMayBeAnyOtherName/X-Custom",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "X-Custom"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "previous" : null,
+  "echo" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "X-Custom"
+        }
+      },
+      "RoleArn" : "arn:aws:iam::000000000000:role/Hook"
+    }
+  },
+  "error" : null
+}, {
+  "test" : "updateKeepsApplyingTheRulesOfCreate",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "StaticTokenAuthConfiguration" : {
+          "TokenHttpHeader" : "Host"
+        }
+      }
+    }
+  },
+  "previous" : "StaticTokenAuthConfiguration",
+  "error" : "WebhookEventsConfiguration.AuthConfiguration.StaticTokenAuthConfiguration.TokenHttpHeader can't be the header Host: it is not allowed. Header names are case-insensitive."
+}, {
+  "test" : "updateRefusesAnotherVariantAnyCredentialAndAnotherAuthType",
+  "configuration" : {
+    "PartnerEventsConfiguration" : { }
+  },
+  "previous" : "StaticTokenAuthConfiguration",
+  "error" : "EventSource type is immutable: the configuration variant must remain WEBHOOK_EVENTS"
+}, {
+  "test" : "updateRefusesAnotherVariantAnyCredentialAndAnotherAuthType",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "BasicHttpAuthConfiguration" : {
+          "Username" : "u"
+        }
+      }
+    }
+  },
+  "previous" : "BasicHttpAuthConfiguration",
+  "error" : "UpdateEventSource does not accept SecretValue, Username or Password; webhook credentials change only through RotateWebhookCredentials"
+}, {
+  "test" : "updateRefusesAnotherVariantAnyCredentialAndAnotherAuthType",
+  "configuration" : {
+    "WebhookEventsConfiguration" : {
+      "AuthConfiguration" : {
+        "BasicHttpAuthConfiguration" : { }
+      }
+    }
+  },
+  "previous" : "StaticTokenAuthConfiguration",
+  "error" : "The webhook authentication type can't be changed after the EventSource is created"
+}, {
+  "test" : "updateRefusesAnotherVariantAnyCredentialAndAnotherAuthType",
+  "configuration" : { },
+  "previous" : "StaticTokenAuthConfiguration",
+  "error" : "Exactly one Configuration sub-field must be provided"
+} ]
