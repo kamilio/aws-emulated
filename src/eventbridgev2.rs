@@ -1,5 +1,9 @@
-//! EventBridge V2 buses, isolated from the original EventBridge API.
+//! EventBridge V2 buses, subscribers and delivery, isolated from the original API.
 pub mod wire;
+mod subscribers;
+mod filters;
+mod delivery;
+pub use delivery::worker;
 use crate::{Context, Error, Store, discovery::Discovery};
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -12,6 +16,16 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
         document TEXT NOT NULL,tags TEXT NOT NULL,request TEXT NOT NULL,token TEXT,
         PRIMARY KEY(account,region,name));
         CREATE UNIQUE INDEX IF NOT EXISTS eventbridgev2_bus_tokens ON eventbridgev2_buses(account,region,token) WHERE token IS NOT NULL;")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS eventbridgev2_subscribers(
+        account TEXT NOT NULL,region TEXT NOT NULL,bus TEXT NOT NULL,name TEXT NOT NULL,arn TEXT PRIMARY KEY,
+        document TEXT NOT NULL,tags TEXT NOT NULL,request TEXT NOT NULL,token TEXT,owner TEXT NOT NULL,
+        UNIQUE(account,region,bus,name));
+        CREATE UNIQUE INDEX IF NOT EXISTS eventbridgev2_subscriber_tokens ON eventbridgev2_subscribers(account,region,token) WHERE token IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS eventbridgev2_sequences(bus TEXT PRIMARY KEY REFERENCES eventbridgev2_buses(arn) ON DELETE CASCADE,sequence INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS eventbridgev2_deliveries(id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,
+        bus TEXT NOT NULL,subscriber TEXT NOT NULL,kind TEXT NOT NULL,publish TEXT NOT NULL,document TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,available REAL NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS eventbridgev2_delivery_order ON eventbridgev2_deliveries(subscriber,id);")?;
     Ok(())
 }
 fn invalid(message: impl Into<String>) -> Error {
@@ -335,6 +349,7 @@ pub async fn handle(
     if !input.is_object() {
         return Err(invalid("Request must be a structure."));
     }
+    if action == "PutEvents" {return delivery::publish(store,ctx,input,services).await;}
     if action == "CreateEventBus" {
         let (mut document, tags) = create_settings(input)?;
         if let Some(key) = document["EncryptionConfiguration"]["KmsKeyIdentifier"].as_str() {
@@ -389,10 +404,14 @@ pub async fn handle(
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let output = match action {
+        "CreateSubscriber" | "DescribeSubscriber" | "UpdateSubscriber" | "DeleteSubscriber" | "ListSubscribers" | "RevokeResource" => subscribers::handle(&tx,ctx,action,input)?,
         "DescribeEventBus" => read(&tx, ctx, required(input, "EventBusArn")?)?,
         "DeleteEventBus" => {
             let arn = required(input, "EventBusArn")?;
             read(&tx, ctx, arn)?;
+            let children:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM eventbridgev2_subscribers WHERE bus=?1 AND coalesce(json_extract(document,'$.Revoked'),0)=0)",[arn],|r|r.get(0))?;
+            if children {return Err(error("ResourceInUseException","Event bus still has subscribers; delete or revoke them first.",StatusCode::CONFLICT));}
+            tx.execute("DELETE FROM eventbridgev2_deliveries WHERE bus=?1",[arn])?;
             tx.execute(
                 "DELETE FROM eventbridgev2_buses WHERE account=?1 AND region=?2 AND arn=?3",
                 params![ctx.account, ctx.region, arn],
@@ -434,7 +453,13 @@ pub async fn handle(
                     StatusCode::FORBIDDEN,
                 ));
             }
-            let existing: Option<String> = tx.query_row("SELECT tags FROM eventbridgev2_buses WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|r.get(0)).optional()?;
+            let subscriber=arn.split(':').nth(5).is_some_and(|v|v.starts_with("subscriber/"));
+            if subscriber {
+                let document=subscribers::read(&tx,ctx,arn)?;
+                if action!="ListTagsForResource" && document["Revoked"]==true {return Err(error("InvalidStateException","Resource is revoked and cannot be tagged or untagged",StatusCode::CONFLICT));}
+            }
+            let table=if subscriber {"eventbridgev2_subscribers"} else {"eventbridgev2_buses"};
+            let existing:Option<String>=tx.query_row(&format!("SELECT tags FROM {table} WHERE account=?1 AND region=?2 AND arn=?3"),params![ctx.account,ctx.region,arn],|r|r.get(0)).optional()?;
             let mut stored: Map<String, Value> =
                 serde_json::from_str(&existing.ok_or_else(|| missing(arn))?)?;
             if action == "ListTagsForResource" {
@@ -448,7 +473,7 @@ pub async fn handle(
                     stored.remove(&key);
                 }
                 tag_limit(stored.len())?;
-                tx.execute("UPDATE eventbridgev2_buses SET tags=?4 WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn,Value::Object(stored).to_string()])?;
+                tx.execute(&format!("UPDATE {table} SET tags=?4 WHERE account=?1 AND region=?2 AND arn=?3"),params![ctx.account,ctx.region,arn,Value::Object(stored).to_string()])?;
                 json!({})
             }
         }

@@ -57,7 +57,7 @@ fn encode(value: &Value) -> Vec<u8> {
 fn decode(value: Cbor, field: &str) -> Value {
     match value {
         Cbor::Tag(1, value) => {
-            assert!(matches!(field, "CreationTime" | "LastModifiedTime"));
+            assert!(matches!(field, "CreationTime" | "LastModifiedTime" | "StartingPoint" | "EndPoint"));
             match *value {
                 Cbor::Float(n) => json!(n),
                 _ => panic!("timestamp is not fractional seconds"),
@@ -80,7 +80,7 @@ fn decode(value: Cbor, field: &str) -> Value {
         Cbor::Bool(v) => json!(v),
         Cbor::Null => Value::Null,
         Cbor::Integer(v) => {
-            assert!(!matches!(field, "CreationTime" | "LastModifiedTime"));
+            assert!(!matches!(field, "CreationTime" | "LastModifiedTime" | "StartingPoint" | "EndPoint"));
             json!(i64::try_from(v).unwrap())
         }
         Cbor::Float(_) => panic!("untagged timestamp"),
@@ -482,7 +482,7 @@ async fn validation_limits_and_error_precedence() {
     }
     rejected(
         &endpoint,
-        "PutEvents",
+        "GetResourcePolicy",
         json!({}),
         400,
         "UnsupportedOperation",
@@ -795,3 +795,6 @@ async fn cli_keeps_v1_v2_and_s3_operation_paths_separate() {
     )
     .await;
 }
+
+#[path = "eventbridgev2/subscribers.rs"]
+mod subscriber_tests;

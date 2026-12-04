@@ -30,6 +30,7 @@ pub fn respond(result: Result<Value, Error>) -> Response {
 }
 pub async fn http(
     store: &Store,
+    endpoint: &str,
     services: Option<&Discovery>,
     method: &Method,
     uri: &Uri,
@@ -50,7 +51,7 @@ pub async fn http(
         let action = action(uri)
             .filter(|s| !s.is_empty() && !s.contains('/'))
             .ok_or_else(|| invalid("Invalid operation path"))?;
-        let mut ctx = Context::from_request(headers, uri, "");
+        let mut ctx = Context::from_request(headers, uri, endpoint);
         ctx.resolve_credentials_discovered(store, services, headers, uri)
             .await?;
         let input = crate::rpc_cbor::decode(body)?;
@@ -59,23 +60,49 @@ pub async fn http(
     .await;
     respond(result)
 }
-/// Embed the V2 service independently, optionally discovering KMS and identity services.
+struct HttpState {
+    store: Arc<Store>,
+    services: Option<Discovery>,
+    worker: tokio::task::JoinHandle<()>,
+}
+impl Drop for HttpState {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+/// Embed the V2 service and delivery worker; targets resolve through discovery.
 pub fn router(
     data: impl AsRef<std::path::Path>,
     services: Option<Discovery>,
 ) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    tokio::runtime::Handle::try_current()?;
     let store = Arc::new(Store::open(data.as_ref())?);
+    let worker = super::worker(&store, "", services.clone());
+    let state = Arc::new(HttpState {
+        store,
+        services,
+        worker,
+    });
     Ok(axum::Router::new()
         .fallback(
-            |State((store, services)): State<(Arc<Store>, Option<Discovery>)>,
+            |State(state): State<Arc<HttpState>>,
              method: Method,
              uri: Uri,
              headers: HeaderMap,
              body: Bytes| async move {
-                http(&store, services.as_ref(), &method, &uri, &headers, &body).await
+                http(
+                    &state.store,
+                    "",
+                    state.services.as_ref(),
+                    &method,
+                    &uri,
+                    &headers,
+                    &body,
+                )
+                .await
             },
         )
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn(crate::request_metadata::capture))
-        .with_state((store, services)))
+        .with_state(state))
 }

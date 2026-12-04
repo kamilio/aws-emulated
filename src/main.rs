@@ -164,6 +164,8 @@ enum Command {
 }
 
 struct App {
+    #[cfg(feature = "eventbridgev2")]
+    eventbridgev2_endpoint: String,
     #[cfg(feature = "cloudfront")]
     cloudfront_address: SocketAddr,
     #[cfg_attr(
@@ -351,6 +353,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "cloudfront")]
     let cloudfront_viewer = aws_mock::cloudfront::bind_viewer(store.clone(),services.clone(),address.ip()).await?;
     let app = Arc::new(App {
+        #[cfg(feature = "eventbridgev2")]
+        eventbridgev2_endpoint: format!("http://{}", SocketAddr::new(match address.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+            std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+            ip => ip,
+        }, address.port())),
         #[cfg(feature = "cloudfront")]
         cloudfront_address: cloudfront_viewer.address,
         #[cfg(feature = "eks")]
@@ -853,6 +861,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "eventbridgev2")]
+    let eventbridgev2_worker = aws_mock::eventbridgev2::worker(&app.store, &app.eventbridgev2_endpoint, app.services.clone());
     #[cfg(feature = "pipes")]
     let pipes_worker = {
         let pipes_endpoint = format!(
@@ -1536,6 +1546,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         firehose_worker.abort();
         let _ = firehose_worker.await;
     }
+    #[cfg(feature = "eventbridgev2")]
+    {eventbridgev2_worker.abort();let _=eventbridgev2_worker.await;}
     #[cfg(feature = "pipes")]
     pipes_worker.abort();
     #[cfg(feature = "pipes")]
@@ -1904,7 +1916,7 @@ async fn dispatch(
     #[cfg(feature = "eventbridgev2")]
     if headers.get("smithy-protocol").is_some_and(|v| v == "rpc-v2-cbor")
         && aws_mock::eventbridgev2::wire::action(&uri).is_some() {
-        return aws_mock::eventbridgev2::wire::http(&app.store, app.services.as_ref(), &method, &uri, &headers, &body).await;
+        return aws_mock::eventbridgev2::wire::http(&app.store, &app.eventbridgev2_endpoint, app.services.as_ref(), &method, &uri, &headers, &body).await;
     }
     let mut context = protocol::Context::from_request(&headers, &uri, &app.endpoint);
     if let Err(error) = context.resolve_credentials_discovered(&app.store, app.services.as_ref(), &headers, &uri).await {

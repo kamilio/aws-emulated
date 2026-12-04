@@ -5,6 +5,8 @@ use std::{
 };
 
 pub struct Store {
+    #[cfg(feature = "eventbridgev2")]
+    pub(crate) eventbridgev2_inflight: Mutex<std::collections::HashSet<String>>,
     #[cfg(feature = "eks")]
     pub(crate) eks_native: std::sync::atomic::AtomicBool,
     #[cfg(feature = "msk")]
@@ -1981,6 +1983,8 @@ impl Store {
             connection.execute("UPDATE s3_buckets SET configuration=json_set(configuration,'$.kms_source',?1) WHERE json_type(configuration,'$.kms_source') IS NULL", [if local { "local" } else { "kms" }])?;
         }
         Ok(Self {
+            #[cfg(feature = "eventbridgev2")]
+            eventbridgev2_inflight: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "eks")]
             eks_native: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "pipes")]
