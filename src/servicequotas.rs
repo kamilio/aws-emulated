@@ -37,6 +37,23 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("IllegalArgumentException", message)
 }
+fn serialization() -> Error {
+    Error::new(
+        "SerializationException",
+        "The request could not be parsed as valid JSON.",
+    )
+}
+pub(crate) fn parse_input(body: &[u8]) -> Result<Value, Error> {
+    let input = if body.iter().all(u8::is_ascii_whitespace) {
+        json!({})
+    } else {
+        serde_json::from_slice(body).map_err(|_| serialization())?
+    };
+    if !input.is_object() {
+        return Err(serialization());
+    }
+    Ok(input)
+}
 fn missing_quota() -> Error {
     Error::new(
         "NoSuchResourceException",
@@ -187,7 +204,7 @@ pub fn handle(
     standard_vcpus: u32,
 ) -> Result<Value, Error> {
     if !input.is_object() {
-        return Err(invalid("Request must be a JSON object"));
+        return Err(serialization());
     }
     // The upstream JSON handler validates the integer shape before service fields.
     let max = if matches!(
@@ -355,13 +372,7 @@ pub fn router(
                         .ok_or_else(|| invalid("Missing Service Quotas action"))?;
                     let mut ctx = Context::from_request(&headers, &uri, "");
                     ctx.resolve_credentials(&store, &headers, &uri)?;
-                    handle(
-                        &store,
-                        &ctx,
-                        action,
-                        &serde_json::from_slice(&body)?,
-                        standard_vcpus,
-                    )
+                    handle(&store, &ctx, action, &parse_input(&body)?, standard_vcpus)
                 })();
                 let mut response = match result {
                     Ok(value) => axum::Json(value).into_response(),

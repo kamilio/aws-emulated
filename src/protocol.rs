@@ -139,7 +139,11 @@ impl Request {
             return Ok(Self {
                 service: service.into(),
                 action: action.into(),
-                input: serde_json::from_slice(body)?,
+                input: match service {
+                    #[cfg(feature = "servicequotas")]
+                    "servicequotas" => crate::servicequotas::parse_input(body)?,
+                    _ => serde_json::from_slice(body)?,
+                },
                 query: false,
                 #[cfg(feature = "cloudwatch")]
                 cbor: false,

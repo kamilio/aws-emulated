@@ -370,6 +370,56 @@ async fn embedded_router_exposes_json_protocol_without_other_services() {
         serde_json::from_str::<Value>(body).unwrap()["Quota"]["Value"],
         json!(7.0)
     );
+    for body in [
+        "",
+        " \t\n",
+        "[]",
+        "null",
+        "true",
+        "1",
+        "\"text\"",
+        "{",
+        "{}{}",
+        "{} trailing",
+    ] {
+        let valid = body.trim().is_empty();
+        #[cfg(feature = "cli")]
+        {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                "x-amz-target",
+                "ServiceQuotasV20190624.ListServices".parse().unwrap(),
+            );
+            let parsed = aws_mock::protocol::Request::parse(
+                &axum::http::Method::POST,
+                &"/".parse().unwrap(),
+                &headers,
+                body.as_bytes(),
+            );
+            if valid {
+                assert_eq!(parsed.unwrap().input, json!({}));
+            } else {
+                assert_eq!(parsed.err().unwrap().code, "SerializationException");
+            }
+        }
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.write_all(format!("POST / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nX-Amz-Target: ServiceQuotasV20190624.ListServices\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let result: Value = serde_json::from_str(body).unwrap();
+        if valid {
+            assert!(headers.starts_with("HTTP/1.1 200"), "{response}");
+            assert_eq!(result["Services"].as_array().unwrap().len(), 15);
+        } else {
+            assert!(headers.starts_with("HTTP/1.1 400"), "{response}");
+            assert_eq!(result["__type"], "SerializationException");
+            assert_eq!(
+                result["message"],
+                "The request could not be parsed as valid JSON."
+            );
+        }
+    }
     server.abort();
     let _ = server.await;
 }
