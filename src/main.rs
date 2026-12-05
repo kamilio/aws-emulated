@@ -2064,7 +2064,7 @@ async fn dispatch(
     }
     #[cfg(feature = "appconfig")]
     if aws_mock::appconfig::is_request(&uri, &headers) {
-        return aws_mock::appconfig::http(&app.store, &context, &method, &uri, &headers, body);
+        return aws_mock::appconfig::http_discovered(&app.store, &context, &method, &uri, &headers, body, app.services.as_ref(), #[cfg(feature = "lambda")] Some(&app.functions)).await;
     }
     #[cfg(feature = "aps")]
     if aws_mock::aps::is_request(&uri, &headers) {

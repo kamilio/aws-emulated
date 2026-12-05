@@ -4,6 +4,7 @@ mod feature_flags;
 mod resources;
 mod retrieval;
 mod versions;
+mod validators;
 use crate::{Context, Error, Store};
 use axum::{
     body::Bytes,
@@ -194,60 +195,79 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
     credential.as_deref().and_then(|v| v.split('/').nth(3)) == Some("appconfig")
         && !matches!(uri.path(), "/configuration" | "/configurationsessions")
 }
-/// Handle the AWS AppConfig REST API. Each mutation commits atomically.
-pub fn http(
-    store: &Store,
-    ctx: &Context,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: Bytes,
-) -> Response {
-    let result = (|| {
-        let mut ctx = ctx.clone();
-        ctx.resolve_credentials(store, headers, uri)?;
-        let mut db = store.lock()?;
-        let tx = db.transaction()?;
-        let q: Query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        let pieces: Vec<String> = uri
-            .path()
-            .trim_start_matches('/')
-            .split('/')
-            .map(|v| {
-                percent_encoding::percent_decode_str(v)
-                    .decode_utf8()
-                    .map(|v| v.into_owned())
-                    .map_err(|_| invalid("Invalid path encoding"))
-            })
-            .collect::<Result<_, _>>()?;
-        let p: Vec<&str> = pieces.iter().map(String::as_str).collect();
-        let result = match header(headers, "x-amz-target") {
-            Some(
-                "AwsEmulatedAppConfig.ResolveConfiguration"
-                | "AwsEmulatedAppConfig.ReadConfiguration",
-            ) if *method == Method::POST => json_response(
-                200,
-                retrieval::data(
-                    &tx,
-                    &ctx,
-                    header(headers, "x-amz-target").unwrap(),
-                    &input(&body)?,
-                )?,
-            ),
-            _ => dispatch(&tx, &ctx, method, &p, &q, headers, &body)?,
-        };
-        tx.commit()?;
-        Ok::<_, Error>(result)
-    })();
+fn request_path(uri: &Uri) -> Result<Vec<String>, Error> {
+    uri.path().trim_start_matches('/').split('/').map(|v| {
+        percent_encoding::percent_decode_str(v).decode_utf8().map(|v| v.into_owned())
+            .map_err(|_| invalid("Invalid path encoding"))
+    }).collect()
+}
+fn request_query(uri: &Uri) -> Query {
+    url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .map(|(k,v)| (k.into_owned(),v.into_owned())).collect()
+}
+fn respond(result: Result<Response, Error>) -> Response {
     let mut response = result.unwrap_or_else(|e| e.json_response());
-    response.headers_mut().insert(
-        "x-amzn-requestid",
-        uuid::Uuid::new_v4().to_string().parse().unwrap(),
-    );
+    response.headers_mut().insert("x-amzn-requestid", uuid::Uuid::new_v4().to_string().parse().unwrap());
     response
 }
+fn execute(
+    store: &Store, ctx: &Context, method: &Method, uri: &Uri, headers: &HeaderMap,
+    body: Bytes, validated: Option<&validators::Snapshot>,
+) -> Result<Response, Error> {
+    let mut ctx = ctx.clone();
+    ctx.resolve_credentials(store, headers, uri)?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let q = request_query(uri);
+    let pieces = request_path(uri)?;
+    let p: Vec<&str> = pieces.iter().map(String::as_str).collect();
+    let current = validators::prepare(&tx, &ctx, method, &p, &q, &body)?;
+    if let Some(validated) = validated {
+        if current.as_ref() != Some(validated) {
+            return Err(conflict("Configuration or deployment resources changed during validation; retry the request"));
+        }
+    } else if let Some(current) = &current {
+        current.synchronous()?;
+    }
+    let result = match header(headers, "x-amz-target") {
+        Some("AwsEmulatedAppConfig.ResolveConfiguration" | "AwsEmulatedAppConfig.ReadConfiguration") if *method == Method::POST =>
+            json_response(200,retrieval::data(&tx,&ctx,header(headers,"x-amz-target").unwrap(),&input(&body)?)?),
+        _ => dispatch(&tx, &ctx, method, &p, &q, headers, &body)?,
+    };
+    tx.commit()?;
+    Ok(result)
+}
+/// Handle AppConfig atomically, including JSON Schema validators.
+/// Lambda validators require the asynchronous `http_discovered` entry point.
+pub fn http(
+    store: &Store, ctx: &Context, method: &Method, uri: &Uri, headers: &HeaderMap, body: Bytes,
+) -> Response {
+    respond(execute(store,ctx,method,uri,headers,body,None))
+}
+/// Execute validators outside the store lock and recheck their inputs before deployment.
+/// Previously bound local/independent Lambda ownership survives module changes.
+pub async fn http_discovered(
+    store: &Store, ctx: &Context, method: &Method, uri: &Uri, headers: &HeaderMap, body: Bytes,
+    services: Option<&crate::discovery::Discovery>,
+    #[cfg(feature="lambda")] runtimes: Option<&std::sync::Arc<crate::lambda::Runtimes>>,
+) -> Response {
+    let result = async {
+        let mut context = ctx.clone();
+        context.resolve_credentials(store,headers,uri)?;
+        let snapshot = {
+            let db = store.lock()?;
+            let pieces = request_path(uri)?;
+            let p: Vec<_> = pieces.iter().map(String::as_str).collect();
+            validators::prepare(&db,&context,method,&p,&request_query(uri),&body)?
+        };
+        if let Some(snapshot) = &snapshot {
+            snapshot.run(store,&context,services,#[cfg(feature="lambda")] runtimes).await?;
+        }
+        execute(store,ctx,method,uri,headers,body,snapshot.as_ref())
+    }.await;
+    respond(result)
+}
+
 fn dispatch(
     db: &Connection,
     ctx: &Context,
@@ -314,6 +334,7 @@ fn dispatch(
             q,
             &input(body)?,
         ),
+        "configurationprofiles" if p.len() == 5 && p[4] == "validators" && *method == Method::POST => Ok(empty()),
         "configurationprofiles"
             if matches!(p.len(), 5 | 6) && p[4] == "hostedconfigurationversions" =>
         {

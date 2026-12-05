@@ -38,6 +38,15 @@ fn active(v: &Value) -> bool {
         Some("BAKING" | "COMPLETE" | "DEPLOYING")
     )
 }
+pub(super) fn validate_input(input: &Value) -> Result<Value, Error> {
+    if input.get("KmsKeyIdentifier").is_some() {
+        return Err(Error::unsupported("AppConfig KMS encryption"));
+    }
+    if input.get("Description").is_some_and(|v| !v.as_str().is_some_and(|s| s.len() <= 1024)) {
+        return Err(invalid("Invalid Description"));
+    }
+    resources::tag_map(input.get("Tags").unwrap_or(&json!({})))
+}
 pub(super) fn http(
     db: &Connection,
     ctx: &Context,
@@ -52,10 +61,7 @@ pub(super) fn http(
     let env_path = path("environment", app, id(env));
     match (method.as_str(), number) {
         ("POST", None) => {
-            if input.get("KmsKeyIdentifier").is_some() {
-                return Err(Error::unsupported("AppConfig KMS encryption"));
-            }
-            let tags = resources::tag_map(input.get("Tags").unwrap_or(&json!({})))?;
+            let tags = validate_input(input)?;
             let profile = resolve(
                 db,
                 ctx,
@@ -95,9 +101,6 @@ pub(super) fn http(
                 v[key] = strategy[key].clone();
             }
             if let Some(d) = input.get("Description") {
-                if !d.as_str().is_some_and(|s| s.len() <= 1024) {
-                    return Err(invalid("Invalid Description"));
-                }
                 v["Description"] = d.clone();
             }
             if strategy["FinalBakeTimeInMinutes"].as_u64().unwrap_or(0) > 0 {

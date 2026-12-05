@@ -148,6 +148,16 @@ impl Store {
             CREATE TABLE IF NOT EXISTS appconfig_active(account TEXT NOT NULL,region TEXT NOT NULL,environment TEXT NOT NULL,profile TEXT NOT NULL,version TEXT NOT NULL,
             PRIMARY KEY(account,region,environment,profile),FOREIGN KEY(account,region,environment) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE,
             FOREIGN KEY(account,region,profile) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);")?;
+        #[cfg(feature = "appconfig")]
+        {
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_validator_owners(
+                account TEXT NOT NULL,region TEXT NOT NULL,profile TEXT NOT NULL,arn TEXT NOT NULL,local INTEGER NOT NULL,
+                PRIMARY KEY(account,region,profile,arn),FOREIGN KEY(account,region,profile) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);")?;
+            let local = cfg!(feature = "lambda") || connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='lambda_functions')", [], |r| r.get::<_, bool>(0))?;
+            connection.execute("INSERT OR IGNORE INTO appconfig_validator_owners(account,region,profile,arn,local)
+                SELECT r.account,r.region,r.path,json_extract(v.value,'$.Content'),?1 FROM appconfig_resources r,json_each(r.document,'$.Validators') v
+                WHERE r.kind='configurationprofile' AND json_extract(v.value,'$.Type')='LAMBDA'", [local])?;
+        }
         #[cfg(feature = "eks")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS eks_scaling_tasks(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL UNIQUE,sequence INTEGER NOT NULL,result TEXT);
             CREATE TABLE IF NOT EXISTS eks_log_sources(container TEXT PRIMARY KEY,cluster TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,log_group TEXT NOT NULL,log_stream TEXT NOT NULL,cursors TEXT NOT NULL);

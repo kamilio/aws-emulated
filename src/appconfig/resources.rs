@@ -73,18 +73,7 @@ fn validate(kind: &str, v: &Value) -> Result<(), Error> {
         ) {
             return Err(invalid("Invalid configuration profile Type"));
         }
-        if let Some(validators) = v.get("Validators") {
-            let validators = validators
-                .as_array()
-                .filter(|v| v.len() <= 2)
-                .ok_or_else(|| invalid("Validators must contain at most two entries"))?;
-            for validator in validators {
-                required(validator, "Content")?;
-                if !matches!(validator["Type"].as_str(), Some("JSON_SCHEMA" | "LAMBDA")) {
-                    return Err(invalid("Invalid validator Type"));
-                }
-            }
-        }
+        super::validators::definition(v)?;
         if v.get("RetrievalRoleArn").is_some_and(|v| !v.is_string()) {
             return Err(invalid("Invalid RetrievalRoleArn"));
         }
@@ -176,6 +165,7 @@ pub(super) fn http(
             validate(kind, &v)?;
             let tags = tag_map(input.get("Tags").unwrap_or(&json!({})))?;
             db.execute("INSERT INTO appconfig_resources(account,region,path,parent,kind,document,tags) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,path(kind,parent,&id),if parent.is_empty(){None}else{Some(parent)},kind,v.to_string(),tags.to_string()])?;
+            if kind == "configurationprofile" { super::validators::bind(db, ctx, &path(kind, parent, &id), &v)?; }
             Ok(json_response(201, v))
         }
         ("GET", None) => {
@@ -203,6 +193,7 @@ pub(super) fn http(
             copy_fields(&mut v, input, fields);
             validate(kind, &v)?;
             save(db, ctx, &path(kind, parent, id(&v)), &v)?;
+            if kind == "configurationprofile" { super::validators::bind(db, ctx, &path(kind, parent, id(&v)), &v)?; }
             Ok(json_response(200, v))
         }
         ("DELETE", Some(name)) => {
