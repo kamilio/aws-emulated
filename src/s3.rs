@@ -250,6 +250,20 @@ fn dispatch(
             .collect();
     let path = decode(uri.path().strip_prefix('/').unwrap_or_default())?;
     let (bucket, key) = bucket_key(ctx, &path, headers)?;
+    if !bucket.is_empty()
+        && (!(3..=63).contains(&bucket.len())
+            || bucket.parse::<std::net::Ipv4Addr>().is_ok()
+            || !bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            || !bucket.as_bytes()[0].is_ascii_alphanumeric()
+            || !bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
+            || bucket.contains(".."))
+    {
+        return Err(s3_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidBucketName",
+            "The specified bucket is not valid",
+        ));
+    }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = if bucket.is_empty() {
@@ -258,21 +272,6 @@ fn dispatch(
         }
         list_buckets(&tx, ctx, &query)?
     } else if method == Method::PUT && key.is_empty() && query.keys().all(|key| auth_query(key)) {
-        if !(3..=63).contains(&bucket.len())
-            || bucket.parse::<std::net::Ipv4Addr>().is_ok()
-            || !bucket
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-            || !bucket.as_bytes()[0].is_ascii_alphanumeric()
-            || !bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
-            || bucket.contains("..")
-        {
-            return Err(s3_error(
-                StatusCode::BAD_REQUEST,
-                "InvalidBucketName",
-                "The specified bucket is not valid",
-            ));
-        }
         let existing: Option<String> = tx
             .query_row(
                 "SELECT account FROM s3_buckets WHERE name=?1",

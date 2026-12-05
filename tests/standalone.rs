@@ -879,3 +879,52 @@ async fn gateway_management_and_s3_objects_share_overlapping_paths() {
         assert_eq!(tags["tags"], json!({"owner":"gateway"}));
     }
 }
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn s3_validates_bucket_names_for_reads_writes_and_internal_looking_paths() {
+    let workspace = Workspace::new();
+    let mut process = workspace.server("s3-names.sqlite");
+    let publication = announcement(&workspace.0.join("endpoint.json"), &mut process);
+    let endpoint = publication["services"]["s3"].as_str().unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for path in [
+        "/_rg/groups",
+        "/invalid_bucket/key",
+        "/ab/key",
+        "/127.0.0.1/key",
+        "/bad..name/key",
+    ] {
+        for method in [
+            reqwest::Method::GET,
+            reqwest::Method::PUT,
+            reqwest::Method::POST,
+            reqwest::Method::DELETE,
+        ] {
+            let response = client
+                .request(method.clone(), format!("{endpoint}{path}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400, "{method} {path}");
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("<Code>InvalidBucketName</Code>")
+            );
+        }
+    }
+    assert_eq!(
+        client
+            .get(format!("{endpoint}/valid-but-missing/key"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(client.get(endpoint).send().await.unwrap().status(), 200);
+}
