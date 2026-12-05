@@ -116,19 +116,18 @@ pub(super) fn put_bound(
             ));
         }
     }
-    let definition=super::insights::definition(input)?;
-    if input["Metrics"].as_array().is_some_and(|queries|queries.iter().any(|q|q.get("AccountId").is_some_and(|v|v!=&ctx.account))) { return Err(Error::unsupported("CloudWatch cross-account alarm queries")); }
     validate_window(input)?;
-    let namespace = text(&definition, "Namespace", 255)?;
-    let metric = text(&definition, "MetricName", 255)?;
-    let statistic = required(&definition, "Statistic")?;
-    if !STATISTICS.contains(&statistic) {
-        return Err(invalid("Invalid Statistic"));
+    let period = if let Some(queries) = input.get("Metrics") {
+        for key in ["Namespace", "MetricName", "Dimensions", "Period", "Unit", "Statistic", "ExtendedStatistic"] {
+            if input.get(key).is_some() { return Err(invalid("Metrics cannot be combined with individual metric fields")); }
+        }
+        super::math::Plan::new(queries, ctx, true)?.alarm_period()
+    } else {
+        input.get("Period").map(|_| super::period(input)).transpose()?.unwrap_or(60)
+    };
+    if period < 60 && ![10, 20, 30].contains(&period) {
+        return Err(invalid("Alarm Period must be 10, 20, 30, or a positive multiple of 60"));
     }
-    let period = definition["Period"]
-        .as_i64()
-        .filter(|v| *v > 0 && (*v % 60 == 0 || matches!(*v, 10 | 20 | 30)))
-        .ok_or_else(|| invalid("Alarm Period must be 10, 20, 30, or a positive multiple of 60"))?;
     let periods = input["EvaluationPeriods"]
         .as_i64()
         .filter(|v| *v > 0)
@@ -169,8 +168,6 @@ pub(super) fn put_bound(
         })
         .transpose()?
         .unwrap_or(true);
-    let dims = dimensions(&definition)?;
-    unit(&definition)?;
     if input
         .get("AlarmDescription")
         .is_some_and(|v| !v.as_str().is_some_and(|v| v.len() <= 1024))
@@ -186,10 +183,18 @@ pub(super) fn put_bound(
     {
         return Err(invalid("Invalid EvaluateLowSampleCountPercentile"));
     }
-    let mut alarm = json!({"AlarmName":name,"AlarmArn":format!("arn:{}:cloudwatch:{}:{}:alarm:{name}",ctx.partition(),ctx.region,ctx.account),"AlarmConfigurationUpdatedTimestamp":now(),"ActionsEnabled":enabled,"Namespace":namespace,"MetricName":metric,"Dimensions":dims,"Statistic":statistic,"Period":period,"EvaluationPeriods":periods,"Threshold":threshold,"ComparisonOperator":comparison,"TreatMissingData":missing});
-    if let Some(queries)=input.get("Metrics") {
-        for key in ["Namespace","MetricName","Statistic","Dimensions","Period"] {alarm.as_object_mut().unwrap().remove(key);}
-        alarm["Metrics"]=queries.clone();
+    let mut alarm = json!({"AlarmName":name,"AlarmArn":format!("arn:{}:cloudwatch:{}:{}:alarm:{name}",ctx.partition(),ctx.region,ctx.account),"AlarmConfigurationUpdatedTimestamp":now(),"ActionsEnabled":enabled,"EvaluationPeriods":periods,"Threshold":threshold,"ComparisonOperator":comparison,"TreatMissingData":missing});
+    if let Some(queries) = input.get("Metrics") {
+        alarm["Metrics"] = queries.clone();
+    } else {
+        alarm["Namespace"] = json!(text(input, "Namespace", 255)?);
+        alarm["MetricName"] = json!(text(input, "MetricName", 255)?);
+        let statistic = required(input, "Statistic")?;
+        if !STATISTICS.contains(&statistic) { return Err(invalid("Invalid Statistic")); }
+        alarm["Statistic"] = json!(statistic);
+        alarm["Dimensions"] = dimensions(input)?;
+        alarm["Period"] = json!(period);
+        unit(input)?;
     }
     if let Some(window)=input.get("EvaluationWindow") {alarm["EvaluationWindow"]=window.clone();}
     for key in [
@@ -360,7 +365,7 @@ pub(crate) fn handle(
             transition(db, ctx, &mut alarm, state, reason, reason_data)?;
             if composite::alarm_type(&alarm) == "CompositeAlarm" { return Ok(json!({})); }
             let (_, sample) = metric(db, ctx, &alarm)?;
-            let cadence = if super::insights::definition(&alarm)?["Period"].as_i64().expect("period") < 60 {
+            let cadence = if super::math::alarm_period(&alarm, &ctx)? < 60 {
                 10
             } else {
                 60
@@ -686,15 +691,17 @@ fn enqueue(
             trigger[key] = v.clone();
         }
     }
-    trigger["StatisticType"] = json!("Statistic");
-    trigger["Dimensions"] = json!(
-        alarm["Dimensions"]
-            .as_array()
-            .unwrap_or(&Vec::new())
-            .iter()
-            .map(|v| json!({"name":v["Name"],"value":v["Value"]}))
-            .collect::<Vec<_>>()
-    );
+    if alarm.get("Metrics").is_none() {
+        trigger["StatisticType"] = json!("Statistic");
+        trigger["Dimensions"] = json!(
+            alarm["Dimensions"]
+                .as_array()
+                .unwrap_or(&Vec::new())
+                .iter()
+                .map(|v| json!({"name":v["Name"],"value":v["Value"]}))
+                .collect::<Vec<_>>()
+        );
+    }
     let mut message=json!({"AlarmName":name,"AlarmDescription":alarm["AlarmDescription"],"AWSAccountId":ctx.account,"AlarmArn":alarm["AlarmArn"],"NewStateValue":state,"NewStateReason":reason,"StateChangeTime":iso(alarm["StateTransitionedTimestamp"].as_f64().unwrap_or_else(now)),"Region":ctx.region,"OldStateValue":old_state,"OKActions":alarm["OKActions"],"AlarmActions":alarm["AlarmActions"],"InsufficientDataActions":alarm["InsufficientDataActions"],"Trigger":trigger});
     if let Some(rule) = alarm.get("AlarmRule") {
         message.as_object_mut().expect("notification").remove("Trigger");
@@ -739,12 +746,10 @@ fn enqueue(
     Ok(())
 }
 fn metric(db: &Connection, ctx: &Context, alarm: &Value) -> Result<(Option<i64>, i64), Error> {
-    let spec=super::insights::definition(alarm)?;
-    if let Some(expression)=spec["Expression"].as_str() {
-        let ids=super::insights::Query::parse(expression)?.ids(db,ctx)?;
-        let sample=db.query_row("SELECT COALESCE(MAX(id),0) FROM cloudwatch_samples WHERE metric IN (SELECT value FROM json_each(?1))",[json!(ids).to_string()],|r|r.get(0))?;
-        return Ok((None,sample));
+    if let Some(queries) = alarm.get("Metrics") {
+        return Ok((None, super::math::Plan::new(queries, ctx, true)?.sample(db, ctx)?));
     }
+    let spec = alarm;
     let id:Option<i64>=db.query_row("SELECT id FROM cloudwatch_metrics WHERE account=?1 AND region=?2 AND namespace=?3 AND name=?4 AND dimensions=?5",params![ctx.account,ctx.region,required(&spec,"Namespace")?,required(&spec,"MetricName")?,super::dimensions(&spec)?.to_string()],|r|r.get(0)).optional()?;
     let sample=db.query_row("SELECT COALESCE(MAX(id),0) FROM cloudwatch_samples WHERE metric=?1",[id],|r|r.get(0))?;
     Ok((id,sample))
@@ -767,17 +772,23 @@ fn evaluate(
     id: Option<i64>,
     end: i64,
 ) -> Result<(), Error> {
-    let spec=super::insights::definition(alarm)?;
-    let period=spec["Period"].as_i64().expect("period");
+    let spec = alarm.clone();
+    let period = super::math::alarm_period(&spec, ctx)?;
     let n=alarm["EvaluationPeriods"].as_i64().expect("periods");
     let m=alarm["DatapointsToAlarm"].as_i64().unwrap_or(n);
     let wall=alarm["EvaluationWindow"].get("WallClockWindow").is_some();
     let end=if wall {end/period*period}else{end};
     let start=end-(n+if wall {0}else{2})*period;
-    let statistic=required(&spec,"Statistic")?;
-    let mut raw=if let Some(expression)=spec["Expression"].as_str(){
-        super::insights::Query::parse(expression)?.aggregate(db,ctx,start as f64,end as f64,period,i64::MAX,start)?
-    }else{
+    let statistic = if spec.get("Metrics").is_some() { "Value" } else { required(&spec,"Statistic")? };
+    let mut raw = if let Some(queries) = spec.get("Metrics") {
+        let plan = super::math::Plan::new(queries, ctx, true)?;
+        let mut evaluated = plan.evaluate(db, ctx, start as f64, end as f64, i64::MAX, Some(start))?;
+        let output = evaluated.remove(plan.alarm_index());
+        if output.ambiguous_units {
+            return transition_inner(db, ctx, alarm, "INSUFFICIENT_DATA", "The metric contains multiple units; specify Unit for alarm evaluation", None);
+        }
+        output.points
+    } else {
         let mut statement=db.prepare("SELECT CAST((timestamp-?1)/?2 AS INTEGER)*?2+?1,unit,SUM(sample_count),SUM(sum),MIN(minimum),MAX(maximum) FROM cloudwatch_samples WHERE metric=?3 AND timestamp>=?1 AND timestamp<?4 AND (?5 IS NULL OR unit=?5) AND (resolution=1 OR ?2>=60) GROUP BY 1,2 ORDER BY 1,2")?;
         statement.query_map(params![start,period,id,end,spec["Unit"].as_str()],|r|{let count:f64=r.get(2)?;let sum:f64=r.get(3)?;Ok(json!({"Timestamp":r.get::<_,i64>(0)?,"Unit":r.get::<_,String>(1)?,"SampleCount":count,"Sum":sum,"Minimum":r.get::<_,f64>(4)?,"Maximum":r.get::<_,f64>(5)?,"Average":sum/count}))})?.collect::<Result<Vec<_>,_>>()?
     };
@@ -886,7 +897,7 @@ pub fn tick(store: &Store) -> Result<(), Error> {
         };
         let mut alarm: Value = serde_json::from_str(&document)?;
         if composite::alarm_type(&alarm) == "CompositeAlarm" { continue; }
-        let period = super::insights::definition(&alarm)?["Period"].as_i64().expect("period");
+        let period = super::math::alarm_period(&alarm, &ctx)?;
         let cadence = if period < 60 { 10 } else { 60 };
         let boundary = (now() as i64 / cadence) * cadence;
         let (id, sample) = metric(&tx, &ctx, &alarm)?;

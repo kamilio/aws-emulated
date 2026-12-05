@@ -9,6 +9,7 @@ pub mod alarms;
 pub mod cbor;
 mod dashboards;
 mod insights;
+mod math;
 mod logs;
 mod service_metrics;
 #[doc(hidden)]
@@ -460,6 +461,7 @@ fn aggregate(
     end: f64,
     period: i64,
     watermark: i64,
+    origin: Option<i64>,
 ) -> Result<Vec<Value>, Error> {
     let namespace = text(metric, "Namespace", 255)?;
     let name = text(metric, "MetricName", 255)?;
@@ -478,9 +480,9 @@ fn aggregate(
     } else {
         60.0
     };
-    let start = (start / rounding).floor() * rounding;
-    let mut statement=db.prepare("SELECT CAST(timestamp/?1 AS INTEGER)*?1,unit,SUM(sample_count),SUM(sum),MIN(minimum),MAX(maximum) FROM cloudwatch_samples WHERE metric=?2 AND timestamp>=?3 AND timestamp<?4 AND id<=?5 AND (?6 IS NULL OR unit=?6) AND (resolution=1 OR ?1>=60) GROUP BY 1,2 ORDER BY 1,2")?;
-    let rows=statement.query_map(params![period,id,start,end,watermark,unit],|r|{
+    let start = if origin.is_some() { start } else { (start / rounding).floor() * rounding };
+    let mut statement=db.prepare("SELECT CAST((timestamp-?7)/?1 AS INTEGER)*?1+?7,unit,SUM(sample_count),SUM(sum),MIN(minimum),MAX(maximum) FROM cloudwatch_samples WHERE metric=?2 AND timestamp>=?3 AND timestamp<?4 AND id<=?5 AND (?6 IS NULL OR unit=?6) AND (resolution=1 OR ?1>=60) GROUP BY 1,2 ORDER BY 1,2")?;
+    let rows=statement.query_map(params![period,id,start,end,watermark,unit,origin.unwrap_or(0)],|r|{
         let count:f64=r.get(2)?;let sum:f64=r.get(3)?;
         Ok(json!({"Timestamp":r.get::<_,i64>(0)?,"Unit":r.get::<_,String>(1)?,"SampleCount":count,"Sum":sum,"Minimum":r.get::<_,f64>(4)?,"Maximum":r.get::<_,f64>(5)?,"Average":sum/count}))
     })?;
@@ -506,7 +508,7 @@ fn statistics(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Er
             "The request exceeds 1440 datapoints; increase Period",
         ));
     }
-    let mut points = aggregate(db, ctx, input, start, end, period, i64::MAX)?;
+    let mut points = aggregate(db, ctx, input, start, end, period, i64::MAX, None)?;
     for point in &mut points {
         point.as_object_mut().expect("point").retain(|k, _| {
             matches!(k.as_str(), "Timestamp" | "Unit") || stats.iter().any(|v| v == k)
@@ -516,10 +518,6 @@ fn statistics(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Er
 }
 fn data(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let (start, end) = window(input)?;
-    let queries = input["MetricDataQueries"]
-        .as_array()
-        .filter(|v| !v.is_empty() && v.len() <= 500)
-        .ok_or_else(|| invalid("MetricDataQueries must contain 1 to 500 entries"))?;
     let limit = match input.get("MaxDatapoints") {
         None => 100800,
         Some(v) => v
@@ -546,49 +544,16 @@ fn data(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
             |r| r.get(0),
         )?,
     ));
-    let mut identifiers = HashSet::new();
+    let plan = math::Plan::new(&input["MetricDataQueries"], ctx, false)?;
+    let evaluated = plan.evaluate(db, ctx, start, end, watermark, None)?;
     let mut seen = 0;
     let mut results = Vec::new();
-    for query in queries {
-        let id = text(query, "Id", 255)?;
-        if !id.starts_with(|c: char| c.is_ascii_lowercase())
-            || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            || !identifiers.insert(id.clone())
-        {
-            return Err(invalid(
-                "Metric query IDs must be unique and start with a lowercase letter",
-            ));
+    for (id, label, evaluated) in plan.results(evaluated) {
+        if evaluated.ambiguous_units && evaluated.points.is_empty() {
+            return Err(invalid("Metric math inputs contain multiple units; specify Unit"));
         }
-        if query.get("AccountId").is_some_and(|v| v != &ctx.account) {
-            return Err(Error::unsupported(
-                "CloudWatch cross-account metric queries",
-            ));
-        }
-        if query.get("ReturnData").is_some_and(|v| !v.is_boolean()) {
-            return Err(invalid("ReturnData must be a boolean"));
-        }
-        let identity = insights::metric(query)?;
-        let stat = required(&identity, "Statistic")?;
-        if !STATISTICS.contains(&stat) {
-            return Err(Error::unsupported("CloudWatch extended statistics"));
-        }
-        let period = period(&identity)?;
-        let mut points = if let Some(expression) = identity["Expression"].as_str() {
-            insights::Query::parse(expression)?.aggregate(db, ctx, start, end, period, watermark, 0)?
-        } else {
-            aggregate(db, ctx, &identity, start, end, period, watermark)?
-        };
-        if !ascending {
-            points.reverse();
-        }
-        if query["ReturnData"] == false {
-            continue;
-        }
-        let label = query
-            .get("Label")
-            .map(|_| text(query, "Label", 1024))
-            .transpose()?
-            .unwrap_or(required(&identity, "MetricName")?.into());
+        let mut points = evaluated.points;
+        if !ascending { points.reverse(); }
         let from = offset.saturating_sub(seen).min(points.len());
         let until = offset
             .saturating_add(limit)
@@ -596,7 +561,7 @@ fn data(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
             .min(points.len());
         seen += points.len();
         let selected = &points[from..until];
-        results.push(json!({"Id":id,"Label":label,"Timestamps":selected.iter().map(|p|p["Timestamp"].clone()).collect::<Vec<_>>(),"Values":selected.iter().map(|p|p[stat].clone()).collect::<Vec<_>>(),"StatusCode":if until<points.len(){"PartialData"}else{"Complete"}}));
+        results.push(json!({"Id":id,"Label":label,"Timestamps":selected.iter().map(|p|p["Timestamp"].clone()).collect::<Vec<_>>(),"Values":selected.iter().map(|p|p["Value"].clone()).collect::<Vec<_>>(),"StatusCode":if until<points.len(){"PartialData"}else{"Complete"}}));
     }
     let mut result = json!({"MetricDataResults":results,"Messages":[]});
     if seen.saturating_sub(offset) > limit {

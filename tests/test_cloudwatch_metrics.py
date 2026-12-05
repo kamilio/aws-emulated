@@ -75,7 +75,8 @@ def test_validation_rolls_back_entire_batch_and_unsupported_queries_are_explicit
     assert error.value.response['Error']['Code'] == 'NotImplemented'
     with pytest.raises(ClientError) as error:
         api.get_metric_data(StartTime=start, EndTime=start + dt.timedelta(minutes=1), MetricDataQueries=[{'Id': 'expression', 'Expression': '1+1'}])
-    assert error.value.response['Error']['Code'] == 'NotImplemented'
+    # Returned expressions must be time series; a scalar is not a graphable result.
+    assert error.value.response['Error']['Code'] == 'InvalidParameterValue'
 
 
 def test_metric_data_pagination_uses_stable_samples_and_scoped_tokens(emulator):

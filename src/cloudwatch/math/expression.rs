@@ -1,0 +1,499 @@
+use super::*;
+
+#[derive(Clone)]
+pub(super) enum Expression {
+    Number(f64),
+    Reference(String),
+    Negate(Box<Self>),
+    Binary(&'static str, Box<Self>, Box<Self>),
+    Call(String, Vec<Self>),
+    List(Vec<Self>),
+}
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Kind {
+    Scalar,
+    Series,
+    List,
+}
+
+impl Expression {
+    pub(super) fn parse(source: &str) -> Result<Self, Error> {
+        if source.len() > 2048 {
+            return Err(invalid(
+                "Metric math expressions must not exceed 2048 bytes",
+            ));
+        }
+        let mut parser = Parser {
+            rest: source,
+            depth: 0,
+            nodes: 0,
+        };
+        let expression = parser.expression(0)?;
+        if !parser.rest.trim().is_empty() {
+            return Err(invalid("Unexpected metric math input"));
+        }
+        Ok(expression)
+    }
+    pub(super) fn references(&self, output: &mut Vec<String>) {
+        match self {
+            Self::Reference(id) => output.push(id.clone()),
+            Self::Negate(value) => value.references(output),
+            Self::Binary(_, left, right) => {
+                left.references(output);
+                right.references(output);
+            }
+            Self::Call(_, args) | Self::List(args) => {
+                for arg in args {
+                    arg.references(output);
+                }
+            }
+            Self::Number(_) => {}
+        }
+    }
+    pub(super) fn kind(
+        &self,
+        kinds: &BTreeMap<String, Kind>,
+        metrics: &HashSet<String>,
+    ) -> Result<Kind, Error> {
+        match self {
+            Self::Number(_) => Ok(Kind::Scalar),
+            Self::Reference(id) => kinds
+                .get(id)
+                .copied()
+                .ok_or_else(|| invalid("Unknown metric query reference")),
+            Self::Negate(value) => {
+                let kind = value.kind(kinds, metrics)?;
+                if kind == Kind::List {
+                    return Err(invalid("Arithmetic on series lists is unsupported"));
+                }
+                Ok(kind)
+            }
+            Self::Binary(_, left, right) => {
+                let (a, b) = (left.kind(kinds, metrics)?, right.kind(kinds, metrics)?);
+                if a == Kind::List || b == Kind::List {
+                    return Err(invalid("Arithmetic on series lists is unsupported"));
+                }
+                Ok(if a == Kind::Series || b == Kind::Series {
+                    Kind::Series
+                } else {
+                    Kind::Scalar
+                })
+            }
+            Self::List(args) => {
+                if args.is_empty()
+                    || args
+                        .iter()
+                        .any(|a| a.kind(kinds, metrics).ok() != Some(Kind::Series))
+                {
+                    return Err(invalid("Metric lists must contain time series"));
+                }
+                Ok(Kind::List)
+            }
+            Self::Call(name, args) => {
+                let types = args
+                    .iter()
+                    .map(|a| a.kind(kinds, metrics))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let valid = match name.as_str() {
+                    "IF" => {
+                        (2..=3).contains(&types.len()) && types.iter().all(|t| *t != Kind::List)
+                    }
+                    "TIME_SERIES" => types == [Kind::Scalar],
+                    "PERIOD" => {
+                        types == [Kind::Series]
+                            && matches!(&args[0], Self::Reference(id) if metrics.contains(id))
+                    }
+                    "SUM" | "AVG" | "MIN" | "MAX" => types.len() == 1 && types[0] != Kind::Scalar,
+                    "ABS" | "CEIL" | "FLOOR" | "SQRT" | "LOG" | "LOG10" => {
+                        types.len() == 1 && types[0] != Kind::List
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(invalid(&format!("Invalid arguments to {name}")));
+                }
+                Ok(match name.as_str() {
+                    "TIME_SERIES" => Kind::Series,
+                    "PERIOD" => Kind::Scalar,
+                    "SUM" | "AVG" | "MIN" | "MAX" => {
+                        if types[0] == Kind::List {
+                            Kind::Series
+                        } else {
+                            Kind::Scalar
+                        }
+                    }
+                    _ => {
+                        if types.contains(&Kind::Series) {
+                            Kind::Series
+                        } else {
+                            Kind::Scalar
+                        }
+                    }
+                })
+            }
+        }
+    }
+}
+struct Parser<'a> {
+    rest: &'a str,
+    depth: usize,
+    nodes: usize,
+}
+impl Parser<'_> {
+    fn take(&mut self, value: &str) -> bool {
+        self.rest = self.rest.trim_start();
+        if let Some(rest) = self.rest.strip_prefix(value) {
+            self.rest = rest;
+            true
+        } else {
+            false
+        }
+    }
+    fn expression(&mut self, minimum: u8) -> Result<Expression, Error> {
+        self.depth += 1;
+        self.nodes += 1;
+        if self.depth > 64 || self.nodes > 512 {
+            return Err(invalid("Metric math expression is too complex"));
+        }
+        let mut left = if self.take("-") {
+            Expression::Negate(Box::new(self.expression(6)?))
+        } else if self.take("+") {
+            self.expression(6)?
+        } else if self.take("(") {
+            let value = self.expression(0)?;
+            if !self.take(")") {
+                return Err(invalid("Unclosed metric math parentheses"));
+            }
+            value
+        } else if self.take("[") {
+            Expression::List(self.arguments("]")?)
+        } else {
+            self.rest = self.rest.trim_start();
+            let first = self
+                .rest
+                .chars()
+                .next()
+                .ok_or_else(|| invalid("Missing metric math operand"))?;
+            if first.is_ascii_digit() || first == '.' {
+                let mut length = 0;
+                let mut previous = ' ';
+                for c in self.rest.chars() {
+                    if c.is_ascii_digit()
+                        || matches!(c, '.' | 'e' | 'E')
+                        || (matches!(c, '+' | '-') && matches!(previous, 'e' | 'E'))
+                    {
+                        length += 1;
+                        previous = c;
+                    } else {
+                        break;
+                    }
+                }
+                let value = self.rest[..length]
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid("Invalid metric math number"))?;
+                self.rest = &self.rest[length..];
+                Expression::Number(value)
+            } else if first.is_ascii_alphabetic() {
+                let length = self
+                    .rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                let name = self.rest[..length].to_owned();
+                self.rest = &self.rest[length..];
+                if self.take("(") {
+                    if ![
+                        "IF",
+                        "TIME_SERIES",
+                        "PERIOD",
+                        "SUM",
+                        "AVG",
+                        "MIN",
+                        "MAX",
+                        "ABS",
+                        "CEIL",
+                        "FLOOR",
+                        "SQRT",
+                        "LOG",
+                        "LOG10",
+                    ]
+                    .contains(&name.as_str())
+                    {
+                        return Err(Error::unsupported(&format!("Metric math function {name}")));
+                    }
+                    Expression::Call(name, self.arguments(")")?)
+                } else {
+                    Expression::Reference(name)
+                }
+            } else {
+                return Err(invalid("Invalid metric math operand"));
+            }
+        };
+        loop {
+            self.rest = self.rest.trim_start();
+            let operator = [
+                ("OR", 1),
+                ("||", 1),
+                ("AND", 2),
+                ("&&", 2),
+                ("==", 3),
+                ("!=", 3),
+                ("<=", 3),
+                (">=", 3),
+                ("<", 3),
+                (">", 3),
+                ("+", 4),
+                ("-", 4),
+                ("*", 5),
+                ("/", 5),
+                ("^", 7),
+            ]
+            .into_iter()
+            .find(|(op, _)| self.rest.starts_with(op));
+            let Some((operator, precedence)) = operator.filter(|(_, p)| *p >= minimum) else {
+                break;
+            };
+            self.rest = &self.rest[operator.len()..];
+            self.nodes += 1;
+            if self.nodes > 512 {
+                return Err(invalid("Metric math expression is too complex"));
+            }
+            let right = self.expression(if operator == "^" {
+                precedence
+            } else {
+                precedence + 1
+            })?;
+            left = Expression::Binary(operator, Box::new(left), Box::new(right));
+        }
+        self.depth -= 1;
+        Ok(left)
+    }
+    fn arguments(&mut self, end: &str) -> Result<Vec<Expression>, Error> {
+        let mut args = Vec::new();
+        if self.take(end) {
+            return Ok(args);
+        }
+        loop {
+            args.push(self.expression(0)?);
+            if self.take(end) {
+                return Ok(args);
+            }
+            if !self.take(",") {
+                return Err(invalid("Expected metric math argument separator"));
+            }
+        }
+    }
+}
+
+pub(super) enum Values {
+    Scalar(f64),
+    Series(BTreeMap<i64, f64>),
+    List(Vec<Self>),
+}
+impl Values {
+    fn at(&self, at: i64) -> f64 {
+        match self {
+            Self::Scalar(v) => *v,
+            Self::Series(points) => points.get(&at).copied().unwrap_or(0.0),
+            Self::List(_) => unreachable!(),
+        }
+    }
+    fn times(&self, times: &mut std::collections::BTreeSet<i64>) {
+        match self {
+            Self::Series(points) => times.extend(points.keys()),
+            Self::List(values) => {
+                for v in values {
+                    v.times(times)
+                }
+            }
+            _ => {}
+        }
+    }
+    fn map(args: &[Self], operation: impl Fn(&[f64]) -> f64) -> Self {
+        if args.iter().all(|v| matches!(v, Self::Scalar(_))) {
+            return Self::Scalar(operation(&args.iter().map(|v| v.at(0)).collect::<Vec<_>>()));
+        }
+        let mut times = std::collections::BTreeSet::new();
+        for arg in args {
+            arg.times(&mut times);
+        }
+        Self::Series(
+            times
+                .into_iter()
+                .filter_map(|time| {
+                    let value = operation(&args.iter().map(|v| v.at(time)).collect::<Vec<_>>());
+                    value.is_finite().then_some((time, value))
+                })
+                .collect(),
+        )
+    }
+}
+fn reduce(name: &str, values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    match name {
+        "SUM" => values.iter().sum(),
+        "AVG" => values.iter().sum::<f64>() / values.len() as f64,
+        "MIN" => values.iter().copied().fold(f64::INFINITY, f64::min),
+        "MAX" => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        _ => unreachable!(),
+    }
+}
+impl Expression {
+    pub(super) fn evaluate(
+        &self,
+        queries: &[Query],
+        points: &[Evaluated],
+        start: i64,
+        end: i64,
+        period: i64,
+        remaining: &mut usize,
+    ) -> Result<Values, Error> {
+        let mut evaluate =
+            |expression: &Self| expression.evaluate(queries, points, start, end, period, remaining);
+        let result = match self {
+            Self::Number(value) => Values::Scalar(*value),
+            Self::Reference(id) => {
+                let index = queries
+                    .iter()
+                    .position(|q| q.id == *id)
+                    .expect("validated reference");
+                if let Some(value) = points[index].scalar {
+                    Values::Scalar(value)
+                } else {
+                    Values::Series(
+                        points[index]
+                            .points
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p["Timestamp"].as_i64().unwrap(),
+                                    p["Value"].as_f64().unwrap(),
+                                )
+                            })
+                            .collect(),
+                    )
+                }
+            }
+            Self::Negate(value) => Values::map(&[evaluate(value)?], |v| -v[0]),
+            Self::Binary(operator, left, right) => {
+                Values::map(&[evaluate(left)?, evaluate(right)?], |v| {
+                    let (a, b) = (v[0], v[1]);
+                    if !a.is_finite() || !b.is_finite() {
+                        return f64::NAN;
+                    }
+                    match *operator {
+                        "+" => a + b,
+                        "-" => a - b,
+                        "*" => a * b,
+                        "/" => {
+                            if b == 0.0 {
+                                f64::NAN
+                            } else {
+                                a / b
+                            }
+                        }
+                        "^" => a.powf(b),
+                        "<" => (a < b) as u8 as f64,
+                        ">" => (a > b) as u8 as f64,
+                        "<=" => (a <= b) as u8 as f64,
+                        ">=" => (a >= b) as u8 as f64,
+                        "==" => (a == b) as u8 as f64,
+                        "!=" => (a != b) as u8 as f64,
+                        "AND" | "&&" => (a != 0.0 && b != 0.0) as u8 as f64,
+                        "OR" | "||" => (a != 0.0 || b != 0.0) as u8 as f64,
+                        _ => unreachable!(),
+                    }
+                })
+            }
+            Self::List(args) => Values::List(args.iter().map(evaluate).collect::<Result<_, _>>()?),
+            Self::Call(name, args) => {
+                if name == "PERIOD" {
+                    let Self::Reference(id) = &args[0] else {
+                        unreachable!()
+                    };
+                    return Ok(Values::Scalar(
+                        queries.iter().find(|q| q.id == *id).unwrap().period as f64,
+                    ));
+                }
+                let values = args.iter().map(evaluate).collect::<Result<Vec<_>, _>>()?;
+                match name.as_str() {
+                    "IF" => Values::map(&values, |v| {
+                        if !v[0].is_finite() {
+                            f64::NAN
+                        } else if v[0] != 0.0 {
+                            v[1]
+                        } else {
+                            v.get(2).copied().unwrap_or(f64::NAN)
+                        }
+                    }),
+                    "TIME_SERIES" => {
+                        if (end.saturating_sub(start) as u64).div_ceil(period as u64)
+                            > *remaining as u64
+                        {
+                            return Err(invalid(
+                                "Metric math exceeds one million evaluated points",
+                            ));
+                        }
+                        let value = values[0].at(0);
+                        Values::Series(
+                            (start..end)
+                                .step_by(period as usize)
+                                .filter_map(|t| value.is_finite().then_some((t, value)))
+                                .collect(),
+                        )
+                    }
+                    "SUM" | "AVG" | "MIN" | "MAX" => match values.into_iter().next().unwrap() {
+                        Values::Series(points) => {
+                            Values::Scalar(reduce(name, &points.into_values().collect::<Vec<_>>()))
+                        }
+                        Values::List(values) => Values::map(&values, |v| reduce(name, v)),
+                        _ => unreachable!(),
+                    },
+                    _ => Values::map(&values, |v| match name.as_str() {
+                        "ABS" => v[0].abs(),
+                        "CEIL" => v[0].ceil(),
+                        "FLOOR" => v[0].floor(),
+                        "SQRT" => v[0].sqrt(),
+                        "LOG" => v[0].ln(),
+                        "LOG10" => v[0].log10(),
+                        _ => unreachable!(),
+                    }),
+                }
+            }
+        };
+        let size = match &result {
+            Values::Series(points) => points.len(),
+            _ => 0,
+        };
+        *remaining = remaining
+            .checked_sub(size)
+            .ok_or_else(|| invalid("Metric math exceeds one million evaluated points"))?;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn generated_series_share_the_budget_across_nested_calls() {
+        let expression = Expression::parse("SUM([TIME_SERIES(1), TIME_SERIES(2)])").unwrap();
+        assert!(expression.evaluate(&[], &[], 0, 360, 60, &mut 10).is_err());
+        let result = expression.evaluate(&[], &[], 0, 360, 60, &mut 18).unwrap();
+        let Values::Series(points) = result else {
+            panic!("expected series")
+        };
+        assert_eq!(points.len(), 6);
+        assert!(points.values().all(|v| *v == 3.));
+        assert!(
+            Expression::parse("TIME_SERIES(1)")
+                .unwrap()
+                .evaluate(&[], &[], 0, i64::MAX, 1, &mut 100)
+                .is_err()
+        );
+    }
+}

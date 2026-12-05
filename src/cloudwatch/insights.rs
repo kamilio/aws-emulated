@@ -170,43 +170,6 @@ impl Query {
     }
 }
 
-// Alarms and GetMetricData use the same supported single-series query contract.
-pub(super) fn definition(input: &Value) -> Result<Value, Error> {
-    if let Some(queries) = input.get("Metrics") {
-        for key in [
-            "Namespace",
-            "MetricName",
-            "Dimensions",
-            "Period",
-            "Unit",
-            "Statistic",
-            "ExtendedStatistic",
-        ] {
-            if input.get(key).is_some() {
-                return Err(invalid(
-                    "Metrics cannot be combined with individual metric fields",
-                ));
-            }
-        }
-        let queries = queries.as_array().filter(|q| q.len() == 1).ok_or_else(|| {
-            Error::unsupported(
-                "Alarms currently require one metric query returning one time series",
-            )
-        })?;
-        let query = &queries[0];
-        let id = required(query, "Id")?;
-        if !id.starts_with(|c: char| c.is_ascii_lowercase())
-            || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return Err(invalid("Invalid metric query Id"));
-        }
-        if query.get("ReturnData").is_some_and(|v| v != true) {
-            return Err(invalid("The alarm query must return data"));
-        }
-        return metric(query);
-    }
-    Ok(input.clone())
-}
 pub(super) fn metric(query: &Value) -> Result<Value, Error> {
     if let Some(expression) = query["Expression"].as_str() {
         if query.get("MetricStat").is_some() {
