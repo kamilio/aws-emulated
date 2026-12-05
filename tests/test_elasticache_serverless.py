@@ -91,3 +91,17 @@ def test_native_serverless_lifecycle_limits_and_pubsub(emulator,engine):
     api.delete_user_group(UserGroupId='applications')
     api.delete_user(UserId='application')
     assert api.describe_cache_clusters()['CacheClusters']==[]
+
+
+def test_unconfigured_usage_limits_are_absent(emulator):
+    cryptfs = os.environ.get('AWS_MOCK_CACHE_CRYPTFS')
+    if not cryptfs:
+        pytest.skip('Set AWS_MOCK_CACHE_CRYPTFS')
+    _, endpoint, _ = emulator('--redis-server', str(runtime()), '--cache-cryptfs', cryptfs)
+    api = client(endpoint, 'elasticache')
+    response = api.create_serverless_cache(ServerlessCacheName='serverless', Engine='redis')
+    assert 'CacheUsageLimits' not in response['ServerlessCache']
+    assert 'CacheUsageLimits' not in ready(api)
+    response = api.modify_serverless_cache(ServerlessCacheName='serverless', CacheUsageLimits={'ECPUPerSecond': {'Maximum': 1000}})
+    assert response['ServerlessCache']['CacheUsageLimits'] == {'ECPUPerSecond': {'Maximum': 1000}}
+    api.delete_serverless_cache(ServerlessCacheName='serverless')

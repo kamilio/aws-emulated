@@ -120,3 +120,46 @@ def test_modify_endpoint_enis_and_service_validation(emulator):
         failure('InvalidParameterValue',ec2.modify_vpc_endpoint,VpcEndpointId=eid,RemoveSubnetIds=subnets[1:])
         failure('NotImplemented',ec2.create_flow_logs,ResourceIds=[vpc],ResourceType='VPC',TrafficType='ALL',LogDestinationType='s3',LogDestination='arn:aws:s3:::flows')
         failure('NotImplemented',ec2.create_flow_logs,ResourceIds=[vpc],ResourceType='VPC',TrafficType='ALL',LogGroupName='flows',DeliverLogsPermissionArn='arn:aws:iam::000000000000:role/flows',LogFormat='${not-a-field}')
+
+
+def test_permission_ids_survive_duplicate_adds_removal_and_restart(emulator):
+    process, endpoint, database = emulator()
+    with echo() as (port, _):
+        owner, _, _, _, _, _, service = setup(endpoint, port)
+        service_id = service['ServiceId']
+        account = 'arn:aws:iam::222222222222:root'
+        added = owner.modify_vpc_endpoint_service_permissions(ServiceId=service_id, AddAllowedPrincipals=[account, '*'])['AddedPrincipals']
+        assert len({row['ServicePermissionId'] for row in added}) == 2
+        assert all(row['ServicePermissionId'].startswith('vpce-svc-perm-') for row in added)
+        def rows():
+            return owner.describe_vpc_endpoint_service_permissions(ServiceId=service_id)['AllowedPrincipals']
+        assert rows() == added
+        assert owner.modify_vpc_endpoint_service_permissions(ServiceId=service_id, AddAllowedPrincipals=[account, '*'])['AddedPrincipals'] == added
+        process.terminate(); process.wait(timeout=15); emulator()
+        assert rows() == added
+        owner.modify_vpc_endpoint_service_permissions(ServiceId=service_id, RemoveAllowedPrincipals=[account])
+        assert [row['Principal'] for row in rows()] == ['*']
+        replaced = owner.modify_vpc_endpoint_service_permissions(ServiceId=service_id, AddAllowedPrincipals=[account])['AddedPrincipals'][0]
+        assert replaced['ServicePermissionId'] not in {row['ServicePermissionId'] for row in added}
+        # Existing on-disk services gain stable IDs without losing grants.
+        import sqlite3
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE ec2_resources SET attributes=json_remove(attributes,'$.permissionIds') WHERE kind='vpc-endpoint-service' AND id=?", (service_id,))
+        migrated = rows()
+        assert {row['Principal'] for row in migrated} == {account, '*'}
+        assert rows() == migrated
+
+
+def test_nlb_private_link_enforcement_setting_roundtrips(emulator):
+    _, endpoint, _ = emulator()
+    ec2 = client(endpoint, 'ec2'); elb = client(endpoint, 'elbv2')
+    vpc, subnets = network(ec2)
+    sg = ec2.create_security_group(GroupName='load-balancer', Description='Load balancer', VpcId=vpc)['GroupId']
+    lb = elb.create_load_balancer(Name='permission-setting', Type='network', Subnets=subnets[:1], SecurityGroups=[sg])['LoadBalancers'][0]
+    field = 'EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic'
+    assert lb[field] == 'on'
+    result = elb.set_security_groups(LoadBalancerArn=lb['LoadBalancerArn'], SecurityGroups=[sg], **{field: 'off'})
+    assert result[field] == 'off'
+    assert elb.describe_load_balancers(LoadBalancerArns=[lb['LoadBalancerArn']])['LoadBalancers'][0][field] == 'off'
+    failure('ValidationError', elb.set_security_groups, LoadBalancerArn=lb['LoadBalancerArn'], SecurityGroups=[sg], **{field: 'invalid'})
+    assert elb.describe_load_balancers(LoadBalancerArns=[lb['LoadBalancerArn']])['LoadBalancers'][0][field] == 'off'

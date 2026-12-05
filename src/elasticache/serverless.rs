@@ -121,6 +121,11 @@ fn project(db: &Connection, ctx: &Context, mut doc: Value) -> Result<Value, Erro
             .next()
             .unwrap()
     );
+    // An empty Query element becomes a non-null SDK structure. Omit absent
+    // limits so Terraform does not observe an unconfigured nested block.
+    if doc["CacheUsageLimits"].as_object().is_some_and(|limits| limits.is_empty()) {
+        doc.as_object_mut().expect("cache").remove("CacheUsageLimits");
+    }
     Ok(public(doc))
 }
 

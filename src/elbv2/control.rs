@@ -669,6 +669,9 @@ pub(super) fn prepare_load_balancer(
         lb["LoadBalancerArn"] = checked["network"]["owner"].clone();
     }
     network(db, ctx, input, &mut lb, checked)?;
+    if kind == "network" && !strings(&lb, "SecurityGroups").is_empty() {
+        lb["EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic"] = json!("on");
+    }
     let requested_tags = tags(input)?;
     if let Some((existing, private)) = resources(db, ctx, "loadbalancer")?
         .into_iter()
@@ -860,13 +863,36 @@ pub(super) fn handle(
                         private["network"] = checked["network"]["token"].clone();
                     }
                 }
+                if let Some(value) =
+                    input.get("EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic")
+                {
+                    if action != "SetSecurityGroups"
+                        || lb["Type"] != "network"
+                        || strings(&lb, "SecurityGroups").is_empty()
+                        || !matches!(value.as_str(), Some("on" | "off"))
+                    {
+                        return Err(invalid(
+                            "PrivateLink inbound enforcement requires a network load balancer with security groups and on/off",
+                        ));
+                    }
+                    lb["EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic"] = value.clone();
+                }
                 save(&tx, ctx, "loadbalancer", &lb, &private)?;
                 let key = match action {
                     "SetSecurityGroups" => "SecurityGroupIds",
                     "SetSubnets" => "AvailabilityZones",
                     _ => "IpAddressType",
                 };
-                json!({key:lb[if key=="SecurityGroupIds"{"SecurityGroups"}else{key}]})
+                let mut response =
+                    json!({key:lb[if key=="SecurityGroupIds"{"SecurityGroups"}else{key}]});
+                if action == "SetSecurityGroups"
+                    && let Some(value) =
+                        lb.get("EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic")
+                {
+                    response["EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic"] =
+                        value.clone();
+                }
+                response
             }
             "DescribeCapacityReservation" => {
                 load(

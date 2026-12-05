@@ -263,7 +263,12 @@ fn prepare_user(
     rules(&doc)?;
     Ok(doc)
 }
-fn validate_group(db: &Connection, ctx: &Context, ids: &[String]) -> Result<(), Error> {
+fn validate_group(
+    db: &Connection,
+    ctx: &Context,
+    engine: &str,
+    ids: &[String],
+) -> Result<(), Error> {
     if ids.len() > 100 {
         return Err(invalid("At most 100 users per group"));
     }
@@ -278,7 +283,7 @@ fn validate_group(db: &Connection, ctx: &Context, ids: &[String]) -> Result<(), 
             ));
         }
     }
-    if !names.contains("default") {
+    if engine == "redis" && !names.contains("default") {
         return Err(Error::new(
             "DefaultUserRequired",
             "A Redis user group requires a user named default",
@@ -399,7 +404,12 @@ pub(super) fn handle(
                 users.extend(add);
                 doc["UserIds"] = json!(users);
             }
-            validate_group(db, ctx, &strings(&doc, "UserIds"))?;
+            validate_group(
+                db,
+                ctx,
+                required(&doc, "Engine")?,
+                &strings(&doc, "UserIds"),
+            )?;
             for user in strings(&doc, "UserIds") {
                 if doc["Engine"] == "redis" && load(db, ctx, "user", &user)?["Engine"] == "valkey" {
                     return Err(invalid("Redis user groups cannot contain Valkey users"));
@@ -568,10 +578,16 @@ fn desired_users(
         return Ok(vec![default, authenticated]);
     }
     let users = load(db, ctx, "usergroup", &groups[0])?;
-    strings(&users, "UserIds")
+    let mut users = strings(&users, "UserIds")
         .iter()
         .map(|id| load(db, ctx, "user", id))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    // Valkey groups may omit default. Explicitly disable the native default
+    // identity both on startup and when removing it from an attached group.
+    if !users.iter().any(|user| user["UserName"] == "default") {
+        users.push(json!({"UserId":"__aws_mock_disabled_default","UserName":"default","AccessString":"off -@all","Authentication":{"Type":"password"},"Local":{}}));
+    }
+    Ok(users)
 }
 fn acl_line(name: &str, args: &[String]) -> String {
     format!(

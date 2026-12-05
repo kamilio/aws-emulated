@@ -46,6 +46,49 @@ def login(endpoint, ca, username='app', password=PASSWORD):
     return connection
 
 
+def test_valkey_group_without_default_denies_anonymous_and_delivers_pubsub(emulator):
+    from test_elasticache_optional_auth import frame, reply
+    executable = os.environ.get('AWS_MOCK_VALKEY_SERVER')
+    if not executable:
+        pytest.skip('Set AWS_MOCK_VALKEY_SERVER')
+    process, endpoint, database = emulator('--cache-runtime', executable)
+    api = client(endpoint, 'elasticache')
+    user(api, Engine='valkey')
+    api.create_user_group(UserGroupId='applications', Engine='valkey', UserIds=['app'])
+    create(api, Engine='valkey', EngineVersion='8.1', NumCacheClusters=2,
+           TransitEncryptionEnabled=True, UserGroupIds=['applications'])
+    ca = database.with_suffix('.elasticache')/'tls'/'ca.crt'
+
+    def verify():
+        writer = ready(api)['NodeGroups'][0]['PrimaryEndpoint']
+        with connect(writer, ca) as anonymous:
+            assert command(anonymous, 'PING').startswith(b'-NOAUTH')
+            assert command(anonymous, 'AUTH', 'default', PASSWORD).startswith(b'-WRONGPASS')
+        with login(writer, ca) as publisher, login(writer, ca) as subscriber, subscriber.makefile('rb') as stream:
+            subscriber.sendall(frame('SUBSCRIBE', 'app:events'))
+            assert reply(stream) == [b'subscribe', b'app:events', b':1']
+            assert command(publisher, 'PUBLISH', 'app:events', 'delivered') == b':1'
+            assert reply(stream) == [b'message', b'app:events', b'delivered']
+            assert command(publisher, 'PUBLISH', 'other:events', 'denied').startswith(b'-NOPERM')
+        return writer
+
+    writer = verify()
+    api.modify_user_group(UserGroupId='applications', UserIdsToAdd=['default'])
+    ready(api)
+    with connect(writer, ca) as old:
+        assert command(old, 'PING') == b'+PONG'
+        api.modify_user_group(UserGroupId='applications', UserIdsToRemove=['default'])
+        ready(api)
+        try:
+            assert command(old, 'PING') != b'+PONG'
+        except (OSError, ConnectionError):
+            pass
+    verify()
+    process.kill(); process.wait(timeout=15); emulator()
+    verify()
+    api.delete_replication_group(ReplicationGroupId='replicated')
+
+
 def test_user_group_api_validation_hashes_tags_scope_and_restart(emulator):
     binary = os.environ.get('AWS_MOCK_ELASTICACHE_BINARY')
     process, endpoint, database = emulator('--redis-server', str(runtime()), executable=binary)

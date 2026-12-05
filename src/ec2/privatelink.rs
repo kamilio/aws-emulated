@@ -25,6 +25,27 @@ fn save_private(db: &Connection, ctx: &Context, id: &str, value: &Value) -> Resu
     db.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND kind='vpc-endpoint-service' AND id=?4",params![value.to_string(),ctx.account,ctx.region,id])?;
     Ok(())
 }
+// Preserve AWS permission identities across duplicate adds and owner restarts.
+// Populate IDs lazily for services saved before permission IDs were returned.
+fn permissions(attrs: &mut Value) -> (Vec<Value>, bool) {
+    let mut ids = serde_json::Map::new();
+    let mut rows = Vec::new();
+    for principal in attrs["principals"].as_array().into_iter().flatten() {
+        let principal = principal.as_str().expect("validated principal");
+        let id = attrs["permissionIds"][principal]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| new_id("vpce-svc-perm"));
+        ids.insert(principal.into(), json!(id));
+        rows.push(json!({"principal":principal,"principalType":if principal=="*"{"All"}else{"Account"},"servicePermissionId":id}));
+    }
+    let changed = attrs["permissionIds"]
+        .as_object()
+        .is_none_or(|saved| saved != &ids);
+    attrs["permissionIds"] = Value::Object(ids);
+    (rows, changed)
+}
+
 fn validate(input: &Value) -> Result<(), Error> {
     for (key, _) in input.as_object().into_iter().flatten() {
         if [
@@ -198,7 +219,10 @@ pub(super) fn control(
                     Ok(json!({"return":true}))
                 }
                 "DescribeVpcEndpointServicePermissions" => {
-                    let mut rows=attrs["principals"].as_array().into_iter().flatten().map(|p|json!({"principal":p,"principalType":if p=="*"{"All"}else{"Account"}})).collect();
+                    let (mut rows, changed) = permissions(&mut attrs);
+                    if changed {
+                        save_private(db, ctx, id, &attrs)?;
+                    }
                     endpoints::filter(
                         &mut rows,
                         input,
@@ -233,10 +257,14 @@ pub(super) fn control(
                         }
                     }
                     attrs["principals"] = json!(principals);
+                    let added = values(input, "AddAllowedPrincipals");
+                    let rows = permissions(&mut attrs)
+                        .0
+                        .into_iter()
+                        .filter(|row| added.iter().any(|principal| row["principal"] == *principal))
+                        .collect::<Vec<_>>();
                     save_private(db, ctx, id, &attrs)?;
-                    Ok(
-                        json!({"return":true,"addedPrincipalSet":values(input,"AddAllowedPrincipals").iter().map(|p|json!({"principal":p,"principalType":if p=="*"{"All"}else{"Account"}})).collect::<Vec<_>>()}),
-                    )
+                    Ok(json!({"return":true,"addedPrincipalSet":rows}))
                 }
                 "AcceptVpcEndpointConnections" | "RejectVpcEndpointConnections" => {
                     let mut failed = vec![];
