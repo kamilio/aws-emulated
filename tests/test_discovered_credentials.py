@@ -30,6 +30,7 @@ def issuer(services,region='us-east-1'):
     process,endpoint,db=services('iam');iam=api('iam',endpoint,region=region)
     user=iam.create_user(UserName='developer',Path='/local/')['User']
     key=iam.create_access_key(UserName='developer')['AccessKey']
+    iam.put_user_policy(UserName='developer',PolicyName='queues',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'sqs:*','Resource':'*'}]}))
     return process,iam,db,user,key
 
 

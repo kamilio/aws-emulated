@@ -143,6 +143,9 @@ pub async fn handle(
     input: Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    let resolved = authorization::resolve(store, services, ctx).await?;
+    let ctx = &resolved;
+    authorization::check(&*store.lock()?, ctx, action, &input)?;
     if action == "ReceiveMessage" {
         return receive(store, messages, ctx, &input, services).await;
     }
@@ -162,9 +165,12 @@ pub async fn handle(
     for entry in entries {
         prepared.push(prepare_send(store, ctx, &queue, entry, services).await);
     }
+    let resolved = authorization::resolve(store, services, ctx).await?;
+    let ctx = &resolved;
     let result = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
+        authorization::check(&tx, ctx, action, &input)?;
         let current = find_queue(&tx, ctx, required(&input, "QueueUrl")?)?;
         if current.identity != queue.identity
             || current.attributes != queue.attributes
@@ -288,6 +294,7 @@ pub(super) async fn prepare_receive(
 ) -> Result<encryption::Decryption, Error> {
     let records = {
         let db = store.lock()?;
+        authorization::check(&db, ctx, "ReceiveMessage", input)?;
         let Selection {
             queue,
             max,
@@ -365,8 +372,10 @@ async fn receive(
         notified.as_mut().enable();
         let mut result = Err(encryption::changed());
         for _ in 0..3 {
-            let prepared = prepare_receive(store, ctx, input, services).await?;
-            result = receive_matching_prepared(store, ctx, input, |_| true, Some(&prepared), None);
+            let current = authorization::resolve(store, services, ctx).await?;
+            let prepared = prepare_receive(store, &current, input, services).await?;
+            let current = authorization::resolve(store, services, &current).await?;
+            result = receive_matching_prepared(store, &current, input, |_| true, Some(&prepared), None);
             if !matches!(&result,Err(error) if error.code=="RequestThrottled") {
                 break;
             }

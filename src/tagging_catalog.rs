@@ -309,7 +309,7 @@ pub async fn handle(
         #[cfg(feature = "sqs")]
         "sqs" => {
             let name = arn.splitn(6, ':').nth(5).expect("catalog ARN");
-            crate::sqs::handle(store, &tokio::sync::Notify::new(), ctx, if remove {"UntagQueue"} else {"TagQueue"}, json!({"QueueUrl":format!("{}/{}/{}",ctx.endpoint,ctx.account,name),"Tags":input["Tags"],"TagKeys":input["TagKeys"]})).await?;
+            crate::sqs::handle_discovered(store, &tokio::sync::Notify::new(), ctx, if remove {"UntagQueue"} else {"TagQueue"}, json!({"QueueUrl":format!("{}/{}/{}",ctx.endpoint,ctx.account,name),"Tags":input["Tags"],"TagKeys":input["TagKeys"]}), services).await?;
         }
         #[cfg(feature = "logs")]
         "logs" => {

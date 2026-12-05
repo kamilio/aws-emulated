@@ -567,6 +567,7 @@ mod tests {
 }
 
 #[cfg(any(
+    feature = "sqs",
     feature = "iam",
     feature = "logs",
     feature = "aps",

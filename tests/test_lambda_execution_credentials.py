@@ -78,6 +78,7 @@ def test_native_sdk_identity_aliases_updates_and_restart(execution,services):
     assert first['key'].startswith('ASIA') and call(s,Qualifier='live')['key']==first['key']
     sqs=api('sqs',s.endpoints['sqs'],region=s.region)
     queue=sqs.create_queue(QueueName='lambda-output')['QueueUrl']
+    s.iam.put_role_policy(RoleName='execution',PolicyName='output',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'sqs:SendMessage','Resource':f'arn:{s.partition}:sqs:{s.region}:{ACCOUNT}:lambda-output'}]}))
     call(s,payload={'queue':queue},Qualifier='live')
     assert sqs.receive_message(QueueUrl=queue)['Messages'][0]['Body']==identity['Arn']
     latest=call(s);assert latest['key']!=first['key']

@@ -22,6 +22,7 @@ def test_issued_keys_select_account_across_services_and_survive_restart(emulator
         client("iam").get_user()
     iam.put_user_policy(UserName="developer", PolicyName="read-self", PolicyDocument=json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:GetUser","Resource":user["Arn"]}]}))
     assert client("iam").get_user()["User"]["UserId"] == user["UserId"]
+    iam.put_user_policy(UserName="developer", PolicyName="queue", PolicyDocument=json.dumps({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:CreateQueue","Resource":"arn:aws:sqs:us-east-1:111222333444:account-specific"}]}))
     assert client("sqs").create_queue(QueueName="account-specific")["QueueUrl"].split("/")[-2] == "111222333444"
     assert ":111222333444:" in client("kms").create_key()["KeyMetadata"]["Arn"]
     assert ":111222333444:" in client("secretsmanager").create_secret(Name="owned", SecretString="local")["ARN"]

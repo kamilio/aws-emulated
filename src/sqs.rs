@@ -9,6 +9,7 @@ pub(crate) use discovered::prepare_delivery;
 pub(crate) use discovered::PreparedDelivery;
 pub mod lambda;
 mod permissions;
+mod authorization;
 mod redrive;
 use crate::{Context, Error, Store};
 use base64::Engine;
@@ -187,6 +188,7 @@ fn router_inner(
                 crate::protocol::respond("sqs", &request.action, request.query, result)
             },
         )
+        .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(state))
 }
@@ -211,6 +213,7 @@ pub async fn handle(
     action: &str,
     input: Value,
 ) -> Result<Value, Error> {
+    authorization::check(&*store.lock()?, ctx, action, &input)?;
     if let Err(error) = tick(store) {
         tracing::error!(%error, "SQS message move failed");
     }
@@ -246,6 +249,7 @@ pub async fn handle(
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    authorization::check(&tx, ctx, action, &input)?;
     let result = match action {
         "CreateQueue" => create_queue(&tx, ctx, &input),
         "StartMessageMoveTask" => redrive::start(&tx, ctx, &input),
@@ -1457,6 +1461,7 @@ fn receive_matching_prepared(
 ) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    authorization::check(&tx, ctx, "ReceiveMessage", input)?;
     let Selection {
         queue,
         max,

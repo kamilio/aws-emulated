@@ -51,6 +51,9 @@ pub(super) fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
     if let Some(arn) = destination {
         task["DestinationArn"] = json!(arn);
     }
+    if let Some(destinations) = authorization::redrive_scope(db, ctx, input)? {
+        task["_AuthorizedDestinations"] = json!(destinations);
+    }
     if input.get("MaxNumberOfMessagesPerSecond").is_some() {
         task["MaxNumberOfMessagesPerSecond"] = json!(rate);
     }
@@ -69,6 +72,7 @@ pub(super) fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
     let mut results = Vec::new();
     for document in documents {
         let mut task: Value = serde_json::from_str(&document)?;
+        task.as_object_mut().unwrap().remove("_AuthorizedDestinations");
         if task["Status"] != "RUNNING" {
             task.as_object_mut().unwrap().remove("TaskHandle");
         }
@@ -123,6 +127,16 @@ fn resolve(db: &Connection, ctx: &Context, arn: &str) -> Result<Queue, Error> {
         return Err(missing("Queue is outside this account or region"));
     }
     Ok(queue)
+}
+
+fn authorized_destination(ctx: &Context, task: &Value, target: &Queue) -> Result<(), Error> {
+    if let Some(allowed) = task["_AuthorizedDestinations"].as_array() {
+        let target_arn = queue_arn(ctx, &target.name);
+        if !allowed.iter().any(|arn| arn.as_str()==Some(&target_arn)) {
+            return Err(Error::new("AccessDenied", "Message destination was not authorized when the move task started"));
+        }
+    }
+    Ok(())
 }
 
 fn compatible(source: &Queue, target: &Queue) -> Result<(), Error> {
@@ -292,6 +306,7 @@ fn move_one(
     if explicit.is_some() && destination_id != Some(target.id) {
         return Err(missing("Destination queue was deleted"));
     }
+    authorized_destination(ctx, task, &target)?;
     compatible(&source, &target)?;
     let encryption: Option<Value> = encryption.map(|v| serde_json::from_str(&v)).transpose()?;
     if let Some(prepared) = prepared {
@@ -407,6 +422,7 @@ async fn prepare_move(
         if explicit.is_some() && destination_id != Some(target.id) {
             return Ok(None);
         }
+        authorized_destination(&ctx, &task, &target)?;
         compatible(&source, &target)?;
         let metadata: Option<Value> = metadata.map(|s| serde_json::from_str(&s)).transpose()?;
         let remote = metadata.as_ref().is_some_and(|v| v["Remote"] == true);

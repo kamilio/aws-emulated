@@ -143,6 +143,7 @@ pub(crate) async fn policies_discovered(
 
 #[cfg(all(
     any(
+        feature = "sqs",
         feature = "lambda",
         feature = "logs",
         feature = "aps",
@@ -188,6 +189,7 @@ pub(crate) async fn remote(
 
 #[cfg(all(
     any(
+        feature = "sqs",
         feature = "lambda",
         feature = "logs",
         feature = "aps",

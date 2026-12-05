@@ -1193,7 +1193,10 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS dynamodb_source_identities(stream INTEGER PRIMARY KEY REFERENCES dynamodb_streams(id) ON DELETE CASCADE,identity TEXT NOT NULL UNIQUE);")?;
         #[cfg(feature = "sqs")]
         connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS queues (
+            "CREATE TABLE IF NOT EXISTS sqs_iam_sources (
+                account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,
+                PRIMARY KEY(account,partition,identity_id));
+            CREATE TABLE IF NOT EXISTS queues (
                 id INTEGER PRIMARY KEY,
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

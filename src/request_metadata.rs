@@ -1,15 +1,15 @@
 //! HTTP request metadata shared by AWS responses and audit records.
-#[cfg(any(feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+#[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
 use axum::extract::ConnectInfo;
 use axum::{extract::Request, middleware::Next, response::Response};
-#[cfg(any(feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+#[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
 use std::net::SocketAddr;
 
 struct Metadata {
     id: String,
-    #[cfg(any(feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+    #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
     peer: Option<SocketAddr>,
-    #[cfg(any(feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+    #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
     user_agent: Option<String>,
 }
 
@@ -23,12 +23,12 @@ tokio::task_local! {
 pub async fn capture(request: Request, next: Next) -> Response {
     let metadata = Metadata {
         id: uuid::Uuid::new_v4().to_string(),
-        #[cfg(any(feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+        #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
         peer: request
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .map(|peer| peer.0),
-        #[cfg(any(feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+        #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
         user_agent: request
             .headers()
             .get("user-agent")
@@ -57,7 +57,7 @@ pub(crate) fn audit(event: &mut serde_json::Value) {
     });
 }
 
-#[cfg(any(feature = "iam", feature = "logs", feature = "aps", feature = "elasticache"))]
+#[cfg(any(feature = "sqs", feature = "iam", feature = "logs", feature = "aps", feature = "elasticache"))]
 pub(crate) fn policy_context(context: &mut std::collections::BTreeMap<String, serde_json::Value>) {
     let _ = REQUEST.try_with(|metadata| {
         if let Some(peer) = metadata.peer {

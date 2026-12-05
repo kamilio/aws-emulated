@@ -12,6 +12,7 @@ fn handle_prepared(
     input: &Value,
     prepared: Option<&encryption::Decryption>,
 ) -> Result<Value, Error> {
+    authorization::internal(ctx)?;
     let identity = input
         .get("SourceIdentity")
         .map(|_| required(input, "SourceIdentity"))
@@ -160,6 +161,7 @@ pub async fn handle_discovered(
     input: &Value,
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    authorization::internal(ctx)?;
     if !matches!(action, "ReceiveLambdaMessages" | "ReadLambdaMessages") {
         return handle(store, ctx, action, input);
     }
