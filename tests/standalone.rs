@@ -756,3 +756,126 @@ fn in_memory_database_can_publish_an_automatic_listener() {
     assert!(!workspace.0.join(":memory:").exists());
     server.stop();
 }
+
+#[cfg(all(feature = "s3", feature = "apigateway"))]
+#[tokio::test]
+async fn gateway_management_and_s3_objects_share_overlapping_paths() {
+    let workspace = Workspace::new();
+    let mut server = workspace.server("routing.sqlite");
+    let endpoints = announcement(&workspace.0.join("endpoint.json"), &mut server);
+    let endpoint = endpoints["services"]["s3"].as_str().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let s3_auth = "AWS4-HMAC-SHA256 Credential=test/20261205/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=test";
+    let gateway_auth = "AWS4-HMAC-SHA256 Credential=test/20261205/us-east-1/apigateway/aws4_request, SignedHeaders=host, Signature=test";
+    let api: Value = client
+        .post(format!("{endpoint}/restapis"))
+        .header("authorization", gateway_auth)
+        .json(&json!({"name":"routing", "tags":{"owner":"gateway"}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arn = format!(
+        "arn:aws:apigateway:us-east-1::/restapis/{}",
+        api["id"].as_str().unwrap()
+    );
+    for (bucket, key) in [
+        ("tags", arn.as_str()),
+        (
+            "tags",
+            "arn:aws:scheduler:us-east-1:000000000000:schedule-group/group",
+        ),
+        ("restapis", "object"),
+        ("apikeys", "object"),
+        ("usageplans", "object"),
+    ] {
+        client
+            .put(format!("{endpoint}/{bucket}"))
+            .header("authorization", s3_auth)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let url = format!("{endpoint}/{bucket}/{key}");
+        client
+            .put(&url)
+            .body("S3 object")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        for request in [
+            client.get(&url),
+            client.get(&url).header("authorization", s3_auth),
+            client
+                .get(&url)
+                .header("authorization", "AWS test:signature"),
+            client.get(&url).query(&[
+                (
+                    "X-Amz-Credential",
+                    "test/20261205/us-east-1/s3/aws4_request",
+                ),
+                ("X-Amz-Signature", "test"),
+            ]),
+            client.get(&url).query(&[
+                ("AWSAccessKeyId", "test"),
+                ("Signature", "test"),
+                ("Expires", "4102444800"),
+            ]),
+        ] {
+            assert_eq!(
+                request
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap(),
+                "S3 object"
+            );
+        }
+        client
+            .delete(&url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 404);
+    }
+    // The same tag path still resolves to management for signed API Gateway calls.
+    let url = format!("{endpoint}/tags/{arn}");
+    for request in [
+        client.get(&url).header("authorization", gateway_auth),
+        client.get(&url).query(&[
+            (
+                "X-Amz-Credential",
+                "test/20261205/us-east-1/apigateway/aws4_request",
+            ),
+            ("X-Amz-Signature", "test"),
+        ]),
+    ] {
+        let tags: Value = request
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tags["tags"], json!({"owner":"gateway"}));
+    }
+}

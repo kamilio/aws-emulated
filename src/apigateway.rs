@@ -61,11 +61,9 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
                 .find(|(k, _)| k == "X-Amz-Credential")
                 .map(|(_, v)| v.into_owned())
         });
-    if credential
-        .as_deref()
-        .and_then(|v| v.split('/').nth(3))
-        .is_some_and(|v| v != "apigateway")
-    {
+    // Management paths are also legal S3 bucket/object paths. SDK signing
+    // scope selects the service; unsigned application invocations route separately.
+    if credential.as_deref().and_then(|v| v.split('/').nth(3)) != Some("apigateway") {
         return false;
     }
     uri.path() == "/apikeys"
