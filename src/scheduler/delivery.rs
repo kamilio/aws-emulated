@@ -382,21 +382,22 @@ fn send(
         )),
     }
 }
+#[cfg(any(feature = "sqs", feature = "discovery"))]
+fn dead_letter_input(terminal: &Value) -> Value {
+    let mut attributes = json!({});
+    for (key, value) in terminal["Attributes"].as_object().expect("attributes") {
+        attributes[key] = json!({"DataType":"String","StringValue":value});
+    }
+    json!({"MessageBody":terminal["Request"].to_string(),"MessageAttributes":attributes})
+}
+
 fn dead_letter(_db: &Connection, target: &Value, terminal: &Value) -> Result<(), Error> {
     let Some(_arn) = target["DeadLetterConfig"]["Arn"].as_str() else {
         return Ok(());
     };
     #[cfg(feature = "sqs")]
     {
-        let mut attributes = json!({});
-        for (key, value) in terminal["Attributes"].as_object().expect("attributes") {
-            attributes[key] = json!({"DataType":"String","StringValue":value});
-        }
-        crate::sqs::send_to_arn(
-            _db,
-            _arn,
-            &json!({"MessageBody":terminal["Request"].to_string(),"MessageAttributes":attributes}),
-        )?;
+        crate::sqs::send_to_arn(_db, _arn, &dead_letter_input(terminal))?;
         Ok(())
     }
     #[cfg(not(feature = "sqs"))]
@@ -483,8 +484,10 @@ fn cleanup(store: &Store) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
+#[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs"), feature = "discovery"))]
 enum PreparedDelivery {
+    #[cfg(feature = "sqs")]
+    Sqs(crate::sqs::PreparedDelivery),
     #[cfg(feature = "kinesis")]
     Kinesis(crate::kinesis::discovered::PreparedPut),
     #[cfg(feature = "ecs")]
@@ -496,15 +499,15 @@ fn deliver_one(
     row: PendingDelivery,
     endpoint: &str,
     #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
-    #[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
+    #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs"), feature = "discovery"))]
     mut prepared: Option<(String, Result<Option<PreparedDelivery>, Error>)>,
 ) -> Result<usize, Error> {
     let (id, account, region, raw, scheduled, created, attempts, terminal) = row;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     if !tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM scheduler_deliveries WHERE id=?1 AND attempts=?2)",
-        params![id, attempts],
+        "SELECT EXISTS(SELECT 1 FROM scheduler_deliveries WHERE id=?1 AND attempts=?2 AND terminal IS ?3 AND available<=?4)",
+        params![id, attempts, terminal, now()],
         |r| r.get::<_, bool>(0),
     )? {
         return Ok(0);
@@ -522,12 +525,12 @@ fn deliver_one(
     let target = &document["Target"];
     let mut terminal: Option<Value> = terminal.map(|v| serde_json::from_str(&v)).transpose()?;
     if terminal.is_none() {
-        #[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
+        #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs"), feature = "discovery"))]
         let execution = prepared
             .as_ref()
             .map(|v| v.0.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..16].to_owned());
-        #[cfg(not(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery")))]
+        #[cfg(not(all(any(feature = "kinesis", feature = "ecs", feature = "sqs"), feature = "discovery")))]
         let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
         let payload = payload(&ctx, &document, &id, scheduled, attempts + 1, &execution)?;
         let request = request(&ctx, target, &payload)?;
@@ -557,12 +560,14 @@ fn deliver_one(
                     tasks,
                 )
             };
-            #[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
+            #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs"), feature = "discovery"))]
             {
                 match prepared.take() {
                     Some((_, prepared)) => prepared.and_then(|p| {
                         if let Some(p) = p {
                             match p {
+                                #[cfg(feature = "sqs")]
+                                PreparedDelivery::Sqs(p) => p.send(&tx, required(target, "Arn")?, &request).map(|_| ()),
                                 #[cfg(feature = "kinesis")]
                                 PreparedDelivery::Kinesis(p) => p.commit(&tx, &ctx).map(|_| ()),
                                 #[cfg(feature = "ecs")]
@@ -584,7 +589,7 @@ fn deliver_one(
                     None => local(),
                 }
             }
-            #[cfg(not(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery")))]
+            #[cfg(not(all(any(feature = "kinesis", feature = "ecs", feature = "sqs"), feature = "discovery")))]
             local()
         };
         match result {
@@ -621,10 +626,24 @@ fn deliver_one(
                 }
             }
         }
+        // Target preparation belongs to the failed attempt, not its dead letter.
+        #[cfg(all(feature = "sqs", feature = "discovery"))]
+        { prepared = None; }
     }
     let terminal = terminal.expect("exhausted delivery");
     tx.execute_batch("SAVEPOINT scheduler_deadletter")?;
     let result = if dead_letter_source == "local" {
+        #[cfg(all(feature = "sqs", feature = "discovery"))]
+        {
+            match prepared.take() {
+                Some((_, result)) => result.and_then(|p| match p {
+                    Some(PreparedDelivery::Sqs(p)) => p.send(&tx, required(&target["DeadLetterConfig"], "Arn")?, &dead_letter_input(&terminal)).map(|_| ()),
+                    _ => dead_letter(&tx, target, &terminal),
+                }),
+                None => dead_letter(&tx, target, &terminal),
+            }
+        }
+        #[cfg(not(all(feature = "sqs", feature = "discovery")))]
         dead_letter(&tx, target, &terminal)
     } else {
         Err(Error::new(
@@ -660,7 +679,7 @@ pub fn tick(
             endpoint,
             #[cfg(feature = "ecs")]
             tasks,
-            #[cfg(all(any(feature = "kinesis", feature = "ecs"), feature = "discovery"))]
+            #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs"), feature = "discovery"))]
             None,
         )?;
     }
@@ -681,7 +700,7 @@ pub async fn tick_discovered(
             count += delivered;
             continue;
         }
-        #[cfg(any(feature = "kinesis", feature = "ecs"))]
+        #[cfg(any(feature = "kinesis", feature = "ecs", feature = "sqs"))]
         let prepared = {
             let mut ctx = context(row.1.clone(), row.2.clone());
             ctx.endpoint = endpoint.to_owned();
@@ -693,6 +712,12 @@ pub async fn tick_discovered(
                     let payload = payload(&ctx, &document, &row.0, row.4, row.6 + 1, &execution)?;
                     let request = request(&ctx, target, &payload)?;
                     match service(&ctx, required(target, "Arn")?)? {
+                        #[cfg(feature = "sqs")]
+                        "sqs" => match services {
+                            Some(services) => crate::sqs::prepare_delivery(store, required(target, "Arn")?, &request, services)
+                                .await.map(|p| Some(PreparedDelivery::Sqs(p))),
+                            None => Ok(None),
+                        },
                         #[cfg(feature = "kinesis")]
                         "kinesis" => crate::kinesis::discovered::prepare_put(
                             store,
@@ -714,6 +739,16 @@ pub async fn tick_discovered(
                 .await;
                 Some((execution, prepared))
             } else {
+                #[cfg(feature = "sqs")]
+                {
+                    if let (Some(services), Some(arn)) = (services, target["DeadLetterConfig"]["Arn"].as_str()) {
+                        let terminal: Value = serde_json::from_str(row.7.as_ref().expect("terminal"))?;
+                        let prepared = crate::sqs::prepare_delivery(store, arn, &dead_letter_input(&terminal), services)
+                            .await.map(|p| Some(PreparedDelivery::Sqs(p)));
+                        Some((String::new(), prepared))
+                    } else { None }
+                }
+                #[cfg(not(feature = "sqs"))]
                 None
             };
             prepared
@@ -724,7 +759,7 @@ pub async fn tick_discovered(
             endpoint,
             #[cfg(feature = "ecs")]
             tasks,
-            #[cfg(any(feature = "kinesis", feature = "ecs"))]
+            #[cfg(any(feature = "kinesis", feature = "ecs", feature = "sqs"))]
             prepared,
         )?;
     }

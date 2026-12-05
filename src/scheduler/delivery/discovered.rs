@@ -23,12 +23,8 @@ pub(super) async fn deliver(
         let terminal: Value = serde_json::from_str(terminal.as_ref().expect("terminal"))?;
         let document: Value = serde_json::from_str(raw)?;
         let arn = required(&document["Target"]["DeadLetterConfig"], "Arn")?;
-        let mut attributes = json!({});
-        for (key, value) in terminal["Attributes"].as_object().expect("attributes") {
-            attributes[key] = json!({"DataType":"String","StringValue":value});
-        }
         let result = async {
-            discovery(services)?.send_queue(arn, &json!({"MessageBody":terminal["Request"].to_string(),"MessageAttributes":attributes})).await
+            discovery(services)?.send_queue(arn, &dead_letter_input(&terminal)).await
         }.await;
         let db = store.lock()?;
         return match result {

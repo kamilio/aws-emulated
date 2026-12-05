@@ -3,8 +3,10 @@ mod discovered;
 mod encryption;
 #[cfg(feature = "discovery")]
 pub use discovered::handle as handle_discovered;
-#[cfg(all(feature = "discovery", any(feature = "sns", feature = "eventbridge")))]
+#[cfg(all(feature = "discovery", any(feature = "sns", feature = "eventbridge", feature = "scheduler")))]
 pub(crate) use discovered::prepare_delivery;
+#[cfg(all(feature = "discovery", feature = "scheduler"))]
+pub(crate) use discovered::PreparedDelivery;
 pub mod lambda;
 mod permissions;
 mod redrive;
