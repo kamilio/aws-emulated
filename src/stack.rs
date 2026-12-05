@@ -8,9 +8,18 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// Standalone service name and executable, e.g. s3=./bin/s3 (repeatable).
+    /// Standalone service name and executable; aws=EXECUTABLE accepts a combined build.
     #[arg(long = "service", required = true, value_parser = parse_service)]
     services: Vec<Service>,
+    /// Start an HTTP fixture listener alongside AWS services.
+    #[arg(long)]
+    mocks: Option<PathBuf>,
+    /// Setup argv as a JSON array; runs in order after services are ready.
+    #[arg(long = "setup", value_parser = parse_command)]
+    setup: Vec<Vec<String>>,
+    /// Application argv as a JSON array; supervised until shutdown (repeatable).
+    #[arg(long = "application", value_parser = parse_command)]
+    applications: Vec<Vec<String>>,
     /// Directory for each service's state and the combined endpoints.json.
     #[arg(long, default_value = "data/stack")]
     data_dir: PathBuf,
@@ -20,6 +29,7 @@ pub(crate) struct Args {
 struct Service {
     name: String,
     executable: PathBuf,
+    mocks: Option<PathBuf>,
 }
 
 fn parse_service(value: &str) -> std::result::Result<Service, String> {
@@ -41,11 +51,27 @@ fn parse_service(value: &str) -> std::result::Result<Service, String> {
     Ok(Service {
         name: name.into(),
         executable,
+        mocks: None,
     })
 }
 
-pub(crate) async fn run(args: Args, mut bind: SocketAddr, tls: bool) -> Result<()> {
+fn parse_command(value: &str) -> std::result::Result<Vec<String>, String> {
+    let command: Vec<String> = serde_json::from_str(value).map_err(|e| e.to_string())?;
+    if command.first().is_none_or(String::is_empty) {
+        return Err("Commands must be nonempty JSON argv arrays".into());
+    }
+    Ok(command)
+}
+
+pub(crate) async fn run(mut args: Args, mut bind: SocketAddr, tls: bool) -> Result<()> {
     bind.set_port(0);
+    if let Some(fixtures) = &args.mocks {
+        args.services.push(Service {
+            name: "http".into(),
+            executable: std::env::current_exe()?,
+            mocks: Some(fixtures.canonicalize()?),
+        });
+    }
     let mut names = std::collections::BTreeSet::new();
     for service in &args.services {
         if !names.insert(&service.name) {
@@ -54,13 +80,15 @@ pub(crate) async fn run(args: Args, mut bind: SocketAddr, tls: bool) -> Result<(
     }
     let publication = Publication::new(&args.data_dir.join("endpoints.json"))?;
     let mut children = Vec::new();
+    let mut applications = Vec::new();
     let result = tokio::select! {
-        result = serve(&args, bind, tls, &publication, &mut children) => result,
+        result = serve(&args, bind, tls, &publication, &mut children, &mut applications) => result,
         _ = crate::shutdown() => Ok(()),
     };
     // Stop advertising the stack before draining it, but retain exclusive ownership.
     publication.clear();
-    stop(&mut children).await;
+    stop_applications(&mut applications, 120).await;
+    stop(&mut children, 15).await;
     result
 }
 
@@ -70,37 +98,32 @@ async fn serve(
     tls: bool,
     publication: &Publication,
     children: &mut Vec<Child>,
+    applications: &mut Vec<Application>,
 ) -> Result<()> {
     for service in &args.services {
         let directory = args.data_dir.join(&service.name);
         let mut command = Command::new(&service.executable);
-        if tls { command.arg("--tls"); }
+        if let Some(fixtures) = &service.mocks {
+            command.arg("mock").arg("--fixtures").arg(fixtures);
+        } else {
+            if tls {
+                command.arg("--tls");
+            }
+            command
+                .arg("--data")
+                .arg(directory.join("state.sqlite"))
+                .arg("--service-endpoints")
+                .arg(args.data_dir.join("endpoints.json"));
+        }
         command
             .arg("--bind")
             .arg(bind.to_string())
-            .arg("--data")
-            .arg(directory.join("state.sqlite"))
             .arg("--endpoint-file")
             .arg(directory.join("endpoint.json"))
-            .arg("--service-endpoints")
-            .arg(args.data_dir.join("endpoints.json"))
             .env_remove("AWS_MOCK_ENDPOINT")
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        #[cfg(target_os = "linux")]
-        {
-            let parent = nix::unistd::getpid();
-            // Only async-signal-safe system calls run between fork and exec.
-            unsafe {
-                command.pre_exec(move || {
-                    nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)?;
-                    if nix::unistd::getppid() != parent {
-                        return Err(std::io::Error::from_raw_os_error(nix::libc::ECHILD));
-                    }
-                    Ok(())
-                });
-            }
-        }
+        parent_death(&mut command);
         children.push(
             command
                 .spawn()
@@ -137,19 +160,44 @@ async fn serve(
                         let services = document["services"]
                             .as_object()
                             .ok_or("Invalid service announcement")?;
-                        if services.len() != 1 || !services.contains_key(&service.name) {
+                        if services.is_empty()
+                            || service.name != "aws"
+                                && (services.len() != 1 || !services.contains_key(&service.name))
+                        {
                             return Err(format!("{} must enable exactly that service; build a standalone executable with --no-default-features and the matching Cargo service feature", service.name).into());
                         }
-                        let endpoint = services[&service.name]
-                            .as_str()
+                        let endpoint = services
+                            .values()
+                            .next()
+                            .and_then(Value::as_str)
                             .ok_or("Invalid service endpoint")?;
-                        if let Ok(response) = client.get(format!("{endpoint}/health")).send().await
+                        // The API supports HTTP and HTTPS on the same local socket.
+                        let local = endpoint.replacen("https://", "http://", 1);
+                        if let Ok(response) = client.get(format!("{local}/health")).send().await
                             && response.status().is_success()
                             && let Ok(health) = response.json::<Value>().await
                             && health["status"] == "running"
-                            && health["services"][&service.name] == "running"
+                            && (service.mocks.is_some()
+                                || services
+                                    .keys()
+                                    .all(|name| health["services"][name] == "running"))
                         {
-                            endpoints.insert(service.name.clone(), endpoint.to_owned());
+                            for (name, endpoint) in services {
+                                if endpoints
+                                    .insert(
+                                        name.clone(),
+                                        endpoint
+                                            .as_str()
+                                            .ok_or("Invalid service endpoint")?
+                                            .to_owned(),
+                                    )
+                                    .is_some()
+                                {
+                                    return Err(
+                                        format!("Multiple executables provide {name}").into()
+                                    );
+                                }
+                            }
                             break;
                         }
                     }
@@ -161,8 +209,45 @@ async fn serve(
         }
     }
     publication.write(&json!({"pid": std::process::id(), "services": endpoints}))?;
-    tracing::info!(path = %args.data_dir.join("endpoints.json").display(), "Local stack ready");
+    tracing::info!(path = %args.data_dir.join("endpoints.json").display(), "Local AWS and mocks ready");
+    let mut substitutions = endpoints;
+    substitutions.insert(
+        "data".into(),
+        args.data_dir.canonicalize()?.to_string_lossy().into_owned(),
+    );
+    for command in &args.setup {
+        applications.push(application(command, &substitutions)?);
+        loop {
+            for (service, child) in args.services.iter().zip(children.iter_mut()) {
+                if let Some(status) = child.try_wait()? {
+                    return Err(format!("{} exited during setup: {status}", service.name).into());
+                }
+            }
+            if let Some(status) = applications
+                .last_mut()
+                .expect("setup child")
+                .child
+                .try_wait()?
+            {
+                stop_applications(applications, 5).await;
+                applications.pop();
+                if !status.success() {
+                    return Err(format!("Setup command {} exited: {status}", command[0]).into());
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    for command in &args.applications {
+        applications.push(application(command, &substitutions)?);
+    }
     loop {
+        for (command, app) in args.applications.iter().zip(applications.iter_mut()) {
+            if let Some(status) = app.child.try_wait()? {
+                return Err(format!("Application {} exited: {status}", command[0]).into());
+            }
+        }
         for (service, child) in args.services.iter().zip(children.iter_mut()) {
             if let Some(status) = child.try_wait()? {
                 return Err(format!("{} exited: {status}", service.name).into());
@@ -172,7 +257,86 @@ async fn serve(
     }
 }
 
-async fn stop(children: &mut [Child]) {
+fn application(argv: &[String], substitutions: &BTreeMap<String, String>) -> Result<Application> {
+    let argv = argv
+        .iter()
+        .map(|arg| {
+            let mut arg = arg.clone();
+            for (name, value) in substitutions {
+                arg = arg.replace(&format!("${{{name}}}"), value);
+            }
+            arg
+        })
+        .collect::<Vec<_>>();
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    parent_death(&mut command);
+    let child = command.spawn()?;
+    let pid = child.id().expect("new child has a pid");
+    Ok(Application { child, pid })
+}
+
+struct Application {
+    child: Child,
+    pid: u32,
+}
+
+fn parent_death(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let parent = nix::unistd::getpid();
+        // Only async-signal-safe system calls run between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)?;
+                if nix::unistd::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(nix::libc::ECHILD));
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+async fn stop_applications(applications: &mut [Application], seconds: u64) {
+    for app in applications.iter_mut() {
+        #[cfg(unix)]
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(-(app.pid as i32)),
+            nix::sys::signal::Signal::SIGTERM,
+        );
+        #[cfg(not(unix))]
+        let _ = app.child.start_kill();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    for app in applications {
+        if tokio::time::timeout_at(deadline, app.child.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                pid = app.pid,
+                seconds,
+                "Application exceeded the shutdown deadline"
+            );
+            let _ = app.child.kill().await;
+        }
+        // Retain the original group id even after try_wait reaped the leader.
+        // A launcher that exits first must not leave background descendants.
+        #[cfg(unix)]
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(-(app.pid as i32)),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
+async fn stop(children: &mut [Child], seconds: u64) {
     for child in children.iter_mut() {
         if let Ok(None) = child.try_wait() {
             #[cfg(unix)]
@@ -186,7 +350,7 @@ async fn stop(children: &mut [Child]) {
             let _ = child.start_kill();
         }
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
     for child in children {
         if tokio::time::timeout_at(deadline, child.wait())
             .await
@@ -194,7 +358,8 @@ async fn stop(children: &mut [Child]) {
         {
             tracing::warn!(
                 pid = child.id(),
-                "Service did not stop within 15 seconds; terminating it"
+                seconds,
+                "Child did not stop before the shutdown deadline; terminating it"
             );
             let _ = child.kill().await;
         }

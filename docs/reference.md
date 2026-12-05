@@ -96,7 +96,20 @@ Normal restarts preserve service URLs, existing SDK clients, queue URLs and SNS 
 
 State remains under `data/local-stack/s3/state.sqlite` and `data/local-stack/sqs/state.sqlite`. SIGINT/SIGTERM withdraws discovery, asks all owned children to stop, waits up to 15 seconds, then terminates any remaining children. A failed child stops the stack and returns an error. Linux also asks children to terminate if the launcher dies abruptly. A second launcher cannot own the same directory. Abrupt termination can leave stale announcement files; the next owner replaces them. Readiness describes the API servers, not the health of every provisioned workload.
 
-Each `--service` name must match the sole service reported by that executable's `/health` response. This prevents accidentally starting a full emulator for each requested service. EKS can also be built independently with `cli,eks`; its workload backend supports native QEMU with `--eks-native` or Docker, while EC2, Auto Scaling, IAM and Logs can have separate discovered owners. Native runtime paths can be supplied through the existing `AWS_MOCK_*` environment variables.
+Each `--service` name must match the sole service reported by that executable's `/health` response, except `--service aws=EXECUTABLE`, which explicitly accepts one combined AWS build. This prevents accidentally starting a full emulator for each requested service. EKS can also be built independently with `cli,eks`; its workload backend supports native QEMU with `--eks-native` or Docker, while EC2, Auto Scaling, IAM and Logs can have separate discovered owners. Native runtime paths can be supplied through the existing `AWS_MOCK_*` environment variables.
+
+The launcher can also own external-dependency fixtures, setup commands and host applications:
+
+```sh
+aws-mock stack --data-dir data/backend --service aws=./target/debug/aws-mock \
+  --mocks ./fixtures.json \
+  --setup '["./target/debug/aws-mock","terraform","--source","./infra","--module","environments/dev","--data-dir","${data}/terraform","--endpoint","${s3}","--","apply","-auto-approve"]' \
+  --application '["bun","./server.ts","--aws","${s3}","--provider","${http}"]'
+```
+
+`--setup` and `--application` accept JSON argv arrays and may be repeated. The launcher substitutes published service URLs (`${s3}`, `${sqs}`, `${http}`, etc.) and the absolute state directory (`${data}`) in arguments; it does not invoke a shell. Setup runs sequentially after AWS and mock readiness. Applications start only after all setup succeeds. Discovery is available during setup and describes dependency readiness, not application readiness. Duplicate service providers fail startup. Native runtime paths come from the existing environment variables.
+
+An application exit, including exit code zero, stops the stack. On shutdown applications receive SIGTERM first and have up to 120 seconds to drain while AWS and mocks remain available; dependencies then have 15 seconds to stop. On Unix each setup/application command owns a process group, and leftover descendants are killed when its leader exits. Setup commands must finish their work before exiting. Linux parent-death signals also notify immediate children if the launcher dies abruptly; applications remain responsible for their own cleanup after such a crash. Applications inherit the caller's environment; this is process supervision, not a network or credential sandbox. Configure local credentials, endpoints and CA trust explicitly.
 
 **S3 queue and topic notifications work across independent S3, SNS and SQS processes.** The launcher passes its discovery file to each child automatically. S3 validates destinations through the discovered SQS or SNS API, sends the ordinary test event, and delivers saved object notifications using AWS JSON or Query calls. Filters, account/region scope, and normal Terraform notification resources work across separate databases. Network requests release the source database lock; concurrent bucket changes remain intact. Failed deliveries remain queued and retry with bounded exponential backoff. A successful send followed by a lost source acknowledgement can produce a duplicate, matching S3's at-least-once notification contract.
 
