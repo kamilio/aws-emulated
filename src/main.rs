@@ -1760,6 +1760,7 @@ fn service_names() -> impl Iterator<Item = &'static str> {
         ("servicediscovery", cfg!(feature = "servicediscovery")),
         ("iam", cfg!(feature = "iam")),
         ("secretsmanager", cfg!(feature = "secretsmanager")),
+        ("resource-groups", cfg!(feature = "resourcegroups")),
         ("cognito-identity", cfg!(feature = "cognitoidentity")),
         ("cognito-idp", cfg!(feature = "cognito")),
         ("sqs", cfg!(feature = "sqs")),
@@ -2076,6 +2077,10 @@ async fn dispatch(
     #[cfg(feature = "rum")]
     if aws_mock::rum::is_request(&uri, &headers) {
         return aws_mock::rum::http(&app.store, &context, &method, &uri, &headers, body);
+    }
+    #[cfg(feature = "resourcegroups")]
+    if aws_mock::resourcegroups::is_request(&uri, &headers) {
+        return aws_mock::resourcegroups::http(&app.store, &context, &method, &uri, &headers, body, app.services.as_ref()).await;
     }
     #[cfg(feature = "oam")]
     if aws_mock::oam::is_request(&uri, &headers) {

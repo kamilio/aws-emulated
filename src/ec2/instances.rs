@@ -625,6 +625,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     let cpu = types::options(&Value::Null, input, "CpuOptions.", Some(kind))?;
     let credits = credits::launch(input, Some(instance_type))?;
     let capacity = super::reservations::specification(input)?;
+    let capacity_group = super::reservations::group_members(app, ctx, &capacity, None, true).await?;
     for field in ["Ipv6Prefix", "EnablePrimaryIpv6", "InstanceMarketOptions."] {
         if input
             .as_object()
@@ -904,7 +905,8 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             attrs["asyncLaunch"] = json!(true);
         }
         instance["capacityReservationSpecification"] = capacity;
-        super::reservations::acquire(&tx, ctx, &mut instance)?;
+        if let Some((owner, _)) = &capacity_group { attrs["capacityGroupOwner"] = json!(owner); }
+        super::reservations::acquire(&tx, ctx, &mut instance, capacity_group.as_ref())?;
         save(&tx, ctx, "instance", &id, &instance)?;
         save_attributes(&tx, ctx, &id, &attrs)?;
         tx.commit()?;
@@ -1232,13 +1234,20 @@ async fn transition(
         return Ok(json!({"instancesSet":results}));
     }
     if action == "StartInstances" {
+        let mut capacity_groups = BTreeMap::new();
+        for (instance, attrs) in &instances {
+            if attrs["runtime"] == "eks" || instance["instanceState"]["name"] != "stopped" { continue; }
+            if let Some(group) = super::reservations::group_members(app, ctx, &instance["capacityReservationSpecification"], attrs["capacityGroupOwner"].as_str(), false).await? {
+                capacity_groups.insert(text(instance, "instanceId").to_owned(), group);
+            }
+        }
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         for (instance, attrs) in &instances {
             if attrs["runtime"] == "eks" || instance["instanceState"]["name"] != "stopped" { continue; }
             let mut pending = instance.clone();
             pending["instanceState"] = state(0, "pending");
-            super::reservations::acquire(&tx, ctx, &mut pending)?;
+            super::reservations::acquire(&tx, ctx, &mut pending, capacity_groups.get(text(instance, "instanceId")))?;
             save(&tx, ctx, "instance", text(instance, "instanceId"), &pending)?;
             let mut attrs = attrs.clone();
             attrs["pendingStart"] = json!(true);

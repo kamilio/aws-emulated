@@ -48,26 +48,30 @@ fn choice<'a>(
 pub(super) fn specification(input: &Value) -> Result<Value, Error> {
     let preference = input[format!("{PREFIX}CapacityReservationPreference")].as_str();
     let target = input[format!("{PREFIX}CapacityReservationTarget.CapacityReservationId")].as_str();
+    let group = input
+        [format!("{PREFIX}CapacityReservationTarget.CapacityReservationResourceGroupArn")]
+    .as_str();
     for key in input.as_object().into_iter().flatten().map(|(k, _)| k) {
         if key.starts_with(PREFIX)
             && ![
                 format!("{PREFIX}CapacityReservationPreference"),
                 format!("{PREFIX}CapacityReservationTarget.CapacityReservationId"),
+                format!("{PREFIX}CapacityReservationTarget.CapacityReservationResourceGroupArn"),
             ]
             .contains(key)
         {
-            return Err(Error::unsupported(
-                "Capacity reservation resource groups and other target fields",
-            ));
+            return Err(Error::unsupported("Capacity reservation target field"));
         }
     }
     if preference.is_some_and(|p| !["open", "none", "capacity-reservations-only"].contains(&p)) {
         return Err(invalid("Invalid CapacityReservationPreference"));
     }
-    if target.is_some() && preference.is_some_and(|p| p != "capacity-reservations-only") {
+    if target.is_some() && group.is_some()
+        || (target.is_some() || group.is_some()) && preference == Some("none")
+    {
         return Err(Error::new(
             "InvalidParameterCombination",
-            "An explicit reservation cannot be combined with open or none preference",
+            "Specify one reservation target; targets cannot be combined with none preference",
         ));
     }
     let mut result = json!({});
@@ -80,7 +84,20 @@ pub(super) fn specification(input: &Value) -> Result<Value, Error> {
         }
         result["capacityReservationTarget"] = json!({"capacityReservationId":id});
     }
-    if target.is_none() || preference.is_some() {
+    if let Some(group) = group {
+        let parts: Vec<_> = group.splitn(6, ':').collect();
+        if parts.len() != 6
+            || parts[0] != "arn"
+            || parts[2] != "resource-groups"
+            || !parts[5]
+                .strip_prefix("group/")
+                .is_some_and(|n| !n.is_empty())
+        {
+            return Err(invalid("Invalid capacity reservation group ARN"));
+        }
+        result["capacityReservationTarget"] = json!({"capacityReservationResourceGroupArn":group});
+    }
+    if target.is_none() && group.is_none() || preference.is_some() {
         result["capacityReservationPreference"] = json!(preference.unwrap_or("open"));
     }
     Ok(result)
@@ -212,7 +229,12 @@ fn match_existing(
 }
 
 // The caller saves the instance and commits its admission in this same transaction.
-pub(super) fn acquire(db: &Connection, ctx: &Context, instance: &mut Value) -> Result<(), Error> {
+pub(super) fn acquire(
+    db: &Connection,
+    ctx: &Context,
+    instance: &mut Value,
+    group: Option<&(String, Vec<String>)>,
+) -> Result<(), Error> {
     refresh(db, ctx)?;
     instance
         .as_object_mut()
@@ -226,14 +248,50 @@ pub(super) fn acquire(db: &Connection, ctx: &Context, instance: &mut Value) -> R
         return Ok(());
     }
     let target = spec["capacityReservationTarget"]["capacityReservationId"].as_str();
+    #[cfg(feature = "resourcegroups")]
+    let local_members;
+    let members = if let Some(arn) =
+        spec["capacityReservationTarget"]["capacityReservationResourceGroupArn"].as_str()
+    {
+        let (owner, members) = group
+            .ok_or_else(|| Error::internal("Capacity group was not resolved before admission"))?;
+        if owner == "local" {
+            #[cfg(feature = "resourcegroups")]
+            {
+                local_members = match aws_mock::resourcegroups::members(db, ctx, arn) {
+                    Err(e) if e.code == "NotFoundException" => Vec::new(),
+                    r => r.map_err(group_error)?,
+                };
+                Some(&local_members)
+            }
+            #[cfg(not(feature = "resourcegroups"))]
+            {
+                let _ = (arn, db);
+                return Err(Error::new(
+                    "ServiceDisabled",
+                    "Restore the original Resource Groups module",
+                ));
+            }
+        } else {
+            Some(members)
+        }
+    } else {
+        None
+    };
     let candidates = if let Some(id) = target {
         vec![load(db, ctx, KIND, id)?]
     } else {
         list(db, ctx, KIND)?
     };
     if let Some(reservation) = candidates.iter().find(|r| {
-        (target.is_some() || r["instanceMatchCriteria"] == "open")
-            && matches(instance, r)
+        (members.map_or_else(
+            || target.is_some() || r["instanceMatchCriteria"] == "open",
+            |members| {
+                members
+                    .iter()
+                    .any(|arn| r["capacityReservationArn"] == *arn)
+            },
+        )) && matches(instance, r)
             && r["availableInstanceCount"].as_u64().unwrap_or(0) > 0
     }) {
         instance["capacityReservationId"] = reservation["capacityReservationId"].clone();
@@ -249,6 +307,156 @@ pub(super) fn acquire(db: &Connection, ctx: &Context, instance: &mut Value) -> R
             "No matching capacity reservation has available capacity",
         ));
     }
+    Ok(())
+}
+
+fn group_error(error: Error) -> Error {
+    if matches!(
+        error.code.as_str(),
+        "NotFoundException" | "BadRequestException"
+    ) {
+        invalid("The capacity reservation group ARN is invalid")
+    } else {
+        error
+    }
+}
+
+// Persist only which service owns the group. Membership stays authoritative at that owner.
+pub(super) async fn group_members(
+    app: &App,
+    ctx: &Context,
+    spec: &Value,
+    owner: Option<&str>,
+    launching: bool,
+) -> Result<Option<(String, Vec<String>)>, Error> {
+    let Some(arn) =
+        spec["capacityReservationTarget"]["capacityReservationResourceGroupArn"].as_str()
+    else {
+        return Ok(None);
+    };
+    if !arn.starts_with(&format!(
+        "arn:{}:resource-groups:{}:{}:group/",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    )) {
+        return Err(invalid(
+            "The capacity group must belong to the calling account and region",
+        ));
+    }
+    let owner = owner.unwrap_or(if cfg!(feature = "resourcegroups") {
+        "local"
+    } else {
+        "remote"
+    });
+    let result=async {
+        if owner=="local" {
+            #[cfg(feature="resourcegroups")]
+            return aws_mock::resourcegroups::members(&*app.store.lock()?,ctx,arn);
+            #[cfg(not(feature="resourcegroups"))]
+            return Err(Error::new("ServiceDisabled","Restore the original Resource Groups module"));
+        }
+        let discovery=app.services.as_ref().ok_or_else(||Error::new("ServiceDisabled","Resource Groups service discovery is required"))?;
+        let url=discovery.endpoint("resource-groups")?.join("list-group-resources").map_err(|e|Error::internal(e.to_string()))?;
+        let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(5)).build().map_err(|e|Error::internal(e.to_string()))?;
+        let mut input=json!({"Group":arn});let mut members=Vec::new();let mut tokens=std::collections::HashSet::new();
+        loop {
+            let response=client.post(url.clone()).header("authorization",format!("AWS4-HMAC-SHA256 Credential={}/19700101/{}/resource-groups/aws4_request, SignedHeaders=host, Signature=local",ctx.account,ctx.region)).json(&input).send().await.map_err(|e|Error::internal(format!("Reading capacity group: {e}")))?;
+            let status=response.status();let response:Value=response.json().await.map_err(|e|Error::internal(e.to_string()))?;
+            if !status.is_success() {let mut e=Error::new(response["__type"].as_str().unwrap_or("InternalError"),response["Message"].as_str().unwrap_or("Capacity group lookup failed"));e.status=status;return Err(e);}
+            for row in response["ResourceIdentifiers"].as_array().ok_or_else(||Error::internal("Invalid capacity group members"))? {
+                let member=row["ResourceArn"].as_str().ok_or_else(||Error::internal("Invalid capacity group member"))?;
+                if row["ResourceType"]!="AWS::EC2::CapacityReservation" || !member.starts_with(&format!("arn:{}:ec2:{}:{}:capacity-reservation/",ctx.partition(),ctx.region,ctx.account)) {return Err(Error::internal("Capacity group contains a foreign reservation"));}
+                members.push(member.to_owned());
+            }
+            let Some(token)=response["NextToken"].as_str() else {break;};
+            if !tokens.insert(token.to_owned()) {return Err(Error::internal("Capacity group repeated a pagination token"));}
+            input["NextToken"]=json!(token);
+        }
+        Ok(members)
+    }.await;
+    let members = match result {
+        Err(e) if !launching && e.code == "NotFoundException" => Vec::new(),
+        r => r.map_err(group_error)?,
+    };
+    Ok(Some((owner.to_owned(), members)))
+}
+
+// On-demand instances targeting a pool can acquire reservations added after launch.
+pub(super) async fn reconcile_groups(app: &App, ctx: &Context) -> Result<(), Error> {
+    let _operation = app.store.ec2_operations.lock().await;
+    let candidates = {
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        refresh(&tx, ctx)?;
+        let mut candidates = Vec::new();
+        for instance in list(&tx, ctx, "instance")? {
+            if instance["instanceState"]["name"]=="running" && instance["capacityReservationId"].is_null()
+                && instance["capacityReservationSpecification"]["capacityReservationTarget"]["capacityReservationResourceGroupArn"].is_string() {
+                let attrs=aws_mock::ec2_catalog::instance_attributes(&tx,ctx,required(&instance,"instanceId")?)?;
+                if attrs["runtime"]!="eks" {candidates.push((instance,attrs));}
+            }
+        }
+        tx.commit()?;
+        candidates
+    };
+    let mut groups = BTreeMap::new();
+    for (instance, attrs) in &candidates {
+        let spec = &instance["capacityReservationSpecification"];
+        let key = (
+            text(
+                &spec["capacityReservationTarget"],
+                "capacityReservationResourceGroupArn",
+            )
+            .to_owned(),
+            attrs["capacityGroupOwner"].as_str().map(str::to_owned),
+        );
+        if !groups.contains_key(&key) {
+            groups.insert(
+                key,
+                group_members(app, ctx, spec, attrs["capacityGroupOwner"].as_str(), false).await?,
+            );
+        }
+    }
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    for (snapshot, attrs) in candidates {
+        let mut instance = load(&tx, ctx, "instance", required(&snapshot, "instanceId")?)?;
+        if instance["instanceState"]["name"] != "running"
+            || !instance["capacityReservationId"].is_null()
+            || instance["capacityReservationSpecification"]
+                != snapshot["capacityReservationSpecification"]
+        {
+            continue;
+        }
+        let spec = instance["capacityReservationSpecification"].clone();
+        let key = (
+            text(
+                &spec["capacityReservationTarget"],
+                "capacityReservationResourceGroupArn",
+            )
+            .to_owned(),
+            attrs["capacityGroupOwner"].as_str().map(str::to_owned),
+        );
+        instance["capacityReservationSpecification"]["capacityReservationPreference"] =
+            json!("open");
+        acquire(
+            &tx,
+            ctx,
+            &mut instance,
+            groups.get(&key).and_then(Option::as_ref),
+        )?;
+        instance["capacityReservationSpecification"] = spec;
+        save(
+            &tx,
+            ctx,
+            "instance",
+            required(&instance, "instanceId")?,
+            &instance,
+        )?;
+    }
+    refresh(&tx, ctx)?;
+    tx.commit()?;
     Ok(())
 }
 

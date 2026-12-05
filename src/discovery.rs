@@ -115,6 +115,7 @@ impl Discovery {
                 "rum" => &["RUM"],
                 "oam" => &["OAM"],
                 "xray" => &["XRAY"],
+                "resource-groups" => &["RESOURCE_GROUPS"],
                 "resourcegroupstaggingapi" => &["RESOURCE_GROUPS_TAGGING_API"],
                 "route53resolver" => &["ROUTE53RESOLVER"],
                 "cloudtrail" => &["CLOUDTRAIL"],

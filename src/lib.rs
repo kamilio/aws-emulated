@@ -54,7 +54,7 @@ mod store;
 pub use context::{Context, Error};
 pub use store::Store;
 
-#[cfg(any(feature = "cli", feature = "sqs", feature = "apigateway"))]
+#[cfg(any(feature = "cli", feature = "sqs", feature = "apigateway", feature = "ec2", feature = "sts"))]
 pub mod protocol;
 
 #[cfg(feature = "pipes")]
@@ -71,6 +71,9 @@ pub mod eventbridgev2;
 
 #[cfg(feature = "aps")]
 pub mod aps;
+
+#[cfg(feature = "resourcegroups")]
+pub mod resourcegroups;
 
 #[cfg(feature = "cognitoidentity")]
 pub mod cognitoidentity;

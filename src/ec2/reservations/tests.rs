@@ -50,7 +50,7 @@ impl Fixture {
     fn admit(&self, mut instance: Value) -> Result<Value, Error> {
         let mut db = self.store.lock()?;
         let tx = db.transaction()?;
-        acquire(&tx, &self.ctx, &mut instance)?;
+        acquire(&tx, &self.ctx, &mut instance, None)?;
         save(
             &tx,
             &self.ctx,
@@ -287,13 +287,14 @@ fn batch_and_competing_admissions_never_overallocate_or_leave_partial_claims() {
         let mut db = f.store.lock().unwrap();
         let tx = db.transaction().unwrap();
         let mut first = instance("i-batch-one", Some(&id), "capacity-reservations-only");
-        acquire(&tx, &f.ctx, &mut first).unwrap();
+        acquire(&tx, &f.ctx, &mut first, None).unwrap();
         save(&tx, &f.ctx, "instance", "i-batch-one", &first).unwrap();
         assert!(
             acquire(
                 &tx,
                 &f.ctx,
-                &mut instance("i-batch-two", Some(&id), "capacity-reservations-only")
+                &mut instance("i-batch-two", Some(&id), "capacity-reservations-only"),
+                None
             )
             .is_err()
         );
@@ -407,7 +408,113 @@ fn validation_does_not_create_or_replace_resources() {
         .unwrap()["capacityReservationTarget"]["capacityReservationId"],
         id
     );
-    for value in ["open", "none", "bad"] {
+    for value in ["none", "bad"] {
         assert!(specification(&json!({format!("{PREFIX}CapacityReservationPreference"):value,format!("{PREFIX}CapacityReservationTarget.CapacityReservationId"):id})).is_err());
     }
+}
+
+#[test]
+fn group_targets_select_only_members_and_control_fallback() {
+    let f = Fixture::new();
+    let unrelated = f.create("open", "1");
+    let member = f.create("targeted", "1");
+    let group = (
+        "remote".to_owned(),
+        vec![
+            member["capacityReservationArn"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ],
+    );
+    let mut first = instance("i-group-one", None, "capacity-reservations-only");
+    first["capacityReservationSpecification"]["capacityReservationTarget"] = json!({"capacityReservationResourceGroupArn":"arn:aws:resource-groups:us-east-1:111111111111:group/pool"});
+    {
+        let mut db = f.store.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        acquire(&tx, &f.ctx, &mut first, Some(&group)).unwrap();
+        assert_eq!(
+            first["capacityReservationId"],
+            member["capacityReservationId"]
+        );
+        save(&tx, &f.ctx, "instance", "i-group-one", &first).unwrap();
+        tx.commit().unwrap();
+    }
+    let mut second = first.clone();
+    second["instanceId"] = json!("i-group-two");
+    {
+        let mut db = f.store.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        assert_eq!(
+            acquire(&tx, &f.ctx, &mut second, Some(&group))
+                .unwrap_err()
+                .code,
+            "InsufficientInstanceCapacity"
+        );
+        second["capacityReservationSpecification"]["capacityReservationPreference"] = json!("open");
+        acquire(&tx, &f.ctx, &mut second, Some(&group)).unwrap();
+        assert!(second["capacityReservationId"].is_null());
+    }
+    assert_eq!(
+        f.get(&unrelated["capacityReservationId"])["availableInstanceCount"],
+        1
+    );
+    let prefix = "CapacityReservationSpecification.CapacityReservationTarget.";
+    assert!(specification(&json!({format!("{prefix}CapacityReservationResourceGroupArn"):"arn:aws:resource-groups:us-east-1:111111111111:group/pool",format!("{prefix}CapacityReservationId"):member["capacityReservationId"]})).is_err());
+    assert!(specification(&json!({format!("{prefix}CapacityReservationId"):member["capacityReservationId"],"CapacityReservationSpecification.CapacityReservationPreference":"open"})).is_ok());
+}
+
+#[cfg(feature = "resourcegroups")]
+#[tokio::test]
+async fn local_group_admission_reads_current_members_inside_the_transaction() {
+    let f = Fixture::new();
+    let reservation = f.create("targeted", "1");
+    let group=aws_mock::resourcegroups::handle(&f.store,&f.ctx,"CreateGroup",&json!({"Name":"pool","Configuration":[{"Type":"AWS::EC2::CapacityReservationPool"},{"Type":"AWS::ResourceGroups::Generic","Parameters":[{"Name":"allowed-resource-types","Values":["AWS::EC2::CapacityReservation"]}]}]}),None).await.unwrap()["Group"]["GroupArn"].clone();
+    aws_mock::resourcegroups::handle(
+        &f.store,
+        &f.ctx,
+        "GroupResources",
+        &json!({"Group":group,"ResourceArns":[reservation["capacityReservationArn"]]}),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut i = instance("i-local", None, "capacity-reservations-only");
+    i["capacityReservationSpecification"]["capacityReservationTarget"] =
+        json!({"capacityReservationResourceGroupArn":group});
+    let cached = ("local".to_owned(), Vec::new());
+    {
+        let mut db = f.store.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        acquire(&tx, &f.ctx, &mut i, Some(&cached)).unwrap();
+        assert_eq!(
+            i["capacityReservationId"],
+            reservation["capacityReservationId"]
+        );
+        // Do not save this instance: the transaction must not consume capacity by itself.
+    }
+    aws_mock::resourcegroups::handle(
+        &f.store,
+        &f.ctx,
+        "UngroupResources",
+        &json!({"Group":group,"ResourceArns":[reservation["capacityReservationArn"]]}),
+        None,
+    )
+    .await
+    .unwrap();
+    let stale = (
+        "local".to_owned(),
+        vec![
+            reservation["capacityReservationArn"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ],
+    );
+    let mut db = f.store.lock().unwrap();
+    let tx = db.transaction().unwrap();
+    assert_eq!(
+        acquire(&tx, &f.ctx, &mut i, Some(&stale)).unwrap_err().code,
+        "InsufficientInstanceCapacity"
+    );
 }

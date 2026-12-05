@@ -63,6 +63,8 @@ impl Store {
         crate::aps::migrate(&connection)?;
         #[cfg(feature = "efs")]
         crate::efs::migrate(&connection)?;
+        #[cfg(feature = "resourcegroups")]
+        crate::resourcegroups::migrate(&connection)?;
         #[cfg(feature = "cognitoidentity")]
         crate::cognitoidentity::migrate(&connection)?;
         #[cfg(feature = "servicequotas")]

@@ -56,6 +56,9 @@ pub async fn handle(
 ) -> Result<Value, Error> {
     defaults::initialize(app, ctx)?;
     protect_managed(app, ctx, action, input)?;
+    if reservations::handles(action) || matches!(action, "RunInstances" | "StartInstances" | "DescribeInstances") {
+        reservations::reconcile_groups(app, ctx).await?;
+    }
     if keypairs::handles(action) {
         return keypairs::handle(app, ctx, action, input).await;
     }
