@@ -32,6 +32,7 @@ mod network;
 mod peering;
 mod prefix_lists;
 mod reservations;
+mod fleets;
 pub(crate) mod templates;
 pub(crate) use metadata::request as metadata_request;
 
@@ -56,7 +57,7 @@ pub async fn handle(
 ) -> Result<Value, Error> {
     defaults::initialize(app, ctx)?;
     protect_managed(app, ctx, action, input)?;
-    if reservations::handles(action) || matches!(action, "RunInstances" | "StartInstances" | "DescribeInstances") {
+    if reservations::handles(action) || matches!(action, "RunInstances" | "CreateFleet" | "StartInstances" | "DescribeInstances") {
         reservations::reconcile_groups(app, ctx).await?;
     }
     if keypairs::handles(action) {
@@ -79,6 +80,9 @@ pub async fn handle(
     } else {
         Some(app.store.ec2_operations.lock().await)
     };
+    if fleets::handles(action) {
+        return fleets::handle(app, ctx, action, input).await;
+    }
     if templates::handles(action) {
         return templates::handle(app, ctx, action, input).await;
     }
@@ -1765,6 +1769,11 @@ fn selected(
             .map(|v| glob::Pattern::new(&v).map_err(|_| invalid("Invalid filter pattern")))
             .collect::<Result<Vec<_>, _>>()?;
         let key = match name {
+            "fleet-id" if kind == "fleet" => "fleetId",
+            "fleet-state" if kind == "fleet" => "fleetState",
+            "type" if kind == "fleet" => "type",
+            "activity-status" if kind == "fleet" => "activityStatus",
+            "instance-lifecycle" if kind == "instance" => "instanceLifecycle",
             "vpc-peering-connection-id" if kind == "vpc-peering-connection" => {
                 "vpcPeeringConnectionId"
             }

@@ -656,3 +656,6 @@ async fn terraform_capacity_pool_aws_5() {
 async fn terraform_capacity_pool_aws_6() {
     terraform_lifecycle("6.74.0", true).await;
 }
+
+#[path = "ec2_capacity/fleet.rs"]
+mod fleet;

@@ -610,6 +610,56 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         }
         super::templates::resolve(&db, ctx, input)?
     };
+    launch(app, ctx, request, resolved, template, None).await
+}
+
+// Fleet admission owns ec2_operations and persists member ownership with the instance.
+pub(super) async fn run_fleet(
+    app: &Arc<App>,
+    ctx: &Context,
+    fleet: &str,
+    index: usize,
+    plan: &Value,
+) -> Result<Value, Error> {
+    let existing = {
+        let db = app.store.lock()?;
+        db.query_row("SELECT document,attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND json_extract(attributes,'$.fleetId')=?3 AND json_extract(attributes,'$.fleetIndex')=?4",
+            params![ctx.account,ctx.region,fleet,index as i64], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).optional()?
+    };
+    if let Some((instance, attrs)) = existing {
+        let instance: Value = serde_json::from_str(&instance)?;
+        let attrs: Value = serde_json::from_str(&attrs)?;
+        if !matches!(
+            instance["instanceState"]["name"].as_str(),
+            Some("pending" | "running")
+        ) {
+            return Err(Error::new(
+                "IncorrectInstanceState",
+                "A fleet member failed during launch",
+            ));
+        }
+        return complete_launch(app, ctx, instance, &attrs).await;
+    }
+    let result = launch(
+        app,
+        ctx,
+        &plan["request"],
+        plan["request"].clone(),
+        Some(plan["template"].clone()),
+        Some((
+            fleet,
+            index,
+            plan["lifecycle"].as_str().unwrap_or("on-demand"),
+        )),
+    )
+    .await?;
+    Ok(result["instancesSet"][0].clone())
+}
+
+async fn launch(
+    app: &Arc<App>, ctx: &Context, request: &Value, resolved: Value,
+    template: Option<Value>, fleet: Option<(&str,usize,&str)>,
+) -> Result<Value, Error> {
     let (resolved, image_settings) = images::launch(app, ctx, resolved).await?;
     let input = &resolved;
     let image = required(input, "ImageId")?;
@@ -797,13 +847,13 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             .as_str()
             .is_some_and(|zone| !zone.is_empty() && zone != text(&subnet, "availabilityZone"))
         {
-            return Err(invalid("Instance placement differs from its subnet"));
+            return Err(Error::new("InvalidParameterCombination", "Instance placement differs from its subnet"));
         }
         if input["Placement.AvailabilityZoneId"]
             .as_str()
             .is_some_and(|zone| !zone.is_empty() && zone != text(&subnet, "availabilityZoneId"))
         {
-            return Err(invalid("Instance placement differs from its subnet"));
+            return Err(Error::new("InvalidParameterCombination", "Instance placement differs from its subnet"));
         }
         let id = new_id("i");
         let local_address = allocate_local_address(&tx, rand::random())?;
@@ -850,6 +900,9 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             &interface,
         )?;
         let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":interface["sourceDestCheck"],"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":cpu,"tagSet":tags(input,"instance")?});
+        if fleet.is_some_and(|(_,_,lifecycle)| lifecycle == "spot") {
+            instance["instanceLifecycle"] = json!("spot");
+        }
         instance["enclaveOptions"] = json!({"enabled":false});
         instance["enaSupport"] = image_settings["enaSupport"].clone();
         for field in ["bootMode", "sriovNetSupport"] {
@@ -876,6 +929,11 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
             aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "instance", &mut instance)?;
         }
         let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+        if let Some((fleet,index,_)) = fleet {
+            attrs["fleetId"] = json!(fleet);
+            attrs["fleetIndex"] = json!(index);
+            attrs["fleetVolumeIds"] = json!(instance["blockDeviceMapping"].as_array().into_iter().flatten().map(|mapping| mapping["ebs"]["volumeId"].clone()).collect::<Vec<_>>());
+        }
         if let Some(owner) = aws_mock::ec2_metrics::default_owner(&tx, app.services.is_some())? {
             attrs["metricsOwner"] = json!(owner);
         }
@@ -966,42 +1024,8 @@ async fn complete_launch(
     if let Err(error) = result {
         let tx = db.transaction()?;
         let id = text(&instance, "instanceId").to_owned();
-        for mapping in instance["blockDeviceMapping"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-        {
-            mapping["ebs"]["deleteOnTermination"] = json!(true);
-        }
-        // Launch failure must retain caller-owned interfaces and remove interfaces
-        // allocated by this request, regardless of successful-launch termination flags.
-        for interface in instance["networkInterfaceSet"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let mut interface = load(
-                &tx,
-                ctx,
-                "network-interface",
-                text(interface, "networkInterfaceId"),
-            )?;
-            interface["attachment"]["deleteOnTermination"] =
-                json!(attrs["createdInterfaceId"] == interface["networkInterfaceId"]);
-            save(
-                &tx,
-                ctx,
-                "network-interface",
-                text(&interface, "networkInterfaceId"),
-                &interface,
-            )?;
-        }
         instance["stateReason"] = json!({"code":"Server.InternalError","message":error.message});
-        instance["instanceState"] = state(32, "shutting-down");
-        save(&tx, ctx, "instance", &id, &instance)?;
-        let mut failed_attrs = attrs.clone();
-        failed_attrs["disableApiTermination"] = json!(false);
-        save_attributes(&tx, ctx, &id, &failed_attrs)?;
+        prepare_rollback(&tx, ctx, &id, &mut instance, attrs)?;
         // Persist cleanup intent before deleting disks: a failed checkpoint must
         // resume termination, not boot a replacement for a disk already removed.
         tx.commit()?;
@@ -1020,6 +1044,90 @@ async fn complete_launch(
     instance = load(&tx, ctx, "instance", text(&instance, "instanceId"))?;
     tx.commit()?;
     Ok(instance)
+}
+
+// Mark only resources allocated by this launch for deletion. Caller-owned ENIs
+// must survive a failed fleet, even when their normal termination flag says delete.
+fn prepare_rollback(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+    instance: &mut Value,
+    attrs: &Value,
+) -> Result<(), Error> {
+    for mapping in instance["blockDeviceMapping"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        mapping["ebs"]["deleteOnTermination"] = json!(
+            attrs["fleetId"].is_null()
+                || attrs["fleetVolumeIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&mapping["ebs"]["volumeId"]))
+        );
+    }
+    // Launch failure must retain caller-owned interfaces and remove interfaces
+    // allocated by this request, regardless of successful-launch termination flags.
+    for interface in instance["networkInterfaceSet"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let mut interface = load(
+            db,
+            ctx,
+            "network-interface",
+            text(interface, "networkInterfaceId"),
+        )?;
+        interface["attachment"]["deleteOnTermination"] =
+            json!(attrs["createdInterfaceId"] == interface["networkInterfaceId"]);
+        save(
+            db,
+            ctx,
+            "network-interface",
+            text(&interface, "networkInterfaceId"),
+            &interface,
+        )?;
+    }
+    instance["instanceState"] = state(32, "shutting-down");
+    save(db, ctx, "instance", id, instance)?;
+    let mut failed_attrs = attrs.clone();
+    failed_attrs["disableApiTermination"] = json!(false);
+    save_attributes(db, ctx, id, &failed_attrs)?;
+    Ok(())
+}
+
+pub(super) async fn rollback_launch(app: &Arc<App>, ctx: &Context, id: &str) -> Result<(), Error> {
+    let (instance, attrs) = {
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        let mut instance = load(&tx, ctx, "instance", id)?;
+        if instance["instanceState"]["name"] == "terminated" {
+            return Ok(());
+        }
+        let attrs = attributes(&tx, ctx, id)?;
+        images::protect_instance(&tx, ctx, id)?;
+        for mapping in instance["blockDeviceMapping"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            snapshots::protect_volume(&tx, ctx, required(&mapping["ebs"], "volumeId")?)?;
+        }
+        prepare_rollback(&tx, ctx, id, &mut instance, &attrs)?;
+        tx.commit()?;
+        (instance, attrs)
+    };
+    volumes::cancel_launch_disks(app, &instance).await?;
+    app.instances.stop(id, &attrs, false).await;
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let mut instance = load(&tx, ctx, "instance", id)?;
+    finish_termination(app, &tx, ctx, id, &mut instance)?;
+    super::reservations::refresh(&tx, ctx)?;
+    tx.commit()?;
+    Ok(())
 }
 
 // Restarting an existing disk must never enter failed-new-launch cleanup.
@@ -1052,6 +1160,10 @@ async fn transition(
     input: &Value,
 ) -> Result<Value, Error> {
     let _operation = app.store.ec2_operations.lock().await;
+    transition_locked(app, ctx, action, input).await
+}
+
+pub(super) async fn transition_locked(app: &Arc<App>, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     if input["Hibernate"] == "true" || input["SkipOsShutdown"] == "true" {
         return Err(Error::unsupported(
             "Hibernation and bypassing guest shutdown",
@@ -2069,7 +2181,7 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
         };
         let mut instance: Value = serde_json::from_str(&document)?;
         let mut attrs: Value = serde_json::from_str(&attrs)?;
-        if attrs["runtime"] == "eks" {
+        if attrs["runtime"] == "eks" || super::fleets::owns_recovery(&*app.store.lock()?, &ctx, &attrs)? {
             continue;
         }
         {
@@ -2176,7 +2288,7 @@ async fn pending_launches(app: &Arc<App>) -> Result<(), Error> {
         let id = text(&instance, "instanceId").to_owned();
         // A disconnected synchronous caller can leave an accepted launch pending.
         // The EC2 operation lock prevents competing with an in-flight launch.
-        if images::defer_restore(&*app.store.lock()?, &ctx, &id)? {
+        if super::fleets::owns_recovery(&*app.store.lock()?, &ctx, &attrs)? || images::defer_restore(&*app.store.lock()?, &ctx, &id)? {
             continue;
         }
         let result = if attrs["pendingStart"] == true {
@@ -2202,6 +2314,9 @@ pub async fn monitor(app: Weak<App>) {
         }
         if let Err(error) = snapshots::reconcile(&app).await {
             tracing::error!(%error,"Cannot reconcile EBS snapshots");
+        }
+        if let Err(error) = super::fleets::reconcile(&app).await {
+            tracing::error!(%error,"Cannot reconcile EC2 fleets");
         }
         if let Err(error) = pending_launches(&app).await {
             tracing::error!(%error,"Cannot reconcile pending EC2 launches");
