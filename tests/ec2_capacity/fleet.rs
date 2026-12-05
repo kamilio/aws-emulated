@@ -222,6 +222,13 @@ async fn native_fleet_rollback_continues_after_failure_and_recovers_without_boot
         server.api("describe-network-interfaces", json!({}))["NetworkInterfaces"],
         json!([])
     );
+    server.error("create-fleet", input.clone(), "ReservationCapacityExceeded");
+    let failed = server.api("describe-fleets", json!({}))["Fleets"][0]["FleetId"].clone();
+    server.api(
+        "delete-fleets",
+        json!({"FleetIds":[failed],"TerminateInstances":false}),
+    );
+    assert_eq!(fleet(&server, &failed)["FleetState"], "deleted");
     server.error("create-fleet", input, "ReservationCapacityExceeded");
     assert_eq!(
         all_instances(&server).len(),

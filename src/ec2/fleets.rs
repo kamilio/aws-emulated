@@ -256,7 +256,12 @@ async fn create(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, E
                 "Client token was used with different fleet parameters",
             ));
         }
-        return advance(app, ctx, &id).await;
+        let result = advance(app, ctx, &id).await?;
+        // Deleting a failed fleet must not turn its creation receipt into success.
+        if attrs["error"].is_object() {
+            return Err(failure(&attrs));
+        }
+        return Ok(result);
     }
     let plans = plans(&*app.store.lock()?, ctx, &input)?;
     let tag_set = tags(&input, "fleet")?;
@@ -615,10 +620,15 @@ async fn delete(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, E
         let previous = fleet["fleetState"].clone();
         if attrs["phase"] != "deleted" {
             attrs["phase"] = json!(if terminate { "deleting" } else { "deleted" });
+            let retained = members(&*app.store.lock()?, ctx, &id)?
+                .iter()
+                .any(|instance| instance["instanceState"]["name"] != "terminated");
             fleet["fleetState"] = json!(if terminate {
                 "deleted_terminating"
-            } else {
+            } else if retained {
                 "deleted_running"
+            } else {
+                "deleted"
             });
             checkpoint(app, ctx, &fleet, &attrs)?;
             if terminate {
