@@ -78,7 +78,11 @@ print(json.dumps({'arn':identity['Arn'],'method':s.get_credentials().method,'end
 
 @pytest.mark.parametrize("runtime_environment", ["address", "docker-host"], indirect=True)
 def test_real_sdk_pod_calls_separate_sts_sqs_s3_and_logs(independent, services, emulator, tmp_path, runtime_environment):
-    process, eks, database, admin, server, _, _, role, processes = independent
+    process, eks, database, admin, server, iam, _, role, processes = independent
+    iam.put_role_policy(RoleName='pod-role',PolicyName='workload',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[
+        {'Effect':'Allow','Action':['sqs:CreateQueue','sqs:GetQueueUrl','sqs:SendMessage','sqs:ReceiveMessage'],'Resource':[f'arn:aws:sqs:us-east-1:000000000000:{name}' for name in ['independent-pod','after-restart']]},
+        {'Effect':'Allow','Action':['logs:CreateLogGroup','logs:CreateLogStream','logs:PutLogEvents'],'Resource':[f'arn:aws:logs:us-east-1:000000000000:log-group:/pod/{name}{suffix}' for name in ['independent','after-restart'] for suffix in ['',':*']]}
+    ]}))
     pod = create(admin, server, workload('independent', CODE))
     finished(admin, server, 'independent')
     result = json.loads(logs(admin, server, 'independent'))

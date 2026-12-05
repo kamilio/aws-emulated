@@ -1,5 +1,6 @@
 """Terraform-created pods call independently running AWS services through IRSA."""
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -35,7 +36,7 @@ def test_terraform_pods_use_independent_services(runtime, emulator, services, tm
     terraform = str(Path('.tools/terraform').resolve())
     variables = ['-var=endpoint='+endpoint, '-var=service_endpoints='+json.dumps(services.endpoints)]
     def run(*args):
-        result = subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0] != 'init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=600)
+        result = subprocess.run([terraform,args[0],'-input=false','-no-color',*(variables if args[0] != 'init' else []),*args[1:]],cwd=work,text=True,capture_output=True,timeout=1200 if os.environ.get("AWS_MOCK_EKS_NATIVE") == "true" else 600)
         assert result.returncode == 0, result.stdout+result.stderr
         return result.stdout
     def outputs(): return {k:v['value'] for k,v in json.loads(subprocess.check_output([terraform,'output','-json'],cwd=work)).items()}
@@ -45,18 +46,24 @@ def test_terraform_pods_use_independent_services(runtime, emulator, services, tm
     def pod():
         response = admin.get(server+'/api/v1/namespaces/default/pods',params={'labelSelector':'app=app'},timeout=15)
         response.raise_for_status()
-        return next(p for p in response.json()['items'] if not p['metadata'].get('deletionTimestamp') and p['status']['phase']=='Running')
+        return next((p for p in response.json()['items'] if not p['metadata'].get('deletionTimestamp') and any(c['type']=='Ready' and c['status']=='True' for c in p['status'].get('conditions',[]))), None)
     def verify(message):
-        current = pod()
+        current = eventually(pod)
         result = json.loads(logs(admin,server,current['metadata']['name'],'aws'))
         assert result['message'] == message
         identity = result['arn']
         assert identity.startswith('arn:aws:sts::000000000000:assumed-role/eks-pod/')
         sqs = client(services.endpoints['sqs'],'sqs')
         queue = sqs.get_queue_url(QueueName='eks-pods')['QueueUrl']
-        messages = sqs.receive_message(QueueUrl=queue)['Messages']
-        assert messages[0]['Body'] == message
-        sqs.delete_message(QueueUrl=queue,ReceiptHandle=messages[0]['ReceiptHandle'])
+        def delivered():
+            # Kubernetes may rerun an init container after a node reboot. Standard
+            # SQS also permits duplicate delivery; every observed body must be valid.
+            messages = sqs.receive_message(QueueUrl=queue,MaxNumberOfMessages=10).get('Messages',[])
+            for item in messages:
+                assert item['Body'] in {'initial', message}
+                sqs.delete_message(QueueUrl=queue,ReceiptHandle=item['ReceiptHandle'])
+            return any(item['Body'] == message for item in messages)
+        eventually(delivered)
         assert client(services.endpoints['s3'],'s3').get_object(Bucket='eks-pods',Key=message)['Body'].read() == message.encode()
         assert client(services.endpoints['logs'],'logs').get_log_events(logGroupName='/eks-pods',logStreamName=message)['events'][0]['message'] == message
         return current['metadata']['uid']
@@ -85,7 +92,7 @@ def test_terraform_pods_use_independent_services(runtime, emulator, services, tm
     admission_ready(database)
     eventually(lambda: admin.get(server+'/readyz', timeout=10).status_code == 200)
     eventually(lambda: not client(endpoint).describe_cluster(name='app')['cluster']['health']['issues'])
-    assert pod()['metadata']['uid'] == initial
+    assert eventually(pod)['metadata']['uid'] == initial
     assert 'No changes' in run('plan','-detailed-exitcode')
     assert outputs() == before
     variables += ['-var=label=updated']

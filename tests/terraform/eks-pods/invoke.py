@@ -14,7 +14,10 @@ objects = session.client('s3')
 objects.put_object(Bucket=os.environ['BUCKET'], Key=message, Body=message.encode())
 assert objects.get_object(Bucket=os.environ['BUCKET'], Key=message)['Body'].read() == message.encode()
 logs = session.client('logs')
-logs.create_log_stream(logGroupName=os.environ['LOG_GROUP'], logStreamName=message)
+try:
+    logs.create_log_stream(logGroupName=os.environ['LOG_GROUP'], logStreamName=message)
+except logs.exceptions.ResourceAlreadyExistsException:
+    pass
 logs.put_log_events(logGroupName=os.environ['LOG_GROUP'], logStreamName=message,
                     logEvents=[{'timestamp': int(time.time()*1000), 'message': message}])
 print(json.dumps({'arn': identity['Arn'], 'message': message}), flush=True)

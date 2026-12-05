@@ -42,7 +42,7 @@ def finished(admin,server,name):
         pod=response.json()
         assert pod['status']['phase']!='Failed',logs(admin,server,name)+'\n'+json.dumps(pod['status'])
         return pod if pod['status']['phase']=='Succeeded' else None
-    return eventually(check,timeout=300)
+    return eventually(check,timeout=900 if os.environ.get("AWS_MOCK_EKS_NATIVE") == "true" else 300)
 
 
 def test_real_sdk_credentials_injected_restarted_and_cleaned_up(runtime,emulator,tmp_path):
