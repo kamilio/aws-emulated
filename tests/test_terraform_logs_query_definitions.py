@@ -29,28 +29,42 @@ def test_terraform_query_definition_lifecycle(emulator, tmp_path, monkeypatch, v
         return result.stdout
     run('init', '-lockfile=readonly'); run('apply', '-auto-approve')
     assert 'No changes' in run('plan', '-detailed-exitcode')
-    identifier = json.loads(subprocess.check_output([terraform, 'output', '-json'], cwd=work))['query_id']['value']
-    saved = api.describe_query_definitions()['queryDefinitions'][0]
+    outputs = json.loads(subprocess.check_output([terraform, 'output', '-json'], cwd=work))
+    identifier = outputs['query_id']['value']
+    summary_id = outputs['summary_id']['value']
+    def definition(identifier):
+        return next(v for v in api.describe_query_definitions()['queryDefinitions'] if v['queryDefinitionId']==identifier)
+    def check_summary(revision, message):
+        summary = definition(summary_id)
+        assert summary['name']=='ApplicationSummary/'+revision
+        response=wait(api,start(api,'/local/query-definition',summary['queryString']))
+        assert rows(response)==[{'total':'1','last':message,'revision':revision}]
+        assert response['statistics']['recordsMatched']==1
+        return summary
+    saved = definition(identifier)
     assert saved['queryDefinitionId'] == identifier and saved['name'] == 'Application/one'
     assert saved['logGroupNames'] == ['/local/query-definition']
     api.create_log_stream(logGroupName='/local/query-definition',logStreamName='app')
     put(api,'/local/query-definition',[{'revision':'one','message':'first'},{'revision':'other'}])
     first_query=start(api,'/local/query-definition',saved['queryString'])
     assert [json.loads(v['@message'])['message'] for v in rows(wait(api,first_query))]==['first']
-    resource = 'aws_cloudwatch_query_definition.app'
-    subprocess.run([terraform, 'state', 'rm', resource], cwd=work, capture_output=True, check=True)
-    import_id = 'arn:aws:logs:us-east-1:000000000000:query-definition:'+identifier if version == '5.100.0' else identifier
-    run('import', resource, import_id)
+    check_summary('one','first')
+    for resource, resource_id in [('aws_cloudwatch_query_definition.app',identifier),('aws_cloudwatch_query_definition.summary',summary_id)]:
+        subprocess.run([terraform, 'state', 'rm', resource], cwd=work, capture_output=True, check=True)
+        import_id = 'arn:aws:logs:us-east-1:000000000000:query-definition:'+resource_id if version == '5.100.0' else resource_id
+        run('import', resource, import_id)
     assert 'No changes' in run('plan', '-detailed-exitcode')
     variables += ['-var=revision=two']; run('apply', '-auto-approve')
-    updated = api.describe_query_definitions()['queryDefinitions'][0]
+    updated = definition(identifier)
     assert updated['queryDefinitionId'] == identifier and updated['name'] == 'Application/two'
     assert "revision = 'two'" in updated['queryString']
     put(api,'/local/query-definition',[{'revision':'two','message':'updated'}])
     updated_query=start(api,'/local/query-definition',updated['queryString'])
     assert [json.loads(v['@message'])['message'] for v in rows(wait(api,updated_query))]==['updated']
+    summary=check_summary('two','updated')
     process.kill(); process.wait(timeout=10); emulator()
-    assert api.describe_query_definitions()['queryDefinitions'] == [updated]
+    assert sorted(api.describe_query_definitions()['queryDefinitions'],key=lambda v:v['name']) == [updated,summary]
+    assert check_summary('two','updated')==summary
     assert [json.loads(v['@message'])['message'] for v in rows(wait(api,updated_query))]==['updated']
     assert 'No changes' in run('plan', '-detailed-exitcode')
     run('destroy', '-auto-approve')

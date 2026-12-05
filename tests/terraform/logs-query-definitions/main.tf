@@ -25,3 +25,9 @@ resource "aws_cloudwatch_query_definition" "app" {
   query_string    = "fields @timestamp, @message | filter revision = '${var.revision}' | sort @timestamp desc | limit 20"
 }
 output "query_id" { value = aws_cloudwatch_query_definition.app.query_definition_id }
+resource "aws_cloudwatch_query_definition" "summary" {
+  name            = "ApplicationSummary/${var.revision}"
+  log_group_names = [aws_cloudwatch_log_group.app.name]
+  query_string    = "filter revision = '${var.revision}' | filter ispresent(message) | filter message not like /heartbeat|healthcheck/ | stats count(*) as total, latest(message) as last by revision | sort total desc | limit 20"
+}
+output "summary_id" { value = aws_cloudwatch_query_definition.summary.query_definition_id }
