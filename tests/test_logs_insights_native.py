@@ -26,7 +26,13 @@ def handler(event,context):
     result=rows(wait(logs,identifier));assert len(result)==1
     assert result[0]['job']=='query-42' and result[0]['@logStream']
     assert json.loads(result[0]['@message'])['message']=='captured native output'
+    aggregate=start(logs,group,"filter ispresent(job) | filter message like /captured|missing/ | stats count(*) as total, latest(message) as last by job")
+    response=wait(logs,aggregate)
+    assert rows(response)==[{'total':'1','last':'captured native output','job':'query-42'}]
+    assert response['statistics']['recordsMatched']==1
     api.delete_function(FunctionName=name)
     process.kill();process.wait(timeout=15);emulator()
     assert rows(wait(logs,identifier))==result
+    assert rows(wait(logs,aggregate))==rows(response)
+    assert wait(logs,aggregate)['statistics']==response['statistics']
     assert logs.get_log_record(logRecordPointer=result[0]['@ptr'])['logRecord']['job']=='query-42'
