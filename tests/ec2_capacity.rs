@@ -12,9 +12,19 @@ struct Server {
     root: PathBuf,
     process: Option<Child>,
     endpoint: String,
+    binary: PathBuf,
+    service: String,
 }
 impl Server {
     fn new() -> Self {
+        Self::for_service(
+            "ec2",
+            std::env::var_os("AWS_MOCK_EC2_BINARY")
+                .map(PathBuf::from)
+                .unwrap_or(env!("CARGO_BIN_EXE_aws-mock").into()),
+        )
+    }
+    fn for_service(service: &str, binary: PathBuf) -> Self {
         let root = std::env::current_dir()
             .unwrap()
             .join(".work")
@@ -24,6 +34,8 @@ impl Server {
             root,
             process: None,
             endpoint: String::new(),
+            binary,
+            service: service.into(),
         };
         server.start(false);
         server
@@ -43,21 +55,25 @@ impl Server {
         let qemu_img = std::env::var_os("AWS_MOCK_QEMU_IMG")
             .map(PathBuf::from)
             .unwrap_or(cwd.join(".tools/qemu/img"));
-        let binary = std::env::var_os("AWS_MOCK_EC2_BINARY")
-            .unwrap_or(env!("CARGO_BIN_EXE_aws-mock").into());
         let log = fs::File::create(self.root.join("server.log")).unwrap();
-        self.process = Some(
-            Command::new(binary)
-                .args(["--bind", "127.0.0.1:0", "--data"])
-                .arg(self.root.join("state.sqlite"))
-                .arg("--endpoint-file")
-                .arg(self.root.join("endpoints.json"))
+        let mut command = Command::new(&self.binary);
+        if self.service == "ec2" {
+            command
                 .arg("--qemu")
                 .arg(qemu)
                 .arg("--qemu-img")
                 .arg(qemu_img)
                 .arg("--ec2-image")
-                .arg(format!("ami-00000000000000001={}", image.display()))
+                .arg(format!("ami-00000000000000001={}", image.display()));
+        }
+        self.process = Some(
+            command
+                .args(["--bind", "127.0.0.1:0", "--data"])
+                .arg(self.root.join("state.sqlite"))
+                .arg("--endpoint-file")
+                .arg(self.root.join("endpoints.json"))
+                .arg("--service-endpoints")
+                .arg(self.root.join("services.json"))
                 .env_remove("AWS_MOCK_ENDPOINT")
                 .env("DOCKER_HOST", "unix:///nonexistent/docker.sock")
                 .stdout(Stdio::from(log.try_clone().unwrap()))
@@ -76,7 +92,7 @@ impl Server {
             if let Ok(bytes) = fs::read(self.root.join("endpoints.json")) {
                 let doc: Value = serde_json::from_slice(&bytes).unwrap();
                 if doc["pid"] == child.id() {
-                    let endpoint = doc["services"]["ec2"].as_str().unwrap();
+                    let endpoint = doc["services"][&self.service].as_str().unwrap();
                     if !self.endpoint.is_empty() {
                         assert_eq!(self.endpoint, endpoint);
                     }
@@ -102,7 +118,7 @@ impl Server {
                 "--region",
                 "us-east-1",
                 "--no-cli-pager",
-                "ec2",
+                &self.service,
                 action,
                 "--cli-input-json",
                 &input.to_string(),
@@ -357,19 +373,38 @@ fn terraform(work: &Path, args: &[&str], vars: &[String]) -> String {
     );
     String::from_utf8(result.stdout).unwrap()
 }
-async fn terraform_lifecycle(version: &str) {
+async fn terraform_lifecycle(version: &str, pools: bool) {
     let mut server = Server::new();
+    let mut groups = pools.then(|| {
+        Server::for_service(
+            "resource-groups",
+            std::env::var_os("AWS_MOCK_RESOURCEGROUPS_BINARY")
+                .expect("AWS_MOCK_RESOURCEGROUPS_BINARY")
+                .into(),
+        )
+    });
+    if let Some(groups) = &groups {
+        let publication =
+            json!({"services":{"ec2":server.endpoint,"resource-groups":groups.endpoint}});
+        for process in [&server, groups] {
+            fs::write(process.root.join("services.json"), publication.to_string()).unwrap();
+        }
+    }
     let work = server.root.join("tf");
     fs::create_dir_all(&work).unwrap();
     fs::write(
         work.join("main.tf"),
-        fs::read_to_string("tests/terraform/ec2-capacity/main.tf")
-            .unwrap()
-            .replace("= 6.74.0", &format!("= {version}")),
+        fs::read_to_string(if pools {
+            "tests/terraform/resourcegroups/main.tf"
+        } else {
+            "tests/terraform/ec2-capacity/main.tf"
+        })
+        .unwrap()
+        .replace("= 6.74.0", &format!("= {version}")),
     )
     .unwrap();
     fs::copy(
-        "tests/terraform/ec2-capacity/user-data.sh",
+        if pools { "tests/terraform/resourcegroups/user-data.sh" } else { "tests/terraform/ec2-capacity/user-data.sh" },
         work.join("user-data.sh"),
     )
     .unwrap();
@@ -379,6 +414,9 @@ async fn terraform_lifecycle(version: &str) {
     )
     .unwrap();
     let mut vars = vec![format!("-var=endpoint={}", server.endpoint)];
+    if let Some(groups) = &groups {
+        vars.push(format!("-var=resource_groups_endpoint={}", groups.endpoint));
+    }
     terraform(&work, &["init", "-input=false", "-lockfile=readonly"], &[]);
     terraform(&work, &["apply", "-input=false", "-auto-approve"], &vars);
     terraform(
@@ -409,13 +447,36 @@ async fn terraform_lifecycle(version: &str) {
         .unwrap();
     assert!(r.status.success());
     let mut args = vec!["import", "-input=false"];
-    let endpoint = vars[0].as_str();
+    args.extend(vars.iter().map(String::as_str));
     args.extend([
-        endpoint,
         "aws_ec2_capacity_reservation.app",
         capacity.as_str().unwrap(),
     ]);
     terraform(&work, &args, &[]);
+    if pools {
+        for (resource, id) in [
+            ("aws_resourcegroups_group.pool", "terraform-capacity-pool"),
+            (
+                "aws_resourcegroups_resource.member",
+                output["membership_id"]["value"].as_str().unwrap(),
+            ),
+        ] {
+            let removed = Command::new(std::env::current_dir().unwrap().join(".tools/terraform"))
+                .current_dir(&work)
+                .args(["state", "rm", resource])
+                .output()
+                .unwrap();
+            assert!(
+                removed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&removed.stderr)
+            );
+            let mut args = vec!["import", "-input=false"];
+            args.extend(vars.iter().map(String::as_str));
+            args.extend([resource, id]);
+            terraform(&work, &args, &[]);
+        }
+    }
     terraform(
         &work,
         &["plan", "-input=false", "-detailed-exitcode"],
@@ -429,6 +490,10 @@ async fn terraform_lifecycle(version: &str) {
     assert_eq!(server.capacity(&capacity)["AvailableInstanceCount"], 2);
     assert_eq!(application(&server, &server.instance(iid)).await, content);
     server.stop();
+    if let Some(groups) = &mut groups {
+        groups.stop();
+        groups.start(false);
+    }
     server.start(false);
     terraform(
         &work,
@@ -441,6 +506,13 @@ async fn terraform_lifecycle(version: &str) {
         "create-tags",
         json!({"Resources":[capacity],"Tags":[{"Key":"Stage","Value":"drift"}]}),
     );
+    if let Some(groups) = &groups {
+        groups.api("tag",json!({"Arn":output["group_arn"]["value"],"Tags":{"Stage":"drift","Unmanaged":"remove"}}));
+        groups.api(
+            "update-group",
+            json!({"Group":output["group_arn"]["value"],"Description":"drift"}),
+        );
+    }
     terraform(&work, &["apply", "-input=false", "-auto-approve"], &vars);
     terraform(
         &work,
@@ -455,10 +527,132 @@ async fn terraform_lifecycle(version: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Requires AWS CLI, Terraform, QEMU and the Debian cloud image"]
 async fn terraform_capacity_aws_5() {
-    terraform_lifecycle("5.100.0").await;
+    terraform_lifecycle("5.100.0", false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Requires AWS CLI, Terraform, QEMU and the Debian cloud image"]
 async fn terraform_capacity_aws_6() {
-    terraform_lifecycle("6.74.0").await;
+    terraform_lifecycle("6.74.0", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Requires independent EC2/Resource Groups binaries, AWS CLI and native QEMU"]
+async fn independent_capacity_pool_admission_reconciliation_and_restart() {
+    let mut ec2 = Server::new();
+    let mut groups = Server::for_service(
+        "resource-groups",
+        std::env::var_os("AWS_MOCK_RESOURCEGROUPS_BINARY")
+            .expect("AWS_MOCK_RESOURCEGROUPS_BINARY")
+            .into(),
+    );
+    let publication = json!({"services":{"ec2":ec2.endpoint,"resource-groups":groups.endpoint}});
+    for server in [&ec2, &groups] {
+        fs::write(server.root.join("services.json"), publication.to_string()).unwrap();
+    }
+    let group=groups.api("create-group",json!({"Name":"capacity-pool","Configuration":[{"Type":"AWS::EC2::CapacityReservationPool"},{"Type":"AWS::ResourceGroups::Generic","Parameters":[{"Name":"allowed-resource-types","Values":["AWS::EC2::CapacityReservation"]}]}]}))["Group"]["GroupArn"].clone();
+    let subnet = ec2.api(
+        "describe-subnets",
+        json!({"Filters":[{"Name":"availability-zone","Values":["us-east-1a"]}]}),
+    )["Subnets"][0]
+        .clone();
+    let sg = ec2.api(
+        "create-security-group",
+        json!({"GroupName":"pool-guest","Description":"HTTP","VpcId":subnet["VpcId"]}),
+    )["GroupId"]
+        .clone();
+    ec2.api("authorize-security-group-ingress",json!({"GroupId":sg,"IpPermissions":[{"IpProtocol":"tcp","FromPort":8080,"ToPort":8080,"IpRanges":[{"CidrIp":"0.0.0.0/0"}]}]}));
+    let unrelated=ec2.api("create-capacity-reservation",json!({"InstanceType":"t3.micro","InstancePlatform":"Linux/UNIX","AvailabilityZone":"us-east-1a","InstanceCount":1}))["CapacityReservation"]["CapacityReservationId"].clone();
+    let mut run = json!({"MinCount":1,"MaxCount":1,"ImageId":"ami-00000000000000001","InstanceType":"t3.micro","UserData":user_data(),"NetworkInterfaces":[{"DeviceIndex":0,"SubnetId":subnet["SubnetId"],"Groups":[sg],"AssociatePublicIpAddress":true}],"CapacityReservationSpecification":{"CapacityReservationPreference":"capacity-reservations-only","CapacityReservationTarget":{"CapacityReservationResourceGroupArn":group}}});
+    ec2.error("run-instances", run.clone(), "InsufficientInstanceCapacity");
+    run["CapacityReservationSpecification"]["CapacityReservationPreference"] = json!("open");
+    run["ClientToken"] = json!("pool-guest");
+    let first = ec2.api("run-instances", run.clone())["Instances"][0].clone();
+    let iid = &first["InstanceId"];
+    assert_eq!(
+        ec2.database()
+            .query_row(
+                "SELECT json_extract(attributes,'$.userData') FROM ec2_resources WHERE id=?1",
+                [iid.as_str().unwrap()],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        user_data()
+    );
+    assert!(first["CapacityReservationId"].is_null());
+    let content = application(&ec2, &first).await;
+    let r=ec2.api("create-capacity-reservation",json!({"InstanceType":"t3.micro","InstancePlatform":"Linux/UNIX","AvailabilityZone":"us-east-1a","InstanceCount":1,"InstanceMatchCriteria":"targeted"}))["CapacityReservation"].clone();
+    let reservation = &r["CapacityReservationId"];
+    assert_eq!(
+        groups.api(
+            "group-resources",
+            json!({"Group":group,"ResourceArns":[r["CapacityReservationArn"]]})
+        )["Succeeded"],
+        json!([r["CapacityReservationArn"]])
+    );
+    assert_eq!(ec2.instance(iid)["CapacityReservationId"], *reservation);
+    assert_eq!(ec2.capacity(reservation)["AvailableInstanceCount"], 0);
+    assert_eq!(ec2.capacity(&unrelated)["AvailableInstanceCount"], 1);
+    run["ClientToken"] = json!("exhausted");
+    run["CapacityReservationSpecification"]["CapacityReservationPreference"] =
+        json!("capacity-reservations-only");
+    let template=ec2.api("create-launch-template",json!({"LaunchTemplateName":"pool","LaunchTemplateData":{"ImageId":run["ImageId"],"InstanceType":run["InstanceType"],"NetworkInterfaces":run["NetworkInterfaces"],"UserData":base64::engine::general_purpose::STANDARD.encode(user_data()),"CapacityReservationSpecification":run["CapacityReservationSpecification"]}}))["LaunchTemplate"]["LaunchTemplateId"].clone();
+    ec2.error(
+        "run-instances",
+        json!({"MinCount":1,"MaxCount":1,"LaunchTemplate":{"LaunchTemplateId":template}}),
+        "InsufficientInstanceCapacity",
+    );
+    ec2.api("stop-instances", json!({"InstanceIds":[iid],"Force":true}));
+    groups.stop();
+    ec2.error(
+        "start-instances",
+        json!({"InstanceIds":[iid]}),
+        "InternalError",
+    );
+    assert_eq!(ec2.instance(iid)["State"]["Name"], "stopped");
+    groups.start(false);
+    ec2.api("start-instances", json!({"InstanceIds":[iid]}));
+    assert_eq!(application(&ec2, &ec2.instance(iid)).await, content);
+    ec2.stop();
+    ec2.start(false);
+    assert_eq!(application(&ec2, &ec2.instance(iid)).await, content);
+    assert_eq!(ec2.instance(iid)["CapacityReservationId"], *reservation);
+    assert_eq!(
+        groups.api("list-group-resources", json!({"Group":group}))["Resources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    groups.api("delete-group", json!({"Group":group}));
+    assert_eq!(ec2.instance(iid)["CapacityReservationId"], *reservation);
+    ec2.api("stop-instances", json!({"InstanceIds":[iid],"Force":true}));
+    ec2.api("start-instances", json!({"InstanceIds":[iid]}));
+    assert!(ec2.instance(iid)["CapacityReservationId"].is_null());
+    assert_eq!(application(&ec2, &ec2.instance(iid)).await, content);
+    ec2.api(
+        "terminate-instances",
+        json!({"InstanceIds":[iid],"Force":true}),
+    );
+    for id in [reservation, &unrelated] {
+        ec2.api(
+            "cancel-capacity-reservation",
+            json!({"CapacityReservationId":id}),
+        );
+    }
+    ec2.api(
+        "delete-launch-template",
+        json!({"LaunchTemplateId":template}),
+    );
+    ec2.api("delete-security-group", json!({"GroupId":sg}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Requires independent EC2/Resource Groups binaries, Terraform, AWS CLI and QEMU"]
+async fn terraform_capacity_pool_aws_5() {
+    terraform_lifecycle("5.100.0", true).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Requires independent EC2/Resource Groups binaries, Terraform, AWS CLI and QEMU"]
+async fn terraform_capacity_pool_aws_6() {
+    terraform_lifecycle("6.74.0", true).await;
 }
