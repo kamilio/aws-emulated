@@ -659,3 +659,6 @@ async fn terraform_capacity_pool_aws_6() {
 
 #[path = "ec2_capacity/fleet.rs"]
 mod fleet;
+
+#[path = "ec2_capacity/batch.rs"]
+mod batch;

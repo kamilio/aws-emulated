@@ -582,19 +582,45 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         super::reservations::refresh(&tx, ctx)?;
         tx.commit()?;
     }
-    let request = input;
+    let normalized = |input: &Value| -> Value {
+        Value::Object(
+            input
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "Action"
+                            | "Version"
+                            | "Signature"
+                            | "SignatureMethod"
+                            | "SignatureVersion"
+                            | "AWSAccessKeyId"
+                            | "SecurityToken"
+                            | "Timestamp"
+                            | "Expires"
+                    ) && !key.starts_with("X-Amz-")
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        )
+    };
+    let request = normalized(input);
+    let input = &request;
     let (resolved, template) = {
         let db = app.store.lock()?;
         if let Some(token) = input["ClientToken"].as_str() {
-            let mut stmt=db.prepare("SELECT document,attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND json_extract(attributes,'$.clientToken')=?3")?;
-            if let Some((document, attrs)) = stmt
-                .query_row(params![ctx.account, ctx.region, token], |row| {
+            let mut stmt = db.prepare("SELECT document,attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND json_extract(attributes,'$.clientToken')=?3 ORDER BY COALESCE(json_extract(document,'$.amiLaunchIndex'),0),id")?;
+            let rows = stmt
+                .query_map(params![ctx.account, ctx.region, token], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .optional()?
-            {
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut instances = Vec::new();
+            for (document, attrs) in rows {
                 let attrs: Value = serde_json::from_str(&attrs)?;
-                if attrs["request"] != *input {
+                if normalized(&attrs["request"]) != request {
                     return Err(Error::new(
                         "IdempotentParameterMismatch",
                         "Client token was used with different parameters",
@@ -603,14 +629,17 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
                 let mut instance: Value = serde_json::from_str(&document)?;
                 instance["enclaveOptions"] = json!({"enabled":false});
                 aws_mock::ec2_catalog::refresh_dns(&db, ctx, "instance", &mut instance)?;
+                instances.push(instance);
+            }
+            if !instances.is_empty() {
                 return Ok(
-                    json!({"reservationId":instance["reservationId"],"ownerId":ctx.account,"instancesSet":[instance]}),
+                    json!({"reservationId":instances[0]["reservationId"],"ownerId":ctx.account,"instancesSet":instances}),
                 );
             }
         }
         super::templates::resolve(&db, ctx, input)?
     };
-    launch(app, ctx, request, resolved, template, None).await
+    launch(app, ctx, &request, resolved, template, None).await
 }
 
 // Fleet admission owns ec2_operations and persists member ownership with the instance.
@@ -657,15 +686,41 @@ pub(super) async fn run_fleet(
 }
 
 async fn launch(
-    app: &Arc<App>, ctx: &Context, request: &Value, resolved: Value,
-    template: Option<Value>, fleet: Option<(&str,usize,&str)>,
+    app: &Arc<App>,
+    ctx: &Context,
+    request: &Value,
+    resolved: Value,
+    template: Option<Value>,
+    fleet: Option<(&str, usize, &str)>,
 ) -> Result<Value, Error> {
     let (resolved, image_settings) = images::launch(app, ctx, resolved).await?;
     let input = &resolved;
     let image = required(input, "ImageId")?;
-    if input["MinCount"].as_str() != Some("1") || input["MaxCount"].as_str() != Some("1") {
-        return Err(Error::unsupported(
-            "Launching multiple EC2 instances in one request",
+    let count = |key: &str| -> Result<usize, Error> {
+        input[key]
+            .as_str()
+            .unwrap_or("1")
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=1000).contains(n))
+            .ok_or_else(|| invalid(&format!("{key} must be between 1 and 1000")))
+    };
+    let minimum = count("MinCount")?;
+    let maximum = count("MaxCount")?;
+    if minimum > maximum {
+        return Err(invalid("MinCount cannot exceed MaxCount"));
+    }
+    if maximum > 1
+        && input.as_object().into_iter().flatten().any(|(key, _)| {
+            key == "PrivateIpAddress"
+                || key.ends_with(".PrivateIpAddress")
+                || key.ends_with(".Ipv6Address")
+                || key.ends_with(".NetworkInterfaceId")
+        })
+    {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "Explicit network interfaces and IP addresses require MaxCount=1",
         ));
     }
     let instance_type = input["InstanceType"].as_str().unwrap_or("t3.micro");
@@ -675,7 +730,8 @@ async fn launch(
     let cpu = types::options(&Value::Null, input, "CpuOptions.", Some(kind))?;
     let credits = credits::launch(input, Some(instance_type))?;
     let capacity = super::reservations::specification(input)?;
-    let capacity_group = super::reservations::group_members(app, ctx, &capacity, None, true).await?;
+    let capacity_group =
+        super::reservations::group_members(app, ctx, &capacity, None, true).await?;
     for field in ["Ipv6Prefix", "EnablePrimaryIpv6", "InstanceMarketOptions."] {
         if input
             .as_object()
@@ -721,262 +777,341 @@ async fn launch(
         .map_err(|_| invalid("Invalid base64 user data"))?;
     let user_data = String::from_utf8(user_data).map_err(|_| invalid("User data must be UTF-8"))?;
     let profile = super::metadata::prepare(app, ctx, input, None).await?;
-    let (instance, attrs) = {
+    let admitted = {
         let mut db = app.store.lock()?;
-        let tx = db.transaction()?;
-        let key_pair = input["KeyName"]
-            .as_str()
-            .map(|name| super::keypairs::by_name(&tx, ctx, name))
-            .transpose()?;
-        let interfaces = indexed(input, "NetworkInterface");
-        if interfaces.len() > 1 {
-            return Err(Error::unsupported("Multiple instance network interfaces"));
-        }
-        let spec = interfaces.first();
-        if spec.is_some()
-            && (input.get("SubnetId").is_some()
-                || !values(input, "SecurityGroupId").is_empty()
-                || !values(input, "SecurityGroup").is_empty()
-                || input
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .any(|(key, _)| key.starts_with("Ipv6")))
-        {
-            return Err(Error::new(
-                "InvalidParameterCombination",
-                "Specify subnet and security groups on the network interface",
-            ));
-        }
-        if spec.is_some_and(|s| text(s, "DeviceIndex") != "0") {
-            return Err(invalid(
-                "Primary network interface DeviceIndex must be zero",
-            ));
-        }
-        if spec.is_some_and(|spec| {
-            spec.get("NetworkInterfaceId").is_some()
-                && spec
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .any(|(key, _)| key.starts_with("ConnectionTracking"))
-        }) {
-            return Err(Error::unsupported(
-                "Launch-time connection tracking changes to existing interfaces; use ModifyNetworkInterfaceAttribute",
-            ));
-        }
-        let (mut interface, created) =
-            if let Some(id) = spec.and_then(|s| s["NetworkInterfaceId"].as_str()) {
-                if spec.is_some_and(|s| {
-                    s.as_object()
-                        .into_iter()
-                        .flatten()
-                        .any(|(key, _)| key.starts_with("Ipv6"))
-                }) {
+        let mut transaction = db.transaction()?;
+        let reservation = new_id("r");
+        let mut admitted = Vec::new();
+        // Keep the chosen QMP ports reserved throughout batch admission.
+        let mut listeners = Vec::new();
+        for index in 0..maximum {
+            let tx = transaction.savepoint()?;
+            let result = (|| -> Result<(Value, Value), Error> {
+                let key_pair = input["KeyName"]
+                    .as_str()
+                    .map(|name| super::keypairs::by_name(&tx, ctx, name))
+                    .transpose()?;
+                let interfaces = indexed(input, "NetworkInterface");
+                if interfaces.len() > 1 {
+                    return Err(Error::unsupported("Multiple instance network interfaces"));
+                }
+                let spec = interfaces.first();
+                if spec.is_some()
+                    && (input.get("SubnetId").is_some()
+                        || !values(input, "SecurityGroupId").is_empty()
+                        || !values(input, "SecurityGroup").is_empty()
+                        || input
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .any(|(key, _)| key.starts_with("Ipv6")))
+                {
                     return Err(Error::new(
                         "InvalidParameterCombination",
-                        "Assign IPv6 addresses on the existing interface before launch",
+                        "Specify subnet and security groups on the network interface",
                     ));
                 }
-                let interface = load(&tx, ctx, "network-interface", id)?;
-                if interface["status"] != "available" {
-                    return Err(Error::new(
-                        "InvalidNetworkInterface.InUse",
-                        "Network interface is already attached",
+                if spec.is_some_and(|s| text(s, "DeviceIndex") != "0") {
+                    return Err(invalid(
+                        "Primary network interface DeviceIndex must be zero",
                     ));
                 }
-                (interface, false)
-            } else {
-                let mut interface_input = spec.cloned().unwrap_or_else(|| input.clone());
-                for (key, value) in input.as_object().into_iter().flatten() {
-                    if key.starts_with("TagSpecification.") {
-                        interface_input[key] = value.clone();
-                    }
+                if spec.is_some_and(|spec| {
+                    spec.get("NetworkInterfaceId").is_some()
+                        && spec
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .any(|(key, _)| key.starts_with("ConnectionTracking"))
+                }) {
+                    return Err(Error::unsupported(
+                        "Launch-time connection tracking changes to existing interfaces; use ModifyNetworkInterfaceAttribute",
+                    ));
                 }
-                if let Some(spec) = spec {
-                    for (index, group) in values(spec, "SecurityGroupId").iter().enumerate() {
-                        interface_input[format!("SecurityGroupId.{}", index + 1)] = json!(group);
-                    }
-                }
-                if interface_input.get("SubnetId").is_none() {
-                    interface_input["SubnetId"] =
-                        super::defaults::subnet(&tx, ctx, input)?["subnetId"].clone();
-                }
-                let names = values(input, "SecurityGroup");
-                if !names.is_empty() {
-                    if !values(input, "SecurityGroupId").is_empty() {
+                let (mut interface, created) = if let Some(id) =
+                    spec.and_then(|s| s["NetworkInterfaceId"].as_str())
+                {
+                    if spec.is_some_and(|s| {
+                        s.as_object()
+                            .into_iter()
+                            .flatten()
+                            .any(|(key, _)| key.starts_with("Ipv6"))
+                    }) {
                         return Err(Error::new(
                             "InvalidParameterCombination",
-                            "Specify security group names or IDs, not both",
+                            "Assign IPv6 addresses on the existing interface before launch",
                         ));
                     }
-                    let subnet = load(&tx, ctx, "subnet", required(&interface_input, "SubnetId")?)?;
-                    let vpc = load(&tx, ctx, "vpc", text(&subnet, "vpcId"))?;
-                    if vpc["isDefault"] != true {
-                        return Err(invalid("Security group names require a default VPC"));
+                    let interface = load(&tx, ctx, "network-interface", id)?;
+                    if interface["status"] != "available" {
+                        return Err(Error::new(
+                            "InvalidNetworkInterface.InUse",
+                            "Network interface is already attached",
+                        ));
                     }
-                    for (index, name) in names.iter().enumerate() {
-                        interface_input[format!("SecurityGroupId.{}", index + 1)] = json!(
-                            super::defaults::group(&tx, ctx, &json!({"GroupName":name}))?
-                        );
+                    (interface, false)
+                } else {
+                    let mut interface_input = spec.cloned().unwrap_or_else(|| input.clone());
+                    for (key, value) in input.as_object().into_iter().flatten() {
+                        if key.starts_with("TagSpecification.") {
+                            interface_input[key] = value.clone();
+                        }
+                    }
+                    if let Some(spec) = spec {
+                        for (index, group) in values(spec, "SecurityGroupId").iter().enumerate() {
+                            interface_input[format!("SecurityGroupId.{}", index + 1)] =
+                                json!(group);
+                        }
+                    }
+                    if interface_input.get("SubnetId").is_none() {
+                        interface_input["SubnetId"] =
+                            super::defaults::subnet(&tx, ctx, input)?["subnetId"].clone();
+                    }
+                    let names = values(input, "SecurityGroup");
+                    if !names.is_empty() {
+                        if !values(input, "SecurityGroupId").is_empty() {
+                            return Err(Error::new(
+                                "InvalidParameterCombination",
+                                "Specify security group names or IDs, not both",
+                            ));
+                        }
+                        let subnet =
+                            load(&tx, ctx, "subnet", required(&interface_input, "SubnetId")?)?;
+                        let vpc = load(&tx, ctx, "vpc", text(&subnet, "vpcId"))?;
+                        if vpc["isDefault"] != true {
+                            return Err(invalid("Security group names require a default VPC"));
+                        }
+                        for (index, name) in names.iter().enumerate() {
+                            interface_input[format!("SecurityGroupId.{}", index + 1)] = json!(
+                                super::defaults::group(&tx, ctx, &json!({"GroupName":name}))?
+                            );
+                        }
+                    }
+                    for field in [
+                        "AssociatePublicIpAddress",
+                        "DeviceIndex",
+                        "DeleteOnTermination",
+                    ] {
+                        interface_input
+                            .as_object_mut()
+                            .expect("network interface request")
+                            .remove(field);
+                    }
+                    (create_interface(&tx, ctx, &interface_input)?, true)
+                };
+                if interface["ipv6AddressesSet"]
+                    .as_array()
+                    .is_some_and(|addresses| addresses.len() > kind.ipv4 as usize)
+                {
+                    return Err(Error::new(
+                        "Ipv6AddressLimitExceeded",
+                        "Interface exceeds this instance type's IPv6 address limit",
+                    ));
+                }
+                let subnet = load(&tx, ctx, "subnet", text(&interface, "subnetId"))?;
+                if input["Placement.AvailabilityZone"]
+                    .as_str()
+                    .is_some_and(|zone| {
+                        !zone.is_empty() && zone != text(&subnet, "availabilityZone")
+                    })
+                {
+                    return Err(Error::new(
+                        "InvalidParameterCombination",
+                        "Instance placement differs from its subnet",
+                    ));
+                }
+                if input["Placement.AvailabilityZoneId"]
+                    .as_str()
+                    .is_some_and(|zone| {
+                        !zone.is_empty() && zone != text(&subnet, "availabilityZoneId")
+                    })
+                {
+                    return Err(Error::new(
+                        "InvalidParameterCombination",
+                        "Instance placement differs from its subnet",
+                    ));
+                }
+                let id = new_id("i");
+                let local_address = allocate_local_address(&tx, rand::random())?;
+                if !created && spec.is_some_and(|s| s["AssociatePublicIpAddress"] == "true") {
+                    return Err(invalid(
+                        "Cannot automatically assign a public address to an existing interface",
+                    ));
+                }
+                let public = spec
+                    .and_then(|s| s["AssociatePublicIpAddress"].as_str())
+                    .map(boolean)
+                    .transpose()?
+                    .unwrap_or(created && subnet["mapPublicIpOnLaunch"] == true);
+                let elastic = interface["association"]["allocationId"]
+                    .as_str()
+                    .map(str::to_owned);
+                let local_address = if elastic.is_some() {
+                    required(&interface["association"], "publicIp")?.to_owned()
+                } else {
+                    local_address
+                };
+                let ports = if public || elastic.is_some() {
+                    public_ports(&tx, ctx, &interface)?
+                } else {
+                    BTreeSet::new()
+                };
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(runtime_error)?;
+                let qmp_port = listener.local_addr().map_err(runtime_error)?.port();
+                let now = chrono::Utc::now().to_rfc3339();
+                let mappings = volumes::launch_mappings(
+                    &tx,
+                    ctx,
+                    input,
+                    &id,
+                    text(&subnet, "availabilityZone"),
+                )?;
+                interface["status"] = json!("in-use");
+                interface["attachment"] = json!({"attachmentId":new_id("eni-attach"),"instanceId":id,"instanceOwnerId":ctx.account,"deviceIndex":0,"networkCardIndex":0,"status":"attached","attachTime":now,"deleteOnTermination":spec.and_then(|s|s["DeleteOnTermination"].as_str()).map(boolean).transpose()?.unwrap_or(created)});
+                if public && elastic.is_none() {
+                    interface["association"] = json!({"publicIp":local_address,"publicDnsName":"","ipOwnerId":ctx.account});
+                    aws_mock::ec2_catalog::refresh_dns(
+                        &tx,
+                        ctx,
+                        "network-interface",
+                        &mut interface,
+                    )?;
+                }
+                save(
+                    &tx,
+                    ctx,
+                    "network-interface",
+                    text(&interface, "networkInterfaceId"),
+                    &interface,
+                )?;
+                let mut instance = json!({"instanceId":id,"reservationId":reservation,"amiLaunchIndex":index,"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":interface["sourceDestCheck"],"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":cpu,"tagSet":tags(input,"instance")?});
+                if fleet.is_some_and(|(_, _, lifecycle)| lifecycle == "spot") {
+                    instance["instanceLifecycle"] = json!("spot");
+                }
+                if let Some(token) = input.get("ClientToken") {
+                    instance["clientToken"] = token.clone();
+                }
+                instance["enclaveOptions"] = json!({"enabled":false});
+                instance["enaSupport"] = image_settings["enaSupport"].clone();
+                for field in ["bootMode", "sriovNetSupport"] {
+                    if let Some(value) = image_settings.get(field) {
+                        instance[field] = value.clone();
                     }
                 }
-                for field in [
-                    "AssociatePublicIpAddress",
-                    "DeviceIndex",
-                    "DeleteOnTermination",
-                ] {
-                    interface_input
-                        .as_object_mut()
-                        .expect("network interface request")
-                        .remove(field);
+                if let Some(key) = &key_pair {
+                    instance["keyName"] = key["keyName"].clone();
                 }
-                (create_interface(&tx, ctx, &interface_input)?, true)
-            };
-        if interface["ipv6AddressesSet"]
-            .as_array()
-            .is_some_and(|addresses| addresses.len() > kind.ipv4 as usize)
-        {
-            return Err(Error::new(
-                "Ipv6AddressLimitExceeded",
-                "Interface exceeds this instance type's IPv6 address limit",
-            ));
-        }
-        let subnet = load(&tx, ctx, "subnet", text(&interface, "subnetId"))?;
-        if input["Placement.AvailabilityZone"]
-            .as_str()
-            .is_some_and(|zone| !zone.is_empty() && zone != text(&subnet, "availabilityZone"))
-        {
-            return Err(Error::new("InvalidParameterCombination", "Instance placement differs from its subnet"));
-        }
-        if input["Placement.AvailabilityZoneId"]
-            .as_str()
-            .is_some_and(|zone| !zone.is_empty() && zone != text(&subnet, "availabilityZoneId"))
-        {
-            return Err(Error::new("InvalidParameterCombination", "Instance placement differs from its subnet"));
-        }
-        let id = new_id("i");
-        let local_address = allocate_local_address(&tx, rand::random())?;
-        if !created && spec.is_some_and(|s| s["AssociatePublicIpAddress"] == "true") {
-            return Err(invalid(
-                "Cannot automatically assign a public address to an existing interface",
-            ));
-        }
-        let public = spec
-            .and_then(|s| s["AssociatePublicIpAddress"].as_str())
-            .map(boolean)
-            .transpose()?
-            .unwrap_or(created && subnet["mapPublicIpOnLaunch"] == true);
-        let elastic = interface["association"]["allocationId"]
-            .as_str()
-            .map(str::to_owned);
-        let local_address = if elastic.is_some() {
-            required(&interface["association"], "publicIp")?.to_owned()
-        } else {
-            local_address
-        };
-        let ports = if public || elastic.is_some() {
-            public_ports(&tx, ctx, &interface)?
-        } else {
-            BTreeSet::new()
-        };
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(runtime_error)?;
-        let qmp_port = listener.local_addr().map_err(runtime_error)?.port();
-        let now = chrono::Utc::now().to_rfc3339();
-        let mappings =
-            volumes::launch_mappings(&tx, ctx, input, &id, text(&subnet, "availabilityZone"))?;
-        interface["status"] = json!("in-use");
-        interface["attachment"] = json!({"attachmentId":new_id("eni-attach"),"instanceId":id,"instanceOwnerId":ctx.account,"deviceIndex":0,"networkCardIndex":0,"status":"attached","attachTime":now,"deleteOnTermination":spec.and_then(|s|s["DeleteOnTermination"].as_str()).map(boolean).transpose()?.unwrap_or(created)});
-        if public && elastic.is_none() {
-            interface["association"] =
-                json!({"publicIp":local_address,"publicDnsName":"","ipOwnerId":ctx.account});
-            aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "network-interface", &mut interface)?;
-        }
-        save(
-            &tx,
-            ctx,
-            "network-interface",
-            text(&interface, "networkInterfaceId"),
-            &interface,
-        )?;
-        let mut instance = json!({"instanceId":id,"reservationId":new_id("r"),"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":interface["sourceDestCheck"],"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":cpu,"tagSet":tags(input,"instance")?});
-        if fleet.is_some_and(|(_,_,lifecycle)| lifecycle == "spot") {
-            instance["instanceLifecycle"] = json!("spot");
-        }
-        instance["enclaveOptions"] = json!({"enabled":false});
-        instance["enaSupport"] = image_settings["enaSupport"].clone();
-        for field in ["bootMode", "sriovNetSupport"] {
-            if let Some(value) = image_settings.get(field) {
-                instance[field] = value.clone();
-            }
-        }
-        if let Some(key) = &key_pair {
-            instance["keyName"] = key["keyName"].clone();
-        }
-        if let Some(template) = template {
-            let tags = instance["tagSet"].as_array_mut().expect("tags");
-            tags.push(
+                if let Some(template) = &template {
+                    let tags = instance["tagSet"].as_array_mut().expect("tags");
+                    tags.push(
                 json!({"key":"aws:ec2launchtemplate:id","value":template["launchTemplateId"]}),
             );
-            tags.push(json!({"key":"aws:ec2launchtemplate:version","value":template["version"]}));
+                    tags.push(
+                        json!({"key":"aws:ec2launchtemplate:version","value":template["version"]}),
+                    );
+                }
+                instance["metadataOptions"] =
+                    super::metadata::options(&Value::Null, input, "MetadataOptions.")?;
+                super::metadata::validate_tags(&instance)?;
+                super::metadata::attach(&tx, ctx, &mut instance, input, profile.as_ref())?;
+                if public || elastic.is_some() {
+                    instance["ipAddress"] = json!(local_address);
+                    aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "instance", &mut instance)?;
+                }
+                let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+                if let Some((fleet, index, _)) = fleet {
+                    attrs["fleetId"] = json!(fleet);
+                    attrs["fleetIndex"] = json!(index);
+                    attrs["fleetVolumeIds"] = json!(
+                        instance["blockDeviceMapping"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|mapping| mapping["ebs"]["volumeId"].clone())
+                            .collect::<Vec<_>>()
+                    );
+                }
+                if let Some(owner) =
+                    aws_mock::ec2_metrics::default_owner(&tx, app.services.is_some())?
+                {
+                    attrs["metricsOwner"] = json!(owner);
+                }
+                attrs["autoPublicIp"] = json!(public);
+                super::addresses::bind_instance(&tx, ctx, &interface)?;
+                attrs["secondaryForwards"] =
+                    json!(super::addresses::secondary_forwards(&tx, ctx, &interface)?);
+                attrs["dnsResolver"] = json!(true);
+                let vpc = load(&tx, ctx, "vpc", text(&subnet, "vpcId"))?;
+                attrs["vpcDns"] = json!(
+                    std::net::Ipv4Addr::from(
+                        u32::from(cidr(text(&vpc, "cidrBlock"))?.network()) + 2
+                    )
+                    .to_string()
+                );
+                attrs["cpuCredits"] = match &credits {
+                    Some(credits) => json!(credits),
+                    None => match credits::family(instance_type) {
+                        Some(family) => json!(credits::default(&tx, ctx, family)?),
+                        None => Value::Null,
+                    },
+                };
+                if maximum > 1
+                    || input
+                        .as_object()
+                        .expect("instance input")
+                        .keys()
+                        .any(|key| {
+                            key.starts_with("BlockDeviceMapping.")
+                                && key.ends_with(".Ebs.SnapshotId")
+                        })
+                {
+                    attrs["asyncLaunch"] = json!(true);
+                }
+                instance["capacityReservationSpecification"] = capacity.clone();
+                if let Some((owner, _)) = &capacity_group {
+                    attrs["capacityGroupOwner"] = json!(owner);
+                }
+                super::reservations::acquire(&tx, ctx, &mut instance, capacity_group.as_ref())?;
+                save(&tx, ctx, "instance", &id, &instance)?;
+                save_attributes(&tx, ctx, &id, &attrs)?;
+                listeners.push(listener);
+                Ok((instance, attrs))
+            })();
+            match result {
+                Ok(member) => {
+                    tx.commit()?;
+                    admitted.push(member);
+                }
+                Err(error)
+                    if index >= minimum
+                        && matches!(
+                            error.code.as_str(),
+                            "ReservationCapacityExceeded"
+                                | "InsufficientInstanceCapacity"
+                                | "InsufficientFreeAddressesInSubnet"
+                        ) =>
+                {
+                    // Rolling back this savepoint releases only the failed member's
+                    // allocations. Earlier members meet the requested minimum.
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        instance["metadataOptions"] =
-            super::metadata::options(&Value::Null, input, "MetadataOptions.")?;
-        super::metadata::validate_tags(&instance)?;
-        super::metadata::attach(&tx, ctx, &mut instance, input, profile.as_ref())?;
-        if public || elastic.is_some() {
-            instance["ipAddress"] = json!(local_address);
-            aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "instance", &mut instance)?;
-        }
-        let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
-        if let Some((fleet,index,_)) = fleet {
-            attrs["fleetId"] = json!(fleet);
-            attrs["fleetIndex"] = json!(index);
-            attrs["fleetVolumeIds"] = json!(instance["blockDeviceMapping"].as_array().into_iter().flatten().map(|mapping| mapping["ebs"]["volumeId"].clone()).collect::<Vec<_>>());
-        }
-        if let Some(owner) = aws_mock::ec2_metrics::default_owner(&tx, app.services.is_some())? {
-            attrs["metricsOwner"] = json!(owner);
-        }
-        attrs["autoPublicIp"] = json!(public);
-        super::addresses::bind_instance(&tx, ctx, &interface)?;
-        attrs["secondaryForwards"] =
-            json!(super::addresses::secondary_forwards(&tx, ctx, &interface)?);
-        attrs["dnsResolver"] = json!(true);
-        let vpc = load(&tx, ctx, "vpc", text(&subnet, "vpcId"))?;
-        attrs["vpcDns"] = json!(
-            std::net::Ipv4Addr::from(u32::from(cidr(text(&vpc, "cidrBlock"))?.network()) + 2)
-                .to_string()
-        );
-        attrs["cpuCredits"] = match credits {
-            Some(credits) => json!(credits),
-            None => match credits::family(instance_type) {
-                Some(family) => json!(credits::default(&tx, ctx, family)?),
-                None => Value::Null,
-            },
-        };
-        if input
-            .as_object()
-            .expect("instance input")
-            .keys()
-            .any(|key| key.starts_with("BlockDeviceMapping.") && key.ends_with(".Ebs.SnapshotId"))
-        {
-            attrs["asyncLaunch"] = json!(true);
-        }
-        instance["capacityReservationSpecification"] = capacity;
-        if let Some((owner, _)) = &capacity_group { attrs["capacityGroupOwner"] = json!(owner); }
-        super::reservations::acquire(&tx, ctx, &mut instance, capacity_group.as_ref())?;
-        save(&tx, ctx, "instance", &id, &instance)?;
-        save_attributes(&tx, ctx, &id, &attrs)?;
-        tx.commit()?;
-        (instance, attrs)
+        super::reservations::refresh(&transaction, ctx)?;
+        transaction.commit()?;
+        admitted
     };
-    let instance = if attrs["asyncLaunch"] == true {
-        instance
-    } else {
-        complete_launch(app, ctx, instance, &attrs).await?
-    };
+    let mut instances = Vec::new();
+    for (instance, attrs) in admitted {
+        instances.push(if attrs["asyncLaunch"] == true {
+            instance
+        } else {
+            complete_launch(app, ctx, instance, &attrs).await?
+        });
+    }
     Ok(
-        json!({"reservationId":instance["reservationId"],"ownerId":ctx.account,"instancesSet":[instance]}),
+        json!({"reservationId":instances[0]["reservationId"],"ownerId":ctx.account,"instancesSet":instances}),
     )
 }
 

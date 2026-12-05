@@ -529,6 +529,7 @@ fn content(
     for (path, value) in [
         ("instance-id", &instance["instanceId"]),
         ("ami-id", &instance["imageId"]),
+        ("reservation-id", &instance["reservationId"]),
         ("instance-type", &instance["instanceType"]),
         ("local-ipv4", &instance["privateIpAddress"]),
         ("local-hostname", &instance["privateDnsName"]),
@@ -545,6 +546,10 @@ fn content(
             entries.insert(path.into(), value.into());
         }
     }
+    entries.insert(
+        "ami-launch-index".into(),
+        instance["amiLaunchIndex"].as_u64().unwrap_or(0).to_string(),
+    );
     for interface in instance["networkInterfaceSet"]
         .as_array()
         .into_iter()
