@@ -9,6 +9,10 @@ variable "service_endpoints" {
   type    = map(string)
   default = {}
 }
+variable "encrypt_queues" {
+  type    = bool
+  default = false
+}
 variable "environment" { default = "development" }
 variable "event_source" { default = "application" }
 variable "state" { default = "ENABLED" }
@@ -23,6 +27,7 @@ provider "aws" {
   endpoints {
     cloudwatchevents = lookup(var.service_endpoints, "events", var.endpoint)
     sqs              = lookup(var.service_endpoints, "sqs", var.endpoint)
+    kms              = lookup(var.service_endpoints, "kms", var.endpoint)
     sns              = lookup(var.service_endpoints, "sns", var.endpoint)
     sts              = lookup(var.service_endpoints, "sts", var.endpoint)
   }
@@ -48,8 +53,14 @@ resource "aws_cloudwatch_event_rule" "orders" {
   state          = var.state
   tags           = { Environment = var.environment }
 }
-resource "aws_sqs_queue" "orders" { name = "event-orders" }
-resource "aws_sqs_queue" "dead" { name = "event-dead-letters" }
+resource "aws_sqs_queue" "orders" {
+  name              = "event-orders"
+  kms_master_key_id = var.encrypt_queues ? aws_kms_key.queues[0].arn : null
+}
+resource "aws_sqs_queue" "dead" {
+  name              = "event-dead-letters"
+  kms_master_key_id = var.encrypt_queues ? aws_kms_key.queues[0].arn : null
+}
 resource "aws_sqs_queue_policy" "orders" {
   queue_url = aws_sqs_queue.orders.url
   policy = jsonencode({ Version = "2012-10-17", Statement = [{
@@ -103,7 +114,10 @@ resource "aws_cloudwatch_event_rule" "forwarded" {
   event_bus_name = aws_cloudwatch_event_bus.forwarded.name
   event_pattern  = jsonencode({ source = [var.event_source] })
 }
-resource "aws_sqs_queue" "forwarded" { name = "event-forwarded" }
+resource "aws_sqs_queue" "forwarded" {
+  name              = "event-forwarded"
+  kms_master_key_id = var.encrypt_queues ? aws_kms_key.queues[0].arn : null
+}
 resource "aws_cloudwatch_event_target" "forward" {
   target_id      = "forward"
   rule           = aws_cloudwatch_event_rule.orders.name
@@ -118,3 +132,10 @@ resource "aws_cloudwatch_event_target" "forwarded" {
   input_path     = "$.detail"
 }
 output "forwarded_queue_url" { value = aws_sqs_queue.forwarded.url }
+
+resource "aws_kms_key" "queues" {
+  count       = var.encrypt_queues ? 1 : 0
+  description = "EventBridge queues for ${var.environment}"
+}
+output "queue_key_arn" { value = var.encrypt_queues ? aws_kms_key.queues[0].arn : null }
+output "dead_queue_url" { value = aws_sqs_queue.dead.url }
