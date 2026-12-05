@@ -137,6 +137,7 @@ async fn serve(
         .build()?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     let mut endpoints = BTreeMap::new();
+    let mut authority = Vec::new();
     for (index, service) in args.services.iter().enumerate() {
         let path = args.data_dir.join(&service.name).join("endpoint.json");
         loop {
@@ -182,6 +183,12 @@ async fn serve(
                                     .keys()
                                     .all(|name| health["services"][name] == "running"))
                         {
+                            if tls && service.mocks.is_none() {
+                                let certificate = client.get(format!("{local}/_aws/ca.pem")).send().await?
+                                    .error_for_status()?.bytes().await?;
+                                authority.extend_from_slice(&certificate);
+                                authority.push(b'\n');
+                            }
                             for (name, endpoint) in services {
                                 if endpoints
                                     .insert(
@@ -211,6 +218,16 @@ async fn serve(
     publication.write(&json!({"pid": std::process::id(), "services": endpoints}))?;
     tracing::info!(path = %args.data_dir.join("endpoints.json").display(), "Local AWS and mocks ready");
     let mut substitutions = endpoints;
+    if tls {
+        let ca = args.data_dir.canonicalize()?.join("ca.pem");
+        std::fs::write(&ca, authority)?;
+        for (name, endpoint) in &mut substitutions {
+            if name != "http" {
+                *endpoint = endpoint.replacen("http://", "https://", 1);
+            }
+        }
+        substitutions.insert("ca".into(), ca.to_string_lossy().into_owned());
+    }
     substitutions.insert(
         "data".into(),
         args.data_dir.canonicalize()?.to_string_lossy().into_owned(),

@@ -65,9 +65,9 @@ def test_combined_aws_mocks_and_ordered_setup(launch, tmp_path, tls):
     wait_for(lambda: (tmp_path / 'started').exists(), process, tmp_path)
     endpoints = json.loads((tmp_path / 'state/endpoints.json').read_text())['services']
     assert endpoints['s3'].startswith('http://')
+    assert (tmp_path / 'state/first').read_text() == (endpoints['s3'].replace('http:', 'https:') if tls else endpoints['s3'])
     if tls:
-        ca = tmp_path / 'ca.pem'
-        ca.write_bytes(requests.get(endpoints['s3'] + '/_aws/ca.pem', timeout=2).content)
+        ca = tmp_path / 'state/ca.pem'
         assert requests.get(endpoints['s3'].replace('http:', 'https:') + '/health', verify=str(ca), timeout=2).status_code == 200
     assert requests.post(endpoints['http'] + '/billing', timeout=2).json() == {'ok': True}
     process.terminate()
