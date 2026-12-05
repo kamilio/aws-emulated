@@ -1579,7 +1579,7 @@ fn save_task(db: &Connection, task: &Value) -> Result<(), Error> {
     )?;
     Ok(())
 }
-pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Error> {
+pub(super) fn validate_launch(input: &Value, definition: &Value) -> Result<(), Error> {
     let launch = capacity::launch(input);
     if input
         .get("launchType")
@@ -1638,6 +1638,12 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
             return Err(Error::unsupported("ECS task roles require network access"));
         }
     }
+    Ok(())
+}
+
+pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Error> {
+    validate_launch(input, definition)?;
+    let launch = capacity::launch(input);
     for field in [
         "pidMode",
         "ipcMode",

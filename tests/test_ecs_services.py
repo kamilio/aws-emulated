@@ -161,3 +161,20 @@ def test_new_deployment_timestamps_remain_after_request_start_at_sdk_precision(e
             assert sdk_milliseconds * 1_000_000 > before, (before, created)
     finally:
         connection.close()
+
+
+def test_zero_capacity_retains_definition_but_scale_up_checks_runtime(emulator):
+    _, endpoint, _ = start(emulator)
+    api = client(endpoint)
+    api.create_cluster(clusterName='app')
+    definition(api, cpu='512', memory='1024', containerDefinitions=[
+        {'name': 'setup', 'image': 'local/setup:latest', 'essential': False, 'memory': 64},
+        {'name': 'runtime', 'image': 'local/runtime:latest', 'memory': 64},
+    ])
+    created = service(api)
+    assert created['desiredCount'] == 0
+    assert settled(api)['runningCount'] == 0
+    with pytest.raises(ClientError, match='Shared task resource limits'):
+        api.update_service(cluster='app', service='web', desiredCount=1)
+    assert describe(api)['desiredCount'] == 0
+    assert api.list_tasks(cluster='app')['taskArns'] == []

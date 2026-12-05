@@ -355,7 +355,13 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
     ) {
         return Err(invalid("Invalid propagateTags"));
     }
-    runtime::validate_run(&request(doc), definition)
+    if doc["desiredCount"] == 0 {
+        // Retain task definitions without requiring runtime support until a
+        // service is actually scaled up. Launch/network validation still applies.
+        runtime::validate_launch(&request(doc), definition)
+    } else {
+        runtime::validate_run(&request(doc), definition)
+    }
 }
 fn request(doc: &Value) -> Value {
     let mut input = json!({"cluster":doc["clusterArn"],"taskDefinition":doc["taskDefinition"],"group":format!("service:{}",doc["serviceName"].as_str().unwrap_or_default())});
