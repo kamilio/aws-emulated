@@ -65,7 +65,7 @@ fn object_key(
         return Ok(None);
     }
     let prefix: Vec<u8> = db.query_row(
-        "SELECT substr(body,1,6152) FROM s3_objects WHERE bucket=?1 AND key=?2 AND version=?3",
+        "SELECT COALESCE(substr(body,1,6152),X'') FROM s3_objects WHERE bucket=?1 AND key=?2 AND version=?3",
         params![bucket, key, object.version],
         |r| r.get(0),
     )?;
@@ -185,7 +185,7 @@ pub(in crate::s3) async fn prepare(
                     .and_then(|v| v.parse::<i32>().ok())
                     .filter(|v| (1..=10000).contains(v))
                     .ok_or_else(|| invalid("Invalid part number"))?;
-                let row: Option<(Vec<u8>,i64)> = db.query_row("SELECT substr(body,1,6152),COALESCE(size,length(body)) FROM s3_upload_parts WHERE upload_id=?1 AND number=?2", params![id,number], |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                let row: Option<(Vec<u8>,i64)> = db.query_row("SELECT COALESCE(substr(body,1,6152),X''),COALESCE(size,length(body)) FROM s3_upload_parts WHERE upload_id=?1 AND number=?2", params![id,number], |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
                 let (prefix, size) = row.ok_or_else(|| {
                     s3_error(
                         StatusCode::BAD_REQUEST,

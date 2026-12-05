@@ -279,3 +279,28 @@ def test_imported_material_expiry_reimport_and_preserved_s3_objects(emulator):
         s3.get_object(Bucket='imported-material', Key='data')
     import_material(kms, key, material)
     assert s3.get_object(Bucket='imported-material', Key='data')['Body'].read() == b'preserved object'
+
+
+@pytest.mark.parametrize('discovered', [False, True])
+def test_empty_objects_and_multipart_with_encryption_discovery(emulator, tmp_path, discovered):
+    endpoints = tmp_path / 'endpoints.json'
+    endpoints.write_text(json.dumps({'pid': os.getpid(), 'services': {}}))
+    process, endpoint, _ = emulator(*(['--service-endpoints', str(endpoints)] if discovered else []))
+    s3 = boto3.client('s3', endpoint_url=endpoint, aws_access_key_id='test', aws_secret_access_key='test',
+                     region_name='us-east-1', config=Config(retries={'max_attempts': 0}))
+    bucket = 'empty-objects'
+    s3.create_bucket(Bucket=bucket)
+    s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={'Status': 'Enabled'})
+    first = s3.put_object(Bucket=bucket, Key='empty', Body=b'', ServerSideEncryption='AES256')
+    assert s3.get_object(Bucket=bucket, Key='empty')['Body'].read() == b''
+    s3.copy_object(Bucket=bucket, Key='copy', CopySource={'Bucket': bucket, 'Key': 'empty'})
+    upload = s3.create_multipart_upload(Bucket=bucket, Key='multipart')['UploadId']
+    part = s3.upload_part(Bucket=bucket, Key='multipart', UploadId=upload, PartNumber=1, Body=b'')
+    s3.complete_multipart_upload(Bucket=bucket, Key='multipart', UploadId=upload,
+        MultipartUpload={'Parts': [{'PartNumber': 1, 'ETag': part['ETag']}]})
+    process.terminate(); process.wait(timeout=15); emulator()
+    for key in ['empty', 'copy', 'multipart']:
+        response = s3.get_object(Bucket=bucket, Key=key)
+        assert response['ContentLength'] == 0
+        assert response['Body'].read() == b''
+    assert s3.get_object(Bucket=bucket, Key='empty', VersionId=first['VersionId'])['Body'].read() == b''
