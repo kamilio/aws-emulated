@@ -446,8 +446,6 @@ async fn native_batch_concurrent_tokens_ignore_signing_fields_and_preserve_accou
 #[ignore = "Requires independent EC2/Resource Groups binaries, AWS CLI and QEMU"]
 async fn native_batch_uses_independent_capacity_pool_and_replays_during_outage() {
     let mut ec2 = Server::new();
-    ec2.stop();
-    ec2.start(true);
     let mut groups = Server::for_service(
         "resource-groups",
         std::env::var_os("AWS_MOCK_RESOURCEGROUPS_BINARY")
@@ -470,7 +468,20 @@ async fn native_batch_uses_independent_capacity_pool_and_replays_during_outage()
         capacities.push(id);
     }
     let unrelated = reservation(&ec2, 4);
+    let subnet = ec2.api(
+        "describe-subnets",
+        json!({"Filters":[{"Name":"availability-zone","Values":["us-east-1a"]}]}),
+    )["Subnets"][0]
+        .clone();
+    let sg = ec2.api(
+        "create-security-group",
+        json!({"GroupName":"batch-pool-http","Description":"HTTP guests","VpcId":subnet["VpcId"]}),
+    )["GroupId"]
+        .clone();
+    ec2.api("authorize-security-group-ingress",json!({"GroupId":sg,"IpPermissions":[{"IpProtocol":"tcp","FromPort":8080,"ToPort":8080,"IpRanges":[{"CidrIp":"127.0.0.0/8"}]}]}));
     let mut input = request("batch-pool", 3, 4);
+    input["UserData"] = json!(user_data());
+    input["NetworkInterfaces"] = json!([{"DeviceIndex":0,"SubnetId":subnet["SubnetId"],"Groups":[sg],"AssociatePublicIpAddress":true}]);
     input["CapacityReservationSpecification"] = json!({"CapacityReservationPreference":"capacity-reservations-only","CapacityReservationTarget":{"CapacityReservationResourceGroupArn":group}});
     ec2.error(
         "run-instances",
@@ -499,16 +510,27 @@ async fn native_batch_uses_independent_capacity_pool_and_replays_during_outage()
         ids(&ec2.api("run-instances", input.clone())),
         ids(&accepted)
     );
-    wait_terminated(&ec2, &ids(&accepted));
+    let mut contents = Vec::new();
+    for id in ids(&accepted) {
+        contents.push(application(&ec2, &ec2.instance(&id)).await);
+    }
     ec2.stop();
     ec2.start(false);
     assert_eq!(ids(&ec2.api("run-instances", input)), ids(&accepted));
+    for (id, content) in ids(&accepted).iter().zip(contents) {
+        assert_eq!(application(&ec2, &ec2.instance(id)).await, content);
+    }
+    ec2.api(
+        "terminate-instances",
+        json!({"InstanceIds":ids(&accepted),"Force":true}),
+    );
     for id in &capacities {
         assert_eq!(ec2.capacity(id)["AvailableInstanceCount"], 1);
     }
     assert_eq!(ec2.capacity(&unrelated)["AvailableInstanceCount"], 4);
     groups.start(false);
     groups.api("delete-group", json!({"Group":group}));
+    ec2.api("delete-security-group", json!({"GroupId":sg}));
 }
 
 async fn terraform_batch(version: &str) {
