@@ -57,7 +57,7 @@ def test_insights_nested_filters_sort_dedup_cli_and_record(emulator,name):
     events=put(api,name,entries,base)
     put(api,name+'-other',[{'level':'INFO','params':{'job_id':'JOB-1'},'text':'remote'}],base+100)
     put(api,name+'-unselected',[entries[0]],base+200)
-    query="fields @timestamp, @message, params.job_id, text | filter params.job_id = 'JOB-1' | filter level != 'TRACE' | sort @timestamp desc | dedup text"
+    query="fields @timestamp, @message, params.job_id, text | filter params.job_id = 'JOB-1' | filter level != 'TRACE' | filter ispresent(text) | filter level like /INFO|DEBUG/ | sort @timestamp desc | dedup text"
     identifier=start(api,None,query,logGroupNames=[name,name+'-other',name])
     response=wait(api,identifier);result=rows(response)
     assert [v['text'] for v in result]==['remote','delta','alpha']
@@ -134,9 +134,9 @@ def test_insights_dedup_top_limit_ties_and_tuple_boundaries(emulator,name):
 def test_insights_invalid_syntax_is_failed_not_partial_success(emulator,name):
     _,endpoint,_=emulator();api=client(endpoint);setup(api,name);put(api,name,[{'level':'INFO','n':1}])
     predicates=["level >= 'INFO'","level <= 'INFO'","level =~ /INFO/","level > 'INFO'",
-        "level like /INFO/","level not like /INFO/","level in ['INFO']","level='INFO' || level='ERROR'",
+        "level in ['INFO']","level='INFO' || level='ERROR'",
         "(level='INFO' || level='ERROR')","level='INFO' or","level='INFO' and level='ERROR'",
-        "not level='INFO'","level='INFO' or level like /E/","level!=INFO=oops","`level`='INFO'",
+        "not level='INFO'","level!=INFO=oops","`level`='INFO'",
         "1+1=2 or level='INFO'","level.='INFO'","level='INFO' x","(level='INFO'","level='INFO",
         "level=INFO","level=1+1","n=1or n=2","level='INFO\\' or level='ERROR'","()"]
     queries=['','  ','fields @message |','fields @message || sort @timestamp',

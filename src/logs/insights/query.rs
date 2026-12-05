@@ -1,5 +1,6 @@
 use super::*;
 use bigdecimal::BigDecimal;
+use regex::Regex;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap},
@@ -15,9 +16,50 @@ pub(super) struct Query {
 }
 struct Comparison {
     field: String,
-    negate: bool,
-    literal: String,
-    number: Option<BigDecimal>,
+    predicate: Predicate,
+}
+enum Predicate {
+    Equal {
+        negate: bool,
+        literal: String,
+        number: Option<BigDecimal>,
+    },
+    Present,
+    Like {
+        negate: bool,
+        literal: String,
+        regex: Option<Regex>,
+    },
+}
+impl Comparison {
+    fn matches(&self, value: Option<String>) -> bool {
+        match &self.predicate {
+            Predicate::Present => value.is_some(),
+            Predicate::Equal {
+                negate,
+                literal,
+                number,
+            } => {
+                let equal = value.is_some_and(|value| match number {
+                    Some(number) => {
+                        BigDecimal::from_str(&value).is_ok_and(|actual| actual == *number)
+                    }
+                    None => value == *literal,
+                });
+                *negate != equal
+            }
+            Predicate::Like {
+                negate,
+                literal,
+                regex,
+            } => value.is_some_and(|value| {
+                *negate
+                    != regex
+                        .as_ref()
+                        .map_or_else(|| value.contains(literal), |regex| regex.is_match(&value))
+            }),
+        }
+    }
 }
 
 impl Query {
@@ -29,23 +71,21 @@ impl Query {
             dedup: Vec::new(),
             limit,
         };
-        let mut quote = None;
-        let mut start = 0;
         let mut stages = Vec::new();
-        for (index, ch) in source.char_indices() {
-            if quote == Some(ch) {
-                quote = None;
-            } else if quote.is_none() {
-                if matches!(ch, '\'' | '"') {
-                    quote = Some(ch);
-                } else if ch == '|' {
-                    stages.push(&source[start..index]);
-                    start = index + 1;
+        let mut start = 0;
+        let mut position = 0;
+        while position < source.len() {
+            let ch = source.as_bytes()[position];
+            if matches!(ch, b'\'' | b'"' | b'/') {
+                let (_, tail) = delimited(&source[position..])?;
+                position = source.len() - tail.len();
+            } else {
+                if ch == b'|' {
+                    stages.push(&source[start..position]);
+                    start = position + 1;
                 }
+                position += 1;
             }
-        }
-        if quote.is_some() {
-            return Err("Unclosed quoted value".into());
         }
         stages.push(&source[start..]);
         for stage in stages {
@@ -100,16 +140,8 @@ impl Query {
     pub(super) fn consider(&self, row: Row, results: &mut Results) {
         let parsed = serde_json::from_str::<Value>(&row.message).unwrap_or(Value::Null);
         if !self.filters.iter().all(|any| {
-            any.iter().any(|filter| {
-                let value = row.resolve(&parsed, &filter.field);
-                let equal = value.is_some_and(|value| match &filter.number {
-                    Some(number) => {
-                        BigDecimal::from_str(&value).is_ok_and(|actual| actual == *number)
-                    }
-                    None => value == filter.literal,
-                });
-                filter.negate != equal
-            })
+            any.iter()
+                .any(|filter| filter.matches(row.resolve(&parsed, &filter.field)))
         }) {
             return;
         }
@@ -230,6 +262,31 @@ fn fields(arguments: &str) -> Result<Vec<String>, String> {
     Ok(fields.into_iter().map(str::to_owned).collect())
 }
 
+// String literals retain the existing no-escape grammar; regex slashes honor backslash parity.
+fn delimited(source: &str) -> Result<(&str, &str), String> {
+    let delimiter = source.as_bytes()[0];
+    let mut escaped = false;
+    for (index, byte) in source.bytes().enumerate().skip(1) {
+        if byte == delimiter && (delimiter != b'/' || !escaped) {
+            return Ok((&source[1..index], &source[index + 1..]));
+        }
+        escaped = byte == b'\\' && !escaped;
+    }
+    Err("Unclosed filter literal".into())
+}
+fn keyword(rest: &mut &str, word: &str) -> bool {
+    if rest
+        .get(..word.len())
+        .is_some_and(|v| v.eq_ignore_ascii_case(word))
+        && rest[word.len()..].starts_with(char::is_whitespace)
+    {
+        *rest = rest[word.len()..].trim_start();
+        true
+    } else {
+        false
+    }
+}
+
 // An iterative grammar avoids stack growth for deeply parenthesized OR expressions.
 fn disjunction(source: &str) -> Result<Vec<Comparison>, String> {
     let mut rest = source.trim();
@@ -252,6 +309,48 @@ fn disjunction(source: &str) -> Result<Vec<Comparison>, String> {
                 return Err("Unsupported filter field".into());
             }
             rest = rest[end..].trim_start();
+            if field.eq_ignore_ascii_case("ispresent") && rest.starts_with('(') {
+                let end = rest.find(')').ok_or("Unclosed ispresent expression")?;
+                let argument = rest[1..end].trim();
+                if !valid_field(argument) {
+                    return Err("Unsupported ispresent field".into());
+                }
+                comparisons.push(Comparison {
+                    field: argument.into(),
+                    predicate: Predicate::Present,
+                });
+                rest = &rest[end + 1..];
+                expecting_term = false;
+                continue;
+            }
+            let mut like = rest;
+            let not = keyword(&mut like, "not");
+            if keyword(&mut like, "like") {
+                let delimiter = like.chars().next().ok_or("Missing LIKE pattern")?;
+                if !matches!(delimiter, '/' | '\'' | '"') {
+                    return Err("Unsupported LIKE pattern".into());
+                }
+                let (literal, tail) = delimited(like)?;
+                let regex = if delimiter == '/' {
+                    Some(Regex::new(literal).map_err(|_| "Invalid regular expression")?)
+                } else {
+                    if literal.contains('\\') {
+                        return Err("Escaped filter literals are unsupported".into());
+                    }
+                    None
+                };
+                comparisons.push(Comparison {
+                    field: field.into(),
+                    predicate: Predicate::Like {
+                        negate: not,
+                        literal: literal.into(),
+                        regex,
+                    },
+                });
+                rest = tail;
+                expecting_term = false;
+                continue;
+            }
             let negate = rest.starts_with("!=");
             let operator = if negate || rest.starts_with("==") {
                 2
@@ -300,9 +399,11 @@ fn disjunction(source: &str) -> Result<Vec<Comparison>, String> {
             };
             comparisons.push(Comparison {
                 field: field.into(),
-                negate,
-                literal,
-                number,
+                predicate: Predicate::Equal {
+                    negate,
+                    literal,
+                    number,
+                },
             });
             expecting_term = false;
         } else if let Some(tail) = rest.strip_prefix(')') {
@@ -412,3 +513,6 @@ impl Row {
         record
     }
 }
+
+#[cfg(test)]
+mod tests;
