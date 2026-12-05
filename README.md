@@ -98,6 +98,22 @@ The repository's lifecycle fixtures exercise real data, restart recovery, drift 
 
 **[Try the Terraform examples →](tests/terraform)** · **[Endpoint setup and compatibility →](docs/reference.md#terraform-verification)**
 
+## Mock external dependencies
+
+Serve HTTP, GraphQL, or SSE fixtures alongside the AWS emulator:
+
+```sh
+aws-mock mock --bind 127.0.0.1:0 --fixtures ./fixtures.json --endpoint-file ./data/mocks.json
+```
+
+The fixture file is an ordered JSON array. Each entry matches `method` and `path`, with optional `json` request-body subsets or a `body_contains` literal. `response` contains a `status`, optional `headers`, and either `json` or a UTF-8 `body` (including SSE events). For example:
+
+```json
+[{"method":"POST","path":"/graphql","body_contains":"query Example","response":{"status":200,"json":{"data":{"example":true}}}}]
+```
+
+Unmatched requests return 501; the listener never forwards to a real provider. It binds only to loopback and removes its endpoint announcement on shutdown. Keep application-specific fixtures in the consuming repository.
+
 ## Bring only what you need
 
 Service selection happens at compile time. An S3-only build starts no Kafka broker or VM managers. Switching service selections preserves other services' saved data.
