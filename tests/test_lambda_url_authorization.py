@@ -1,4 +1,5 @@
 import json
+import os
 
 import boto3
 import pytest
@@ -7,6 +8,7 @@ import requests
 from test_lambda_runtime import client, create
 from test_lambda_urls import SOURCE, public, runtime
 from test_lambda_url_signatures import signed, send
+from test_discovered_logs import services
 
 ACTIONS=['lambda:InvokeFunctionUrl','lambda:InvokeFunction']
 
@@ -293,4 +295,46 @@ def test_private_url_recreated_roles_do_not_inherit_old_sessions(emulator,name,r
     assert request(url,old).status_code == 403
     new=sts.assume_role(RoleArn=second['Arn'],RoleSessionName='new')['Credentials']
     assert request(url,new).status_code == 202
+    api.delete_function(FunctionName=name)
+
+
+@pytest.mark.parametrize('legacy_binding', [False, True])
+def test_colocated_session_first_request_without_discovery_keeps_remote_denies(emulator, services, tmp_path, name, runtime, legacy_binding):
+    binary = os.environ.get('AWS_MOCK_LAMBDA_STS_BINARY')
+    if not binary:
+        pytest.skip('Set AWS_MOCK_LAMBDA_STS_BINARY to cli,lambda,sts without IAM')
+    _, endpoint, _ = services('iam')
+    iam = service(endpoint, 'iam')
+    iam.create_role(RoleName='test', AssumeRolePolicyDocument=policy(actions='sts:AssumeRole', Principal={'Service':'lambda.amazonaws.com'}))
+    identity, key = user(iam, name)
+    iam.put_user_policy(UserName=name, PolicyName='deny', PolicyDocument=policy(effect='Deny'))
+    discovery = str(tmp_path / 'endpoints.json')
+    process, endpoint, database = emulator('--service-endpoints', discovery, executable=binary)
+    temporary = service(endpoint, 'sts', credentials=key).get_session_token()['Credentials']
+    api = client(endpoint)
+    create(api, name, SOURCE)
+    url = api.create_function_url_config(FunctionName=name, AuthType='AWS_IAM')['FunctionUrl']
+    grant(api, name, identity['Arn'])
+    if legacy_binding:
+        from test_scheduler import execute
+        execute(database, "INSERT INTO lambda_url_identities(account,partition,id,source) VALUES('000000000000','aws',?,'local')", [identity['UserId']])
+    # The first signed request arrives with a locally stored session, while IAM
+    # discovery is unavailable. Its resource grant cannot bypass remote denies.
+    process.kill(); process.wait(timeout=10)
+    process, _, _ = emulator('--docker', '/nonexistent/docker', executable=binary)
+    for query in [False, True]:
+        response = request(url, temporary, query=query)
+        assert response.status_code == 403, response.text
+    process.kill(); process.wait(timeout=10)
+    process, _, _ = emulator('--service-endpoints', discovery, executable=binary)
+    assert request(url, temporary).status_code == 403
+    iam.delete_user_policy(UserName=name, PolicyName='deny')
+    for query in [False, True]:
+        response = request(url, temporary, query=query)
+        assert response.status_code == 202, response.text
+    iam.put_user_policy(UserName=name, PolicyName='deny', PolicyDocument=policy(effect='Deny'))
+    assert request(url, temporary).status_code == 403
+    process.kill(); process.wait(timeout=10)
+    emulator(executable=binary)
+    assert request(url, temporary).status_code == 403
     api.delete_function(FunctionName=name)

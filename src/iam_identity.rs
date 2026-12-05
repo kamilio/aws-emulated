@@ -123,9 +123,19 @@ pub(crate) async fn policies_discovered(
         let db = store.lock()?;
         let saved:Option<String>=db.query_row("SELECT source FROM lambda_url_identities WHERE account=?1 AND partition=?2 AND id=?3",params![caller.account,caller.partition(),id],|r|r.get(0)).optional()?;
         match saved {
+            Some(owner) if owner == "local" && entity(&db, caller, id)?.is_none() => {
+                // Older releases could bind an independent identity locally while
+                // discovery was absent. A store with no IAM catalog never owned it.
+                // A missing identity in a retained local catalog must fail closed.
+                if table(&db, "iam_resources")? {
+                    return Err(denied());
+                }
+                db.execute("UPDATE lambda_url_identities SET source='iam' WHERE account=?1 AND partition=?2 AND id=?3", params![caller.account, caller.partition(), id])?;
+                "iam".to_owned()
+            }
             Some(owner) => owner,
             None => {
-                let owner = if entity(&db, caller, id)?.is_some() || services.is_none() {
+                let owner = if entity(&db, caller, id)?.is_some() {
                     "local"
                 } else {
                     "iam"
@@ -201,4 +211,59 @@ fn denied() -> Error {
     let mut error = Error::new("AccessDeniedException", "Forbidden");
     error.status = axum::http::StatusCode::FORBIDDEN;
     error
+}
+
+#[cfg(all(test, feature = "lambda", feature = "discovery", feature = "iam"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deleted_local_url_identity_cannot_skip_policies_or_switch_owners() {
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join(".work")
+            .join(format!("lambda-iam-owner-{}", uuid::Uuid::new_v4()));
+        let store = crate::Store::open(&directory.join("state.sqlite")).unwrap();
+        let admin = Context {
+            account: "000000000000".into(),
+            region: "us-east-1".into(),
+            endpoint: "http://localhost".into(),
+            identity: None,
+            access_key: "test".into(),
+        };
+        let user = crate::iam::handle(&store, &admin, "CreateUser", &json!({"UserName":"caller"}))
+            .unwrap()["User"]
+            .clone();
+        let mut caller = admin.clone();
+        caller.access_key = "ASIAsession".into();
+        caller.identity = Some(json!({"Arn":user["Arn"],"UserId":user["UserId"]}));
+        assert!(
+            policies_discovered(&store, &caller, &json!({"SessionType":"Session"}), None)
+                .await
+                .unwrap()
+                .is_null()
+        );
+        crate::iam::handle(&store, &admin, "DeleteUser", &json!({"UserName":"caller"})).unwrap();
+        assert_eq!(
+            policies_discovered(&store, &caller, &json!({"SessionType":"Session"}), None)
+                .await
+                .unwrap_err()
+                .code,
+            "AccessDeniedException"
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT source FROM lambda_url_identities WHERE id=?1",
+                    [user["UserId"].as_str().unwrap()],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "local"
+        );
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
