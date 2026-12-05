@@ -242,7 +242,7 @@ def test_compiled_targets_and_dead_letters_remain_authoritative_and_atomic(emula
         db.execute("CREATE TRIGGER reject_local_ack BEFORE DELETE ON eventbridge_deliveries BEGIN SELECT RAISE(ABORT,'atomic local acknowledgement'); END")
     eid = event(api)
     until(lambda: 'atomic local acknowledgement' in (database.parent/'server.log').read_text())
-    assert pending(database)[0][1] == 0
+    assert pending(database)[0][1] > 0
     assert not messages(sqs, local_url, wait=1)
     assert not messages(remote, remote_url, wait=1)
     with sqlite3.connect(database) as db:

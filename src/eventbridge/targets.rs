@@ -601,6 +601,17 @@ pub(super) fn due(db: &Connection, clock: f64) -> Result<Vec<Delivery>, Error> {
 }
 
 impl Delivery {
+    // Accepted events retain their original rule/target snapshots, even after deletion.
+    // Only pending delivery state determines whether an asynchronous result is current.
+    #[cfg(feature = "discovery")]
+    pub fn pending(&self, db: &Connection) -> Result<bool, Error> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM eventbridge_deliveries WHERE id=?1 AND attempts=?2 AND terminal_error IS ?3 AND available<=?4)",
+            params![self.id, self.attempts, self.terminal.as_ref().map(Value::to_string), now()],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn payload(&self, clock: f64) -> Result<String, Error> {
         if let Some(terminal) = &self.terminal {
             let mut error = Error::new(required(terminal, "Code")?, required(terminal, "Message")?);
@@ -636,7 +647,7 @@ impl Delivery {
 
     /// Persist retry or terminal intent before attempting a dead-letter handoff.
     pub fn failed(
-        &self,
+        &mut self,
         db: &Connection,
         error: &Error,
         clock: f64,
@@ -655,7 +666,7 @@ impl Delivery {
         let retryable = error.status.is_server_error()
             || matches!(
                 error.code.as_str(),
-                "ThrottlingException" | "TooManyRequestsException" | "ResourceInUseException"
+                "ThrottlingException" | "TooManyRequestsException" | "ResourceInUseException" | "RequestThrottled"
             );
         if self.terminal.is_some() || expired || !retryable || self.attempts >= limit {
             let condition = self
@@ -668,9 +679,11 @@ impl Delivery {
                     "MaximumRetryAttempts"
                 } else {
                     ""
-                });
-            db.execute("UPDATE eventbridge_deliveries SET terminal_error=?2 WHERE id=?1", params![self.id, json!({"Code":error.code,"Message":error.message,"Status":error.status.as_u16(),"Condition":condition}).to_string()])?;
-            Ok(Some(condition.into()))
+                }).to_owned();
+            let terminal = json!({"Code":error.code,"Message":error.message,"Status":error.status.as_u16(),"Condition":condition});
+            db.execute("UPDATE eventbridge_deliveries SET terminal_error=?2 WHERE id=?1", params![self.id, terminal.to_string()])?;
+            self.terminal = Some(terminal);
+            Ok(Some(condition))
         } else {
             db.execute("UPDATE eventbridge_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![self.id,self.attempts+1,clock+(1i64<<self.attempts.min(6)).min(60) as f64,error.to_string()])?;
             Ok(None)
@@ -699,7 +712,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
     let clock = now();
     super::schedule::tick(&tx, clock)?;
     let mut sent = 0;
-    for delivery in due(&tx, clock)? {
+    for mut delivery in due(&tx, clock)? {
         tx.execute_batch("SAVEPOINT eventbridge_delivery")?;
         let outcome = delivery.payload(clock).and_then(|payload| {
             send(

@@ -298,4 +298,4 @@ def test_eventbridge_only_fresh_database_has_only_eventbridge_tables(emulator):
     client(endpoint).create_event_bus(Name='standalone')
     with sqlite3.connect(state_file) as db:
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert tables=={'eventbridge_buses','eventbridge_rules','eventbridge_targets','eventbridge_deliveries','eventbridge_schedules','sqlite_sequence'}
+    assert tables=={'eventbridge_buses','eventbridge_rules','eventbridge_targets','eventbridge_deliveries','eventbridge_schedules','eventbridge_v2_rules','discovered_credentials','sqlite_sequence'}

@@ -3,10 +3,10 @@ use super::*;
 use crate::discovery::Discovery;
 use targets::Delivery;
 
-fn local(service: &str) -> bool {
+fn local(service: &str, local_queues: bool) -> bool {
     match service {
         "events" => true,
-        "sqs" => cfg!(feature = "sqs"),
+        "sqs" => local_queues,
         "sns" => cfg!(feature = "sns"),
         "lambda" => cfg!(feature = "lambda"),
         "kinesis" => cfg!(feature = "kinesis"),
@@ -88,17 +88,22 @@ pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
         tx.commit()?;
         rows
     };
+    // Removing the SQS module must not redirect retained queues to another owner.
+    let local_queues: bool = store.lock()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='queues')",
+        [], |r| r.get(0),
+    )?;
     let mut sent = 0;
-    for delivery in rows {
+    for mut delivery in rows {
         let clock = now();
         let outcome = match delivery.payload(clock) {
             Err(error) => Err(error),
             Ok(payload) => {
                 let kind=targets::service(&delivery.ctx,required(&delivery.target,"Arn")?)?;
-                if if kind=="eventsv2" {delivery.target["_V2"]["Owner"]=="local"} else {local(kind)} {
+                if if kind=="eventsv2" {delivery.target["_V2"]["Owner"]=="local"} else {local(kind, local_queues)} {
                     match send_local(store, services, &delivery, &payload).await {
-                        Ok(()) => {
-                            sent += 1;
+                        Ok(count) => {
+                            sent += count;
                             continue;
                         }
                         Err(error) => Err(error),
@@ -112,13 +117,20 @@ pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
         };
         let error = match outcome {
             Ok(()) => {
-                delivery.acknowledge(&*store.lock()?)?;
-                sent += 1;
+                let db = store.lock()?;
+                if delivery.pending(&db)? {
+                    delivery.acknowledge(&db)?;
+                    sent += 1;
+                }
                 continue;
             }
             Err(error) => error,
         };
-        let condition = delivery.failed(&*store.lock()?, &error, now())?;
+        let condition = {
+            let db = store.lock()?;
+            if !delivery.pending(&db)? { continue; }
+            delivery.failed(&db, &error, now())?
+        };
         let Some(condition) = condition else {
             continue;
         };
@@ -135,29 +147,27 @@ pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
             delivery.attempts,
             &condition,
         )?;
-        #[cfg(feature = "sqs")]
-        {
-            let mut db = store.lock()?;
-            let tx = db.transaction()?;
-            match crate::sqs::send_to_arn(&tx, arn, &input) {
+        if local_queues {
+            match send_queue(store, services, &delivery, arn, &input).await {
+                Ok(count) => sent += count,
+                Err(error) => {
+                    let db = store.lock()?;
+                    if delivery.pending(&db)? {
+                        delivery.defer_dead_letter(&db, &error, now())?;
+                    }
+                }
+            }
+        } else {
+            let outcome = services.send_queue(arn, &input).await;
+            let db = store.lock()?;
+            if !delivery.pending(&db)? { continue; }
+            match outcome {
                 Ok(_) => {
-                    delivery.acknowledge(&tx)?;
-                    tx.commit()?;
+                    delivery.acknowledge(&db)?;
                     sent += 1;
                 }
-                Err(error) => {
-                    tx.rollback()?;
-                    delivery.defer_dead_letter(&db, &error, now())?;
-                }
+                Err(error) => delivery.defer_dead_letter(&db, &error, now())?,
             }
-        }
-        #[cfg(not(feature = "sqs"))]
-        match services.send_queue(arn, &input).await {
-            Ok(_) => {
-                delivery.acknowledge(&*store.lock()?)?;
-                sent += 1;
-            }
-            Err(error) => delivery.defer_dead_letter(&*store.lock()?, &error, now())?,
         }
     }
     Ok(sent)
@@ -168,7 +178,15 @@ async fn send_local(
     services: &Discovery,
     delivery: &Delivery,
     payload: &str,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
+    let arn = required(&delivery.target, "Arn")?;
+    if targets::service(&delivery.ctx, arn)? == "sqs" {
+        let mut input = json!({"MessageBody":payload});
+        if let Some(group) = delivery.target["SqsParameters"].get("MessageGroupId") {
+            input["MessageGroupId"] = group.clone();
+        }
+        return send_queue(store, services, delivery, arn, &input).await;
+    }
     #[cfg(feature = "kinesis")]
     let prepared = if targets::service(&delivery.ctx, required(&delivery.target, "Arn")?)?
         == "kinesis"
@@ -181,12 +199,13 @@ async fn send_local(
     let _ = services;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    if !delivery.pending(&tx)? { return Ok(0); }
     #[cfg(feature = "kinesis")]
     if let Some(prepared) = prepared {
         prepared.commit(&tx, &delivery.ctx)?;
         delivery.acknowledge(&tx)?;
         tx.commit()?;
-        return Ok(());
+        return Ok(1);
     }
     targets::send(
         &tx,
@@ -198,5 +217,30 @@ async fn send_local(
     )?;
     delivery.acknowledge(&tx)?;
     tx.commit()?;
-    Ok(())
+    Ok(1)
+}
+
+async fn send_queue(
+    store: &Store,
+    services: &Discovery,
+    delivery: &Delivery,
+    arn: &str,
+    input: &Value,
+) -> Result<usize, Error> {
+    #[cfg(feature = "sqs")]
+    {
+        let prepared = crate::sqs::prepare_delivery(store, arn, input, services).await?;
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        if !delivery.pending(&tx)? { return Ok(0); }
+        prepared.send(&tx, arn, input)?;
+        delivery.acknowledge(&tx)?;
+        tx.commit()?;
+        Ok(1)
+    }
+    #[cfg(not(feature = "sqs"))]
+    {
+        let _ = (store, services, delivery, arn, input);
+        Err(Error::new("ServiceDisabled", "The retained local SQS catalog requires the SQS module"))
+    }
 }

@@ -59,12 +59,12 @@ async fn prepare_send(
 
 // A service producer prepares remote encryption outside its transaction, then
 // rechecks queue ownership/configuration while committing its own acknowledgement.
-#[cfg(feature = "sns")]
+#[cfg(any(feature = "sns", feature = "eventbridge"))]
 pub(crate) struct PreparedDelivery {
     queue: Queue,
     encrypted: Option<encryption::PreparedSend>,
 }
-#[cfg(feature = "sns")]
+#[cfg(any(feature = "sns", feature = "eventbridge"))]
 pub(crate) async fn prepare_delivery(
     store: &Store,
     arn: &str,
@@ -75,7 +75,7 @@ pub(crate) async fn prepare_delivery(
     let encrypted = prepare_send(store, &ctx, &queue, input, Some(services)).await?;
     Ok(PreparedDelivery { queue, encrypted })
 }
-#[cfg(feature = "sns")]
+#[cfg(any(feature = "sns", feature = "eventbridge"))]
 impl PreparedDelivery {
     pub(crate) fn send(&self, db: &Connection, arn: &str, input: &Value) -> Result<Value, Error> {
         let (ctx, current) = queue_from_arn(db, arn)?;
