@@ -80,7 +80,8 @@ pub(super) async fn resolve(
                         [&ctx.access_key],
                         |r| r.get::<_, bool>(0),
                     )?;
-                let source = if local || own_key || services.is_none() {
+                // A local STS session does not make this process the IAM owner.
+                let source = if local || (own_key && ctx.access_key.starts_with("AKIA")) {
                     "local"
                 } else {
                     "iam"
