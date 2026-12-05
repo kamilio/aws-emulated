@@ -1,0 +1,413 @@
+use super::*;
+use aws_mock::Store;
+use std::{path::PathBuf, sync::Arc};
+
+struct Fixture {
+    path: PathBuf,
+    store: Arc<Store>,
+    ctx: Context,
+}
+impl Fixture {
+    fn new() -> Self {
+        let path = std::env::current_dir()
+            .unwrap()
+            .join(".work")
+            .join(format!("capacity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        let store = Arc::new(Store::open(&path.join("state.sqlite")).unwrap());
+        Self {
+            path,
+            store,
+            ctx: Context {
+                account: "111111111111".into(),
+                region: "us-east-1".into(),
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            },
+        }
+    }
+    fn call(&self, action: &str, input: Value) -> Result<Value, Error> {
+        let mut db = self.store.lock()?;
+        let tx = db.transaction()?;
+        let result = control(&tx, &self.ctx, action, &input)?;
+        tx.commit()?;
+        Ok(result)
+    }
+    fn create(&self, matching: &str, count: &str) -> Value {
+        self.call("CreateCapacityReservation", request(matching, count))
+            .unwrap()["capacityReservation"]
+            .clone()
+    }
+    fn get(&self, id: &Value) -> Value {
+        self.call(
+            "DescribeCapacityReservations",
+            json!({"CapacityReservationId.1":id}),
+        )
+        .unwrap()["capacityReservationSet"][0]
+            .clone()
+    }
+    fn admit(&self, mut instance: Value) -> Result<Value, Error> {
+        let mut db = self.store.lock()?;
+        let tx = db.transaction()?;
+        acquire(&tx, &self.ctx, &mut instance)?;
+        save(
+            &tx,
+            &self.ctx,
+            "instance",
+            text(&instance, "instanceId"),
+            &instance,
+        )?;
+        tx.commit()?;
+        Ok(instance)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+fn request(matching: &str, count: &str) -> Value {
+    json!({"InstanceType":"t3.micro","InstancePlatform":"Linux/UNIX","AvailabilityZone":"us-east-1a","InstanceCount":count,"InstanceMatchCriteria":matching})
+}
+fn instance(id: &str, target: Option<&Value>, preference: &str) -> Value {
+    let mut v = json!({"instanceId":id,"instanceType":"t3.micro","instanceState":{"code":0,"name":"pending"},"placement":{"availabilityZone":"us-east-1a","tenancy":"default"},"capacityReservationSpecification":{"capacityReservationPreference":preference}});
+    if let Some(target) = target {
+        v["capacityReservationSpecification"]["capacityReservationTarget"] =
+            json!({"capacityReservationId":target});
+    }
+    v
+}
+
+#[test]
+fn lifecycle_tokens_tags_pagination_scope_and_restart() {
+    let f = Fixture::new();
+    let mut req = request("targeted", "2");
+    req["ClientToken"] = json!("token");
+    req["TagSpecification.1.ResourceType"] = json!(KIND);
+    req["TagSpecification.1.Tag.1.Key"] = json!("Name");
+    req["TagSpecification.1.Tag.1.Value"] = json!("original");
+    let r =
+        f.call("CreateCapacityReservation", req.clone()).unwrap()["capacityReservation"].clone();
+    let id = &r["capacityReservationId"];
+    let plural = Value::Object(
+        req.as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.replace("TagSpecification.", "TagSpecifications."),
+                    v.clone(),
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(
+        f.call("CreateCapacityReservation", plural).unwrap()["capacityReservation"]["capacityReservationId"],
+        *id
+    );
+    assert_eq!(r["availabilityZoneId"], "use1-az1");
+    assert_eq!(
+        r["capacityReservationArn"],
+        format!(
+            "arn:aws:ec2:us-east-1:111111111111:capacity-reservation/{}",
+            id.as_str().unwrap()
+        )
+    );
+    {
+        let mut db = f.store.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        aws_mock::ec2_catalog::change_tags(
+            &tx,
+            &f.ctx,
+            "CreateTags",
+            &json!({"ResourceId.1":id,"Tag.1.Key":"Name","Tag.1.Value":"updated"}),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(
+        f.call("CreateCapacityReservation", req.clone()).unwrap()["capacityReservation"]["tagSet"]
+            [0]["value"],
+        "updated"
+    );
+    let mut changed = req.clone();
+    changed["InstanceCount"] = json!("3");
+    assert_eq!(
+        f.call("CreateCapacityReservation", changed)
+            .unwrap_err()
+            .code,
+        "IdempotentParameterMismatch"
+    );
+    f.create("open", "1");
+    let page = f
+        .call("DescribeCapacityReservations", json!({"MaxResults":"1"}))
+        .unwrap();
+    assert_eq!(page["capacityReservationSet"].as_array().unwrap().len(), 1);
+    let next = json!({"NextToken":page["nextToken"],"MaxResults":"1"});
+    assert_eq!(
+        f.call("DescribeCapacityReservations", next.clone())
+            .unwrap()["capacityReservationSet"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut db = f.store.lock().unwrap();
+    let tx = db.transaction().unwrap();
+    let mut other = f.ctx.clone();
+    other.account = "222222222222".into();
+    assert_eq!(
+        control(&tx, &other, "DescribeCapacityReservations", &next)
+            .unwrap_err()
+            .code,
+        "InvalidNextToken"
+    );
+    assert_eq!(
+        control(
+            &tx,
+            &other,
+            "CancelCapacityReservation",
+            &json!({"CapacityReservationId":id})
+        )
+        .unwrap_err()
+        .code,
+        "InvalidCapacityReservationId.NotFound"
+    );
+    tx.commit().unwrap();
+    drop(db);
+    f.call(
+        "ModifyCapacityReservation",
+        json!({"CapacityReservationId":id,"InstanceCount":"4","InstanceMatchCriteria":"open"}),
+    )
+    .unwrap();
+    f.call(
+        "CancelCapacityReservation",
+        json!({"CapacityReservationId":id}),
+    )
+    .unwrap();
+    assert_eq!(f.get(id)["availableInstanceCount"], 0);
+    assert_eq!(f.get(id)["state"], "cancelled");
+    assert_eq!(
+        f.call("CreateCapacityReservation", req).unwrap()["capacityReservation"]["state"],
+        "cancelled"
+    );
+    let path = f.path.join("state.sqlite");
+    let readonly = rusqlite::Connection::open(path).unwrap();
+    assert_eq!(
+        load(&readonly, &f.ctx, KIND, id.as_str().unwrap()).unwrap()["state"],
+        "cancelled"
+    );
+}
+
+#[test]
+fn targeted_open_none_capacity_limits_and_released_ownership() {
+    let f = Fixture::new();
+    let target = f.create("targeted", "1");
+    let id = &target["capacityReservationId"];
+    assert!(f.admit(instance("i-free", None, "open")).unwrap()["capacityReservationId"].is_null());
+    assert!(f.admit(instance("i-none", None, "none")).unwrap()["capacityReservationId"].is_null());
+    assert_eq!(
+        f.admit(instance("i-first", Some(id), "capacity-reservations-only"))
+            .unwrap()["capacityReservationId"],
+        *id
+    );
+    assert_eq!(f.get(id)["availableInstanceCount"], 0);
+    assert_eq!(
+        f.admit(instance("i-second", Some(id), "capacity-reservations-only"))
+            .unwrap_err()
+            .code,
+        "ReservationCapacityExceeded"
+    );
+    assert_eq!(
+        f.admit(instance("i-open", None, "capacity-reservations-only"))
+            .unwrap_err()
+            .code,
+        "InsufficientInstanceCapacity"
+    );
+    {
+        let db = f.store.lock().unwrap();
+        let mut i = load(&db, &f.ctx, "instance", "i-first").unwrap();
+        i["instanceState"]["name"] = json!("stopped");
+        save(&db, &f.ctx, "instance", "i-first", &i).unwrap();
+    }
+    assert_eq!(f.get(id)["availableInstanceCount"], 1);
+    let replacement = f
+        .admit(instance("i-second", Some(id), "capacity-reservations-only"))
+        .unwrap();
+    f.call(
+        "CancelCapacityReservation",
+        json!({"CapacityReservationId":id}),
+    )
+    .unwrap();
+    let db = f.store.lock().unwrap();
+    let current = load(&db, &f.ctx, "instance", "i-second").unwrap();
+    assert_eq!(current["instanceState"], replacement["instanceState"]);
+    assert!(current["capacityReservationId"].is_null());
+}
+
+#[test]
+fn creating_open_capacity_claims_existing_running_instances_and_rolls_back_on_failure() {
+    let f = Fixture::new();
+    let mut i = instance("i-existing", None, "open");
+    i["instanceState"]["name"] = json!("running");
+    f.admit(i).unwrap();
+    f.store.lock().unwrap().execute_batch("CREATE TRIGGER reject_capacity BEFORE INSERT ON ec2_resources WHEN NEW.kind='capacity-reservation' BEGIN SELECT RAISE(FAIL,'write failed'); END").unwrap();
+    assert!(
+        f.call("CreateCapacityReservation", request("open", "1"))
+            .is_err()
+    );
+    {
+        let db = f.store.lock().unwrap();
+        assert!(
+            load(&db, &f.ctx, "instance", "i-existing").unwrap()["capacityReservationId"].is_null()
+        );
+        db.execute_batch("DROP TRIGGER reject_capacity").unwrap();
+    }
+    let r = f.create("open", "1");
+    assert_eq!(r["availableInstanceCount"], 0);
+    assert_eq!(f.store.lock().unwrap().query_row("SELECT json_extract(document,'$.capacityReservationId') FROM ec2_resources WHERE id='i-existing'",[],|r|r.get::<_,String>(0)).unwrap(),r["capacityReservationId"].as_str().unwrap());
+    assert_eq!(
+        f.call(
+            "ModifyCapacityReservation",
+            json!({"CapacityReservationId":r["capacityReservationId"],"InstanceCount":"0"})
+        )
+        .unwrap_err()
+        .code,
+        "InvalidParameterValue"
+    );
+}
+
+#[test]
+fn batch_and_competing_admissions_never_overallocate_or_leave_partial_claims() {
+    let f = Fixture::new();
+    let r = f.create("targeted", "1");
+    let id = r["capacityReservationId"].clone();
+    {
+        let mut db = f.store.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        let mut first = instance("i-batch-one", Some(&id), "capacity-reservations-only");
+        acquire(&tx, &f.ctx, &mut first).unwrap();
+        save(&tx, &f.ctx, "instance", "i-batch-one", &first).unwrap();
+        assert!(
+            acquire(
+                &tx,
+                &f.ctx,
+                &mut instance("i-batch-two", Some(&id), "capacity-reservations-only")
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(f.get(&id)["availableInstanceCount"], 1);
+    let results = std::thread::scope(|scope| {
+        let workers = (0..2)
+            .map(|n| {
+                let f = &f;
+                let id = &id;
+                scope.spawn(move || {
+                    f.admit(instance(
+                        &format!("i-worker-{n}"),
+                        Some(id),
+                        "capacity-reservations-only",
+                    ))
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(f.get(&id)["availableInstanceCount"], 0);
+    assert_eq!(
+        list(&*f.store.lock().unwrap(), &f.ctx, "instance")
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn future_activation_commitments_and_expiry_keep_running_instances() {
+    let f = Fixture::new();
+    let mut req = request("targeted", "16");
+    req["StartDate"] = json!((Utc::now() + chrono::Duration::days(6)).to_rfc3339());
+    req["CommitmentDuration"] = json!("3600");
+    req["DeliveryPreference"] = json!("incremental");
+    let r = f.call("CreateCapacityReservation", req).unwrap()["capacityReservation"].clone();
+    let id = &r["capacityReservationId"];
+    assert_eq!(r["state"], "scheduled");
+    assert_eq!(r["availableInstanceCount"], 0);
+    assert_eq!(
+        f.admit(instance("i-early", Some(id), "capacity-reservations-only"))
+            .unwrap_err()
+            .code,
+        "InsufficientInstanceCapacity"
+    );
+    {
+        let db = f.store.lock().unwrap();
+        let mut r = r.clone();
+        r["startDate"] = json!((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
+        save(&db, &f.ctx, KIND, id.as_str().unwrap(), &r).unwrap();
+    }
+    assert_eq!(f.get(id)["state"], "active");
+    f.admit(instance("i-active", Some(id), "capacity-reservations-only"))
+        .unwrap();
+    assert_eq!(
+        f.call(
+            "ModifyCapacityReservation",
+            json!({"CapacityReservationId":id,"InstanceCount":"15"})
+        )
+        .unwrap_err()
+        .code,
+        "InvalidParameterValue"
+    );
+    {
+        let db = f.store.lock().unwrap();
+        let mut r = load(&db, &f.ctx, KIND, id.as_str().unwrap()).unwrap();
+        r["endDate"] = json!((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
+        save(&db, &f.ctx, KIND, id.as_str().unwrap(), &r).unwrap();
+    }
+    assert_eq!(f.get(id)["state"], "expired");
+    assert_eq!(f.get(id)["availableInstanceCount"], 0);
+    let i = load(&*f.store.lock().unwrap(), &f.ctx, "instance", "i-active").unwrap();
+    assert_eq!(i["instanceState"]["name"], "pending");
+    assert!(i["capacityReservationId"].is_null());
+}
+
+#[test]
+fn validation_does_not_create_or_replace_resources() {
+    let f = Fixture::new();
+    for (key, value) in [
+        ("InstanceCount", "0"),
+        ("InstancePlatform", "unknown"),
+        ("Tenancy", "host"),
+        ("InstanceMatchCriteria", "bad"),
+        ("AvailabilityZone", "eu-west-1a"),
+        ("EbsOptimized", "yes"),
+        ("StartDate", "tomorrow"),
+        ("DeliveryPreference", "incremental"),
+        ("EndDateType", "limited"),
+    ] {
+        let mut r = request("open", "1");
+        r[key] = json!(value);
+        assert!(f.call("CreateCapacityReservation", r).is_err(), "{key}");
+    }
+    assert!(
+        list(&*f.store.lock().unwrap(), &f.ctx, KIND)
+            .unwrap()
+            .is_empty()
+    );
+    let id = json!("cr-00000000000000001");
+    assert_eq!(
+        specification(
+            &json!({format!("{PREFIX}CapacityReservationTarget.CapacityReservationId"):id})
+        )
+        .unwrap()["capacityReservationTarget"]["capacityReservationId"],
+        id
+    );
+    for value in ["open", "none", "bad"] {
+        assert!(specification(&json!({format!("{PREFIX}CapacityReservationPreference"):value,format!("{PREFIX}CapacityReservationTarget.CapacityReservationId"):id})).is_err());
+    }
+}

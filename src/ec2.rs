@@ -31,6 +31,7 @@ mod nat;
 mod network;
 mod peering;
 mod prefix_lists;
+mod reservations;
 pub(crate) mod templates;
 pub(crate) use metadata::request as metadata_request;
 
@@ -314,6 +315,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if reservations::handles(action) => reservations::control(&tx, ctx, action, input),
         action if privatelink::handles(action) => privatelink::control(&tx, ctx, action, input),
         action if flow_logs::handles(action) => flow_logs::control(&tx, ctx, action, input),
         action if ipam::handles(action) => ipam::control(&tx, ctx, action, input),
@@ -1832,6 +1834,12 @@ fn selected(
             "network-interface-id" => "networkInterfaceId",
             "instance-id" => "instanceId",
             "instance-type" => "instanceType",
+            "capacity-reservation-id" => "capacityReservationId",
+            "instance-platform" if kind == "capacity-reservation" => "instancePlatform",
+            "instance-match-criteria" if kind == "capacity-reservation" => "instanceMatchCriteria",
+            "tenancy" if kind == "capacity-reservation" => "tenancy",
+            "end-date-type" if kind == "capacity-reservation" => "endDateType",
+            "outpost-arn" if kind == "capacity-reservation" => "outpostArn",
             "launch-template-id" => "launchTemplateId",
             "launch-template-name" => "launchTemplateName",
             "image-id" => "imageId",

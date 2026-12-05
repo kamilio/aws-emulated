@@ -155,6 +155,7 @@ fn validate_data(
                 | "InstanceType"
                 | "CpuOptions"
                 | "CreditSpecification"
+                | "CapacityReservationSpecification"
                 | "KeyName"
                 | "UserData"
                 | "IamInstanceProfile"
@@ -191,6 +192,7 @@ fn validate_data(
         )?;
     }
     super::instances::credits::launch(data, data["InstanceType"].as_str())?;
+    super::reservations::specification(data)?;
     for interface in indexed(data, "NetworkInterface") {
         connection_tracking(&Value::Null, &interface)?;
     }

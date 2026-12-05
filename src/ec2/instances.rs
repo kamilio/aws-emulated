@@ -576,6 +576,12 @@ pub async fn handle(
 
 async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let _operation = app.store.ec2_operations.lock().await;
+    {
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        super::reservations::refresh(&tx, ctx)?;
+        tx.commit()?;
+    }
     let request = input;
     let (resolved, template) = {
         let db = app.store.lock()?;
@@ -618,6 +624,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
     })?;
     let cpu = types::options(&Value::Null, input, "CpuOptions.", Some(kind))?;
     let credits = credits::launch(input, Some(instance_type))?;
+    let capacity = super::reservations::specification(input)?;
     for field in ["Ipv6Prefix", "EnablePrimaryIpv6", "InstanceMarketOptions."] {
         if input
             .as_object()
@@ -896,6 +903,8 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
         {
             attrs["asyncLaunch"] = json!(true);
         }
+        instance["capacityReservationSpecification"] = capacity;
+        super::reservations::acquire(&tx, ctx, &mut instance)?;
         save(&tx, ctx, "instance", &id, &instance)?;
         save_attributes(&tx, ctx, &id, &attrs)?;
         tx.commit()?;
@@ -1003,13 +1012,34 @@ async fn complete_launch(
         return Err(error);
     }
     instance["instanceState"] = state(16, "running");
-    save(
-        &db,
-        ctx,
-        "instance",
-        text(&instance, "instanceId"),
-        &instance,
-    )?;
+    let tx = db.transaction()?;
+    save(&tx, ctx, "instance", text(&instance, "instanceId"), &instance)?;
+    super::reservations::refresh(&tx, ctx)?;
+    instance = load(&tx, ctx, "instance", text(&instance, "instanceId"))?;
+    tx.commit()?;
+    Ok(instance)
+}
+
+// Restarting an existing disk must never enter failed-new-launch cleanup.
+async fn complete_start(app: &Arc<App>, ctx: &Context, mut instance: Value, attrs: &Value) -> Result<Value, Error> {
+    let id = required(&instance, "instanceId")?.to_owned();
+    let running = app.instances.children.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(&id).is_some_and(|vm| matches!(vm.child.try_wait(), Ok(None)));
+    let result = if running { Ok(()) } else { app.instances.start(app, ctx, &instance, attrs).await };
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let mut attrs = attributes(&tx, ctx, &id)?;
+    attrs.as_object_mut().expect("attributes").remove("pendingStart");
+    instance["instanceState"] = if result.is_ok() { state(16, "running") } else { state(80, "stopped") };
+    if let Err(error) = &result {
+        instance["stateReason"] = json!({"code":"Client.InternalError","message":error.message});
+    } else { instance.as_object_mut().expect("instance").remove("stateReason"); }
+    save(&tx, ctx, "instance", &id, &instance)?;
+    save_attributes(&tx, ctx, &id, &attrs)?;
+    super::reservations::refresh(&tx, ctx)?;
+    instance = load(&tx, ctx, "instance", &id)?;
+    tx.commit()?;
+    result?;
     Ok(instance)
 }
 
@@ -1038,6 +1068,9 @@ async fn transition(
             .collect::<Result<Vec<_>, Error>>()?
     };
     for (instance, attrs) in &instances {
+        if action == "StartInstances" && !matches!(instance["instanceState"]["name"].as_str(), Some("stopped" | "pending" | "running")) {
+            return Err(Error::new("IncorrectInstanceState", "Wait for the instance to stop before starting it"));
+        }
         if attrs["runtime"] == "eks" && !cfg!(feature = "eks")
             && !aws_mock::ec2_catalog::eks_compute::owns(&*app.store.lock()?,ctx,text(instance,"instanceId"))? {
             return Err(Error::unsupported("EKS worker runtime is not enabled"));
@@ -1198,6 +1231,21 @@ async fn transition(
         }
         return Ok(json!({"instancesSet":results}));
     }
+    if action == "StartInstances" {
+        let mut db = app.store.lock()?;
+        let tx = db.transaction()?;
+        for (instance, attrs) in &instances {
+            if attrs["runtime"] == "eks" || instance["instanceState"]["name"] != "stopped" { continue; }
+            let mut pending = instance.clone();
+            pending["instanceState"] = state(0, "pending");
+            super::reservations::acquire(&tx, ctx, &mut pending)?;
+            save(&tx, ctx, "instance", text(instance, "instanceId"), &pending)?;
+            let mut attrs = attrs.clone();
+            attrs["pendingStart"] = json!(true);
+            save_attributes(&tx, ctx, text(instance, "instanceId"), &attrs)?;
+        }
+        tx.commit()?;
+    }
     let mut results = vec![];
     for (mut instance, attrs) in instances {
         let id = text(&instance, "instanceId").to_owned();
@@ -1217,14 +1265,11 @@ async fn transition(
         }
         match action {
             "StartInstances" => {
-                if previous["name"] != "running" {
-                    app.instances.start(app, ctx, &instance, &attrs).await?;
-                    instance["instanceState"] = state(16, "running");
-                    instance
-                        .as_object_mut()
-                        .expect("instance")
-                        .remove("stateReason");
-                }
+                if previous["name"] == "stopped" {
+                    let attrs = attributes(&*app.store.lock()?, ctx, &id)?;
+                    instance = load(&*app.store.lock()?, ctx, "instance", &id)?;
+                    instance = complete_start(app, ctx, instance, &attrs).await?;
+                } else { instance = load(&*app.store.lock()?, ctx, "instance", &id)?; }
             }
             "RebootInstances" => {
                 qmp(
@@ -1235,7 +1280,7 @@ async fn transition(
             }
             _ => unreachable!(),
         }
-        {
+        if action != "StartInstances" {
             let db = app.store.lock()?;
             save(&db, ctx, "instance", &id, &instance)?;
         }
@@ -1355,6 +1400,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             json!({"instancesSet":result})
         }
         "DescribeInstances" => {
+            super::reservations::refresh(&tx, ctx)?;
             let instances = selected(&tx, ctx, "instance", "InstanceId", input)?;
             let mut reservations: BTreeMap<String, Vec<Value>> = BTreeMap::new();
             for mut instance in instances {
@@ -2023,6 +2069,12 @@ pub async fn restore(app: &Arc<App>) -> Result<(), Error> {
                 continue;
             }
         }
+        if attrs["pendingStart"] == true && instance["instanceState"]["name"] == "pending" {
+            if let Err(error) = complete_start(app, &ctx, instance, &attrs).await {
+                tracing::error!(%id,%error,"Could not resume EC2 start");
+            }
+            continue;
+        }
         match text(&instance["instanceState"], "name") {
             // Resume copying after the API starts serving instance waiters.
             "pending" if attrs["asyncLaunch"] == true => {}
@@ -2118,8 +2170,11 @@ async fn pending_launches(app: &Arc<App>) -> Result<(), Error> {
         if images::defer_restore(&*app.store.lock()?, &ctx, &id)? {
             continue;
         }
-        if let Err(error) = complete_launch(app, &ctx, instance, &attrs).await {
-            tracing::error!(%id,%error,"Could not complete EC2 launch");
+        let result = if attrs["pendingStart"] == true {
+            complete_start(app, &ctx, instance, &attrs).await
+        } else { complete_launch(app, &ctx, instance, &attrs).await };
+        if let Err(error) = result {
+            tracing::error!(%id,%error,"Could not complete EC2 launch or start");
         }
     }
     Ok(())

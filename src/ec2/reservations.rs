@@ -1,0 +1,545 @@
+//! Capacity ownership is persisted with instance admission in the EC2 transaction.
+use super::*;
+use chrono::{DateTime, Utc};
+
+const KIND: &str = "capacity-reservation";
+const PREFIX: &str = "CapacityReservationSpecification.";
+
+pub(super) fn handles(action: &str) -> bool {
+    matches!(
+        action,
+        "CreateCapacityReservation"
+            | "DescribeCapacityReservations"
+            | "ModifyCapacityReservation"
+            | "CancelCapacityReservation"
+    )
+}
+fn date(input: &Value, field: &str) -> Result<Option<DateTime<Utc>>, Error> {
+    input
+        .get(field)
+        .map(|v| {
+            v.as_str()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc))
+                .ok_or_else(|| invalid(&format!("Invalid {field}")))
+        })
+        .transpose()
+}
+fn count(input: &Value) -> Result<u64, Error> {
+    required(input, "InstanceCount")?
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0 && *n <= i32::MAX as u64)
+        .ok_or_else(|| invalid("InstanceCount must be a positive integer"))
+}
+fn choice<'a>(
+    input: &'a Value,
+    field: &str,
+    default: &'a str,
+    allowed: &[&str],
+) -> Result<&'a str, Error> {
+    let value = input[field].as_str().unwrap_or(default);
+    if !allowed.contains(&value) {
+        return Err(invalid(&format!("Invalid {field}")));
+    }
+    Ok(value)
+}
+
+pub(super) fn specification(input: &Value) -> Result<Value, Error> {
+    let preference = input[format!("{PREFIX}CapacityReservationPreference")].as_str();
+    let target = input[format!("{PREFIX}CapacityReservationTarget.CapacityReservationId")].as_str();
+    for key in input.as_object().into_iter().flatten().map(|(k, _)| k) {
+        if key.starts_with(PREFIX)
+            && ![
+                format!("{PREFIX}CapacityReservationPreference"),
+                format!("{PREFIX}CapacityReservationTarget.CapacityReservationId"),
+            ]
+            .contains(key)
+        {
+            return Err(Error::unsupported(
+                "Capacity reservation resource groups and other target fields",
+            ));
+        }
+    }
+    if preference.is_some_and(|p| !["open", "none", "capacity-reservations-only"].contains(&p)) {
+        return Err(invalid("Invalid CapacityReservationPreference"));
+    }
+    if target.is_some() && preference.is_some_and(|p| p != "capacity-reservations-only") {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "An explicit reservation cannot be combined with open or none preference",
+        ));
+    }
+    let mut result = json!({});
+    if let Some(id) = target {
+        if !id
+            .strip_prefix("cr-")
+            .is_some_and(|s| matches!(s.len(), 8 | 17) && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(invalid("Invalid CapacityReservationId"));
+        }
+        result["capacityReservationTarget"] = json!({"capacityReservationId":id});
+    }
+    if target.is_none() || preference.is_some() {
+        result["capacityReservationPreference"] = json!(preference.unwrap_or("open"));
+    }
+    Ok(result)
+}
+fn holding(instance: &Value) -> bool {
+    matches!(
+        instance["instanceState"]["name"].as_str(),
+        Some("pending" | "running")
+    )
+}
+fn matches(instance: &Value, reservation: &Value) -> bool {
+    reservation["state"] == "active"
+        && instance["instanceType"] == reservation["instanceType"]
+        && instance["placement"]["availabilityZone"] == reservation["availabilityZone"]
+        && instance["placement"]["tenancy"] == reservation["tenancy"]
+        && reservation["instancePlatform"]
+            == if instance["platform"] == "windows" {
+                "Windows"
+            } else {
+                "Linux/UNIX"
+            }
+}
+
+// Recompute availability from authoritative instance ownership. Stop, cancellation,
+// expiry and crash recovery cannot leave a stale separately maintained counter.
+pub(super) fn refresh(db: &Connection, ctx: &Context) -> Result<(), Error> {
+    let now = Utc::now();
+    let mut reservations = list(db, ctx, KIND)?;
+    if reservations.is_empty() {
+        return Ok(());
+    }
+    let mut instances = list(db, ctx, "instance")?;
+    for reservation in &mut reservations {
+        let original = reservation.clone();
+        let activated = reservation["state"] == "scheduled"
+            && date(reservation, "startDate")?.is_some_and(|d| d <= now);
+        if activated {
+            reservation["state"] = json!("active");
+        }
+        if reservation["state"] == "active"
+            && date(reservation, "endDate")?.is_some_and(|d| d <= now)
+        {
+            reservation["state"] = json!("expired");
+        }
+        let mut used = 0;
+        for instance in &mut instances {
+            if instance["capacityReservationId"] != reservation["capacityReservationId"] {
+                continue;
+            }
+            if holding(instance) && reservation["state"] == "active" {
+                used += 1;
+            } else {
+                instance
+                    .as_object_mut()
+                    .expect("instance")
+                    .remove("capacityReservationId");
+                save(
+                    db,
+                    ctx,
+                    "instance",
+                    required(instance, "instanceId")?,
+                    instance,
+                )?;
+            }
+        }
+        let total = reservation["totalInstanceCount"].as_u64().unwrap_or(0);
+        reservation["availableInstanceCount"] = json!(if reservation["state"] == "active" {
+            total.saturating_sub(used)
+        } else {
+            0
+        });
+        if activated {
+            match_existing(db, ctx, reservation, &mut instances)?;
+        }
+        if *reservation != original {
+            save(
+                db,
+                ctx,
+                KIND,
+                required(reservation, "capacityReservationId")?,
+                reservation,
+            )?;
+        }
+    }
+    Ok(())
+}
+fn match_existing(
+    db: &Connection,
+    ctx: &Context,
+    reservation: &mut Value,
+    instances: &mut [Value],
+) -> Result<(), Error> {
+    if reservation["instanceMatchCriteria"] != "open" || reservation["state"] != "active" {
+        return Ok(());
+    }
+    for instance in instances {
+        if reservation["availableInstanceCount"] == 0 {
+            break;
+        }
+        let spec = &instance["capacityReservationSpecification"];
+        if instance["instanceState"]["name"] != "running"
+            || instance["capacityReservationId"].is_string()
+            || spec["capacityReservationTarget"].is_object()
+            || spec["capacityReservationPreference"]
+                .as_str()
+                .unwrap_or("open")
+                != "open"
+            || !matches(instance, reservation)
+        {
+            continue;
+        }
+        if aws_mock::ec2_catalog::instance_attributes(db, ctx, required(instance, "instanceId")?)?["runtime"]
+            == "eks"
+        {
+            continue;
+        }
+        instance["capacityReservationId"] = reservation["capacityReservationId"].clone();
+        reservation["availableInstanceCount"] =
+            json!(reservation["availableInstanceCount"].as_u64().unwrap() - 1);
+        save(
+            db,
+            ctx,
+            "instance",
+            required(instance, "instanceId")?,
+            instance,
+        )?;
+    }
+    Ok(())
+}
+
+// The caller saves the instance and commits its admission in this same transaction.
+pub(super) fn acquire(db: &Connection, ctx: &Context, instance: &mut Value) -> Result<(), Error> {
+    refresh(db, ctx)?;
+    instance
+        .as_object_mut()
+        .expect("instance")
+        .remove("capacityReservationId");
+    let spec = &instance["capacityReservationSpecification"];
+    let preference = spec["capacityReservationPreference"]
+        .as_str()
+        .unwrap_or("open");
+    if preference == "none" {
+        return Ok(());
+    }
+    let target = spec["capacityReservationTarget"]["capacityReservationId"].as_str();
+    let candidates = if let Some(id) = target {
+        vec![load(db, ctx, KIND, id)?]
+    } else {
+        list(db, ctx, KIND)?
+    };
+    if let Some(reservation) = candidates.iter().find(|r| {
+        (target.is_some() || r["instanceMatchCriteria"] == "open")
+            && matches(instance, r)
+            && r["availableInstanceCount"].as_u64().unwrap_or(0) > 0
+    }) {
+        instance["capacityReservationId"] = reservation["capacityReservationId"].clone();
+        return Ok(());
+    }
+    if target.is_some() || preference == "capacity-reservations-only" {
+        return Err(Error::new(
+            if target.is_some() && candidates.iter().any(|r| matches(instance, r)) {
+                "ReservationCapacityExceeded"
+            } else {
+                "InsufficientInstanceCapacity"
+            },
+            "No matching capacity reservation has available capacity",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn control(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    refresh(db, ctx)?;
+    match action {
+        "CreateCapacityReservation" => create(db, ctx, input),
+        "DescribeCapacityReservations" => {
+            let rows = selected(db, ctx, KIND, "CapacityReservationId", input)?;
+            page(ctx, rows, input)
+        }
+        "ModifyCapacityReservation" => {
+            let id = required(input, "CapacityReservationId")?;
+            let mut reservation = load(db, ctx, KIND, id)?;
+            if reservation["state"] != "active" {
+                return Err(Error::new(
+                    "IncorrectState",
+                    "Only active reservations can be modified",
+                ));
+            }
+            let committed = date(&reservation["commitmentInfo"], "commitmentEndDate")?
+                .filter(|d| *d > Utc::now());
+            if input.get("InstanceCount").is_some() {
+                let count = count(input)?;
+                let consumed = reservation["totalInstanceCount"].as_u64().unwrap()
+                    - reservation["availableInstanceCount"].as_u64().unwrap();
+                if count < consumed
+                    || committed.is_some()
+                        && count
+                            < reservation["commitmentInfo"]["committedInstanceCount"]
+                                .as_u64()
+                                .unwrap_or(0)
+                {
+                    return Err(invalid(
+                        "InstanceCount cannot be less than consumed or committed capacity",
+                    ));
+                }
+                reservation["totalInstanceCount"] = json!(count);
+                reservation["availableInstanceCount"] = json!(count - consumed);
+            }
+            let end_type = choice(
+                input,
+                "EndDateType",
+                text(&reservation, "endDateType"),
+                &["limited", "unlimited"],
+            )?
+            .to_owned();
+            let end = date(input, "EndDate")?.or(date(&reservation, "endDate")?);
+            if end_type == "limited" {
+                let end = end.ok_or_else(|| invalid("Limited reservations require EndDate"))?;
+                if end <= Utc::now() || committed.is_some_and(|d| end < d) {
+                    return Err(invalid(
+                        "EndDate precedes current time or the commitment end",
+                    ));
+                }
+                reservation["endDate"] = json!(end.to_rfc3339());
+            } else {
+                reservation
+                    .as_object_mut()
+                    .expect("reservation")
+                    .remove("endDate");
+            }
+            reservation["endDateType"] = json!(end_type);
+            reservation["instanceMatchCriteria"] = json!(choice(
+                input,
+                "InstanceMatchCriteria",
+                text(&reservation, "instanceMatchCriteria"),
+                &["open", "targeted"]
+            )?);
+            save(db, ctx, KIND, id, &reservation)?;
+            Ok(json!({"return":true}))
+        }
+        "CancelCapacityReservation" => {
+            let id = required(input, "CapacityReservationId")?;
+            let mut reservation = load(db, ctx, KIND, id)?;
+            reservation["state"] = json!("cancelled");
+            reservation["availableInstanceCount"] = json!(0);
+            save(db, ctx, KIND, id, &reservation)?;
+            refresh(db, ctx)?;
+            Ok(json!({"return":true}))
+        }
+        _ => Err(Error::unsupported(action)),
+    }
+}
+fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    // AWS SDKs use both EC2 Query spellings for creation tags.
+    let mut normalized = input.clone();
+    for (key, value) in input.as_object().into_iter().flatten() {
+        if let Some(suffix) = key.strip_prefix("TagSpecifications.") {
+            normalized.as_object_mut().expect("request").remove(key);
+            normalized[format!("TagSpecification.{suffix}")] = value.clone();
+        }
+    }
+    let input = &normalized;
+    let instance_type = required(input, "InstanceType")?;
+    let platform = required(input, "InstancePlatform")?;
+    if ![
+        "Linux/UNIX",
+        "Red Hat Enterprise Linux",
+        "SUSE Linux",
+        "Windows",
+        "Windows with SQL Server",
+        "Windows with SQL Server Enterprise",
+        "Windows with SQL Server Standard",
+        "Windows with SQL Server Web",
+        "Linux with SQL Server Standard",
+        "Linux with SQL Server Web",
+        "Linux with SQL Server Enterprise",
+        "RHEL with SQL Server Standard",
+        "RHEL with SQL Server Enterprise",
+        "RHEL with SQL Server Web",
+        "RHEL with HA",
+        "RHEL with HA and SQL Server Standard",
+        "RHEL with HA and SQL Server Enterprise",
+        "Ubuntu Pro",
+    ]
+    .contains(&platform)
+    {
+        return Err(invalid("Invalid InstancePlatform"));
+    }
+    let count = count(input)?;
+    let tenancy = choice(input, "Tenancy", "default", &["default", "dedicated"])?;
+    let matching = choice(
+        input,
+        "InstanceMatchCriteria",
+        "open",
+        &["open", "targeted"],
+    )?;
+    let end_type = choice(input, "EndDateType", "unlimited", &["limited", "unlimited"])?;
+    let end = date(input, "EndDate")?;
+    let start = date(input, "StartDate")?;
+    if (end_type == "limited") != end.is_some() {
+        return Err(invalid("EndDate is required only for limited reservations"));
+    }
+    let zone = (b'a'..=b'f')
+        .map(|c| format!("{}{}", ctx.region, c as char))
+        .find(|z| {
+            (input["AvailabilityZone"].is_null() || input["AvailabilityZone"] == *z)
+                && (input["AvailabilityZoneId"].is_null()
+                    || input["AvailabilityZoneId"] == zone_id(z))
+        })
+        .ok_or_else(|| invalid("Availability zone does not belong to the region"))?;
+    if input["AvailabilityZone"].is_null() && input["AvailabilityZoneId"].is_null() {
+        return Err(Error::new(
+            "MissingParameter",
+            "Specify AvailabilityZone or AvailabilityZoneId",
+        ));
+    }
+    let token = input["ClientToken"].as_str();
+    if token.is_some_and(|s| s.is_empty() || s.len() > 64 || !s.is_ascii()) {
+        return Err(invalid("ClientToken must contain 1 to 64 ASCII characters"));
+    }
+    let mut request = input.clone();
+    let object = request
+        .as_object_mut()
+        .ok_or_else(|| invalid("Expected request parameters"))?;
+    object.remove("ClientToken");
+    object.remove("DryRun");
+    let mut request_tags = tags(input, KIND)?;
+    request_tags
+        .as_array_mut()
+        .expect("tags")
+        .sort_by(|a, b| text(a, "key").cmp(text(b, "key")));
+    object.retain(|k, _| !k.starts_with("TagSpecification."));
+    object.insert("Tags".into(), request_tags.clone());
+    if let Some(token) = token {
+        let previous: Option<(String, String)> = db.query_row("SELECT document,attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND json_extract(attributes,'$.clientToken')=?4", params![ctx.account,ctx.region,KIND,token], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((document, attrs)) = previous {
+            if serde_json::from_str::<Value>(&attrs)?["request"] != request {
+                return Err(Error::new(
+                    "IdempotentParameterMismatch",
+                    "Client token was used with different reservation parameters",
+                ));
+            }
+            return Ok(json!({"capacityReservation":serde_json::from_str::<Value>(&document)?}));
+        }
+    }
+    let now = Utc::now();
+    if end.is_some_and(|d| d <= now) {
+        return Err(invalid("EndDate must be in the future"));
+    }
+    let duration = input["CommitmentDuration"]
+        .as_str()
+        .map(|s| {
+            s.parse::<i64>()
+                .ok()
+                .filter(|n| (1..=200000000).contains(n))
+                .ok_or_else(|| invalid("Invalid CommitmentDuration"))
+        })
+        .transpose()?;
+    let commitment = if let Some(start) = start {
+        if start < now + chrono::Duration::days(5) || start > now + chrono::Duration::days(120) {
+            return Err(invalid("StartDate must be 5 to 120 days in the future"));
+        }
+        let duration = duration
+            .ok_or_else(|| Error::new("MissingParameter", "CommitmentDuration is required"))?;
+        if input["DeliveryPreference"] != "incremental" || matching != "targeted" {
+            return Err(invalid(
+                "Future reservations require incremental delivery and targeted matching",
+            ));
+        }
+        let cpus = aws_mock::ec2_catalog::types::get(instance_type)
+            .map(|t| t.cpus as u64)
+            .ok_or_else(|| invalid("Unknown instance type for future capacity"))?;
+        if count * cpus < 32 {
+            return Err(invalid("Future reservations require at least 32 vCPUs"));
+        }
+        let until = start + chrono::Duration::seconds(duration);
+        if end.is_some_and(|end| end < until) {
+            return Err(invalid("EndDate precedes the capacity commitment"));
+        }
+        Some(
+            json!({"commitmentDuration":duration,"commitmentEndDate":until.to_rfc3339(),"committedInstanceCount":count}),
+        )
+    } else {
+        if duration.is_some() || input.get("DeliveryPreference").is_some() {
+            return Err(Error::new(
+                "InvalidParameterCombination",
+                "CommitmentDuration and DeliveryPreference require StartDate",
+            ));
+        }
+        None
+    };
+    let id = new_id("cr");
+    let mut reservation = json!({"capacityReservationId":id,"capacityReservationArn":format!("arn:{}:ec2:{}:{}:capacity-reservation/{id}",ctx.partition(),ctx.region,ctx.account),"ownerId":ctx.account,"availabilityZone":zone,"availabilityZoneId":zone_id(&zone),"instanceType":instance_type,"instancePlatform":platform,"tenancy":tenancy,"totalInstanceCount":count,"availableInstanceCount":if start.is_none(){count}else{0},"state":if start.is_none(){"active"}else{"scheduled"},"startDate":start.unwrap_or(now).to_rfc3339(),"createDate":now.to_rfc3339(),"endDateType":end_type,"instanceMatchCriteria":matching,"ebsOptimized":input["EbsOptimized"].as_str().map(boolean).transpose()?.unwrap_or(false),"ephemeralStorage":input["EphemeralStorage"].as_str().map(boolean).transpose()?.unwrap_or(false),"tagSet":request_tags});
+    if let Some(end) = end {
+        reservation["endDate"] = json!(end.to_rfc3339());
+    }
+    if let Some(commitment) = commitment {
+        reservation["commitmentInfo"] = commitment;
+        reservation["deliveryPreference"] = json!("incremental");
+    }
+    for (field, key) in [
+        ("OutpostArn", "outpostArn"),
+        ("PlacementGroupArn", "placementGroupArn"),
+    ] {
+        if let Some(value) = input.get(field) {
+            reservation[key] = value.clone();
+        }
+    }
+    match_existing(db, ctx, &mut reservation, &mut list(db, ctx, "instance")?)?;
+    save(db, ctx, KIND, &id, &reservation)?;
+    db.execute("UPDATE ec2_resources SET attributes=?5 WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4", params![ctx.account,ctx.region,KIND,id,json!({"clientToken":token,"request":request}).to_string()])?;
+    Ok(json!({"capacityReservation":reservation}))
+}
+
+fn page(ctx: &Context, rows: Vec<Value>, input: &Value) -> Result<Value, Error> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let limit = input["MaxResults"]
+        .as_str()
+        .unwrap_or("1000")
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=1000).contains(n))
+        .ok_or_else(|| invalid("MaxResults must be between 1 and 1000"))?;
+    let mut query = input.clone();
+    query.as_object_mut().expect("request").remove("NextToken");
+    query.as_object_mut().expect("request").remove("MaxResults");
+    let scope = json!({"account":ctx.account,"region":ctx.region,"action":"DescribeCapacityReservations","query":query});
+    let offset = if let Some(token) = input["NextToken"].as_str() {
+        let bad = || Error::new("InvalidNextToken", "Invalid reservation continuation token");
+        let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| bad())?;
+        let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        if cursor["scope"] != scope {
+            return Err(bad());
+        }
+        let offset = cursor["offset"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(bad)?;
+        if offset > rows.len() {
+            return Err(bad());
+        }
+        offset
+    } else {
+        0
+    };
+    let end = (offset + limit).min(rows.len());
+    let mut result = json!({"capacityReservationSet":rows[offset..end]});
+    if end < rows.len() {
+        result["nextToken"] =
+            json!(URL_SAFE_NO_PAD.encode(json!({"scope":scope,"offset":end}).to_string()));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests;
