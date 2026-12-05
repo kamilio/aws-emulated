@@ -77,7 +77,17 @@ def test_insights_nested_filters_sort_dedup_cli_and_record(emulator,name):
     wait(api,started)
     assert [v['text'] for v in rows(json.loads(cli(endpoint,'logs','get-query-results','--query-id',started)))]==['delta','alpha']
     with pytest.raises(ClientError,match='InvalidParameterException'):api.stop_query(queryId=identifier)
+    stats_query="filter ispresent(text) | filter level like /INFO|DEBUG/ | filter params.job_id='JOB-1' | stats count(*) as total by text | sort total desc | limit 1"
+    aggregate=start(api,None,stats_query,logGroupNames=[name,name+'-other'])
+    aggregate_response=wait(api,aggregate)
+    assert rows(aggregate_response)==[{'total':'2','text':'alpha'}]
+    assert aggregate_response['statistics']['recordsMatched']==4
+    cli_result=json.loads(cli(endpoint,'logs','get-query-results','--query-id',aggregate))
+    assert rows(cli_result)==rows(aggregate_response)
+    assert cli_result['statistics']['recordsMatched']==4
     process.kill();process.wait(timeout=10);emulator()
+    assert rows(api.get_query_results(queryId=aggregate))==rows(aggregate_response)
+    assert api.get_query_results(queryId=aggregate)['statistics']==aggregate_response['statistics']
     assert rows(api.get_query_results(queryId=identifier))==result
     api.delete_log_group(logGroupName=name)
     assert rows(api.get_query_results(queryId=identifier))==result
@@ -140,7 +150,7 @@ def test_insights_invalid_syntax_is_failed_not_partial_success(emulator,name):
         "1+1=2 or level='INFO'","level.='INFO'","level='INFO' x","(level='INFO'","level='INFO",
         "level=INFO","level=1+1","n=1or n=2","level='INFO\\' or level='ERROR'","()"]
     queries=['','  ','fields @message |','fields @message || sort @timestamp',
-             'fields @message | stats count(*)','fields @message | parse @message "*" as x',
+             'fields @message | stats sum(n)','fields @message | parse @message "*" as x',
              'sort','sort @timestamp sideways','sort @timestamp desc ignored','dedup','limit abc','limit -1']
     for query in queries+['fields @message | filter '+v for v in predicates]:
         response=wait(api,start(api,name,query),'Failed')

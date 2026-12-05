@@ -59,6 +59,9 @@ def test_remote_history_rotation_queries_cli_and_independent_restarts(encrypted,
     assert s.api.get_log_record(logRecordPointer=result[0]['@ptr'])['logRecord']['@message'] == expected[0]
     assert messages(s.api.filter_log_events(logGroupName='application', filterPattern='replacement')) == expected[1:2]
     assert expected[0] in cli(s.api.meta.endpoint_url, 'logs', 'tail', 'application', '--since', '1h')
+    aggregate = wait(s.api, query(s.api, 'application', 'filter @message like /private/ | stats count(*) as total, latest(@message) as last'))
+    assert rows(aggregate) == [{'total': '2', 'last': 'replacement-private-log'}]
+    assert aggregate['statistics']['recordsMatched'] == 2
 
 
 def test_missing_key_retries_queries_and_recovers_after_restart(encrypted, services):

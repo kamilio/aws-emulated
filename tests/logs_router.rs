@@ -93,7 +93,7 @@ async fn cancellation_between_scan_batches_cannot_publish_stale_results() {
         "PutLogEvents",
         json!({"logGroupName":"app","logStreamName":"app","logEvents":events}),
     );
-    let id=call("StartQuery",json!({"logGroupName":"app","startTime":now/1000-1,"endTime":now/1000+1,"queryString":"fields @message | sort @timestamp desc"}))["queryId"].clone();
+    let id=call("StartQuery",json!({"logGroupName":"app","startTime":now/1000-1,"endTime":now/1000+1,"queryString":"stats count(*) as total"}))["queryId"].clone();
     let worker = aws_mock::logs::start_query_worker(&store);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
@@ -343,6 +343,49 @@ fn embedded_resource_policy_survives_restart_and_group_delete_cascades() {
             )["resourcePolicies"],
             json!([])
         );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn grouped_queries_resume_and_persist_source_counts_across_scan_batches() {
+    let directory = std::env::current_dir().unwrap().join(".work")
+        .join(format!("logs-stats-{}", uuid::Uuid::new_v4()));
+    let database = directory.join("state.sqlite");
+    let context = aws_mock::Context::from_request(&axum::http::HeaderMap::new(), &"/".parse().unwrap(), "");
+    let now = chrono::Utc::now().timestamp_millis();
+    let id = {
+        // Persist admission with no worker. Opening the router must recover this query.
+        let store = aws_mock::Store::open(&database).unwrap();
+        let call = |action, input| aws_mock::logs::handle(&store, &context, action, &input).unwrap();
+        call("CreateLogGroup",json!({"logGroupName":"batches"}));
+        call("CreateLogStream",json!({"logGroupName":"batches","logStreamName":"app"}));
+        let events: Vec<_> = (0..602).map(|i| json!({"timestamp":now,
+            "message":json!({"kind":if i < 600 {"many"} else {"few"}, "id":i}).to_string()})).collect();
+        call("PutLogEvents",json!({"logGroupName":"batches","logStreamName":"app","logEvents":events}));
+        call("StartQuery",json!({"logGroupName":"batches","startTime":now/1000-1,"endTime":now/1000+1,
+            "queryString":"stats count(*) as total, count_distinct(id) as unique, latest(id) as last by kind | sort total desc | limit 1"}))["queryId"].clone()
+    };
+    for restart in [false,true] {
+        let router = aws_mock::logs::router(&database).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener,router).await.unwrap() });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let response = request(address,"GetQueryResults",json!({"queryId":id})).await;
+                if response["status"] == "Complete" { break response; }
+                assert!(response["status"] == "Scheduled" || response["status"] == "Running", "{response}");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(result["statistics"]["recordsMatched"],602);
+        assert_eq!(result["statistics"]["recordsScanned"],602);
+        assert_eq!(result["results"],json!([[{"field":"total","value":"600"},
+            {"field":"unique","value":"600"},{"field":"last","value":"599"},{"field":"kind","value":"many"}]]));
+        if !restart { request(address,"DeleteLogGroup",json!({"logGroupName":"batches"})).await; }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
     std::fs::remove_dir_all(directory).unwrap();
 }

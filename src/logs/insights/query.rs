@@ -1,6 +1,8 @@
 use super::*;
+mod stats;
 use bigdecimal::BigDecimal;
 use regex::Regex;
+use stats::{Groups, Stats};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap},
@@ -13,6 +15,7 @@ pub(super) struct Query {
     sort: Option<(String, bool)>,
     dedup: Vec<String>,
     limit: usize,
+    stats: Option<Stats>,
 }
 struct Comparison {
     field: String,
@@ -70,6 +73,7 @@ impl Query {
             sort: None,
             dedup: Vec::new(),
             limit,
+            stats: None,
         };
         let mut stages = Vec::new();
         let mut start = 0;
@@ -88,11 +92,21 @@ impl Query {
             }
         }
         stages.push(&source[start..]);
+        let mut limited = false;
         for stage in stages {
             let stage = stage.trim();
             let (command, arguments) = stage.split_once(char::is_whitespace).unwrap_or((stage, ""));
             let arguments = arguments.trim();
-            match command.to_ascii_lowercase().as_str() {
+            let command = command.to_ascii_lowercase();
+            if query.stats.is_some()
+                && matches!(
+                    command.as_str(),
+                    "fields" | "display" | "filter" | "where" | "dedup"
+                )
+            {
+                return Err(format!("Unsupported command after stats: {command}"));
+            }
+            match command.as_str() {
                 "fields" | "display" => {
                     for field in fields(arguments)? {
                         if !query.fields.contains(&field) {
@@ -102,25 +116,40 @@ impl Query {
                 }
                 "filter" | "where" => query.filters.push(disjunction(arguments)?),
                 "sort" | "order" => {
-                    let parts: Vec<_> = arguments.split_whitespace().collect();
-                    if parts.is_empty()
-                        || parts.len() > 2
-                        || !valid_field(parts[0])
-                        || parts.get(1).is_some_and(|v| {
-                            !v.eq_ignore_ascii_case("asc") && !v.eq_ignore_ascii_case("desc")
-                        })
+                    let (field, descending) = match arguments.rsplit_once(char::is_whitespace) {
+                        Some((field, direction))
+                            if direction.eq_ignore_ascii_case("asc")
+                                || direction.eq_ignore_ascii_case("desc") =>
+                        {
+                            (field.trim_end(), direction.eq_ignore_ascii_case("desc"))
+                        }
+                        _ => (arguments, false),
+                    };
+                    if !valid_field(field)
+                        && !query
+                            .stats
+                            .as_ref()
+                            .is_some_and(|stats| stats.output_name(field))
                     {
                         return Err("Unsupported sort expression".into());
                     }
-                    query.sort = Some((
-                        parts[0].into(),
-                        parts.get(1).is_some_and(|v| v.eq_ignore_ascii_case("desc")),
-                    ));
+                    query.sort = Some((field.into(), descending));
+                }
+                "stats" => {
+                    if query.stats.is_some()
+                        || query.sort.is_some()
+                        || limited
+                        || !query.dedup.is_empty()
+                    {
+                        return Err("Unsupported stats stage order".into());
+                    }
+                    query.stats = Some(Stats::parse(arguments)?);
                 }
                 "dedup" => query.dedup = fields(arguments)?,
                 "limit" => {
                     let requested = arguments.parse::<usize>().map_err(|_| "Invalid limit")?;
                     query.limit = requested.min(limit);
+                    limited = true;
                 }
                 _ => return Err(format!("Unsupported query command: {command}")),
             }
@@ -143,6 +172,10 @@ impl Query {
             any.iter()
                 .any(|filter| filter.matches(row.resolve(&parsed, &filter.field)))
         }) {
+            return;
+        }
+        if let Some(stats) = &self.stats {
+            stats.consider(&row, &parsed, &mut results.groups);
             return;
         }
         if self.limit == 0 {
@@ -208,10 +241,19 @@ pub(super) struct Results {
     // Retain only the best `limit` rows, even when scanning millions of matching events.
     rows: BTreeMap<Key, (Vec<Value>, Vec<String>)>,
     dedup: HashMap<Vec<String>, Key>,
+    groups: Groups,
 }
 impl Results {
-    pub(super) fn rows(self) -> Vec<Vec<Value>> {
-        self.rows.into_values().map(|(row, _)| row).collect()
+    pub(super) fn rows(self, query: &Query) -> (Vec<Vec<Value>>, usize) {
+        if let Some(stats) = &query.stats {
+            stats.finish(self.groups, query.sort.as_ref(), query.limit)
+        } else {
+            let matched = self.rows.len();
+            (
+                self.rows.into_values().map(|(row, _)| row).collect(),
+                matched,
+            )
+        }
     }
 }
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]

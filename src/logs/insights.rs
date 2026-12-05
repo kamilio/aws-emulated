@@ -418,7 +418,7 @@ async fn tick(
         request["limit"].as_u64().unwrap_or(10000) as usize,
     );
     if let Err(reason) = &query {
-        return finish(store, &id, "Failed", Vec::new(), 0, 0, Some(reason));
+        return finish(store, &id, "Failed", Default::default(), 0, 0, Some(reason));
     }
     let query = query.expect("checked parser result");
     let mut results = Results::default();
@@ -447,7 +447,7 @@ async fn tick(
             if now() - started >= 3600000 {
                 drop(db);
                 drop(owner);
-                return finish(store, &id, "Timeout", Vec::new(), scanned, bytes, None);
+                return finish(store, &id, "Timeout", Default::default(), scanned, bytes, None);
             }
             // Walk a bounded primary-key range. Filtering before LIMIT lets SQLite repeatedly
             // sort every remaining matching event, holding the store lock during that work.
@@ -571,7 +571,7 @@ async fn tick(
                         store,
                         &id,
                         "Failed",
-                        Vec::new(),
+                        Default::default(),
                         scanned,
                         bytes,
                         Some(&error.message),
@@ -584,13 +584,13 @@ async fn tick(
         }
         tokio::task::yield_now().await;
     }
-    finish(store, &id, "Complete", results.rows(), scanned, bytes, None)
+    finish(store, &id, "Complete", results.rows(&query), scanned, bytes, None)
 }
 fn finish(
     store: &Weak<Store>,
     id: &str,
     status: &str,
-    rows: Vec<Vec<Value>>,
+    output: (Vec<Vec<Value>>, usize),
     scanned: u64,
     bytes: u64,
     failure: Option<&str>,
@@ -600,8 +600,9 @@ fn finish(
     };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    let (rows, matched) = output;
     if tx.execute("UPDATE logs_queries SET status=?2,statistics=?3,error=?4,expires=?5 WHERE id=?1 AND status='Running'",
-        params![id,status,statistics(rows.len(),scanned,bytes).to_string(),failure,now()+RETENTION])?!=0 {
+        params![id,status,statistics(matched,scanned,bytes).to_string(),failure,now()+RETENTION])?!=0 {
         let mut statement = tx.prepare("INSERT INTO logs_query_results(query_id,position,document) VALUES(?1,?2,?3)")?;
         for (position,row) in rows.into_iter().enumerate() { statement.execute(params![id,position as i64,serde_json::to_string(&row)?])?; }
     }
