@@ -8,6 +8,10 @@ variable "service_endpoints" {
   type    = map(string)
   default = {}
 }
+variable "encrypt_queues" {
+  type    = bool
+  default = false
+}
 variable "environment" { default = "development" }
 variable "enabled" { default = false }
 variable "start_date" {
@@ -24,6 +28,7 @@ provider "aws" {
   endpoints {
     scheduler = lookup(var.service_endpoints, "scheduler", var.endpoint)
     sqs       = lookup(var.service_endpoints, "sqs", var.endpoint)
+    kms       = lookup(var.service_endpoints, "kms", var.endpoint)
   }
   default_tags { tags = { ManagedBy = "Terraform" } }
 }
@@ -31,8 +36,14 @@ resource "aws_scheduler_schedule_group" "jobs" {
   name = "scheduled-jobs"
   tags = { Environment = var.environment }
 }
-resource "aws_sqs_queue" "work" { name = "scheduled-work" }
-resource "aws_sqs_queue" "dead" { name = "scheduled-dead" }
+resource "aws_sqs_queue" "work" {
+  name              = "scheduled-work"
+  kms_master_key_id = var.encrypt_queues ? aws_kms_key.queues[0].arn : null
+}
+resource "aws_sqs_queue" "dead" {
+  name              = "scheduled-dead"
+  kms_master_key_id = var.encrypt_queues ? aws_kms_key.queues[0].arn : null
+}
 resource "aws_scheduler_schedule" "work" {
   name                         = "hourly-work"
   group_name                   = aws_scheduler_schedule_group.jobs.name
@@ -60,3 +71,10 @@ resource "aws_scheduler_schedule" "work" {
 output "schedule" { value = aws_scheduler_schedule.work.arn }
 output "group" { value = aws_scheduler_schedule_group.jobs.arn }
 output "queue" { value = aws_sqs_queue.work.url }
+
+resource "aws_kms_key" "queues" {
+  count       = var.encrypt_queues ? 1 : 0
+  description = "Scheduler queues for ${var.environment}"
+}
+output "queue_key_arn" { value = var.encrypt_queues ? aws_kms_key.queues[0].arn : null }
+output "dead_queue" { value = aws_sqs_queue.dead.url }
