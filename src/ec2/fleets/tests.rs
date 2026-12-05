@@ -163,3 +163,43 @@ fn signing_fields_do_not_change_fleet_request_identity() {
         )
     );
 }
+
+#[test]
+fn unchanged_fleet_updates_do_not_resize_or_relaunch() {
+    let f = Fixture::new();
+    let db = f.store.lock().unwrap();
+    let input = json!({"FleetId":"fleet-test","LaunchTemplateConfig.1.LaunchTemplateSpecification.LaunchTemplateId":"lt-one","LaunchTemplateConfig.1.LaunchTemplateSpecification.Version":"1","TargetCapacitySpecification.TotalTargetCapacity":"2"});
+    save(
+        &db,
+        &f.ctx,
+        "fleet",
+        "fleet-test",
+        &json!({"fleetId":"fleet-test","fleetState":"active"}),
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE ec2_resources SET attributes=?1 WHERE kind='fleet'",
+        [json!({"phase":"complete","count":2,"request":input}).to_string()],
+    )
+    .unwrap();
+    assert_eq!(modify(&db, &f.ctx, &input).unwrap(), json!({"return":true}));
+    let mut changed = input.clone();
+    changed["TargetCapacitySpecification.TotalTargetCapacity"] = json!("3");
+    assert_eq!(
+        modify(&db, &f.ctx, &changed).unwrap_err().code,
+        "NotImplemented"
+    );
+    changed = input.clone();
+    changed["LaunchTemplateConfig.1.LaunchTemplateSpecification.Version"] = json!("2");
+    assert_eq!(
+        modify(&db, &f.ctx, &changed).unwrap_err().code,
+        "NotImplemented"
+    );
+    changed = input;
+    changed["Context"] = json!("different");
+    assert_eq!(
+        modify(&db, &f.ctx, &changed).unwrap_err().code,
+        "NotImplemented"
+    );
+    assert_eq!(list(&db, &f.ctx, "instance").unwrap().len(), 0);
+}

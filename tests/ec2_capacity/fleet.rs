@@ -184,7 +184,8 @@ async fn native_fleet_rollback_continues_after_failure_and_recovers_without_boot
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(
-        error.contains("ReservationCapacityExceeded") && error.contains("cleanup incomplete"),
+        error.contains("ReservationCapacityExceeded")
+            && error.contains("CreateFleet rollback incomplete"),
         "{error}"
     );
     let members = all_instances(&server);
@@ -227,6 +228,22 @@ async fn native_fleet_rollback_continues_after_failure_and_recovers_without_boot
         2,
         "Failed token replay must not launch more guests"
     );
+    server.stop();
+    server.start(true);
+    let mut failed_start = request(&setup["template"], "fleet-native-start-failure", 1);
+    failed_start["LaunchTemplateConfigs"][0]["LaunchTemplateSpecification"]["Version"] = json!("2");
+    server.error("create-fleet", failed_start.clone(), "InternalError");
+    wait_cleanup(&server);
+    assert_eq!(
+        all_instances(&server).len(),
+        3,
+        "The failed native start retains fleet ownership for cleanup"
+    );
+    assert_eq!(server.capacity(&reservation)["AvailableInstanceCount"], 2);
+    server.stop();
+    server.start(false);
+    server.error("create-fleet", failed_start, "InternalError");
+    assert_eq!(all_instances(&server).len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -361,6 +378,39 @@ async fn terraform_fleet(version: &str) {
     args.extend(vars.iter().map(String::as_str));
     args.extend(["aws_ec2_fleet.app", fleet_id.as_str().unwrap()]);
     terraform(&work, &args, &[]);
+    // The AWS API cannot return Terraform's destroy-only terminate_instances
+    // preference. Verify that this is the only import difference before applying it.
+    terraform(
+        &work,
+        &["plan", "-input=false", "-out=import.tfplan"],
+        &vars,
+    );
+    let plan = terraform(&work, &["show", "-json", "import.tfplan"], &[]);
+    let plan: Value = serde_json::from_str(&plan).unwrap();
+    let changes = plan["resource_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["change"]["actions"] != json!(["no-op"]))
+        .collect::<Vec<_>>();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    let change = changes[0];
+    assert_eq!(change["address"], "aws_ec2_fleet.app");
+    assert_eq!(change["change"]["actions"], json!(["update"]));
+    let before = change["change"]["before"].as_object().unwrap();
+    let after = change["change"]["after"].as_object().unwrap();
+    let fields = before
+        .keys()
+        .chain(after.keys())
+        .filter(|key| before.get(*key) != after.get(*key))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        fields.into_iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["terminate_instances"]
+    );
+    assert_eq!(after["terminate_instances"], true);
+    terraform(&work, &["apply", "-input=false", "-auto-approve"], &vars);
+
     terraform(
         &work,
         &["plan", "-input=false", "-detailed-exitcode"],
@@ -445,4 +495,67 @@ async fn native_fleet_rollback_preserves_later_attached_volume() {
     assert_eq!(volumes[0]["Attachments"], json!([]));
     server.api("delete-volume", json!({"VolumeId":volume}));
     wait_cleanup(&server);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Requires independent EC2/Resource Groups binaries, AWS CLI and native QEMU"]
+async fn independent_fleet_capacity_pool_outage_rollback_and_restart() {
+    let mut server = Server::new();
+    let mut groups = Server::for_service(
+        "resource-groups",
+        std::env::var_os("AWS_MOCK_RESOURCEGROUPS_BINARY")
+            .expect("AWS_MOCK_RESOURCEGROUPS_BINARY")
+            .into(),
+    );
+    let publication = json!({"services":{"ec2":server.endpoint,"resource-groups":groups.endpoint}});
+    for process in [&server, &groups] {
+        fs::write(process.root.join("services.json"), publication.to_string()).unwrap();
+    }
+    let setup = setup(&server, "fleet-pool", false);
+    let pool=groups.api("create-group",json!({"Name":"fleet-pool","Configuration":[{"Type":"AWS::EC2::CapacityReservationPool"},{"Type":"AWS::ResourceGroups::Generic","Parameters":[{"Name":"allowed-resource-types","Values":["AWS::EC2::CapacityReservation"]}]}]}))["Group"]["GroupArn"].clone();
+    let reservation=server.api("create-capacity-reservation",json!({"InstanceType":"t3.micro","InstancePlatform":"Linux/UNIX","AvailabilityZone":"us-east-1a","InstanceCount":1,"InstanceMatchCriteria":"targeted"}))["CapacityReservation"].clone();
+    let rid = &reservation["CapacityReservationId"];
+    groups.api(
+        "group-resources",
+        json!({"Group":pool,"ResourceArns":[reservation["CapacityReservationArn"]]}),
+    );
+    server.api("create-launch-template-version",json!({"LaunchTemplateId":setup["template"],"SourceVersion":"1","LaunchTemplateData":{"CapacityReservationSpecification":{"CapacityReservationPreference":"capacity-reservations-only","CapacityReservationTarget":{"CapacityReservationResourceGroupArn":pool}}}}));
+    let mut input = request(&setup["template"], "pool-exhausted", 2);
+    input["LaunchTemplateConfigs"][0]["LaunchTemplateSpecification"]["Version"] = json!("2");
+    server.error(
+        "create-fleet",
+        input.clone(),
+        "InsufficientInstanceCapacity",
+    );
+    wait_cleanup(&server);
+    assert_eq!(server.capacity(rid)["AvailableInstanceCount"], 1);
+    groups.stop();
+    input["ClientToken"] = json!("pool-outage");
+    input["TargetCapacitySpecification"]["TotalTargetCapacity"] = json!(1);
+    server.error("create-fleet", input.clone(), "InternalError");
+    assert_eq!(all_instances(&server).len(), 1);
+    groups.start(false);
+    // Failed admission receipts remain failures; a new token starts a new attempt.
+    input["ClientToken"] = json!("pool-recovered");
+    let result = server.api("create-fleet", input.clone());
+    let id = &ids(&result)[0];
+    assert_eq!(server.instance(id)["CapacityReservationId"], *rid);
+    let content = application(&server, &server.instance(id)).await;
+    groups.stop();
+    assert_eq!(
+        server.api("create-fleet", input.clone()),
+        result,
+        "Already accepted members do not depend on group availability"
+    );
+    server.stop();
+    server.start(false);
+    assert_eq!(application(&server, &server.instance(id)).await, content);
+    groups.start(false);
+    assert_eq!(server.capacity(rid)["AvailableInstanceCount"], 0);
+    server.api(
+        "delete-fleets",
+        json!({"FleetIds":[result["FleetId"]],"TerminateInstances":true}),
+    );
+    wait_cleanup(&server);
+    assert_eq!(server.capacity(rid)["AvailableInstanceCount"], 1);
 }

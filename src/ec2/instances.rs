@@ -1017,6 +1017,11 @@ async fn complete_launch(
     if matches!(result, Ok(false)) {
         return Ok(instance);
     }
+    if result.is_err() && super::fleets::owns_recovery(&*app.store.lock()?, ctx, attrs)? {
+        // The fleet persists rollback and checks snapshot/image ownership before
+        // cleanup. Keep its member receipt even when native startup itself fails.
+        return Err(result.unwrap_err());
+    }
     if result.is_err() {
         volumes::cancel_launch_disks(app, &instance).await?;
     }

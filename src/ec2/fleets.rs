@@ -2,7 +2,10 @@ use super::*;
 use std::sync::Arc;
 
 pub(super) fn handles(action: &str) -> bool {
-    matches!(action, "CreateFleet" | "DescribeFleets" | "DeleteFleets")
+    matches!(
+        action,
+        "CreateFleet" | "DescribeFleets" | "DeleteFleets" | "ModifyFleet"
+    )
 }
 
 // Called under ec2_operations for mutations, just like launch templates.
@@ -17,6 +20,7 @@ pub(super) async fn handle(
         "CreateFleet" => create(app, ctx, &input).await,
         "DescribeFleets" => describe(&*app.store.lock()?, ctx, &input),
         "DeleteFleets" => delete(app, ctx, &input).await,
+        "ModifyFleet" => modify(&*app.store.lock()?, ctx, &input),
         _ => unreachable!(),
     }
 }
@@ -418,7 +422,12 @@ async fn advance(app: &Arc<App>, ctx: &Context, id: &str) -> Result<Value, Error
         } else {
             let mut error = failure(&attrs);
             error.message += &format!(
-                " Fleet cleanup incomplete for instance(s): {}",
+                " {} incomplete for instance(s): {}",
+                if rollback {
+                    "CreateFleet rollback"
+                } else {
+                    "Fleet cleanup"
+                },
                 failures.join(", ")
             );
             return Err(error);
@@ -523,6 +532,50 @@ fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Erro
             json!(URL_SAFE_NO_PAD.encode(json!({"scope":scope,"offset":end}).to_string()));
     }
     Ok(result)
+}
+
+// Terraform sends ModifyFleet when reconciling its local terminate_instances
+// preference after import. An unchanged instant fleet needs no capacity operation.
+fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let id = required(input, "FleetId")?;
+    let fleet = load(db, ctx, "fleet", id)?;
+    let attrs = attributes(db, ctx, id)?;
+    if attrs["phase"] != "complete" {
+        return Err(Error::new("IncorrectState", "The fleet is not active"));
+    }
+    for (key, value) in input.as_object().into_iter().flatten() {
+        if matches!(key.as_str(), "FleetId" | "ClientToken" | "DryRun") {
+            continue;
+        }
+        if key.starts_with("LaunchTemplateConfig.") {
+            continue;
+        }
+        if key == "TargetCapacitySpecification.TotalTargetCapacity" {
+            if value.as_str().and_then(|v| v.parse::<u64>().ok()) == attrs["count"].as_u64() {
+                continue;
+            }
+        } else if key == "Context" && *value == fleet["context"] {
+            continue;
+        }
+        return Err(Error::unsupported(
+            "Changing an instant fleet configuration",
+        ));
+    }
+    let configs = indexed(input, "LaunchTemplateConfig");
+    if !configs.is_empty() && configs != indexed(&attrs["request"], "LaunchTemplateConfig") {
+        return Err(Error::unsupported(
+            "Changing an instant fleet launch template",
+        ));
+    }
+    if input["DryRun"] == "true" {
+        let mut error = Error::new(
+            "DryRunOperation",
+            "Request would have succeeded, but DryRun flag is set",
+        );
+        error.status = StatusCode::PRECONDITION_FAILED;
+        return Err(error);
+    }
+    Ok(json!({"return":true}))
 }
 
 async fn delete(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Error> {
