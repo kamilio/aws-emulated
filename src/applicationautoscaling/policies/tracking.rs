@@ -116,7 +116,26 @@ pub(super) fn metric(resource: &str, configuration: &Value) -> Result<Value, Err
         .as_object_mut()
         .ok_or_else(|| invalid("Invalid CustomizedMetricSpecification"))?;
     if fields.contains_key("Metrics") {
-        return Err(Error::unsupported("Target tracking metric math"));
+        if fields.len() != 1 {
+            return Err(invalid("Metrics cannot be combined with individual metric fields"));
+        }
+        let queries = fields["Metrics"].as_array().filter(|q| !q.is_empty() && q.len() <= 10)
+            .ok_or_else(|| invalid("Target tracking requires one to ten metric queries"))?;
+        let mut queries = queries.clone();
+        for query in &mut queries {
+            let fields = query.as_object_mut().ok_or_else(|| invalid("Invalid metric query"))?;
+            if fields.keys().any(|key| !["Id", "Expression", "Label", "MetricStat", "ReturnData"].contains(&key.as_str())) {
+                return Err(invalid("Invalid target tracking metric query field"));
+            }
+            if let Some(stat) = fields.get_mut("MetricStat") {
+                let stat = stat.as_object_mut().ok_or_else(|| invalid("Invalid MetricStat"))?;
+                if stat.keys().any(|key| !["Metric", "Stat", "Unit"].contains(&key.as_str())) {
+                    return Err(invalid("Invalid target tracking MetricStat field"));
+                }
+                stat.insert("Period".into(), json!(60));
+            }
+        }
+        return Ok(json!({"Metrics":queries}));
     }
     if fields.keys().any(|k| {
         !["Namespace", "MetricName", "Dimensions", "Statistic", "Unit"].contains(&k.as_str())
@@ -203,6 +222,9 @@ pub(crate) fn definitions(policy: &Value) -> Result<Value, Error> {
         let periods = if kafka { 1 } else { periods };
         let mut alarm = metric.clone();
         alarm.as_object_mut().expect("metric").extend(json!({"AlarmName":name,"AlarmDescription":format!("DO NOT EDIT OR DELETE. For TargetTrackingScaling policy {} of scalable target {resource}.",required(policy,"PolicyName")?),"Period":60,"EvaluationPeriods":periods,"Threshold":configuration["TargetValue"].as_f64().expect("target")*buffer,"ComparisonOperator":if kafka {"GreaterThanOrEqualToThreshold"} else if direction=="High" {"GreaterThanThreshold"} else {"LessThanThreshold"},"TreatMissingData":"missing","AlarmActions":[arn]}).as_object().expect("alarm").clone());
+        if metric.get("Metrics").is_some() {
+            alarm.as_object_mut().expect("alarm").remove("Period");
+        }
         result.push(json!({"Direction":direction,"Alarm":alarm}));
     }
     Ok(json!(result))
@@ -283,7 +305,7 @@ fn alarm(
         || !alarm["AlarmActions"]
             .as_array()
             .is_some_and(|actions| actions.contains(&policy["PolicyARN"]))
-        || alarm["Period"] != 60
+        || (expected.get("Metrics").is_none() && alarm["Period"] != 60)
         || alarm["EvaluationPeriods"]
             != if kafka {
                 1
@@ -304,7 +326,7 @@ fn alarm(
             } else {
                 "LessThanThreshold"
             }
-        || ["Namespace", "MetricName", "Dimensions", "Statistic", "Unit"]
+        || ["Namespace", "MetricName", "Dimensions", "Statistic", "Unit", "Metrics"]
             .iter()
             .any(|key| alarm[*key] != expected[*key])
     {

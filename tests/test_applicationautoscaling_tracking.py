@@ -95,7 +95,6 @@ def test_custom_metrics_duplicate_validation_and_transactional_alarm_creation(em
         assert policies(api) == original and alarms(cw) == before
     for config in [
         {'PredefinedMetricSpecification': {'PredefinedMetricType': 'ECSServiceAverageCPUUtilizationHighResolution'}},
-        {'CustomizedMetricSpecification': {'Metrics': [{'Id': 'load', 'Expression': '1', 'ReturnData': True}]}},
     ]:
         error('NotImplemented', lambda: tracking(api, 'unsupported', **config))
     with sqlite3.connect(database) as db:
@@ -144,3 +143,39 @@ def test_policy_deletion_without_cloudwatch_removes_only_owned_alarms(emulator):
     process.terminate(); process.wait(timeout=15); emulator(executable=os.environ.get('AWS_MOCK_APPLICATION_SCALING_BINARY'))
     remaining = cw.describe_alarms()['MetricAlarms']
     assert len(remaining) == 1 and remaining[0]['AlarmName'] == 'requests' and remaining[0]['AlarmActions'] == []
+
+
+def test_metric_math_uses_cloudwatch_measurements_and_survives_restart(emulator):
+    process, endpoint, database, ecs, api = start(emulator)
+    cw = client(endpoint, 'cloudwatch')
+    api.register_scalable_target(**SCOPE, MinCapacity=0, MaxCapacity=5)
+    queries = [
+        {'Id': 'demand', 'Expression': '(load + pending) / running', 'ReturnData': True},
+        *[{'Id': id, 'ReturnData': False, 'MetricStat': {'Metric': {
+            'Namespace': 'TrackingTests', 'MetricName': name, 'Dimensions': custom(name)['Dimensions']},
+            'Stat': 'Average'}} for id, name in [('load', 'Requests'), ('pending', 'Pending'), ('running', 'Running')]],
+    ]
+    arn = tracking(api, TargetValue=40, CustomizedMetricSpecification={'Metrics': queries})['PolicyARN']
+    managed = pair(cw, arn)
+    assert 'Period' not in managed['high']
+    assert managed['high']['Metrics'][0]['Expression'] == '(load + pending) / running'
+    assert all(q['MetricStat']['Period'] == 60 for q in managed['high']['Metrics'][1:])
+    for query in [
+        [{'Id': 'bad', 'Expression': 'missing + 1', 'ReturnData': True}],
+        [{'Id': 'scalar', 'Expression': '1', 'ReturnData': True}],
+        queries + [queries[0]],
+    ]:
+        with pytest.raises(ClientError):
+            tracking(api, 'invalid', CustomizedMetricSpecification={'Metrics': query})
+    assert len(policies(api)) == 1
+    points(cw, 75, periods=3)
+    points(cw, 25, name='Pending', periods=3)
+    points(cw, 2, name='Running', periods=3)
+    wait(lambda: count(ecs) == 1)
+    assert pair(cw, arn)['high']['StateValue'] == 'ALARM'
+    process.kill(); process.wait(timeout=15)
+    emulator(executable=os.environ.get('AWS_MOCK_APPLICATION_SCALING_BINARY'))
+    assert policies(api)[0]['TargetTrackingScalingPolicyConfiguration']['CustomizedMetricSpecification'] == {'Metrics': queries}
+    assert tracking(api, TargetValue=40, CustomizedMetricSpecification={'Metrics': queries})['PolicyARN'] == arn
+    api.delete_scaling_policy(**SCOPE, PolicyName='track')
+    assert alarms(cw) == []
