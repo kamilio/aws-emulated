@@ -15,6 +15,7 @@ mod kafka;
 #[cfg(feature = "msk")]
 mod msk;
 mod stack;
+mod terraform;
 use aws_mock::Store;
 #[cfg(feature = "dynamodb")]
 use aws_mock::dynamodb;
@@ -181,6 +182,8 @@ struct Args {
 enum Command {
     /// Run standalone service executables with assigned ports and separate state.
     Stack(stack::Args),
+    /// Apply existing AWS Terraform in an isolated local working copy.
+    Terraform(terraform::Args),
 }
 
 struct App {
@@ -246,9 +249,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|_| "aws_mock=info".into()),
         )
         .init();
-    let args = Args::parse();
-    if let Some(Command::Stack(stack_args)) = args.command {
-        return stack::run(stack_args, args.bind, args.tls).await;
+    let mut args = Args::parse();
+    match args.command.take() {
+        Some(Command::Stack(stack_args)) => return stack::run(stack_args, args.bind, args.tls).await,
+        Some(Command::Terraform(terraform_args)) => return terraform::run(terraform_args).await,
+        None => {}
     }
     let publication = args
         .endpoint_file

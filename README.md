@@ -84,6 +84,16 @@ install scripts are disabled, run `npm run prepare` inside the installed package
 
 Use the Terraform AWS provider to provision local infrastructure. Find supported resources by tag with the Resource Groups Tagging API, including across separate service processes. Configure local endpoints and a separate local state, then apply, update, import and destroy resources through the workflow you already know.
 
+To reuse an existing HCL configuration with AWS provider 6 or later:
+
+```sh
+aws-mock terraform --source ./infra --module environments/development \
+  --data-dir ./data/local-terraform --endpoint http://127.0.0.1:4566 \
+  -- apply -auto-approve
+```
+
+This runs a disposable copy with local state and local AWS credentials. It maps S3 backends and remote-state references to local files, preserves relative modules, and overrides every AWS endpoint. Source configuration and production state remain untouched. Use `--account` when configuration embeds an account ID, `--terraform` for a pinned executable, `--override ./local.tf` for ordinary Terraform resource overrides, and `--ca-bundle ./ca.pem` for a trusted local HTTPS endpoint. The runner rejects non-AWS providers, provisioners, external modules, and local module paths outside the configuration tree. Start the emulator with the services and native runtimes the configuration requires before applying.
+
 The repository's lifecycle fixtures exercise real data, restart recovery, drift repair and unchanged plans across AWS provider versions **5.100.0, 6.70.0 and 6.74.0**. They include published S3, SQS and MSK modules, alongside application configurations that combine multiple services.
 
 **[Try the Terraform examples →](tests/terraform)** · **[Endpoint setup and compatibility →](docs/reference.md#terraform-verification)**
