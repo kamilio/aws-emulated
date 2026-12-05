@@ -95,7 +95,19 @@ resource "aws_s3_bucket" "app" {
   force_destroy = true
 }
 resource "aws_cloudwatch_log_group" "app" { name = "/eks-pods" }
+resource "aws_iam_role_policy" "workload" {
+  name = "workload-access"
+  role = aws_iam_role.pod.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      { Effect = "Allow", Action = "sqs:SendMessage", Resource = aws_sqs_queue.app.arn },
+      { Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.app.arn}:*" }
+    ]
+  })
+}
 resource "kubernetes_deployment_v1" "app" {
+  depends_on = [aws_iam_role_policy.workload]
   metadata { name = "app" }
   spec {
     replicas = 1

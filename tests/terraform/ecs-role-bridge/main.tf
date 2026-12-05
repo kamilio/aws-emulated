@@ -83,3 +83,12 @@ resource "aws_ecs_service" "app" {
 output "cluster_arn" { value = aws_ecs_cluster.app.arn }
 output "definition_arn" { value = aws_ecs_task_definition.app.arn }
 output "service_arn" { value = aws_ecs_service.app.id }
+
+resource "aws_iam_role_policy" "queue" {
+  name = "queue-access"
+  role = aws_iam_role.task.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = ["sqs:GetQueueUrl", "sqs:SendMessage"], Resource = "arn:aws:sqs:us-east-1:000000000000:terraform-role-traffic" }]
+  })
+}

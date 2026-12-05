@@ -62,4 +62,5 @@ def test_terraform_issued_identity_across_independent_services(services,tmp_path
     run('destroy','-auto-approve',*variables)
     assert not sqs.list_queues().get('QueueUrls') and logs.describe_log_groups()['logGroups']==[]
     iam.delete_user_policy(UserName='developer',PolicyName='logging')
+    iam.delete_user_policy(UserName='developer',PolicyName='queues')
     iam.delete_access_key(UserName='developer',AccessKeyId=key['AccessKeyId']);iam.delete_user(UserName='developer')

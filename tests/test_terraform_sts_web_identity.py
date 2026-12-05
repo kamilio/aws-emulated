@@ -23,6 +23,7 @@ def test_terraform_web_identity_token_file_credentials_refresh_import_updates_re
         process,endpoint,_=emulator()
         endpoints={name:endpoint for name in ['iam','sts','sqs']}
     iam,provider,role,_=setup(endpoints['iam'],issuer.url)
+    iam.put_role_policy(RoleName=role['RoleName'],PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'sqs:*','Resource':'arn:aws:sqs:us-east-1:111222333444:terraform-web-identity'}]}))
     work=tmp_path/'terraform';shutil.copytree('tests/terraform/sts-web-identity',work)
     if version!='6.70.0':
         main=work/'main.tf';main.write_text(main.read_text().replace('6.70.0',version))
@@ -64,4 +65,5 @@ def test_terraform_web_identity_token_file_credentials_refresh_import_updates_re
     assert 'No changes' in run('plan','-detailed-exitcode')
     run('destroy','-auto-approve')
     assert api.list_queues().get('QueueUrls',[])==[]
+    iam.delete_role_policy(RoleName=role['RoleName'],PolicyName='queue-test')
     iam.delete_role(RoleName=role['RoleName']);iam.delete_open_id_connect_provider(OpenIDConnectProviderArn=provider)

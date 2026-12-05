@@ -67,6 +67,7 @@ def test_metadata_sdk_profile_replacement_stop_and_restart(guest,services,emulat
     assert metadata(s,'iam/security-credentials/').text=='first'
     first=credentials(s);assert credentials(s)==first
     identity=api('sts',s.se,first).get_caller_identity();assert identity['UserId']==s.role['RoleId']+':'+s.iid
+    s.iam.put_role_policy(RoleName='first',PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:CreateQueue','sqs:GetQueueAttributes','sqs:SendMessage','sqs:ReceiveMessage'],'Resource':'arn:aws:sqs:us-east-1:000000000000:from-instance'}]}))
     sqs=api('sqs',s.qe,first);queue=sqs.create_queue(QueueName='from-instance')['QueueUrl']
     sqs.send_message(QueueUrl=queue,MessageBody='guest role');assert sqs.receive_message(QueueUrl=queue)['Messages'][0]['Body']=='guest role'
     assert not records(s.database,"SELECT name FROM sqlite_master WHERE name IN ('iam_resources','local_credentials')")
@@ -170,6 +171,7 @@ def test_mixed_owners_and_module_additions_keep_existing_credentials(guest,servi
     first=credentials(s)
     sts=s.endpoint if local=='sts' else s.se
     assert api('sts',sts,first).get_caller_identity()['UserId']==role['RoleId']+':'+s.iid
+    client(s.endpoint if local=='iam' else s.ie,'iam').put_role_policy(RoleName='first',PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'sqs:ListQueues','Resource':'*'}]}))
     assert api('sqs',s.qe,first).list_queues().get('QueueUrls',[])==[]
     s.process.kill();s.process.wait(timeout=15);s.process,_,_=emulator(*s.args,executable=full)
     if local=='sts':

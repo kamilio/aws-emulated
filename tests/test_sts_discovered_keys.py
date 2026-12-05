@@ -15,7 +15,7 @@ from test_sts_web_identity import setup as role_setup, assume, rejected
 def cognito(services, monkeypatch):
     binary = os.environ.get('AWS_MOCK_COGNITO_BINARY')
     if not binary: pytest.skip('Set AWS_MOCK_COGNITO_BINARY')
-    monkeypatch.setenv('AWS_MOCK_COGNITO-IDP_BINARY', binary)
+    monkeypatch.setenv('AWS_MOCK_COGNITO_IDP_BINARY', binary)
     process, endpoint, db = services('cognito-idp')
     client = api('cognito-idp', endpoint, account='111222333444')
     pool, app = pool_setup(client, secret=False)
@@ -35,7 +35,8 @@ def configure(services, claims, audience):
 
 def test_independent_cognito_id_token_and_real_queue_traffic(services, cognito):
     _, _, _, _, app, tokens, claims = cognito
-    _, _, role, _, endpoint, db = configure(services, claims, app['ClientId'])
+    iam, _, role, _, endpoint, db = configure(services, claims, app['ClientId'])
+    iam.put_role_policy(RoleName=role['RoleName'],PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:CreateQueue','sqs:GetQueueAttributes','sqs:SendMessage','sqs:ReceiveMessage'],'Resource':'arn:aws:sqs:us-east-1:111222333444:native-identity'}]}))
     result = assume(endpoint, role, tokens['IdToken'])
     assert result['SubjectFromWebIdentityToken'] == claims['sub']
     credentials = result['Credentials']
@@ -139,7 +140,7 @@ def test_native_key_rpc_returns_only_public_keys_and_exact_issuer(services, cogn
 
 @pytest.mark.parametrize('region,partition',[('cn-northwest-1','aws-cn'),('us-gov-east-1','aws-us-gov')])
 def test_native_keys_support_partition_and_cross_account_federation(services, monkeypatch, region, partition):
-    monkeypatch.setenv('AWS_MOCK_COGNITO-IDP_BINARY',os.environ['AWS_MOCK_COGNITO_BINARY'])
+    monkeypatch.setenv('AWS_MOCK_COGNITO_IDP_BINARY',os.environ['AWS_MOCK_COGNITO_BINARY'])
     _, endpoint, _ = services('cognito-idp')
     source=api('cognito-idp',endpoint,account='444455556666',region=region)
     pool,app=pool_setup(source,secret=False);create(source,pool)

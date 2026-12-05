@@ -36,6 +36,7 @@ def rejected(endpoint,role,token,code='InvalidIdentityToken',**kwargs):
 def test_web_identity_real_rsa_sessions_account_routing_restart_and_provider_removal(emulator,issuer):
     process,endpoint,database=emulator()
     iam,provider,role,_=setup(endpoint,issuer.url)
+    iam.put_role_policy(RoleName=role['RoleName'],PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:CreateQueue','sqs:GetQueueAttributes','sqs:SendMessage','sqs:ReceiveMessage'],'Resource':'arn:aws:sqs:us-east-1:111222333444:web-identity'}]}))
     for algorithm in ('RS256','RS384','RS512'):
         result=assume(endpoint,role,issuer.token(header={'alg':algorithm}),DurationSeconds=7200)
         assert result['SubjectFromWebIdentityToken']=='developer'

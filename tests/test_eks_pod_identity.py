@@ -50,6 +50,7 @@ def test_real_sdk_credentials_injected_restarted_and_cleaned_up(runtime,emulator
     api=client(endpoint);api.create_cluster(**network(endpoint));active=wait(api,'ACTIVE')
     admin,server=kubernetes(endpoint,tmp_path)
     create_account(admin,server,'app');iam,provider,role=setup_role(endpoint,active['identity']['oidc']['issuer'])
+    iam.put_role_policy(RoleName='pod-role',PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'sqs:*','Resource':'arn:aws:sqs:us-east-1:000000000000:pod-identity'}]}))
     annotate(admin,server,role,**{'eks.amazonaws.com/sts-regional-endpoints':'true'})
     code="""import boto3,json
 s=boto3.Session()

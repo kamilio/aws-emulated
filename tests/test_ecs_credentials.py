@@ -67,6 +67,7 @@ def test_real_sdk_role_discovery_sqs_refresh_restart_and_revocation(runtime, emu
     original=endpoint_credentials(endpoint,credential).json()
     assert original['RoleArn']==role_arn and original['AccessKeyId'].startswith('ASIA')
     assert api(endpoint,'sts',credentials=original).get_caller_identity()['Arn']==first['Arn']
+    iam.put_role_policy(RoleName='task-app',PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:GetQueueUrl','sqs:SendMessage'],'Resource':'arn:aws:sqs:us-east-1:000000000000:task-messages'}]}))
     queue=api(endpoint,'sqs').create_queue(QueueName='task-messages')['QueueUrl']
     command="import boto3;s=boto3.client('sqs');q=s.get_queue_url(QueueName='task-messages')['QueueUrl'];s.send_message(QueueUrl=q,MessageBody='from-task-role');print('sent')"
     assert docker('exec',native,'python3','-c',command).strip()=='sent'

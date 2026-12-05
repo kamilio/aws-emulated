@@ -24,7 +24,8 @@ def test_real_independent_eks_signing_keys_restart_outage_and_deletion(runtime, 
     jwt = token(admin, server)
     claims = json.loads(decode(jwt.split('.')[1]))
     assert claims['iss'] == active['identity']['oidc']['issuer']
-    _, _, role, sts_process, sts_endpoint, db = configure(services, claims, 'sts.amazonaws.com')
+    iam, _, role, sts_process, sts_endpoint, db = configure(services, claims, 'sts.amazonaws.com')
+    iam.put_role_policy(RoleName=role['RoleName'],PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:CreateQueue','sqs:GetQueueAttributes','sqs:SendMessage','sqs:ReceiveMessage'],'Resource':'arn:aws:sqs:us-east-1:111222333444:pod-token'}]}))
     result = assume(sts_endpoint, role, jwt)
     assert result['SubjectFromWebIdentityToken'] == 'system:serviceaccount:default:app'
     credentials = result['Credentials']

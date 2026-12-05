@@ -73,6 +73,7 @@ def release(endpoint, arn, **options):
 @pytest.mark.parametrize('region',['us-east-1','cn-north-1','us-gov-west-1'])
 def test_task_identity_refresh_restart_and_all_generation_revocation(services, region):
     iam, selected, owner, sts, endpoint, db, iamdb = setup(services, region)
+    iam.put_role_policy(RoleName=selected['RoleName'],PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:CreateQueue','sqs:GetQueueAttributes','sqs:SendMessage','sqs:ReceiveMessage'],'Resource':f"arn:{selected['Arn'].split(':')[1]}:sqs:{region}:{ACCOUNT}:task-messages"}]}))
     arn = task(region)
     data = admission(endpoint, selected, arn, region=region)
     assert rows(db,'SELECT id FROM local_credentials') == []

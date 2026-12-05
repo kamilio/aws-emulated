@@ -44,6 +44,7 @@ def test_native_token_file_import_updates_outage_restart_destroy(request, servic
     prefix = claims['iss'].split('://', 1)[1]
     iam, provider, role, _ = setup(endpoints['iam'], claims['iss'], audience=audience, conditions={
         'StringEquals': {prefix+':aud': audience, prefix+':sub': claims['sub']}})
+    iam.put_role_policy(RoleName=role['RoleName'],PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'sqs:*','Resource':'arn:aws:sqs:us-east-1:111222333444:terraform-web-identity'}]}))
     work = tmp_path/'terraform'
     shutil.copytree('tests/terraform/sts-web-identity', work)
     main = work/'main.tf'
@@ -104,7 +105,8 @@ def test_native_token_file_import_updates_outage_restart_destroy(request, servic
         process.kill(); process.wait(timeout=10); services(name)
     assert 'No changes' in run('plan', '-detailed-exitcode')
     run('destroy', '-auto-approve')
-    assert sqs.list_queues().get('QueueUrls', []) == []
+    assert api('sqs',endpoints['sqs'],account='111222333444').list_queues().get('QueueUrls', []) == []
+    iam.delete_role_policy(RoleName=role['RoleName'],PolicyName='queue-test')
     iam.delete_role(RoleName=role['RoleName'])
     iam.delete_open_id_connect_provider(OpenIDConnectProviderArn=provider)
     if source == 'cognito': issuer.delete_user_pool(UserPoolId=pool)

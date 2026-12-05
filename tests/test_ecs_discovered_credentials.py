@@ -79,6 +79,7 @@ def released(s,arns):
 
 def test_real_sdk_default_endpoints_refresh_restart_and_revocation(independent,services):
     s=independent
+    s.iam.put_role_policy(RoleName='task-app',PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:GetQueueUrl','sqs:SendMessage'],'Resource':'arn:aws:sqs:us-east-1:000000000000:role-traffic'}]}))
     queue=s.sqs.create_queue(QueueName='role-traffic')['QueueUrl']
     tasks=[]
     for mode in ['bridge','host']:
@@ -285,6 +286,7 @@ def test_local_sts_with_independent_iam_serves_sdk_and_revokes_without_discovery
     arn=run(s)[0]['taskArn'];native=wait(s.api,arn,'RUNNING')['containers'][0]['runtimeId']
     assert sdk(native)['Arn'].endswith('/'+arn.rsplit('/',1)[1])
     saved=stored(s.database,arn);credentials=endpoint_credentials(s.endpoint,saved).json()
+    s.iam.put_role_policy(RoleName='task-app',PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'sqs:GetQueueAttributes','Resource':'arn:aws:sqs:us-east-1:000000000000:local-issuer'}]}))
     queue=s.sqs.create_queue(QueueName='local-issuer')['QueueUrl']
     assert api(s.peers['sqs'][1],'sqs',credentials=credentials).get_queue_attributes(QueueUrl=queue)['ResponseMetadata']['HTTPStatusCode']==200
     assert not rows(s.database,"SELECT name FROM sqlite_master WHERE name='iam_resources'")

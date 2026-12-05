@@ -13,6 +13,7 @@ from test_sts import client
 def test_independent_oidc_role_issues_scoped_credentials(services, issuer):
     _, iam_endpoint, iamdb = services('iam')
     iam, provider, role, _ = setup(iam_endpoint, issuer.url)
+    iam.put_role_policy(RoleName=role['RoleName'],PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:CreateQueue','sqs:GetQueueAttributes','sqs:SendMessage','sqs:ReceiveMessage'],'Resource':'arn:aws:sqs:us-east-1:111222333444:web-identity'}]}))
     _, endpoint, db = services('sts')
     result = assume(endpoint, role, issuer.token(), DurationSeconds=7200)
     assert result['Provider'] == issuer.url

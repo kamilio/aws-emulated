@@ -1,4 +1,5 @@
 import os
+import json
 import sqlite3
 import time
 
@@ -19,6 +20,7 @@ def test_task_role_refresh_and_real_sdk_flush_work_until_native_shutdown_finishe
     process, endpoint, database, owner = start(runtime, emulator)
     ecs = client(endpoint); ecs.create_cluster(clusterName='app')
     role_arn = role(api(endpoint, 'iam'))
+    api(endpoint, 'iam').put_role_policy(RoleName='task-app',PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:GetQueueUrl','sqs:SendMessage'],'Resource':'arn:aws:sqs:us-east-1:000000000000:shutdown'}]}))
     sqs = api(endpoint, 'sqs'); queue = sqs.create_queue(QueueName='shutdown')['QueueUrl']
     logs = logs_client(endpoint); group = '/ecs/shutdown-role'; logs.create_log_group(logGroupName=group)
     code = '''import os,signal,sys,time

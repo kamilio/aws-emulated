@@ -35,6 +35,7 @@ def release(endpoint,data,**kwargs):return request(endpoint,'ReleaseLambdaRuntim
 @pytest.mark.parametrize('region',['us-east-1','cn-north-1','us-gov-west-1'])
 def test_sdk_identity_refresh_restart_and_generation_release(services,region):
     iam,ip,sp,endpoint,db,idb,data=setup(services,region)
+    iam.put_role_policy(RoleName='execution',PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:CreateQueue','sqs:GetQueueAttributes','sqs:SendMessage','sqs:ReceiveMessage'],'Resource':f"arn:{data['RoleArn'].split(':')[1]}:sqs:{region}:{ACCOUNT}:execution"}]}))
     first=get(endpoint,data,region=region);creds=first['Credentials']
     assert get(endpoint,data,region=region)==first
     identity=api('sts',endpoint,creds,region=region).get_caller_identity()

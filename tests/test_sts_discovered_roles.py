@@ -16,6 +16,7 @@ def test_remote_role_cross_account_identity_and_real_queue_traffic(services):
     role = owner.create_role(RoleName='application', Path='/local/', AssumeRolePolicyDocument=json.dumps(trust(user['Arn'])))['Role']
     _, endpoint, stsdb = services('sts')
     sts = api('sts', endpoint, key)
+    owner.put_role_policy(RoleName='application',PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:CreateQueue','sqs:GetQueueAttributes','sqs:SendMessage','sqs:ReceiveMessage'],'Resource':f'arn:aws:sqs:us-east-1:{target}:role-owned'}]}))
     credentials = sts.assume_role(RoleArn=role['Arn'], RoleSessionName='developer')['Credentials']
     identity = api('sts', endpoint, credentials).get_caller_identity()
     assert identity['Account'] == target
