@@ -550,3 +550,88 @@ async fn independent_policy_revocation_during_kms_does_not_send_or_claim_message
     server.abort();
     let _ = server.await;
 }
+
+#[cfg(feature = "discovery")]
+#[tokio::test]
+async fn local_session_keys_do_not_claim_remote_iam_ownership() {
+    let f = Fixture::new();
+    let consumer = Store::open(&f.root.join("consumer.sqlite")).unwrap();
+    let mut caller = f.caller.clone();
+    caller.access_key = "ASIAlocallyissued".into();
+    caller.identity.as_mut().unwrap()["SessionType"] = json!("Session");
+    consumer
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO local_credentials(id,account,document) VALUES(?1,'000000000000','{}')",
+            [&caller.access_key],
+        )
+        .unwrap();
+    let snapshot = json!({"IdentityId":caller.identity.as_ref().unwrap()["UserId"],"Entity":{"Arn":caller.identity.as_ref().unwrap()["Arn"],"UserId":caller.identity.as_ref().unwrap()["UserId"],"UserName":"worker"},"Policies":[{"Statement":[{"Effect":"Allow","Action":"sqs:CreateQueue","Resource":arn("remote-session")}]}],"Boundary":null});
+    let router = axum::Router::new().fallback(move || {
+        let snapshot = snapshot.clone();
+        async move { axum::Json(snapshot) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let path = f.root.join("session-discovery.json");
+    std::fs::write(&path, json!({"services":{"iam":endpoint}}).to_string()).unwrap();
+    let discovery = aws_mock::discovery::Discovery::new(path).unwrap();
+    // Missing discovery must fail closed without permanently pinning an empty local owner.
+    assert_eq!(
+        sqs::handle_discovered(
+            &consumer,
+            &f.messages,
+            &caller,
+            "CreateQueue",
+            json!({"QueueName":"remote-session"}),
+            None
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "AccessDenied"
+    );
+    let queue = sqs::handle_discovered(
+        &consumer,
+        &f.messages,
+        &caller,
+        "CreateQueue",
+        json!({"QueueName":"remote-session"}),
+        Some(&discovery),
+    )
+    .await
+    .unwrap();
+    assert!(
+        queue["QueueUrl"]
+            .as_str()
+            .unwrap()
+            .ends_with("/remote-session")
+    );
+    assert_eq!(
+        consumer
+            .lock()
+            .unwrap()
+            .query_row("SELECT source FROM sqs_iam_sources", [], |row| row
+                .get::<_, String>(0))
+            .unwrap(),
+        "iam"
+    );
+    server.abort();
+    let _ = server.await;
+    assert_eq!(
+        sqs::handle_discovered(
+            &consumer,
+            &f.messages,
+            &caller,
+            "CreateQueue",
+            json!({"QueueName":"remote-session"}),
+            Some(&discovery)
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "AccessDenied"
+    );
+}
