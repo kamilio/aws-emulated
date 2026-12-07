@@ -108,6 +108,9 @@ pub(crate) fn handle(
             for name in names {
                 match load_optional(db, ctx, cluster_arn, &name)? {
                     Some((mut doc, _)) => {
+                        // A native build/start can hold the scheduler between ticks.
+                        // Report the same observed task states as DescribeTasks.
+                        observed_counts(db, ctx, &mut doc)?;
                         if !include.contains(&"TAGS") {
                             doc.as_object_mut().expect("service").remove("tags");
                         }
@@ -405,6 +408,43 @@ fn deploy(doc: &mut Value) {
         .expect("deployments")
         .insert(0, deployment);
     event(doc, "Started a new deployment");
+}
+fn observed_counts(db: &Connection, ctx: &Context, doc: &mut Value) -> Result<(), Error> {
+    let mut statement = db.prepare("SELECT json_extract(document,'$.startedBy'), json_extract(document,'$.lastStatus'), count(*) FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(internal,'$.serviceArn')=?4 GROUP BY 1,2")?;
+    let rows = statement
+        .query_map(
+            params![
+                ctx.account,
+                ctx.region,
+                required(doc, "clusterArn")?,
+                required(doc, "serviceArn")?
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (status, field) in [("RUNNING", "runningCount"), ("PENDING", "pendingCount")] {
+        doc[field] = json!(
+            rows.iter()
+                .filter(|(_, state, _)| state == status)
+                .map(|(_, _, count)| count)
+                .sum::<i64>()
+        );
+        for deployment in doc["deployments"].as_array_mut().expect("deployments") {
+            deployment[field] = json!(
+                rows.iter()
+                    .filter(|(id, state, _)| deployment["id"] == *id && state == status)
+                    .map(|(_, _, count)| count)
+                    .sum::<i64>()
+            );
+        }
+    }
+    Ok(())
 }
 fn event(doc: &mut Value, message: &str) {
     let events = doc["events"].as_array_mut().expect("events");

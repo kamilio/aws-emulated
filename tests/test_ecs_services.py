@@ -178,3 +178,39 @@ def test_zero_capacity_retains_definition_but_scale_up_checks_runtime(emulator):
         api.update_service(cluster='app', service='web', desiredCount=1)
     assert describe(api)['desiredCount'] == 0
     assert api.list_tasks(cluster='app')['taskArns'] == []
+
+
+def test_service_counts_follow_observed_tasks_while_scheduler_is_waiting(emulator):
+    import json
+    import sqlite3
+
+    _, endpoint, database = start(emulator)
+    api = client(endpoint)
+    cluster = api.create_cluster(clusterName='app')['cluster']['clusterArn']
+    definition(api)
+    created = service(api)
+    settled(api)
+    # Hold reconciliation as during a slow native operation. The API must not
+    # retain zero counters after RunTask or a container observation commits.
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE ecs_services SET internal=json_set(internal,'$.retryAt',?)", (time.time() + 600,))
+        for index, (status, account, region, owner) in enumerate([
+            ('PENDING', '000000000000', 'us-east-1', created['serviceArn']),
+            ('RUNNING', '000000000000', 'us-east-1', created['serviceArn']),
+            ('STOPPED', '000000000000', 'us-east-1', created['serviceArn']),
+            ('RUNNING', '111111111111', 'us-east-1', created['serviceArn']),
+            ('PENDING', '000000000000', 'eu-west-1', created['serviceArn']),
+            ('RUNNING', '000000000000', 'us-east-1', created['serviceArn'] + '-other'),
+        ]):
+            task = {'taskArn': cluster.replace(':cluster/', ':task/') + f'/{index:032x}',
+                    'startedBy': created['deployments'][0]['id'], 'lastStatus': status}
+            db.execute('INSERT INTO ecs_tasks VALUES (?,?,?,?,?,?)', (
+                account, region, cluster, task['taskArn'], json.dumps(task), json.dumps({'serviceArn': owner})))
+    observed = describe(api)
+    assert (observed['runningCount'], observed['pendingCount']) == (1, 1)
+    assert (observed['deployments'][0]['runningCount'], observed['deployments'][0]['pendingCount']) == (1, 1)
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE ecs_tasks SET document=json_set(document,'$.lastStatus','RUNNING') WHERE json_extract(document,'$.lastStatus')='PENDING'")
+    observed = describe(api)
+    assert (observed['runningCount'], observed['pendingCount']) == (2, 0)
+    assert (observed['deployments'][0]['runningCount'], observed['deployments'][0]['pendingCount']) == (2, 0)
