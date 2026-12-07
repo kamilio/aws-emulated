@@ -30,9 +30,9 @@ impl Routes {
         let used = self
             .namespaces
             .values()
-            .flat_map(|(_, routes)| routes.keys().copied())
+            .flat_map(|(_, routes)| routes.values().copied())
             .collect::<BTreeSet<_>>();
-        self.relays.retain(|address, _| used.contains(address));
+        self.relays.retain(|_, relay| used.contains(&relay.port));
     }
 }
 
@@ -169,16 +169,31 @@ impl Native {
         {
             return Err(Error::internal("Invalid native task network namespace"));
         }
-        let mut addresses = destinations(store, &internal["network"])?;
+        let mut addresses = destinations(store, &internal["network"])?
+            .into_iter()
+            .map(|address| (address, address))
+            .collect::<BTreeMap<_, _>>();
         let api = url::Url::parse(required(internal, "endpoint")?)
             .map_err(|_| invalid("Invalid ECS endpoint"))?;
         if let (Some(host), Some(port)) = (api.host_str(), api.port_or_known_default()) {
-            addresses.extend(address(host, port.into()));
+            if let Some(target) = address(
+                if host == "localhost" {
+                    "127.0.0.1"
+                } else {
+                    host
+                },
+                port.into(),
+            ) {
+                addresses.insert(target, target);
+                for port in [80, 443] {
+                    addresses.insert(SocketAddr::from(([169, 254, 170, 3], port)), target);
+                }
+            }
         }
         let mut state = self.state.lock().await;
         let mut routes = BTreeMap::new();
         let mut rules = String::from("*nat\n-F AWS_EMULATED_RESOURCES\n");
-        for target in addresses {
+        for (original, target) in addresses {
             if !state.resources.relays.contains_key(&target) {
                 let listener = AsyncListener::bind((Ipv4Addr::LOCALHOST, 0))
                     .await
@@ -205,8 +220,8 @@ impl Native {
                 state.resources.relays.insert(target, Relay { port, task });
             }
             let port = state.resources.relays[&target].port;
-            routes.insert(target, port);
-            rules.push_str(&format!("-A AWS_EMULATED_RESOURCES -p tcp -d {}/32 --dport {} -j DNAT --to-destination 10.0.2.2:{port}\n", target.ip(), target.port()));
+            routes.insert(original, port);
+            rules.push_str(&format!("-A AWS_EMULATED_RESOURCES -p tcp -d {}/32 --dport {} -j DNAT --to-destination 10.0.2.2:{port}\n", original.ip(), original.port()));
         }
         rules.push_str("COMMIT\n");
         if state
@@ -226,6 +241,7 @@ iptables -w -t nat -N AWS_EMULATED_RESOURCES 2>/dev/null || iptables -w -t nat -
 iptables-restore --wait --noflush <<'RULES'
 {rules}RULES
 iptables -w -t nat -C OUTPUT -d 127.0.0.0/8 -p tcp -j AWS_EMULATED_RESOURCES 2>/dev/null || iptables -w -t nat -A OUTPUT -d 127.0.0.0/8 -p tcp -j AWS_EMULATED_RESOURCES
+iptables -w -t nat -C OUTPUT -d 169.254.170.3/32 -p tcp -j AWS_EMULATED_RESOURCES 2>/dev/null || iptables -w -t nat -A OUTPUT -d 169.254.170.3/32 -p tcp -j AWS_EMULATED_RESOURCES
 iptables -w -t nat -C POSTROUTING -s 127.0.0.0/8 -d 10.0.2.2/32 -p tcp -j MASQUERADE 2>/dev/null || iptables -w -t nat -A POSTROUTING -s 127.0.0.0/8 -d 10.0.2.2/32 -p tcp -j MASQUERADE"#
         );
         let mut command = crate::docker::ssh(&self.root, self.ssh);

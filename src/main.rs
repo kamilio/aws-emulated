@@ -297,7 +297,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("--endpoint must be an HTTP(S) origin".into());
     }
-    let tls = if args.tls { Some(https::Authority::open(store.clone(), &endpoint).map_err(|e| e.to_string())?) } else { None };
+    #[cfg(feature = "ecs")]
+    let native_aws = args.ecs_native;
+    #[cfg(not(feature = "ecs"))]
+    let native_aws = false;
+    let tls = if args.tls || native_aws { Some(https::Authority::open(store.clone(), &endpoint, native_aws).map_err(|e| e.to_string())?) } else { None };
     #[cfg(feature = "lambda")]
     let functions = Arc::new(
         lambda::Runtimes::new(

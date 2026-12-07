@@ -83,18 +83,36 @@ with socket.create_connection((values['lb'],values['port']),timeout=5) as stream
 with context.wrap_socket(socket.create_connection(tuple(values['api']),timeout=5),server_hostname=values['api'][0]) as stream:
     stream.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')
     assert b'200 OK' in stream.makefile('rb').read()
+assert socket.gethostbyname('app.private.amazonaws.com')=='192.0.2.45'
+assert socket.gethostbyname('sts.us-east-1.amazonaws.com')=='169.254.170.3'
+assert socket.gethostbyname('sts.cn-north-1.amazonaws.com.cn')=='169.254.170.3'
+try:
+    with socket.create_connection(('169.254.170.3',443),timeout=5) as raw:
+        context.wrap_socket(raw,server_hostname='unrelated.example').close()
+except ssl.SSLError:
+    pass
+else:
+    raise AssertionError('API issued a certificate for an unrelated hostname')
+with context.wrap_socket(socket.create_connection(('sts.us-east-1.amazonaws.com',443),timeout=5),server_hostname='sts.us-east-1.amazonaws.com') as stream:
+    stream.sendall(values['sts'].encode())
+    response=stream.makefile('rb').read()
+    assert b'200 OK' in response and b'<Account>000000000000</Account>' in response,response
 print('verified')
 '''
 
 
 def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator):
-    process, endpoint, database = emulator('--tls', '--ecs-native', '--qemu', os.environ['AWS_MOCK_QEMU'],
+    process, endpoint, database = emulator('--ecs-native', '--dns-bind', '127.0.0.1:0', '--qemu', os.environ['AWS_MOCK_QEMU'],
         '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'], '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'])
     root=database.with_suffix(database.suffix+'.ecs')
     ecs,ec2,rds,cache,elb=(client(endpoint,name) for name in ['ecs','ec2','rds','elasticache','elbv2'])
     ecs.create_cluster(clusterName='app')
     vpc=ec2.create_vpc(CidrBlock='10.243.0.0/16')['Vpc']['VpcId']
     subnets=[ec2.create_subnet(VpcId=vpc,CidrBlock=f'10.243.{index}.0/24',AvailabilityZone=f'us-east-1{zone}')['Subnet']['SubnetId'] for index,zone in enumerate('ab',1)]
+    r53=client(endpoint,'route53')
+    zone=r53.create_hosted_zone(Name='private.amazonaws.com',CallerReference='native-resources',VPC={'VPCId':vpc,'VPCRegion':'us-east-1'})['HostedZone']['Id']
+    r53.change_resource_record_sets(HostedZoneId=zone,ChangeBatch={'Changes':[{'Action':'CREATE','ResourceRecordSet':{
+        'Name':'app.private.amazonaws.com','Type':'A','TTL':0,'ResourceRecords':[{'Value':'192.0.2.45'}]}}]})
     group=ec2.create_security_group(VpcId=vpc,GroupName='app',Description='native resource test')['GroupId']
     rds.create_db_subnet_group(DBSubnetGroupName='app',DBSubnetGroupDescription='app',SubnetIds=subnets)
     db=rds.create_db_instance(DBInstanceIdentifier='app',DBInstanceClass='db.t3.micro',Engine='postgres',EngineVersion='17',
@@ -134,6 +152,14 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator)
         from urllib.parse import urlparse
         origin=urlparse(endpoint)
         values={'write':True,'db':db,'cache':cached,'serverless':serverless,'blocked':[[foreign_lb['DNSName'],18081]],'lb':lb['DNSName'],'port':18081,'api':[origin.hostname,origin.port]}
+        from botocore.auth import SigV4Auth
+        from botocore.awsrequest import AWSRequest
+        from botocore.credentials import Credentials
+        payload='Action=GetCallerIdentity&Version=2011-06-15'
+        request=AWSRequest(method='POST',url='https://sts.us-east-1.amazonaws.com/',data=payload,
+            headers={'Host':'sts.us-east-1.amazonaws.com','Content-Type':'application/x-www-form-urlencoded','Content-Length':str(len(payload)),'Connection':'close'})
+        SigV4Auth(Credentials('000000000000','test'),'sts','us-east-1').add_auth(request)
+        values['sts']='POST / HTTP/1.1\r\n'+''.join(f'{k}: {v}\r\n' for k,v in request.headers.items())+'\r\n'+payload
         last_error=''
         def probe():
             nonlocal last_error

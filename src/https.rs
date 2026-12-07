@@ -41,9 +41,10 @@ pub struct Authority {
     hosts: Vec<String>,
     expires: i64,
     configurations: Mutex<HashMap<String, (std::time::Instant, Arc<rustls::ServerConfig>)>>,
+    native_aws: bool,
 }
 impl Authority {
-    pub fn open(store: Arc<Store>, endpoint: &url::Url) -> Result<Arc<Self>, Error> {
+    pub fn open(store: Arc<Store>, endpoint: &url::Url, native_aws: bool) -> Result<Arc<Self>, Error> {
         let material: Value = {
             let mut db = store.lock()?;
             let tx = db.transaction()?;
@@ -118,6 +119,7 @@ impl Authority {
             hosts.push(host);
         }
         let authority = Arc::new(Self {
+            native_aws,
             #[cfg(feature = "eventbridgev2")]
             store,
             expires,
@@ -140,6 +142,8 @@ impl Authority {
         let name = name.unwrap_or("localhost").to_ascii_lowercase();
         let key = if self.hosts.contains(&name) {
             String::new()
+        } else if self.native_aws && (name.ends_with(".amazonaws.com") || name.ends_with(".amazonaws.com.cn")) {
+            name.clone()
         } else {
             #[cfg(feature = "eventbridgev2")]
             {
@@ -199,6 +203,9 @@ impl Authority {
         )?;
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let config = Arc::new(config);
+        if cached.len() >= 256 {
+            cached.clear();
+        }
         cached.insert(key, (std::time::Instant::now(), config.clone()));
         Ok(config)
     }

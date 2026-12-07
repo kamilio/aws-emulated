@@ -105,6 +105,7 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
                 };
                 let names = saved
                     .iter()
+                    .filter(|v| v.as_str().is_some_and(|v| v.starts_with("--server=/")))
                     .map(|v| {
                         v.as_str()
                             .and_then(|v| v.strip_prefix("--server=/"))
@@ -117,10 +118,20 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
         };
         names.sort();
         names.dedup();
-        let forward = names
+        let mut forward = names
             .iter()
             .map(|zone| format!("--server=/{zone}/{endpoint}#{port}"))
             .collect::<Vec<_>>();
+        if tasks.native.is_some() {
+            // Standard SDK/custom SigV4 clients keep their AWS hostnames. Private
+            // Route 53 zones above remain more specific than this catch-all.
+            forward.extend([
+                "--address=/amazonaws.com/169.254.170.3".into(),
+                "--address=/amazonaws.com.cn/169.254.170.3".into(),
+                "--local=/amazonaws.com/".into(),
+                "--local=/amazonaws.com.cn/".into(),
+            ]);
+        }
         let configuration = format!(
             "{:x}",
             Sha256::digest(json!([image, forward]).to_string().as_bytes())
