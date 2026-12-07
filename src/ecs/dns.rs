@@ -123,6 +123,9 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
             .map(|zone| format!("--server=/{zone}/{endpoint}#{port}"))
             .collect::<Vec<_>>();
         if tasks.native.is_some() {
+            for (name, address) in endpoints::names(&tasks.store, account, &scope.0, &scope.1)? {
+                forward.push(format!("--host-record={name},{address}"));
+            }
             // Standard SDK/custom SigV4 clients keep their AWS hostnames. Private
             // Route 53 zones above remain more specific than this catch-all.
             forward.extend([
@@ -131,6 +134,11 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
                 "--local=/amazonaws.com/".into(),
                 "--local=/amazonaws.com.cn/".into(),
             ]);
+            for suffix in ["amazonaws.com", "amazonaws.com.cn"] {
+                for domain in [format!("elb.{}.{suffix}", scope.0), format!("{}.elb.{suffix}", scope.0), format!("{}.vpce.{suffix}", scope.0)] {
+                    forward.push(format!("--address=/{domain}/"));
+                }
+            }
         }
         let configuration = format!(
             "{:x}",

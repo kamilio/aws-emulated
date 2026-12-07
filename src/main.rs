@@ -225,6 +225,7 @@ struct App {
     )]
     store: Arc<Store>,
     endpoint: String,
+    native_aws: bool,
     #[cfg(feature = "eks")]
     clusters: Arc<aws_mock::eks::Clusters>,
     #[cfg(feature = "elasticache")]
@@ -438,6 +439,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         services: services.clone(),
         store: store.clone(),
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),
+        native_aws,
         #[cfg(feature = "sqs")]
         messages: Notify::new(),
         #[cfg(feature = "msk")]
@@ -1475,14 +1477,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "ecs")]
     let router = {
         let app = app.clone();
+        let certificate = tls.as_ref().map(|authority| authority.certificate().to_owned()).unwrap_or_default();
         router.route("/_aws/ecs/engine", axum::routing::post(move |ConnectInfo(connection): ConnectInfo<https::Connection>| {
             let app = app.clone();
+            let certificate = certificate.clone();
             async move {
                 use axum::response::IntoResponse;
                 if !connection.peer.ip().is_loopback() {
                     return axum::http::StatusCode::FORBIDDEN.into_response();
                 }
-                match app.tasks.container_engine().await {
+                match app.tasks.container_engine(&app.endpoint, &certificate).await {
                     Ok(socket) => axum::Json(serde_json::json!({"socket":socket})).into_response(),
                     Err(error) => (error.status, error.message).into_response(),
                 }
@@ -2246,7 +2250,12 @@ async fn dispatch(
             return error.json_response();
         }
     };
-    let respond = |result| {
+    let credentials = context.resolve_credentials(&app.store, &headers, &uri);
+    let respond = |result: Result<serde_json::Value, aws_mock::Error>| {
+        #[cfg(feature = "ecs")]
+        let result = result.map(|value| if app.native_aws {
+            aws_mock::ecs::endpoints::present(&request.service, &context, value)
+        } else { value });
         #[cfg(feature = "cloudwatch")]
         if request.cbor {
             return aws_mock::cloudwatch::cbor::respond(&request.action, result);
@@ -2261,7 +2270,7 @@ async fn dispatch(
         }
         protocol::respond(&request.service, &request.action, request.query, result)
     };
-    if let Err(error) = context.resolve_credentials(&app.store, &headers, &uri) {
+    if let Err(error) = credentials {
         return respond(Err(error));
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
@@ -2519,10 +2528,14 @@ async fn dispatch(
         "AwsEmulatedElbv2" if matches!(request.action.as_str(), "AcquireAutoScalingTargets" | "GetAutoScalingTargets" | "SyncAutoScalingTargets" | "ReleaseAutoScalingTargets") => elbv2::autoscaling::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ecs")]
         "AwsEmulatedEcs" if request.action == "ResolveLoadBalancerTarget" => app.tasks.resolve_load_balancer_target(&context, &request.input),
+        #[cfg(feature = "ecs")]
+        "AwsEmulatedEcs" if request.action == "ResolveEndpoint" => aws_mock::ecs::endpoints::resolve(&app.store, &context, &request.input),
         #[cfg(feature = "elbv2")]
         "AwsEmulatedElbv2" if matches!(request.action.as_str(), "AcquireEcsTargets" | "GetEcsTargets" | "ReleaseEcsTargets" | "RegisterEcsTaskTargets" | "GetEcsTaskTargets" | "ReleaseEcsTaskTargets") => elbv2::ecs::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "elbv2")]
         "AwsEmulatedElbv2" if request.action == "GetGatewayListener" => aws_mock::elbv2_catalog::gateway_listener_discovered(&app.store, &context, &request.input, app.services.as_ref()).await,
+        #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" if request.action == "RegisterMockVpcEndpointService" => ec2::privatelink::register_mock(&app, &context, &request.input),
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireEksCompute" | "ReleaseEksCompute" | "ReadEksCompute" | "AllocateEksWorker" | "ReleaseEksWorker" | "ReadEksWorker" | "CheckpointEksWorker") => {
             let _operation = app.store.ec2_operations.lock().await;

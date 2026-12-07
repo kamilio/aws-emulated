@@ -13,6 +13,7 @@ import requests
 from test_ecs_native import client, until, qmp
 from test_ecs_native_network import podman
 from test_ecs_network import configuration
+from test_elbv2_network import echo, target
 
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS_NATIVE') != '1' or os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native ECS, PostgreSQL and Valkey')
 
@@ -97,11 +98,30 @@ with context.wrap_socket(socket.create_connection(('sts.us-east-1.amazonaws.com'
     stream.sendall(values['sts'].encode())
     response=stream.makefile('rb').read()
     assert b'200 OK' in response and b'<Account>000000000000</Account>' in response,response
+try:
+    with socket.create_connection((values['private'],80),timeout=2) as stream:
+        greeting=stream.recv(1)
+        if values['private_allowed']:
+            assert greeting==b'A',greeting
+            stream.sendall(b'private native task'); assert stream.recv(100)==b'private native task'
+        else:
+            assert not greeting,'PrivateLink allowed a denied task'
+except OSError:
+    if values['private_allowed']: raise
+with socket.create_connection((values['mock'],80),timeout=2) as stream:
+    assert stream.recv(1)==b'A'
+    stream.sendall(b'external mock'); assert stream.recv(100)==b'external mock'
 print('verified')
 '''
 
 
-def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator):
+@pytest.fixture
+def echo_backend():
+    with echo() as backend:
+        yield backend
+
+
+def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator, echo_backend):
     process, endpoint, database = emulator('--ecs-native', '--dns-bind', '127.0.0.1:0', '--qemu', os.environ['AWS_MOCK_QEMU'],
         '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'], '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'])
     root=database.with_suffix(database.suffix+'.ecs')
@@ -123,17 +143,50 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator)
         CacheNodeType='cache.t3.micro',NumCacheClusters=1,CacheSubnetGroupName='app',SecurityGroupIds=[group],
         TransitEncryptionEnabled=True,SnapshotRetentionLimit=0)['ReplicationGroup']['NodeGroups'][0]['PrimaryEndpoint']
     lb=elb.create_load_balancer(Name='app',Type='application',Scheme='internal',Subnets=subnets,SecurityGroups=[group])['LoadBalancers'][0]
-    listener=elb.create_listener(LoadBalancerArn=lb['LoadBalancerArn'],Protocol='HTTP',Port=18081,
+    listener=elb.create_listener(LoadBalancerArn=lb['LoadBalancerArn'],Protocol='HTTP',Port=80,
         DefaultActions=[{'Type':'fixed-response','FixedResponseConfig':{'StatusCode':'200','ContentType':'text/plain','MessageBody':'local resource'}}])['Listeners'][0]
+    nlb=elb.create_load_balancer(Name='private-native',Type='network',Scheme='internal',Subnets=subnets[:1])['LoadBalancers'][0]
+    tg=target(elb,vpc,echo_backend[0])
+    elb.register_targets(TargetGroupArn=tg['TargetGroupArn'],Targets=[{'Id':'127.0.0.1','Port':echo_backend[0]}])
+    elb.create_listener(LoadBalancerArn=nlb['LoadBalancerArn'],Protocol='TCP',Port=80,
+        DefaultActions=[{'Type':'forward','TargetGroupArn':tg['TargetGroupArn']}])
+    service=ec2.create_vpc_endpoint_service_configuration(NetworkLoadBalancerArns=[nlb['LoadBalancerArn']],AcceptanceRequired=False)['ServiceConfiguration']
+    endpoint_group=ec2.create_security_group(VpcId=vpc,GroupName='endpoint',Description='PrivateLink test')['GroupId']
+    permission={'IpProtocol':'tcp','FromPort':80,'ToPort':80,'UserIdGroupPairs':[{'GroupId':group}]}
+    ec2.authorize_security_group_ingress(GroupId=endpoint_group,IpPermissions=[permission])
+    private=ec2.create_vpc_endpoint(VpcId=vpc,VpcEndpointType='Interface',ServiceName=service['ServiceName'],SubnetIds=subnets[:1],SecurityGroupIds=[endpoint_group])['VpcEndpoint']
+    private_name=private['DnsEntries'][0]['DnsName']
+    assert re.fullmatch(r'vpce-[0-9a-f]{17}-[0-9a-f]+\.vpce-svc-[0-9a-f]{17}\.us-east-1\.vpce\.amazonaws\.com',private_name)
+    mock_service='com.amazonaws.vpce.us-east-1.vpce-svc-0123456789abcdef0'
+    mock_input={'ServiceName':mock_service,'Target':f'127.0.0.1:{echo_backend[0]}','Port':80}
+    def register_mock(value):
+        return requests.post(endpoint,headers={'X-Amz-Target':'AwsEmulatedEc2.RegisterMockVpcEndpointService','Content-Type':'application/x-amz-json-1.1'},json=value,timeout=5)
+    assert register_mock(dict(mock_input,Target='203.0.113.1:80')).status_code==400
+    assert register_mock(dict(mock_input,ServiceName=service['ServiceName'])).status_code==400
+    assert register_mock(mock_input).status_code==200
+    mock_group=ec2.create_security_group(VpcId=vpc,GroupName='mock-endpoint',Description='External mock')['GroupId']
+    ec2.authorize_security_group_ingress(GroupId=mock_group,IpPermissions=[permission])
+    mock=ec2.create_vpc_endpoint(VpcId=vpc,VpcEndpointType='Interface',ServiceName=mock_service,SubnetIds=subnets[:1],SecurityGroupIds=[mock_group])['VpcEndpoint']
+    assert mock['State']=='pendingAcceptance'
+    ec2.accept_vpc_endpoint_connections(ServiceId=mock_service.rsplit('.',1)[1],VpcEndpointIds=[mock['VpcEndpointId']])
     serverless=cache.create_serverless_cache(ServerlessCacheName='serverless',Engine='valkey',MajorEngineVersion='8',
         SubnetIds=subnets,SecurityGroupIds=[group])['ServerlessCache']['Endpoint']
     foreign_vpc=ec2.create_vpc(CidrBlock='10.244.0.0/16')['Vpc']['VpcId']
     foreign_subnets=[ec2.create_subnet(VpcId=foreign_vpc,CidrBlock=f'10.244.{i}.0/24',AvailabilityZone=f'us-east-1{z}')['Subnet']['SubnetId'] for i,z in enumerate('ab',1)]
     foreign_lb=elb.create_load_balancer(Name='foreign',Type='application',Scheme='internal',Subnets=foreign_subnets)['LoadBalancers'][0]
-    elb.create_listener(LoadBalancerArn=foreign_lb['LoadBalancerArn'],Protocol='HTTP',Port=18081,
+    elb.create_listener(LoadBalancerArn=foreign_lb['LoadBalancerArn'],Protocol='HTTP',Port=80,
         DefaultActions=[{'Type':'fixed-response','FixedResponseConfig':{'StatusCode':'200'}}])
     # The resource is alive on the host; namespace isolation must block it.
-    assert requests.get(f"http://{foreign_lb['DNSName']}:18081",timeout=5).status_code==200
+    def local_url(url):
+        response=requests.post(endpoint,headers={'X-Amz-Target':'AwsEmulatedEcs.ResolveEndpoint','Content-Type':'application/x-amz-json-1.1'},json={'Url':url},timeout=5)
+        assert response.status_code==200,response.text
+        return response.json()['Url']
+    assert requests.get(local_url(f"http://{foreign_lb['DNSName']}"),timeout=5).status_code==200
+    assert lb['DNSName'].endswith('.us-east-1.elb.amazonaws.com')
+    queue=client(endpoint,'sqs').create_queue(QueueName='native')['QueueUrl']
+    assert queue=='https://sqs.us-east-1.amazonaws.com/000000000000/native'
+    client(endpoint,'sqs').send_message(QueueUrl=queue,MessageBody='local-only')
+    assert client(endpoint,'sqs').receive_message(QueueUrl=queue)['Messages'][0]['Body']=='local-only'
     ecs.register_task_definition(family='resources',networkMode='awsvpc',requiresCompatibilities=['FARGATE'],cpu='256',memory='512',
         containerDefinitions=[{'name':'app','image':'docker.io/library/python:3.13-alpine','readonlyRootFilesystem':True,'user':'1000:1000','environment':[{'name':'SSL_CERT_FILE','value':'/app/custom-ca.pem'}],'entryPoint':['sh','-ec'],'command':['exec sleep 900'],'stopTimeout':2}])
     try:
@@ -151,7 +204,7 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator)
             '-o',f'UserKnownHostsFile={root}/known_hosts','root@127.0.0.1',shlex.join(['podman','exec','-i',running['containers'][0]['runtimeId'],'python3','-c',PROBE])]
         from urllib.parse import urlparse
         origin=urlparse(endpoint)
-        values={'write':True,'db':db,'cache':cached,'serverless':serverless,'blocked':[[foreign_lb['DNSName'],18081]],'lb':lb['DNSName'],'port':18081,'api':[origin.hostname,origin.port]}
+        values={'mock':mock['DnsEntries'][0]['DnsName'],'private':private_name,'private_allowed':True,'write':True,'db':db,'cache':cached,'serverless':serverless,'blocked':[[foreign_lb['DNSName'],80]],'lb':lb['DNSName'],'port':80,'api':[origin.hostname,origin.port]}
         from botocore.auth import SigV4Auth
         from botocore.awsrequest import AWSRequest
         from botocore.credentials import Credentials
@@ -170,9 +223,19 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator)
             try: until(probe)
             except AssertionError: pytest.fail(last_error)
         verified()
+        values['private_allowed']=False
+        ec2.revoke_security_group_ingress(GroupId=endpoint_group,IpPermissions=[permission])
+        verified()
+        ec2.authorize_security_group_ingress(GroupId=endpoint_group,IpPermissions=[permission])
+        ec2.authorize_security_group_egress(GroupId=group,IpPermissions=[{'IpProtocol':'tcp','FromPort':80,'ToPort':80,'UserIdGroupPairs':[{'GroupId':mock_group}]}])
+        ec2.revoke_security_group_egress(GroupId=group,IpPermissions=[{'IpProtocol':'-1','IpRanges':[{'CidrIp':'0.0.0.0/0'}]}])
+        verified()
+        ec2.authorize_security_group_egress(GroupId=group,IpPermissions=[{'IpProtocol':'tcp','FromPort':80,'ToPort':80,'UserIdGroupPairs':[{'GroupId':endpoint_group}]}])
+        values['private_allowed']=True
+        verified()
         values['write']=False
-        elb.modify_listener(ListenerArn=listener['ListenerArn'],Port=18082)
-        values['port']=18082
+        elb.modify_listener(ListenerArn=listener['ListenerArn'],Port=81)
+        values['port']=81
         verified()
         process.terminate(); assert process.wait(timeout=20)==0
         process,restored,_=emulator(); assert restored==endpoint
@@ -190,6 +253,8 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator)
                 return False
             return True
         until(relays_closed)
+        with sqlite3.connect(database) as connection:
+            assert connection.execute('SELECT count(*) FROM ecs_native_sources WHERE task=?',[arn]).fetchone()[0]==0
     finally:
         process.terminate(); process.wait(timeout=20)
         try:qmp(root,'quit')

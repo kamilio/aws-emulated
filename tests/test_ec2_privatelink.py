@@ -163,3 +163,44 @@ def test_nlb_private_link_enforcement_setting_roundtrips(emulator):
     assert elb.describe_load_balancers(LoadBalancerArns=[lb['LoadBalancerArn']])['LoadBalancers'][0][field] == 'off'
     failure('ValidationError', elb.set_security_groups, LoadBalancerArn=lb['LoadBalancerArn'], SecurityGroups=[sg], **{field: 'invalid'})
     assert elb.describe_load_balancers(LoadBalancerArns=[lb['LoadBalancerArn']])['LoadBalancers'][0][field] == 'off'
+
+
+def test_external_service_mock_registration_update_and_ownership(emulator):
+    import requests
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+    from test_elbv2 import free_port
+    import json
+
+    _, endpoint, _ = emulator()
+    ec2 = client(endpoint, 'ec2')
+    service = 'com.amazonaws.vpce.us-east-1.vpce-svc-0123456789abcdef0'
+    logical = free_port()
+    def register(target, account='000000000000'):
+        request = AWSRequest(method='POST', url=endpoint, data=json.dumps({'ServiceName':service,'Target':target,'Port':logical}),
+            headers={'X-Amz-Target':'AwsEmulatedEc2.RegisterMockVpcEndpointService','Content-Type':'application/x-amz-json-1.1'})
+        SigV4Auth(Credentials(account, 'test'), 'ec2', 'us-east-1').add_auth(request)
+        return requests.post(endpoint, headers=dict(request.headers), data=request.body, timeout=5)
+    assert register('203.0.113.1:80').status_code == 400
+    with echo() as (first, _), echo(b'B') as (second, _):
+        registered = register(f'127.0.0.1:{first}')
+        assert registered.status_code == 200, registered.text
+        assert register(f'127.0.0.1:{first}', '222222222222').status_code == 400
+        vpc, subnets = network(ec2)
+        sg = ec2.create_security_group(VpcId=vpc,GroupName='mock',Description='mock endpoint')['GroupId']
+        ec2.authorize_security_group_ingress(GroupId=sg,IpPermissions=[{'IpProtocol':'tcp','FromPort':logical,'ToPort':logical,'IpRanges':[{'CidrIp':'127.0.0.0/8'}]}])
+        e = ec2.create_vpc_endpoint(VpcId=vpc,VpcEndpointType='Interface',ServiceName=service,SubnetIds=subnets[:1],SecurityGroupIds=[sg])['VpcEndpoint']
+        assert e['State'] == 'pendingAcceptance'
+        ec2.accept_vpc_endpoint_connections(ServiceId=registered.json()['ServiceId'],VpcEndpointIds=[e['VpcEndpointId']])
+        address = (e['DnsEntries'][0]['DnsName'],logical)
+        with wait(lambda:connect(address)) as stream:
+            stream.sendall(b'mocked'); assert exact(stream,6) == b'mocked'
+        assert register(f'127.0.0.1:{second}').status_code == 200
+        def updated():
+            try:
+                with socket.create_connection(address,timeout=1) as stream:
+                    return stream.recv(1) == b'B'
+            except OSError: return False
+        wait(updated)
+        assert ec2.describe_vpc_endpoints(VpcEndpointIds=[e['VpcEndpointId']])['VpcEndpoints'][0]['State'] == 'available'

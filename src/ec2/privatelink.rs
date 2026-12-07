@@ -17,6 +17,58 @@ pub(super) fn handles(action: &str) -> bool {
             | "DescribeVpcEndpointConnections"
     )
 }
+/// Supply the local implementation of a PrivateLink service owned outside the stack.
+pub(crate) fn register_mock(app: &App, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let name = required(input, "ServiceName")?;
+    let prefix = format!("com.amazonaws.vpce.{}.vpce-svc-", ctx.region);
+    let suffix = name
+        .strip_prefix(&prefix)
+        .filter(|v| v.len() == 17 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| invalid("Expected a PrivateLink service name in the caller region"))?;
+    let target = required(input, "Target")?
+        .parse::<std::net::SocketAddr>()
+        .map_err(|_| invalid("Target must be a loopback IP address and port"))?;
+    if !target.ip().is_loopback() || target.port() == 0 {
+        return Err(invalid(
+            "Target must be a loopback IP address and nonzero port",
+        ));
+    }
+    let port = input["Port"]
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|v| *v > 0)
+        .ok_or_else(|| invalid("Port must be between 1 and 65535"))?;
+    let id = format!("vpce-svc-{suffix}");
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let exists: Option<(String,String)> = tx.query_row("SELECT account,attributes FROM ec2_resources WHERE region=?1 AND kind='vpc-endpoint-service' AND id=?2", params![ctx.region,id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let mut attrs = if let Some((owner, raw)) = exists {
+        if owner != ctx.account {
+            return Err(Error::new(
+                "ResourceInUse",
+                "Service name belongs to another account",
+            ));
+        }
+        let attrs: Value = serde_json::from_str(&raw)?;
+        if attrs.get("mockTarget").is_none() {
+            return Err(Error::new(
+                "ResourceInUse",
+                "Cannot replace a load balancer service with a mock",
+            ));
+        }
+        attrs
+    } else {
+        let doc = json!({"serviceId":id,"serviceName":name,"serviceState":"Available","serviceType":[{"serviceType":"Interface"}],"availabilityZoneSet":[format!("{}a",ctx.region),format!("{}b",ctx.region),format!("{}c",ctx.region)],"acceptanceRequired":true,"networkLoadBalancerArnSet":[],"baseEndpointDnsNameSet":[],"supportedIpAddressTypeSet":["ipv4"],"managesVpcEndpoints":false,"tagSet":[]});
+        save(&tx, ctx, "vpc-endpoint-service", &id, &doc)?;
+        json!({"principals":[]})
+    };
+    attrs["mockTarget"] = json!(target.to_string());
+    attrs["mockPort"] = json!(port);
+    save_private(&tx, ctx, &id, &attrs)?;
+    tx.commit()?;
+    Ok(json!({"ServiceId":id,"ServiceName":name}))
+}
+
 fn private(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     let raw: String = db.query_row("SELECT attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='vpc-endpoint-service' AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0))?;
     Ok(serde_json::from_str(&raw)?)

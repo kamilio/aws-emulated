@@ -16,6 +16,7 @@ struct Listener {
     ctx: ContextKey,
     endpoint: String,
     address: SocketAddr,
+    port: u16,
     targets: Vec<SocketAddr>,
 }
 #[derive(Clone, PartialEq)]
@@ -40,24 +41,38 @@ fn wanted(app: &App) -> Result<BTreeMap<String, Listener>, Error> {
     if !cfg!(feature = "elbv2") {
         return Ok(result);
     }
-    let mut query=db.prepare("SELECT account,region,document FROM ec2_resources WHERE kind='vpc-endpoint' AND json_extract(document,'$.vpcEndpointType')='Interface' AND json_extract(document,'$.state')='available'")?;
+    let mut query=db.prepare("SELECT account,region,document,attributes FROM ec2_resources WHERE kind='vpc-endpoint' AND json_extract(document,'$.vpcEndpointType')='Interface' AND json_extract(document,'$.state')='available'")?;
     let endpoints = query
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (account, region, raw) in endpoints {
+    for (account, region, raw, attributes) in endpoints {
+        let mut attributes: Value = serde_json::from_str(&attributes)?;
+        let mut changed = false;
         let endpoint: Value = serde_json::from_str(&raw)?;
-        let service:Option<(String,String)>=db.query_row("SELECT account,document FROM ec2_resources WHERE region=?1 AND kind='vpc-endpoint-service' AND json_extract(document,'$.serviceName')=?2",params![region,text(&endpoint,"serviceName")],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        let Some((owner, raw)) = service else {
+        let service:Option<(String,String,String)>=db.query_row("SELECT account,document,attributes FROM ec2_resources WHERE region=?1 AND kind='vpc-endpoint-service' AND json_extract(document,'$.serviceName')=?2",params![region,text(&endpoint,"serviceName")],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((owner, raw, service_attributes)) = service else {
             continue;
         };
         let service: Value = serde_json::from_str(&raw)?;
         let mut ports: BTreeMap<u16, Vec<SocketAddr>> = BTreeMap::new();
+        let service_attributes: Value = serde_json::from_str(&service_attributes)?;
+        if let (Some(target), Some(port)) = (
+            service_attributes["mockTarget"].as_str(),
+            service_attributes["mockPort"].as_u64(),
+        ) {
+            ports.entry(port as u16).or_default().push(
+                target
+                    .parse()
+                    .map_err(|_| Error::internal("Invalid mock endpoint target"))?,
+            );
+        }
         for arn in service["networkLoadBalancerArnSet"]
             .as_array()
             .into_iter()
@@ -68,17 +83,21 @@ fn wanted(app: &App) -> Result<BTreeMap<String, Listener>, Error> {
             let Some(host) = host.and_then(|v| v.parse::<IpAddr>().ok()) else {
                 continue;
             };
-            let mut q=db.prepare("SELECT document FROM elbv2_resources WHERE account=?1 AND region=?2 AND kind='listener' AND json_extract(document,'$.LoadBalancerArn')=?3")?;
-            for raw in q.query_map(params![owner, region, arn], |r| r.get::<_, String>(0))? {
-                let listener: Value = serde_json::from_str(&raw?)?;
+            let mut q=db.prepare("SELECT document,internal FROM elbv2_resources WHERE account=?1 AND region=?2 AND kind='listener' AND json_extract(document,'$.LoadBalancerArn')=?3")?;
+            for row in q.query_map(params![owner, region, arn], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (raw, internal) = row?;
+                let listener: Value = serde_json::from_str(&raw)?;
+                let internal: Value = serde_json::from_str(&internal)?;
                 if !matches!(listener["Protocol"].as_str(), Some("TCP" | "TLS")) {
                     continue;
                 }
                 let port = listener["Port"].as_u64().unwrap_or(0) as u16;
-                ports
-                    .entry(port)
-                    .or_default()
-                    .push(SocketAddr::new(host, port));
+                ports.entry(port).or_default().push(SocketAddr::new(
+                    host,
+                    internal["nativePort"].as_u64().unwrap_or(port.into()) as u16,
+                ));
             }
         }
         for (port, targets) in ports {
@@ -87,6 +106,23 @@ fn wanted(app: &App) -> Result<BTreeMap<String, Listener>, Error> {
                 .as_str()
                 .and_then(|v| v.parse().ok())
                 .ok_or_else(|| Error::internal("Invalid endpoint address"))?;
+            let physical_port = if app.native_aws {
+                if let Some(saved) = attributes["nativePorts"][port.to_string()].as_u64() {
+                    saved as u16
+                } else {
+                    let reserved = std::net::TcpListener::bind(SocketAddr::new(host, 0))
+                        .map_err(|e| Error::internal(e.to_string()))?;
+                    let selected = reserved
+                        .local_addr()
+                        .map_err(|e| Error::internal(e.to_string()))?
+                        .port();
+                    attributes["nativePorts"][port.to_string()] = json!(selected);
+                    changed = true;
+                    selected
+                }
+            } else {
+                port
+            };
             result.insert(
                 format!("{account}/{region}/{id}/{port}"),
                 Listener {
@@ -95,10 +131,14 @@ fn wanted(app: &App) -> Result<BTreeMap<String, Listener>, Error> {
                         region: region.clone(),
                     },
                     endpoint: id.to_owned(),
-                    address: SocketAddr::new(host, port),
+                    address: SocketAddr::new(host, physical_port),
+                    port,
                     targets,
                 },
             );
+        }
+        if changed {
+            db.execute("UPDATE ec2_resources SET attributes=?1 WHERE account=?2 AND region=?3 AND kind='vpc-endpoint' AND id=?4", params![attributes.to_string(),account,region,endpoint["vpcEndpointId"].as_str()])?;
         }
     }
     Ok(result)
@@ -118,7 +158,11 @@ fn tcp(rule: &Value, protocol: &str, from: &Value, to: &Value, port: u16) -> boo
                 .zip(to.as_u64())
                 .is_some_and(|(a, b)| a <= port as u64 && b >= port as u64)
 }
-fn admitted(app: &App, config: &Listener, peer: SocketAddr) -> Result<(Value, bool), Error> {
+fn admitted(
+    app: &App,
+    config: &Listener,
+    peer: SocketAddr,
+) -> Result<(Value, SocketAddr, bool), Error> {
     let db = app.store.lock()?;
     let ctx = config.context();
     let endpoint = load(&db, &ctx, "vpc-endpoint", &config.endpoint)?;
@@ -126,22 +170,63 @@ fn admitted(app: &App, config: &Listener, peer: SocketAddr) -> Result<(Value, bo
         .as_str()
         .ok_or_else(|| Error::internal("Endpoint has no interface"))?;
     let eni = load(&db, &ctx, "network-interface", id)?;
-    let allowed = endpoint["state"] == "available"
-        && list(&db, &ctx, "security-group-rule")?.iter().any(|r| {
+    let source: Option<Value> = if app.native_aws {
+        let raw: Option<String> = db.query_row("SELECT e.document FROM ecs_native_sources s JOIN ec2_resources e ON e.account=s.account AND e.region=s.region AND e.kind='network-interface' AND e.id=s.interface WHERE s.address=?1 AND s.account=?2 AND s.region=?3", params![peer.ip().to_string(),ctx.account,ctx.region], |r| r.get(0)).optional()?;
+        raw.map(|raw| serde_json::from_str(&raw)).transpose()?
+    } else {
+        None
+    };
+    let peer = if let Some(source) = &source {
+        if source["vpcId"] != endpoint["vpcId"] {
+            return Ok((eni, peer, false));
+        }
+        SocketAddr::new(
+            required(source, "privateIpAddress")?
+                .parse()
+                .map_err(|_| Error::internal("Invalid native task address"))?,
+            peer.port(),
+        )
+    } else {
+        peer
+    };
+    let rules = list(&db, &ctx, "security-group-rule")?;
+    let groups = |eni: &Value, group: &Value| {
+        eni["groupSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|g| g["groupId"] == *group)
+    };
+    let matches_peer = |rule: &Value, address: IpAddr, other: Option<&Value>| {
+        contains(&rule["cidrIpv4"], address)
+            || other.is_some_and(|eni| groups(eni, &rule["referencedGroupInfo"]["groupId"]))
+    };
+    let egress = source.as_ref().is_none_or(|source| {
+        rules.iter().any(|r| {
+            r["isEgress"] == true
+                && groups(source, &r["groupId"])
+                && matches_peer(
+                    r,
+                    eni["privateIpAddress"]
+                        .as_str()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(config.address.ip()),
+                    Some(&eni),
+                )
+                && tcp(r, "ipProtocol", &r["fromPort"], &r["toPort"], config.port)
+        })
+    });
+    let allowed = egress
+        && endpoint["state"] == "available"
+        && rules.iter().any(|r| {
             r["isEgress"] == false
                 && eni["groupSet"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .any(|g| g["groupId"] == r["groupId"])
-                && contains(&r["cidrIpv4"], peer.ip())
-                && tcp(
-                    r,
-                    "ipProtocol",
-                    &r["fromPort"],
-                    &r["toPort"],
-                    config.address.port(),
-                )
+                && matches_peer(r, peer.ip(), source.as_ref())
+                && tcp(r, "ipProtocol", &r["fromPort"], &r["toPort"], config.port)
         });
     let acl = list(&db, &ctx, "network-acl")?.into_iter().find(|a| {
         a["associationSet"]
@@ -163,17 +248,13 @@ fn admitted(app: &App, config: &Listener, peer: SocketAddr) -> Result<(Value, bo
                         "protocol",
                         &r["portRange"]["from"],
                         &r["portRange"]["to"],
-                        if egress {
-                            peer.port()
-                        } else {
-                            config.address.port()
-                        },
+                        if egress { peer.port() } else { config.port },
                     )
             })
             .min_by_key(|r| r["ruleNumber"].as_u64().unwrap_or(32767))
             .is_some_and(|r| r["ruleAction"] == "allow")
     });
-    Ok((eni, allowed && acl_allowed))
+    Ok((eni, peer, allowed && acl_allowed))
 }
 async fn serve(app: Weak<App>, config: Listener, listener: TcpListener) {
     let mut connections = JoinSet::new();
@@ -184,10 +265,10 @@ async fn serve(app: Weak<App>, config: Listener, listener: TcpListener) {
             incoming=listener.accept()=>{
                 let Ok((mut incoming,peer))=incoming else{break};
             if incoming.set_nodelay(true).is_err(){continue;}let Some(app)=app.upgrade()else{break};
-                let Ok((eni,allowed))=admitted(&app,&config,peer)else{continue};
+                let Ok((eni,peer,allowed))=admitted(&app,&config,peer)else{continue};
                 let recorder=app.instances.network.flow_logs();
                 let ctx=config.context();
-                let flow=super::super::flow_logs::Flow::tcp(&ctx,&eni,peer,config.address.port(),allowed);
+                let flow=super::super::flow_logs::Flow::tcp(&ctx,&eni,peer,config.port,allowed);
                 if !allowed{recorder.record(flow,0,1);continue;}
                 let target=config.targets[sequence%config.targets.len()];sequence=sequence.wrapping_add(1);
                 connections.spawn(async move{

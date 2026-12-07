@@ -203,7 +203,9 @@ pub(crate) fn restore(app: &Arc<App>) -> Result<(), Error> {
                 required(&listener, "LoadBalancerArn")?,
             )?
         };
-        let socket = super::control::bind(&lb, &listener)?;
+        let (_, mut private) = load(&*app.store.lock()?, &ctx, "listener", required(&listener, "ListenerArn")?)?;
+        let socket = super::control::bind(&lb, &listener, &mut private, app.native_aws)?;
+        if app.native_aws { save(&*app.store.lock()?, &ctx, "listener", &listener, &private)?; }
         app.load_balancers.start(app, ctx, &listener, socket)?;
     }
     Ok(())

@@ -85,10 +85,10 @@ pub(crate) async fn run(mut args: Args, mut bind: SocketAddr, tls: bool) -> Resu
         result = serve(&args, bind, tls, &publication, &mut children, &mut applications) => result,
         _ = crate::shutdown() => Ok(()),
     };
-    // Stop advertising the stack before draining it, but retain exclusive ownership.
-    publication.clear();
-    stop_applications(&mut applications, 120).await;
+    // Draining applications still need service discovery to release AWS resources.
+    stop_applications(&mut applications, 180).await;
     stop(&mut children, 15).await;
+    publication.clear();
     result
 }
 

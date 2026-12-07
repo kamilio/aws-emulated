@@ -608,10 +608,10 @@ fn remove_listener(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Erro
     }
     delete(db, ctx, "listener", arn)
 }
-pub(super) fn bind(lb: &Value, listener: &Value) -> Result<TcpListener, Error> {
+pub(super) fn bind(lb: &Value, listener: &Value, private: &mut Value, native: bool) -> Result<TcpListener, Error> {
     let socket = TcpListener::bind((
         required(lb, "DNSName")?,
-        listener["Port"].as_u64().expect("port") as u16,
+        if native { private["nativePort"].as_u64().unwrap_or(0) } else { listener["Port"].as_u64().expect("port") } as u16,
     ))
     .map_err(|e| {
         Error::new(
@@ -622,6 +622,7 @@ pub(super) fn bind(lb: &Value, listener: &Value) -> Result<TcpListener, Error> {
     socket
         .set_nonblocking(true)
         .map_err(|e| Error::internal(e.to_string()))?;
+    if native { private["nativePort"] = json!(socket.local_addr().map_err(|e| Error::internal(e.to_string()))?.port()); }
     Ok(socket)
 }
 pub(super) fn prepare_load_balancer(
@@ -1138,7 +1139,8 @@ pub(super) fn handle(
                     }
                 }
                 if creating || old_port != listener["Port"] {
-                    start = Some((listener.clone(), bind(&lb, &listener)?));
+                    private.as_object_mut().expect("listener state").remove("nativePort");
+                    start = Some((listener.clone(), bind(&lb, &listener, &mut private, app.native_aws)?));
                 }
                 save(&tx, ctx, "listener", &listener, &private)?;
                 if lb["Type"] != "network" {

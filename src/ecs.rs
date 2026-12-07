@@ -17,6 +17,7 @@ mod dependencies;
 mod deployments;
 mod discovery;
 mod dns;
+pub mod endpoints;
 mod forward;
 mod health;
 mod images;

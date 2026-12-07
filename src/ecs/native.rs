@@ -42,6 +42,7 @@ struct State {
     stopping: bool,
     forwarded: BTreeSet<String>,
     credentials: Option<String>,
+    registry: Option<String>,
     resources: resources::Routes,
     engine: Option<JoinHandle<()>>,
     engine_directory: Option<fs::File>,
@@ -120,7 +121,7 @@ impl Native {
             }
         }
         if !image.is_file() {
-            return Err(Error::internal(format!("Missing ECS cloud image {}. Run scripts/install-ec2-runtime.py manually from the aws-emulated checkout and supply --ecs-image.", image.display())));
+            return Err(Error::internal(format!("Missing ECS cloud image {}. Run scripts/install-ec2-runtime.py manually from the aws-emulated checkout and set AWS_MOCK_ECS_IMAGE (or supply --ecs-image).", image.display())));
         }
         let root = fs::canonicalize(database)
             .map_err(io)?
@@ -246,6 +247,7 @@ impl Native {
             state.stopping = false;
             state.forwarded.clear();
             state.credentials = None;
+            state.registry = None;
             state.resources = resources::Routes::default();
             if state.ssh_listener.is_none() {
                 state.ssh_listener = Some(TcpListener::bind(("127.0.0.1", self.ssh)).map_err(io)?);
@@ -558,10 +560,42 @@ done"#));
     }
     /// Expose the real Podman API to its remote client. The client and Buildah
     /// own Dockerfile and ignore-file semantics; the emulator only transports IO.
-    pub(super) async fn engine_socket(&self) -> Result<Option<PathBuf>, Error> {
+    pub(super) async fn engine_socket(&self, endpoint: &str, certificate: &str) -> Result<Option<PathBuf>, Error> {
         self.state.lock().await.engine_until = Some(std::time::Instant::now() + Duration::from_secs(60));
         if !self.ensure().await? { return Ok(None); }
         let mut state = self.state.lock().await;
+        let url = url::Url::parse(endpoint).map_err(|_| invalid("Invalid registry endpoint"))?;
+        let host = url.host_str().ok_or_else(|| invalid("Missing registry host"))?;
+        let ip = if host == "localhost" { std::net::Ipv4Addr::LOCALHOST } else {
+            host.parse::<std::net::Ipv4Addr>().map_err(|_| invalid("Native registry requires a local IPv4 endpoint"))?
+        };
+        if !ip.is_loopback() { return Err(invalid("Native registry requires a loopback endpoint")); }
+        let port = url.port_or_known_default().ok_or_else(|| invalid("Missing registry port"))?;
+        let key = format!("{endpoint}\n{certificate}");
+        if state.registry.as_deref() != Some(&key) {
+            use tokio::io::AsyncWriteExt;
+            let mut command = crate::docker::ssh(&self.root, self.ssh);
+            command.arg(format!(r#"set -eu
+mkdir -p /etc/containers/certs.d/{host}:{port}
+cat > /etc/containers/certs.d/{host}:{port}/ca.crt
+sysctl -q -w net.ipv4.conf.all.route_localnet=1
+iptables -w -t nat -N AWS_EMULATED_REGISTRY 2>/dev/null || iptables -w -t nat -S AWS_EMULATED_REGISTRY >/dev/null
+iptables-restore --wait --noflush <<'RULES'
+*nat
+-F AWS_EMULATED_REGISTRY
+-A AWS_EMULATED_REGISTRY -d {ip}/32 -p tcp --dport {port} -j DNAT --to-destination 10.0.2.2:{port}
+COMMIT
+RULES
+iptables -w -t nat -C OUTPUT -j AWS_EMULATED_REGISTRY 2>/dev/null || iptables -w -t nat -A OUTPUT -j AWS_EMULATED_REGISTRY
+iptables -w -t nat -C POSTROUTING -s 127.0.0.0/8 -d 10.0.2.2/32 -p tcp -j MASQUERADE 2>/dev/null || iptables -w -t nat -A POSTROUTING -s 127.0.0.0/8 -d 10.0.2.2/32 -p tcp -j MASQUERADE"#))
+                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+            let mut child = command.spawn().map_err(io)?;
+            child.stdin.take().expect("stdin").write_all(certificate.as_bytes()).await.map_err(io)?;
+            let result = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await
+                .map_err(|_| Error::internal("Native registry setup timed out"))?.map_err(io)?;
+            if !result.status.success() { return Err(Error::internal(format!("Native registry setup failed: {}", String::from_utf8_lossy(&result.stderr)))); }
+            state.registry = Some(key);
+        }
         let path = self.root.join("engine.sock");
         if state.engine.as_ref().is_none_or(JoinHandle::is_finished) {
             use std::os::unix::fs::FileTypeExt;

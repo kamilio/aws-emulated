@@ -119,10 +119,12 @@ def test_process_groups_do_not_leak_descendants(launch, tmp_path, mode):
 
 def test_application_drains_while_aws_is_available(launch, tmp_path):
     script = """
-import signal,sys,time,urllib.request
+import json,signal,sys,time,urllib.request
 from pathlib import Path
 
 def stop(*args):
+    services=json.loads(Path(sys.argv[4]).read_text())['services']
+    assert services['s3']==sys.argv[1]
     assert urllib.request.urlopen(sys.argv[1]+'/health',timeout=2).status == 200
     Path(sys.argv[3]).touch()
     raise SystemExit(0)
@@ -130,7 +132,7 @@ signal.signal(signal.SIGTERM,stop)
 Path(sys.argv[2]).touch()
 while True: time.sleep(.1)
 """
-    process = launch('--application', python(script, '${s3}', tmp_path / 'started', tmp_path / 'drained'))
+    process = launch('--application', python(script, '${s3}', tmp_path / 'started', tmp_path / 'drained', '${data}/endpoints.json'))
     wait_for(lambda: (tmp_path / 'started').exists(), process, tmp_path)
     process.terminate()
     assert process.wait(timeout=15) == 0

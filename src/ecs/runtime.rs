@@ -27,9 +27,9 @@ pub struct Tasks {
 }
 impl Tasks {
     /// Local socket for the native runtime's ordinary Podman remote client.
-    pub async fn container_engine(&self) -> Result<Option<PathBuf>, Error> {
+    pub async fn container_engine(&self, endpoint: &str, certificate: &str) -> Result<Option<PathBuf>, Error> {
         self.native.as_ref().ok_or_else(|| Error::unsupported("Start the emulator with --ecs-native to build or manage local images"))?
-            .engine_socket().await
+            .engine_socket(endpoint, certificate).await
     }
     /// Close build clients and stop an unused native VM during owner shutdown.
     pub async fn close_container_engine(&self) -> Result<(), Error> {
@@ -1248,7 +1248,10 @@ impl Tasks {
             }
             credentials::cleanup_bridge(self, &task, &internal).await?;
             images::cleanup(self, &task).await?;
-            if let Some(native) = &self.native { native.release(&arn).await?; }
+            if let Some(native) = &self.native {
+                native.release(&arn).await?;
+                self.store.lock()?.execute("DELETE FROM ecs_native_sources WHERE task=?1", [&arn])?;
+            }
             #[cfg(feature = "discovery")]
             network::release_discovered(self, &task, &internal["network"]).await?;
             let mut db = self.store.lock()?;

@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
 };
-use tokio::net::{TcpListener as AsyncListener, TcpStream};
+use tokio::net::{TcpListener as AsyncListener, TcpSocket};
 
 struct Relay {
     port: u16,
@@ -17,8 +17,31 @@ impl Drop for Relay {
 }
 #[derive(Default)]
 pub(super) struct Routes {
-    relays: BTreeMap<SocketAddr, Relay>,
+    relays: BTreeMap<(String, SocketAddr), Relay>,
     namespaces: BTreeMap<String, (String, BTreeMap<SocketAddr, u16>)>,
+}
+
+fn source(store: &Store, task: &str, network: &Value) -> Result<Ipv4Addr, Error> {
+    let db = store.lock()?;
+    for _ in 0..8 {
+        let saved: Option<String> = db
+            .query_row(
+                "SELECT address FROM ecs_native_sources WHERE task=?1",
+                [task],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(saved) = saved {
+            return saved
+                .parse()
+                .map_err(|_| Error::internal("Invalid native source address"));
+        }
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        let address = Ipv4Addr::new(127, 240 + bytes[0] % 16, bytes[1], 1 + bytes[2] % 254);
+        db.execute("INSERT OR IGNORE INTO ecs_native_sources(address,task,account,region,interface) VALUES(?1,?2,?3,?4,?5)",
+            params![address.to_string(),task,required(network,"account")?,required(network,"region")?,required(network,"interface")?])?;
+    }
+    Err(Error::internal("Cannot allocate native source address"))
 }
 
 impl Routes {
@@ -100,7 +123,7 @@ fn endpoints(value: &Value, addresses: &mut BTreeSet<SocketAddr>) {
         _ => {}
     }
 }
-fn destinations(store: &Store, network: &Value) -> Result<BTreeSet<SocketAddr>, Error> {
+fn destinations(store: &Store, network: &Value) -> Result<BTreeMap<SocketAddr, SocketAddr>, Error> {
     let account = required(network, "account")?;
     let region = required(network, "region")?;
     let vpc = required(network, "vpc")?;
@@ -137,6 +160,10 @@ fn destinations(store: &Store, network: &Value) -> Result<BTreeSet<SocketAddr>, 
             endpoints(doc, &mut addresses);
         }
     }
+    let mut routes = addresses
+        .into_iter()
+        .map(|address| (address, address))
+        .collect::<BTreeMap<_, _>>();
     let balancers = documents(&db, "elbv2_resources", account, region)?;
     for (kind, _, listener) in &balancers {
         if kind != "listener" {
@@ -148,10 +175,32 @@ fn destinations(store: &Store, network: &Value) -> Result<BTreeSet<SocketAddr>, 
             continue;
         };
         if let (Some(host), Some(port)) = (lb["DNSName"].as_str(), listener["Port"].as_u64()) {
-            addresses.extend(address(host, port));
+            let native_port: u16 = db.query_row("SELECT COALESCE(json_extract(internal,'$.nativePort'),json_extract(document,'$.Port')) FROM elbv2_resources WHERE account=?1 AND region=?2 AND kind='listener' AND arn=?3", params![account,region,listener["ListenerArn"].as_str()], |r| r.get(0))?;
+            if let (Some(original), Some(target)) =
+                (address(host, port), address(host, native_port.into()))
+            {
+                routes.insert(original, target);
+            }
         }
     }
-    Ok(addresses)
+    for (endpoint, attributes) in super::super::endpoints::interfaces(&db, account, region)? {
+        if endpoint["vpcId"] != vpc {
+            continue;
+        }
+        let Some(host) = endpoint["dnsEntrySet"][0]["dnsName"].as_str() else {
+            continue;
+        };
+        for (logical, physical) in attributes["nativePorts"].as_object().into_iter().flatten() {
+            if let (Ok(logical), Some(physical)) = (logical.parse::<u64>(), physical.as_u64()) {
+                if let (Some(original), Some(target)) =
+                    (address(host, logical), address(host, physical))
+                {
+                    routes.insert(original, target);
+                }
+            }
+        }
+    }
+    Ok(routes)
 }
 
 impl Native {
@@ -169,10 +218,7 @@ impl Native {
         {
             return Err(Error::internal("Invalid native task network namespace"));
         }
-        let mut addresses = destinations(store, &internal["network"])?
-            .into_iter()
-            .map(|address| (address, address))
-            .collect::<BTreeMap<_, _>>();
+        let mut addresses = destinations(store, &internal["network"])?;
         let api = url::Url::parse(required(internal, "endpoint")?)
             .map_err(|_| invalid("Invalid ECS endpoint"))?;
         if let (Some(host), Some(port)) = (api.host_str(), api.port_or_known_default()) {
@@ -191,10 +237,12 @@ impl Native {
             }
         }
         let mut state = self.state.lock().await;
+        let source = source(store, task, &internal["network"])?;
         let mut routes = BTreeMap::new();
         let mut rules = String::from("*nat\n-F AWS_EMULATED_RESOURCES\n");
         for (original, target) in addresses {
-            if !state.resources.relays.contains_key(&target) {
+            let key = (task.to_owned(), target);
+            if !state.resources.relays.contains_key(&key) {
                 let listener = AsyncListener::bind((Ipv4Addr::LOCALHOST, 0))
                     .await
                     .map_err(io)?;
@@ -209,7 +257,14 @@ impl Native {
                                 // Bound connection setup; established streams keep their ordinary
                                 // protocol lifetime, including idle Redis pub/sub subscriptions.
                                 connections.spawn(async move {
-                                    if let Ok(Ok(mut outgoing)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(target)).await {
+                                    let connect = async {
+                                        let socket = TcpSocket::new_v4()?;
+                                        socket.bind(SocketAddr::from((source, 0)))?;
+                                        socket.connect(target).await
+                                    };
+                                    if let Ok(Ok(mut outgoing)) = tokio::time::timeout(Duration::from_secs(5), connect).await {
+                                        let _ = incoming.set_nodelay(true);
+                                        let _ = outgoing.set_nodelay(true);
                                         let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
                                     }
                                 });
@@ -217,9 +272,12 @@ impl Native {
                         }
                     }
                 });
-                state.resources.relays.insert(target, Relay { port, task });
+                state
+                    .resources
+                    .relays
+                    .insert(key.clone(), Relay { port, task });
             }
-            let port = state.resources.relays[&target].port;
+            let port = state.resources.relays[&key].port;
             routes.insert(original, port);
             rules.push_str(&format!("-A AWS_EMULATED_RESOURCES -p tcp -d {}/32 --dport {} -j DNAT --to-destination 10.0.2.2:{port}\n", original.ip(), original.port()));
         }

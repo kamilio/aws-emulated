@@ -276,6 +276,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecs_services (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,cluster,arn));
             CREATE TABLE IF NOT EXISTS ecs_service_deployments (account TEXT NOT NULL,region TEXT NOT NULL,service TEXT NOT NULL,arn TEXT PRIMARY KEY,document TEXT NOT NULL,revision TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ecs_tasks (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT PRIMARY KEY,document TEXT NOT NULL,internal TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS ecs_native_sources(address TEXT PRIMARY KEY,task TEXT NOT NULL UNIQUE REFERENCES ecs_tasks(arn) ON DELETE CASCADE,account TEXT NOT NULL,region TEXT NOT NULL,interface TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS ecs_task_scope ON ecs_tasks(account,region,cluster);
             CREATE TABLE IF NOT EXISTS ecs_requests (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,token TEXT NOT NULL,fingerprint TEXT NOT NULL,tasks TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(account,region,cluster,token));")?;
         #[cfg(feature = "ecs")]
