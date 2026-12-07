@@ -318,6 +318,14 @@ while true; do body=$(cat /run/config/credentials); printf 'HTTP/1.0 200 OK\r\nC
         ssh = json.loads((root / 'runtime.json').read_text())['ssh']
         command = ['ssh', '-i', str(root / 'key'), '-p', str(ssh), '-o', 'BatchMode=yes',
                    '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(root / 'known_hosts'), 'root@127.0.0.1']
+        if tls:
+            import shlex
+            from urllib.parse import urlparse
+            ca = requests.get(endpoint + '/_aws/ca.pem', timeout=5).text
+            secure = f"https://10.0.2.2:{urlparse(endpoint).port}/health"
+            probe = "import ssl,sys,urllib.request; print(urllib.request.urlopen(sys.argv[1],context=ssl.create_default_context(cadata=sys.stdin.read()),timeout=5).read().decode())"
+            health = subprocess.check_output([*command, shlex.join(['python3', '-c', probe, secure])], input=ca, text=True, timeout=15)
+            assert json.loads(health)['services']['ecs'] == 'running'
         native = json.loads(subprocess.check_output([*command, 'podman inspect ' + runtime['runtimeId']], text=True))[0]
         assert native['HostConfig']['Memory'] == 0
         assert native['HostConfig'].get('NanoCpus', 0) == 0

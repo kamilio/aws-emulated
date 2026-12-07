@@ -106,7 +106,9 @@ impl Authority {
             );
         }
         let expires = ca.validity().not_after.timestamp();
-        let mut hosts = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
+        // QEMU's user network exposes the same local listener at this gateway.
+        // Native ECS clients retain certificate verification on that address.
+        let mut hosts = vec!["localhost".into(), "127.0.0.1".into(), "::1".into(), "10.0.2.2".into()];
         let host = endpoint
             .host_str()
             .ok_or("Missing endpoint hostname")?
