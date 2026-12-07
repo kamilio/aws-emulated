@@ -244,16 +244,21 @@ def test_host_bind_mounts_permissions_owner_restart_and_vm_reboot(native):
     until(lambda: (root/'stopping').exists())
 
 
-def test_shared_task_budget_init_secrets_and_ecs_relative_credentials(emulator):
+@pytest.mark.parametrize('tls', [False, True])
+def test_shared_task_budget_init_secrets_and_ecs_relative_credentials(emulator, tls):
     """A normal init/runtime task runs without duplicating its task-wide limits."""
     import re
     from test_ecs_credentials import stored, endpoint_credentials
 
-    process, endpoint, database = emulator(
+    arguments = [
         '--ecs-native', '--docker', '/nonexistent/native-ecs-docker',
         '--qemu', os.environ['AWS_MOCK_QEMU'], '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'],
         '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'],
-    )
+    ]
+    process, endpoint, database = emulator(*arguments)
+    if tls:
+        process.terminate(); process.wait(timeout=20)
+        process, endpoint, database = emulator(*arguments, '--tls', '--endpoint', endpoint.replace('http:', 'https:'))
     root = database.with_suffix(database.suffix + '.ecs')
     ecs, iam, secrets = (client(endpoint, name) for name in ('ecs', 'iam', 'secretsmanager'))
     ecs.create_cluster(clusterName='app')
@@ -327,3 +332,61 @@ while true; do body=$(cat /run/config/credentials); printf 'HTTP/1.0 200 OK\r\nC
             qmp(root, 'quit')
         except (OSError, ValueError):
             pass
+
+
+def test_container_build_uses_real_dockerfile_and_ignore_semantics(emulator, tmp_path):
+    """The same engine builds multi-stage contexts and runs their ECS tasks."""
+    binary = os.environ['AWS_MOCK_BINARY']
+    process, endpoint, database = emulator(
+        '--ecs-native', '--docker', '/nonexistent/native-ecs-docker',
+        '--qemu', os.environ['AWS_MOCK_QEMU'], '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'],
+        '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'],
+    )
+    root = database.with_suffix(database.suffix + '.ecs')
+    context = tmp_path / 'context'; context.mkdir()
+    (context / '.dockerignore').write_text('private\n*.ignored\n')
+    (context / 'private').write_text('must-not-enter-image')
+    (context / 'input.txt').write_text('payload')
+    (context / 'Dockerfile').write_text('''FROM docker.io/library/alpine:3.21 AS builder
+ARG PREFIX=default
+WORKDIR /build
+COPY . .
+RUN test ! -e private && printf '%s:' "$PREFIX" > result && cat input.txt >> result
+FROM docker.io/library/alpine:3.21
+COPY --from=builder --chown=1000:1000 /build/result /result
+USER 1000:1000
+ENTRYPOINT ["sh", "-ec"]
+''')
+    # Write JSON argv separately so the Dockerfile contains exact JSON escapes.
+    with (context / 'Dockerfile').open('a') as output:
+        output.write('CMD ' + json.dumps(['test "$(cat /result)" = built:payload']) + '\n')
+    def podman(*arguments, success=True):
+        completed = subprocess.run([binary, 'container', '--endpoint', endpoint, '--', *arguments],
+            text=True, capture_output=True, timeout=900)
+        if success: assert completed.returncode == 0, completed.stdout + completed.stderr
+        else: assert completed.returncode != 0, completed.stdout
+        return completed
+    try:
+        image = 'localhost/configured:local'
+        podman('build', '--build-arg', 'PREFIX=built', '-t', image, str(context))
+        inspect = json.loads(podman('image', 'inspect', image).stdout)[0]
+        assert inspect['Config']['User'] == '1000:1000'
+        podman('run', '--rm', image)
+        (context / 'Dockerfile').write_text('FROM docker.io/library/alpine:3.21\nNOT_A_DOCKERFILE_INSTRUCTION nope\n')
+        assert 'NOT_A_DOCKERFILE_INSTRUCTION' in podman('build', str(context), success=False).stderr.upper()
+        ecs = client(endpoint, 'ecs'); ecs.create_cluster(clusterName='app')
+        ecs.register_task_definition(family='built', networkMode='none', containerDefinitions=[{'name':'runtime','image':image,'memory':64}])
+        arn = ecs.run_task(cluster='app', taskDefinition='built')['tasks'][0]['taskArn']
+        def stopped():
+            task = ecs.describe_tasks(cluster='app', tasks=[arn])['tasks'][0]
+            return task if task['lastStatus'] == 'STOPPED' else None
+        task = until(stopped)
+        assert task['containers'][0]['exitCode'] == 0, task
+        process.terminate(); assert process.wait(timeout=20) == 0
+        port = json.loads((root / 'runtime.json').read_text())['ssh']
+        with pytest.raises(OSError):
+            socket.create_connection(('127.0.0.1', port), timeout=1)
+    finally:
+        process.terminate(); process.wait(timeout=20)
+        try: qmp(root, 'quit')
+        except (OSError, ValueError): pass

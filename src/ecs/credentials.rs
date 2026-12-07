@@ -410,9 +410,11 @@ pub(super) async fn prepare(
     if state.is_none() {
         let endpoint = url::Url::parse(&tasks.runtime_endpoint(required(internal, "endpoint")?)?)
             .map_err(|_| invalid("Invalid ECS endpoint"))?;
-        if endpoint.scheme() != "http" {
+        // The emulator API accepts HTTP alongside HTTPS on the same socket.
+        // ECS metadata itself remains HTTP, including with an HTTPS API origin.
+        if !matches!(endpoint.scheme(), "http" | "https") {
             return Err(Error::unsupported(
-                "ECS credential proxy currently requires an HTTP emulator endpoint",
+                "ECS credential proxy requires an HTTP(S) emulator endpoint",
             ));
         }
         let host = endpoint

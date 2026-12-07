@@ -141,3 +141,51 @@ def test_duplicate_services_rejected(launch, tmp_path):
     process = launch('--service', 'aws=' + os.environ['AWS_MOCK_BINARY'])
     assert process.wait(timeout=5) != 0
     assert 'Duplicate service' in (tmp_path / 'stack.log').read_text()
+
+
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL and Redis')
+def test_bundle_refreshes_after_setup_and_trusts_native_services_on_restart(launch, tmp_path):
+    provision = r'''
+import boto3,json,sys
+from pathlib import Path
+from botocore.config import Config
+endpoint,ca,state = sys.argv[1:]
+def client(name):
+    return boto3.client(name, endpoint_url=endpoint, verify=ca, region_name='us-east-1',
+        aws_access_key_id='000000000000', aws_secret_access_key='test', config=Config(retries={'max_attempts':0}))
+database = client('rds').create_db_instance(DBInstanceIdentifier='application', DBInstanceClass='db.t3.micro',
+    Engine='postgres', EngineVersion='16', MasterUsername='developer', MasterUserPassword='local-password',
+    DBName='application', AllocatedStorage=20, BackupRetentionPeriod=0)['DBInstance']['Endpoint']
+cache = client('elasticache').create_cache_cluster(CacheClusterId='cache', CacheNodeType='cache.t3.micro',
+    Engine='redis', EngineVersion='7.0', NumCacheNodes=1, SnapshotRetentionLimit=0,
+    TransitEncryptionEnabled=True)['CacheCluster']['CacheNodes'][0]['Endpoint']
+Path(state).write_text(json.dumps({'database':database,'cache':cache}))
+'''
+    check = r'''
+import json,sys,requests,psycopg,ssl,socket
+from pathlib import Path
+endpoint,ca,state,marker = sys.argv[1:]
+bundle=Path(ca).read_text()
+assert bundle.count('-----BEGIN CERTIFICATE-----') == 3
+assert 'PRIVATE KEY' not in bundle
+assert requests.get(endpoint+'/health',verify=ca,timeout=5).status_code == 200
+values=json.loads(Path(state).read_text())
+database=values['database']
+with psycopg.connect(host=database['Address'],port=database['Port'],dbname='application',user='developer',
+    password='local-password',sslmode='verify-full',sslrootcert=ca,connect_timeout=5) as connection:
+    assert connection.execute('SELECT 42').fetchone() == (42,)
+cache=values['cache']
+with ssl.create_default_context(cafile=ca).wrap_socket(socket.create_connection((cache['Address'],cache['Port']),timeout=5),server_hostname=cache['Address']) as connection:
+    connection.sendall(b'*1\r\n$4\r\nPING\r\n')
+    assert connection.recv(128)==b'+PONG\r\n'
+Path(marker).touch()
+'''
+    setup = python(check, '${s3}', '${ca}', '${data}/resources.json', tmp_path / 'verified')
+    process = launch('--setup', python(provision, '${s3}', '${ca}', '${data}/resources.json'), '--setup', setup, tls=True)
+    wait_for(lambda: (tmp_path / 'verified').exists(), process, tmp_path)
+    original = (tmp_path / 'state/ca.pem').read_bytes()
+    process.terminate(); assert process.wait(timeout=15) == 0
+    (tmp_path / 'verified').unlink()
+    process = launch('--setup', setup, tls=True)
+    wait_for(lambda: (tmp_path / 'verified').exists(), process, tmp_path)
+    assert (tmp_path / 'state/ca.pem').read_bytes() == original

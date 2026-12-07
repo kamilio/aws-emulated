@@ -137,7 +137,7 @@ async fn serve(
         .build()?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     let mut endpoints = BTreeMap::new();
-    let mut authority = Vec::new();
+
     for (index, service) in args.services.iter().enumerate() {
         let path = args.data_dir.join(&service.name).join("endpoint.json");
         loop {
@@ -183,12 +183,6 @@ async fn serve(
                                     .keys()
                                     .all(|name| health["services"][name] == "running"))
                         {
-                            if tls && service.mocks.is_none() {
-                                let certificate = client.get(format!("{local}/_aws/ca.pem")).send().await?
-                                    .error_for_status()?.bytes().await?;
-                                authority.extend_from_slice(&certificate);
-                                authority.push(b'\n');
-                            }
                             for (name, endpoint) in services {
                                 if endpoints
                                     .insert(
@@ -220,7 +214,7 @@ async fn serve(
     let mut substitutions = endpoints;
     if tls {
         let ca = args.data_dir.canonicalize()?.join("ca.pem");
-        std::fs::write(&ca, authority)?;
+        refresh_certificates(&client, &substitutions, &ca).await?;
         for (name, endpoint) in &mut substitutions {
             if name != "http" {
                 *endpoint = endpoint.replacen("http://", "https://", 1);
@@ -251,6 +245,9 @@ async fn serve(
                 if !status.success() {
                     return Err(format!("Setup command {} exited: {status}", command[0]).into());
                 }
+                if tls {
+                    refresh_certificates(&client, &substitutions, &args.data_dir.join("ca.pem")).await?;
+                }
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -272,6 +269,37 @@ async fn serve(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+// Setup can create new native TLS resources. Refresh their public CAs before
+// the next setup/application, without requiring callers to know runtime paths.
+async fn refresh_certificates(
+    client: &reqwest::Client,
+    endpoints: &BTreeMap<String, String>,
+    path: &std::path::Path,
+) -> Result<()> {
+    let mut certificates = std::collections::BTreeSet::new();
+    let addresses = endpoints.iter()
+        .filter(|(name, value)| name.as_str() != "http" && (value.starts_with("http://") || value.starts_with("https://")))
+        .map(|(_, value)| value.replacen("https://", "http://", 1))
+        .collect::<std::collections::BTreeSet<_>>();
+    for address in addresses {
+        let bundle = client.get(format!("{address}/_aws/ca.pem")).send().await?
+            .error_for_status()?.text().await?;
+        for certificate in bundle.split_inclusive("-----END CERTIFICATE-----") {
+            let certificate = certificate.trim();
+            if certificate.is_empty() { continue; }
+            if !certificate.starts_with("-----BEGIN CERTIFICATE-----") || !certificate.ends_with("-----END CERTIFICATE-----") {
+                return Err("Invalid public certificate bundle".into());
+            }
+            certificates.insert(certificate.to_owned());
+        }
+    }
+    let bundle = certificates.into_iter().collect::<Vec<_>>().join("\n") + "\n";
+    let pending = path.with_added_extension("new");
+    std::fs::write(&pending, bundle)?;
+    std::fs::rename(pending, path)?;
+    Ok(())
 }
 
 fn application(argv: &[String], substitutions: &BTreeMap<String, String>) -> Result<Application> {

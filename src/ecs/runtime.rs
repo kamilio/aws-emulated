@@ -26,6 +26,21 @@ pub struct Tasks {
         tokio::sync::Mutex<std::collections::BTreeMap<String, crate::dns::Server>>,
 }
 impl Tasks {
+    /// Local socket for the native runtime's ordinary Podman remote client.
+    pub async fn container_engine(&self) -> Result<Option<PathBuf>, Error> {
+        self.native.as_ref().ok_or_else(|| Error::unsupported("Start the emulator with --ecs-native to build or manage local images"))?
+            .engine_socket().await
+    }
+    /// Close build clients and stop an unused native VM during owner shutdown.
+    pub async fn close_container_engine(&self) -> Result<(), Error> {
+        if let Some(native) = &self.native {
+            native.close_engine().await;
+            let live: bool = self.store.lock()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE json_extract(document,'$.lastStatus')!='STOPPED')", [], |r| r.get(0))?;
+            if !live { native.shutdown_idle().await?; }
+        }
+        Ok(())
+    }
     pub fn new(
         store: Arc<Store>,
         docker: PathBuf,

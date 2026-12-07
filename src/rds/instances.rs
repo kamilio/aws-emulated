@@ -39,6 +39,11 @@ pub struct Databases {
     relays: std::sync::Mutex<HashMap<String, members::Relay>>,
 }
 impl Databases {
+    /// Public CA for clients of this runtime; never includes private key material.
+    pub fn certificate_authority(&self) -> Result<Option<String>, Error> {
+        crate::tls::certificate_authority(&self.root)
+    }
+
     pub fn new(
         bin: PathBuf,
         data: &Path,

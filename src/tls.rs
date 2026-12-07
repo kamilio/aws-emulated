@@ -10,6 +10,15 @@ use std::{
 };
 use tokio::process::Command;
 
+/// Public trust material, available after the first TLS resource is provisioned.
+pub fn certificate_authority(root: &Path) -> Result<Option<String>, Error> {
+    match fs::read_to_string(root.join("ca.crt")) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failure(error)),
+    }
+}
+
 /// Preserve a runtime's CA and issue a server certificate covering its advertised host.
 /// The caller chooses the CA directory and certificate directory independently.
 pub async fn ensure_certificate(root: &Path, directory: &Path, host: &str) -> Result<(), Error> {

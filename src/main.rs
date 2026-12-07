@@ -15,6 +15,8 @@ mod kafka;
 #[cfg(feature = "msk")]
 mod msk;
 mod stack;
+#[cfg(feature = "ecs")]
+mod container;
 mod mock;
 mod terraform;
 use aws_mock::Store;
@@ -187,6 +189,9 @@ enum Command {
     Mock(mock::Args),
     /// Apply existing AWS Terraform in an isolated local working copy.
     Terraform(terraform::Args),
+    /// Use Podman's remote client with the emulator's native container runtime.
+    #[cfg(feature = "ecs")]
+    Container(container::Args),
 }
 
 struct App {
@@ -257,6 +262,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Command::Stack(stack_args)) => return stack::run(stack_args, args.bind, args.tls).await,
         Some(Command::Mock(mock_args)) => return mock::run(mock_args, args.bind).await,
         Some(Command::Terraform(terraform_args)) => return terraform::run(terraform_args).await,
+        #[cfg(feature = "ecs")]
+        Some(Command::Container(container_args)) => return container::run(container_args).await,
         None => {}
     }
     let publication = args
@@ -1438,10 +1445,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     #[cfg(feature = "eventbridgev2")]
     let router = router.layer(axum::middleware::from_fn_with_state(app.clone(), eventbridgev2_webhook));
-    let router = if let Some(authority) = &tls {
-        let ca = authority.certificate().to_owned();
-        router.route("/_aws/ca.pem", get(move || {let ca=ca.clone(); async move { ([("content-type","application/x-pem-file")],ca) }}))
-    } else {router};
+    let certificate_app = app.clone();
+    let certificate_api = tls.as_ref().map(|authority| authority.certificate().to_owned());
+    let router = router.route("/_aws/ca.pem", get(move || {
+        let app = certificate_app.clone();
+        let api = certificate_api.clone();
+        async move {
+            let bundle = (|| -> Result<String, aws_mock::Error> {
+                let mut certificates = std::collections::BTreeSet::new();
+                certificates.extend(api);
+                #[cfg(feature = "rds")]
+                certificates.extend(app.databases.certificate_authority()?);
+                #[cfg(feature = "elasticache")]
+                certificates.extend(app.caches.certificate_authority()?);
+                let _ = app;
+                Ok(certificates.into_iter().collect::<Vec<_>>().join("\n"))
+            })();
+            use axum::response::IntoResponse;
+            match bundle {
+                Ok(bundle) => ([("content-type", "application/x-pem-file"), ("cache-control", "no-store")], bundle).into_response(),
+                Err(error) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, error.message).into_response(),
+            }
+        }
+    }));
+    #[cfg(feature = "ecs")]
+    let router = {
+        let app = app.clone();
+        router.route("/_aws/ecs/engine", axum::routing::post(move |ConnectInfo(connection): ConnectInfo<https::Connection>| {
+            let app = app.clone();
+            async move {
+                use axum::response::IntoResponse;
+                if !connection.peer.ip().is_loopback() {
+                    return axum::http::StatusCode::FORBIDDEN.into_response();
+                }
+                match app.tasks.container_engine().await {
+                    Ok(socket) => axum::Json(serde_json::json!({"socket":socket})).into_response(),
+                    Err(error) => (error.status, error.message).into_response(),
+                }
+            }
+        }))
+    };
     endpoints::write(&address_path, &serde_json::json!(address))?;
     if let Some(publication) = &publication {
         let services = service_names()
@@ -1492,6 +1535,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         ecs_worker.abort();
         let _ = ecs_worker.await;
+        app.tasks.close_container_engine().await?;
     }
     #[cfg(feature = "lambda")]
     {

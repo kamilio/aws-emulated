@@ -31,6 +31,11 @@ pub struct Caches {
     pub(super) endpoints: Mutex<HashMap<String, super::endpoints::Endpoints>>,
 }
 impl Caches {
+    /// Public CA for clients of this runtime; never includes private key material.
+    pub fn certificate_authority(&self) -> Result<Option<String>, Error> {
+        crate::tls::certificate_authority(&self.root.join("tls"))
+    }
+
     pub fn new(executable: PathBuf, data: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let root = data.with_extension("elasticache");
         private_directory(&root)?;

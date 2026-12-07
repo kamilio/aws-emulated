@@ -39,14 +39,28 @@ struct State {
     stopping: bool,
     forwarded: BTreeSet<String>,
     credentials: Option<String>,
+    engine: Option<JoinHandle<()>>,
+    engine_directory: Option<fs::File>,
+    engine_until: Option<std::time::Instant>,
+    engine_clients: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Drop for State {
     fn drop(&mut self) {
         if let Some(seed) = &self.seed {
             seed.abort();
         }
+        if let Some(engine) = &self.engine {
+            engine.abort();
+        }
     }
 }
+struct EngineClient(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for EngineClient {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn io(error: std::io::Error) -> Error {
     Error::internal(format!("ECS VM: {error}"))
 }
@@ -90,6 +104,19 @@ impl Native {
     ) -> Result<Self, Error> {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(Error::unsupported("Native ECS requires Linux x86_64"));
+        }
+        for executable in [qemu.as_path(), image_tool.as_path(), Path::new("ssh"), Path::new("ssh-keygen")] {
+            let available = if executable.components().count() > 1 {
+                executable.is_file()
+            } else {
+                std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|directory| directory.join(executable).is_file()))
+            };
+            if !available {
+                return Err(Error::internal(format!("Missing native ECS dependency {}. Install QEMU and OpenSSH manually (Ubuntu: sudo apt-get install qemu-system-x86 qemu-utils openssh-client), or supply --qemu and --qemu-img.", executable.display())));
+            }
+        }
+        if !image.is_file() {
+            return Err(Error::internal(format!("Missing ECS cloud image {}. Run scripts/install-ec2-runtime.py manually from the aws-emulated checkout and supply --ecs-image.", image.display())));
         }
         let root = fs::canonicalize(database)
             .map_err(io)?
@@ -479,9 +506,11 @@ sync"#
     /// including host mode, without giving application containers network privileges.
     pub(super) async fn credentials(&self, endpoint: &str) -> Result<(), Error> {
         let endpoint = url::Url::parse(endpoint).map_err(|_| invalid("Invalid ECS endpoint"))?;
-        if endpoint.scheme() != "http" {
+        // The emulator API accepts HTTP alongside HTTPS on the same socket.
+        // ECS metadata itself remains HTTP, including with an HTTPS API origin.
+        if !matches!(endpoint.scheme(), "http" | "https") {
             return Err(Error::unsupported(
-                "Native ECS credential routing requires an HTTP endpoint",
+                "Native ECS credential routing requires an HTTP(S) emulator endpoint",
             ));
         }
         let ip = endpoint
@@ -522,8 +551,97 @@ done"#));
         state.credentials = Some(target);
         Ok(())
     }
+    /// Expose the real Podman API to its remote client. The client and Buildah
+    /// own Dockerfile and ignore-file semantics; the emulator only transports IO.
+    pub(super) async fn engine_socket(&self) -> Result<Option<PathBuf>, Error> {
+        self.state.lock().await.engine_until = Some(std::time::Instant::now() + Duration::from_secs(60));
+        if !self.ensure().await? { return Ok(None); }
+        let mut state = self.state.lock().await;
+        let path = self.root.join("engine.sock");
+        if state.engine.as_ref().is_none_or(JoinHandle::is_finished) {
+            use std::os::unix::fs::FileTypeExt;
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&path).map_err(io)?,
+                Ok(_) => return Err(Error::internal("Container engine socket path is occupied")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                Err(error) => return Err(io(error)),
+            }
+            // Unix socket paths are limited to 108 bytes. Keep the directory
+            // descriptor alive and publish its short, process-scoped path.
+            let directory = fs::File::open(&self.root).map_err(io)?;
+            let short = format!("/proc/{}/fd/{}/engine.sock", std::process::id(), directory.as_raw_fd());
+            let listener = tokio::net::UnixListener::bind(short).map_err(io)?;
+            state.engine_directory = Some(directory);
+            let root = self.root.clone();
+            let port = self.ssh;
+            let clients = state.engine_clients.clone();
+            state.engine = Some(tokio::spawn(async move {
+                let mut connections = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        _ = connections.join_next(), if !connections.is_empty() => {},
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break };
+                            let mut command = crate::docker::ssh(&root, port);
+                            command.arg("exec socat STDIO UNIX-CONNECT:/run/podman/podman.sock")
+                                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+                            let Ok(mut child) = command.spawn() else { continue };
+                            clients.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let guard = EngineClient(clients.clone());
+                            connections.spawn(async move {
+                                let _guard = guard;
+                                let mut transport = tokio::io::join(child.stdout.take().expect("stdout"), child.stdin.take().expect("stdin"));
+                                let _ = tokio::io::copy_bidirectional(&mut stream, &mut transport).await;
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                            });
+                        }
+                    }
+                }
+            }));
+        }
+        Ok(Some(PathBuf::from(format!("/proc/{}/fd/{}/engine.sock", std::process::id(),
+            state.engine_directory.as_ref().expect("engine directory").as_raw_fd()))))
+    }
+    pub(super) async fn close_engine(&self) {
+        let engine = {
+            let mut state = self.state.lock().await;
+            state.engine_until = None;
+            state.engine.take()
+        };
+        if let Some(engine) = engine {
+            engine.abort();
+            let _ = engine.await;
+        }
+    }
+
+    pub(super) async fn shutdown_idle(&self) -> Result<(), Error> {
+        self.stop_idle().await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.pid()?.is_some() {
+            if tokio::time::Instant::now() >= deadline {
+                // No ECS tasks remain. Address this VM through its private QMP
+                // socket if guest shutdown cannot finish after builds are closed.
+                self.monitor("quit", None).await?;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while self.pid()?.is_some() {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(Error::internal("Native ECS VM did not stop"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
     pub(super) async fn stop_idle(&self) -> Result<(), Error> {
         let mut state = self.state.lock().await;
+        if state.engine_until.is_some_and(|until| until > std::time::Instant::now())
+            || state.engine_clients.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            return Ok(());
+        }
         if let Some(mut install) = state.dns_install.take() {
             let _ = install.kill().await;
         }
