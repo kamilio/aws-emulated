@@ -232,7 +232,7 @@ def test_bridge_and_host_roles_share_recoverable_proxy_with_distinct_container_a
                 addresses.append(saved['containerAddresses'][container['name']])
                 assert any(v.startswith('AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=') for v in env)
             else:
-                assert f"AWS_CONTAINER_CREDENTIALS_FULL_URI=http://127.0.0.1:{saved['proxyPort']}/__aws-emulated/ecs/credentials/{saved['id']}" in env
+                assert f"AWS_CONTAINER_CREDENTIALS_FULL_URI=http://127.0.0.1:{saved['proxyPort']}/v2/credentials/{saved['id']}-{saved['token']}" in env
     assert len(addresses)==len(set(addresses)) and len(ports)==1
     proxies=[v for v in docker('ps','--format','{{.Names}}','--filter','label=aws-emulated.ecs.owner='+owner).split() if v.endswith('-credentials')]
     assert len(proxies)==1

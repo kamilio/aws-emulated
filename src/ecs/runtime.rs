@@ -1300,10 +1300,21 @@ impl Tasks {
         let container_override = overrides["containerOverrides"]
             .as_array()
             .and_then(|v| v.iter().find(|v| v["name"] == container["name"]));
+        // Shared task budgets are advisory locally. Applying the entire budget to
+        // each container neither enforces the aggregate nor models init containers.
+        let single_container = definition["containerDefinitions"]
+            .as_array()
+            .expect("containers")
+            .len() == 1;
         let memory = container_override
             .and_then(|v| v["memory"].as_u64())
             .or_else(|| container["memory"].as_u64())
-            .or_else(|| definition["memory"].as_str().and_then(|v| v.parse().ok()));
+            .or_else(|| {
+                definition["memory"]
+                    .as_str()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|_| single_container)
+            });
         for (field, size) in [
             ("Memory", memory),
             (
@@ -1328,6 +1339,7 @@ impl Tasks {
         if let Some(cpu) = definition["cpu"]
             .as_str()
             .and_then(|v| v.parse::<u64>().ok())
+            .filter(|_| single_container)
         {
             config["HostConfig"]["NanoCpus"] = json!(
                 cpu.checked_mul(1_000_000_000)
@@ -1403,8 +1415,9 @@ impl Tasks {
         if internal["credentials"].is_object() {
             if !custom_credentials_endpoint {
                 let path = format!(
-                    "/__aws-emulated/ecs/credentials/{}",
-                    required(&internal["credentials"], "id")?
+                    "/v2/credentials/{}-{}",
+                    required(&internal["credentials"], "id")?,
+                    required(&internal["credentials"], "token")?
                 );
                 if definition["networkMode"] == "host" && self.native.is_none() {
                     let port = internal["credentials"]["proxyPort"]
@@ -1417,10 +1430,6 @@ impl Tasks {
                 } else {
                     defaults.push(("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", path));
                 }
-                defaults.push((
-                    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-                    required(&internal["credentials"], "token")?.to_owned(),
-                ));
             }
         } else if !custom_credentials_endpoint {
             defaults.push((
@@ -1657,17 +1666,6 @@ pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Erro
         }
     }
     volumes::validate_run(definition)?;
-    if definition["containerDefinitions"]
-        .as_array()
-        .expect("containers")
-        .len()
-        > 1
-        && (definition.get("cpu").is_some() || definition.get("memory").is_some())
-    {
-        return Err(Error::unsupported(
-            "Shared task resource limits across multiple ECS containers",
-        ));
-    }
     for container in definition["containerDefinitions"]
         .as_array()
         .expect("containers")

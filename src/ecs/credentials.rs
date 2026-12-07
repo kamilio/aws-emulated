@@ -10,6 +10,17 @@ const PROXY: &str =
     "alpine/socat@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e";
 const PREFIX: &str = "/__aws-emulated/ecs/credentials/";
 
+// The ECS relative URI is itself a bearer secret. Keep the legacy token-header
+// endpoint working for tasks already running across an emulator upgrade.
+fn request_credentials<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<(&'a str, &'a str)> {
+    if let Some(value) = uri.path().strip_prefix("/v2/credentials/") {
+        return Some(value.split_once('-').unwrap_or((value, "")));
+    }
+    uri.path().strip_prefix(PREFIX).map(|id| {
+        (id, headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default())
+    })
+}
+
 #[cfg(feature = "discovery")]
 mod discovered;
 #[cfg(feature = "discovery")]
@@ -257,15 +268,9 @@ impl Tasks {
         uri: &Uri,
         headers: &HeaderMap,
     ) -> Option<Response> {
-        let id = uri.path().strip_prefix(PREFIX)?;
+        let (id, token) = request_credentials(uri, headers)?;
         let result = if method == Method::GET {
-            self.credentials(
-                id,
-                headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default(),
-            )
+            self.credentials(id, token)
         } else {
             Err(Error::new(
                 "InvalidRequest",

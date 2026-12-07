@@ -242,3 +242,88 @@ def test_host_bind_mounts_permissions_owner_restart_and_vm_reboot(native):
     for arn in tasks: api.stop_task(cluster='app', task=arn)
     for arn in tasks: until(lambda: state(arn, 'STOPPED'))
     until(lambda: (root/'stopping').exists())
+
+
+def test_shared_task_budget_init_secrets_and_ecs_relative_credentials(emulator):
+    """A normal init/runtime task runs without duplicating its task-wide limits."""
+    import re
+    from test_ecs_credentials import stored, endpoint_credentials
+
+    process, endpoint, database = emulator(
+        '--ecs-native', '--docker', '/nonexistent/native-ecs-docker',
+        '--qemu', os.environ['AWS_MOCK_QEMU'], '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'],
+        '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'],
+    )
+    root = database.with_suffix(database.suffix + '.ecs')
+    ecs, iam, secrets = (client(endpoint, name) for name in ('ecs', 'iam', 'secretsmanager'))
+    ecs.create_cluster(clusterName='app')
+    trust = json.dumps({'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow', 'Principal': {'Service': 'ecs-tasks.amazonaws.com'}, 'Action': 'sts:AssumeRole'}]})
+    role = iam.create_role(RoleName='local-task', AssumeRolePolicyDocument=trust)['Role']['Arn']
+    secret = secrets.create_secret(Name='configuration', SecretString='local-config-value')['ARN']
+    iam.put_role_policy(RoleName='local-task', PolicyName='read-config', PolicyDocument=json.dumps({'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow', 'Action': 'secretsmanager:GetSecretValue', 'Resource': secret}]}))
+    image = 'docker.io/library/alpine:3.21'
+    script = r'''set -eu
+test "$(cat /run/config/value)" = local-config-value
+test -z "${AWS_CONTAINER_AUTHORIZATION_TOKEN:-}"
+case "$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI" in /v2/credentials/*) ;; *) exit 1;; esac
+wget -qO /run/config/credentials "http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
+while true; do body=$(cat /run/config/credentials); printf 'HTTP/1.0 200 OK\r\nContent-Length: %s\r\n\r\n%s' "${#body}" "$body" | nc -l -p 8080 > /dev/null; done'''
+    definition = ecs.register_task_definition(
+        family='configured', networkMode='bridge', cpu='1024', memory='2048',
+        taskRoleArn=role, executionRoleArn=role, volumes=[{'name': 'configuration'}],
+        containerDefinitions=[
+            {'name': 'configuration', 'image': image, 'essential': False, 'readonlyRootFilesystem': True,
+             'entryPoint': ['sh', '-ec'], 'command': ['printf %s "$CONFIGURATION" > /run/config/value'],
+             'secrets': [{'name': 'CONFIGURATION', 'valueFrom': secret}],
+             'mountPoints': [{'sourceVolume': 'configuration', 'containerPath': '/run/config'}]},
+            {'name': 'runtime', 'image': image, 'readonlyRootFilesystem': True, 'stopTimeout': 2,
+             'entryPoint': ['sh', '-ec'], 'command': [script],
+             'dependsOn': [{'containerName': 'configuration', 'condition': 'SUCCESS'}],
+             'mountPoints': [{'sourceVolume': 'configuration', 'containerPath': '/run/config'}],
+             'portMappings': [{'containerPort': 8080}]},
+        ],
+    )['taskDefinition']
+    try:
+        arn = ecs.run_task(cluster='app', taskDefinition=definition['taskDefinitionArn'])['tasks'][0]['taskArn']
+        def task_state(status):
+            task = ecs.describe_tasks(cluster='app', tasks=[arn])['tasks'][0]
+            if status == 'RUNNING':
+                assert task['lastStatus'] != 'STOPPED', task
+            return task if task['lastStatus'] == status else None
+        task = until(lambda: task_state('RUNNING'), 900)
+        runtime = next(c for c in task['containers'] if c['name'] == 'runtime')
+        port = runtime['networkBindings'][0]['hostPort']
+        def ready():
+            task_state('RUNNING')
+            try:
+                return requests.get(f'http://127.0.0.1:{port}', timeout=10).json()
+            except requests.RequestException:
+                return None
+        response = until(ready)
+        assert response['RoleArn'] == role and response['AccessKeyId'].startswith('ASIA')
+        credentials = stored(database, arn)
+        path = '/v2/credentials/' + credentials['id'] + '-' + credentials['token']
+        assert re.fullmatch(r'/v2/credentials/[a-zA-Z0-9-]+', path)
+        assert requests.get(endpoint + path, timeout=5).json() == response
+        assert endpoint_credentials(endpoint, credentials).json() == response
+        assert requests.get(endpoint + '/v2/credentials/' + credentials['id'], timeout=5).status_code == 403
+        assert requests.get(endpoint + path[:-1] + ('0' if path[-1] != '0' else '1'), timeout=5).status_code == 403
+        assert requests.post(endpoint + path, timeout=5).status_code == 400
+        # Inspect the real engine config: no per-container copy of the shared budget.
+        ssh = json.loads((root / 'runtime.json').read_text())['ssh']
+        command = ['ssh', '-i', str(root / 'key'), '-p', str(ssh), '-o', 'BatchMode=yes',
+                   '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(root / 'known_hosts'), 'root@127.0.0.1']
+        native = json.loads(subprocess.check_output([*command, 'podman inspect ' + runtime['runtimeId']], text=True))[0]
+        assert native['HostConfig']['Memory'] == 0
+        assert native['HostConfig'].get('NanoCpus', 0) == 0
+        assert not any(v.startswith('AWS_CONTAINER_AUTHORIZATION_TOKEN=') for v in native['Config']['Env'])
+        ecs.stop_task(cluster='app', task=arn)
+        until(lambda: task_state('STOPPED'))
+        assert requests.get(endpoint + path, timeout=5).status_code == 403
+        assert endpoint_credentials(endpoint, credentials).status_code == 403
+    finally:
+        process.terminate(); process.wait(timeout=20)
+        try:
+            qmp(root, 'quit')
+        except (OSError, ValueError):
+            pass

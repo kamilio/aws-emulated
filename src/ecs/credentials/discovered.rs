@@ -99,16 +99,9 @@ impl Tasks {
         uri: &Uri,
         headers: &HeaderMap,
     ) -> Option<Response> {
-        let id = uri.path().strip_prefix(PREFIX)?;
+        let (id, token) = request_credentials(uri, headers)?;
         let result = if method == Method::GET {
-            self.discovered_credentials(
-                id,
-                headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default(),
-            )
-            .await
+            self.discovered_credentials(id, token).await
         } else {
             Err(Error::new(
                 "InvalidRequest",

@@ -167,14 +167,14 @@ def test_zero_capacity_retains_definition_but_scale_up_checks_runtime(emulator):
     _, endpoint, _ = start(emulator)
     api = client(endpoint)
     api.create_cluster(clusterName='app')
-    definition(api, cpu='512', memory='1024', containerDefinitions=[
+    definition(api, cpu='512', memory='1024', pidMode='task', containerDefinitions=[
         {'name': 'setup', 'image': 'local/setup:latest', 'essential': False, 'memory': 64},
         {'name': 'runtime', 'image': 'local/runtime:latest', 'memory': 64},
     ])
     created = service(api)
     assert created['desiredCount'] == 0
     assert settled(api)['runningCount'] == 0
-    with pytest.raises(ClientError, match='Shared task resource limits'):
+    with pytest.raises(ClientError, match='ECS task execution with pidMode'):
         api.update_service(cluster='app', service='web', desiredCount=1)
     assert describe(api)['desiredCount'] == 0
     assert api.list_tasks(cluster='app')['taskArns'] == []
