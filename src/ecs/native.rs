@@ -16,6 +16,9 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod resources;
+pub(super) mod trust;
+
 pub(super) const DNS_IMAGE: &str = "aws-emulated-ecs-dns-native:1";
 
 pub(super) struct Native {
@@ -39,6 +42,7 @@ struct State {
     stopping: bool,
     forwarded: BTreeSet<String>,
     credentials: Option<String>,
+    resources: resources::Routes,
     engine: Option<JoinHandle<()>>,
     engine_directory: Option<fs::File>,
     engine_until: Option<std::time::Instant>,
@@ -242,6 +246,7 @@ impl Native {
             state.stopping = false;
             state.forwarded.clear();
             state.credentials = None;
+            state.resources = resources::Routes::default();
             if state.ssh_listener.is_none() {
                 state.ssh_listener = Some(TcpListener::bind(("127.0.0.1", self.ssh)).map_err(io)?);
             }
@@ -786,6 +791,7 @@ done"#));
     }
     pub(super) async fn release(&self, task: &str) -> Result<(), Error> {
         let mut state = self.state.lock().await;
+        state.resources.release(task);
         let mut saved = self.ports()?;
         let names = saved
             .iter()

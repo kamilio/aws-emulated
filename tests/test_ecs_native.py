@@ -362,6 +362,7 @@ COPY . .
 RUN test ! -e private && printf '%s:' "$PREFIX" > result && cat input.txt >> result
 FROM docker.io/library/alpine:3.21
 COPY --from=builder --chown=1000:1000 /build/result /result
+ENV SSL_CERT_FILE=/application.pem
 USER 1000:1000
 ENTRYPOINT ["sh", "-ec"]
 ''')
@@ -383,13 +384,17 @@ ENTRYPOINT ["sh", "-ec"]
         (context / 'Dockerfile').write_text('FROM docker.io/library/alpine:3.21\nNOT_A_DOCKERFILE_INSTRUCTION nope\n')
         assert 'NOT_A_DOCKERFILE_INSTRUCTION' in podman('build', str(context), success=False).stderr.upper()
         ecs = client(endpoint, 'ecs'); ecs.create_cluster(clusterName='app')
-        ecs.register_task_definition(family='built', networkMode='none', containerDefinitions=[{'name':'runtime','image':image,'memory':64}])
+        ecs.register_task_definition(family='built', networkMode='none', containerDefinitions=[{'name':'runtime','image':image,'memory':64,
+            'command':['test "$(cat /result)" = built:payload && test "$SSL_CERT_FILE" = /application.pem && test -f "$SSL_CERT_FILE"']}])
         arn = ecs.run_task(cluster='app', taskDefinition='built')['tasks'][0]['taskArn']
         def stopped():
             task = ecs.describe_tasks(cluster='app', tasks=[arn])['tasks'][0]
             return task if task['lastStatus'] == 'STOPPED' else None
         task = until(stopped)
         assert task['containers'][0]['exitCode'] == 0, task
+        # Task trust modifies only the container layer, including when the image
+        # defines a custom CA path. Ordinary runs of the image remain unchanged.
+        podman('run', '--rm', image, 'test ! -e /application.pem && test ! -e /etc/aws-emulated/ca.pem')
         process.terminate(); assert process.wait(timeout=20) == 0
         port = json.loads((root / 'runtime.json').read_text())['ssh']
         with pytest.raises(OSError):

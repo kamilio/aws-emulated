@@ -445,7 +445,7 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
         }
         state = tasks.inspect(anchor, arn).await?;
     }
-    let state = state
+    let mut state = state
         .ok_or_else(|| Error::new("TaskNetworkSetupFailed", "Missing task network namespace"))?;
     if state["State"]["Status"] == "created" && pending {
         let stopping: bool = tasks.store.lock()?.query_row(
@@ -460,16 +460,17 @@ pub(super) async fn prepare(tasks: &Tasks, task: &Value, internal: &Value) -> Re
             .command(&["start".into(), anchor.into()])
             .await
             .map_err(|e| Error::new("TaskNetworkSetupFailed", e.message))?;
+        state = tasks.inspect(anchor, arn).await?.ok_or_else(|| {
+            Error::new("TaskNetworkSetupFailed", "Missing task network namespace")
+        })?;
     } else if state["State"]["Running"] != true {
         return Err(Error::new(
             "TaskNetworkLost",
             "Task network namespace container stopped",
         ));
     }
-    if tasks.native.is_some() && network["publicIp"].is_string() {
-        tasks.inspect(anchor, arn).await?.ok_or_else(|| {
-            Error::new("TaskNetworkSetupFailed", "Missing task network namespace")
-        })?;
+    if let Some(native) = &tasks.native {
+        native.resource_routes(&tasks.store, arn, internal, required(&state["NetworkSettings"], "SandboxKey")?).await?;
     }
     Ok(())
 }

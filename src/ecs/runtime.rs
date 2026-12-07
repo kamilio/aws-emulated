@@ -988,6 +988,9 @@ impl Tasks {
                 && value["State"]["Status"] == "created"
                 && task["desiredStatus"] == "RUNNING"
             {
+                if let Some(native) = &self.native {
+                    native.trust(name, &definitions[index], &internal, value).await?;
+                }
                 match self.command(&["start".into(), name.clone()]).await {
                     Ok(_) => state = self.inspect(name, &arn).await?,
                     Err(error) => {
@@ -1544,6 +1547,21 @@ impl Tasks {
         }
         let mut pulled = false;
         loop {
+            if self.native.is_some()
+                && let Ok(bytes) = self.command(&["image".into(), "inspect".into(), required(&config, "Image")?.into()]).await
+            {
+                let image: Value = serde_json::from_slice(&bytes)?;
+                for key in native::trust::VARIABLES {
+                    let prefix = format!("{key}=");
+                    if !config["Env"].as_array().into_iter().flatten()
+                        .chain(image[0]["Config"]["Env"].as_array().into_iter().flatten())
+                        .any(|v| v.as_str().is_some_and(|v| v.starts_with(&prefix)))
+                    {
+                        config["Env"].as_array_mut().expect("environment")
+                            .push(json!(format!("{prefix}{}", native::trust::BUNDLE)));
+                    }
+                }
+            }
             let (status, bytes) = tokio::time::timeout(
                 Duration::from_secs(120),
                 crate::docker::request_engine(
