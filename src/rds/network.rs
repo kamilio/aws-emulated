@@ -177,6 +177,131 @@ pub(super) fn changing_groups(input: &Value) -> bool {
         key == "VpcSecurityGroupIds" || key.starts_with("VpcSecurityGroupIds.")))
 }
 
+pub(super) fn databases_using_group(db: &Connection, ctx: &Context, name: &str) -> Result<Vec<Value>, Error> {
+    let mut databases = list(db, ctx, "cluster")?.into_iter()
+        .filter(|doc| doc["DBSubnetGroup"] == name).collect::<Vec<_>>();
+    databases.extend(list(db, ctx, "db")?.into_iter().filter(|doc|
+        doc.get("DBClusterIdentifier").is_none() && doc["DBSubnetGroup"]["DBSubnetGroupName"] == name));
+    Ok(databases)
+}
+
+fn place_in_group(db: &Connection, ctx: &Context, source: &Value, group: &Value) -> Result<Value, Error> {
+    let cluster = source.get("DBClusterArn").is_some();
+    let previous = if cluster { &source["Local"]["SubnetGroup"] } else { &source["DBSubnetGroup"] };
+    if previous["VpcId"] != group["VpcId"] {
+        return Err(invalid("An in-use DB subnet group cannot change VPC"));
+    }
+    let mut zones = BTreeSet::new();
+    if cluster {
+        for member in source["DBClusterMembers"].as_array().into_iter().flatten() {
+            let member = load(db, ctx, "db", required(member, "DBInstanceIdentifier")?)?;
+            zones.insert(required(&member, "AvailabilityZone")?.to_owned());
+        }
+        // The local cluster can serve SQL before its first API member exists.
+        if zones.is_empty() {
+            let zone = source["AvailabilityZones"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).find(|zone| previous["Subnets"].as_array().is_some_and(|subnets|
+                    subnets.iter().any(|subnet| subnet["SubnetAvailabilityZone"]["Name"] == *zone)))
+                .ok_or_else(|| Error::internal("Missing cluster availability zone"))?;
+            zones.insert(zone.to_owned());
+        }
+    } else {
+        zones.insert(required(source, "AvailabilityZone")?.to_owned());
+        if source["MultiAZ"] == true { zones.insert(required(source, "SecondaryAvailabilityZone")?.to_owned()); }
+    }
+    let mut placement = json!({});
+    for zone in zones {
+        let id = source["Local"]["SubnetPlacement"][&zone].as_str().or_else(||
+            previous["Subnets"].as_array()?.iter()
+                .find(|subnet| subnet["SubnetAvailabilityZone"]["Name"] == zone)?["SubnetIdentifier"].as_str())
+            .ok_or_else(|| Error::internal("Database placement has no subnet in its availability zone"))?;
+        if !group["Subnets"].as_array().is_some_and(|subnets| subnets.iter().any(|subnet|
+            subnet["SubnetIdentifier"] == id && subnet["SubnetAvailabilityZone"]["Name"] == zone)) {
+            return Err(Error::new("SubnetAlreadyInUse", format!("Subnet {id} is occupied by a database in {zone}")));
+        }
+        // Freeze placement before changing the sorted candidate subnet list.
+        placement[zone] = json!(id);
+    }
+    let mut document = source.clone();
+    document["Local"]["SubnetPlacement"] = placement;
+    if cluster { document["Local"]["SubnetGroup"] = group.clone(); }
+    else { document["DBSubnetGroup"] = public(group.clone()); }
+    Ok(document)
+}
+
+// Called under the native operation lock, which also fences reservation cleanup.
+pub(super) async fn modify_subnet_group(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    #[cfg(feature = "discovery")]
+    let prepared = prepare(store, ctx, "ModifyDBSubnetGroup", input, services).await?;
+    #[cfg(not(feature = "discovery"))]
+    let prepared: Option<Prepared> = None;
+    let name = name(input, "DBSubnetGroupName")?;
+    let (group, sources, mut updated) = {
+        let db = store.lock()?;
+        recheck(&db, ctx, prepared.as_ref())?;
+        let group = subnet_group(&db, ctx, "ModifyDBSubnetGroup", input, prepared.as_ref())?;
+        let sources = databases_using_group(&db, ctx, &name)?;
+        let updated = sources.iter().map(|source| place_in_group(&db, ctx, source, &group)).collect::<Result<Vec<_>, _>>()?;
+        (group, sources, updated)
+    };
+    for (source, _document) in sources.iter().zip(&mut updated) {
+        if source["Local"].get("NetworkToken").is_none() { continue; }
+        let cluster = source.get("DBClusterArn").is_some();
+        let previous = if cluster { &source["Local"]["SubnetGroup"] } else { &source["DBSubnetGroup"] };
+        if previous["Subnets"] == group["Subnets"] { continue; }
+        #[cfg(not(feature = "discovery"))]
+        return Err(Error::new("ServiceDisabled", "The database requires EC2 discovery"));
+        #[cfg(feature = "discovery")]
+        {
+            let services = services.ok_or_else(|| Error::new("ServiceDisabled", "The database requires EC2 discovery"))?;
+            let subnets = group["Subnets"].as_array().unwrap().iter()
+                .map(|subnet| required(subnet, "SubnetIdentifier").map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
+            let groups = source["VpcSecurityGroups"].as_array().unwrap().iter()
+                .map(|entry| required(entry, "VpcSecurityGroupId").map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
+            let reserved = acquire(store, ctx, required(source, if cluster { "DBClusterArn" } else { "DBInstanceArn" })?,
+                &subnets, &groups, services).await?;
+            _document["Local"]["NetworkToken"] = json!(reserved.token);
+        }
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    recheck(&tx, ctx, prepared.as_ref())?;
+    // Revalidate local EC2 references and preserve tags changed during remote calls.
+    let current = subnet_group(&tx, ctx, "ModifyDBSubnetGroup", input, prepared.as_ref())?;
+    if binding(current.clone()) != binding(group) {
+        return Err(Error::new("InvalidDBSubnetGroupStateFault", "Subnet group changed during network validation"));
+    }
+    for (source, document) in sources.iter().zip(&mut updated) {
+        let cluster = source.get("DBClusterArn").is_some();
+        let kind = if cluster { "cluster" } else { "db" };
+        let name = required(source, if cluster { "DBClusterIdentifier" } else { "DBInstanceIdentifier" })?;
+        let saved = load(&tx, ctx, kind, name)?;
+        if binding(saved.clone()) != binding(source.clone()) {
+            return Err(Error::new("InvalidDBSubnetGroupStateFault", "Database changed during subnet-group validation"));
+        }
+        document["Tags"] = saved["Tags"].clone();
+        if cluster {
+            document["Local"]["SubnetGroup"] = current.clone();
+            for entry in document["DBClusterMembers"].as_array().into_iter().flatten() {
+                let name = required(entry, "DBInstanceIdentifier")?;
+                let mut member = load(&tx, ctx, "db", name)?;
+                member["DBSubnetGroup"] = public(current.clone());
+                if let Some(token) = document["Local"].get("NetworkToken") { member["Local"]["NetworkToken"] = token.clone(); }
+                save(&tx, ctx, "db", name, &member)?;
+            }
+        } else { document["DBSubnetGroup"] = public(current.clone()); }
+        save(&tx, ctx, kind, name, document)?;
+    }
+    save(&tx, ctx, "subgrp", &name, &current)?;
+    tx.commit()?;
+    Ok(json!({"DBSubnetGroup":public(current)}))
+}
+
 #[cfg(feature = "discovery")]
 pub(super) async fn prepare_update(
     store: &Store,

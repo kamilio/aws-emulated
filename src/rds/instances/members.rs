@@ -356,6 +356,10 @@ fn create(
         doc["DBName"] = database.clone();
     }
     if let Some(group) = cluster["Local"].get("SubnetGroup") {
+        if !group["Subnets"].as_array().is_some_and(|subnets| subnets.iter().any(|subnet|
+            subnet["SubnetAvailabilityZone"]["Name"] == zone)) {
+            return Err(invalid("AvailabilityZone must have a subnet in the cluster subnet group"));
+        }
         doc["DBSubnetGroup"] = public(group.clone());
     }
     for key in [

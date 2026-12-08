@@ -818,6 +818,18 @@ pub async fn dispatch_discovered(
         action,
         "CreateDBSubnetGroup" | "ModifyDBSubnetGroup" | "DeleteDBSubnetGroup"
     ) {
+        if action == "ModifyDBSubnetGroup" {
+            let used = !network::databases_using_group(&*store.lock()?, ctx, &name(input, "DBSubnetGroupName")?)?.is_empty();
+            if used {
+                let _live = databases.children.lock().await;
+                let result = network::modify_subnet_group(store, ctx, input, #[cfg(feature = "discovery")] services).await;
+                #[cfg(feature = "discovery")]
+                if let Err(error) = network::cleanup(store, services).await {
+                    tracing::warn!(%error, "RDS subnet-group network cleanup will retry");
+                }
+                return result;
+            }
+        }
         #[cfg(feature = "discovery")]
         return handle_discovered(store, ctx, action, input, services).await;
         #[cfg(not(feature = "discovery"))]

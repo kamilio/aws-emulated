@@ -124,30 +124,10 @@ fn handle_checked(
         }
         "CreateDBSubnetGroup" | "ModifyDBSubnetGroup" => {
             let name = name(input, "DBSubnetGroupName")?;
-            let mut document = if action == "CreateDBSubnetGroup" {
-                absent(&tx, ctx, "subgrp", &name)?;
-                json!({"DBSubnetGroupName":name,"DBSubnetGroupArn":arn(ctx,"subgrp",&name),"Tags":tags(input)?,"SupportedNetworkTypes":["IPV4"]})
-            } else {
+            if action == "ModifyDBSubnetGroup" {
                 check_group_use(&tx, ctx, "subgrp", &name)?;
-                load(&tx, ctx, "subgrp", &name)?
-            };
-            if action == "CreateDBSubnetGroup" || input.get("DBSubnetGroupDescription").is_some() {
-                document["DBSubnetGroupDescription"] =
-                    json!(description(input, "DBSubnetGroupDescription")?);
             }
-            if document.get("Local").is_none() {
-                document["Local"] = json!({"Id":uuid::Uuid::new_v4().to_string(),"NetworkSource":if prepared.is_some() {"ec2"} else {"local"}});
-            }
-            if document["Local"]["NetworkSource"] == "ec2" && prepared.is_none() {
-                return Err(Error::new(
-                    "ServiceDisabled",
-                    "The subnet group requires EC2 discovery",
-                ));
-            }
-            let (vpc, subnets) = subnets(&tx, ctx, input, prepared)?;
-            document["VpcId"] = json!(vpc);
-            document["Subnets"] = json!(subnets);
-            document["SubnetGroupStatus"] = json!("Complete");
+            let document = subnet_group(&tx, ctx, action, input, prepared)?;
             save(&tx, ctx, "subgrp", &name, &document)?;
             json!({"DBSubnetGroup":public(document)})
         }
@@ -298,6 +278,36 @@ fn handle_checked(
     };
     tx.commit()?;
     Ok(result)
+}
+
+fn subnet_group(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    prepared: Option<&network::Prepared>,
+) -> Result<Value, Error> {
+    let name = name(input, "DBSubnetGroupName")?;
+    let mut document = if action == "CreateDBSubnetGroup" {
+        absent(db, ctx, "subgrp", &name)?;
+        json!({"DBSubnetGroupName":name,"DBSubnetGroupArn":arn(ctx,"subgrp",&name),"Tags":tags(input)?,"SupportedNetworkTypes":["IPV4"]})
+    } else {
+        load(db, ctx, "subgrp", &name)?
+    };
+    if action == "CreateDBSubnetGroup" || input.get("DBSubnetGroupDescription").is_some() {
+        document["DBSubnetGroupDescription"] = json!(description(input, "DBSubnetGroupDescription")?);
+    }
+    if action == "CreateDBSubnetGroup" {
+        document["Local"] = json!({"Id":uuid::Uuid::new_v4().to_string(),"NetworkSource":if prepared.is_some() {"ec2"} else {"local"}});
+    }
+    if document["Local"]["NetworkSource"] == "ec2" && prepared.is_none() {
+        return Err(Error::new("ServiceDisabled", "The subnet group requires EC2 discovery"));
+    }
+    let (vpc, subnets) = subnets(db, ctx, input, prepared)?;
+    document["VpcId"] = json!(vpc);
+    document["Subnets"] = json!(subnets);
+    document["SubnetGroupStatus"] = json!("Complete");
+    Ok(document)
 }
 
 fn subnets(
