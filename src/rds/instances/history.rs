@@ -63,6 +63,7 @@ pub(super) async fn maintain(
     ctx: &Context,
     document: &mut Value,
 ) -> Result<(), Error> {
+    if mysql::engine(document) { return mysql::history::maintain(runtime,store,ctx,document).await; }
     if runtime.pglite.is_some() {
         return Ok(());
     }
@@ -199,6 +200,10 @@ pub(super) async fn checkpoint(
     {
         return Ok(());
     }
+    if mysql::engine(document) {
+        mysql::history::checkpoint(runtime,document).await?;
+        return save_database(store,ctx,document);
+    }
     output(Command::new("gzip").arg("--version").kill_on_drop(true)).await.map_err(|_| runtime_error(
         "PostgreSQL WAL backups require gzip; install it with your package manager (for example, apt install gzip)"
     ))?;
@@ -264,7 +269,7 @@ pub(super) async fn reconcile(runtime: &Databases, store: &Store) -> Result<(), 
         };
         let mut document = serde_json::from_str(&raw)?;
         if let Err(error) = maintain(runtime, store, &ctx, &mut document).await {
-            tracing::warn!(%error,"PostgreSQL history maintenance will retry");
+            tracing::warn!(%error,"Database history maintenance will retry");
         }
     }
     Ok(())
@@ -347,7 +352,9 @@ pub(super) async fn retain(
         fs::remove_dir_all(&history).map_err(runtime_error)?;
     }
     snapshots::copy_backup(&from.join("history"), &history)?;
-    copy_wal(&from.join("wal"), &to.join("wal"))?;
+    if mysql::engine(source) { mysql::history::copy_logs(&from.join("wal"), &to.join("wal"),required(&source["Local"]["History"][0],"StartBinlog")?,required(&source["Local"],"HistoryBinlogEnd")?)?;
+        backup["Local"]["HistoryBinlogEnd"] = source["Local"]["HistoryBinlogEnd"].clone(); }
+    else { copy_wal(&from.join("wal"), &to.join("wal"))?; }
     backup["Local"]["History"] = source["Local"]["History"].clone();
     Ok(())
 }
@@ -363,10 +370,11 @@ pub(super) async fn materialize(
         .iter()
         .rev()
         .find(|entry| catalog::time(&entry["Time"]).is_ok_and(|start| start <= time))
-        .ok_or_else(|| invalid("No retained PostgreSQL base backup precedes the requested time"))?;
+        .ok_or_else(|| invalid("No retained native base backup precedes the requested time"))?;
     let root = runtime.directory(source)?;
     snapshots::copy_archive(runtime, &base(&root, entry)?.join("backup"), backup).await?;
-    copy_wal(&root.join("wal"), &runtime.directory(backup)?.join("wal"))?;
+    if mysql::engine(source) { mysql::history::copy_logs(&root.join("wal"), &runtime.directory(backup)?.join("wal"),required(entry,"StartBinlog")?,required(&source["Local"],"HistoryBinlogEnd")?)?; }
+    else { copy_wal(&root.join("wal"), &runtime.directory(backup)?.join("wal"))?; }
     backup["Local"]["RestoreTime"] = json!(time.to_rfc3339());
     Ok(())
 }

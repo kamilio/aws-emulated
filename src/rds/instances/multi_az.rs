@@ -55,6 +55,7 @@ pub(super) async fn fence(
     if let Some(mut child) = live.remove(required(&document["Local"], "Id")?) {
         stop_child(&mut child).await;
     }
+    if mysql::engine(document) { return mysql::fence(runtime,document).await; }
     let data = runtime.directory(document)?.join("pgdata");
     let pid = fs::read_to_string(data.join("postmaster.pid"))
         .ok()
@@ -153,15 +154,24 @@ pub(super) async fn promote(
     document: &mut Value,
 ) -> Result<(), Error> {
     let root = runtime.directory(document)?;
-    let data = root.join("pgdata");
+    let mysql = mysql::engine(document);
+    let data = root.join(if mysql {"mysql-data"} else {"pgdata"});
     let old = root.join("old-primary");
     let reader = readers::document(document);
     let reader_root = runtime.directory(&reader)?;
-    let standby = reader_root.join("pgdata");
+    let standby = reader_root.join(if mysql {"mysql-data"} else {"pgdata"});
     if document["Local"]["Failover"]["Stage"] == "promote" {
+        if mysql {
+            runtime.start_native(live,document).await?;
+            runtime.admin_sql(document,"SET GLOBAL super_read_only=ON").await?;
+            mysql::replicas::start(runtime,live,document,&reader).await?;
+            readers::catch_up_reader(runtime,document,&reader).await?;
+        }
         fence(runtime, live, document).await?;
         runtime.start_native(live, &reader).await?;
-        if runtime
+        if mysql {
+            runtime.admin_sql(&reader,"STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF").await?;
+        } else if runtime
             .sql(
                 &standby,
                 native_port(&reader)?,
@@ -200,11 +210,11 @@ pub(super) async fn promote(
         if standby.exists() {
             fs::rename(&standby, &data).map_err(runtime_error)?;
         }
-        if !data.join("PG_VERSION").exists() {
-            return Err(runtime_error("Promoted PostgreSQL data is missing"));
+        if !data.join(if mysql {"mysql"} else {"PG_VERSION"}).exists() {
+            return Err(runtime_error("Promoted database data is missing"));
         }
         // The promoted server must never reconnect to its former primary.
-        private_write(&data.join("postgresql.auto.conf"), b"")?;
+        if !mysql { private_write(&data.join("postgresql.auto.conf"), b"")?; }
         for directory in [&data, &root, &reader_root] {
             fs::File::open(directory)
                 .and_then(|f| f.sync_all())
@@ -214,7 +224,7 @@ pub(super) async fn promote(
         save_database(store, ctx, document)?;
     }
     if document["Local"]["Failover"]["Stage"] != "rebuild" {
-        return Err(runtime_error("Unknown PostgreSQL promotion stage"));
+        return Err(runtime_error("Unknown database promotion stage"));
     }
     runtime.start_native(live, document).await?;
     readers::start_native(runtime, live, document).await?;
@@ -238,8 +248,10 @@ pub(super) async fn apply(
     } else if document["Local"].get("Reader").is_some() {
         let reader = readers::document(document);
         readers::stop(live, document).await;
-        runtime.sql(&runtime.directory(document)?.join("pgdata"),native_port(document)?,&format!(
-            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name={}",quote(&slot(document)?))).await?;
+        if !mysql::engine(document) {
+            runtime.sql(&runtime.directory(document)?.join("pgdata"),native_port(document)?,&format!(
+                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name={}",quote(&slot(document)?))).await?;
+        }
         logging::archive(runtime, store, ctx, document, &reader)?;
         let path = runtime.directory(&reader)?;
         if path.exists() {

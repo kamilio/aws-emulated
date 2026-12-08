@@ -5,6 +5,8 @@ fn path(databases: &Databases, document: &Value) -> Result<PathBuf, Error> {
         .directory(document)?
         .join(if document["Local"]["Backend"] == "pglite" {
             "pglite.log"
+        } else if mysql::engine(document) {
+            "mysql.log"
         } else {
             "postgres.log"
         }))
@@ -32,14 +34,15 @@ pub(super) fn archive(
     };
     private_directory(&archive).map_err(runtime_error)?;
     store.lock()?.execute(
-        "INSERT INTO rds_log_sources(account,region,instance,name,archived,kind) VALUES(?1,?2,?3,?4,1,?5)
+        "INSERT INTO rds_log_sources(account,region,instance,name,archived,kind,log_type) VALUES(?1,?2,?3,?4,1,?5,?6)
          ON CONFLICT(account,region,instance) DO UPDATE SET archived=1",
         params![
             ctx.account,
             ctx.region,
             id,
             required(document, if cluster {"DBClusterIdentifier"} else {"DBInstanceIdentifier"})?,
-            if cluster {"cluster"} else {"instance"}
+            if cluster {"cluster"} else {"instance"},
+            if mysql::engine(document) {"error"} else {"postgresql"}
         ],
     )?;
     fs::rename(current, archive.join(format!("{id}.log"))).map_err(runtime_error)?;
@@ -48,7 +51,7 @@ pub(super) fn archive(
 
 #[cfg(any(feature = "logs", feature = "discovery"))]
 impl Databases {
-    /// Deliver native PostgreSQL output to CloudWatch Logs. Embedders should call this periodically.
+    /// Deliver native database output to CloudWatch Logs. Embedders should call this periodically.
     #[cfg(feature = "logs")]
     pub async fn collect_logs(&self, store: &Store) -> Result<(), Error> {
         self.collect_output(store, false).await
@@ -114,6 +117,7 @@ impl Databases {
                             },
                         )?,
                         if cluster { "cluster" } else { "instance" },
+                        if mysql::engine(&document) { "error" } else { "postgresql" },
                         &current,
                         stopped,
                     )?;
@@ -127,7 +131,7 @@ impl Databases {
         let archived = {
             let db = store.lock()?;
             let mut stmt = db.prepare(
-                "SELECT account,region,instance,name,kind FROM rds_log_sources WHERE archived=1",
+                "SELECT account,region,instance,name,kind,log_type FROM rds_log_sources WHERE archived=1",
             )?;
             stmt.query_map([], |row| {
                 Ok((
@@ -136,11 +140,12 @@ impl Databases {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
-        for (account, region, id, name, kind) in archived {
+        for (account, region, id, name, kind, log_type) in archived {
             let ctx = Context {
                 account,
                 region,
@@ -169,7 +174,7 @@ impl Databases {
                 if !file.exists() && sources.contains(&id) {
                     return Ok(());
                 }
-                if sync(store, discovered, &ctx, &id, &name, &kind, &file, true)? {
+                if sync(store, discovered, &ctx, &id, &name, &kind, &log_type, &file, true)? {
                     match fs::remove_file(file) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -197,6 +202,7 @@ fn sync(
     id: &str,
     name: &str,
     kind: &str,
+    log_type: &str,
     path: &Path,
     stopped: bool,
 ) -> Result<bool, Error> {
@@ -230,14 +236,14 @@ fn sync(
     crate::native_logs::write(
         &tx,
         ctx,
-        &format!("/aws/rds/{kind}/{name}/postgresql"),
+        &format!("/aws/rds/{kind}/{name}/{log_type}"),
         id,
         &events,
         discovered,
     )?;
-    tx.execute("INSERT INTO rds_log_sources(account,region,instance,name,file_identity,offset,kind) VALUES(?1,?2,?3,?4,?5,?6,?7)
+    tx.execute("INSERT INTO rds_log_sources(account,region,instance,name,file_identity,offset,kind,log_type) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
         ON CONFLICT(account,region,instance) DO UPDATE SET file_identity=excluded.file_identity,offset=excluded.offset",
-        params![ctx.account,ctx.region,id,name,identity,i64::try_from(offset+consumed as u64).map_err(runtime_error)?,kind])?;
+        params![ctx.account,ctx.region,id,name,identity,i64::try_from(offset+consumed as u64).map_err(runtime_error)?,kind,log_type])?;
     tx.commit()?;
     drop(db);
     crate::native_logs::reclaim_output(path, &metadata, offset + consumed as u64);

@@ -267,12 +267,7 @@ pub(super) async fn finish_final(
     if pending["Ready"] == true {
         // Deletion may already have removed some source files. Never restart or
         // recapture this database after the verified-backup checkpoint.
-        output(
-            runtime
-                .command("pg_verifybackup")
-                .arg(runtime.directory(&doc)?.join("backup")),
-        )
-        .await?;
+        verify(runtime,&runtime.directory(&doc)?.join("backup")).await?;
         return Ok(());
     }
     let result = async {
@@ -529,7 +524,7 @@ async fn capture_copy(
     let directory = runtime.directory(doc)?;
     let archive = directory.join("backup");
     if archive.exists() {
-        output(runtime.command("pg_verifybackup").arg(&archive)).await?;
+        verify(runtime,&archive).await?;
         return Ok(());
     }
     let mut source_ctx = ctx.clone();
@@ -569,11 +564,11 @@ pub(super) async fn copy_archive(runtime: &Databases, source: &Path, doc: &Value
     let directory = runtime.directory(doc)?;
     let archive = directory.join("backup");
     if archive.exists() {
-        output(runtime.command("pg_verifybackup").arg(&archive)).await?;
+        verify(runtime,&archive).await?;
         return Ok(());
     }
     let source = source.to_path_buf();
-    output(runtime.command("pg_verifybackup").arg(&source)).await?;
+    verify(runtime,&source).await?;
     private_directory(&directory).map_err(runtime_error)?;
     let staging = directory.join("backup.partial");
     let copy = staging.clone();
@@ -585,7 +580,7 @@ pub(super) async fn copy_archive(runtime: &Databases, source: &Path, doc: &Value
     })
     .await
     .map_err(runtime_error)??;
-    output(runtime.command("pg_verifybackup").arg(&staging)).await?;
+    verify(runtime,&staging).await?;
     fs::rename(&staging, &archive).map_err(runtime_error)?;
     fs::File::open(&directory)
         .and_then(|f| f.sync_all())
@@ -646,7 +641,7 @@ async fn capture(
     if archive.exists() {
         // A crash may have happened between publication and the available checkpoint.
         // Never recapture newer data into a previously published snapshot.
-        output(runtime.command("pg_verifybackup").arg(&archive)).await?;
+        verify(runtime,&archive).await?;
         return Ok(());
     }
     let source = load(
@@ -692,9 +687,10 @@ pub(super) async fn capture_native(runtime: &Databases, source: &Value, doc: &Va
 }
 
 pub(super) async fn capture_to(runtime: &Databases, source: &Value, directory: &Path) -> Result<(), Error> {
+    if mysql::engine(source) { return mysql::backups::capture(runtime,source,directory).await; }
     let archive = directory.join("backup");
     if archive.exists() {
-        output(runtime.command("pg_verifybackup").arg(&archive)).await?;
+        verify(runtime,&archive).await?;
         return Ok(());
     }
     private_directory(&directory).map_err(runtime_error)?;
@@ -722,7 +718,7 @@ pub(super) async fn capture_to(runtime: &Databases, source: &Value, directory: &
             .current_dir(runtime.directory(&source)?.join("pgdata")),
     )
     .await?;
-    output(runtime.command("pg_verifybackup").arg(&staging)).await?;
+    verify(runtime,&staging).await?;
     fs::rename(&staging, &archive).map_err(runtime_error)?;
     fs::File::open(&directory)
         .and_then(|f| f.sync_all())
@@ -865,8 +861,8 @@ pub(super) fn restore_source(
             "Snapshot must be available",
         ));
     }
-    if snapshot["Engine"] != "postgres"
-        || !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.") || v.starts_with("17."))
+    if !mysql::engine(&snapshot) && (snapshot["Engine"] != "postgres"
+        || !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.") || v.starts_with("17.")))
     {
         return Err(Error::unsupported(
             "Only native PostgreSQL 16 or 17 snapshots can be restored",
@@ -899,7 +895,7 @@ pub(super) async fn seed(runtime: &Databases, document: &Value) -> Result<(), Er
     let archive = runtime
         .directory(&json!({"Local":{"Id":id},"StorageEncrypted":document["Local"]["RestoreSnapshotEncrypted"]}))?
         .join("backup");
-    output(runtime.command("pg_verifybackup").arg(&archive)).await?;
+    verify(runtime,&archive).await?;
     private_directory(&directory).map_err(runtime_error)?;
     let staging = directory.join("restore.partial");
     let copy = staging.clone();
@@ -911,7 +907,7 @@ pub(super) async fn seed(runtime: &Databases, document: &Value) -> Result<(), Er
     })
     .await
     .map_err(runtime_error)??;
-    output(runtime.command("pg_verifybackup").arg(&staging)).await?;
+    verify(runtime,&staging).await?;
     fs::remove_file(staging.join("backup_manifest")).map_err(runtime_error)?;
     history::prepare_restore(runtime, document, &staging)?;
     fs::File::open(&staging)
@@ -947,4 +943,12 @@ pub(super) fn copy_backup(source: &Path, target: &Path) -> Result<(), Error> {
         .and_then(|f| f.sync_all())
         .map_err(runtime_error)?;
     Ok(())
+}
+
+pub(super) async fn verify(runtime: &Databases, archive: &Path) -> Result<(), Error> {
+    if archive.join(".aws-emulated-client.cnf").exists() {
+        let archive = archive.to_owned();
+        tokio::task::spawn_blocking(move ||mysql::backups::verify(&archive)).await.map_err(runtime_error)?
+    }
+    else { output(runtime.command("pg_verifybackup").arg(archive)).await.map(|_| ()) }
 }

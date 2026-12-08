@@ -82,11 +82,7 @@ impl Databases {
         if document["Local"]["DisableManagedSecret"] == true {
             let path = self.directory(document)?.join("unmanaged-password.sql");
             let sql = fs::read_to_string(&path).map_err(runtime_error)?;
-            self.sql(
-                &self.directory(document)?.join("pgdata"),
-                native_port(document)?,
-                &sql,
-            )
+            self.admin_sql(document, &sql)
             .await?;
             readers::catch_up(self, document).await?;
             call(
@@ -122,16 +118,7 @@ impl Databases {
         request["Connection"] = super::super::secret_connection(document);
         let result = call(ctx, "PrepareRdsRotation", &request, discovery).await?;
         let password = required(&result, "Password")?;
-        self.sql(
-            &self.directory(document)?.join("pgdata"),
-            native_port(document)?,
-            &format!(
-                "ALTER ROLE {} PASSWORD {};",
-                identifier(required(document, "MasterUsername")?),
-                quote(password)
-            ),
-        )
-        .await?;
+        self.admin_sql(document, &password_sql(document, required(document,"MasterUsername")?, password)).await?;
         readers::catch_up(self, document).await?;
         let result = call(ctx, "FinishRdsRotation", &request, discovery).await?;
         let next = result["NextRotationDate"]
@@ -177,11 +164,7 @@ impl Databases {
         } else {
             // Like bootstrap.sql, this private file survives a crash until the SQL
             // change and remote release are acknowledged; it is never API metadata.
-            let sql = format!(
-                "ALTER ROLE {} PASSWORD {};",
-                identifier(required(document, "MasterUsername")?),
-                quote(password.ok_or_else(|| invalid("MasterUserPassword is required"))?)
-            );
+            let sql = password_sql(document, required(document,"MasterUsername")?, password.ok_or_else(|| invalid("MasterUserPassword is required"))?);
             let path = self.directory(document)?.join("unmanaged-password.sql");
             if disabling {
                 if fs::read_to_string(&path).map_err(runtime_error)? != sql {
@@ -285,7 +268,7 @@ impl Databases {
                     if document["Local"].get("RestoreSnapshotId").is_none() {
                         let result =
                             call(&ctx, "ReadRdsSecret", &request(&document), discovery).await?;
-                        let sql = native_bootstrap(
+                        let sql = engine_bootstrap(&document,
                             required(&document, "MasterUsername")?,
                             text(&document, if cluster { "DatabaseName" } else { "DBName" })
                                 .unwrap_or("postgres"),

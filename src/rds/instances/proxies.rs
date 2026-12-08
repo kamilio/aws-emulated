@@ -33,7 +33,7 @@ fn number(input: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<
         })
         .unwrap_or(Ok(default))
 }
-fn auth(input: &Value) -> Result<Vec<Value>, Error> {
+fn auth(input: &Value, engine: &str) -> Result<Vec<Value>, Error> {
     if text(input, "DefaultAuthScheme").is_some_and(|v| v != "NONE") {
         return Err(Error::unsupported(
             "RDS Proxy IAM database authentication; use password authentication",
@@ -58,10 +58,10 @@ fn auth(input: &Value) -> Result<Vec<Value>, Error> {
         }
         entry["IAMAuth"] = json!("DISABLED");
         if text(entry, "ClientPasswordAuthType")
-            .is_some_and(|value| !matches!(value, "POSTGRES_SCRAM_SHA_256" | "POSTGRES_MD5"))
+            .is_some_and(|value| if engine == "MYSQL" { !matches!(value,"MYSQL_NATIVE_PASSWORD" | "MYSQL_CACHING_SHA2_PASSWORD") } else { !matches!(value,"POSTGRES_SCRAM_SHA_256" | "POSTGRES_MD5") })
         {
             return Err(invalid(
-                "ClientPasswordAuthType must select PostgreSQL password authentication",
+                "ClientPasswordAuthType must match the proxy engine",
             ));
         }
         for key in entry.as_object().expect("auth").keys() {
@@ -268,7 +268,7 @@ async fn reconcile_one(
             .map_err(runtime_error)?;
         members::start(
             runtime,
-            &json!({"Local":{"Id":key},"Port":5432,"RequireTLS":doc["RequireTLS"],"ConnectionPoolConfig":doc["Local"]["Pool"],"IdleClientTimeout":doc["IdleClientTimeout"]}),
+            &json!({"Local":{"Id":key},"EngineFamily":doc["EngineFamily"],"Port":if doc["EngineFamily"] == "MYSQL" {3306} else {5432},"RequireTLS":doc["RequireTLS"],"ConnectionPoolConfig":doc["Local"]["Pool"],"IdleClientTimeout":doc["IdleClientTimeout"]}),
             address,
             target,
             true,
@@ -355,9 +355,10 @@ pub(super) async fn dispatch(
                 "Local proxy endpoints require a loopback PostgreSQL bind",
             ));
         }
-        if required(input, "EngineFamily")? != "POSTGRESQL" {
+        let engine = required(input,"EngineFamily")?;
+        if !matches!(engine, "POSTGRESQL" | "MYSQL") {
             return Err(Error::unsupported(
-                "RDS Proxy engines other than PostgreSQL",
+                "RDS Proxy engines other than PostgreSQL or MySQL",
             ));
         }
         let name = name(input, "DBProxyName")?;
@@ -393,11 +394,11 @@ pub(super) async fn dispatch(
             services,
         )
         .await?;
-        let authentication = auth(input)?;
+        let authentication = auth(input,engine)?;
         let id = format!("prx-{}", uuid::Uuid::new_v4().simple());
-        let endpoint = endpoints::address()?;
+        let endpoint = endpoints::address(if engine == "MYSQL" {3306} else {5432})?;
         let now = chrono::Utc::now().to_rfc3339();
-        let mut doc = json!({"DBProxyName":name,"DBProxyArn":arn(ctx,"db-proxy",&id),"Status":"creating","EngineFamily":"POSTGRESQL",
+        let mut doc = json!({"DBProxyName":name,"DBProxyArn":arn(ctx,"db-proxy",&id),"Status":"creating","EngineFamily":engine,
             "RoleArn":required(input,"RoleArn")?,"VpcSubnetIds":subnets,"VpcSecurityGroupIds":groups,
             "Endpoint":endpoint,"Auth":authentication,"DefaultAuthScheme":"NONE","RequireTLS":clusters::boolean(input,"RequireTLS",false)?,
             "IdleClientTimeout":number(input,"IdleClientTimeout",1800,1,28800)?,"DebugLogging":clusters::boolean(input,"DebugLogging",false)?,
@@ -477,7 +478,7 @@ pub(super) async fn dispatch(
                 .keys()
                 .any(|key| key.starts_with("Auth."))
             {
-                doc["Auth"] = json!(auth(input)?);
+                doc["Auth"] = json!(auth(input, required(&doc,"EngineFamily")?)?);
             } else if text(input, "DefaultAuthScheme").is_some_and(|value| value != "NONE") {
                 return Err(Error::unsupported("RDS Proxy IAM database authentication"));
             }
@@ -587,6 +588,9 @@ pub(super) async fn dispatch(
                     .remove("Target");
             } else {
                 let selected = load(&*store.lock()?, ctx, kind, &name)?;
+                if mysql::engine(&selected) != (doc["EngineFamily"] == "MYSQL") {
+                    return Err(invalid("Proxy engine family must match the database engine"));
+                }
                 if selected.get("DBClusterIdentifier").is_some() && kind == "db" {
                     return Err(invalid("Register Aurora using DBClusterIdentifiers"));
                 }

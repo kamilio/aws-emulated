@@ -21,7 +21,7 @@ def test_engine_catalog_filters_match_usable_native_aurora(services, postgres, m
     _, endpoint, state = services('rds', '--postgres-bin', str(postgres))
     api = client(endpoint)
     versions = api.describe_db_engine_versions()['DBEngineVersions']
-    assert {entry['Engine'] for entry in versions} == {'postgres', 'aurora-postgresql'}
+    assert {entry['Engine'] for entry in versions} >= {'postgres', 'aurora-postgresql'}
     selected = api.describe_db_engine_versions(Engine='aurora-postgresql', EngineVersion=major, DefaultOnly=True)['DBEngineVersions']
     assert len(selected) == 1
     engine = selected[0]
@@ -33,7 +33,6 @@ def test_engine_catalog_filters_match_usable_native_aurora(services, postgres, m
     assert api.describe_db_engine_versions(DBParameterGroupFamily=engine['DBParameterGroupFamily'])['DBEngineVersions'] == selected
     assert api.describe_db_engine_versions(Filters=[dict(Name='engine', Values=['aurora-postgresql']),
         dict(Name='engine-mode', Values=['provisioned']), dict(Name='status', Values=['available'])])['DBEngineVersions'] == selected
-    assert api.describe_db_engine_versions(Engine='mysql')['DBEngineVersions'] == []
     assert api.describe_db_engine_versions(Filters=[dict(Name='status', Values=['deprecated'])])['DBEngineVersions'] == []
     error('InvalidParameterValue', api.describe_db_engine_versions, Filters=[dict(Name='unknown', Values=['x'])])
     error('InvalidParameterValue', api.describe_db_engine_versions, MaxRecords=19)
@@ -49,7 +48,7 @@ def test_missing_native_runtime_explains_manual_dependency_configuration(service
     binaries.mkdir()
     _, endpoint, _ = services('rds', '--postgres-bin', str(binaries))
     api = client(endpoint)
-    response = error('InternalError', api.describe_db_engine_versions)
+    response = error('InternalError', api.describe_db_engine_versions, Engine='postgres')
     message = response['Error']['Message']
     assert 'install PostgreSQL 16 or 17' in message and 'AWS_MOCK_POSTGRES_BIN' in message
     assert api.describe_db_clusters()['DBClusters'] == []

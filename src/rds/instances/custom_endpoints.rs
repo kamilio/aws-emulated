@@ -208,7 +208,7 @@ pub(super) async fn reconcile_cluster(
             });
             members::start(
                 runtime,
-                &json!({"Local":{"Id":key},"Port":cluster["Port"]}),
+                &json!({"Engine":cluster["Engine"],"Local":{"Id":key},"Port":cluster["Port"]}),
                 required(&doc, "Endpoint")?
                     .parse::<IpAddr>()
                     .map_err(runtime_error)?,

@@ -107,7 +107,7 @@ def test_real_postgres_tls_sql_stop_start_crash_recovery_delete(emulator, postgr
 def test_instance_validation_and_resource_isolation(emulator, postgres):
     _, endpoint, state = emulator('--postgres-bin', str(postgres))
     api = client(endpoint)
-    error('NotImplemented', api.create_db_instance, DBInstanceIdentifier='mysql', DBInstanceClass='db.t3.micro', Engine='mysql', MasterUsername='developer', MasterUserPassword='password123')
+    error('NotImplemented', api.create_db_instance, DBInstanceIdentifier='unsupported', DBInstanceClass='db.t3.micro', Engine='mariadb', MasterUsername='developer', MasterUserPassword='password123')
     assert api.describe_db_instances()['DBInstances'] == []
     instance = create(api, DeletionProtection=True)
     error('InvalidParameterValue', api.delete_db_instance, DBInstanceIdentifier='application', SkipFinalSnapshot=True)

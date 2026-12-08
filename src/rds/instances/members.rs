@@ -16,13 +16,7 @@ fn state_error(message: &str) -> Error {
     Error::new("InvalidDBInstanceState", message)
 }
 fn parameter_group(cluster: &Value) -> Result<String, Error> {
-    Ok(format!(
-        "default.aurora-postgresql{}",
-        required(cluster, "EngineVersion")?
-            .split('.')
-            .next()
-            .unwrap()
-    ))
+    Ok(format!("default.{}",mysql::family(required(cluster,"Engine")?,required(cluster,"EngineVersion")?)))
 }
 pub(super) fn parent(db: &Connection, ctx: &Context, doc: &Value) -> Result<Value, Error> {
     let cluster = load(db, ctx, "cluster", required(doc, "DBClusterIdentifier")?)?;
@@ -117,6 +111,7 @@ pub(super) fn start(
     let (targets, route) = tokio::sync::watch::channel(ports);
     let (initialization, settings) = tokio::sync::watch::channel(initialization);
     let require_tls = doc["RequireTLS"] == true;
+    let mysql = mysql::engine(doc) || doc["EngineFamily"] == "MYSQL";
     let certificates = runtime.certificates.clone();
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
@@ -148,7 +143,11 @@ pub(super) fn start(
                     let certificates = certificates.clone();
                     let initialization = settings.clone();
                     connections.spawn(async move {
-                        let _ = transport::forward(client,address,selected,cancel_ports,require_tls,route_cancellation,certificates,initialization).await;
+                        if mysql {
+                            let _ = mysql::transport::forward(client,address,selected,require_tls,certificates,initialization).await;
+                        } else {
+                            let _ = transport::forward(client,address,selected,cancel_ports,require_tls,route_cancellation,certificates,initialization).await;
+                        }
                         selected
                     });
                 }
@@ -272,11 +271,12 @@ fn create(
             "Set master credentials on the DB cluster",
         ));
     }
-    if required(input, "Engine")? != "aurora-postgresql" {
+    if cluster["Engine"] != required(input, "Engine")? {
         return Err(invalid("Engine must match the DB cluster"));
     }
     if text(input, "EngineVersion").is_some_and(|v| {
         cluster["EngineVersion"] != v
+            && !(mysql::engine(&cluster) && cluster["EngineVersion"].as_str().is_some_and(|current|current.starts_with(&format!("{v}."))))
             && cluster["EngineVersion"]
                 .as_str()
                 .and_then(|s| s.split('.').next())
@@ -354,7 +354,7 @@ fn create(
         "MasterUsername":cluster["MasterUsername"],"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"AvailabilityZone":zone,"PromotionTier":tier(input,1)?,
         "DBParameterGroups":[{"DBParameterGroupName":parameter_group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":cluster["VpcSecurityGroups"],"DBSecurityGroups":[],"OptionGroupMemberships":[],
         "PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"MultiAZ":false,"AllocatedStorage":1,"StorageType":"aurora","StorageEncrypted":cluster["StorageEncrypted"],
-        "IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"NetworkType":"IPV4","LicenseModel":"postgresql-license","InstanceCreateTime":chrono::Utc::now().to_rfc3339(),
+        "IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"NetworkType":"IPV4","LicenseModel":if mysql::engine(&cluster) {"general-public-license"} else {"postgresql-license"},"InstanceCreateTime":chrono::Utc::now().to_rfc3339(),
         "PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").map(Value::from).unwrap_or_else(||cluster["PreferredMaintenanceWindow"].clone()),"PreferredBackupWindow":cluster["PreferredBackupWindow"],"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"Tags":tags(input)?,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"ClusterId":cluster["Local"]["Id"]}});
     if cluster["Local"].get("NativePort").is_some() {

@@ -18,7 +18,7 @@ pub use protocol::{respond, router};
 #[cfg(any(feature = "discovery", all(feature = "secretsmanager", feature = "kms")))]
 pub(crate) fn secret_connection(instance: &Value) -> Value {
     if instance.get("DBClusterArn").is_some() {
-        return json!({"engine":"aurora-postgresql","host":instance["Endpoint"],"port":instance["Port"],"dbname":instance["DatabaseName"].as_str().unwrap_or(""),"dbClusterIdentifier":instance["DBClusterIdentifier"]});
+        return json!({"engine":instance["Engine"],"host":instance["Endpoint"],"port":instance["Port"],"dbname":instance["DatabaseName"].as_str().unwrap_or(""),"dbClusterIdentifier":instance["DBClusterIdentifier"]});
     }
     json!({"engine":instance["Engine"],"host":instance["Endpoint"]["Address"],"port":instance["Endpoint"]["Port"],"dbname":instance["DBName"].as_str().unwrap_or(""),"dbInstanceIdentifier":instance["DBInstanceIdentifier"]})
 }
@@ -183,11 +183,15 @@ fn handle_checked(
                 if kind == "cluster-pg" {
                     values.push(parameters::default_group(ctx, "aurora-postgresql16"));
                     values.push(parameters::default_group(ctx, "aurora-postgresql17"));
+                    values.push(parameters::default_group(ctx, "aurora-mysql8.0"));
+                    values.push(parameters::default_group(ctx, "aurora-mysql8.4"));
                 }
                 if kind == "pg" {
                     values.push(parameters::default_group(ctx, "postgres16"));
                     values.push(parameters::default_group(ctx, "postgres17"));
                     values.push(parameters::default_group(ctx, "postgres19"));
+                    values.push(parameters::default_group(ctx, "mysql8.0"));
+                    values.push(parameters::default_group(ctx, "mysql8.4"));
                 }
                 values.sort_by_key(|v| {
                     v[format!("{key}Name")]
@@ -363,13 +367,13 @@ fn subnets(
 }
 
 fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value, Error> {
-    if kind == "pg" && matches!(name, "default.postgres16" | "default.postgres17" | "default.postgres19") {
+    if kind == "pg" && matches!(name, "default.postgres16" | "default.postgres17" | "default.postgres19" | "default.mysql8.0" | "default.mysql8.4") {
         return Ok(parameters::default_group(
             ctx,
             name.strip_prefix("default.").unwrap(),
         ));
     }
-    if kind == "cluster-pg" && matches!(name, "default.aurora-postgresql16" | "default.aurora-postgresql17") {
+    if kind == "cluster-pg" && matches!(name, "default.aurora-postgresql16" | "default.aurora-postgresql17" | "default.aurora-mysql8.0" | "default.aurora-mysql8.4") {
         return Ok(parameters::default_group(ctx, name.strip_prefix("default.").unwrap()));
     }
     let document: Option<String> = db.query_row("SELECT document FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;

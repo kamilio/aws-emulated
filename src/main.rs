@@ -115,6 +115,13 @@ struct Args {
     #[cfg(feature = "rds")]
     #[arg(long, env = "AWS_MOCK_POSTGRES_BIN")]
     postgres_bin: Option<PathBuf>,
+    /// Native MySQL server executable (install MySQL and client tools manually).
+    #[cfg(feature = "rds")]
+    #[arg(long, env = "AWS_MOCK_MYSQL_SERVER", default_value = "mysqld")]
+    mysql_server: PathBuf,
+    #[cfg(feature = "rds")]
+    #[arg(long, env = "AWS_MOCK_MYSQL_CLIENT", default_value = "mysql")]
+    mysql_client: PathBuf,
     /// Use a PGlite lease-protocol server executable instead of native PostgreSQL.
     #[cfg(feature = "rds")]
     #[arg(long, env = "AWS_MOCK_PGLITE_SERVER", conflicts_with = "postgres_bin")]
@@ -440,7 +447,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             address.ip(),
             endpoint.host().expect("endpoint host").to_string(),
         )?
-        .with_pglite(args.pglite_server)?.with_encryption_runtime(args.cache_cryptfs),
+        .with_pglite(args.pglite_server)?.with_mysql(args.mysql_server, args.mysql_client)?.with_encryption_runtime(args.cache_cryptfs),
         services: services.clone(),
         store: store.clone(),
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),

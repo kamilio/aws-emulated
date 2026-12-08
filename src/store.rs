@@ -757,6 +757,10 @@ impl Store {
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('rds_log_sources') WHERE name='kind')", [], |r|r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE rds_log_sources ADD COLUMN kind TEXT NOT NULL DEFAULT 'instance'")?;
         }
+        #[cfg(feature = "rds")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('rds_log_sources') WHERE name='log_type')", [], |r|r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE rds_log_sources ADD COLUMN log_type TEXT NOT NULL DEFAULT 'postgresql'")?;
+        }
         #[cfg(all(feature = "discovery", any(feature = "cloudfront", feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache")))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS native_log_deliveries (
             id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,

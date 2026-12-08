@@ -17,8 +17,8 @@ use tokio_rustls::{
 pub(super) type Certificates = Mutex<HashMap<u16, Vec<Identity>>>;
 pub(super) struct Identity {
     certificate: CertificateDer<'static>,
-    acceptor: TlsAcceptor,
-    connector: TlsConnector,
+    pub(super) acceptor: TlsAcceptor,
+    pub(super) connector: TlsConnector,
 }
 const SSL: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
 const GSS: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 48];
@@ -45,7 +45,7 @@ pub(super) fn register(runtime: &Databases, document: &Value) -> Result<(), Erro
         .with_no_client_auth()
         .with_single_cert(vec![certificate.clone()], key)
         .map_err(runtime_error)?;
-    server.alpn_protocols = vec![b"postgresql".to_vec()];
+    if !mysql::engine(document) { server.alpn_protocols = vec![b"postgresql".to_vec()]; }
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_file(runtime.root.join("ca.crt")).map_err(runtime_error)?)
@@ -55,7 +55,7 @@ pub(super) fn register(runtime: &Databases, document: &Value) -> Result<(), Erro
         .map_err(runtime_error)?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    client.alpn_protocols = vec![b"postgresql".to_vec()];
+    if !mysql::engine(document) { client.alpn_protocols = vec![b"postgresql".to_vec()]; }
     client.resumption = tokio_rustls::rustls::client::Resumption::disabled();
     // PostgreSQL reloads after its replacement identity is prepared. A handshake
     // already in flight may still present the previous certificate.
@@ -190,7 +190,7 @@ pub(super) async fn forward(
         let identities = certificates
             .lock()
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let Some(identity) = identities.values().flatten().next() else {
+        let Some(identity) = identities.get(&port).and_then(|identities| identities.last()) else {
             return Ok(());
         };
         identity.connector.clone()

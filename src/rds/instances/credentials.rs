@@ -45,16 +45,7 @@ impl Databases {
             tx.commit()?;
             result
         };
-        self.sql(
-            &self.directory(document)?.join("pgdata"),
-            native_port(document)?,
-            &format!(
-                "ALTER ROLE {} PASSWORD {};",
-                identifier(&username),
-                quote(&password)
-            ),
-        )
-        .await?;
+        self.admin_sql(document, &password_sql(document, &username, &password)).await?;
         readers::catch_up(self, document).await?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;

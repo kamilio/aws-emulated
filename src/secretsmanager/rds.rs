@@ -93,12 +93,8 @@ fn connection(input: &Value, owner: &str) -> Result<Value, Error> {
     };
     let name = owner.rsplit(':').next().expect("owner");
     let cluster = owner.split(':').nth(5) == Some("cluster");
-    if value["engine"]
-        != if cluster {
-            "aurora-postgresql"
-        } else {
-            "postgres"
-        }
+    if !matches!(value["engine"].as_str(), Some("aurora-postgresql" | "aurora-mysql") if cluster)
+        && !matches!(value["engine"].as_str(), Some("postgres" | "mysql") if !cluster)
         || value[if cluster {
             "dbClusterIdentifier"
         } else {

@@ -101,23 +101,30 @@ fn create(
     snapshot: Option<&Value>,
 ) -> Result<Value, Error> {
     if let Some(snapshot) = snapshot {
+        if mysql::engine(snapshot) && !mysql::compatible_version(required(snapshot,"EngineVersion")?,version,snapshot["Engine"] == "aurora-mysql") {
+            return Err(invalid("MySQL snapshot version must match the installed runtime"));
+        }
         if text(snapshot, "EngineVersion").and_then(|v| v.split('.').next()) != version.split('.').next() {
-            return Err(invalid("Snapshot PostgreSQL major version must match the installed runtime"));
+            return Err(invalid("Snapshot database major version must match the installed runtime"));
         }
     }
     network::recheck(db, ctx, prepared)?;
     let name = cluster_name(ctx, required(input, "DBClusterIdentifier")?)?;
     absent(db, ctx, "cluster", &name)?;
-    if required(input, "Engine")? != "aurora-postgresql" {
+    let engine = required(input,"Engine")?;
+    if !matches!(engine, "aurora-postgresql" | "aurora-mysql") {
         return Err(Error::unsupported(
-            "Native clusters currently require aurora-postgresql",
+            "Native clusters require aurora-postgresql or aurora-mysql",
         ));
     }
+    if engine == "aurora-mysql" && boolean(input,"EnableHttpEndpoint",false)? {
+        return Err(Error::unsupported("Aurora MySQL Data API"));
+    }
     if text(input, "EngineVersion")
-        .is_some_and(|v| v != version && Some(v) != version.split('.').next())
+        .is_some_and(|v| if engine == "aurora-mysql" { !mysql::compatible_version(v,version,true) } else { v != version && Some(v) != version.split('.').next() })
     {
         return Err(invalid(format!(
-            "The installed PostgreSQL engine version is {version}"
+            "The installed database engine version is {version}"
         )));
     }
     for (key, value) in input
@@ -164,7 +171,7 @@ fn create(
         }
     }
     let username = required(snapshot.unwrap_or(input), "MasterUsername")?;
-    if username.len() > 63
+    if username.len() > if engine == "aurora-mysql" {16} else {63}
         || !username.as_bytes()[0].is_ascii_alphabetic()
         || !username
             .bytes()
@@ -174,8 +181,9 @@ fn create(
             "rdsadmin" | "public"
         )
     {
-        return Err(invalid("Invalid PostgreSQL master username"));
+        return Err(invalid("Invalid database master username"));
     }
+    if engine == "aurora-mysql" && username.eq_ignore_ascii_case("root") { return Err(invalid("Invalid database master username")); }
     let managed = boolean(input, "ManageMasterUserPassword", false)?;
     if managed && input.get("MasterUserPassword").is_some() {
         return Err(invalid("MasterUserPassword cannot be supplied with ManageMasterUserPassword=true"));
@@ -199,6 +207,7 @@ fn create(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || matches!(database, "template0" | "template1")
+        || engine == "aurora-mysql" && matches!(database.to_lowercase().as_str(), "mysql" | "sys" | "information_schema" | "performance_schema")
     {
         return Err(invalid("Invalid DatabaseName"));
     }
@@ -209,7 +218,7 @@ fn create(
             .filter(|p| *p >= 1150)
             .ok_or_else(|| invalid("Port must be 1150 to 65535"))?
     } else if loopback {
-        5432
+        if engine == "aurora-mysql" {3306} else {5432}
     } else {
         TcpListener::bind((runtime.bind, 0))
             .map_err(runtime_error)?
@@ -217,14 +226,14 @@ fn create(
             .map_err(runtime_error)?
             .port()
     };
-    let family = format!("aurora-postgresql{}", version.split('.').next().unwrap_or(version));
+    let family = mysql::family(engine,version);
     let default_group = format!("default.{family}");
     let group_name = text(input, "DBClusterParameterGroupName").unwrap_or(&default_group).to_lowercase();
     let group = load(db, ctx, "cluster-pg", &group_name)?;
     if group["DBParameterGroupFamily"] != family { return Err(invalid("Parameter group family must match the database engine version")); }
     let settings = parameters::settings(&group)?;
     let mut doc = json!({"DBClusterIdentifier":name,"DBClusterArn":arn(ctx,"cluster",&name),"DbClusterResourceId":format!("cluster-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),
-        "Status":"creating","Engine":"aurora-postgresql","EngineVersion":version,"EngineMode":"provisioned","MasterUsername":username,"DatabaseName":database,
+        "Status":"creating","Engine":engine,"EngineVersion":if engine == "aurora-mysql" {text(input,"EngineVersion").or_else(||snapshot.and_then(|doc|text(doc,"EngineVersion"))).unwrap_or(version)} else {version},"EngineMode":"provisioned","MasterUsername":username,"DatabaseName":database,
         "Endpoint":runtime.host,"ReaderEndpoint":readers::endpoint_address(runtime).map(|ip|ip.to_string()).unwrap_or_else(||runtime.host.clone()),"Port":port,"HostedZoneId":"LOCAL","DBClusterMembers":[],"VpcSecurityGroups":[],"AvailabilityZones":[],
         "DBClusterParameterGroup":group_name,"BackupRetentionPeriod":crate::rds::backups::retention(input,1)?,"AllocatedStorage":1,"StorageEncrypted":false,"IAMDatabaseAuthenticationEnabled":false,"MultiAZ":false,
         "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
@@ -343,11 +352,7 @@ async fn password(
     if doc["Local"]["PasswordPending"] == true {
         let sql = fs::read_to_string(&path).map_err(runtime_error)?;
         runtime
-            .sql(
-                &runtime.directory(doc)?.join("pgdata"),
-                native_port(doc)?,
-                &sql,
-            )
+            .admin_sql(doc, &sql)
             .await?;
         readers::catch_up(runtime, doc).await?;
         doc["Local"]
@@ -741,7 +746,7 @@ pub(super) async fn dispatch(
     let mut live = runtime.children.lock().await;
     let result = async {
         if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime") {
-            let version = runtime.version().await?;
+            let version = runtime.version_for(text(input,"Engine").unwrap_or("aurora-postgresql")).await?;
             let point_restore = if action == "RestoreDBClusterToPointInTime" { Some(backups::restore_source(store,runtime,ctx,input,true).await?) } else { None };
             let input = point_restore.as_ref().map(|(_,fields)|fields).unwrap_or(input);
             let snapshot = if action == "RestoreDBClusterFromSnapshot" {
@@ -754,7 +759,7 @@ pub(super) async fn dispatch(
                 if snapshot["Engine"] != required(input, "Engine")? {
                     return Err(invalid("Engine must match the cluster snapshot"));
                 }
-                if !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.") || v.starts_with("17.")) {
+                if !mysql::engine(&snapshot) && !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.") || v.starts_with("17.")) {
                     return Err(Error::unsupported("Only native PostgreSQL 16 or 17 snapshots can be restored"));
                 }
                 Some(snapshot)
@@ -796,7 +801,7 @@ pub(super) async fn dispatch(
             if remote {
                 let password = remote_credentials::acquire(ctx, &mut doc, text(input, "MasterUserSecretKmsKeyId"), services).await?;
                 if snapshot.is_none() {
-                    sql = native_bootstrap(required(&doc,"MasterUsername")?, text(&doc,"DatabaseName").unwrap_or("postgres"), &password);
+                    sql = engine_bootstrap(&doc, required(&doc,"MasterUsername")?, text(&doc,"DatabaseName").unwrap_or("postgres"), &password);
                 }
             }
             let directory = runtime.directory(&doc)?;
@@ -907,6 +912,7 @@ pub(super) async fn dispatch(
             e
         })?;
         if http {
+            if mysql::engine(&doc) && action == "EnableHttpEndpoint" { return Err(Error::unsupported("Aurora MySQL Data API")); }
             if doc["Status"] != "available" {
                 return Err(Error::new(
                     "InvalidResourceStateFault",
@@ -992,6 +998,7 @@ pub(super) async fn dispatch(
                         doc[key] = json!(boolean(input, key, false)?)
                     }
                     "EnableHttpEndpoint" => {
+                        if mysql::engine(&doc) && boolean(input,key,false)? { return Err(Error::unsupported("Aurora MySQL Data API")); }
                         doc["HttpEndpointEnabled"] = json!(boolean(input, key, false)?)
                     }
                     "PreferredBackupWindow" | "PreferredMaintenanceWindow" => {
@@ -1000,6 +1007,7 @@ pub(super) async fn dispatch(
                     "BackupRetentionPeriod" => { doc[key] = json!(crate::rds::backups::retention(input,1)?); }
                     "EngineVersion"
                         if *value == doc["EngineVersion"]
+                            || value.as_str().is_some_and(|v| mysql::engine(&doc) && doc["EngineVersion"].as_str().is_some_and(|current|current.starts_with(&format!("{v}."))))
                             || value.as_str()
                                 == doc["EngineVersion"]
                                     .as_str()
@@ -1041,11 +1049,7 @@ pub(super) async fn dispatch(
                 if doc["Local"]["PasswordPending"] == true {
                     return Err(state_error("A password update is still pending"));
                 }
-                let sql = format!(
-                    "ALTER ROLE {} PASSWORD {};",
-                    identifier(required(&doc, "MasterUsername")?),
-                    quote(master_password(input)?)
-                );
+                let sql = password_sql(&doc,required(&doc,"MasterUsername")?,master_password(input)?);
                 let path = runtime.directory(&doc)?.join("password.sql");
                 private_write(&path, sql.as_bytes())?;
                 doc["Local"]["PasswordPending"] = json!(true);

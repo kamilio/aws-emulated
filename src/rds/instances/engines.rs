@@ -14,31 +14,38 @@ pub(super) async fn describe(
     ] {
         clusters::boolean(input, key, false)?;
     }
-    let version = runtime.version().await?;
-    let major = version.split('.').next().unwrap_or(&version);
     let mut versions = Vec::new();
-    for engine in ["aurora-postgresql", "postgres"] {
-        let aurora = engine == "aurora-postgresql";
-        if aurora && runtime.pglite.is_some() {
-            continue;
-        }
-        let label = if aurora {
-            "Aurora PostgreSQL"
-        } else {
-            "PostgreSQL"
+    let mut unavailable = None;
+    for native_engine in ["postgres", "mysql"] {
+        let engines = if native_engine == "mysql" { ["aurora-mysql", "mysql"] } else { ["aurora-postgresql", "postgres"] };
+        if text(input,"Engine").is_some_and(|wanted| !engines.contains(&wanted)) { continue; }
+        if native_engine == "mysql" && runtime.pglite.is_some() { continue; }
+        let native_version = match runtime.version_for(native_engine).await {
+            Ok(version) => version,
+            Err(error) => { unavailable = Some(error); continue; }
         };
-        let mut entry = json!({"Engine":engine,"EngineVersion":version,
-            "DBParameterGroupFamily":format!("{engine}{major}"),"DBEngineDescription":label,
-            "DBEngineVersionDescription":format!("{label} {version}"),"Status":"available",
-            "SupportedEngineModes":["provisioned"],"ValidUpgradeTarget":[],
-            "SupportsLogExportsToCloudwatchLogs":runtime.pglite.is_none(),
-            "ExportableLogTypes":if runtime.pglite.is_none() {vec!["postgresql"]} else {vec![]},
-            "SupportsReadReplica":aurora});
-        if aurora {
-            entry["ServerlessV2FeaturesSupport"] = json!({"MinCapacity":0.0,"MaxCapacity":256.0});
+        for engine in engines {
+            let aurora = engine.starts_with("aurora-");
+            if aurora && runtime.pglite.is_some() { continue; }
+            let version = if engine == "aurora-mysql" {
+                text(input,"EngineVersion").filter(|wanted|mysql::compatible_version(wanted,&native_version,true)).unwrap_or(&native_version)
+            } else { &native_version };
+            let label = match engine {
+                "mysql" => "MySQL", "aurora-mysql" => "Aurora MySQL",
+                "postgres" => "PostgreSQL", _ => "Aurora PostgreSQL",
+            };
+            let mut entry = json!({"Engine":engine,"EngineVersion":version,
+                "DBParameterGroupFamily":mysql::family(engine,version),"DBEngineDescription":label,
+                "DBEngineVersionDescription":format!("{label} {version}"),"Status":"available",
+                "SupportedEngineModes":["provisioned"],"ValidUpgradeTarget":[],
+                "SupportsLogExportsToCloudwatchLogs":runtime.pglite.is_none(),
+                "ExportableLogTypes":if runtime.pglite.is_none() {vec![if native_engine == "mysql" {"error"} else {"postgresql"}]} else {vec![]},
+                "SupportsReadReplica":aurora});
+            if aurora { entry["ServerlessV2FeaturesSupport"] = json!({"MinCapacity":0.0,"MaxCapacity":256.0}); }
+            versions.push(entry);
         }
-        versions.push(entry);
     }
+    if versions.is_empty() && let Some(error) = unavailable { return Err(error); }
     for field in ["Engine", "EngineVersion", "DBParameterGroupFamily"] {
         if let Some(wanted) = text(input, field) {
             versions.retain(|entry| {

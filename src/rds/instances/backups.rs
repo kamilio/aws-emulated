@@ -108,12 +108,7 @@ pub(super) async fn finish(
         ));
     }
     if backup["Status"] == "retained" {
-        output(
-            runtime
-                .command("pg_verifybackup")
-                .arg(runtime.directory(&backup)?.join("backup")),
-        )
-        .await?;
+        snapshots::verify(runtime,&runtime.directory(&backup)?.join("backup")).await?;
         return Ok(());
     }
     if pending["SourceStatus"] == "failed" {

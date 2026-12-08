@@ -23,6 +23,7 @@ mod role;
 
 mod logging;
 mod engines;
+mod mysql;
 mod clusters;
 mod custom_endpoints;
 mod members;
@@ -35,9 +36,11 @@ mod snapshots;
 mod backups;
 mod history;
 
-/// PostgreSQL runtime settings and owned child processes.
+/// Native database runtime settings and owned child processes.
 pub struct Databases {
     bin: PathBuf,
+    mysql_server: PathBuf,
+    mysql_client: PathBuf,
     pglite: Option<PathBuf>,
     root: PathBuf,
     encrypted: crate::encrypted_storage::Storage,
@@ -48,6 +51,27 @@ pub struct Databases {
     certificates: std::sync::Arc<transport::Certificates>,
 }
 impl Databases {
+    /// Select native MySQL server and client executables.
+    pub fn with_mysql(mut self, mut server: PathBuf, mut client: PathBuf) -> Result<Self, std::io::Error> {
+        // Explicit paths keep their meaning when native commands change directory.
+        // Bare executable names continue to use PATH, including optional runtimes.
+        for path in [&mut server, &mut client] {
+            if path.components().count() > 1 { *path = std::path::absolute(&*path)?; }
+        }
+        self.mysql_server = server;
+        self.mysql_client = client;
+        Ok(self)
+    }
+    async fn version_for(&self, engine: &str) -> Result<String, Error> {
+        if matches!(engine, "mysql" | "aurora-mysql") {
+            if self.pglite.is_some() { return Err(Error::unsupported("MySQL requires the native RDS runtime; remove --pglite-server")); }
+            mysql::version(self).await
+        } else { self.version().await }
+    }
+    async fn admin_sql(&self, document: &Value, statement: &str) -> Result<String, Error> {
+        if mysql::engine(document) { mysql::sql(self, &self.directory(document)?, statement).await }
+        else { self.sql(&self.directory(document)?.join("pgdata"), native_port(document)?, statement).await }
+    }
     /// Select gocryptfs for databases and backups using StorageEncrypted=true.
     pub fn with_encryption_runtime(mut self, executable: PathBuf) -> Self {
         self.encrypted.executable = executable;
@@ -68,6 +92,8 @@ impl Databases {
         private_directory(&root)?;
         Ok(Self {
             pglite: None,
+            mysql_server: "mysqld".into(),
+            mysql_client: "mysql".into(),
             bin: if bin.as_os_str().is_empty() {
                 bin
             } else {
@@ -375,7 +401,7 @@ impl Databases {
                 .complete_creation(store, &ctx, &mut live, &mut document)
                 .await
             {
-                tracing::warn!(%error, "PostgreSQL snapshot restore failed");
+                tracing::warn!(%error, "Database snapshot restore failed");
             }
         }
         Ok(())
@@ -475,7 +501,7 @@ impl Databases {
             let (address, port) = if let Some(address) = endpoint.as_str() {
                 (address, &document["Port"])
             } else { (required(endpoint, "Address")?, &endpoint["Port"]) };
-            let relay = json!({"Local":{"Id":format!("{}:endpoint", required(&document["Local"], "Id")?)},"Port":port});
+            let relay = json!({"Engine":document["Engine"],"Local":{"Id":format!("{}:endpoint", required(&document["Local"], "Id")?)},"Port":port});
             members::start(self, &relay, address.parse().map_err(runtime_error)?,
                 vec![native_port(document)? as u16], false)?;
             if let Err(error) = self.start_native(live,document).await {
@@ -495,6 +521,7 @@ impl Databases {
         live: &mut HashMap<String, Child>,
         document: &Value,
     ) -> Result<(), Error> {
+        if mysql::engine(document) { return mysql::start(self, live, document).await; }
         if (document["Local"]["Backend"] == "pglite") != self.pglite.is_some() {
             return Err(invalid(
                 "An existing RDS instance cannot change its database backend",
@@ -701,6 +728,7 @@ impl Databases {
         transport::register(self, document)
     }
     async fn reload(&self, document: &Value) -> Result<(), Error> {
+        if mysql::engine(document) { return mysql::reload(self, document).await; }
         if self.pglite.is_some() {
             return Err(Error::unsupported("PGlite parameter group changes"));
         }
@@ -939,12 +967,17 @@ pub async fn dispatch_discovered(
                 Some(backups::restore_source(store,databases,ctx,input,false).await?)
             } else {None};
             let input = point_restore.as_ref().map(|(_,fields)| fields).unwrap_or(input);
-            if action == "CreateDBInstance" && required(input, "Engine")? != "postgres" {
+            if action == "CreateDBInstance" && !matches!(required(input, "Engine")?, "postgres" | "mysql") {
                 return Err(Error::unsupported(
-                    "Only PostgreSQL instances are supported",
+                    "Supported native instance engines are postgres and mysql",
                 ));
             }
-            let version = databases.version().await?;
+            let restore = if action == "RestoreDBInstanceFromDBSnapshot" {
+                Some(snapshots::restore_source(&*store.lock()?,ctx,input)?)
+            } else { point_restore.as_ref().map(|(backup,_)|backup.clone()) };
+            let engine = text(input,"Engine").or_else(|| restore.as_ref().and_then(|doc|text(doc,"Engine"))).unwrap_or("postgres");
+            if restore.as_ref().is_some_and(|doc|doc["Engine"] != engine) { return Err(invalid("Engine must match the database snapshot")); }
+            let version = databases.version_for(engine).await?;
             #[cfg(feature = "discovery")]
             let remote = text(input, "ManageMasterUserPassword") == Some("true")
                 && remote_credentials::selected(&*store.lock()?, services)?;
@@ -1020,7 +1053,7 @@ pub async fn dispatch_discovered(
                 )
                 .await?;
                 if action == "CreateDBInstance" {
-                    sql = native_bootstrap(
+                    sql = engine_bootstrap(&document,
                         required(&document, "MasterUsername")?,
                         text(&document, "DBName").unwrap_or("postgres"),
                         &password,
@@ -1108,6 +1141,7 @@ pub async fn dispatch_discovered(
                     }
                     "EngineVersion"
                         if *value == document["EngineVersion"]
+                            || value.as_str().is_some_and(|v| mysql::engine(&document) && document["EngineVersion"].as_str().is_some_and(|current|current.starts_with(&format!("{v}."))))
                             || value.as_str()
                                 == document["EngineVersion"]
                                     .as_str()
@@ -1177,18 +1211,7 @@ pub async fn dispatch_discovered(
                     ));
                 }
                 let password = master_password(input)?;
-                let data = databases.directory(&document)?.join("pgdata");
-                databases
-                    .sql(
-                        &data,
-                        native_port(&document)?,
-                        &format!(
-                            "ALTER ROLE {} PASSWORD {};",
-                            identifier(required(&document, "MasterUsername")?),
-                            quote(password)
-                        ),
-                    )
-                    .await?;
+                databases.admin_sql(&document, &password_sql(&document, required(&document,"MasterUsername")?, password)).await?;
             }
             readers::catch_up(databases,&document).await?;
             multi_az::modify(databases,store,ctx,&mut live,input,&mut document).await?;
@@ -1384,8 +1407,11 @@ fn create(
     remote: bool,
 ) -> Result<Value, Error> {
     if let Some(snapshot) = snapshot {
+        if mysql::engine(snapshot) && !mysql::compatible_version(required(snapshot,"EngineVersion")?,version,snapshot["Engine"] == "aurora-mysql") {
+            return Err(invalid("MySQL snapshot version must match the installed runtime"));
+        }
         if text(snapshot, "EngineVersion").and_then(|v| v.split('.').next()) != version.split('.').next() {
-            return Err(invalid("Snapshot PostgreSQL major version must match the installed runtime"));
+            return Err(invalid("Snapshot database major version must match the installed runtime"));
         }
     }
     network::recheck(db, ctx, prepared)?;
@@ -1394,16 +1420,18 @@ fn create(
         return Err(invalid("DBInstanceIdentifier cannot exceed 63 characters"));
     }
     absent(db, ctx, "db", &name)?;
-    if text(input, "Engine").unwrap_or("postgres") != "postgres" {
+    let engine = text(input, "Engine").or_else(|| snapshot.and_then(|doc| text(doc,"Engine"))).unwrap_or("postgres");
+    if snapshot.is_some_and(|doc|doc["Engine"] != engine) { return Err(invalid("Engine must match the database snapshot")); }
+    if !matches!(engine, "postgres" | "mysql") {
         return Err(Error::unsupported(
-            "Only PostgreSQL instances are supported",
+            "Supported native instance engines are postgres and mysql",
         ));
     }
     if text(input, "EngineVersion")
-        .is_some_and(|v| v != version.split('.').next().unwrap_or(version) && v != version)
+        .is_some_and(|v| if engine == "mysql" { !mysql::compatible_version(v,version,false) } else { v != version.split('.').next().unwrap_or(version) && v != version })
     {
         return Err(invalid(format!(
-            "The installed PostgreSQL engine version is {version}"
+            "The installed database engine version is {version}"
         )));
     }
     for (key, value) in input
@@ -1456,7 +1484,7 @@ fn create(
                 if value == "false" => {}
             "BackupRetentionPeriod" => { crate::rds::backups::retention(input,0)?; }
             "MonitoringInterval" if value == "0" => {}
-            "LicenseModel" if value == "postgresql-license" => {}
+            "LicenseModel" if value == if engine == "mysql" { "general-public-license" } else { "postgresql-license" } => {}
             "NetworkType" if value == "IPV4" => {}
             "DatabaseInsightsMode" if value == "standard" => {}
             "EngineLifecycleSupport" if value == "open-source-rds-extended-support-disabled" => {}
@@ -1504,8 +1532,9 @@ fn create(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || matches!(username.to_lowercase().as_str(), "rdsadmin" | "public")
+        || engine == "mysql" && username.eq_ignore_ascii_case("root")
     {
-        return Err(invalid("Invalid PostgreSQL master username"));
+        return Err(invalid("Invalid database master username"));
     }
     let managed = text(input, "ManageMasterUserPassword") == Some("true");
     if managed && input.get("MasterUserPassword").is_some() {
@@ -1534,19 +1563,18 @@ fn create(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || matches!(database, "template0" | "template1")
+        || engine == "mysql" && matches!(database.to_lowercase().as_str(), "mysql" | "sys" | "information_schema" | "performance_schema")
     {
         return Err(invalid("Invalid DBName"));
     }
-    let default_group = format!(
-        "default.postgres{}",
-        version.split('.').next().unwrap_or(version)
-    );
+    let family = mysql::family(engine, version);
+    let default_group = format!("default.{family}");
     let group = text(input, "DBParameterGroupName")
         .unwrap_or(&default_group)
         .to_lowercase();
     let parameters = load(db, ctx, "pg", &group)?;
     if parameters["DBParameterGroupFamily"]
-        != format!("postgres{}", version.split('.').next().unwrap_or(version))
+        != family
     {
         return Err(invalid(
             "Parameter group family must match the database engine version",
@@ -1565,7 +1593,7 @@ fn create(
             .filter(|p| *p >= 1150)
             .ok_or_else(|| invalid("Port must be 1150 to 65535"))?
     } else if loopback {
-        5432
+        if engine == "mysql" { 3306 } else { 5432 }
     } else {
         TcpListener::bind((runtime.bind, 0))
             .map_err(runtime_error)?
@@ -1573,7 +1601,7 @@ fn create(
             .map_err(runtime_error)?
             .port()
     };
-    let mut document = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),"DBInstanceStatus":"creating","DBInstanceClass":class,"Engine":"postgres","EngineVersion":version,"MasterUsername":username,"DBName":database,"AllocatedStorage":storage,"StorageType":storage_type,"StorageEncrypted":false,"BackupRetentionPeriod":0,"MultiAZ":false,"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"DBParameterGroups":[{"DBParameterGroupName":group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":[],"DBSecurityGroups":[],"OptionGroupMemberships":[],"PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"LicenseModel":"postgresql-license","NetworkType":"IPV4","MaxAllocatedStorage":0,"InstanceCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    let mut document = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),"DBInstanceStatus":"creating","DBInstanceClass":class,"Engine":engine,"EngineVersion":version,"MasterUsername":username,"DBName":database,"AllocatedStorage":storage,"StorageType":storage_type,"StorageEncrypted":false,"BackupRetentionPeriod":0,"MultiAZ":false,"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"DBParameterGroups":[{"DBParameterGroupName":group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":[],"DBSecurityGroups":[],"OptionGroupMemberships":[],"PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"LicenseModel":if engine == "mysql" {"general-public-license"} else {"postgresql-license"},"NetworkType":"IPV4","MaxAllocatedStorage":0,"InstanceCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
     if loopback {
         document["Endpoint"]["Address"] = json!(loopback_address(port)?);
         document["Local"]["NativePort"] = json!(TcpListener::bind((runtime.bind, 0))
@@ -1902,8 +1930,16 @@ fn bootstrap(
         );
         return Ok(sql);
     }
-    let sql = native_bootstrap(&username, &database, &password);
+    let sql = engine_bootstrap(document, &username, &database, &password);
     Ok(sql)
+}
+fn engine_bootstrap(document: &Value, username: &str, database: &str, password: &str) -> String {
+    if mysql::engine(document) { mysql::bootstrap(username, text(document,"DBName").or_else(||text(document,"DatabaseName")).unwrap_or(""), password) }
+    else { native_bootstrap(username, database, password) }
+}
+fn password_sql(document: &Value, username: &str, password: &str) -> String {
+    if mysql::engine(document) { mysql::password(username, password) }
+    else { format!("ALTER ROLE {} PASSWORD {};", identifier(username), quote(password)) }
 }
 fn native_bootstrap(username: &str, database: &str, password: &str) -> String {
     format!(
@@ -1991,7 +2027,7 @@ fn identifier(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 fn runtime_error(message: impl std::fmt::Display) -> Error {
-    Error::internal(format!("PostgreSQL runtime: {message}"))
+    Error::internal(format!("Database runtime: {message}"))
 }
 fn private_directory(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)?;
@@ -2031,9 +2067,13 @@ async fn stop_child(child: &mut Child) {
         return;
     }
     if let Some(pid) = child.id() {
+        // PostgreSQL uses SIGINT for fast shutdown; MySQL ignores SIGINT.
+        let mysql = fs::read_link(format!("/proc/{pid}/exe")).ok()
+            .and_then(|path|path.file_name().map(|name|name.to_string_lossy().starts_with("mysqld")))
+            .unwrap_or(false);
         let _ = nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(pid as i32),
-            nix::sys::signal::Signal::SIGINT,
+            if mysql { nix::sys::signal::Signal::SIGTERM } else { nix::sys::signal::Signal::SIGINT },
         );
     }
     if tokio::time::timeout(Duration::from_secs(10), child.wait())
@@ -2164,7 +2204,7 @@ mod startup_tests {
             "127.0.0.1".into(),
         )
         .unwrap();
-        let document = json!({"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":true,"Parameters":parameters::defaults()},
+        let document = json!({"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":true,"Parameters":parameters::defaults("postgres16")},
             "DBInstanceStatus":"available","Endpoint":{"Port":5432}});
         let data = databases.directory(&document).unwrap().join("pgdata");
         fs::create_dir_all(&data).unwrap();

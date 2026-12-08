@@ -1,8 +1,8 @@
 //! Proxy endpoints reuse native PostgreSQL listeners and Aurora hot standbys.
 use super::*;
 
-pub(super) fn address() -> Result<String, Error> {
-    loopback_address(5432)
+pub(super) fn address(port: u16) -> Result<String, Error> {
+    loopback_address(port)
 }
 
 pub(super) async fn network(
@@ -212,7 +212,7 @@ pub(super) async fn dispatch(
         let id = format!("prx-endpoint-{}", uuid::Uuid::new_v4().simple());
         let mut doc = json!({"DBProxyEndpointName":name,"DBProxyEndpointArn":arn(ctx,"db-proxy-endpoint",&id),
             "DBProxyName":proxy["DBProxyName"],"Status":"available","VpcSubnetIds":subnets,"VpcSecurityGroupIds":groups,
-            "Endpoint":address()?,"CreatedDate":chrono::Utc::now().to_rfc3339(),"TargetRole":role,"IsDefault":false,
+            "Endpoint":address(if proxy["EngineFamily"] == "MYSQL" {3306} else {5432})?,"CreatedDate":chrono::Utc::now().to_rfc3339(),"TargetRole":role,"IsDefault":false,
             "EndpointNetworkType":"IPV4","Tags":tags(input)?,"Local":{"Id":id,"ProxyId":proxy["Local"]["Id"]}});
         if let Some((vpc, source)) = placement {
             doc["VpcId"] = json!(vpc);

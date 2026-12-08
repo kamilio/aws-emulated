@@ -2,26 +2,36 @@ use super::*;
 
 pub(super) fn family(value: &str, cluster: bool) -> Result<(), Error> {
     if if cluster {
-        !matches!(value, "aurora-postgresql16" | "aurora-postgresql17")
+        !matches!(value, "aurora-postgresql16" | "aurora-postgresql17" | "aurora-mysql8.0" | "aurora-mysql8.4")
     } else {
-        !matches!(value, "postgres16" | "postgres17" | "postgres19")
+        !matches!(value, "postgres16" | "postgres17" | "postgres19" | "mysql8.0" | "mysql8.4")
     } {
         return Err(invalid(
-            "Parameter group family must match a supported PostgreSQL engine",
+            "Parameter group family must match a supported database engine",
         ));
     }
     Ok(())
 }
 pub(super) fn default_group(ctx: &Context, family: &str) -> Value {
     let name = format!("default.{family}");
-    if family.starts_with("aurora-postgresql") {
+    if family.starts_with("aurora-") {
         return json!({"DBClusterParameterGroupName":name,"DBParameterGroupFamily":family,"Description":format!("Default parameter group for {family}"),"DBClusterParameterGroupArn":arn(ctx,"cluster-pg",&name),"Tags":{},"Parameters":{}});
     }
     json!({"DBParameterGroupName":name,"DBParameterGroupFamily":family,"Description":format!("Default parameter group for {family}"),"DBParameterGroupArn":arn(ctx,"pg",&name),"Tags":{},"Parameters":{}})
 }
 
 // This is the supported local PostgreSQL subset, not the full AWS engine catalog.
-pub(super) fn defaults() -> BTreeMap<String, Value> {
+pub(super) fn defaults(family: &str) -> BTreeMap<String, Value> {
+    if family.contains("mysql") {
+        return [
+            ("max_connections","100","dynamic","integer","1-100000"),
+            ("require_secure_transport","0","dynamic","boolean","0,1"),
+            ("innodb_lock_wait_timeout","50","dynamic","integer","1-1073741824"),
+            ("wait_timeout","28800","dynamic","integer","1-31536000"),
+            ("max_execution_time","0","dynamic","integer","0-4294967295"),
+            ("character_set_server","utf8mb4","dynamic","string","utf8mb4,latin1,ascii"),
+        ].into_iter().map(|(name,value,apply,kind,allowed)| (name.into(),json!({"ParameterName":name,"ParameterValue":value,"Source":"engine-default","ApplyType":apply,"DataType":kind,"AllowedValues":allowed,"IsModifiable":true,"MinimumEngineVersion":"8.0","ApplyMethod":"pending-reboot"}))).collect();
+    }
     [
         ("max_connections","100","static","integer","6-262143"),
         ("shared_buffers","2048","static","integer","16-1073741823"),
@@ -65,13 +75,14 @@ pub(super) fn handle(
             action,
             input,
             "Parameters",
-            defaults().into_values().collect(),
+            defaults(required(input, "DBParameterGroupFamily")?).into_values().collect(),
         )?;
         result["DBParameterGroupFamily"] = json!(required(input, "DBParameterGroupFamily")?);
         return Ok(json!({"EngineDefaults":result}));
     }
     let name = required(input, key)?.to_lowercase();
     let mut document = load(db, ctx, kind, &name)?;
+    let family = required(&document,"DBParameterGroupFamily")?.to_owned();
     if matches!(
         action,
         "DescribeDBParameters" | "DescribeDBClusterParameters"
@@ -81,7 +92,7 @@ pub(super) fn handle(
         if source.is_some_and(|s| !matches!(s, "user" | "system" | "engine-default")) {
             return Err(invalid("Invalid parameter Source"));
         }
-        let mut values = defaults();
+        let mut values = defaults(&family);
         for (name, parameter) in document["Parameters"]
             .as_object()
             .ok_or_else(|| Error::internal("Invalid parameter group state"))?
@@ -122,7 +133,7 @@ pub(super) fn handle(
     if reset_all {
         parameters.clear();
     }
-    let defaults = defaults();
+    let defaults = defaults(&family);
     let mut changes = BTreeMap::new();
     if reset_all {
         for (key, parameter) in &defaults {
@@ -141,7 +152,7 @@ pub(super) fn handle(
         let mut value = defaults
             .get(name)
             .cloned()
-            .ok_or_else(|| invalid(format!("Unsupported local PostgreSQL parameter {name}")))?;
+            .ok_or_else(|| invalid(format!("Unsupported local database parameter {name}")))?;
         let method = match text(&parameter, "ApplyMethod") {
             Some(method) => method,
             None if cluster => {
@@ -309,7 +320,7 @@ pub(super) fn reboot(instance: &mut Value) -> Result<(), Error> {
 }
 
 pub(super) fn settings(group: &Value) -> Result<BTreeMap<String, Value>, Error> {
-    let mut values = defaults();
+    let mut values = defaults(required(group,"DBParameterGroupFamily")?);
     values.extend(
         group["Parameters"]
             .as_object()

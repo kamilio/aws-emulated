@@ -17,7 +17,7 @@ pub(super) fn document(cluster: &Value) -> Value {
 }
 
 fn native(cluster: &Value, reader: &Value) -> Value {
-    json!({"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"StorageEncrypted":cluster["StorageEncrypted"],"Port":reader["Port"], "ReaderEndpoint":cluster["ReaderEndpoint"],
+    json!({"Engine":cluster["Engine"],"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"StorageEncrypted":cluster["StorageEncrypted"],"Port":reader["Port"], "ReaderEndpoint":cluster["ReaderEndpoint"],
         "Local":{"Id":reader["Id"],"SeparateStandby":reader["Separate"],
             "StandbySource":cluster["Local"]["Id"],
             "Parameters":cluster["Local"]["Parameters"],"ProxyHosts":cluster["Local"]["ProxyHosts"],"CustomEndpointHosts":cluster["Local"]["CustomEndpointHosts"],"MemberEndpointHosts":cluster["Local"]["MemberEndpointHosts"]}})
@@ -102,6 +102,7 @@ async fn start_reader(
     {
         return Ok(native_port(reader)? as u16);
     }
+    if mysql::engine(cluster) { return mysql::replicas::start(runtime,live,cluster,reader).await; }
     let directory = runtime.directory(reader)?;
     private_directory(&directory).map_err(runtime_error)?;
     let data = directory.join("pgdata");
@@ -205,6 +206,7 @@ pub(super) async fn catch_up_reader(
     cluster: &Value,
     reader: &Value,
 ) -> Result<(), Error> {
+    if mysql::engine(cluster) { return mysql::replicas::catch_up(runtime,cluster,reader).await; }
     let data = runtime.directory(reader)?.join("pgdata");
     // A stopped reader will catch up as part of its own startup.
     if !data.join("postmaster.pid").exists() {
@@ -290,8 +292,10 @@ pub(super) async fn prune(
                 .map_err(runtime_error)?
                 .simple()
         );
-        runtime.sql(&runtime.directory(cluster)?.join("pgdata"), native_port(cluster)?,
-            &format!("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name={};", quote(&slot))).await?;
+        if !mysql::engine(cluster) {
+            runtime.sql(&runtime.directory(cluster)?.join("pgdata"), native_port(cluster)?,
+                &format!("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name={};", quote(&slot))).await?;
+        }
         let directory = runtime.directory(&reader)?;
         match fs::remove_dir_all(directory) {
             Ok(()) => {}
@@ -429,7 +433,7 @@ pub(super) async fn endpoint(runtime: &Databases, cluster: &Value) -> Result<(),
 
     members::start(
         runtime,
-        &json!({"Local":{"Id":id},"Port":cluster["Port"]}),
+        &json!({"Engine":cluster["Engine"],"Local":{"Id":id},"Port":cluster["Port"]}),
         address,
         targets,
         true,
