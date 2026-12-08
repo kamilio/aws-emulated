@@ -48,13 +48,13 @@ for endpoint in values['blocked']:
         pass
     else:
         raise AssertionError('Resource from another VPC was reachable')
-endpoint=values['db']
-with socket.create_connection((endpoint['Address'],endpoint['Port']),timeout=5) as raw:
-    raw.sendall(struct.pack('!II',8,80877103)); assert raw.recv(1)==b'S'
-    with context.wrap_socket(raw,server_hostname=endpoint['Address']) as secure:
-        payload=struct.pack('!I',196608)+b'user\0developer\0database\0application\0\0'
-        secure.sendall(struct.pack('!I',len(payload)+4)+payload)
-        assert secure.recv(1)==b'R' # PostgreSQL authentication, through verified TLS.
+for endpoint in values['databases']:
+    with socket.create_connection((endpoint['Address'],endpoint['Port']),timeout=5) as raw:
+        raw.sendall(struct.pack('!II',8,80877103)); assert raw.recv(1)==b'S'
+        with context.wrap_socket(raw,server_hostname=endpoint['Address']) as secure:
+            payload=struct.pack('!I',196608)+b'user\0developer\0database\0application\0\0'
+            secure.sendall(struct.pack('!I',len(payload)+4)+payload)
+            assert secure.recv(1)==b'R' # PostgreSQL authentication, through verified TLS.
 for rejected in ['wrong-hostname', 'untrusted-ca']:
     verification=context if rejected=='wrong-hostname' else ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     endpoint=values['cache']
@@ -138,6 +138,13 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator,
     db=rds.create_db_instance(DBInstanceIdentifier='app',DBInstanceClass='db.t3.micro',Engine='postgres',EngineVersion='17',
         MasterUsername='developer',MasterUserPassword='local-password',DBName='application',AllocatedStorage=20,
         BackupRetentionPeriod=0,DBSubnetGroupName='app',VpcSecurityGroupIds=[group])['DBInstance']['Endpoint']
+    aurora=rds.create_db_cluster(DBClusterIdentifier='aurora',Engine='aurora-postgresql',EngineVersion='17',
+        MasterUsername='developer',MasterUserPassword='local-password',DatabaseName='application',
+        BackupRetentionPeriod=0,DBSubnetGroupName='app',VpcSecurityGroupIds=[group])['DBCluster']
+    for member in ['writer','reader']:
+        rds.create_db_instance(DBInstanceIdentifier='aurora-'+member,DBClusterIdentifier='aurora',
+            Engine='aurora-postgresql',DBInstanceClass='db.t3.medium')
+    databases=[db]+[{'Address':aurora[field],'Port':aurora['Port']} for field in ['Endpoint','ReaderEndpoint']]
     cache.create_cache_subnet_group(CacheSubnetGroupName='app',CacheSubnetGroupDescription='app',SubnetIds=subnets)
     cached=cache.create_replication_group(ReplicationGroupId='app',ReplicationGroupDescription='app',Engine='valkey',EngineVersion='8.1',
         CacheNodeType='cache.t3.micro',NumCacheClusters=1,CacheSubnetGroupName='app',SecurityGroupIds=[group],
@@ -204,7 +211,7 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator,
             '-o',f'UserKnownHostsFile={root}/known_hosts','root@127.0.0.1',shlex.join(['podman','exec','-i',running['containers'][0]['runtimeId'],'python3','-c',PROBE])]
         from urllib.parse import urlparse
         origin=urlparse(endpoint)
-        values={'mock':mock['DnsEntries'][0]['DnsName'],'private':private_name,'private_allowed':True,'write':True,'db':db,'cache':cached,'serverless':serverless,'blocked':[[foreign_lb['DNSName'],80]],'lb':lb['DNSName'],'port':80,'api':[origin.hostname,origin.port]}
+        values={'mock':mock['DnsEntries'][0]['DnsName'],'private':private_name,'private_allowed':True,'write':True,'databases':databases,'cache':cached,'serverless':serverless,'blocked':[[foreign_lb['DNSName'],80]],'lb':lb['DNSName'],'port':80,'api':[origin.hostname,origin.port]}
         from botocore.auth import SigV4Auth
         from botocore.awsrequest import AWSRequest
         from botocore.credentials import Credentials

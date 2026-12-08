@@ -133,6 +133,13 @@ fn destinations(store: &Store, network: &Value) -> Result<BTreeMap<SocketAddr, S
         if kind == "db" && document["DBSubnetGroup"]["VpcId"] == vpc {
             endpoints(&document["Endpoint"], &mut addresses);
         }
+        if kind == "cluster" && document["Local"]["SubnetGroup"]["VpcId"] == vpc {
+            for field in ["Endpoint", "ReaderEndpoint"] {
+                if let (Some(host), Some(port)) = (document[field].as_str(), document["Port"].as_u64()) {
+                    addresses.extend(address(host, port));
+                }
+            }
+        }
     }
     let caches = documents(&db, "elasticache_resources", account, region)?;
     let subnets = caches
