@@ -430,5 +430,6 @@ pub(super) async fn endpoint(runtime: &Databases, cluster: &Value) -> Result<(),
         &json!({"Local":{"Id":id},"Port":cluster["Port"]}),
         address,
         targets,
+        true,
     )
 }

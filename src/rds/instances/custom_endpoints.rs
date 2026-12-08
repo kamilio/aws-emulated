@@ -213,6 +213,7 @@ pub(super) async fn reconcile_cluster(
                     .parse::<IpAddr>()
                     .map_err(runtime_error)?,
                 ports,
+                true,
             )?;
         } else {
             members::stop(runtime, &key).await?;

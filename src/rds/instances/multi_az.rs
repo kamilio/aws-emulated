@@ -80,6 +80,7 @@ pub(super) async fn fence(
             error
         })?;
     }
+    runtime.certificates.lock().map_err(runtime_error)?.remove(&(native_port(document)? as u16));
     Ok(())
 }
 

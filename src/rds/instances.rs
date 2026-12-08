@@ -26,6 +26,7 @@ mod engines;
 mod clusters;
 mod custom_endpoints;
 mod members;
+mod transport;
 mod readers;
 mod multi_az;
 mod proxies;
@@ -44,6 +45,7 @@ pub struct Databases {
     host: String,
     children: Mutex<HashMap<String, Child>>,
     relays: std::sync::Mutex<HashMap<String, members::Relay>>,
+    certificates: std::sync::Arc<transport::Certificates>,
 }
 impl Databases {
     /// Select gocryptfs for databases and backups using StorageEncrypted=true.
@@ -77,6 +79,7 @@ impl Databases {
             host: host.trim_matches(['[', ']']).to_owned(),
             children: Mutex::new(HashMap::new()),
             relays: std::sync::Mutex::new(HashMap::new()),
+            certificates: Default::default(),
         })
     }
     /// Resolve a native SQL endpoint without exposing administrator credentials or private keys.
@@ -450,6 +453,7 @@ impl Databases {
         members::stop_all(self).await;
         self.stop_children(&mut *self.children.lock().await).await;
         self.encrypted.stop().await;
+        if let Ok(mut certificates) = self.certificates.lock() { certificates.clear(); }
     }
     async fn stop_children(&self, live: &mut HashMap<String, Child>) {
         for (_, mut child) in live.drain() {
@@ -653,7 +657,8 @@ impl Databases {
         for field in ["ProxyHosts", "CustomEndpointHosts"] {
             hosts.extend(document["Local"][field].as_array().into_iter().flatten().filter_map(Value::as_str));
         }
-        crate::tls::ensure_certificate_for_hosts(&self.root, &self.directory(document)?, &hosts).await
+        crate::tls::ensure_certificate_for_hosts(&self.root, &self.directory(document)?, &hosts).await?;
+        transport::register(self, document)
     }
     async fn reload(&self, document: &Value) -> Result<(), Error> {
         if self.pglite.is_some() {
@@ -780,6 +785,10 @@ impl Databases {
         }
         if path.exists() {
             fs::remove_dir_all(path).map_err(runtime_error)?;
+        }
+        let mut certificates = self.certificates.lock().map_err(runtime_error)?;
+        for source in std::iter::once(document.clone()).chain(readers::documents(document, true)) {
+            certificates.remove(&(native_port(&source)? as u16));
         }
         Ok(())
     }

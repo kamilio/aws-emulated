@@ -1,10 +1,6 @@
 //! Stable PostgreSQL TCP listeners for Aurora members and RDS proxies.
 use super::*;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    task::{JoinHandle, JoinSet},
-};
+use tokio::task::{JoinHandle, JoinSet};
 
 pub(super) struct Relay {
     task: JoinHandle<()>,
@@ -75,6 +71,7 @@ pub(super) fn start(
     doc: &Value,
     bind: IpAddr,
     ports: Vec<u16>,
+    route_cancellation: bool,
 ) -> Result<(), Error> {
     let mut relays = runtime.relays.lock().map_err(runtime_error)?;
     let id = required(&doc["Local"], "Id")?;
@@ -96,6 +93,7 @@ pub(super) fn start(
     };
     let (targets, route) = tokio::sync::watch::channel(ports);
     let require_tls = doc["RequireTLS"] == true;
+    let certificates = runtime.certificates.clone();
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         let mut active = BTreeMap::<u16, usize>::new();
@@ -111,7 +109,7 @@ pub(super) fn start(
                     }
                 },
                 accepted = listener.accept() => {
-                    let Ok((mut client, _)) = accepted else { break };
+                    let Ok((client, _)) = accepted else { break };
                     let ports = route.borrow().clone();
                     let selected = if ports.is_empty() { None } else {
                         let port = ports[next % ports.len()];
@@ -123,40 +121,9 @@ pub(super) fn start(
                     // including sessions retained across membership changes.
                     let cancel_ports = ports.into_iter().chain(active.keys().copied()).collect::<BTreeSet<_>>();
                     if let Some(port) = selected { *active.entry(port).or_default() += 1; }
+                    let certificates = certificates.clone();
                     connections.spawn(async move {
-                        let result: Result<(), std::io::Error> = async {
-                            let mut header = [0;8];
-                            tokio::time::timeout(Duration::from_secs(5),client.read_exact(&mut header)).await??;
-                            if header == [0,0,0,16,4,210,22,46] {
-                                let mut packet = [0;16]; packet[..8].copy_from_slice(&header);
-                                tokio::time::timeout(Duration::from_secs(5),client.read_exact(&mut packet[8..])).await??;
-                                for port in cancel_ports {
-                                    if let Ok(Ok(mut upstream)) = tokio::time::timeout(Duration::from_secs(2),TcpStream::connect((address,port))).await {
-                                        let _ = upstream.write_all(&packet).await;
-                                        let _ = upstream.shutdown().await;
-                                    }
-                                }
-                                return Ok(());
-                            }
-                            if require_tls {
-                                // libpq can negotiate GSS encryption before TLS.
-                                if header == [0,0,0,8,4,210,22,48] {
-                                    client.write_all(b"N").await?;
-                                    tokio::time::timeout(Duration::from_secs(5),client.read_exact(&mut header)).await??;
-                                }
-                                // PostgreSQL 17 also accepts a direct TLS ClientHello.
-                                // The native server validates TLS and its postgres ALPN.
-                                let direct_tls = header[0] == 22 && header[1] == 3 && header[5] == 1;
-                                if header != [0,0,0,8,4,210,22,47] && !direct_tls { return Ok(()); }
-                            }
-                            let Some(port) = selected else { return Ok(()); };
-                            let mut upstream = tokio::time::timeout(Duration::from_secs(2),TcpStream::connect((address,port))).await??;
-                            let _ = client.set_nodelay(true); let _ = upstream.set_nodelay(true);
-                            upstream.write_all(&header).await?;
-                            tokio::io::copy_bidirectional(&mut client,&mut upstream).await?;
-                            Ok(())
-                        }.await;
-                        let _ = result;
+                        let _ = transport::forward(client,address,selected,cancel_ports,require_tls,route_cancellation,certificates).await;
                         selected
                     });
                 }
@@ -433,7 +400,7 @@ pub(super) async fn finish(
                     .is_some_and(|relay| relay.targets.borrow().as_slice() != [port]);
                 if changed {
                     stop(runtime, required(&member["Local"], "Id")?).await?;
-                    if let Err(error) = start(runtime, &member, runtime.bind, vec![port]) {
+                    if let Err(error) = start(runtime, &member, runtime.bind, vec![port], false) {
                         member["DBInstanceStatus"] = json!("failed");
                         save_database(store, ctx, &member)?;
                         return Err(error);
@@ -478,7 +445,7 @@ pub(super) async fn finish(
     if changed {
         stop(runtime, &id).await?;
     }
-    if let Err(error) = start(runtime, doc, runtime.bind, vec![port]) {
+    if let Err(error) = start(runtime, doc, runtime.bind, vec![port], false) {
         doc["DBInstanceStatus"] = json!("failed");
         save_database(store, ctx, doc)?;
         return Err(error);

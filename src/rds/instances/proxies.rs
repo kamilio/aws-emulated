@@ -271,6 +271,7 @@ async fn reconcile_one(
             &json!({"Local":{"Id":key},"Port":5432,"RequireTLS":doc["RequireTLS"]}),
             address,
             target,
+        true,
         )?;
     }
     doc["Status"] = json!("available");

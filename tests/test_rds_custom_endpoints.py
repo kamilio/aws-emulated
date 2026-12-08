@@ -1,4 +1,4 @@
-"""Aurora custom endpoints select members without interpreting PostgreSQL sessions."""
+"""Aurora custom endpoints select members without interpreting SQL."""
 import os
 import signal
 import socket
