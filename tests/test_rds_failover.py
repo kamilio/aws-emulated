@@ -169,7 +169,8 @@ def test_default_failover_and_writer_deletion_respect_promotion_tiers(services, 
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
 
 
-def test_default_failover_skips_unavailable_higher_priority_reader(services, postgres):
+@pytest.mark.parametrize('operation', ['failover', 'delete-writer'])
+def test_writer_replacement_skips_unavailable_higher_priority_reader(services, postgres, operation):
     _, endpoint, state = services('rds', '--postgres-bin', str(postgres))
     api = client(endpoint)
     create_cluster(api)
@@ -182,10 +183,13 @@ def test_default_failover_skips_unavailable_higher_priority_reader(services, pos
         blocker.bind(('127.0.0.1', preferred['Endpoint']['Port'])); blocker.listen()
         error('InternalError', api.start_db_cluster, DBClusterIdentifier='application')
         assert api.describe_db_instances(DBInstanceIdentifier='preferred')['DBInstances'][0]['DBInstanceStatus'] == 'failed'
-        api.failover_db_cluster(DBClusterIdentifier='application')
+        if operation == 'failover':
+            api.failover_db_cluster(DBClusterIdentifier='application')
+        else:
+            api.delete_db_instance(DBInstanceIdentifier='writer')
         assert writer(api) == 'fallback'
         assert sql(postgres, fallback, state, 'SELECT pg_is_in_recovery()') == 'f'
     until(lambda: api.describe_db_instances(DBInstanceIdentifier='preferred')['DBInstances'][0]['DBInstanceStatus'] == 'available')
-    for name in ['writer', 'preferred', 'fallback']:
-        api.delete_db_instance(DBInstanceIdentifier=name)
+    for instance in api.describe_db_instances()['DBInstances']:
+        api.delete_db_instance(DBInstanceIdentifier=instance['DBInstanceIdentifier'])
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)

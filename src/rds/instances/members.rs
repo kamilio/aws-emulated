@@ -165,11 +165,15 @@ fn membership(db: &Connection, ctx: &Context, doc: &Value, deleting: bool) -> Re
         values.push(json!({"DBInstanceIdentifier":name,"IsClusterWriter":values.is_empty(),"PromotionTier":doc["PromotionTier"],"DBClusterParameterGroupStatus":"in-sync"}));
     }
     if !values.is_empty() && !values.iter().any(|value| value["IsClusterWriter"] == true) {
-        let preferred = values
-            .iter_mut()
-            .min_by_key(|member| member["PromotionTier"].as_u64().unwrap_or(1))
-            .expect("nonempty members");
-        preferred["IsClusterWriter"] = json!(true);
+        let mut preferred = None;
+        for (index, member) in values.iter().enumerate() {
+            let instance = load(db, ctx, "db", required(member, "DBInstanceIdentifier")?)?;
+            let rank = (instance["DBInstanceStatus"] != "available", member["PromotionTier"].as_u64().unwrap_or(1));
+            if preferred.is_none_or(|(_, previous)| rank < previous) {
+                preferred = Some((index, rank));
+            }
+        }
+        values[preferred.expect("nonempty members").0]["IsClusterWriter"] = json!(true);
     }
     parameters::status(&mut cluster);
     save(
