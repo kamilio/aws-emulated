@@ -59,13 +59,48 @@ def test_preserves_image_roots_and_is_idempotent(prepare):
     assert custom.read_text() == first
 
 
+@pytest.mark.parametrize('kind', ['absolute', 'relative', 'directory'])
+def test_image_ca_symlinks_resolve_inside_container(prepare, kind):
+    root, apply = prepare
+    bundle = root / 'certificates/ca-bundle.crt'
+    bundle.parent.mkdir(); bundle.write_text(pem('PUBLIC'))
+    system = root / 'etc/pki/tls/certs/ca-bundle.crt'
+    system.parent.parent.mkdir(parents=True)
+    if kind == 'directory':
+        system.parent.symlink_to('/certificates')
+    else:
+        system.parent.mkdir()
+        system.symlink_to('/certificates/ca-bundle.crt' if kind == 'absolute' else '../../../../certificates/ca-bundle.crt')
+    apply([])
+    assert pem('PUBLIC') in bundle.read_text() and pem('LOCAL') in bundle.read_text()
+    assert pem('PUBLIC') in (root / 'etc/aws-emulated/ca.pem').read_text()
+    assert (system.parent if kind == 'directory' else system).is_symlink()
+    first = bundle.read_text(); apply([]); assert bundle.read_text() == first
+
+
+def test_absolute_symlink_never_modifies_host_file(prepare, tmp_path):
+    root, apply = prepare
+    protected = tmp_path / 'host-file'; protected.write_text('do not change')
+    (root / 'certificate.pem').symlink_to(protected)
+    apply(['/certificate.pem'])
+    assert protected.read_text() == 'do not change'
+    assert pem('LOCAL') in (root / str(protected).lstrip('/')).read_text()
+
+
+def test_cyclic_symlinks_fail_and_unmount(prepare):
+    root, apply = prepare
+    (root / 'first.pem').symlink_to('/second.pem')
+    (root / 'second.pem').symlink_to('first.pem')
+    with pytest.raises(ValueError): apply(['/first.pem'])
+
+
 @pytest.mark.parametrize('kind', ['symlink', 'parent', 'non-certificate'])
 def test_rejects_unsafe_destinations_without_overwriting(prepare, tmp_path, kind):
     root, apply = prepare
     protected = tmp_path / 'protected'
     protected.write_text('do not change')
     if kind == 'symlink':
-        (root / 'certificate.pem').symlink_to(protected)
+        (root / 'certificate.pem').symlink_to('../protected')
         value = '/certificate.pem'
     elif kind == 'parent':
         value = '/../protected'

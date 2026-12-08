@@ -18,9 +18,9 @@ def launch(tmp_path):
         pytest.skip('Set AWS_MOCK_BINARY to a combined CLI build')
     processes = []
 
-    def start(*args, tls=False):
-        command = [binary, *(['--tls'] if tls else []), 'stack', '--data-dir', str(tmp_path / 'state'),
-                   '--service', 'aws=' + binary, *args]
+    def start(*args, tls=False, runtime=(), services=None):
+        command = [binary, *runtime, *(['--tls'] if tls else []), 'stack', '--data-dir', str(tmp_path / 'state'),
+                   *[arg for service in (['aws=' + binary] if services is None else services) for arg in ['--service', service]], *args]
         with (tmp_path / 'stack.log').open('a') as log:
             process = subprocess.Popen(command, stdout=log, stderr=log)
         processes.append(process)
@@ -145,8 +145,91 @@ def test_duplicate_services_rejected(launch, tmp_path):
     assert 'Duplicate service' in (tmp_path / 'stack.log').read_text()
 
 
+@pytest.mark.parametrize('explicit', [False, True])
+def test_runtime_flags_override_environment_in_child_services(launch, tmp_path, monkeypatch, explicit):
+    monkeypatch.setenv('AWS_MOCK_STANDARD_ON_DEMAND_VCPUS', '3')
+    check = r'''
+import boto3,sys
+from pathlib import Path
+api=boto3.client('service-quotas',endpoint_url=sys.argv[1],region_name='us-east-1',aws_access_key_id='test',aws_secret_access_key='test')
+assert api.get_service_quota(ServiceCode='ec2',QuotaCode='L-1216C47A')['Quota']['Value']==97
+Path(sys.argv[2]).touch()
+'''
+    process = launch('--setup', python(check, '${servicequotas}', tmp_path / 'verified'),
+                     runtime=['--standard-on-demand-vcpus=97'], services=None if explicit else [])
+    wait_for(lambda: (tmp_path / 'verified').exists(), process, tmp_path)
+
+
+@pytest.mark.parametrize('exists', [False, True])
+def test_native_runtime_dependency_error_reaches_stack_command(launch, tmp_path, monkeypatch, exists):
+    monkeypatch.setenv('AWS_MOCK_ECS_NATIVE', 'false')
+    missing = str(tmp_path / 'missing qemu')
+    if exists:
+        Path(missing).write_text('#!/bin/sh\nexit 0\n')
+        Path(missing).chmod(0o600)
+    process = launch('--setup', python('raise SystemExit(7)'), runtime=['--ecs-native', '--qemu', missing])
+    assert process.wait(timeout=15) != 0
+    log = (tmp_path / 'stack.log').read_text()
+    assert missing in log and 'Install QEMU and OpenSSH manually' in log
+
+
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires PostgreSQL and two Valkey runtimes')
+def test_repeated_runtime_flags_start_independent_aurora_and_valkey_services(launch, tmp_path, monkeypatch):
+    runtimes = os.environ.get('AWS_MOCK_CACHE_RUNTIMES', '').split(',')
+    if len(runtimes) != 2: pytest.skip('Set AWS_MOCK_CACHE_RUNTIMES to Valkey 8 and 9 executables')
+    services = [name + '=' + os.environ['AWS_MOCK_' + name.upper() + '_BINARY'] for name in ['rds', 'elasticache']]
+    runtime = ['--postgres-bin', os.environ['AWS_MOCK_POSTGRES_BIN'], '--redis-server', os.environ['AWS_MOCK_REDIS_SERVER'],
+               '--cache-runtime', runtimes[0], '--cache-runtime=' + runtimes[1]]
+    monkeypatch.setenv('AWS_MOCK_CACHE_RUNTIMES', str(tmp_path / 'missing cache runtime'))
+    monkeypatch.setenv('AWS_MOCK_POSTGRES_BIN', str(tmp_path / 'missing postgres'))
+    provision = r'''
+import boto3,json,sys
+from pathlib import Path
+def client(service, endpoint):
+    return boto3.client(service, endpoint_url=endpoint, verify=sys.argv[3], region_name='us-east-1',
+        aws_access_key_id='000000000000', aws_secret_access_key='test')
+rds,cache=client('rds',sys.argv[1]),client('elasticache',sys.argv[2])
+database=rds.create_db_cluster(DBClusterIdentifier='application',Engine='aurora-postgresql',EngineVersion='16',
+    MasterUsername='developer',MasterUserPassword='local-password',DatabaseName='app',BackupRetentionPeriod=0)['DBCluster']
+rds.create_db_instance(DBInstanceIdentifier='writer',DBClusterIdentifier='application',Engine='aurora-postgresql',DBInstanceClass='db.t3.medium')
+nodes=[]
+for major in ['8','9']:
+    version=next(v['EngineVersion'] for v in cache.describe_cache_engine_versions(Engine='valkey')['CacheEngineVersions'] if v['EngineVersion'].startswith(major+'.'))
+    node=cache.create_cache_cluster(CacheClusterId='cache'+major,CacheNodeType='cache.t3.micro',Engine='valkey',EngineVersion=version,
+        NumCacheNodes=1,TransitEncryptionEnabled=True,SnapshotRetentionLimit=0)['CacheCluster']['CacheNodes'][0]['Endpoint']
+    nodes.append(dict(endpoint=node,version=version))
+Path(sys.argv[4]).write_text(json.dumps(dict(database=database['Endpoint'],port=database['Port'],nodes=nodes)))
+'''
+    check = r'''
+import json,sys,psycopg,redis
+from pathlib import Path
+ca,state,marker=sys.argv[1:]
+values=json.loads(Path(state).read_text())
+with psycopg.connect(host=values['database'],port=values['port'],dbname='app',user='developer',password='local-password',
+    sslmode='verify-full',sslrootcert=ca,connect_timeout=5) as connection:
+    assert connection.execute('SELECT current_database(), pg_is_in_recovery()').fetchone()==('app',False)
+for node in values['nodes']:
+    with redis.Redis(host=node['endpoint']['Address'],port=node['endpoint']['Port'],ssl=True,ssl_ca_certs=ca,socket_timeout=5) as client:
+        assert client.info('server')['valkey_version']==node['version']
+        message=client.xadd('jobs',{'payload':b'work\x00\xff'})
+        assert client.xrange('jobs',message,message)==[(message,{b'payload':b'work\x00\xff'})]
+Path(marker).touch()
+'''
+    verify = python(check, '${ca}', '${data}/resources.json', tmp_path / 'verified')
+    process = launch('--setup', python(provision, '${rds}', '${elasticache}', '${ca}', '${data}/resources.json'),
+                     '--setup', verify, runtime=runtime, services=services, tls=True)
+    wait_for(lambda: (tmp_path / 'verified').exists(), process, tmp_path)
+    process.terminate(); assert process.wait(timeout=15) == 0
+    (tmp_path / 'verified').unlink()
+    process = launch('--setup', verify, runtime=runtime, services=services, tls=True)
+    wait_for(lambda: (tmp_path / 'verified').exists(), process, tmp_path)
+
+
 @pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL and Redis')
-def test_bundle_refreshes_after_setup_and_trusts_native_services_on_restart(launch, tmp_path):
+def test_bundle_refreshes_after_setup_and_trusts_native_services_on_restart(launch, tmp_path, monkeypatch):
+    runtime = ['--postgres-bin', os.environ['AWS_MOCK_POSTGRES_BIN'], '--redis-server', os.environ['AWS_MOCK_REDIS_SERVER']]
+    monkeypatch.setenv('AWS_MOCK_POSTGRES_BIN', str(tmp_path / 'missing postgres'))
+    monkeypatch.setenv('AWS_MOCK_REDIS_SERVER', str(tmp_path / 'missing redis'))
     provision = r'''
 import boto3,json,sys
 from pathlib import Path
@@ -183,11 +266,11 @@ with ssl.create_default_context(cafile=ca).wrap_socket(socket.create_connection(
 Path(marker).touch()
 '''
     setup = python(check, '${s3}', '${ca}', '${data}/resources.json', tmp_path / 'verified')
-    process = launch('--setup', python(provision, '${s3}', '${ca}', '${data}/resources.json'), '--setup', setup, tls=True)
+    process = launch('--setup', python(provision, '${s3}', '${ca}', '${data}/resources.json'), '--setup', setup, tls=True, runtime=runtime)
     wait_for(lambda: (tmp_path / 'verified').exists(), process, tmp_path)
     original = (tmp_path / 'state/ca.pem').read_bytes()
     process.terminate(); assert process.wait(timeout=15) == 0
     (tmp_path / 'verified').unlink()
-    process = launch('--setup', setup, tls=True)
+    process = launch('--setup', setup, tls=True, runtime=runtime)
     wait_for(lambda: (tmp_path / 'verified').exists(), process, tmp_path)
     assert (tmp_path / 'state/ca.pem').read_bytes() == original

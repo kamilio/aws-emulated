@@ -54,7 +54,7 @@ use axum::{
     response::Response,
     routing::get,
 };
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 #[cfg(feature = "sqs")]
 use tokio::sync::Notify;
@@ -258,9 +258,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|_| "aws_mock=info".into()),
         )
         .init();
-    let mut args = Args::parse();
+    let specification = Args::command();
+    let matches = specification.clone().get_matches();
+    let mut args = Args::from_arg_matches(&matches)?;
     match args.command.take() {
-        Some(Command::Stack(stack_args)) => return stack::run(stack_args, args.bind, args.tls).await,
+        Some(Command::Stack(stack_args)) => {
+            let runtime = stack::runtime_environment(&specification, &matches)?;
+            return stack::run(stack_args, args.bind, args.tls, runtime).await;
+        }
         Some(Command::Mock(mock_args)) => return mock::run(mock_args, args.bind).await,
         Some(Command::Terraform(terraform_args)) => return terraform::run(terraform_args).await,
         #[cfg(feature = "ecs")]

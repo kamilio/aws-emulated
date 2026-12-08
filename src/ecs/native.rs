@@ -5,7 +5,7 @@ use std::{
     fs,
     net::TcpListener,
     os::fd::AsRawFd,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -110,14 +110,17 @@ impl Native {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(Error::unsupported("Native ECS requires Linux x86_64"));
         }
+        let executable_file = |path: &Path| path.metadata().is_ok_and(|metadata| {
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        });
         for executable in [qemu.as_path(), image_tool.as_path(), Path::new("ssh"), Path::new("ssh-keygen")] {
             let available = if executable.components().count() > 1 {
-                executable.is_file()
+                executable_file(executable)
             } else {
-                std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|directory| directory.join(executable).is_file()))
+                std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|directory| executable_file(&directory.join(executable))))
             };
             if !available {
-                return Err(Error::internal(format!("Missing native ECS dependency {}. Install QEMU and OpenSSH manually (Ubuntu: sudo apt-get install qemu-system-x86 qemu-utils openssh-client), or supply --qemu and --qemu-img.", executable.display())));
+                return Err(Error::internal(format!("Missing or non-executable native ECS dependency {}. Install QEMU and OpenSSH manually (Ubuntu: sudo apt-get install qemu-system-x86 qemu-utils openssh-client), or supply executable --qemu and --qemu-img paths.", executable.display())));
             }
         }
         if !image.is_file() {

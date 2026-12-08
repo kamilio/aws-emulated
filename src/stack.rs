@@ -1,15 +1,16 @@
 //! A local process supervisor. Each service owns its database and API listener.
 use crate::endpoints::Publication;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, ffi::OsString, net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
 use tokio::process::{Child, Command};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// Standalone service name and executable; aws=EXECUTABLE accepts a combined build.
-    #[arg(long = "service", required = true, value_parser = parse_service)]
+    /// Standalone NAME=EXECUTABLE; aws=EXECUTABLE accepts a combined build.
+    /// Defaults to this executable's AWS services.
+    #[arg(long = "service", value_parser = parse_service)]
     services: Vec<Service>,
     /// Start an HTTP fixture listener alongside AWS services.
     #[arg(long)]
@@ -63,8 +64,36 @@ fn parse_command(value: &str) -> std::result::Result<Vec<String>, String> {
     Ok(command)
 }
 
-pub(crate) async fn run(mut args: Args, mut bind: SocketAddr, tls: bool) -> Result<()> {
+// Reuse Clap's environment bindings so standalone children receive only options
+// their builds support. The supervisor owns listeners, state and discovery.
+pub(crate) fn runtime_environment(specification: &clap::Command, matches: &clap::ArgMatches) -> Result<Vec<(OsString, OsString)>> {
+    let mut environment = Vec::new();
+    for argument in specification.get_arguments() {
+        let id = argument.get_id().as_str();
+        if matches!(id, "bind" | "tls" | "data" | "endpoint" | "endpoint_file" | "service_endpoints")
+            || matches.value_source(id) != Some(clap::parser::ValueSource::CommandLine)
+        {
+            continue;
+        }
+        if let (Some(name), Some(values)) = (argument.get_env(), matches.get_raw(id)) {
+            let mut value = OsString::new();
+            for (index, raw) in values.enumerate() {
+                if index != 0 {
+                    value.push(argument.get_value_delimiter().ok_or("Repeated runtime options require an environment delimiter")?.to_string());
+                }
+                value.push(raw);
+            }
+            environment.push((name.to_owned(), value));
+        }
+    }
+    Ok(environment)
+}
+
+pub(crate) async fn run(mut args: Args, mut bind: SocketAddr, tls: bool, runtime: Vec<(OsString, OsString)>) -> Result<()> {
     bind.set_port(0);
+    if args.services.is_empty() {
+        args.services.push(Service { name: "aws".into(), executable: std::env::current_exe()?, mocks: None });
+    }
     if let Some(fixtures) = &args.mocks {
         args.services.push(Service {
             name: "http".into(),
@@ -82,7 +111,7 @@ pub(crate) async fn run(mut args: Args, mut bind: SocketAddr, tls: bool) -> Resu
     let mut children = Vec::new();
     let mut applications = Vec::new();
     let result = tokio::select! {
-        result = serve(&args, bind, tls, &publication, &mut children, &mut applications) => result,
+        result = serve(&args, bind, tls, &runtime, &publication, &mut children, &mut applications) => result,
         _ = crate::shutdown() => Ok(()),
     };
     // Draining applications still need service discovery to release AWS resources.
@@ -96,6 +125,7 @@ async fn serve(
     args: &Args,
     bind: SocketAddr,
     tls: bool,
+    runtime: &[(OsString, OsString)],
     publication: &Publication,
     children: &mut Vec<Child>,
     applications: &mut Vec<Application>,
@@ -106,6 +136,7 @@ async fn serve(
         if let Some(fixtures) = &service.mocks {
             command.arg("mock").arg("--fixtures").arg(fixtures);
         } else {
+            command.envs(runtime.iter().map(|(name, value)| (name, value)));
             if tls {
                 command.arg("--tls");
             }
