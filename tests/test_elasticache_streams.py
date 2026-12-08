@@ -167,3 +167,40 @@ def test_pending_stream_work_survives_primary_failover(streams):
     assert claimed[1] == [(message, {b'event': b'bill-only-once', b'idempotency-key': b'turn-1'})]
     assert recovered.xack(key, 'workers', message) == 1
     assert recovered.xreadgroup('workers', 'new-owner', {key: '>'}, block=20) == []
+
+
+def test_atomic_enqueue_deduplication_and_pubsub_notification(streams):
+    connection = streams['connect']()
+    key, dedup, channel = '{jobs}:atomic', '{jobs}:turn-1', '{jobs}:ready'
+    # The hash tag keeps both keys on one shard; the same application script
+    # works on standalone, replicated, cluster, and serverless Valkey.
+    script = """
+        local previous = redis.call('GET', KEYS[2])
+        if previous then return previous end
+        local id = redis.call('XADD', KEYS[1], '*', 'event', ARGV[1])
+        redis.call('SET', KEYS[2], id, 'EX', 60)
+        redis.call('PUBLISH', ARGV[2], id)
+        return id
+    """
+    with connection.pubsub() as subscription:
+        subscription.subscribe(channel)
+        deadline = time.monotonic() + 5
+        while not subscription.get_message(timeout=.1):
+            assert time.monotonic() < deadline
+        first = connection.eval(script, 2, key, dedup, 'turn-created', channel)
+        assert connection.eval(script, 2, key, dedup, 'duplicate-turn', channel) == first
+        notification = subscription.get_message(ignore_subscribe_messages=True, timeout=5)
+        assert notification['data'] == first
+        assert subscription.get_message(ignore_subscribe_messages=True, timeout=.1) is None
+    assert connection.xrange(key) == [(first, {b'event': b'turn-created'})]
+    # A transaction can acknowledge a delivery and publish the follow-up work.
+    connection.xgroup_create(key, 'workers', id='0')
+    connection.xreadgroup('workers', 'worker-1', {key: '>'})
+    with connection.pipeline(transaction=True) as transaction:
+        transaction.xack(key, 'workers', first)
+        transaction.xadd('{jobs}:completed', {'source': first})
+        acknowledged, completed = transaction.execute()
+    assert acknowledged == 1
+    assert connection.xpending(key, 'workers')['pending'] == 0
+    assert connection.xrange('{jobs}:completed') == [(completed, {b'source': first})]
+    assert connection.xinfo_groups(key)[0]['lag'] == 0

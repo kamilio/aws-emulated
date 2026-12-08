@@ -12,3 +12,4 @@ PyNaCl==1.6.2
 websockets==15.0.1
 protobuf==6.33.5
 amazon.ion==0.16.0
+redis==7.4.1
