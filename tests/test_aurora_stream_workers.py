@@ -1,0 +1,94 @@
+"""A durable agent job crosses independent Aurora, Data API, Secrets Manager and Valkey services."""
+import json
+import os
+
+import pytest
+
+from test_discovered_logs import services, until
+from test_elasticache_replication import ready
+from test_elasticache_serverless import ready as serverless_ready
+from test_elasticache_streams import streams
+from test_rds import client
+from test_rds_clusters import create as cluster
+from test_rds_instances import postgres, sql
+from test_rds_members import create as member
+
+pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL and Valkey')
+
+
+def test_transactional_outbox_and_worker_crash_recovery(streams, services, postgres):
+    _, endpoint, state = services('rds', '--postgres-bin', str(postgres))
+    rds = client(endpoint)
+    database = cluster(rds, EnableHttpEndpoint=True,
+                       ServerlessV2ScalingConfiguration=dict(MinCapacity=.5, MaxCapacity=4))
+    member(rds, DBInstanceClass='db.serverless')
+    _, endpoint, _ = services('secretsmanager')
+    secrets = client(endpoint, 'secretsmanager')
+    secret = secrets.create_secret(Name='agent-worker', SecretString=json.dumps({
+        'username': 'developer', 'password': "local'pass\\word1"}))['ARN']
+    _, endpoint, _ = services('rds-data')
+    data = client(endpoint, 'rds-data')
+    request = dict(resourceArn=database['DBClusterArn'], secretArn=secret, database='app')
+    for statement in [
+        'CREATE TABLE jobs(id text PRIMARY KEY, completions int NOT NULL DEFAULT 0)',
+        'CREATE TABLE outbox(job_id text PRIMARY KEY REFERENCES jobs(id), published boolean NOT NULL DEFAULT false)',
+        'CREATE TABLE effects(job_id text PRIMARY KEY REFERENCES jobs(id))',
+    ]:
+        data.execute_statement(**request, sql=statement)
+    reader = member(rds, 'reader', DBInstanceClass='db.serverless')
+    transaction = data.begin_transaction(**request)['transactionId']
+    data.execute_statement(**request, transactionId=transaction, sql="INSERT INTO jobs(id) VALUES('agent-turn-1')")
+    data.execute_statement(**request, transactionId=transaction, sql="INSERT INTO outbox(job_id) VALUES('agent-turn-1')")
+    assert sql(postgres, reader, state, 'SELECT count(*) FROM jobs') == '0'
+    data.commit_transaction(resourceArn=request['resourceArn'], secretArn=secret, transactionId=transaction)
+    until(lambda: sql(postgres, reader, state, 'SELECT count(*) FROM jobs') == '1')
+
+    key = '{jobs}:agent-turns'
+    enqueue = """
+        local id = redis.call('GET', KEYS[2])
+        if id then return id end
+        id = redis.call('XADD', KEYS[1], '*', 'job_id', ARGV[1])
+        redis.call('SET', KEYS[2], id)
+        return id
+    """
+    connection = streams['connect']()
+    connection.xgroup_create(key, 'agents', id='0', mkstream=True)
+    pending = data.execute_statement(**request, sql='SELECT job_id FROM outbox WHERE NOT published')['records']
+    job_id = pending[0][0]['stringValue']
+    message = connection.eval(enqueue, 2, key, '{jobs}:dedup:'+job_id, job_id)
+    received = connection.xreadgroup('agents', 'lost-worker', {key: '>'})
+    assert received[0][1] == [(message, {b'job_id': job_id.encode()})]
+
+    def apply_effect_once():
+        transaction = data.begin_transaction(**request)['transactionId']
+        params = [dict(name='job', value=dict(stringValue=job_id))]
+        inserted = data.execute_statement(**request, transactionId=transaction, parameters=params,
+            sql='INSERT INTO effects(job_id) VALUES(:job) ON CONFLICT DO NOTHING RETURNING job_id')['records']
+        if inserted:
+            data.execute_statement(**request, transactionId=transaction, parameters=params,
+                sql='UPDATE jobs SET completions=completions+1 WHERE id=:job')
+        data.commit_transaction(resourceArn=request['resourceArn'], secretArn=secret, transactionId=transaction)
+
+    apply_effect_once()
+    # The worker lost its acknowledgement, and the publisher lost its outbox
+    # checkpoint. Both retries must remain safe after the queue owner restarts.
+    streams['process'].terminate(); streams['process'].wait(timeout=30)
+    streams['restart']()
+    (serverless_ready if streams['kind'] == 'serverless' else ready)(streams['api'], 'streams')
+    connection = streams['connect']()
+    assert connection.eval(enqueue, 2, key, '{jobs}:dedup:'+job_id, job_id) == message
+    assert connection.xlen(key) == 1
+    claimed = connection.xautoclaim(key, 'agents', 'replacement', min_idle_time=0)
+    assert claimed[1] == [(message, {b'job_id': job_id.encode()})]
+    apply_effect_once()
+    assert connection.xack(key, 'agents', message) == 1
+    data.execute_statement(**request, sql="UPDATE outbox SET published=true WHERE job_id='agent-turn-1'")
+    assert data.execute_statement(**request, sql='SELECT completions FROM jobs')['records'] == [[{'longValue': 1}]]
+    assert data.execute_statement(**request, sql='SELECT count(*) FROM effects')['records'] == [[{'longValue': 1}]]
+    assert connection.xpending(key, 'agents')['pending'] == 0
+    assert connection.xreadgroup('agents', 'replacement', {key: '>'}, block=20) == []
+    until(lambda: sql(postgres, reader, state, 'SELECT completions FROM jobs') == '1')
+    for name in ['reader', 'writer']:
+        rds.delete_db_instance(DBInstanceIdentifier=name)
+    rds.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
+    secrets.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True)
