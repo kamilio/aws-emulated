@@ -42,7 +42,7 @@ resource "aws_rds_cluster" "database" {
   manage_master_user_password   = var.manage_password ? true : null
   master_user_secret_kms_key_id = var.manage_password ? aws_kms_key.database.arn : null
   master_password               = var.manage_password ? null : var.password
-  backup_retention_period       = 0
+  backup_retention_period       = 1
   skip_final_snapshot           = true
   apply_immediately             = true
   storage_encrypted             = false

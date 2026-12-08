@@ -281,6 +281,11 @@ def test_published_credentials_are_ready_on_aurora_readers(emulator, services, p
         assert current != previous and password != old
         assert member_sql(postgres, reader, state, 'SELECT pg_is_in_recovery()', password=password) == 't'
         assert 'password authentication failed' in member_sql(postgres, reader, state, 'SELECT 1', password=old, success=False)
+    api.failover_db_cluster(DBClusterIdentifier='managed', TargetDBInstanceIdentifier='reader')
+    assert member_sql(postgres, reader, state, 'SELECT pg_is_in_recovery()', password=password) == 'f'
+    rotate(api)
+    _, password = credentials(secrets, secret)
+    assert member_sql(postgres, reader, state, 'SELECT 42', password=password) == '42'
     api.modify_db_cluster(DBClusterIdentifier='managed', ManageMasterUserPassword=False,
                           MasterUserPassword='manually-managed-password', ApplyImmediately=True)
     assert member_sql(postgres, reader, state, 'SELECT 42', password='manually-managed-password') == '42'

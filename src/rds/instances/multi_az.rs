@@ -47,7 +47,7 @@ fn running(live: &mut HashMap<String, Child>, id: &str) -> Result<bool, Error> {
 }
 
 // Recovery may run before the old owner's children have finished shutting down.
-async fn fence(
+pub(super) async fn fence(
     runtime: &Databases,
     live: &mut HashMap<String, Child>,
     document: &Value,
@@ -75,7 +75,10 @@ async fn fence(
                 .arg(data)
                 .args(["stop", "-m", "fast", "-w", "-t", "10"]),
         )
-        .await?;
+        .await.map_err(|mut error| {
+            error.message.push_str("; recovery requires pg_ctl from the matching PostgreSQL server tools in --postgres-bin (or rerun scripts/install-postgres.py)");
+            error
+        })?;
     }
     Ok(())
 }
@@ -121,6 +124,26 @@ pub(super) async fn failover(
 }
 
 pub(super) async fn finish(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    live: &mut HashMap<String, Child>,
+    document: &mut Value,
+) -> Result<(), Error> {
+    promote(runtime, store, ctx, live, document).await?;
+    document["AvailabilityZone"] = document["Local"]["Failover"]["StandbyZone"].clone();
+    document["SecondaryAvailabilityZone"] = document["Local"]["Failover"]["PrimaryZone"].clone();
+    document["Local"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Failover");
+    document["DBInstanceStatus"] = json!("available");
+    document["Local"]["Initialized"] = json!(true);
+    save_database(store, ctx, document)
+}
+
+// Both Aurora and Multi-AZ retain their public ports while promoting the native copy.
+pub(super) async fn promote(
     runtime: &Databases,
     store: &Store,
     ctx: &Context,
@@ -189,21 +212,14 @@ pub(super) async fn finish(
         save_database(store, ctx, document)?;
     }
     if document["Local"]["Failover"]["Stage"] != "rebuild" {
-        return Err(runtime_error("Unknown Multi-AZ promotion stage"));
+        return Err(runtime_error("Unknown PostgreSQL promotion stage"));
     }
-    runtime.start(live, document).await?;
+    runtime.start_native(live, document).await?;
+    readers::start_native(runtime, live, document).await?;
     if old.exists() {
         fs::remove_dir_all(old).map_err(runtime_error)?;
     }
-    document["AvailabilityZone"] = document["Local"]["Failover"]["StandbyZone"].clone();
-    document["SecondaryAvailabilityZone"] = document["Local"]["Failover"]["PrimaryZone"].clone();
-    document["Local"]
-        .as_object_mut()
-        .unwrap()
-        .remove("Failover");
-    document["DBInstanceStatus"] = json!("available");
-    document["Local"]["Initialized"] = json!(true);
-    save_database(store, ctx, document)
+    Ok(())
 }
 
 pub(super) async fn apply(

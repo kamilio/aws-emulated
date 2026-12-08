@@ -1,4 +1,4 @@
-"""Aurora writer selection changes native reboot ownership without replacing SQL data."""
+"""Aurora physically promotes its native standby while preserving data and endpoints."""
 import json
 import os
 from pathlib import Path
@@ -71,7 +71,8 @@ def test_failover_aborts_member_transactions_and_preserves_endpoints_and_reboot_
     pid = next(state.with_suffix('.rds').glob('*/pgdata/postmaster.pid'))
     backend = pid.read_text().splitlines()[0]
     api.failover_db_cluster(DBClusterIdentifier='application', TargetDBInstanceIdentifier='reader')
-    assert pid.read_text().splitlines()[0] == backend
+    assert pid.read_text().splitlines()[0] != backend
+    backend = pid.read_text().splitlines()[0]
     error('TransactionNotFoundException', data.commit_transaction, resourceArn=original['DBInstanceArn'], secretArn=secret, transactionId=transaction)
     assert sql(postgres, promoted, state, 'SELECT count(*) FROM saved') == '0'
     sql(postgres, promoted, state, 'INSERT INTO saved VALUES(42)')
@@ -140,12 +141,9 @@ def test_failover_rejects_unavailable_cluster_or_reader_without_changing_writer(
         try: return Path(f'/proc/{backend}/stat').read_text().split()[2] == 'Z'
         except FileNotFoundError: return True
     until(exited)
-    error('InvalidDBClusterStateFault', api.failover_db_cluster, DBClusterIdentifier='application')
-    until(lambda: api.describe_db_clusters()['DBClusters'][0]['Status'] == 'failed')
-    api.start_db_cluster(DBClusterIdentifier='application')
-    assert writer(api) == 'writer'
-    api.failover_db_cluster(DBClusterIdentifier='application')
-    assert writer(api) == 'reader' and sql(postgres, reader, state, 'SELECT value FROM saved') == '42'
+    until(lambda: writer(api) == 'reader')
+    assert sql(postgres, reader, state, 'SELECT value FROM saved') == '42'
+    assert sql(postgres, original, state, 'SELECT pg_is_in_recovery()') == 't'
     for name in ['writer', 'reader']: api.delete_db_instance(DBInstanceIdentifier=name)
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
 

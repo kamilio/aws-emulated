@@ -24,7 +24,7 @@ def test_independent_member_terraform_lifecycle(services, postgres, tmp_path, ve
     path = work / 'main.tf'
     path.write_text(path.read_text().replace('= 6.74.0', '= ' + version))
     shutil.copyfile('tests/terraform/provider-compatibility/' + version + '.lock.hcl', work / '.terraform.lock.hcl')
-    terraform = str(Path('.tools/terraform').resolve())
+    terraform = str(Path(shutil.which('terraform') or '.tools/terraform').resolve())
     variables = ['-var=endpoint=' + endpoint, '-var=service_endpoints=' + json.dumps(services.endpoints)]
     def run(*args):
         result = subprocess.run([terraform, args[0], '-input=false', '-no-color', *(variables if args[0] != 'init' else []), *args[1:]],
@@ -47,7 +47,10 @@ def test_independent_member_terraform_lifecycle(services, postgres, tmp_path, ve
     assert 'No changes' in run('plan', '-detailed-exitcode')
     membership = rds.describe_db_clusters(DBClusterIdentifier='native-cluster')['DBClusters'][0]['DBClusterMembers']
     promoted = next(member['DBInstanceIdentifier'] for member in membership if not member['IsClusterWriter'])
+    primary = next(rds_state.with_suffix('.rds').glob('*/pgdata/postmaster.pid'))
+    previous_pid = primary.read_text().splitlines()[0]
     rds.failover_db_cluster(DBClusterIdentifier='native-cluster', TargetDBInstanceIdentifier=promoted)
+    assert primary.read_text().splitlines()[0] != previous_pid
     assert 'No changes' in run('plan', '-detailed-exitcode')
     assert execute('SELECT value FROM saved')['records'] == [[{'stringValue': 'persisted'}]]
     for resource, identifier in [('aws_rds_cluster.database', 'native-cluster'), ('aws_secretsmanager_secret.database', saved['secret_arn']),

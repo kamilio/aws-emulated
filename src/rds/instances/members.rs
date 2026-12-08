@@ -576,6 +576,9 @@ pub(super) async fn dispatch(
     let name = instance_name(ctx, required(input, "DBInstanceIdentifier")?)?;
     let mut doc = load(&*store.lock()?, ctx, "db", &name)?;
     let mut cluster = parent(&*store.lock()?, ctx, &doc)?;
+    if cluster["Local"].get("Failover").is_some() {
+        return Err(state_error("Cluster failover is still in progress"));
+    }
     if matches!(action, "StopDBInstance" | "StartDBInstance") {
         return Err(state_error(
             "Use StopDBCluster or StartDBCluster for a cluster member",

@@ -33,7 +33,7 @@ resource "aws_rds_cluster" "database" {
   database_name           = "app"
   master_username         = "developer"
   master_password         = var.password
-  backup_retention_period = 0
+  backup_retention_period = 1
   skip_final_snapshot     = true
   apply_immediately       = true
   enable_http_endpoint    = true

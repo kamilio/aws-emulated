@@ -250,9 +250,10 @@ def test_members_recover_parent_postmaster_crash(services, postgres):
     sql(postgres, writer, state, 'CREATE TABLE saved(value integer); INSERT INTO saved VALUES(42)')
     pid = next(state.with_suffix('.rds').glob('*/pgdata/postmaster.pid'))
     os.kill(int(pid.read_text().splitlines()[0]), signal.SIGKILL)
-    until(lambda: api.describe_db_clusters()['DBClusters'][0]['Status'] == 'failed')
-    assert all(doc['DBInstanceStatus'] == 'failed' for doc in api.describe_db_instances()['DBInstances'])
-    api.start_db_cluster(DBClusterIdentifier='application')
+    until(lambda: any(m['DBInstanceIdentifier']=='reader' and m['IsClusterWriter']
+                      for m in api.describe_db_clusters()['DBClusters'][0]['DBClusterMembers']))
+    assert sql(postgres, reader, state, 'SELECT pg_is_in_recovery()') == 'f'
+    assert sql(postgres, writer, state, 'SELECT pg_is_in_recovery()') == 't'
     for member in [writer, reader]:
         assert sql(postgres, member, state, 'SELECT value FROM saved') == '42'
         api.delete_db_instance(DBInstanceIdentifier=member['DBInstanceIdentifier'])

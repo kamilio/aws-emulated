@@ -1,6 +1,7 @@
 """A durable agent job crosses independent Aurora, Data API, Secrets Manager and Valkey services."""
 import json
 import os
+import signal
 
 import pytest
 
@@ -13,6 +14,7 @@ from test_rds_clusters import create as cluster
 from test_rds_cluster_snapshots import snapshot, restore
 from test_rds_instances import postgres, sql
 from test_rds_members import create as member
+from test_rds_failover import writer
 
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL and Valkey')
 
@@ -72,6 +74,12 @@ def test_transactional_outbox_worker_crash_and_database_restore(streams, service
         data.commit_transaction(resourceArn=request['resourceArn'], secretArn=secret, transactionId=transaction)
 
     apply_effect_once()
+    rds.failover_db_cluster(DBClusterIdentifier='application',TargetDBInstanceIdentifier='reader')
+    assert writer(rds)=='reader'
+    primary=next(state.with_suffix('.rds').glob('*/pgdata/postmaster.pid'))
+    os.kill(int(primary.read_text().splitlines()[0]),signal.SIGKILL)
+    until(lambda:writer(rds)=='writer')
+    assert data.execute_statement(**request,sql='SELECT completions FROM jobs')['records']==[[{'longValue':1}]]
     # The worker lost its acknowledgement, and the publisher lost its outbox
     # checkpoint. Both retries must remain safe after the queue owner restarts.
     streams['process'].terminate(); streams['process'].wait(timeout=30)

@@ -604,7 +604,7 @@ impl Databases {
         // Keep startup-only replication settings explicit across Multi-AZ changes.
         // Removing them on reload after promotion requires a PostgreSQL restart.
         config.push_str("wal_level = replica\nmax_wal_senders = 10\nmax_replication_slots = 10\nmax_slot_wal_keep_size = '256MB'\nhot_standby = on\n");
-        if document["MultiAZ"] == true {
+        if document["MultiAZ"] == true || document["Local"].get("Failover").is_some() {
             let slot = multi_az::slot(document)?;
             config.push_str(&format!("synchronous_standby_names = {}\nsynchronous_commit = on\n",quote(&slot)));
         }

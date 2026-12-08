@@ -353,6 +353,61 @@ async fn password(
     }
     Ok(())
 }
+async fn finish_failover(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    live: &mut HashMap<String, Child>,
+    doc: &mut Value,
+) -> Result<(), Error> {
+    if doc["Local"]["Failover"]["Stage"] == "synchronize" {
+        // On recovery the old primary may need crash recovery before its last
+        // durable commits can reach the reader. Keep its data until promotion.
+        let reader = readers::document(doc);
+        for native in [&*doc, &reader] {
+            if !live.contains_key(required(&native["Local"], "Id")?) {
+                multi_az::fence(runtime, live, native).await?;
+            }
+        }
+        runtime.start_native(live, doc).await?;
+        runtime.reload(doc).await?;
+        readers::start_native(runtime, live, doc).await?;
+        readers::catch_up(runtime, doc).await?;
+        doc["Local"]["Failover"]["Stage"] = json!("promote");
+        persist(store, ctx, doc)?;
+    }
+    // Close every public route to the reader before it becomes writable.
+    readers::stop_endpoint(runtime, doc).await?;
+    custom_endpoints::stop(runtime, doc).await?;
+    proxies::stop_target(runtime, doc).await?;
+    for entry in doc["DBClusterMembers"].as_array().unwrap() {
+        let member = load(&*store.lock()?, ctx, "db", required(entry, "DBInstanceIdentifier")?)?;
+        members::stop(runtime, required(&member["Local"], "Id")?).await?;
+    }
+    multi_az::promote(runtime, store, ctx, live, doc).await?;
+    let target = required(&doc["Local"]["Failover"], "Target")?.to_owned();
+    for entry in doc["DBClusterMembers"].as_array_mut().unwrap() {
+        entry["IsClusterWriter"] = json!(entry["DBInstanceIdentifier"] == target);
+    }
+    doc["Local"].as_object_mut().unwrap().remove("Failover");
+    doc["Local"]["Initialized"] = json!(true);
+    doc["Status"] = json!("available");
+    runtime.reload(doc).await?;
+    persist(store, ctx, doc)?;
+    for entry in doc["DBClusterMembers"].as_array().unwrap() {
+        let mut member = load(&*store.lock()?, ctx, "db", required(entry, "DBInstanceIdentifier")?)?;
+        if matches!(text(&member, "DBInstanceStatus"), Some("available" | "failed")) {
+            if let Err(error) = members::finish(runtime, store, ctx, live, &mut member).await {
+                if member["DBInstanceIdentifier"] == target { return Err(error); }
+                tracing::warn!(%error,"Aurora member will recover after promotion");
+            }
+        }
+    }
+    readers::endpoint(runtime, doc).await?;
+    custom_endpoints::reconcile_cluster(store, runtime, ctx, doc).await?;
+    proxies::reconcile(store, runtime).await
+}
+
 pub(super) async fn finish(
     runtime: &Databases,
     store: &Store,
@@ -360,6 +415,9 @@ pub(super) async fn finish(
     live: &mut HashMap<String, Child>,
     doc: &mut Value,
 ) -> Result<(), Error> {
+    if doc["Local"].get("Failover").is_some() {
+        return finish_failover(runtime, store, ctx, live, doc).await;
+    }
     let status = required(doc, "Status")?.to_owned();
     let id = required(&doc["Local"], "Id")?.to_owned();
     if status == "deleting" {
@@ -500,7 +558,7 @@ pub(super) async fn delete_pending(
 ) -> Result<(), Error> {
     let rows = {
         let db = store.lock()?;
-        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='cluster' AND (json_extract(document,'$.Status') IN ('creating','starting','stopping','rebooting','deleting') OR json_extract(document,'$.Local.PasswordPending')=1 OR (json_extract(document,'$.Status')='available' AND json_extract(document,'$.Local.ReloadPending')=1))")?;
+        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='cluster' AND (json_extract(document,'$.Status') IN ('creating','starting','stopping','rebooting','deleting','failing-over') OR json_extract(document,'$.Local.PasswordPending')=1 OR (json_extract(document,'$.Status')='available' AND json_extract(document,'$.Local.ReloadPending')=1) OR (json_extract(document,'$.Status') IN ('available','failed') AND json_extract(document,'$.Local.Reader') IS NOT NULL))")?;
         q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -518,8 +576,40 @@ pub(super) async fn delete_pending(
             identity: None,
             access_key: String::new(),
         };
-        let mut doc = serde_json::from_str(&raw)?;
-        if let Err(error) = finish(runtime, store, &ctx, live, &mut doc).await {
+        let mut doc: Value = serde_json::from_str(&raw)?;
+        let result = async {
+            if matches!(text(&doc, "Status"), Some("available" | "failed"))
+                && doc["Local"].get("Reader").is_some()
+            {
+                let running = match live.get_mut(required(&doc["Local"], "Id")?) {
+                    Some(child) => child.try_wait().map_err(runtime_error)?.is_none(), None => false,
+                };
+                if !running {
+                    let mut candidates = doc["DBClusterMembers"].as_array().unwrap().iter()
+                        .filter(|member| member["IsClusterWriter"] == false).collect::<Vec<_>>();
+                    candidates.sort_by_key(|member| member["PromotionTier"].as_u64().unwrap_or(1));
+                    let mut target = None;
+                    for entry in candidates {
+                        let member = load(&*store.lock()?, &ctx, "db", required(entry, "DBInstanceIdentifier")?)?;
+                        if matches!(text(&member, "DBInstanceStatus"), Some("available" | "failed"))
+                            && members::running(runtime, &member)? && readers::running(live, &doc, &member)?
+                        {
+                            target = Some(member["DBInstanceIdentifier"].clone());
+                            break;
+                        }
+                    }
+                    let Some(target) = target else { return Ok(()); };
+                    snapshots::guard_source(&*store.lock()?, &ctx, &doc)?;
+                    doc["Local"]["Failover"] = json!({"Stage":"synchronize","Target":target});
+                    doc["Status"] = json!("failing-over");
+                    persist(store, &ctx, &doc)?;
+                } else if doc["Local"]["PasswordPending"] != true && doc["Local"]["ReloadPending"] != true {
+                    return Ok(());
+                }
+            }
+            finish(runtime, store, &ctx, live, &mut doc).await
+        }.await;
+        if let Err(error) = result {
             tracing::warn!(%error,"Native cluster operation will retry");
         }
     }
@@ -828,18 +918,11 @@ pub(super) async fn dispatch(
             {
                 return Err(Error::new("InvalidDBInstanceState", "Target member must be available"));
             }
-            for member in doc["DBClusterMembers"].as_array_mut().unwrap() {
-                member["IsClusterWriter"] = json!(member["DBInstanceIdentifier"] == target);
-            }
+            snapshots::guard_source(&*store.lock()?, ctx, &doc)?;
+            doc["Local"]["Failover"] = json!({"Stage":"synchronize","Target":target});
+            doc["Status"] = json!("failing-over");
             persist(store, ctx, &doc)?;
-            for entry in doc["DBClusterMembers"].as_array().unwrap() {
-                let mut member = load(&*store.lock()?, ctx, "db", required(entry, "DBInstanceIdentifier")?)?;
-                // An unrelated failed reader must not turn successful promotion
-                // into a failed API call; its ordinary reconciliation will retry.
-                if member["DBInstanceStatus"] == "available" {
-                    members::finish(runtime, store, ctx, &mut live, &mut member).await?;
-                }
-            }
+            finish_failover(runtime, store, ctx, &mut live, &mut doc).await?;
             return Ok(json!({"DBCluster":public(doc)}));
         }
         if action == "ModifyDBCluster" {
@@ -933,6 +1016,9 @@ pub(super) async fn dispatch(
             snapshots::guard_source(&*store.lock()?, ctx, &doc)?;
         }
         if action == "DeleteDBCluster" {
+            if doc["Local"].get("Failover").is_some() {
+                return Err(state_error("Cluster failover is still in progress"));
+            }
             if doc["DeletionProtection"] == true {
                 return Err(Error::new(
                     "InvalidParameterCombination",

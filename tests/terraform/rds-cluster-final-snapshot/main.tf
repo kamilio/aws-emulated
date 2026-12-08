@@ -25,7 +25,7 @@ resource "aws_rds_cluster" "database" {
   master_username           = "developer"
   master_password           = "terraform-local-password"
   storage_encrypted         = false
-  backup_retention_period   = 0
+  backup_retention_period   = 1
   skip_final_snapshot       = false
   final_snapshot_identifier = "terraform-final"
   apply_immediately         = true

@@ -27,7 +27,7 @@ resource "aws_rds_cluster" "restored" {
   engine                  = "aurora-postgresql"
   engine_version          = "16"
   master_password         = "restored-terraform-password"
-  backup_retention_period = 0
+  backup_retention_period = 1
   skip_final_snapshot     = true
   storage_encrypted       = false
   apply_immediately       = true
