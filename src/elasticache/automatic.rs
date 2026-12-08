@@ -100,7 +100,10 @@ pub(super) fn schedule(store: &Store, now: DateTime<Utc>) -> Result<(), Error> {
                 continue;
             }
             if let Err(error) = snapshots::guard_delete(&tx, &ctx, &doc) {
-                if error.code == "InvalidSnapshotState" {
+                if matches!(
+                    error.code.as_str(),
+                    "InvalidSnapshotState" | "InvalidServerlessCacheSnapshotStateFault"
+                ) {
                     continue;
                 }
                 return Err(error);
@@ -143,18 +146,30 @@ pub(super) fn schedule(store: &Store, now: DateTime<Utc>) -> Result<(), Error> {
             }
             return Err(error);
         }
+        let serverless = text(&doc["Local"], "Serverless")
+            .map(|name| load(&tx, &ctx, "serverlesscache", name))
+            .transpose()?;
         let name = format!(
             "automatic-{}-{}-{}",
-            required(&doc, key)?,
+            text(&doc["Local"], "Serverless").unwrap_or(required(&doc, key)?),
             now.format("%Y-%m-%d-%H-%M"),
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         );
-        let mut snapshot =
-            snapshots::create(&tx, &ctx, &json!({"SnapshotName":name,key:doc[key]}), true)?;
-        snapshot["Tags"] = doc["Tags"].clone();
+        let mut snapshot = if let Some(cache) = &serverless {
+            snapshots::create_serverless(&tx, &ctx, cache, &name, &json!({}), true)?
+        } else {
+            snapshots::create(&tx, &ctx, &json!({"SnapshotName":name,key:doc[key]}), true)?
+        };
+        snapshot["Tags"] = serverless.as_ref().unwrap_or(&doc)["Tags"].clone();
         snapshot["Local"]["AutomaticOwner"] = doc["ARN"].clone();
         snapshot["Local"]["AutomaticOwnerCreated"] = created(&doc).clone();
-        save(&tx, &ctx, "snapshot", &name, &snapshot)?;
+        save(
+            &tx,
+            &ctx,
+            "snapshot",
+            required(&snapshot, "SnapshotName")?,
+            &snapshot,
+        )?;
         doc["Local"]["LastAutomaticWindow"] = json!(day);
         save(&tx, &ctx, kind, required(&doc, key)?, &doc)?;
     }

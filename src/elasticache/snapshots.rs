@@ -403,6 +403,7 @@ pub(super) fn create_serverless(
     cache: &Value,
     name: &str,
     input: &Value,
+    automatic: bool,
 ) -> Result<Value, Error> {
     let name = super::name(
         &json!({"ServerlessCacheSnapshotName":name}),
@@ -414,7 +415,7 @@ pub(super) fn create_serverless(
         db,
         ctx,
         &json!({"SnapshotName":id,"ReplicationGroupId":cache["Local"]["Group"]}),
-        false,
+        automatic,
     )?;
     doc["ServerlessCacheSnapshotName"] = json!(name);
     doc["ARN"] = json!(arn(ctx, "serverlesscachesnapshot", &name));
@@ -515,6 +516,7 @@ pub(super) async fn dispatch(
                     &cache,
                     required(input, "ServerlessCacheSnapshotName")?,
                     input,
+                    false,
                 )?
             }
             "CopySnapshot" | "CopyServerlessCacheSnapshot" => {

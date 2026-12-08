@@ -57,16 +57,29 @@ fn limits(input: &Value, previous: &Value) -> Result<Value, Error> {
     }
     Ok(result)
 }
+fn snapshot_window(time: &str) -> Result<String, Error> {
+    if time.len() != 5 || time.as_bytes()[2] != b':' {
+        return Err(invalid("DailySnapshotTime must use UTC HH:MM"));
+    }
+    let parsed = chrono::NaiveTime::parse_from_str(time, "%H:%M")
+        .map_err(|_| invalid("DailySnapshotTime must use UTC HH:MM"))?;
+    Ok(format!(
+        "{time}-{}",
+        (parsed + chrono::Duration::hours(1)).format("%H:%M")
+    ))
+}
+
 fn validate(input: &Value, action: &str) -> Result<(), Error> {
-    for (key, value) in input
+    for key in input
         .as_object()
         .ok_or_else(|| invalid("Expected Query fields"))?
+        .keys()
     {
         match key.as_str() {
             "Action" | "Version" | "ServerlessCacheName" => {}
             "Description" | "Engine" | "MajorEngineVersion" | "UserGroupId"
                 if action != "DeleteServerlessCache" => {}
-            "SnapshotRetentionLimit" if value == "0" => {}
+            "SnapshotRetentionLimit" | "DailySnapshotTime" if action != "DeleteServerlessCache" => {}
             "FinalSnapshotName" if action == "DeleteServerlessCache" => {}
             _ if key.starts_with("SnapshotArnsToRestore.SnapshotArn.") && action == "CreateServerlessCache" => {}
             _ if key.starts_with("Tags.Tag.") && action == "CreateServerlessCache" => {}
@@ -177,6 +190,9 @@ pub(super) async fn dispatch(
     if action == "CreateServerlessCache" {
         let engine = engine(caches, input, required(input, "Engine")?).await?;
         let usage = limits(input, &json!({}))?;
+        let retention = super::automatic::retention(input, &json!({}))?;
+        let daily = text(input,"DailySnapshotTime").unwrap_or("00:00");
+        let window = snapshot_window(daily)?;
         let subnets = strings(input, "SubnetIds")?;
         let groups = strings(input, "SecurityGroupIds")?;
         // Serverless always encrypts data on disk, just as it always requires TLS.
@@ -186,7 +202,7 @@ pub(super) async fn dispatch(
         #[cfg(not(feature = "discovery"))]
         let prepared: Option<network::Prepared> = None;
         let group_id = format!("sl-{}", uuid::Uuid::new_v4().simple());
-        let mut base = json!({"ReplicationGroupId":group_id,"ReplicationGroupDescription":text(input,"Description").unwrap_or("Serverless cache"),"Engine":engine.engine,"EngineVersion":engine.version,"CacheNodeType":"cache.t3.micro","NumNodeGroups":"1","ReplicasPerNodeGroup":"1","AutomaticFailoverEnabled":"true","SnapshotRetentionLimit":"0","TransitEncryptionEnabled":"true","AtRestEncryptionEnabled":"true"});
+        let mut base = json!({"ReplicationGroupId":group_id,"ReplicationGroupDescription":text(input,"Description").unwrap_or("Serverless cache"),"Engine":engine.engine,"EngineVersion":engine.version,"CacheNodeType":"cache.t3.micro","NumNodeGroups":"1","ReplicasPerNodeGroup":"1","AutomaticFailoverEnabled":"true","SnapshotRetentionLimit":retention.to_string(),"SnapshotWindow":window,"TransitEncryptionEnabled":"true","AtRestEncryptionEnabled":"true"});
         if let Some(users) = text(input, "UserGroupId") {
             base["UserGroupIds.member.1"] = json!(users);
         }
@@ -244,7 +260,7 @@ pub(super) async fn dispatch(
             #[cfg(feature = "iam")]
             crate::iam::ensure_service_linked_role(&tx, ctx, "elasticache.amazonaws.com", None)?;
             save(&tx, ctx, "replicationgroup", &group_id, &group)?;
-            let doc = json!({"ServerlessCacheName":name,"Description":text(input,"Description").unwrap_or("Serverless cache"),"ARN":arn(ctx,"serverlesscache",&name),"Status":"creating","CreateTime":chrono::Utc::now().to_rfc3339(),"Engine":engine.engine,"MajorEngineVersion":engine.version.split('.').next(),"FullEngineVersion":engine.version,"CacheUsageLimits":usage,"SubnetIds":subnets,"SecurityGroupIds":groups,"UserGroupId":text(input,"UserGroupId"),"SnapshotRetentionLimit":0,"Tags":tags(input)?,"Local":{"Group":group_id}});
+            let doc = json!({"ServerlessCacheName":name,"Description":text(input,"Description").unwrap_or("Serverless cache"),"ARN":arn(ctx,"serverlesscache",&name),"Status":"creating","CreateTime":chrono::Utc::now().to_rfc3339(),"Engine":engine.engine,"MajorEngineVersion":engine.version.split('.').next(),"FullEngineVersion":engine.version,"CacheUsageLimits":usage,"SubnetIds":subnets,"SecurityGroupIds":groups,"UserGroupId":text(input,"UserGroupId"),"SnapshotRetentionLimit":retention,"DailySnapshotTime":daily,"Tags":tags(input)?,"Local":{"Group":group_id}});
             save(&tx, ctx, "serverlesscache", &name, &doc)?;
             tx.commit()?;
             doc
@@ -273,7 +289,7 @@ pub(super) async fn dispatch(
                     }
                 }
             } else if let Some(name) = text(input,"FinalSnapshotName") {
-                let snapshot = super::snapshots::create_serverless(&tx,ctx,&doc,name,&json!({}))?;
+                let snapshot = super::snapshots::create_serverless(&tx,ctx,&doc,name,&json!({}),false)?;
                 group["Local"]["FinalSnapshot"] = json!({"Name":snapshot["SnapshotName"],"Id":snapshot["Local"]["Id"]});
             }
             group["Status"] = json!("deleting");
@@ -293,6 +309,11 @@ pub(super) async fn dispatch(
         return Err(Error::unsupported(action));
     }
     let usage = limits(input, &doc["CacheUsageLimits"])?;
+    let retention = if input.get("SnapshotRetentionLimit").is_some() {
+        super::automatic::retention(input,&doc)?
+    } else { doc["SnapshotRetentionLimit"].as_u64().unwrap_or(0) };
+    let daily = text(input,"DailySnapshotTime").or_else(|| text(&doc,"DailySnapshotTime")).unwrap_or("00:00").to_owned();
+    let window = snapshot_window(&daily)?;
     let mut group = load(&*store.lock()?, ctx, "replicationgroup", &id)?;
     if group["Status"] != "available" {
         return Err(Error::new(
@@ -339,6 +360,8 @@ pub(super) async fn dispatch(
         for node in &mut nodes {
             super::engine::modify(&tx, ctx, node, &update)?;
             node["Local"]["MemoryUpdating"] = json!(true);
+            node["SnapshotRetentionLimit"] = json!(retention);
+            node["SnapshotWindow"] = json!(window);
             save(&tx, ctx, "cluster", required(node, "CacheClusterId")?, node)?;
         }
         group["Engine"] = nodes[0]["Engine"].clone();
@@ -348,6 +371,10 @@ pub(super) async fn dispatch(
             doc["Description"] = json!(description);
         }
         doc["CacheUsageLimits"] = usage;
+        doc["SnapshotRetentionLimit"] = json!(retention);
+        doc["DailySnapshotTime"] = json!(daily);
+        group["SnapshotRetentionLimit"] = json!(retention);
+        group["SnapshotWindow"] = json!(window);
         save(&tx, ctx, "replicationgroup", &id, &group)?;
         save(&tx, ctx, "serverlesscache", &name, &doc)?;
         tx.commit()?;

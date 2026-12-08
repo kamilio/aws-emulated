@@ -150,3 +150,113 @@ def test_redis_snapshot_pagination_and_restore(emulator):
     api.delete_serverless_cache(ServerlessCacheName='restored')
     for doc in api.describe_serverless_cache_snapshots()['ServerlessCacheSnapshots']:
         api.delete_serverless_cache_snapshot(ServerlessCacheSnapshotName=doc['ServerlessCacheSnapshotName'])
+
+
+@pytest.mark.parametrize('streams', ['serverless'], indirect=True)
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_daily_backup_retention_recovery_and_stream_restore(streams, interrupted):
+    from test_elasticache_automatic import window, edit, age
+    from test_elasticache_final_snapshot import documents
+    api = streams['api']
+    source = streams['connect']()
+    key = '{jobs}:daily'
+    source.xgroup_create(key, 'workers', id='0', mkstream=True)
+    message = source.xadd(key, {'payload': 'daily'})
+    source.xreadgroup('workers', 'lost-worker', {key: '>'})
+    api.add_tags_to_resource(ResourceName=streams['document']['ARN'], Tags=[dict(Key='backup', Value='automatic')])
+    for fields in [dict(SnapshotRetentionLimit=-1), dict(SnapshotRetentionLimit=36),
+                   dict(DailySnapshotTime='24:00'), dict(DailySnapshotTime='00:60'), dict(DailySnapshotTime='1:00')]:
+        failure('InvalidParameterValue', api.modify_serverless_cache, ServerlessCacheName='streams', **fields)
+    assert ready(api, 'streams')['SnapshotRetentionLimit'] == 0
+    api.modify_serverless_cache(ServerlessCacheName='streams', SnapshotRetentionLimit=2, DailySnapshotTime=window(False).split('-')[0])
+    ready(api, 'streams')
+    assert not api.describe_serverless_cache_snapshots()['ServerlessCacheSnapshots']
+    daily = window().split('-')[0]
+    if interrupted:
+        with sqlite3.connect(streams['state']) as db:
+            db.execute("CREATE TRIGGER fail_daily BEFORE UPDATE ON elasticache_resources WHEN NEW.kind='snapshot' AND json_extract(NEW.document,'$.SnapshotStatus')='available' BEGIN SELECT RAISE(FAIL,'daily checkpoint failed'); END")
+        api.modify_serverless_cache(ServerlessCacheName='streams', DailySnapshotTime=daily)
+        deadline = time.monotonic() + 20
+        while True:
+            pending = documents(streams['state'], 'snapshot')
+            if pending and list((streams['state'].with_suffix('.elasticache-secure') / pending[0]['Local']['Id']).glob('snapshot*.rdb')):
+                break
+            assert time.monotonic() < deadline
+            time.sleep(.1)
+        assert len(pending) == 1 and pending[0]['SnapshotStatus'] == 'creating'
+        source.set('other:after-backup', 'excluded')
+        streams['process'].kill(); streams['process'].wait(timeout=15)
+        with sqlite3.connect(streams['state']) as db:
+            db.execute('DROP TRIGGER fail_daily')
+        streams['process'], _, _ = streams['restart']()
+    else:
+        api.modify_serverless_cache(ServerlessCacheName='streams', DailySnapshotTime=daily)
+    ready(api, 'streams')
+    deadline = time.monotonic() + 20
+    while True:
+        saved = api.describe_serverless_cache_snapshots(SnapshotType='automated')['ServerlessCacheSnapshots']
+        if len(saved) == 1 and saved[0]['Status'] == 'available':
+            saved = saved[0]
+            break
+        assert time.monotonic() < deadline, saved
+        time.sleep(.1)
+    name = saved['ServerlessCacheSnapshotName']
+    assert name.startswith('automatic-streams-')
+    assert api.describe_snapshots()['Snapshots'] == []
+    assert api.list_tags_for_resource(ResourceName=saved['ARN'])['TagList'] == [dict(Key='backup', Value='automatic')]
+    api.copy_serverless_cache_snapshot(SourceServerlessCacheSnapshotName=name, TargetServerlessCacheSnapshotName='kept')
+    api.create_serverless_cache(ServerlessCacheName='restored', Engine='valkey', UserGroupId='workers', SnapshotArnsToRestore=[saved['ARN']])
+    with connect(streams, ready(api, 'restored')) as recovered:
+        assert recovered.get('other:after-backup') is None
+        assert recovered.xautoclaim(key, 'workers', 'replacement', min_idle_time=0)[1] == [(message, {b'payload': b'daily'})]
+    api.delete_serverless_cache(ServerlessCacheName='restored')
+    streams['process'].kill(); streams['process'].wait(timeout=15)
+    streams['process'], _, _ = streams['restart']()
+    ready(api, 'streams')
+    assert api.describe_serverless_cache_snapshots(SnapshotType='automated')['ServerlessCacheSnapshots'] == [saved]
+    changed = api.modify_serverless_cache(ServerlessCacheName='streams', Description='retains backup configuration')['ServerlessCache']
+    assert changed['SnapshotRetentionLimit'] == 2 and changed['DailySnapshotTime'] == daily
+    api.modify_serverless_cache(ServerlessCacheName='streams', SnapshotRetentionLimit=0)
+    ready(api, 'streams')
+    streams['process'].kill(); streams['process'].wait(timeout=15)
+    for doc in documents(streams['state'], 'snapshot'):
+        edit(streams['state'], 'snapshot', doc['SnapshotName'], lambda doc: age(doc, 40))
+    streams['process'], _, _ = streams['restart']()
+    ready(api, 'streams')
+    deadline = time.monotonic() + 20
+    while api.describe_serverless_cache_snapshots(SnapshotType='automated')['ServerlessCacheSnapshots']:
+        assert time.monotonic() < deadline
+        time.sleep(.1)
+    assert snapshot(api, 'kept')['SnapshotType'] == 'manual'
+    api.delete_serverless_cache_snapshot(ServerlessCacheSnapshotName='kept')
+
+
+def test_daily_snapshot_schedule_at_redis_cache_creation(emulator):
+    import os
+    from test_elasticache import runtime
+    from test_elasticache_automatic import window
+    cryptfs = os.environ.get('AWS_MOCK_CACHE_CRYPTFS')
+    if not cryptfs:
+        pytest.skip('Set AWS_MOCK_CACHE_CRYPTFS')
+    _, endpoint, _ = emulator('--redis-server', str(runtime()), '--cache-cryptfs', cryptfs)
+    api = client(endpoint, 'elasticache')
+    daily = window().split('-')[0]
+    request = dict(ServerlessCacheName='scheduled', Engine='redis', SnapshotRetentionLimit=1, DailySnapshotTime=daily)
+    failure('InvalidParameterValue', api.create_serverless_cache, **dict(request, DailySnapshotTime='25:00'))
+    assert api.describe_serverless_caches()['ServerlessCaches'] == []
+    api.create_serverless_cache(**request)
+    cache = ready(api, 'scheduled')
+    assert cache['SnapshotRetentionLimit'] == 1 and cache['DailySnapshotTime'] == daily
+    deadline = time.monotonic() + 20
+    while True:
+        saved = api.describe_serverless_cache_snapshots(SnapshotType='automated')['ServerlessCacheSnapshots']
+        if len(saved) == 1 and saved[0]['Status'] == 'available':
+            break
+        assert time.monotonic() < deadline
+        time.sleep(.1)
+    assert saved[0]['ServerlessCacheConfiguration']['Engine'] == 'redis'
+    api.delete_serverless_cache(ServerlessCacheName='scheduled')
+    deadline = time.monotonic() + 20
+    while api.describe_serverless_cache_snapshots()['ServerlessCacheSnapshots']:
+        assert time.monotonic() < deadline
+        time.sleep(.1)
