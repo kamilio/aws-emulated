@@ -162,6 +162,46 @@ while true; do body=$(cat /data/value); printf 'HTTP/1.0 200 OK\r\nContent-Lengt
     until(down, 90)
 
 
+def test_native_resource_budgets_allow_tasks_to_exceed_declared_memory(native):
+    _, endpoint, _, root, _ = native
+    api = client(endpoint, 'ecs')
+    api.create_cluster(clusterName='app')
+    tasks = []
+    # tmpfs pages count toward a container's cgroup memory limit. Every workload
+    # must allocate more than either the task or container's declared budget.
+    script = 'dd if=/dev/zero of=/dev/shm/payload bs=1M count=32 && touch /dev/shm/ready && sleep 300'
+    for kind in ['task', 'container', 'override', 'shared']:
+        container = {'name': 'worker', 'image': 'docker.io/library/alpine:3.21',
+                     'entryPoint': ['sh', '-ec'], 'command': [script], 'stopTimeout': 2,
+                     'healthCheck': {'command': ['CMD-SHELL', 'test -f /dev/shm/ready'], 'interval': 5, 'timeout': 2, 'retries': 2}}
+        if kind != 'task':
+            container.update(memory=8, memoryReservation=4, cpu=128)
+        containers = [container]
+        if kind == 'shared':
+            containers.append({**container, 'name': 'second'})
+        definition = api.register_task_definition(family=kind, networkMode='bridge', cpu='256', memory='16',
+                                                  containerDefinitions=containers)['taskDefinition']
+        overrides = {'containerOverrides': [{'name': 'worker', 'memory': 12, 'memoryReservation': 6, 'cpu': 64}]} if kind == 'override' else {}
+        tasks.append(api.run_task(cluster='app', taskDefinition=definition['taskDefinitionArn'], overrides=overrides)['tasks'][0]['taskArn'])
+    def ready():
+        values = api.describe_tasks(cluster='app', tasks=tasks)['tasks']
+        assert all(task['lastStatus'] != 'STOPPED' for task in values), values
+        return values if all(task['lastStatus'] == 'RUNNING' and task['healthStatus'] == 'HEALTHY' for task in values) else None
+    values = until(ready, 900)
+    ssh = json.loads((root / 'runtime.json').read_text())['ssh']
+    command = ['ssh', '-i', str(root / 'key'), '-p', str(ssh), '-o', 'BatchMode=yes',
+               '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(root / 'known_hosts'), 'root@127.0.0.1']
+    for task in values:
+        assert task['cpu'] == '256' and task['memory'] == '16'
+        for container in task['containers']:
+            inspected = json.loads(subprocess.check_output([*command, 'podman inspect ' + container['runtimeId']], text=True, timeout=15))[0]
+            assert inspected['HostConfig']['Memory'] == 0
+            assert inspected['HostConfig'].get('NanoCpus', 0) == 0
+            assert inspected['HostConfig'].get('CpuQuota', 0) == 0
+        api.stop_task(cluster='app', task=task['taskArn'])
+    until(lambda: all(task['lastStatus'] == 'STOPPED' for task in api.describe_tasks(cluster='app', tasks=tasks)['tasks']))
+
+
 def test_owner_crash_during_bootstrap_recovers_pending_task(native):
     process, endpoint, _, root, start = native
     api = client(endpoint, 'ecs')

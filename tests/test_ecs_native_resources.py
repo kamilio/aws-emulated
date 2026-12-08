@@ -18,7 +18,7 @@ from test_elbv2_network import echo, target
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS_NATIVE') != '1' or os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native ECS, PostgreSQL and Valkey')
 
 PROBE = r'''
-import json,socket,ssl,struct,sys
+import json,os,socket,ssl,struct,sys
 from pathlib import Path
 values=json.load(sys.stdin)
 context=ssl.create_default_context()
@@ -48,10 +48,13 @@ for endpoint in values['blocked']:
         pass
     else:
         raise AssertionError('Resource from another VPC was reachable')
+postgres_ca=os.environ['PGSSLROOTCERT']
+postgres_context=ssl.create_default_context(cafile=None if postgres_ca=='system' else postgres_ca)
+assert postgres_context.check_hostname and postgres_context.verify_mode==ssl.CERT_REQUIRED
 for endpoint in values['databases']:
     with socket.create_connection((endpoint['Address'],endpoint['Port']),timeout=5) as raw:
         raw.sendall(struct.pack('!II',8,80877103)); assert raw.recv(1)==b'S'
-        with context.wrap_socket(raw,server_hostname=endpoint['Address']) as secure:
+        with postgres_context.wrap_socket(raw,server_hostname=endpoint['Address']) as secure:
             payload=struct.pack('!I',196608)+b'user\0developer\0database\0application\0\0'
             secure.sendall(struct.pack('!I',len(payload)+4)+payload)
             assert secure.recv(1)==b'R' # PostgreSQL authentication, through verified TLS.
@@ -121,7 +124,8 @@ def echo_backend():
         yield backend
 
 
-def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator, echo_backend):
+@pytest.mark.parametrize('postgres_ca', ['/app/postgres-ca.pem', 'system'])
+def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator, echo_backend, postgres_ca):
     process, endpoint, database = emulator('--ecs-native', '--dns-bind', '127.0.0.1:0', '--qemu', os.environ['AWS_MOCK_QEMU'],
         '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'], '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'])
     root=database.with_suffix(database.suffix+'.ecs')
@@ -202,7 +206,7 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator,
     client(endpoint,'sqs').send_message(QueueUrl=queue,MessageBody='local-only')
     assert client(endpoint,'sqs').receive_message(QueueUrl=queue)['Messages'][0]['Body']=='local-only'
     ecs.register_task_definition(family='resources',networkMode='awsvpc',requiresCompatibilities=['FARGATE'],cpu='256',memory='512',
-        containerDefinitions=[{'name':'app','image':'docker.io/library/python:3.13-alpine','readonlyRootFilesystem':True,'user':'1000:1000','environment':[{'name':'SSL_CERT_FILE','value':'/app/custom-ca.pem'}],'entryPoint':['sh','-ec'],'command':['exec sleep 900'],'stopTimeout':2}])
+        containerDefinitions=[{'name':'app','image':'docker.io/library/python:3.13-alpine','readonlyRootFilesystem':True,'user':'1000:1000','environment':[{'name':'SSL_CERT_FILE','value':'/app/custom-ca.pem'},{'name':'PGSSLROOTCERT','value':postgres_ca}],'entryPoint':['sh','-ec'],'command':['exec sleep 900'],'stopTimeout':2}])
     try:
         arn=ecs.run_task(cluster='app',taskDefinition='resources',launchType='FARGATE',networkConfiguration=configuration(subnets[0],group))['tasks'][0]['taskArn']
         def state(status):

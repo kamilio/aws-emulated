@@ -1337,7 +1337,9 @@ impl Tasks {
                     .filter(|_| single_container)
             });
         for (field, size) in [
-            ("Memory", memory),
+            // Native development tasks keep their declared budgets in ECS, but
+            // may use spare VM capacity without being killed by a hard limit.
+            ("Memory", memory.filter(|_| !self.docker.native())),
             (
                 "MemoryReservation",
                 container_override
@@ -1360,7 +1362,7 @@ impl Tasks {
         if let Some(cpu) = definition["cpu"]
             .as_str()
             .and_then(|v| v.parse::<u64>().ok())
-            .filter(|_| single_container)
+            .filter(|_| single_container && !self.docker.native())
         {
             config["HostConfig"]["NanoCpus"] = json!(
                 cpu.checked_mul(1_000_000_000)

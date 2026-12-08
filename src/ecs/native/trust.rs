@@ -4,11 +4,12 @@ use super::*;
 use tokio::io::AsyncWriteExt;
 
 pub(in crate::ecs) const BUNDLE: &str = "/etc/aws-emulated/ca.pem";
-pub(in crate::ecs) const VARIABLES: [&str; 4] = [
+pub(in crate::ecs) const VARIABLES: [&str; 5] = [
     "NODE_EXTRA_CA_CERTS",
     "AWS_CA_BUNDLE",
     "SSL_CERT_FILE",
     "REQUESTS_CA_BUNDLE",
+    "PGSSLROOTCERT",
 ];
 
 impl Native {
@@ -70,6 +71,7 @@ impl Native {
         {
             if let Some((key, path)) = env.split_once('=')
                 && VARIABLES.contains(&key)
+                && !(key == "PGSSLROOTCERT" && path == "system")
             {
                 paths.insert(path.to_owned());
             }
@@ -86,6 +88,7 @@ impl Native {
                     if env["name"]
                         .as_str()
                         .is_some_and(|key| VARIABLES.contains(&key))
+                        && !(env["name"] == "PGSSLROOTCERT" && env["value"] == "system")
                     {
                         paths.insert(required(env, "value")?.to_owned());
                     }
