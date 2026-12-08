@@ -144,7 +144,8 @@ def test_pending_stream_work_survives_primary_failover(streams):
         node = connection.get_node_from_key(key)
         assert connection.execute_command('WAIT', 1, 5000, target_nodes=node) == 1
         shard = next(group for group in streams['document']['NodeGroups']
-                     if any(member['ReadEndpoint']['Port'] == node.port for member in group['NodeGroupMembers']))
+                     if any(member['ReadEndpoint'] == dict(Address=node.host, Port=node.port)
+                            for member in group['NodeGroupMembers']))
         shard_id = shard['NodeGroupId']
         previous = next(member['CacheClusterId'] for member in shard['NodeGroupMembers'] if member['CurrentRole'] == 'primary')
     else:

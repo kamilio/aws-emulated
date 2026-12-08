@@ -9,7 +9,6 @@ pub(super) fn change(
 ) -> Result<Value, Error> {
     let id = required(input, "ReplicationGroupId")?.to_lowercase();
     let mut group = load(db, ctx, "replicationgroup", &id)?;
-    if group["ClusterEnabled"] == true { return Err(Error::unsupported("Cluster-mode replica-count updates")); }
     if group["Status"] != "available" {
         return Err(Error::new(
             "InvalidReplicationGroupState",
@@ -31,41 +30,82 @@ pub(super) fn change(
         }
     }
     let configs = members(input, "ReplicaConfiguration")?;
-    if configs.len() > 1 || (!configs.is_empty() && input.get("NewReplicaCount").is_some()) {
-        return Err(invalid(
-            "Supply one replica count or the configuration for node group 0001",
-        ));
+    if !configs.is_empty() && input.get("NewReplicaCount").is_some() {
+        return Err(invalid("Supply NewReplicaCount or ReplicaConfiguration"));
     }
-    let mut zones = vec![];
-    let count = if let Some(config) = configs.into_values().next() {
-        if required(&config, "NodeGroupId")? != "0001" {
-            return Err(Error::new(
-                "NodeGroupNotFoundFault",
-                "Node group 0001 is required",
-            ));
-        }
-        for key in config.as_object().expect("configuration").keys() {
-            if !matches!(key.as_str(), "NodeGroupId" | "NewReplicaCount")
-                && !key.starts_with("PreferredAvailabilityZones.PreferredAvailabilityZone.")
-            {
-                return Err(Error::unsupported(&format!("Replica configuration {key}")));
-            }
-        }
-        zones = members(&config, "PreferredAvailabilityZones")?
-            .into_values()
-            .map(|v| required(&v, "Value").map(str::to_owned))
-            .collect::<Result<_, _>>()?;
-        Some(required(&config, "NewReplicaCount")?.to_owned())
-    } else {
-        text(input, "NewReplicaCount").map(str::to_owned)
-    };
-    let mut names = cluster_names(&group)?;
-    let primary = required(&group["Local"], "Primary")?.to_owned();
-    let current = names.len() - 1;
-    let mut removed = members(input, "ReplicasToRemove")?
+    let removed = members(input, "ReplicasToRemove")?
         .into_values()
         .map(|v| required(&v, "Value").map(str::to_owned))
         .collect::<Result<Vec<_>, _>>()?;
+    let names = cluster_names(&group)?;
+    if removed.iter().collect::<BTreeSet<_>>().len() != removed.len()
+        || removed.iter().any(|name| !names.contains(name))
+    {
+        return Err(invalid("Only distinct replica members of this group can be removed"));
+    }
+    let mut requested = BTreeMap::new();
+    for config in configs.into_values() {
+        let shard = required(&config, "NodeGroupId")?.to_owned();
+        if requested.insert(shard, config).is_some() {
+            return Err(invalid("Duplicate replica configuration for node group"));
+        }
+    }
+    let shards = group["NodeGroups"].as_array().expect("shards").clone();
+    if requested.keys().any(|id| !shards.iter().any(|shard| shard["NodeGroupId"] == *id)) {
+        return Err(Error::new("NodeGroupNotFoundFault", "Node group does not belong to this replication group"));
+    }
+    for (index, shard) in shards.iter().enumerate() {
+        let id = required(shard, "NodeGroupId")?;
+        let removals = removed.iter().filter(|name| shard["NodeGroupMembers"].as_array().expect("members")
+            .iter().any(|member| member["CacheClusterId"] == **name)).cloned().collect::<Vec<_>>();
+        if !requested.is_empty() && !requested.contains_key(id) {
+            if !removals.is_empty() {
+                return Err(invalid("ReplicasToRemove must belong to configured node groups"));
+            }
+            continue;
+        }
+        if requested.is_empty() && input.get("NewReplicaCount").is_none() && removals.is_empty() && !removed.is_empty() {
+            continue;
+        }
+        let config = requested.get(id).cloned().unwrap_or_else(|| json!({"NewReplicaCount":input["NewReplicaCount"]}));
+        change_shard(db, ctx, &mut group, index, increase, &config, removals)?;
+    }
+    group["Status"] = json!("modifying");
+    save(db, ctx, "replicationgroup", &id, &group)?;
+    Ok(group)
+}
+
+fn change_shard(
+    db: &Connection,
+    ctx: &Context,
+    group: &mut Value,
+    index: usize,
+    increase: bool,
+    config: &Value,
+    mut removed: Vec<String>,
+) -> Result<(), Error> {
+    let id = required(group, "ReplicationGroupId")?.to_owned();
+    let shard = required(&group["NodeGroups"][index], "NodeGroupId")?.to_owned();
+    for key in config.as_object().expect("configuration").keys() {
+        if !matches!(key.as_str(), "NodeGroupId" | "NewReplicaCount")
+            && !key.starts_with("PreferredAvailabilityZones.PreferredAvailabilityZone.")
+        {
+            return Err(Error::unsupported(&format!("Replica configuration {key}")));
+        }
+    }
+    let mut zones = members(config, "PreferredAvailabilityZones")?
+        .into_values()
+        .map(|v| required(&v, "Value").map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    let count = text(config, "NewReplicaCount");
+    let names = group["NodeGroups"][index]["NodeGroupMembers"].as_array().expect("members")
+        .iter().map(|member| required(member, "CacheClusterId").map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
+    let primary = if group["ClusterEnabled"] == true {
+        required(&group["Local"]["Shards"][&shard], "Primary")?
+    } else {
+        required(&group["Local"], "Primary")?
+    }.to_owned();
+    let current = names.len() - 1;
     if removed.iter().collect::<BTreeSet<_>>().len() != removed.len()
         || removed
             .iter()
@@ -126,12 +166,12 @@ pub(super) fn change(
                 "Availability zone must belong to this cache's region and subnet group",
             ));
         }
-        let mut number = names
+        let mut number = cluster_names(group)?
             .iter()
             .filter_map(|name| name.rsplit_once('-')?.1.parse::<u32>().ok())
             .max()
             .unwrap_or(0);
-        let mut used = group["NodeGroups"][0]["NodeGroupMembers"]
+        let mut used = group["NodeGroups"][index]["NodeGroupMembers"]
             .as_array()
             .expect("members")
             .iter()
@@ -148,13 +188,13 @@ pub(super) fn change(
                 zones.remove(index);
             }
         }
-        for index in 0..target - current {
+        for addition in 0..target - current {
             number = number
                 .checked_add(1)
                 .ok_or_else(|| invalid("Cache member number overflow"))?;
             let name = format!("{id}-{number:03}");
             absent(db, ctx, "cluster", &name)?;
-            let zone = zones.get(index).cloned().unwrap_or_else(|| {
+            let zone = zones.get(addition).cloned().unwrap_or_else(|| {
                 choices
                     .iter()
                     .min_by_key(|choice| used.iter().filter(|z| z == choice).count())
@@ -171,6 +211,7 @@ pub(super) fn change(
             doc["Tags"] = group["Tags"].clone();
             doc["Local"]["Id"] = json!(uuid::Uuid::new_v4().to_string());
             doc["Local"]["Initialized"] = json!(false);
+            doc["Local"].as_object_mut().expect("local state").remove("ClusterNodeId");
             doc["CacheNodes"][0]["CacheNodeStatus"] = json!("creating");
             doc["CacheNodes"][0]["CacheNodeCreateTime"] = doc["CacheClusterCreateTime"].clone();
             doc["CacheNodes"][0]["CustomerAvailabilityZone"] = json!(zone);
@@ -178,6 +219,11 @@ pub(super) fn change(
                 .as_u64()
                 .expect("port") as u16;
             doc["CacheNodes"][0]["Endpoint"]["Address"] = json!(allocate_address(port)?);
+            if group["ClusterEnabled"] == true {
+                let address = super::endpoints::address(&doc["CacheNodes"][0]["Endpoint"])?;
+                let bus = std::net::TcpListener::bind((address.ip(), 0)).map_err(runtime_error)?;
+                doc["Local"]["ClusterBusPort"] = json!(bus.local_addr().map_err(runtime_error)?.port());
+            }
             if doc["Local"].get("Transport").is_some() {
                 doc["Local"]
                     .as_object_mut()
@@ -186,14 +232,13 @@ pub(super) fn change(
                 super::transport::prepare(&mut doc)?;
             }
             save(db, ctx, "cluster", &name, &doc)?;
-            group["NodeGroups"][0]["NodeGroupMembers"].as_array_mut().expect("members").push(json!({
+            group["NodeGroups"][index]["NodeGroupMembers"].as_array_mut().expect("members").push(json!({
                 "CacheClusterId":name,"CacheNodeId":"0001","ReadEndpoint":doc["CacheNodes"][0]["Endpoint"],
                 "PreferredAvailabilityZone":zone,"CurrentRole":"replica"
             }));
-            names.push(name);
         }
     } else {
-        let members = group["NodeGroups"][0]["NodeGroupMembers"]
+        let members = group["NodeGroups"][index]["NodeGroupMembers"]
             .as_array()
             .expect("members");
         let keeps_multi = |removed: &[String]| {
@@ -242,16 +287,18 @@ pub(super) fn change(
             doc["CacheClusterStatus"] = json!("deleting");
             save(db, ctx, "cluster", name, &doc)?;
         }
-        names.retain(|name| !removed.contains(name));
-        group["NodeGroups"][0]["NodeGroupMembers"]
+        group["NodeGroups"][index]["NodeGroupMembers"]
             .as_array_mut()
             .expect("members")
             .retain(|m| !removed.iter().any(|name| m["CacheClusterId"] == *name));
-        group["Local"]["RemovingClusters"] = json!(removed);
+        if !group["Local"]["RemovingClusters"].is_array() {
+            group["Local"]["RemovingClusters"] = json!([]);
+        }
+        group["Local"]["RemovingClusters"].as_array_mut().expect("removed members").extend(removed.into_iter().map(Value::String));
     }
-    group["MemberClusters"] = json!(names);
-    group["Status"] = json!("modifying");
-    group["NodeGroups"][0]["Status"] = json!("modifying");
-    save(db, ctx, "replicationgroup", &id, &group)?;
-    Ok(group)
+    group["MemberClusters"] = json!(group["NodeGroups"].as_array().expect("shards").iter()
+        .flat_map(|shard| shard["NodeGroupMembers"].as_array().expect("members"))
+        .map(|member| member["CacheClusterId"].clone()).collect::<Vec<_>>());
+    group["NodeGroups"][index]["Status"] = json!("modifying");
+    Ok(())
 }

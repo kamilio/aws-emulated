@@ -41,7 +41,7 @@ async fn info(caches: &Caches, doc: &Value) -> Result<BTreeMap<String, String>, 
         })
         .collect())
 }
-async fn persisted(caches: &Caches, doc: &Value) -> Result<bool, Error> {
+pub(super) async fn persisted(caches: &Caches, doc: &Value) -> Result<bool, Error> {
     let bytes = command(caches, doc, &["INFO".into(), "persistence".into()]).await?;
     let text = String::from_utf8_lossy(&bytes);
     let values: BTreeMap<_, _> = text
@@ -54,7 +54,7 @@ async fn persisted(caches: &Caches, doc: &Value) -> Result<bool, Error> {
         && values.get("aof_last_write_status") == Some(&"ok")
         && values.get("aof_last_bgrewrite_status") == Some(&"ok"))
 }
-fn synced(info: &BTreeMap<String, String>) -> bool {
+pub(super) fn synced(info: &BTreeMap<String, String>) -> bool {
     info.get("role").is_some_and(|v| v == "slave")
         && info.get("master_link_status").is_some_and(|v| v == "up")
         && info

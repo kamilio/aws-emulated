@@ -267,6 +267,37 @@ pub(super) async fn reconcile(
         }
         nodes.push(doc);
     }
+    // Stop every removed replica before forgetting it, so its gossip cannot
+    // reintroduce a node that another member has already forgotten. Keep its
+    // metadata until all survivors have persisted the updated native topology.
+    let mut removed = vec![];
+    for name in group["Local"]["RemovingClusters"].as_array().into_iter().flatten() {
+        let doc = match load(&*store.lock()?, &ctx, "cluster", name.as_str().expect("member name")) {
+            Ok(doc) => doc,
+            Err(error) if error.status == StatusCode::NOT_FOUND => continue,
+            Err(error) => return Err(error),
+        };
+        let id = required(&doc["Local"], "Id")?;
+        caches.transports.lock().await.remove(id);
+        if let Some(mut child) = live.remove(id) {
+            stop_child(&mut child).await;
+        }
+        wait_previous(&caches.directory(&doc)?).await?;
+        removed.push(doc);
+    }
+    for doc in removed {
+        if let Some(id) = text(&doc["Local"], "ClusterNodeId") {
+            for node in &nodes {
+                let topology = String::from_utf8(command(caches, node, &["CLUSTER".into(), "NODES".into()]).await?)
+                    .map_err(runtime_error)?;
+                if topology.lines().any(|line| line.split_whitespace().next() == Some(id)) {
+                    command(caches, node, &["CLUSTER".into(), "FORGET".into(), id.into()]).await?;
+                }
+            }
+        }
+        caches.delete_cluster(store, live, &doc).await?;
+    }
+    group["Local"].as_object_mut().expect("local state").remove("RemovingClusters");
     // Native gossip exchanges topology; no Rust proxy handles keys or Pub/Sub.
     let seed = &nodes[0];
     let known =
@@ -351,11 +382,14 @@ pub(super) async fn reconcile(
                 )
                 .await?;
             }
-            let info = String::from_utf8(
-                command(caches, replica, &["INFO".into(), "replication".into()]).await?,
-            )
-            .map_err(runtime_error)?;
-            if info.lines().any(|l| l == "master_link_status:up") {
+            let info = replication_info(caches, replica).await?;
+            let status = String::from_utf8(
+                command(caches, replica, &["CLUSTER".into(), "INFO".into()]).await?,
+            ).map_err(runtime_error)?;
+            if super::replication::synced(&info)
+                && super::replication::persisted(caches, replica).await?
+                && status.lines().any(|line| line == "cluster_state:ok")
+            {
                 readers.push(super::endpoints::address(
                     &replica["CacheNodes"][0]["Endpoint"],
                 )?);
