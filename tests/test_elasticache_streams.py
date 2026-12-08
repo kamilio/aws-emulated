@@ -204,3 +204,33 @@ def test_atomic_enqueue_deduplication_and_pubsub_notification(streams):
     assert connection.xpending(key, 'workers')['pending'] == 0
     assert connection.xrange('{jobs}:completed') == [(completed, {b'source': first})]
     assert connection.xinfo_groups(key)[0]['lag'] == 0
+
+
+def test_reference_aware_stream_deletion_across_consumer_groups(streams):
+    connection = streams['connect']()
+    if 'xackdel' not in connection.command():
+        pytest.skip('Requires Valkey 9.2 stream reference policies')
+    key = '{jobs}:references'
+    ids = [connection.xadd(key, {'event': str(i)}) for i in range(3)]
+    for group in ['billing', 'analytics']:
+        connection.xgroup_create(key, group, id='0')
+        connection.xreadgroup(group, 'worker', {key: '>'})
+    # ACKED keeps the stream entry until every group has acknowledged it.
+    assert connection.execute_command('XACKDEL', key, 'billing', 'ACKED', 'IDS', 1, ids[0]) == [2]
+    assert connection.xlen(key) == 3
+    assert connection.xpending(key, 'billing')['pending'] == 2
+    assert connection.execute_command('XACKDEL', key, 'analytics', 'ACKED', 'IDS', 1, ids[0]) == [1]
+    assert connection.xlen(key) == 2
+    # DELREF removes both the entry and its pending references in every group.
+    assert connection.execute_command('XDELEX', key, 'DELREF', 'IDS', 1, ids[1]) == [1]
+    for group in ['billing', 'analytics']:
+        assert connection.xpending(key, group)['pending'] == 1
+    # KEEPREF retains pending references; normal abandoned-work recovery must
+    # clean these tombstones without delivering an already deleted payload.
+    assert connection.execute_command('XDELEX', key, 'KEEPREF', 'IDS', 1, ids[2]) == [1]
+    for group in ['billing', 'analytics']:
+        assert connection.xpending(key, group)['pending'] == 1
+        reclaimed = connection.xautoclaim(key, group, 'replacement', min_idle_time=0)
+        assert reclaimed[1] == [] and reclaimed[2] == [ids[2]]
+        assert connection.xpending(key, group)['pending'] == 0
+    assert connection.xlen(key) == 0
