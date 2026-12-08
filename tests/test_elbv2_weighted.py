@@ -93,7 +93,8 @@ def test_weight_validation_idempotency_and_transaction_rollback(weighted):
     with sqlite3.connect(w['database']) as db: db.execute('DROP TRIGGER fail_rule_update')
     network_lb = api.create_load_balancer(Name='network-weighted', Subnets=w['subnets'], Type='network')['LoadBalancers'][0]
     tcp = api.create_target_group(Name='tcp-weighted', Protocol='TCP', Port=8080, VpcId=w['vpc'], TargetType='ip')['TargetGroups'][0]['TargetGroupArn']
-    error('NotImplemented', api.create_listener, LoadBalancerArn=network_lb['LoadBalancerArn'], Port=free_port(), Protocol='TCP', DefaultActions=action([tcp], [0]))
+    zero = api.create_listener(LoadBalancerArn=network_lb['LoadBalancerArn'], Port=free_port(), Protocol='TCP', DefaultActions=action([tcp], [0]))['Listeners'][0]
+    assert zero['DefaultActions'][0]['ForwardConfig']['TargetGroups'][0]['Weight'] == 0
     error('ValidationError', api.modify_listener, ListenerArn=lid, DefaultActions=action([groups[0], tcp], [1, 0]))
 
 

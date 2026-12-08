@@ -51,12 +51,16 @@ async fn forward<I: AsyncRead + AsyncWrite + Unpin>(
     let (group, target, idle) = {
         let db = app.store.lock()?;
         let (listener, settings) = load(&db, ctx, "listener", listener)?;
-        let (group, private) = load(
+        // Select once per connection. Later weight changes affect new clients;
+        // active TCP/TLS streams keep their backend and ordinary drain policy.
+        let (selected, _) = super::forwarding::select(
             &db,
             ctx,
-            "targetgroup",
-            required(&listener["DefaultActions"][0], "TargetGroupArn")?,
+            required(&listener, "LoadBalancerArn")?,
+            &listener["DefaultActions"][0],
+            &axum::http::HeaderMap::new(),
         )?;
+        let (group, private) = load(&db, ctx, "targetgroup", &selected)?;
         let targets = list(&private, "targets")
             .into_iter()
             .filter(|t| t.get("removeAt").is_none())

@@ -474,12 +474,7 @@ fn actions(
                 {
                     return Err(invalid("Forward target group ARNs differ"));
                 }
-                if lb["Type"] == "network" && (groups.len() != 1 || groups[0]["Weight"] != 1) {
-                    return Err(Error::unsupported(
-                        "Weighted network load balancer forwarding",
-                    ));
-                }
-                if lb["Type"] == "network" {
+                if lb["Type"] == "network" && groups.len() == 1 {
                     action["TargetGroupArn"] = groups[0]["TargetGroupArn"].clone();
                 }
                 action["ForwardConfig"]["TargetGroups"] = json!(groups);
@@ -1092,14 +1087,20 @@ pub(super) fn handle(
                     listener["DefaultActions"] = actions(&tx, ctx, &lb, input, "DefaultActions")?;
                 }
                 if lb["Type"] == "network" {
-                    let (target, _) = load(
-                        &tx,
-                        ctx,
-                        "targetgroup",
-                        required(&listener["DefaultActions"][0], "TargetGroupArn")?,
-                    )?;
-                    if listener["Protocol"] == "TCP" && target["Protocol"] != "TCP" {
-                        return Err(invalid("TCP listeners require TCP target groups"));
+                    let mut protocols = BTreeSet::new();
+                    for (arn, _) in
+                        aws_mock::elbv2_catalog::forward_groups(&listener["DefaultActions"][0])
+                    {
+                        let (target, _) = load(&tx, ctx, "targetgroup", arn)?;
+                        protocols.insert(required(&target, "Protocol")?.to_owned());
+                        if listener["Protocol"] == "TCP" && target["Protocol"] != "TCP" {
+                            return Err(invalid("TCP listeners require TCP target groups"));
+                        }
+                    }
+                    if protocols.len() > 1 {
+                        return Err(invalid(
+                            "Network listener target groups must use the same protocol",
+                        ));
                     }
                 }
                 if creating {
