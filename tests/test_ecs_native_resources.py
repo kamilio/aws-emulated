@@ -89,6 +89,7 @@ with context.wrap_socket(socket.create_connection(tuple(values['api']),timeout=5
     assert b'200 OK' in stream.makefile('rb').read()
 assert socket.gethostbyname('app.private.amazonaws.com')=='192.0.2.45'
 assert socket.gethostbyname('sts.us-east-1.amazonaws.com')=='169.254.170.3'
+assert socket.gethostbyname('secretsmanager.us-east-1.amazonaws.com')=='169.254.170.3'
 assert socket.gethostbyname('sts.cn-north-1.amazonaws.com.cn')=='169.254.170.3'
 try:
     with socket.create_connection(('169.254.170.3',443),timeout=5) as raw:
@@ -126,7 +127,7 @@ def echo_backend():
 
 @pytest.mark.parametrize('postgres_ca', ['/app/postgres-ca.pem', 'system'])
 def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator, echo_backend, postgres_ca):
-    process, endpoint, database = emulator('--ecs-native', '--dns-bind', '127.0.0.1:0', '--qemu', os.environ['AWS_MOCK_QEMU'],
+    process, endpoint, database = emulator('--ecs-native', '--qemu', os.environ['AWS_MOCK_QEMU'],
         '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'], '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'])
     root=database.with_suffix(database.suffix+'.ecs')
     ecs,ec2,rds,cache,elb=(client(endpoint,name) for name in ['ecs','ec2','rds','elasticache','elbv2'])

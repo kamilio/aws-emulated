@@ -64,12 +64,13 @@ impl Tasks {
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
         })
     }
-    /// Run containers in a persistent Podman/QEMU VM without a host container daemon.
+    /// Run containers in a persistent Podman/QEMU VM with local AWS DNS for awsvpc tasks.
     pub fn native(mut self, database: &Path, qemu: PathBuf, image_tool: PathBuf, image: PathBuf) -> Result<Self, Error> {
         let recorded: bool = self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE json_extract(internal,'$.native')=1)", [], |r| r.get(0))?;
         let native = native::Native::new(database, qemu, image_tool, image, recorded)?;
         self.docker = native.engine();
         self.native = Some(native);
+        self.dns_bind.get_or_insert(std::net::Ipv4Addr::LOCALHOST.into());
         self.check_engine(&*self.store.lock()?)?;
         Ok(self)
     }
@@ -725,6 +726,7 @@ impl Tasks {
             ));
         }
         if internal["network"]["dns"] == true
+            && self.native.is_none()
             && !cfg!(any(feature = "route53", feature = "discovery"))
             && task["desiredStatus"] == "RUNNING"
         {

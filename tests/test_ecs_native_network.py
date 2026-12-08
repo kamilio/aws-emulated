@@ -51,6 +51,9 @@ def test_native_networks_roles_sdk_traffic_recovery_and_release(native, services
     task_role = role(iam)
     vpc, subnet, group = network(ec2)
     queue = sqs.create_queue(QueueName='native-roles')['QueueUrl']
+    iam.put_role_policy(RoleName='task-app', PolicyName='queue-test', PolicyDocument=json.dumps({
+        'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':['sqs:GetQueueUrl','sqs:SendMessage'],
+        'Resource':'arn:aws:sqs:us-east-1:000000000000:native-roles'}]}))
     tasks = []
     http = requests.Session(); http.trust_env = False
     def state(arn, expected='RUNNING'):
@@ -78,6 +81,7 @@ def test_native_networks_roles_sdk_traffic_recovery_and_release(native, services
         task = until(lambda: state(arn), 900)
         cid = task['containers'][0]['runtimeId']
         if mode == 'awsvpc':
+            assert podman(root, 'exec', cid, 'python3', '-c', "import socket; print(socket.gethostbyname('secretsmanager.us-east-1.amazonaws.com'))").strip() == '169.254.170.3'
             eni = ec2.describe_network_interfaces()['NetworkInterfaces'][0]
             assert task['containers'][0]['networkInterfaces'][0]['privateIpv4Address'] == eni['PrivateIpAddress']
             url = f"http://{eni['Association']['PublicIp']}:{port}"

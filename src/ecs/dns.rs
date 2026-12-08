@@ -91,17 +91,26 @@ pub(super) async fn prepare(tasks: &Tasks, internal: &Value) -> Result<(), Error
                 },
             );
         #[cfg(not(any(feature = "discovery", feature = "route53")))]
-        let fetched: Result<Vec<String>, Error> = Err(Error::unsupported(
-            "ECS task DNS requires local or discovered Route 53",
-        ));
+        let fetched: Result<Vec<String>, Error> = if tasks.native.is_some() {
+            Ok(vec![])
+        } else {
+            Err(Error::unsupported("ECS task DNS requires local or discovered Route 53"))
+        };
         let mut names = match fetched {
             Ok(names) => names,
             Err(error) => {
                 // Keep private names directed at the scoped resolver during an
                 // outage, including after its listening port changes on restart.
                 let saved = state.as_ref().and_then(|v| v["Config"]["Cmd"].as_array());
-                let Some(saved) = saved else {
-                    return Err(error);
+                // Native tasks still need the local AWS catch-all when no
+                // Route 53 service is installed. Preserve saved private forwards
+                // during an outage; configured endpoints never fall back upstream.
+                let empty = vec![];
+                let saved = match saved {
+                    Some(saved) => saved,
+                    None if tasks.native.is_some()
+                        && matches!(error.code.as_str(), "ServiceDisabled" | "NotImplemented") => &empty,
+                    None => return Err(error),
                 };
                 let names = saved
                     .iter()
