@@ -40,14 +40,15 @@ pub(super) fn prepare(
     {
         return Ok(false);
     }
-    if !matches!(text(source, status), Some("available" | "stopped")) {
+    if !matches!(text(source, status), Some("available" | "stopped" | "failed"))
+        || source[status] == "failed" && catalog::window(source)?.get("LatestTime").is_none() {
         return Err(Error::new(
             if cluster {
                 "InvalidDBClusterStateFault"
             } else {
                 "InvalidDBInstanceState"
             },
-            "Retaining a backup requires an available or stopped database",
+            "Retaining a backup requires an available or stopped database, or durable history for a failed database",
         ));
     }
     let mut backup = catalog::document(ctx, source)?;
@@ -75,7 +76,7 @@ pub(super) fn prepare(
         Err(error) if error.status == StatusCode::NOT_FOUND => {}
         Err(error) => return Err(error),
     }
-    source["Local"]["AutomatedBackup"] = json!({"Id":backup["Local"]["Id"],"Name":name});
+    source["Local"]["AutomatedBackup"] = json!({"Id":backup["Local"]["Id"],"Name":name,"SourceStatus":source[status]});
     save(db, ctx, kind, &name, &backup)?;
     Ok(true)
 }
@@ -115,6 +116,15 @@ pub(super) async fn finish(
         .await?;
         return Ok(());
     }
+    if pending["SourceStatus"] == "failed" {
+        let window = catalog::window(source)?;
+        let latest = catalog::time(&window["LatestTime"])?;
+        history::materialize(runtime, source, &mut backup, latest).await?;
+        history::retain(runtime, source, &mut backup).await?;
+        backup["RestoreWindow"] = window;
+        backup["Status"] = json!("retained");
+        return save(&*store.lock()?, ctx, kind, name, &backup);
+    }
     if source["Local"]["FinalSnapshot"]["Ready"] == true {
         let id = &source["Local"]["FinalSnapshot"]["Id"];
         snapshots::copy_archive(
@@ -134,7 +144,9 @@ pub(super) async fn finish(
         snapshots::capture_native(runtime, source, &backup).await?;
     }
     runtime.start(live, source).await?;
+    history::resume(source);
     history::maintain(runtime, store, ctx, source).await?;
+    history::checkpoint(runtime, store, ctx, source).await?;
     let window = catalog::window(source)?;
     history::retain(runtime, source, &mut backup).await?;
     backup["RestoreWindow"] = window;
@@ -373,12 +385,9 @@ pub(super) async fn restore_source(
     if text(input, "Engine").is_some_and(|engine| source["Engine"] != engine) {
         return Err(invalid("Engine must match the source database"));
     }
+    let available = source[if cluster { "Status" } else { "DBInstanceStatus" }] == "available";
     if !retained
-        && (source[if cluster {
-            "Status"
-        } else {
-            "DBInstanceStatus"
-        }] != "available"
+        && (!matches!(text(&source, if cluster { "Status" } else { "DBInstanceStatus" }), Some("available" | "stopped" | "failed"))
             || source["BackupRetentionPeriod"].as_u64().unwrap_or(0) == 0
             || !cluster && source.get("DBClusterIdentifier").is_some())
     {
@@ -388,15 +397,21 @@ pub(super) async fn restore_source(
             } else {
                 "InvalidDBInstanceState"
             },
-            "Source must be available with backups enabled",
+            "Source must have automated backups and be available, stopped, or failed",
         ));
     }
-    if !retained { history::maintain(runtime, store, ctx, &mut source).await?; }
+    if !retained && available {
+        history::maintain(runtime, store, ctx, &mut source).await?;
+        history::checkpoint(runtime, store, ctx, &mut source).await?;
+    }
     let window = if retained {
         source["RestoreWindow"].clone()
     } else {
         catalog::window(&source)?
     };
+    if window.get("LatestTime").is_none() {
+        return Err(Error::new(if cluster { "InvalidDBClusterStateFault" } else { "InvalidDBInstanceState" }, "No durable automated backup is currently available"));
+    }
     let latest = clusters::boolean(input, "UseLatestRestorableTime", false)?;
     let time_key = if cluster {
         "RestoreToTime"
@@ -409,7 +424,7 @@ pub(super) async fn restore_source(
             "Specify a restore time or UseLatestRestorableTime=true",
         ));
     }
-    let restore_time = if latest && retained && source["Local"]["History"].as_array().is_some_and(|v| !v.is_empty()) {
+    let restore_time = if latest && source["Local"]["History"].as_array().is_some_and(|v| !v.is_empty()) {
         Some(catalog::time(&window["LatestTime"])?)
     } else { input.get(time_key).map(catalog::time).transpose()? };
     if let Some(time) = restore_time {
@@ -429,7 +444,6 @@ pub(super) async fn restore_source(
         let kind = if cluster { "cluster-restore" } else { "db-restore" };
         save(&*store.lock()?, ctx, kind, &name, &backup)?;
         if let Some(time) = restore_time {
-            if !retained { history::flush(runtime, &source).await?; }
             history::materialize(runtime, &source, &mut backup, time).await?;
         } else {
             snapshots::capture_native(runtime, &source, &backup).await?;

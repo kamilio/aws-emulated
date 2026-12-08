@@ -2,6 +2,7 @@
 import json
 import os
 import signal
+from datetime import datetime, timezone
 
 import pytest
 
@@ -19,11 +20,13 @@ from test_rds_failover import writer
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL and Valkey')
 
 
-def test_transactional_outbox_worker_crash_and_database_restore(streams, services, postgres):
+@pytest.mark.parametrize('recovery',['snapshot','history'])
+def test_transactional_outbox_worker_crash_and_database_restore(streams, services, postgres, recovery):
     _, endpoint, state = services('rds', '--postgres-bin', str(postgres))
     rds = client(endpoint)
     database = cluster(rds, EnableHttpEndpoint=True,
                        ServerlessV2ScalingConfiguration=dict(MinCapacity=.5, MaxCapacity=4))
+    if recovery=='history': rds.modify_db_cluster(DBClusterIdentifier='application',BackupRetentionPeriod=1,ApplyImmediately=True)
     member(rds, DBInstanceClass='db.serverless')
     _, endpoint, _ = services('secretsmanager')
     secrets = client(endpoint, 'secretsmanager')
@@ -45,7 +48,8 @@ def test_transactional_outbox_worker_crash_and_database_restore(streams, service
     assert sql(postgres, reader, state, 'SELECT count(*) FROM jobs') == '0'
     data.commit_transaction(resourceArn=request['resourceArn'], secretArn=secret, transactionId=transaction)
     until(lambda: sql(postgres, reader, state, 'SELECT count(*) FROM jobs') == '1')
-    snapshot(rds)
+    restore_time=datetime.now(timezone.utc)
+    if recovery=='snapshot': snapshot(rds)
 
     key = '{jobs}:agent-turns'
     enqueue = """
@@ -101,7 +105,14 @@ def test_transactional_outbox_worker_crash_and_database_restore(streams, service
     # The database backup predates completion, but the queue has already
     # acknowledged and trimmed that work. Restoring SQL does not rewind Valkey.
     assert connection.xdel(key, message) == 1
-    restored = restore(rds, ServerlessV2ScalingConfiguration=dict(MinCapacity=.5, MaxCapacity=4))
+    if recovery=='history':
+        from test_rds_history import restore as historical
+        rds.stop_db_cluster(DBClusterIdentifier='application')
+        restored=historical(rds,'restored','cluster',restore_time,SourceDBClusterIdentifier='application',
+                            ServerlessV2ScalingConfiguration=dict(MinCapacity=.5,MaxCapacity=4))
+        assert rds.describe_db_clusters(DBClusterIdentifier='application')['DBClusters'][0]['Status']=='stopped'
+    else:
+        restored = restore(rds, ServerlessV2ScalingConfiguration=dict(MinCapacity=.5, MaxCapacity=4))
     rds.enable_http_endpoint(ResourceArn=restored['DBClusterArn'])
     member(rds, 'restored-writer', cluster='restored', DBInstanceClass='db.serverless')
     restored_reader = member(rds, 'restored-reader', cluster='restored', DBInstanceClass='db.serverless')
@@ -122,10 +133,11 @@ def test_transactional_outbox_worker_crash_and_database_restore(streams, service
     apply_effect_once()
     assert connection.xack(recovered_key, 'agents', recovered) == 1
     until(lambda: sql(postgres, restored_reader, state, 'SELECT completions FROM jobs') == '1')
+    if recovery=='history': rds.start_db_cluster(DBClusterIdentifier='application')
     assert sql(postgres, reader, state, 'SELECT completions FROM jobs') == '1'
     for name in ['reader', 'writer', 'restored-reader', 'restored-writer']:
         rds.delete_db_instance(DBInstanceIdentifier=name)
     for name in ['application', 'restored']:
         rds.delete_db_cluster(DBClusterIdentifier=name, SkipFinalSnapshot=True)
-    rds.delete_db_cluster_snapshot(DBClusterSnapshotIdentifier='backup')
+    if recovery=='snapshot': rds.delete_db_cluster_snapshot(DBClusterSnapshotIdentifier='backup')
     secrets.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True)

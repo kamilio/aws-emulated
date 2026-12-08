@@ -485,6 +485,7 @@ pub(super) async fn finish(
             return Err(error);
         }
     }
+    history::resume(doc);
     parameters::applied(doc);
     doc["Local"]["Initialized"] = json!(true);
     doc["Local"].as_object_mut().unwrap().remove("RestoreSnapshotId");
@@ -1010,10 +1011,14 @@ pub(super) async fn dispatch(
             } else {
                 persist(store, ctx, &doc)?;
             }
-            if input.get("BackupRetentionPeriod").is_some() && doc["Status"] == "available" {
-                runtime.reload(&doc).await?;
-                readers::reload(runtime, &doc).await?;
-                history::maintain(runtime, store, ctx, &mut doc).await?;
+            if input.get("BackupRetentionPeriod").is_some() {
+                if doc["Status"] == "available" {
+                    runtime.reload(&doc).await?;
+                    readers::reload(runtime, &doc).await?;
+                    history::maintain(runtime, store, ctx, &mut doc).await?;
+                } else if doc["BackupRetentionPeriod"] == 0 {
+                    history::maintain(runtime, store, ctx, &mut doc).await?;
+                }
             }
             return Ok(json!({"DBCluster":public(doc)}));
         }
@@ -1071,6 +1076,11 @@ pub(super) async fn dispatch(
             }
             if matches!(action, "StartDBCluster" | "RebootDBCluster") {
                 parameters::reboot(&mut doc)?;
+            }
+            if action == "StopDBCluster" {
+                history::maintain(runtime, store, ctx, &mut doc).await?;
+                history::checkpoint(runtime, store, ctx, &mut doc).await?;
+                history::pause(&mut doc);
             }
             doc["Status"] = json!(match action {
                 "StopDBCluster" => "stopping",

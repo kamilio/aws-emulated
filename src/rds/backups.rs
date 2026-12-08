@@ -18,12 +18,53 @@ pub(super) fn time(value: &Value) -> Result<chrono::DateTime<chrono::Utc>, Error
         .map_err(|_| invalid("Invalid restore timestamp"))
 }
 
+// RDS excludes stopped intervals from the automated-backup retention period.
+pub(super) fn cutoff(
+    source: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>, Error> {
+    let mut cursor = now;
+    let mut remaining =
+        chrono::Duration::days(source["BackupRetentionPeriod"].as_i64().unwrap_or(1));
+    for pause in source["Local"]["HistoryPauses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+    {
+        let start = time(&pause["Start"])?;
+        let end = pause
+            .get("End")
+            .map(time)
+            .transpose()?
+            .unwrap_or(now)
+            .min(cursor);
+        let active = cursor - end;
+        if active > remaining {
+            return Ok(cursor - remaining);
+        }
+        remaining -= active;
+        cursor = start;
+    }
+    Ok(cursor - remaining)
+}
+
 pub(super) fn window(source: &Value) -> Result<Value, Error> {
-    let now = chrono::Utc::now();
-    let Some(first) = source["Local"]["History"].as_array().and_then(|v| v.first()) else { return Ok(json!({})); };
-    let earliest = time(&first["Time"])?
-        .max(now - chrono::Duration::days(source["BackupRetentionPeriod"].as_i64().unwrap_or(1)));
-    Ok(json!({"EarliestTime":earliest.to_rfc3339(),"LatestTime":now.to_rfc3339()}))
+    let Some(first) = source["Local"]["History"]
+        .as_array()
+        .and_then(|v| v.first())
+    else {
+        return Ok(json!({}));
+    };
+    let Some(latest) = source["Local"].get("HistoryLatestTime") else {
+        return Ok(json!({}));
+    };
+    let earliest = time(&first["Time"])?.max(cutoff(source, chrono::Utc::now())?);
+    let latest = time(latest)?;
+    if earliest > latest {
+        return Ok(json!({}));
+    }
+    Ok(json!({"EarliestTime":earliest.to_rfc3339(),"LatestTime":latest.to_rfc3339()}))
 }
 
 pub(super) fn expired(doc: &Value) -> bool {
@@ -97,11 +138,15 @@ pub(super) fn describe(
                 && source["BackupRetentionPeriod"].as_u64().unwrap_or(0) > 0
                 && matches!(
                     text(source, "DBInstanceStatus"),
-                    Some("available" | "stopped")
+                    Some("available" | "stopped" | "failed")
                 )
             {
                 let mut backup = document(ctx, source)?;
-                backup["Status"] = json!("active");
+                backup["Status"] = json!(if backup["RestoreWindow"].get("LatestTime").is_some() {
+                    "active"
+                } else {
+                    "creating"
+                });
                 values.push(backup);
             }
         }
@@ -224,4 +269,42 @@ pub(super) fn document(ctx: &Context, source: &Value) -> Result<Value, Error> {
         doc["DBInstanceAutomatedBackupsReplications"] = json!([]);
     }
     Ok(doc)
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    #[test]
+    fn stopped_intervals_do_not_consume_retention() {
+        let now = time(&json!("2026-12-08T00:00:00Z")).unwrap();
+        let mut source = json!({"BackupRetentionPeriod":1,"Local":{"HistoryPauses":[
+            {"Start":"2026-12-05T00:00:00Z","End":"2026-12-07T00:00:00Z"}
+        ]}});
+        assert_eq!(
+            cutoff(&source, now).unwrap().to_rfc3339(),
+            "2026-12-05T00:00:00+00:00"
+        );
+        source["BackupRetentionPeriod"] = json!(2);
+        assert_eq!(
+            cutoff(&source, now).unwrap().to_rfc3339(),
+            "2026-12-04T00:00:00+00:00"
+        );
+        source["Local"]["HistoryPauses"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("End");
+        assert_eq!(
+            cutoff(&source, now).unwrap().to_rfc3339(),
+            "2026-12-03T00:00:00+00:00"
+        );
+        source["Local"]["HistoryPauses"] = json!([
+            {"Start":"2026-12-01T00:00:00Z","End":"2026-12-03T00:00:00Z"},
+            {"Start":"2026-12-04T00:00:00Z","End":"2026-12-07T00:00:00Z"}
+        ]);
+        assert_eq!(
+            cutoff(&source, now).unwrap().to_rfc3339(),
+            "2026-12-01T00:00:00+00:00"
+        );
+    }
 }

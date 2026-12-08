@@ -19,7 +19,7 @@ pub(super) fn configuration(runtime: &Databases, document: &Value) -> Result<Str
         // PostgreSQL supplies only WAL segment/history names. Publish an entire,
         // durable file before acknowledging it to the native archiver.
         format!(
-            "if test ! -f \"{archive}/%f\"; then cp -- \"%p\" \"{archive}/%f.partial\" && sync \"{archive}/%f.partial\" && mv -- \"{archive}/%f.partial\" \"{archive}/%f\" || exit 1; fi; sync \"{archive}/%f\" \"{archive}\""
+            "if test ! -f \"{archive}/%f.gz\"; then gzip -1 -c -- \"%p\" > \"{archive}/%f.gz.partial\" && sync \"{archive}/%f.gz.partial\" && mv -- \"{archive}/%f.gz.partial\" \"{archive}/%f.gz\" || exit 1; fi; sync \"{archive}/%f.gz\" \"{archive}\""
         )
     } else {
         "true".to_owned()
@@ -45,6 +45,7 @@ fn segment(name: &str) -> bool {
     name.len() == 24 && name.bytes().all(|c| c.is_ascii_hexdigit())
 }
 fn wal_file(name: &str) -> bool {
+    let name = name.strip_suffix(".gz").unwrap_or(name);
     segment(name)
         || name
             .strip_suffix(".history")
@@ -92,7 +93,9 @@ pub(super) async fn maintain(
                     fs::remove_dir_all(path).map_err(runtime_error)?;
                 }
             }
-            document["Local"].as_object_mut().unwrap().remove("History");
+            for key in ["History", "HistoryLatestTime", "HistoryPauses"] {
+                document["Local"].as_object_mut().unwrap().remove(key);
+            }
             save_database(store, ctx, document)?;
         }
         return Ok(());
@@ -136,7 +139,7 @@ pub(super) async fn maintain(
         document["Local"]["History"] = json!(history);
         save_database(store, ctx, document)?;
     }
-    let cutoff = now - chrono::Duration::days(retention);
+    let cutoff = catalog::cutoff(document, now)?;
     // Preserve the newest baseline preceding the retention boundary.
     let keep = history
         .iter()
@@ -145,6 +148,14 @@ pub(super) async fn maintain(
     if keep > 0 {
         let discarded = history.drain(..keep).collect::<Vec<_>>();
         document["Local"]["History"] = json!(history);
+        let earliest = catalog::time(&history[0]["Time"])?;
+        if let Some(pauses) = document["Local"]["HistoryPauses"].as_array_mut() {
+            pauses.retain(|pause| {
+                pause
+                    .get("End")
+                    .is_none_or(|end| catalog::time(end).is_ok_and(|end| end >= earliest))
+            });
+        }
         save_database(store, ctx, document)?;
         for entry in discarded {
             fs::remove_dir_all(base(&root, &entry)?).map_err(runtime_error)?;
@@ -155,12 +166,69 @@ pub(super) async fn maintain(
         for entry in fs::read_dir(root.join("wal")).map_err(runtime_error)? {
             let entry = entry.map_err(runtime_error)?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if segment(&name) && name[8..] < first[8..] {
+            let name = name.strip_suffix(".gz").unwrap_or(&name);
+            if segment(name) && name[8..] < first[8..] {
                 fs::remove_file(entry.path()).map_err(runtime_error)?;
             }
         }
     }
+    let latest = document["Local"]
+        .get("HistoryLatestTime")
+        .map(catalog::time)
+        .transpose()?;
+    if latest.is_none_or(|latest| {
+        latest + chrono::Duration::minutes(5) <= chrono::Utc::now()
+            || history
+                .last()
+                .is_some_and(|entry| catalog::time(&entry["Time"]).is_ok_and(|time| time > latest))
+    }) {
+        checkpoint(runtime, store, ctx, document).await?;
+    }
     Ok(())
+}
+
+pub(super) async fn checkpoint(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    document: &mut Value,
+) -> Result<(), Error> {
+    if runtime.pglite.is_some()
+        || document["BackupRetentionPeriod"].as_u64().unwrap_or(0) == 0
+        || entries(document).is_empty()
+    {
+        return Ok(());
+    }
+    output(Command::new("gzip").arg("--version").kill_on_drop(true)).await.map_err(|_| runtime_error(
+        "PostgreSQL WAL backups require gzip; install it with your package manager (for example, apt install gzip)"
+    ))?;
+    // Publish only after a later commit marker and its WAL are durable.
+    let latest = chrono::Utc::now();
+    flush(runtime, document).await?;
+    document["Local"]["HistoryLatestTime"] = json!(latest.to_rfc3339());
+    save_database(store, ctx, document)
+}
+
+pub(super) fn pause(document: &mut Value) {
+    if let Some(latest) = document["Local"].get("HistoryLatestTime").cloned() {
+        if !document["Local"]["HistoryPauses"].is_array() {
+            document["Local"]["HistoryPauses"] = json!([]);
+        }
+        document["Local"]["HistoryPauses"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"Start":latest}));
+    }
+}
+
+pub(super) fn resume(document: &mut Value) {
+    if let Some(pause) = document["Local"]["HistoryPauses"]
+        .as_array_mut()
+        .and_then(|pauses| pauses.last_mut())
+        && pause.get("End").is_none()
+    {
+        pause["End"] = json!(chrono::Utc::now().to_rfc3339());
+    }
 }
 
 pub(super) async fn reconcile(runtime: &Databases, store: &Store) -> Result<(), Error> {
@@ -169,10 +237,13 @@ pub(super) async fn reconcile(runtime: &Databases, store: &Store) -> Result<(), 
     }
     let rows = {
         let db = store.lock()?;
-        let mut query = db.prepare("SELECT account,region,document FROM rds_resources WHERE kind IN ('db','cluster') AND (kind='cluster' OR json_extract(document,'$.DBClusterIdentifier') IS NULL) AND COALESCE(json_extract(document,'$.DBInstanceStatus'),json_extract(document,'$.Status'))='available' AND (json_extract(document,'$.Local.RestoreTime') IS NOT NULL OR (json_extract(document,'$.BackupRetentionPeriod')>0 AND (json_extract(document,'$.Local.History[#-1].Time') IS NULL OR julianday(json_extract(document,'$.Local.History[#-1].Time'))<=julianday(?1))) OR (json_extract(document,'$.BackupRetentionPeriod')=0 AND json_extract(document,'$.Local.History') IS NOT NULL))")?;
+        let mut query = db.prepare("SELECT account,region,document FROM rds_resources WHERE kind IN ('db','cluster') AND (kind='cluster' OR json_extract(document,'$.DBClusterIdentifier') IS NULL) AND COALESCE(json_extract(document,'$.DBInstanceStatus'),json_extract(document,'$.Status'))='available' AND (json_extract(document,'$.Local.RestoreTime') IS NOT NULL OR (json_extract(document,'$.BackupRetentionPeriod')>0 AND (json_extract(document,'$.Local.History[#-1].Time') IS NULL OR julianday(json_extract(document,'$.Local.History[#-1].Time'))<=julianday(?1) OR json_extract(document,'$.Local.HistoryLatestTime') IS NULL OR julianday(json_extract(document,'$.Local.HistoryLatestTime'))<=julianday(?2))) OR (json_extract(document,'$.BackupRetentionPeriod')=0 AND json_extract(document,'$.Local.History') IS NOT NULL))")?;
         query
             .query_map(
-                [(chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339()],
+                [
+                    (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339(),
+                    (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339(),
+                ],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -218,18 +289,20 @@ pub(super) async fn flush(runtime: &Databases, source: &Value) -> Result<(), Err
     if !self::segment(segment) {
         return Err(runtime_error("Invalid PostgreSQL WAL file"));
     }
-    let file = runtime.directory(source)?.join("wal").join(segment);
+    let archive = runtime.directory(source)?.join("wal");
+    let file = archive.join(format!("{segment}.gz"));
+    let legacy = archive.join(segment);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while !file.exists() {
+    while !file.exists() && !legacy.exists() {
         if tokio::time::Instant::now() >= deadline {
             return Err(runtime_error(
-                "PostgreSQL WAL archiving timed out; inspect postgres.log and available disk space",
+                "PostgreSQL WAL archiving timed out; install gzip if missing and inspect postgres.log and available disk space",
             ));
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    sync(&file)?;
-    sync(file.parent().unwrap())
+    sync(if file.exists() { &file } else { &legacy })?;
+    sync(&archive)
 }
 
 fn copy_wal(source: &Path, target: &Path) -> Result<(), Error> {
@@ -267,7 +340,6 @@ pub(super) async fn retain(
     if entries(source).is_empty() {
         return Ok(());
     }
-    flush(runtime, source).await?;
     let from = runtime.directory(source)?;
     let to = runtime.directory(backup)?;
     let history = to.join("history");
@@ -313,6 +385,6 @@ pub(super) fn prepare_restore(
         &source.join("wal"),
         &runtime.directory(document)?.join("recovery-wal"),
     )?;
-    private_write(&staging.join("postgresql.auto.conf"),format!("restore_command = 'cp -- ../recovery-wal/%f %p'\nrecovery_target_time = {}\nrecovery_target_action = 'promote'\nrecovery_target_timeline = 'latest'\n",quote(&time.to_rfc3339())).as_bytes())?;
+    private_write(&staging.join("postgresql.auto.conf"),format!("restore_command = 'if test -f ../recovery-wal/%f.gz; then gzip -dc -- ../recovery-wal/%f.gz > %p; else cp -- ../recovery-wal/%f %p; fi'\nrecovery_target_time = {}\nrecovery_target_action = 'promote'\nrecovery_target_timeline = 'latest'\n",quote(&time.to_rfc3339())).as_bytes())?;
     private_write(&staging.join("recovery.signal"), b"")
 }

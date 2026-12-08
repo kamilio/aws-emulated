@@ -444,8 +444,8 @@ fn public(mut document: Value) -> Value {
     {
         document.as_object_mut().unwrap().remove("ReaderEndpoint");
     }
-    if (document.get("DBClusterArn").is_some() && document["Status"] == "available"
-        || document.get("DBClusterIdentifier").is_none() && document["DBInstanceStatus"] == "available")
+    if (document.get("DBClusterArn").is_some() && matches!(text(&document, "Status"), Some("available" | "stopped" | "failed"))
+        || document.get("DBClusterIdentifier").is_none() && matches!(text(&document, "DBInstanceStatus"), Some("available" | "stopped" | "failed")))
         && document["BackupRetentionPeriod"].as_u64().unwrap_or(0) > 0
         && let Ok(window) = backups::window(&document)
         && window.get("EarliestTime").is_some()

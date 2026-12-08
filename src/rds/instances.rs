@@ -215,15 +215,12 @@ impl Databases {
             {
                 let creating = document["DBInstanceStatus"] == "creating";
                 if let Err(error) = self.start(&mut live, &document).await {
-                    if document["DBInstanceStatus"] == "creating" {
-                        tracing::warn!(%error, "Interrupted PostgreSQL creation could not be recovered");
-                        document["DBInstanceStatus"] = json!("failed");
-                        save_database(store, &ctx, &document)?;
-                        continue;
-                    }
-                    self.stop_children(&mut live).await;
-                    return Err(error);
+                    tracing::warn!(%error, "PostgreSQL recovery failed; the API and archived backups remain available");
+                    document["DBInstanceStatus"] = json!("failed");
+                    save_database(store, &ctx, &document)?;
+                    continue;
                 }
+                history::resume(&mut document);
                 document["DBInstanceStatus"] = json!(if creating
                     && document["Local"].get("SecretToken").is_some()
                     && document["Local"].get("PendingSecretVersion").is_some()
@@ -1118,10 +1115,14 @@ pub async fn dispatch_discovered(
             readers::catch_up(databases,&document).await?;
             multi_az::modify(databases,store,ctx,&mut live,input,&mut document).await?;
             save_database(store, ctx, &document)?;
-            if input.get("BackupRetentionPeriod").is_some() && document["DBInstanceStatus"] == "available" {
-                databases.reload(&document).await?;
-                readers::reload(databases, &document).await?;
-                history::maintain(databases, store, ctx, &mut document).await?;
+            if input.get("BackupRetentionPeriod").is_some() {
+                if document["DBInstanceStatus"] == "available" {
+                    databases.reload(&document).await?;
+                    readers::reload(databases, &document).await?;
+                    history::maintain(databases, store, ctx, &mut document).await?;
+                } else if document["BackupRetentionPeriod"] == 0 {
+                    history::maintain(databases, store, ctx, &mut document).await?;
+                }
             }
             Ok(json!({"DBInstance":public(document)}))
         }
@@ -1206,6 +1207,11 @@ pub async fn dispatch_discovered(
             if matches!(action, "StartDBInstance" | "RebootDBInstance") {
                 parameters::reboot(&mut document)?;
             }
+            if action == "StopDBInstance" {
+                history::maintain(databases, store, ctx, &mut document).await?;
+                history::checkpoint(databases, store, ctx, &mut document).await?;
+                history::pause(&mut document);
+            }
             document["DBInstanceStatus"] = json!(match action {
                 "StopDBInstance" => "stopping",
                 "StartDBInstance" => "starting",
@@ -1228,6 +1234,7 @@ pub async fn dispatch_discovered(
                     save_database(store, ctx, &document)?;
                     return Err(error);
                 }
+                history::resume(&mut document);
                 document["DBInstanceStatus"] = json!("available");
                 parameters::applied(&mut document);
                 save_database(store, ctx, &document)?;
