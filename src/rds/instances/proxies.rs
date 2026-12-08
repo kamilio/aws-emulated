@@ -268,7 +268,7 @@ async fn reconcile_one(
             .map_err(runtime_error)?;
         members::start(
             runtime,
-            &json!({"Local":{"Id":key},"Port":5432,"RequireTLS":doc["RequireTLS"],"ConnectionPoolConfig":doc["Local"]["Pool"]}),
+            &json!({"Local":{"Id":key},"Port":5432,"RequireTLS":doc["RequireTLS"],"ConnectionPoolConfig":doc["Local"]["Pool"],"IdleClientTimeout":doc["IdleClientTimeout"]}),
             address,
             target,
             true,

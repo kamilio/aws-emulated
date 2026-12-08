@@ -143,6 +143,41 @@ def test_transactional_outbox_worker_crash_and_database_restore(streams, service
     secrets.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True)
 
 
+def test_blocked_stream_worker_reconnects_after_proxy_idle_timeout(streams, services, postgres):
+    import psycopg
+    from test_rds_custom_endpoints import cluster as create_database
+    from test_rds_proxy_endpoints import proxy
+    from test_rds_proxy_idle import connect
+    from test_rds_proxy_initialization import remove
+    _, url, state = services('rds', '--postgres-bin', str(postgres)); api = client(url)
+    create_database(api); native = member(api); doc = proxy(api, IdleClientTimeout=1)
+    api.register_db_proxy_targets(DBProxyName='application-proxy', DBClusterIdentifiers=['application'])
+    sql(postgres, native, state, 'CREATE TABLE effects(job_id int PRIMARY KEY)')
+    queue = streams['connect'](); key = '{jobs}:idle-workers'
+    queue.xgroup_create(key, 'agents', id='0', mkstream=True)
+    first = queue.xadd(key, {'job_id': 1})
+    with connect(doc, state) as worker:
+        pid = worker.info.backend_pid
+        assert queue.xreadgroup('agents', 'lost-worker', {key: '>'})[0][1][0][0] == first
+        worker.execute('INSERT INTO effects VALUES(1)')
+        # The committed job lost its ACK. Waiting for more queue work lets the
+        # proxy reclaim the idle SQL connection while the stream remains usable.
+        assert queue.xreadgroup('agents', 'lost-worker', {key: '>'}, block=1200) == []
+        until(lambda: sql(postgres, native, state, f'SELECT count(*) FROM pg_stat_activity WHERE pid={pid}') == '0')
+        second = queue.xadd(key, {'job_id': 2})
+        assert queue.xreadgroup('agents', 'lost-worker', {key: '>'})[0][1][0][0] == second
+        with pytest.raises(psycopg.OperationalError): worker.execute('INSERT INTO effects VALUES(2)')
+    claimed = queue.xautoclaim(key, 'agents', 'replacement', min_idle_time=0)[1]
+    assert [message for message, _ in claimed] == [first, second]
+    with connect(doc, state) as worker:
+        for message, fields in claimed:
+            worker.execute('INSERT INTO effects VALUES(%s) ON CONFLICT DO NOTHING', (int(fields[b'job_id']),))
+            assert queue.xack(key, 'agents', message) == 1
+        assert worker.execute('SELECT job_id FROM effects ORDER BY job_id').fetchall() == [(1,), (2,)]
+    assert queue.xpending(key, 'agents')['pending'] == 0
+    remove(api)
+
+
 @pytest.mark.parametrize('major',['16','17'])
 def test_proxy_workers_recover_committed_and_uncommitted_jobs_after_failover(streams,services,postgres,major):
     from concurrent.futures import ThreadPoolExecutor

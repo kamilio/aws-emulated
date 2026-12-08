@@ -42,6 +42,11 @@ pub(super) async fn run(
         loop {
             let packet = message(upstream).await?;
             if packet[0] == b'Z' {
+                if text(settings, "InitQuery").is_none_or(str::is_empty) {
+                    client.write_all(&packet).await?;
+                    client.flush().await?;
+                    return Ok(true);
+                }
                 break;
             }
             if packet[0] == b'K' && packet.len() == 13 {

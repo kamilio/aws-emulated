@@ -74,12 +74,19 @@ pub(super) fn start(
     ports: Vec<u16>,
     route_cancellation: bool,
 ) -> Result<(), Error> {
-    let initialization = doc["ConnectionPoolConfig"].clone();
+    let mut initialization = doc["ConnectionPoolConfig"].clone();
+    if let Some(timeout) = doc.get("IdleClientTimeout") {
+        initialization["IdleClientTimeout"] = timeout.clone();
+    }
     let mut relays = runtime.relays.lock().map_err(runtime_error)?;
     let id = required(&doc["Local"], "Id")?;
     if let Some(relay) = relays.get(id).filter(|relay| !relay.task.is_finished()) {
         relay.targets.send_replace(ports);
-        relay.initialization.send_replace(initialization);
+        relay.initialization.send_if_modified(|current| {
+            if *current == initialization { return false; }
+            *current = initialization;
+            true
+        });
         return Ok(());
     }
     let listener = TcpListener::bind((bind, native_port(doc)? as u16)).map_err(runtime_error)?;
@@ -126,7 +133,7 @@ pub(super) fn start(
                     let cancel_ports = ports.into_iter().chain(active.keys().copied()).collect::<BTreeSet<_>>();
                     if let Some(port) = selected { *active.entry(port).or_default() += 1; }
                     let certificates = certificates.clone();
-                    let initialization = settings.borrow().clone();
+                    let initialization = settings.clone();
                     connections.spawn(async move {
                         let _ = transport::forward(client,address,selected,cancel_ports,require_tls,route_cancellation,certificates,initialization).await;
                         selected

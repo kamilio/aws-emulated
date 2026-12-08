@@ -2,6 +2,7 @@
 //! SQL and SCRAM authentication remain native, with the same certificate on both TLS legs.
 use super::*;
 mod initialization;
+mod session;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -103,23 +104,28 @@ async fn copy(
     client: &mut (impl AsyncRead + AsyncWrite + Unpin),
     upstream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     header: &[u8; 8],
-    initialization: &Value,
+    settings: &tokio::sync::watch::Receiver<Value>,
     address: IpAddr,
     cancel_ports: &BTreeSet<u16>,
 ) -> std::io::Result<()> {
     upstream.write_all(header).await?;
-    if text(initialization, "InitQuery").is_some_and(|query| !query.is_empty())
+    let initialization = settings.borrow().clone();
+    let proxy = initialization["IdleClientTimeout"].as_u64().is_some();
+    if (proxy || text(&initialization, "InitQuery").is_some_and(|query| !query.is_empty()))
         && !initialization::run(
             client,
             upstream,
             header,
-            initialization,
+            &initialization,
             address,
             cancel_ports,
         )
         .await?
     {
         return Ok(());
+    }
+    if proxy {
+        return session::run(client, upstream, settings.clone()).await;
     }
     tokio::io::copy_bidirectional(client, upstream).await?;
     Ok(())
@@ -133,7 +139,7 @@ pub(super) async fn forward(
     require_tls: bool,
     route_cancellation: bool,
     certificates: Arc<Certificates>,
-    initialization: Value,
+    initialization: tokio::sync::watch::Receiver<Value>,
 ) -> std::io::Result<()> {
     client.set_nodelay(true)?;
     let mut client = BufReader::new(client);
