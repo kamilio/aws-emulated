@@ -1343,7 +1343,7 @@ fn encrypt_value(
         }
         let value = read_value(db, ctx, arn, id, version)?;
         let context = json!({"SecretARN":arn,"SecretVersionId":id});
-        let key = crate::kms::key_arn(db, ctx, key)?;
+        let key = resolve_key(db, ctx, key)?;
         let ciphertext =
             crate::kms::encrypt_data(db, ctx, &key, &serde_json::to_vec(&value)?, &context)
                 .map_err(|error| Error::new("EncryptionFailure", error.message))?;
