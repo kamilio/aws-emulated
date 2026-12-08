@@ -37,12 +37,18 @@ pub struct Databases {
     bin: PathBuf,
     pglite: Option<PathBuf>,
     root: PathBuf,
+    encrypted: crate::encrypted_storage::Storage,
     bind: IpAddr,
     host: String,
     children: Mutex<HashMap<String, Child>>,
     relays: std::sync::Mutex<HashMap<String, members::Relay>>,
 }
 impl Databases {
+    /// Select gocryptfs for databases and backups using StorageEncrypted=true.
+    pub fn with_encryption_runtime(mut self, executable: PathBuf) -> Self {
+        self.encrypted.executable = executable;
+        self
+    }
     /// Public CA for clients of this runtime; never includes private key material.
     pub fn certificate_authority(&self) -> Result<Option<String>, Error> {
         crate::tls::certificate_authority(&self.root)
@@ -63,6 +69,7 @@ impl Databases {
             } else {
                 fs::canonicalize(bin)?
             },
+            encrypted: crate::encrypted_storage::Storage::new(&fs::canonicalize(&root)?),
             root: fs::canonicalize(root)?,
             bind,
             host: host.trim_matches(['[', ']']).to_owned(),
@@ -100,11 +107,14 @@ impl Databases {
         let id = required(&document["Local"], "Id")?;
         uuid::Uuid::parse_str(id)
             .map_err(|_| Error::internal("Invalid database directory identifier"))?;
+        let root = if document["StorageEncrypted"] == true || document["Encrypted"] == true {
+            self.encrypted.path()?
+        } else { &self.root };
         if let Some(source) = text(&document["Local"], "StandbySource") {
             uuid::Uuid::parse_str(source).map_err(runtime_error)?;
-            Ok(self.root.join(source).join("reader"))
+            Ok(root.join(source).join("reader"))
         } else {
-            Ok(self.root.join(id))
+            Ok(root.join(id))
         }
     }
     fn command(&self, name: &str) -> Command {
@@ -137,6 +147,7 @@ impl Databases {
     }
     /// Recover running instances before accepting API requests. Saved ports never change.
     pub async fn recover(&self, store: &Store) -> Result<(), Error> {
+        if self.encrypted.exists() { self.encrypted.ensure().await?; }
         let mut live = self.children.lock().await;
         let rows = {
             let db = store.lock()?;
@@ -293,6 +304,7 @@ impl Databases {
     }
     /// Finish accepted snapshot restores. Embedders should call this periodically.
     pub async fn restore_pending(&self, store: &Store) -> Result<(), Error> {
+        if self.encrypted.exists() { self.encrypted.ensure().await?; }
         let rows = {
             let db = store.lock()?;
             let mut query = db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db' AND json_extract(document,'$.DBInstanceStatus')='creating' AND json_extract(document,'$.Local.RestoreSnapshotId') IS NOT NULL")?;
@@ -345,10 +357,12 @@ impl Databases {
     }
     /// Finish queued snapshot copies and cluster captures; embedders call this periodically.
     pub async fn copy_pending(&self, store: &Store) -> Result<(), Error> {
+        if self.encrypted.exists() { self.encrypted.ensure().await?; }
         snapshots::copy_pending(store, self).await
     }
     /// Finish accepted instance/cluster deletions and cluster restores, including final backups.
     pub async fn delete_pending(&self, store: &Store) -> Result<(), Error> {
+        if self.encrypted.exists() { self.encrypted.ensure().await?; }
         let rows = {
             let db = store.lock()?;
             let mut query = db.prepare("SELECT account,region,name FROM rds_resources WHERE kind='db' AND json_extract(document,'$.DBClusterIdentifier') IS NULL AND json_extract(document,'$.DBInstanceStatus')='deleting'")?;
@@ -409,6 +423,7 @@ impl Databases {
     pub async fn stop_all(&self) {
         members::stop_all(self).await;
         self.stop_children(&mut *self.children.lock().await).await;
+        self.encrypted.stop().await;
     }
     async fn stop_children(&self, live: &mut HashMap<String, Child>) {
         for (_, mut child) in live.drain() {
@@ -741,6 +756,9 @@ pub async fn dispatch_discovered(
     input: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    if databases.encrypted.exists() || clusters::boolean(input,"StorageEncrypted",false)? {
+        databases.encrypted.ensure().await?;
+    }
     if action.contains("DBProx") {
         return proxies::dispatch(store, databases, ctx, action, input, #[cfg(feature = "discovery")] services).await;
     }
@@ -1241,8 +1259,8 @@ fn create(
             | "PubliclyAccessible"
             | "PreferredBackupWindow"
             | "PreferredMaintenanceWindow" => {}
+            "StorageEncrypted" => { clusters::boolean(input,"StorageEncrypted",false)?; }
             "MultiAZ"
-            | "StorageEncrypted"
             | "EnableIAMDatabaseAuthentication"
             | "EnablePerformanceInsights"
             | "EnableCustomerOwnedIp"
@@ -1364,6 +1382,10 @@ fn create(
             .port()
     };
     let mut document = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),"DBInstanceStatus":"creating","DBInstanceClass":class,"Engine":"postgres","EngineVersion":version,"MasterUsername":username,"DBName":database,"AllocatedStorage":storage,"StorageType":storage_type,"StorageEncrypted":false,"BackupRetentionPeriod":0,"MultiAZ":false,"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"DBParameterGroups":[{"DBParameterGroupName":group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":[],"DBSecurityGroups":[],"OptionGroupMemberships":[],"PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"LicenseModel":"postgresql-license","NetworkType":"IPV4","MaxAllocatedStorage":0,"InstanceCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    let encrypted = snapshot.is_some_and(|source| source["Encrypted"] == true);
+    if encrypted && text(input,"StorageEncrypted") == Some("false") { return Err(invalid("An encrypted snapshot cannot be restored without encryption")); }
+    document["StorageEncrypted"] = json!(clusters::boolean(input,"StorageEncrypted",encrypted)?);
+
     if snapshot.is_none() && input.get("DBName").is_none() {
         document.as_object_mut().expect("instance").remove("DBName");
     }
@@ -1440,6 +1462,7 @@ fn create(
     }
     if let Some(snapshot) = snapshot {
         document["Local"]["RestoreSnapshotId"] = snapshot["Local"]["Id"].clone();
+        document["Local"]["RestoreSnapshotEncrypted"] = snapshot["Encrypted"].clone();
         if snapshot["Local"]["DBName"].as_str().is_none() {
             document.as_object_mut().expect("instance").remove("DBName");
         }

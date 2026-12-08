@@ -108,9 +108,9 @@ struct Args {
     #[cfg(feature = "elasticache")]
     #[arg(long, env = "AWS_MOCK_CACHE_MEMORY_UNIT_MIB", default_value_t = 128)]
     cache_memory_unit_mib: u64,
-    /// Native gocryptfs executable for encrypted cache data and snapshots.
-    #[cfg(feature = "elasticache")]
-    #[arg(long, env = "AWS_MOCK_CACHE_CRYPTFS", default_value = "gocryptfs")]
+    /// Native gocryptfs executable for encrypted cache and RDS storage and backups.
+    #[cfg(any(feature = "elasticache", feature = "rds"))]
+    #[arg(long, visible_alias = "storage-cryptfs", env = "AWS_MOCK_CACHE_CRYPTFS", default_value = "gocryptfs")]
     cache_cryptfs: PathBuf,
     #[cfg(feature = "rds")]
     #[arg(long, env = "AWS_MOCK_POSTGRES_BIN")]
@@ -425,7 +425,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "lambda")]
         functions,
         #[cfg(feature = "elasticache")]
-        caches: aws_mock::elasticache::Caches::new(args.redis_server, &args.data)?.with_runtimes(args.cache_runtime)?.with_memory_unit_mib(args.cache_memory_unit_mib)?.with_encryption_runtime(args.cache_cryptfs).with_identity(store.clone(), services.clone()),
+        caches: aws_mock::elasticache::Caches::new(args.redis_server, &args.data)?.with_runtimes(args.cache_runtime)?.with_memory_unit_mib(args.cache_memory_unit_mib)?.with_encryption_runtime(args.cache_cryptfs.clone()).with_identity(store.clone(), services.clone()),
         #[cfg(feature = "rdsdata")]
         rds_data: Arc::new(aws_mock::rdsdata::DataApi::default()),
         #[cfg(feature = "rds")]
@@ -435,7 +435,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             address.ip(),
             endpoint.host().expect("endpoint host").to_string(),
         )?
-        .with_pglite(args.pglite_server)?,
+        .with_pglite(args.pglite_server)?.with_encryption_runtime(args.cache_cryptfs),
         services: services.clone(),
         store: store.clone(),
         endpoint: endpoint.as_str().trim_end_matches('/').to_owned(),

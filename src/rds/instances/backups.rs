@@ -110,7 +110,7 @@ pub(super) async fn finish(
         snapshots::copy_archive(
             runtime,
             &runtime
-                .directory(&json!({"Local":{"Id":id}}))?
+                .directory(&json!({"Local":{"Id":id},"StorageEncrypted":source["StorageEncrypted"]}))?
                 .join("backup"),
             &backup,
         )

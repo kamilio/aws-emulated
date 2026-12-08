@@ -196,7 +196,7 @@ pub(super) async fn dispatch(
         let subnets = strings(input, "SubnetIds")?;
         let groups = strings(input, "SecurityGroupIds")?;
         // Serverless always encrypts data on disk, just as it always requires TLS.
-        caches.encrypted.ensure(caches).await?;
+        caches.encrypted.ensure().await.map_err(runtime_error)?;
         #[cfg(feature = "discovery")]
         let prepared = network::prepare(store, ctx, action, input, services).await?;
         #[cfg(not(feature = "discovery"))]

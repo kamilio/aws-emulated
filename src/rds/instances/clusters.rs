@@ -151,8 +151,8 @@ fn create(
             | "PreferredMaintenanceWindow" => {}
             "EngineMode" if value == "provisioned" => {}
             "BackupRetentionPeriod" => { crate::rds::backups::retention(input, 1)?; }
-            "StorageEncrypted"
-            | "EnableIAMDatabaseAuthentication"
+            "StorageEncrypted" => { boolean(input,"StorageEncrypted",false)?; }
+            "EnableIAMDatabaseAuthentication"
             | "EnableGlobalWriteForwarding"
             | "EnableLocalWriteForwarding"
                 if value == "false" => {}
@@ -227,12 +227,16 @@ fn create(
         "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
         "AssociatedRoles":[],"EnabledCloudwatchLogsExports":[],"PendingModifiedValues":{},"NetworkType":"IPV4","ClusterCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    let encrypted = snapshot.is_some_and(|source| source["StorageEncrypted"] == true);
+    if encrypted && text(input,"StorageEncrypted") == Some("false") { return Err(invalid("An encrypted snapshot cannot be restored without encryption")); }
+    doc["StorageEncrypted"] = json!(boolean(input,"StorageEncrypted",encrypted)?);
     if let Some(scaling) = scaling(input, None)? { doc["ServerlessV2ScalingConfiguration"] = scaling; }
     if input.get("DatabaseName").is_none() && snapshot.is_none_or(|doc| doc["Local"]["DatabaseName"].is_null()) {
         doc.as_object_mut().unwrap().remove("DatabaseName");
     }
     if let Some(snapshot) = snapshot {
         doc["Local"]["RestoreSnapshotId"] = snapshot["Local"]["Id"].clone();
+        doc["Local"]["RestoreSnapshotEncrypted"] = snapshot["StorageEncrypted"].clone();
     }
     for (source, target) in [
         ("DeletionProtection", "DeletionProtection"),

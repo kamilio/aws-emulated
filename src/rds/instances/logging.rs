@@ -24,7 +24,9 @@ pub(super) fn archive(
     }
     let id = required(&document["Local"], "Id")?;
     let cluster = document.get("DBClusterIdentifier").is_some();
-    let archive = databases.root.with_extension("rds-logs");
+    let archive = if document["StorageEncrypted"] == true {
+        databases.encrypted.path()?.join("logs")
+    } else { databases.root.with_extension("rds-logs") };
     private_directory(&archive).map_err(runtime_error)?;
     store.lock()?.execute(
         "INSERT INTO rds_log_sources(account,region,instance,name,archived,kind) VALUES(?1,?2,?3,?4,1,?5)
@@ -127,10 +129,11 @@ impl Databases {
             };
             let result = (|| -> Result<(), Error> {
                 uuid::Uuid::parse_str(&id).map_err(runtime_error)?;
-                let file = self
-                    .root
-                    .with_extension("rds-logs")
-                    .join(format!("{id}.log"));
+                let mut file = self.root.with_extension("rds-logs").join(format!("{id}.log"));
+                if !file.exists() && self.encrypted.exists() {
+                    let encrypted = self.encrypted.path()?.join("logs").join(format!("{id}.log"));
+                    if encrypted.exists() { file = encrypted; }
+                }
                 if sync(store, discovered, &ctx, &id, &name, &kind, &file, true)? {
                     match fs::remove_file(file) {
                         Ok(()) => {}

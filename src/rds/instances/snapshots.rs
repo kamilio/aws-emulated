@@ -141,7 +141,7 @@ fn snapshot(ctx: &Context, source: &Value, name: &str, tags: Value) -> Value {
     if source.get("DBClusterArn").is_some() {
         return json!({"DBClusterSnapshotIdentifier":name,"DBClusterSnapshotArn":arn(ctx,"cluster-snapshot",name),
             "DBClusterIdentifier":source["DBClusterIdentifier"],"DbClusterResourceId":source["DbClusterResourceId"],
-            "Status":"creating","SnapshotType":"manual","PercentProgress":0,"StorageEncrypted":false,
+            "Status":"creating","SnapshotType":"manual","PercentProgress":0,"StorageEncrypted":source["StorageEncrypted"],
             "SnapshotCreateTime":now,"ClusterCreateTime":source["ClusterCreateTime"],"Engine":source["Engine"],
             "EngineVersion":source["EngineVersion"],"EngineMode":source["EngineMode"],"MasterUsername":source["MasterUsername"],
             "Port":source["Port"],"AllocatedStorage":source["AllocatedStorage"],"AvailabilityZones":source["AvailabilityZones"],
@@ -151,7 +151,7 @@ fn snapshot(ctx: &Context, source: &Value, name: &str, tags: Value) -> Value {
     let mut doc = json!({
         "DBSnapshotIdentifier":name,"DBSnapshotArn":arn(ctx,"snapshot",&name),
         "Status":"creating","SnapshotType":"manual","PercentProgress":0,
-        "Encrypted":false,"SnapshotCreateTime":now,"OriginalSnapshotCreateTime":now,
+        "Encrypted":source["StorageEncrypted"],"SnapshotCreateTime":now,"OriginalSnapshotCreateTime":now,
         "Port":source["Endpoint"]["Port"],"Tags":tags,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"],"DBName":source["DBName"],"DBInstanceClass":source["DBInstanceClass"]}
     });
@@ -425,14 +425,6 @@ fn copy(store: &Store, ctx: &Context, input: &Value, cluster: bool) -> Result<Va
             },
             "Source snapshot must be available",
         ));
-    }
-    if doc[if cluster {
-        "StorageEncrypted"
-    } else {
-        "Encrypted"
-    }] == true
-    {
-        return Err(Error::unsupported("Encrypted snapshot copies"));
     }
     let mut tags = if inherit {
         doc["Tags"].as_object().cloned().unwrap_or_default()
@@ -902,7 +894,7 @@ pub(super) async fn seed(runtime: &Databases, document: &Value) -> Result<(), Er
         ));
     }
     let archive = runtime
-        .directory(&json!({"Local":{"Id":id}}))?
+        .directory(&json!({"Local":{"Id":id},"StorageEncrypted":document["Local"]["RestoreSnapshotEncrypted"]}))?
         .join("backup");
     output(runtime.command("pg_verifybackup").arg(&archive)).await?;
     private_directory(&directory).map_err(runtime_error)?;

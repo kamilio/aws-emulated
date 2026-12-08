@@ -18,7 +18,7 @@ pub(super) fn archive(
     }
     let id = required(&document["Local"], "Id")?;
     let archive = if document["AtRestEncryptionEnabled"] == true {
-        caches.encrypted.path()?.join("logs")
+        caches.encrypted.path().map_err(runtime_error)?.join("logs")
     } else {
         caches.root.with_extension("elasticache-logs")
     };

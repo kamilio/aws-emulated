@@ -140,6 +140,9 @@ pub mod lambda;
 #[cfg(feature = "logs")]
 pub mod logs;
 
+#[cfg(any(feature = "rds", feature = "elasticache"))]
+mod encrypted_storage;
+
 #[cfg(feature = "rds")]
 pub mod rds;
 #[cfg(feature = "rdsdata")]

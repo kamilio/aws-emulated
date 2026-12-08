@@ -9,7 +9,6 @@ mod auth;
 mod automatic;
 mod client;
 mod cluster;
-mod encryption;
 mod endpoints;
 mod engine;
 mod iam;

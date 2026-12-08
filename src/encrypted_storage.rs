@@ -1,5 +1,5 @@
 //! Native encrypted storage, including AOF rewrites and snapshot files.
-use super::{runtime::*, *};
+use crate::Error;
 use std::{
     fs,
     io::Write,
@@ -13,7 +13,7 @@ use tokio::{
     sync::Mutex,
 };
 
-pub(super) struct Storage {
+pub(crate) struct Storage {
     pub executable: PathBuf,
     mount: PathBuf,
     cipher: PathBuf,
@@ -23,11 +23,15 @@ pub(super) struct Storage {
 
 impl Storage {
     pub fn new(root: &Path) -> Self {
+        let service = root
+            .extension()
+            .and_then(|name| name.to_str())
+            .unwrap_or("native");
         Self {
             executable: "gocryptfs".into(),
-            mount: root.with_extension("elasticache-secure"),
-            cipher: root.with_extension("elasticache-cipher"),
-            password: root.with_extension("elasticache-key"),
+            mount: root.with_extension(format!("{service}-secure")),
+            cipher: root.with_extension(format!("{service}-cipher")),
+            password: root.with_extension(format!("{service}-key")),
             child: Mutex::new(None),
         }
     }
@@ -39,15 +43,15 @@ impl Storage {
     }
     pub fn path(&self) -> Result<&Path, Error> {
         if !self.mounted() {
-            return Err(runtime_error("Encrypted cache storage is not mounted"));
+            return Err(runtime_error("Encrypted native storage is not mounted"));
         }
         Ok(&self.mount)
     }
     pub fn exists(&self) -> bool {
-        self.cipher.exists()
+        self.cipher.join("gocryptfs.conf").exists()
     }
 
-    pub async fn ensure(&self, caches: &Caches) -> Result<(), Error> {
+    pub async fn ensure(&self) -> Result<(), Error> {
         let mut child = self.child.lock().await;
         if let Some(process) = child.as_mut() {
             if process.try_wait().map_err(runtime_error)?.is_none() && self.mounted() {
@@ -75,7 +79,7 @@ impl Storage {
         if !self.password.exists() {
             if initialized {
                 return Err(runtime_error(
-                    "Encrypted cache key is missing; refusing to replace it",
+                    "Encrypted native key is missing; refusing to replace it",
                 ));
             }
             let mut file = fs::OpenOptions::new()
@@ -96,25 +100,23 @@ impl Storage {
         if !initialized {
             let output = tokio::time::timeout(
                 Duration::from_secs(30),
-                caches
-                    .child_command(&self.executable)
+                command(&self.executable)
                     .args(["-q", "-init", "-passfile"])
                     .arg(&self.password)
                     .arg(&self.cipher)
                     .output(),
             )
             .await
-            .map_err(|_| runtime_error("Encrypted cache initialization timed out"))?
-            .map_err(runtime_error)?;
+            .map_err(|_| runtime_error("Encrypted native initialization timed out"))?
+            .map_err(|error| runtime_error(format!("Cannot run encrypted storage runtime: {error}; install gocryptfs and FUSE (for example, apt install gocryptfs fuse), then use --storage-cryptfs for a custom executable path")))?;
             // Initialization output may include a recovery key; never log it.
             if !output.status.success() {
                 return Err(runtime_error(
-                    "Encrypted cache initialization failed; install gocryptfs and FUSE",
+                    "Encrypted native initialization failed; install gocryptfs and FUSE",
                 ));
             }
         }
-        let mut process = caches
-            .child_command(&self.executable)
+        let mut process = command(&self.executable)
             .args(["-q", "-fg", "-nosyslog", "-passfile"])
             .arg(&self.password)
             .arg(&self.cipher)
@@ -127,7 +129,7 @@ impl Storage {
         for _ in 0..100 {
             if process.try_wait().map_err(runtime_error)?.is_some() {
                 return Err(runtime_error(
-                    "Cannot mount encrypted cache storage; check gocryptfs, fusermount and /dev/fuse",
+                    "Cannot mount encrypted native storage; check gocryptfs, fusermount and /dev/fuse",
                 ));
             }
             if self.mounted() {
@@ -137,7 +139,7 @@ impl Storage {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         stop_child(&mut process).await;
-        Err(runtime_error("Encrypted cache mount timed out"))
+        Err(runtime_error("Encrypted native mount timed out"))
     }
     pub async fn stop(&self) {
         let mut child = self.child.lock().await;
@@ -151,5 +153,52 @@ impl Storage {
                 .await;
             stop_child(&mut process).await;
         }
+    }
+}
+
+fn runtime_error(message: impl std::fmt::Display) -> Error {
+    Error::internal(message.to_string())
+}
+fn private_directory(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+fn command(executable: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command.kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = nix::unistd::getpid();
+        unsafe {
+            command.as_std_mut().pre_exec(move || {
+                nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
+                    .map_err(std::io::Error::from)?;
+                if nix::unistd::getppid() != parent {
+                    return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
+                }
+                Ok(())
+            });
+        }
+    }
+    command
+}
+async fn stop_child(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    if let Some(pid) = child.id() {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        );
+    }
+    if tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 }

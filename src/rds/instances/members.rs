@@ -307,10 +307,14 @@ fn create(
                     ));
                 }
             }
+            "StorageEncrypted" => {
+                if clusters::boolean(input,key,false)? != (cluster["StorageEncrypted"] == true) {
+                    return Err(Error::new("InvalidParameterCombination","StorageEncrypted is inherited from the cluster"));
+                }
+            }
             "MonitoringInterval" if value == "0" => {}
             "EnablePerformanceInsights"
             | "MultiAZ"
-            | "StorageEncrypted"
             | "EnableIAMDatabaseAuthentication"
                 if value == "false" => {}
             _ => {
@@ -337,7 +341,7 @@ fn create(
         "DBInstanceStatus":"creating","DBClusterIdentifier":cluster["DBClusterIdentifier"],"DBInstanceClass":class,"Engine":cluster["Engine"],"EngineVersion":cluster["EngineVersion"],
         "MasterUsername":cluster["MasterUsername"],"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"AvailabilityZone":zone,"PromotionTier":tier(input,1)?,
         "DBParameterGroups":[{"DBParameterGroupName":parameter_group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":cluster["VpcSecurityGroups"],"DBSecurityGroups":[],"OptionGroupMemberships":[],
-        "PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"MultiAZ":false,"AllocatedStorage":1,"StorageType":"aurora","StorageEncrypted":false,
+        "PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"MultiAZ":false,"AllocatedStorage":1,"StorageType":"aurora","StorageEncrypted":cluster["StorageEncrypted"],
         "IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"NetworkType":"IPV4","LicenseModel":"postgresql-license","InstanceCreateTime":chrono::Utc::now().to_rfc3339(),
         "PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").map(Value::from).unwrap_or_else(||cluster["PreferredMaintenanceWindow"].clone()),"PreferredBackupWindow":cluster["PreferredBackupWindow"],"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"Tags":tags(input)?,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"ClusterId":cluster["Local"]["Id"]}});

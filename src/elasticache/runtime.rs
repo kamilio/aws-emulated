@@ -25,7 +25,7 @@ pub struct Caches {
     memory_unit_mib: u64,
     pub(super) serverless_limits:
         std::sync::Mutex<HashMap<String, std::sync::Arc<super::serverless::Rate>>>,
-    pub(super) encrypted: super::encryption::Storage,
+    pub(super) encrypted: crate::encrypted_storage::Storage,
     pub(super) children: Mutex<HashMap<String, Child>>,
     pub(super) transports: Mutex<HashMap<String, super::transport::Listener>>,
     pub(super) endpoints: Mutex<HashMap<String, super::endpoints::Endpoints>>,
@@ -48,7 +48,7 @@ impl Caches {
             executables: vec![executable],
             identity: None,
             runtimes: tokio::sync::OnceCell::new(),
-            encrypted: super::encryption::Storage::new(&fs::canonicalize(&root)?),
+            encrypted: crate::encrypted_storage::Storage::new(&fs::canonicalize(&root)?),
             root: fs::canonicalize(root)?,
             memory_unit_mib: 128,
             serverless_limits: std::sync::Mutex::new(HashMap::new()),
@@ -99,7 +99,7 @@ impl Caches {
         uuid::Uuid::parse_str(id)
             .map_err(|_| Error::internal("Invalid cache directory identifier"))?;
         let root = if doc["AtRestEncryptionEnabled"] == true {
-            self.encrypted.path()?
+            self.encrypted.path().map_err(runtime_error)?
         } else {
             &self.root
         };
@@ -218,7 +218,7 @@ impl Caches {
     ) -> Result<bool, Error> {
         let id = required(&doc["Local"], "Id")?;
         if doc["AtRestEncryptionEnabled"] == true {
-            self.encrypted.ensure(self).await?;
+            self.encrypted.ensure().await.map_err(runtime_error)?;
         }
         let directory = self.directory(doc)?;
         if let Some(child) = live.get_mut(id) {
@@ -377,7 +377,7 @@ impl Caches {
     }
     pub async fn recover(&self, store: &Store) -> Result<(), Error> {
         if self.encrypted.exists() {
-            self.encrypted.ensure(self).await?;
+            self.encrypted.ensure().await.map_err(runtime_error)?;
         }
         let mut live = self.children.lock().await;
         let clusters = all_clusters(store)?;
@@ -460,7 +460,7 @@ impl Caches {
     /// Detect exited children and apply durable parameter updates.
     pub async fn tick(&self, store: &Store) -> Result<(), Error> {
         if self.encrypted.exists() {
-            self.encrypted.ensure(self).await?;
+            self.encrypted.ensure().await.map_err(runtime_error)?;
         }
         let mut live = self.children.lock().await;
         self.refresh(store, &mut live).await?;
@@ -989,7 +989,7 @@ async fn dispatch_checked(
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     if caches.encrypted.exists() || boolean(input, "AtRestEncryptionEnabled", false)? {
-        caches.encrypted.ensure(caches).await?;
+        caches.encrypted.ensure().await.map_err(runtime_error)?;
     }
     if action == "CreateCacheCluster"
         || action == "CreateReplicationGroup" && text(input, "ClusterMode") == Some("disabled")
