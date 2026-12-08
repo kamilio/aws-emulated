@@ -744,7 +744,7 @@ pub async fn dispatch_discovered(
     }
     if matches!(
         action,
-        "DescribeDBClusterAutomatedBackups" | "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
+        "DescribeDBClusterEndpoints" | "DescribeDBClusterAutomatedBackups" | "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
     ) {
         return handle(store, ctx, action, input);
     }

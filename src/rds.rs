@@ -56,6 +56,44 @@ fn handle_checked(
     let tx = db.transaction()?;
     network::recheck(&tx, ctx, prepared)?;
     let result = match action {
+        "DescribeDBClusterEndpoints" => {
+            let clusters = if let Some(id) = text(input, "DBClusterIdentifier") {
+                let id = if id.starts_with("arn:") {
+                    let (kind, name) = resource(ctx, id)?;
+                    if kind != "cluster" { return Err(invalid("Expected a DB cluster ARN")); }
+                    name
+                } else { id };
+                vec![load(&tx, ctx, "cluster", &id.to_ascii_lowercase())?]
+            } else { list(&tx, ctx, "cluster")? };
+            let mut endpoints = Vec::new();
+            // Built-in endpoints have no endpoint identifier, ARN, or custom
+            // membership list. Those fields belong to custom endpoints only.
+            if text(input, "DBClusterEndpointIdentifier").is_none_or(str::is_empty) {
+                for cluster in clusters.into_iter().map(public) {
+                    for (kind, field) in [("WRITER", "Endpoint"), ("READER", "ReaderEndpoint")] {
+                        if let Some(host) = cluster[field].as_str() {
+                            endpoints.push(json!({"DBClusterIdentifier":cluster["DBClusterIdentifier"],
+                                "Endpoint":host,"Status":"available","EndpointType":kind}));
+                        }
+                    }
+                }
+            }
+            for filter in members(input, "Filters")?.into_values() {
+                let field = match required(&filter, "Name")? {
+                    "db-cluster-endpoint-type" => "EndpointType",
+                    "db-cluster-endpoint-custom-type" => "CustomEndpointType",
+                    "db-cluster-endpoint-id" => "DBClusterEndpointIdentifier",
+                    "db-cluster-endpoint-status" => "Status",
+                    _ => return Err(invalid("Unsupported DB cluster endpoint filter")),
+                };
+                let values = members(&filter, "Values")?.into_values()
+                    .map(|v| Ok(required(&v, "Value")?.to_owned())).collect::<Result<Vec<_>, Error>>()?;
+                if values.is_empty() { return Err(invalid("Filter Values cannot be empty")); }
+                endpoints.retain(|endpoint| endpoint[field].as_str().is_some_and(|value|
+                    values.iter().any(|wanted| value.eq_ignore_ascii_case(wanted))));
+            }
+            page(ctx, action, input, "DBClusterEndpoints", endpoints)?
+        }
         "DescribeGlobalClusters" => {
             // Regional clusters have no global membership. Global cluster creation
             // remains unsupported; Terraform reads this catalog for ordinary clusters.

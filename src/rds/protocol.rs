@@ -88,6 +88,7 @@ fn write(out: &mut String, key: &str, value: &Value) {
             let item = match key {
                 "DBInstances" => "DBInstance",
                 "DBClusters" => "DBCluster",
+                "DBClusterEndpoints" => "DBClusterEndpointList",
                 "DBClusterAutomatedBackups" => "DBClusterAutomatedBackup",
                 "DBClusterMembers" => "DBClusterMember",
                 "AvailabilityZones" => "AvailabilityZone",
