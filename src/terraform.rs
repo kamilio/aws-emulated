@@ -156,15 +156,17 @@ fn prepare_module(
         if path.extension().is_none_or(|e| e != "tf") {
             continue;
         }
-        let mut body: Body = hcl::parse(&std::fs::read_to_string(&path)?)?;
+        let mut syntax: hcl::edit::structure::Body = std::fs::read_to_string(&path)?.parse()?;
+        let mut body: Body = syntax.clone().into();
         check_blocks(&body)?;
-        for block in body.blocks_mut() {
+        for (block, syntax) in body.blocks_mut().zip(syntax.blocks_mut()) {
             match block.identifier() {
                 "terraform" => {
-                    for nested in block
+                    for (nested, syntax) in block
                         .body
                         .blocks_mut()
                         .filter(|b| b.identifier() == "backend")
+                        .zip(syntax.body.get_blocks_mut("backend"))
                     {
                         let state = match nested.labels.first().map(|l| l.as_str()) {
                             Some("s3") => state_path(states, &nested.body)?,
@@ -182,6 +184,8 @@ fn prepare_module(
                         nested.body = Body::builder()
                             .add_attribute(("path", state.to_string_lossy().to_string()))
                             .build();
+                        syntax.labels = vec!["local".into()];
+                        syntax.body = nested.body.clone().into();
                     }
                     if let Some(required) = block
                         .body
@@ -236,6 +240,21 @@ fn prepare_module(
                     if attr(&block.body, "region").is_none() {
                         set(&mut block.body, "region", "us-east-1".into());
                     }
+                    // Preserve region expressions and default tags verbatim, including
+                    // template escapes. Remove every original credential source.
+                    for index in (0..syntax.body.len()).rev() {
+                        let keep = match syntax.body.get(index).expect("body item") {
+                            hcl::edit::structure::Structure::Attribute(a) => matches!(a.key.as_str(), "alias" | "region"),
+                            hcl::edit::structure::Structure::Block(b) => b.has_ident("default_tags"),
+                        };
+                        if !keep { syntax.body.remove(index); }
+                    }
+                    syntax.body.set_prefer_oneline(false);
+                    for attribute in block.body.attributes() {
+                        if !syntax.body.has_attribute(attribute.key.as_str()) {
+                            syntax.body.push(hcl::edit::structure::Attribute::from(attribute.clone()));
+                        }
+                    }
                 }
                 "module" => {
                     let source = literal(&block.body, "source")?;
@@ -272,11 +291,15 @@ fn prepare_module(
                     let config: Expression =
                         hcl::from_str(&format!("path = {}", serde_json::to_string(&state)?))?;
                     set(&mut block.body, "config", config);
+                    for key in ["backend", "config"] {
+                        *syntax.body.get_attribute_mut(key).ok_or("Missing remote state attribute")?.value_mut() =
+                            attr(&block.body, key).expect("mapped state").into();
+                    }
                 }
                 _ => {}
             }
         }
-        std::fs::write(path, hcl::to_string(&body)?)?;
+        std::fs::write(path, syntax.to_string())?;
     }
     for child in children {
         prepare_module(root, &child, states, account, visited)?;

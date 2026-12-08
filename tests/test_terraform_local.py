@@ -153,3 +153,49 @@ def test_implicit_provider_and_backend_and_local_overrides(emulator, tmp_path):
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['cidr']['value'] == '10.1.0.0/16'
     assert not (source / 'aws_emulated_override.tf').exists()
+
+
+def test_preserves_templates_heredocs_and_provider_tags(emulator, tmp_path):
+    _, endpoint, _ = emulator()
+    binary = Path(os.environ.get('AWS_MOCK_BINARY', 'target/debug/aws-mock')).resolve()
+    source = tmp_path / 'source'; source.mkdir()
+    (source / 'main.tf').write_text(r'''terraform {
+  required_providers { aws = { source = "hashicorp/aws", version = "= 6.70.0" } }
+  backend "s3" {
+    bucket = "production-state"
+    key = "templates.tfstate"
+  }
+}
+provider "aws" {
+  region = "us-east-1"
+  profile = "production"
+  default_tags { tags = { caption = "tag \"${local.label}\"" } }
+}
+''')
+    application = r'''# Keep application expressions and comments intact.
+locals {
+  label = "example"
+  query = "SELECT ${local.label} FROM SCHEMA(\"Local/Metrics\")"
+  task = jsonencode([{
+    command = [<<-SCRIPT
+      const message = "${local.label}";
+      console.log({message, literal: "$${unchanged}"});
+    SCRIPT
+    ]
+  }])
+}
+resource "aws_s3_bucket" "test" { bucket = "local-template-preservation" }
+output "rendered" { value = { query = local.query, task = local.task, tags = aws_s3_bucket.test.tags_all } }
+'''
+    (source / 'application.tf').write_text(application)
+    data = tmp_path / 'local'
+    result = runner(binary, source, data, endpoint, 'apply', '-auto-approve', '-no-color')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (data / 'config/application.tf').read_text() == application
+    result = runner(binary, source, data, endpoint, 'output', '-json')
+    assert result.returncode == 0, result.stdout + result.stderr
+    rendered = json.loads(result.stdout)['rendered']['value']
+    assert rendered['query'] == 'SELECT example FROM SCHEMA("Local/Metrics")'
+    assert json.loads(rendered['task'])[0]['command'] == ['const message = "example";\nconsole.log({message, literal: "${unchanged}"});\n']
+    assert rendered['tags']['caption'] == 'tag "example"'
+    assert (source / 'application.tf').read_text() == application
