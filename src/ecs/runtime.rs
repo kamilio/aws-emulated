@@ -98,7 +98,7 @@ impl Tasks {
         action: &str,
         input: &Value,
     ) -> Result<Value, Error> {
-        if matches!(action, "CreateCluster" | "DeleteCluster" | "CreateService" | "UpdateService") {
+        if matches!(action, "CreateCluster" | "DeleteCluster" | "CreateService" | "UpdateService" | "DeleteService" | "ContinueServiceDeployment" | "StopServiceDeployment") {
             super::handle_discovered(&self.store, ctx, action, input, self.discovered.as_ref())
                 .await
         } else {
@@ -315,12 +315,13 @@ impl Tasks {
                     let private:Value=serde_json::from_str(&private)?;
                     balancer_source=json!(private["balancerSource"].as_str().unwrap_or("local"));
                     balancer_token=private["balancerToken"].clone();
-                    service_balancers = doc["loadBalancers"].clone();
+                    service_balancers = traffic::task_bindings(&doc, &private, &input["startedBy"]);
                     service_registries = doc["serviceRegistries"].clone();
                     registry_source=json!(private["registrySource"].as_str().unwrap_or("local"));
                     if doc["status"] != "ACTIVE"
                         || doc["desiredCount"] == 0
-                        || doc["deployments"][0]["id"] != input["startedBy"]
+                        || (doc["deployments"][0]["id"] != input["startedBy"]
+                            && !(traffic::retain_source(&doc, &private) && private["traffic"]["source"]["deployments"][0]["id"] == input["startedBy"]))
                     {
                         return Err(Error::new(
                             "ServiceNotActiveException",

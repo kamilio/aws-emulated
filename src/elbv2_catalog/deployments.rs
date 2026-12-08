@@ -275,11 +275,26 @@ pub fn validate_owner(
 ) -> Result<(), Error> {
     let routes = route_ids(db, ctx, bindings)?;
     let mut query = db.prepare("SELECT request FROM elbv2_ecs_references WHERE account=?1 AND region=?2 AND owner!=?3 AND released=0")?;
-    let rows = query
+    let mut rows = query
         .query_map(params![ctx.account, ctx.region, owner], |r| {
             r.get::<_, String>(0)
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='ecs_services')",
+        [],
+        |r| r.get(0),
+    )?;
+    if local {
+        let mut services = db.prepare("SELECT json_object('bindings',json_extract(document,'$.loadBalancers')) FROM ecs_services WHERE account=?1 AND region=?2 AND arn!=?3 AND json_extract(document,'$.status')!='INACTIVE'")?;
+        rows.extend(
+            services
+                .query_map(params![ctx.account, ctx.region, owner], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
     for row in rows {
         let saved: Value = serde_json::from_str(&row)?;
         if !routes.is_disjoint(&route_ids(db, ctx, &saved["bindings"])?) {

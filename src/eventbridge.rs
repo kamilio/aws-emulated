@@ -14,7 +14,7 @@ use crate::event_pattern as pattern;
 pub use discovered::tick as tick_discovered;
 mod schedule;
 mod targets;
-#[cfg(any(feature = "s3", feature = "stepfunctions", feature = "ssm"))]
+#[cfg(any(feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs"))]
 pub(crate) use targets::route;
 pub use targets::tick;
 
@@ -91,6 +91,35 @@ pub fn put_stepfunctions_event(store: &Store, ctx: &Context, event: &Value) -> R
         || !detail["startDate"].is_number() {
         return Err(invalid("Invalid Step Functions service event envelope"));
     }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    default_bus(&tx,ctx)?;
+    targets::route(&tx,ctx,"default",event,false,0)?;
+    tx.commit()?;
+    Ok(json!({}))
+}
+
+/// Receive a scoped ECS pause-hook notification from an independent scheduler.
+#[doc(hidden)]
+pub fn put_ecs_hook_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value, Error> {
+    let detail = &event["detail"];
+    let prefix = format!("arn:{}:ecs:{}:{}:",ctx.partition(),ctx.region,ctx.account);
+    let service = required(detail,"serviceArn")?.strip_prefix(&format!("{prefix}service/"))
+        .filter(|v| v.split_once('/').is_some_and(|(cluster,name)| !cluster.is_empty() && !name.is_empty() && !name.contains('/')))
+        .ok_or_else(|| invalid("Invalid ECS hook service ARN"))?;
+    let cluster = service.split('/').next().expect("cluster");
+    if event["source"] != "aws.ecs" || event["version"] != "0" || event["account"] != ctx.account || event["region"] != ctx.region
+        || event["detail-type"] != "ECS Hook State Change" || detail["hookType"] != "PAUSE"
+        || uuid::Uuid::parse_str(required(event,"id")?).is_err()
+        || chrono::DateTime::parse_from_rfc3339(required(event,"time")?).is_err()
+        || chrono::DateTime::parse_from_rfc3339(required(detail,"expiresAt")?).is_err()
+        || chrono::DateTime::parse_from_rfc3339(required(detail,"updatedAt")?).is_err()
+        || detail["clusterArn"] != format!("{prefix}cluster/{cluster}")
+        || required(detail,"serviceDeploymentArn")?.strip_prefix(&format!("{prefix}service-deployment/{service}/")).is_none_or(str::is_empty)
+        || !matches!(detail["eventName"].as_str(), Some("HOOK_AWAITING_ACTION" | "HOOK_SUCCEEDED" | "HOOK_FAILED" | "HOOK_TIMED_OUT")) {
+        return Err(invalid("Invalid ECS hook event envelope"));
+    }
+    required(detail,"hookId")?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     default_bus(&tx,ctx)?;

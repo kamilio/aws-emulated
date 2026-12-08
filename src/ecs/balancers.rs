@@ -76,7 +76,7 @@ pub(super) fn validate(
             || binding.as_object().expect("binding").keys().any(|k| {
                 !matches!(
                     k.as_str(),
-                    "targetGroupArn" | "containerName" | "containerPort"
+                    "targetGroupArn" | "containerName" | "containerPort" | "advancedConfiguration"
                 )
             })
         {
@@ -130,6 +130,12 @@ pub(super) fn validate(
             return Err(invalid(
                 "Load balancer port must match a container TCP port mapping",
             ));
+        }
+    }
+    if bindings.iter().any(|v| v.get("advancedConfiguration").is_some()) {
+        if checked.is_none() {
+            catalog::deployments::validate(db, ctx, &service["loadBalancers"], required(&subnets[0], "vpcId")?)?;
+            catalog::deployments::validate_owner(db, ctx, required(service, "serviceArn")?, &service["loadBalancers"])?;
         }
     }
     checked

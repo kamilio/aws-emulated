@@ -2522,6 +2522,8 @@ async fn dispatch(
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutV2Rule" => aws_mock::eventbridge::managed::put_v2_rule(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
+        "AwsEmulatedEvents" if request.action == "PutEcsHookEvent" => aws_mock::eventbridge::put_ecs_hook_event(&app.store, &context, &request.input),
+        #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutSsmEvent" => aws_mock::eventbridge::put_ssm_event(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutS3Event" => aws_mock::eventbridge::put_s3_event(&app.store, &context, &request.input),

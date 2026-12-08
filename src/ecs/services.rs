@@ -97,7 +97,8 @@ pub(crate) fn handle(
                 doc["tags"] = tags(value)?;
             }
             deploy(&mut doc);
-            let internal = json!({"registrySource":registry_binding["registrySource"],"balancerSource":balancer_binding["balancerSource"],"balancerToken":balancer_token,"scalingLifetime":uuid::Uuid::new_v4().to_string(),"scalingRevision":uuid::Uuid::new_v4().to_string(),"createParameters":parameters,"pending":null,"retryAt":0,"endpoint":ctx.endpoint});
+            let mut internal = json!({"registrySource":registry_binding["registrySource"],"balancerSource":balancer_binding["balancerSource"],"balancerToken":balancer_token,"scalingLifetime":uuid::Uuid::new_v4().to_string(),"scalingRevision":uuid::Uuid::new_v4().to_string(),"createParameters":parameters,"pending":null,"retryAt":0,"endpoint":ctx.endpoint});
+            traffic::begin(&doc, &mut internal, None);
             // A recreated service must not inherit the previous lifetime's metric destination.
             metrics::remove(db, ctx, &service_arn)?;
             save(db, ctx, &doc, &internal)?;
@@ -177,6 +178,12 @@ pub(crate) fn handle(
                 capacity::validate(&cluster, strategy)?;
             }
             update(&mut doc, input, &definition)?;
+            if traffic::configured(&before) != traffic::configured(&doc) {
+                return Err(Error::unsupported("Changing between rolling and traffic shifting strategies on an existing service"));
+            }
+            if traffic::active(&before, &internal) && before["deploymentConfiguration"] != doc["deploymentConfiguration"] {
+                return Err(Error::new("ConflictException", "Deployment configuration cannot change during a traffic shift"));
+            }
             secrets::validate_sources(db, &definition, discovered)?;
             credentials::validate_source(db, &definition, discovered)?;
             if action != "ScaleService" {
@@ -200,7 +207,21 @@ pub(crate) fn handle(
                 .iter()
                 .any(|field| before[*field] != doc[*field])
             {
+                let retry_initial = traffic::configured(&before) && before["deployments"][0]["rolloutState"] == "FAILED"
+                    && internal["traffic"]["source"].is_null()
+                    && !db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.serviceArn')=?3 AND json_extract(document,'$.lastStatus')!='STOPPED')",
+                        params![ctx.account,ctx.region,required(&before,"serviceArn")?], |r| r.get::<_,bool>(0))?;
+                if traffic::configured(&before) && before["deployments"][0]["rolloutState"] != "COMPLETED" && !retry_initial || internal["rollbackStatus"] == "ROLLBACK_IN_PROGRESS" {
+                    return Err(Error::new("ConflictException", "Finish or roll back the active traffic deployment before starting another"));
+                }
+                if traffic::configured(&before) && before["loadBalancers"] != doc["loadBalancers"] {
+                    return Err(Error::unsupported("Changing traffic deployment target groups on an existing service"));
+                }
                 deploy(&mut doc);
+                traffic::begin(&doc, &mut internal, if retry_initial {None} else {Some(&before)});
+                for field in ["rollbackDeployment", "rollbackSource", "rollbackStatus", "rollbackReason", "rollbackAt"] {
+                    internal.as_object_mut().expect("internal").remove(field);
+                }
                 internal.as_object_mut().expect("internal").remove("rollingBack");
                 internal.as_object_mut().expect("internal").remove("launchFailures");
             }
@@ -325,6 +346,7 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
         doc["capacityProviderStrategy"] = strategy.clone();
     }
     if let Some(config) = input.get("deploymentConfiguration") {
+        if !config.is_object() { return Err(invalid("deploymentConfiguration must be an object")); }
         for (field, min, max) in [
             ("minimumHealthyPercent", 0, 100),
             ("maximumPercent", 100, 200),
@@ -336,31 +358,24 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
                 doc["deploymentConfiguration"][field] = value.clone();
             }
         }
-        if config.get("strategy").is_some_and(|v| v != "ROLLING")
-            || [
-                "lifecycleHooks",
-                "linearConfiguration",
-                "canaryConfiguration",
-            ]
-            .iter()
-            .any(|field| config.get(*field).is_some())
-        {
-            return Err(Error::unsupported(
-                "ECS deployment strategies or hooks",
-            ));
-        }
         if let Some(breaker) = config.get("deploymentCircuitBreaker") {
             if !breaker.is_object() || ["enable", "rollback"].iter().any(|key| !breaker[*key].is_boolean()) {
                 return Err(invalid("deploymentCircuitBreaker requires enable and rollback booleans"));
             }
         }
         alarms::validate(config)?;
-        for field in ["strategy", "alarms", "deploymentCircuitBreaker", "bakeTimeInMinutes"] {
+        if let Some(strategy) = config.get("strategy") {
+            for (field, expected) in [("canaryConfiguration", "CANARY"), ("linearConfiguration", "LINEAR")] {
+                if strategy != expected { doc["deploymentConfiguration"].as_object_mut().expect("configuration").remove(field); }
+            }
+        }
+        for field in ["strategy", "alarms", "deploymentCircuitBreaker", "bakeTimeInMinutes", "lifecycleHooks", "canaryConfiguration", "linearConfiguration"] {
             if let Some(value) = config.get(field) {
                 doc["deploymentConfiguration"][field] = value.clone();
             }
         }
     }
+    traffic::validate(doc)?;
     if !matches!(
         doc["propagateTags"].as_str(),
         Some("NONE" | "TASK_DEFINITION" | "SERVICE")
@@ -492,13 +507,17 @@ pub(crate) fn load(
     load_optional(db, ctx, cluster, name)?
         .ok_or_else(|| Error::new("ServiceNotFoundException", "Service not found"))
 }
-fn save(db: &Connection, ctx: &Context, doc: &Value, internal: &Value) -> Result<(), Error> {
+pub(super) fn save(db: &Connection, ctx: &Context, doc: &Value, internal: &Value) -> Result<(), Error> {
     deployments::record(db, ctx, doc)?;
+    traffic::record(db, ctx, doc, internal)?;
     db.execute("INSERT INTO ecs_services(account,region,cluster,arn,document,internal) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,cluster,arn) DO UPDATE SET document=excluded.document,internal=excluded.internal",params![ctx.account,ctx.region,required(doc,"clusterArn")?,required(doc,"serviceArn")?,doc.to_string(),internal.to_string()])?;
     Ok(())
 }
 
 pub(super) async fn reconcile(tasks: &Tasks) -> Result<(), Error> {
+    if let Err(error) = traffic::events::deliver(tasks).await {
+        tracing::warn!(%error,"ECS hook notifications will retry");
+    }
     let rows = {
         let db = tasks.store.lock()?;
         let mut stmt=db.prepare("SELECT account,region,cluster,arn,coalesce(json_extract(internal,'$.endpoint'),'') FROM ecs_services WHERE json_extract(document,'$.status')!='INACTIVE' ORDER BY arn")?;
@@ -528,6 +547,8 @@ pub(super) async fn reconcile(tasks: &Tasks) -> Result<(), Error> {
     Ok(())
 }
 async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Result<(), Error> {
+    #[cfg(feature = "discovery")]
+    traffic::deliver(tasks, ctx, cluster, arn).await?;
     #[cfg(any(feature = "cloudwatch", feature = "discovery"))]
     if let Err(error) = alarms::observe(tasks, ctx, cluster, arn).await {
         tracing::warn!(%arn,%error,"ECS deployment alarm monitoring will retry");
@@ -664,10 +685,41 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
             let waiting = live.iter().filter(|t| t["lastStatus"] == "PENDING").count();
             doc["runningCount"] = json!(running);
             doc["pendingCount"] = json!(waiting);
+            if doc["status"] == "ACTIVE" && traffic::configured(&doc)
+                && (traffic::active(&doc, &internal) || internal["traffic"]["rollbackReason"].is_string()) {
+                if internal["alarmDeployment"] == primary && internal["alarmConfiguration"] == doc["deploymentConfiguration"]["alarms"]
+                    && doc["deploymentConfiguration"]["alarms"]["enable"] == true && internal["alarmIgnored"] != true
+                    && internal["alarmFailure"].is_string() {
+                    let reason = format!("Deployment CloudWatch alarm entered ALARM: {}", internal["alarmFailure"].as_str().unwrap_or_default());
+                    if doc["deploymentConfiguration"]["alarms"]["rollback"] == true {
+                        internal["traffic"]["rollbackReason"] = json!(reason);
+                    } else {
+                        doc["deployments"][0]["rolloutState"] = json!("FAILED");
+                        doc["deployments"][0]["rolloutStateReason"] = json!(reason);
+                    }
+                }
+                traffic::advance(&tx, ctx, &doc, &mut internal, ready_current == desired)?;
+                if traffic::rollback(&tx, ctx, &mut doc, &mut internal)? {
+                    save(&tx, ctx, &doc, &internal)?;
+                    drop(stmt);
+                    tx.commit()?;
+                    return Ok(());
+                }
+            }
             let ready_for_completion = live.len() == desired && current.len() == desired && healthy == desired;
-            let complete = alarms::complete(&doc, &mut internal, ready_for_completion);
+            if ready_for_completion && internal["rollbackStatus"] == "ROLLBACK_IN_PROGRESS" {
+                internal["rollbackStatus"] = json!("ROLLBACK_SUCCESSFUL");
+            }
+            let complete = if traffic::configured(&doc) {
+                ready_for_completion && internal["traffic"]["stage"] == "CLEAN_UP"
+            } else { alarms::complete(&doc, &mut internal, ready_for_completion) };
+            let hold_source = traffic::retain_source(&doc, &internal);
+            let traffic_reason = traffic::configured(&doc).then(|| format!("Deployment lifecycle stage: {}", internal["traffic"]["stage"].as_str().unwrap_or_default()));
             for deployment in doc["deployments"].as_array_mut().expect("deployments") {
                 let previous = deployment.clone();
+                if hold_source && deployment["id"] == internal["traffic"]["source"]["deployments"][0]["id"] {
+                    deployment["desiredCount"] = json!(desired);
+                }
                 let assigned = all
                     .iter()
                     .filter(|t| t["startedBy"] == deployment["id"])
@@ -703,6 +755,8 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                         deployment["rolloutState"] = json!(if complete { "COMPLETED" } else { "IN_PROGRESS" });
                         deployment["rolloutStateReason"] = json!(if complete {
                             "Service has reached a steady state"
+                        } else if let Some(reason) = &traffic_reason {
+                            reason.as_str()
                         } else if ready_for_completion {
                             "Waiting for deployment alarm bake time"
                         } else {
@@ -722,7 +776,7 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
             } else { None };
             let breaker_failed = desired > 0 && breaker["enable"] == true
                 && doc["deployments"][0]["failedTasks"].as_u64().unwrap_or(0) >= desired.div_ceil(2).clamp(3, 200) as u64;
-            if doc["status"] == "ACTIVE" && doc["deployments"][0]["rolloutState"] == "IN_PROGRESS"
+            if !traffic::configured(&doc) && doc["status"] == "ACTIVE" && doc["deployments"][0]["rolloutState"] == "IN_PROGRESS"
                 && (breaker_failed || alarm_failure.is_some())
             {
                 doc["deployments"][0]["rolloutState"] = json!("FAILED");
@@ -762,11 +816,13 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                 internal.as_object_mut().expect("internal").remove("rollingBack");
             }
             let failed = doc["deployments"][0]["rolloutState"] == "FAILED";
+            let retain_source = traffic::retain_source(&doc, &internal);
             doc["deployments"]
                 .as_array_mut()
                 .expect("deployments")
                 .retain(|d| {
                     d["status"] == "PRIMARY" || live.iter().any(|t| t["startedBy"] == d["id"])
+                        || retain_source && internal["traffic"]["source"]["deployments"][0]["id"] == d["id"]
                 });
             // Terraform may delete target groups as soon as the service is inactive.
             // Keep draining until the independent owner has acknowledged every reference.
@@ -781,11 +837,11 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                 doc["deployments"] = json!([]);
                 event(&mut doc, "Service has been deleted");
             }
-            let maximum = desired
+            let maximum = if traffic::configured(&doc) { desired * 2 } else { desired
                 * doc["deploymentConfiguration"]["maximumPercent"]
                     .as_u64()
                     .unwrap_or(200) as usize
-                / 100;
+                / 100 };
             let minimum = (desired
                 * doc["deploymentConfiguration"]["minimumHealthyPercent"]
                     .as_u64()
@@ -803,7 +859,7 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                     .copied()
                     .find(|t| t["desiredStatus"] == "RUNNING" && (doc["status"] == "DRAINING" || unprotected(t)))
             } else if failed {
-                current.iter().copied().find(|task| unprotected(task))
+                if traffic::configured(&doc) && !internal["traffic"]["source"].is_null() { None } else { current.iter().copied().find(|task| unprotected(task)) }
             } else if !unhealthy_tasks.is_empty() {
                 // Keep the unhealthy task until a replacement is ready when capacity permits.
                 // At the deployment ceiling, free one slot if no sufficient replacement is in flight.
@@ -812,6 +868,8 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                 } else {
                     None
                 }
+            } else if retain_source && older.len() > desired {
+                older.iter().rev().copied().find(may_stop)
             } else if current.len() > desired {
                 let strategy = doc["capacityProviderStrategy"]
                     .as_array()
@@ -845,7 +903,7 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                     })
                     .or_else(|| current.iter().rev().copied().find(may_stop))
             } else if current.len() >= desired || live.len() >= maximum {
-                older.iter().copied().find(may_stop)
+                if traffic::retain_source(&doc, &internal) { None } else { older.iter().copied().find(may_stop) }
             } else {
                 None
             };
@@ -864,7 +922,23 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                     )
                 };
                 internal["pending"] = json!({"action":"StopTask","request":{"cluster":cluster,"task":task["taskArn"],"reason":reason}});
+            } else if doc["status"] == "ACTIVE" && !failed && retain_source
+                && older.iter().filter(|t| !unhealthy(t)).count() < desired && live.len() < maximum
+                && !internal["traffic"]["source"].is_null()
+            {
+                let source = &internal["traffic"]["source"];
+                let source_id = &source["deployments"][0]["id"];
+                let recent_failure = all.iter().any(|t| t["startedBy"] == *source_id && t["lastStatus"] == "STOPPED"
+                    && t["stoppedAt"].as_f64().unwrap_or(0.0) > now() - 5.0);
+                if !recent_failure {
+                    let mut input = request(source);
+                    input["count"] = json!((desired - older.iter().filter(|t| !unhealthy(t)).count()).min(maximum - live.len()).min(10));
+                    input["clientToken"] = json!(uuid::Uuid::new_v4().simple().to_string());
+                    input["startedBy"] = source_id.clone();
+                    internal["pending"] = json!({"action":"RunTask","request":input});
+                }
             } else if doc["status"] == "ACTIVE" && !failed && usable_current < desired && live.len() < maximum
+                && (!traffic::active(&doc, &internal) || traffic::launch(&internal))
             {
                 let recent_failure = all.iter().any(|t| {
                     t["startedBy"] == primary

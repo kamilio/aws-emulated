@@ -37,6 +37,7 @@ pub use role::reconcile as reconcile_roles;
 mod secrets;
 pub(crate) mod services;
 mod volumes;
+mod traffic;
 pub use runtime::Tasks;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
@@ -54,6 +55,9 @@ pub async fn handle_discovered(
         return role::create(store, ctx, input, services).await;
     }
     let _role_operation = if action == "DeleteCluster" { Some(store.ecs_roles.lock().await) } else { None };
+    let _traffic_operation = if matches!(action, "DeleteService" | "ContinueServiceDeployment" | "StopServiceDeployment") {
+        Some(store.ecs_balancers.lock().await)
+    } else { None };
     let zones = discovery::check(store, ctx, action, input, services).await?;
     let network = network::check(store, ctx, action, input, services).await?;
     let balancers = balancers::discovered::check(store, ctx, action, input, network.as_ref(), services).await?;
@@ -272,6 +276,7 @@ fn handle_checked(
         "UpdateTaskProtection" | "GetTaskProtection" => protection::handle(&tx, ctx, action, input)?,
         "CreateService" | "DescribeServices" | "ListServices" | "UpdateService"
         | "DeleteService" => services::handle(&tx, ctx, action, input, zones, discovery, network, balancers)?,
+        "ContinueServiceDeployment" | "StopServiceDeployment" => traffic::control(&tx, ctx, action, input)?,
         "ListServiceDeployments" | "DescribeServiceDeployments" | "DescribeServiceRevisions" => {
             deployments::handle(&tx, ctx, action, input)?
         }

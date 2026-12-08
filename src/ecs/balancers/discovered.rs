@@ -92,10 +92,14 @@ pub(in crate::ecs) async fn check<'a>(
             .as_array()
             .filter(|v| !v.is_empty() && v.len() <= 5)
             .ok_or_else(|| invalid("Specify at most five service load balancers"))?;
-        let groups = selected
+        let mut groups = selected
             .iter()
             .map(|v| required(v, "targetGroupArn").map(str::to_owned))
             .collect::<Result<Vec<_>, _>>()?;
+        let advanced = selected.iter().any(|v| v.get("advancedConfiguration").is_some());
+        if advanced {
+            groups.extend(selected.iter().map(|binding| required(&binding["advancedConfiguration"], "alternateTargetGroupArn").map(str::to_owned)).collect::<Result<Vec<_>, _>>()?);
+        }
         let owner = if let Some(saved) = saved {
             required(saved, "serviceArn")?.to_owned()
         } else {
@@ -110,6 +114,7 @@ pub(in crate::ecs) async fn check<'a>(
             )
         };
         let mut request = json!({"owner":owner,"vpc":subnets[0]["vpcId"],"groups":groups,"token":uuid::Uuid::new_v4().simple().to_string()});
+        if advanced { request["bindings"] = bindings.clone(); }
         if let Some((_, internal)) = existing
             && let Some(token) = internal["balancerToken"].as_str()
         {
@@ -119,7 +124,7 @@ pub(in crate::ecs) async fn check<'a>(
                 |r| r.get(0),
             )?;
             let previous: Value = serde_json::from_str(&raw)?;
-            if ["owner", "vpc", "groups"]
+            if ["owner", "vpc", "groups", "bindings"]
                 .iter()
                 .all(|key| previous[*key] == request[*key])
             {
