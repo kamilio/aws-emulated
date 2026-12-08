@@ -837,6 +837,15 @@ pub async fn dispatch_discovered(
         }
         return result;
     }
+    // Backing snapshots are managed through the serverless snapshot API.
+    for key in ["SnapshotName", "SourceSnapshotName"] {
+        if let Some(name) = text(input, key)
+            && let Ok(doc) = load(&*store.lock()?, ctx, "snapshot", &name.to_lowercase())
+            && doc.get("ServerlessCacheSnapshotName").is_some()
+        {
+            return Err(invalid("Manage this snapshot through the serverless snapshot API"));
+        }
+    }
     // Backing nodes are private serverless implementation resources.
     for (key, kind) in [
         ("ReplicationGroupId", "replicationgroup"),
@@ -990,6 +999,8 @@ async fn dispatch_checked(
     if matches!(
         action,
         "CreateSnapshot" | "DescribeSnapshots" | "CopySnapshot" | "DeleteSnapshot"
+            | "CreateServerlessCacheSnapshot" | "DescribeServerlessCacheSnapshots"
+            | "CopyServerlessCacheSnapshot" | "DeleteServerlessCacheSnapshot"
     ) {
         return super::snapshots::dispatch(store, caches, ctx, action, input).await;
     }

@@ -4,15 +4,23 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, io::Read, path::Path};
 use tokio::process::Child;
 
-fn state(message: &str) -> Error {
-    Error::new("InvalidSnapshotState", message)
+fn state(doc: &Value, message: &str) -> Error {
+    Error::new(
+        if doc.get("ServerlessCacheSnapshotName").is_some() {
+            "InvalidServerlessCacheSnapshotStateFault"
+        } else {
+            "InvalidSnapshotState"
+        },
+        message,
+    )
 }
 fn ready(doc: &Value) -> Result<(), Error> {
     if doc["SnapshotStatus"] != "available" {
-        return Err(state("Snapshot must be available"));
+        return Err(state(doc, "Snapshot must be available"));
     }
     Ok(())
 }
+
 fn name(input: &Value, key: &str) -> Result<String, Error> {
     let value = required(input, key)?.to_ascii_lowercase();
     if value.len() > 255
@@ -220,7 +228,7 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
     let docs = docs
         .into_iter()
         .filter(|d| {
-            ["CacheClusterId", "ReplicationGroupId", "SnapshotSource"]
+            d.get("ServerlessCacheSnapshotName").is_none() && ["CacheClusterId", "ReplicationGroupId", "SnapshotSource"]
                 .iter()
                 .all(|key| text(input, key).is_none_or(|v| d[*key] == v.to_lowercase()))
         })
@@ -340,7 +348,7 @@ pub(super) fn guard_delete(db: &Connection, ctx: &Context, doc: &Value) -> Resul
     }) || list(db, ctx, "cluster")?.iter().any(|c| {
         c["Local"]["Initialized"] != true && c["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"]
     }) {
-        return Err(state("A pending copy or restore still uses this snapshot"));
+        return Err(state(doc, "A pending copy or restore still uses this snapshot"));
     }
     for kind in ["cluster", "replicationgroup"] {
         if list(db, ctx, kind)?
@@ -348,12 +356,129 @@ pub(super) fn guard_delete(db: &Connection, ctx: &Context, doc: &Value) -> Resul
             .any(|resource| resource["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"])
         {
             return Err(state(
-                "A pending cache deletion still needs this final snapshot",
+                doc, "A pending cache deletion still needs this final snapshot",
             ));
         }
     }
     Ok(())
 }
+pub(super) fn serverless_snapshot(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+) -> Result<Value, Error> {
+    let name = name.to_lowercase();
+    list(db, ctx, "snapshot")?
+        .into_iter()
+        .find(|doc| doc["ServerlessCacheSnapshotName"] == name)
+        .ok_or_else(|| {
+            Error::new(
+                "ServerlessCacheSnapshotNotFoundFault",
+                "Serverless cache snapshot does not exist",
+            )
+        })
+}
+fn serverless_absent(db: &Connection, ctx: &Context, name: &str) -> Result<(), Error> {
+    match serverless_snapshot(db, ctx, name) {
+        Ok(_) => Err(Error::new(
+            "ServerlessCacheSnapshotAlreadyExistsFault",
+            "Serverless cache snapshot already exists",
+        )),
+        Err(error) if error.code == "ServerlessCacheSnapshotNotFoundFault" => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+fn serverless_public(doc: Value) -> Value {
+    let mut result = json!({"ServerlessCacheSnapshotName":doc["ServerlessCacheSnapshotName"],"ARN":doc["ARN"],
+        "Status":doc["SnapshotStatus"],"SnapshotType":doc["SnapshotSource"],
+        "ServerlessCacheConfiguration":doc["ServerlessCacheConfiguration"]});
+    if let Some(created) = doc["NodeSnapshots"][0].get("SnapshotCreateTime") {
+        result["CreateTime"] = created.clone();
+    }
+    result
+}
+pub(super) fn create_serverless(
+    db: &Connection,
+    ctx: &Context,
+    cache: &Value,
+    name: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let name = super::name(
+        &json!({"ServerlessCacheSnapshotName":name}),
+        "ServerlessCacheSnapshotName",
+    )?;
+    serverless_absent(db, ctx, &name)?;
+    let id = format!("sl-snapshot-{}", uuid::Uuid::new_v4().simple());
+    let mut doc = create(
+        db,
+        ctx,
+        &json!({"SnapshotName":id,"ReplicationGroupId":cache["Local"]["Group"]}),
+        false,
+    )?;
+    doc["ServerlessCacheSnapshotName"] = json!(name);
+    doc["ARN"] = json!(arn(ctx, "serverlesscachesnapshot", &name));
+    doc["ServerlessCacheConfiguration"] = json!({"ServerlessCacheName":cache["ServerlessCacheName"],
+        "Engine":doc["Engine"],"MajorEngineVersion":required(&doc,"EngineVersion")?.split('.').next()});
+    doc["Tags"] = json!(tags(input)?);
+    save(db, ctx, "snapshot", &id, &doc)?;
+    Ok(doc)
+}
+fn describe_serverless(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    validate_fields(
+        input,
+        &[
+            "ServerlessCacheName",
+            "ServerlessCacheSnapshotName",
+            "SnapshotType",
+            "NextToken",
+            "MaxResults",
+        ],
+    )?;
+    if text(input, "SnapshotType").is_some_and(|value| !matches!(value, "manual" | "automated")) {
+        return Err(invalid("SnapshotType must be manual or automated"));
+    }
+    let docs = if let Some(name) = text(input, "ServerlessCacheSnapshotName") {
+        vec![serverless_snapshot(db, ctx, name)?]
+    } else {
+        list(db, ctx, "snapshot")?
+    };
+    let mut docs: Vec<_> = docs
+        .into_iter()
+        .filter(|doc| {
+            doc.get("ServerlessCacheSnapshotName").is_some()
+                && text(input, "ServerlessCacheName").is_none_or(|name| {
+                    doc["ServerlessCacheConfiguration"]["ServerlessCacheName"]
+                        == name.to_lowercase()
+                })
+                && text(input, "SnapshotType").is_none_or(|kind| doc["SnapshotSource"] == kind)
+        })
+        .map(serverless_public)
+        .collect();
+    docs.sort_by(|a, b| {
+        a["ServerlessCacheSnapshotName"]
+            .as_str()
+            .cmp(&b["ServerlessCacheSnapshotName"].as_str())
+    });
+    let mut query = input.clone();
+    for (from, to) in [("NextToken", "Marker"), ("MaxResults", "MaxRecords")] {
+        if let Some(value) = query.as_object_mut().expect("query").remove(from) {
+            query[to] = value;
+        }
+    }
+    let mut result = page(
+        ctx,
+        "DescribeServerlessCacheSnapshots",
+        &query,
+        "ServerlessCacheSnapshots",
+        docs,
+    )?;
+    if let Some(token) = result.as_object_mut().expect("page").remove("Marker") {
+        result["NextToken"] = token;
+    }
+    Ok(result)
+}
+
 pub(super) async fn dispatch(
     store: &Store,
     caches: &Caches,
@@ -364,25 +489,74 @@ pub(super) async fn dispatch(
     if action == "DescribeSnapshots" {
         return describe(&*store.lock()?, ctx, input);
     }
+    if action == "DescribeServerlessCacheSnapshots" {
+        return describe_serverless(&*store.lock()?, ctx, input);
+    }
+    let serverless = action.contains("ServerlessCacheSnapshot");
     let mut doc = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         let doc = match action {
             "CreateSnapshot" => create(&tx, ctx, input, false)?,
-            "CopySnapshot" => {
-                validate_fields(input, &["SourceSnapshotName", "TargetSnapshotName"])?;
-                let name = name(input, "TargetSnapshotName")?;
-                absent(&tx, ctx, "snapshot", &name)?;
-                let source = load(
+            "CreateServerlessCacheSnapshot" => {
+                validate_fields(
+                    input,
+                    &["ServerlessCacheName", "ServerlessCacheSnapshotName"],
+                )?;
+                let cache = load(
                     &tx,
                     ctx,
-                    "snapshot",
-                    &required(input, "SourceSnapshotName")?.to_lowercase(),
+                    "serverlesscache",
+                    &required(input, "ServerlessCacheName")?.to_lowercase(),
                 )?;
+                create_serverless(
+                    &tx,
+                    ctx,
+                    &cache,
+                    required(input, "ServerlessCacheSnapshotName")?,
+                    input,
+                )?
+            }
+            "CopySnapshot" | "CopyServerlessCacheSnapshot" => {
+                let (source_key, target_key) = if serverless {
+                    (
+                        "SourceServerlessCacheSnapshotName",
+                        "TargetServerlessCacheSnapshotName",
+                    )
+                } else {
+                    ("SourceSnapshotName", "TargetSnapshotName")
+                };
+                validate_fields(input, &[source_key, target_key])?;
+                let public_name = if serverless {
+                    super::name(input, target_key)?
+                } else {
+                    name(input, target_key)?
+                };
+                let name = if serverless {
+                    serverless_absent(&tx, ctx, &public_name)?;
+                    format!("sl-snapshot-{}", uuid::Uuid::new_v4().simple())
+                } else {
+                    public_name.clone()
+                };
+                absent(&tx, ctx, "snapshot", &name)?;
+                let source = if serverless {
+                    serverless_snapshot(&tx, ctx, required(input, source_key)?)?
+                } else {
+                    load(
+                        &tx,
+                        ctx,
+                        "snapshot",
+                        &required(input, source_key)?.to_lowercase(),
+                    )?
+                };
                 ready(&source)?;
                 let mut doc = source.clone();
                 doc["SnapshotName"] = json!(name);
                 doc["ARN"] = json!(arn(ctx, "snapshot", &name));
+                if serverless {
+                    doc["ServerlessCacheSnapshotName"] = json!(public_name);
+                    doc["ARN"] = json!(arn(ctx, "serverlesscachesnapshot", &public_name));
+                }
                 doc["SnapshotSource"] = json!("manual");
                 doc["SnapshotStatus"] = json!("creating");
                 doc["Tags"] = json!(tags(input)?);
@@ -393,10 +567,19 @@ pub(super) async fn dispatch(
                 save(&tx, ctx, "snapshot", &name, &doc)?;
                 doc
             }
-            "DeleteSnapshot" => {
-                validate_fields(input, &["SnapshotName"])?;
-                let name = required(input, "SnapshotName")?.to_lowercase();
-                let mut doc = load(&tx, ctx, "snapshot", &name)?;
+            "DeleteSnapshot" | "DeleteServerlessCacheSnapshot" => {
+                let key = if serverless {
+                    "ServerlessCacheSnapshotName"
+                } else {
+                    "SnapshotName"
+                };
+                validate_fields(input, &[key])?;
+                let mut doc = if serverless {
+                    serverless_snapshot(&tx, ctx, required(input, key)?)?
+                } else {
+                    load(&tx, ctx, "snapshot", &required(input, key)?.to_lowercase())?
+                };
+                let name = required(&doc, "SnapshotName")?.to_owned();
                 ready(&doc)?;
                 guard_delete(&tx, ctx, &doc)?;
                 doc["SnapshotStatus"] = json!("deleting");
@@ -414,8 +597,13 @@ pub(super) async fn dispatch(
         }
         tracing::warn!(%error, "Snapshot operation remains pending");
     }
-    Ok(json!({"Snapshot":public(doc)}))
+    Ok(if serverless {
+        json!({"ServerlessCacheSnapshot":serverless_public(doc)})
+    } else {
+        json!({"Snapshot":public(doc)})
+    })
 }
+
 fn archive_digest(path: &Path) -> Result<String, Error> {
     let mut file = fs::File::open(path).map_err(runtime_error)?;
     let mut hash = Sha256::new();

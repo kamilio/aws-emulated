@@ -201,7 +201,12 @@ fn handle_checked(
         )?,
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" => {
             let (kind, name) = resource(ctx, required(input, "ResourceName")?)?;
-            let mut doc = load(&tx, ctx, kind, name)?;
+            let mut doc = if kind == "serverlesscachesnapshot" {
+                snapshots::serverless_snapshot(&tx,ctx,name)?
+            } else { load(&tx,ctx,kind,name)? };
+            let stored_name = if kind == "serverlesscachesnapshot" { required(&doc,"SnapshotName")?.to_owned() } else { name.to_owned() };
+            let kind = if kind == "serverlesscachesnapshot" { "snapshot" } else { kind };
+            let name = stored_name.as_str();
             if kind == "user" && name == "default" && action != "ListTagsForResource" {
                 return Err(invalid("The built-in default user cannot be modified"));
             }
@@ -523,6 +528,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
             | "usergroup"
             | "snapshot"
             | "serverlesscache"
+            | "serverlesscachesnapshot"
     ) || name.is_empty()
     {
         return Err(invalid("Invalid ElastiCache ARN"));
@@ -625,6 +631,7 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         "PreferredCacheClusterAZs" => "AvailabilityZone",
         "CacheNodeIdsToReboot" => "CacheNodeId",
         "ReplicaConfiguration" => "ConfigureShard",
+        "SnapshotArnsToRestore" => "SnapshotArn",
         "NodeGroupConfiguration" => "NodeGroupConfiguration",
         "ReplicaAvailabilityZones" => "AvailabilityZone",
         "PreferredAvailabilityZones" => "PreferredAvailabilityZone",

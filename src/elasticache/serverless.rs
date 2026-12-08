@@ -67,6 +67,8 @@ fn validate(input: &Value, action: &str) -> Result<(), Error> {
             "Description" | "Engine" | "MajorEngineVersion" | "UserGroupId"
                 if action != "DeleteServerlessCache" => {}
             "SnapshotRetentionLimit" if value == "0" => {}
+            "FinalSnapshotName" if action == "DeleteServerlessCache" => {}
+            _ if key.starts_with("SnapshotArnsToRestore.SnapshotArn.") && action == "CreateServerlessCache" => {}
             _ if key.starts_with("Tags.Tag.") && action == "CreateServerlessCache" => {}
             _ if key.starts_with("SubnetIds.SubnetId.") && action == "CreateServerlessCache" => {}
             _ if key.starts_with("SecurityGroupIds.SecurityGroupId.")
@@ -192,6 +194,14 @@ pub(super) async fn dispatch(
             let mut db = store.lock()?;
             let tx = db.transaction()?;
             absent(&tx, ctx, "serverlesscache", &name)?;
+            let snapshots = strings(input,"SnapshotArnsToRestore")?;
+            if snapshots.len() > 1 { return Err(invalid("Restore requires exactly one serverless cache snapshot ARN")); }
+            if let Some(snapshot) = snapshots.first() {
+                let (kind,name) = resource(ctx,snapshot)?;
+                if kind != "serverlesscachesnapshot" { return Err(invalid("Expected a serverless cache snapshot ARN")); }
+                let snapshot = super::snapshots::serverless_snapshot(&tx,ctx,name)?;
+                base["SnapshotName"] = snapshot["SnapshotName"].clone();
+            }
             if !subnets.is_empty() {
                 let mut vpc = None;
                 let mut records = vec![];
@@ -250,6 +260,22 @@ pub(super) async fn dispatch(
             let mut db = store.lock()?;
             let tx = db.transaction()?;
             let mut group = load(&tx, ctx, "replicationgroup", &id)?;
+            if group["Status"] != "deleting" {
+                for name in super::replication::cluster_names(&group)? {
+                    super::snapshots::guard_source(&tx,ctx,&load(&tx,ctx,"cluster",&name)?)?;
+                }
+            }
+            if let Some(final_snapshot) = group["Local"].get("FinalSnapshot") {
+                if let Some(requested) = text(input,"FinalSnapshotName") {
+                    let snapshot = super::snapshots::serverless_snapshot(&tx,ctx,requested)?;
+                    if snapshot["Local"]["Id"] != final_snapshot["Id"] {
+                        return Err(invalid("The final snapshot of a pending deletion cannot be changed"));
+                    }
+                }
+            } else if let Some(name) = text(input,"FinalSnapshotName") {
+                let snapshot = super::snapshots::create_serverless(&tx,ctx,&doc,name,&json!({}))?;
+                group["Local"]["FinalSnapshot"] = json!({"Name":snapshot["SnapshotName"],"Id":snapshot["Local"]["Id"]});
+            }
             group["Status"] = json!("deleting");
             for name in super::replication::cluster_names(&group)? {
                 let mut node = load(&tx, ctx, "cluster", &name)?;
