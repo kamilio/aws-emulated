@@ -104,9 +104,10 @@ def test_primary_crash_recovers_lagging_reader_before_automatic_promotion(servic
     root=state.with_suffix('.rds-secure' if encrypted else '.rds')/saved(state)['Local']['Id']
     sql(postgres,old,state,'CREATE TABLE saved(value integer)')
     until(lambda:sql(postgres,preferred,state,"SELECT to_regclass('saved') IS NOT NULL")=='t')
+    standby=next(reader for reader in saved(state)['Local']['Readers'].values() if reader['Member']=='preferred')
     receiver=int(subprocess.check_output([str(postgres/'psql'),'--no-psqlrc','-At','--host=/proc/self/cwd',
-        '--port='+str(saved(state)['Local']['Reader']['Port']),'--username=rdsadmin','--dbname=postgres',
-        '-c','SELECT pid FROM pg_stat_wal_receiver'],cwd=root/'reader'/'pgdata',text=True).strip())
+        '--port='+str(standby['Port']),'--username=rdsadmin','--dbname=postgres',
+        '-c','SELECT pid FROM pg_stat_wal_receiver'],cwd=root/('reader-'+standby['Id'])/'pgdata',text=True).strip())
     old_pid=int((root/'pgdata'/'postmaster.pid').read_text().splitlines()[0])
     os.kill(receiver,signal.SIGSTOP)
     try:
@@ -119,8 +120,12 @@ def test_primary_crash_recovers_lagging_reader_before_automatic_promotion(servic
         assert writer(api)=='writer'
     finally:os.kill(receiver,signal.SIGCONT)
     until(lambda:writer(api)=='preferred')
-    assert sql(postgres,preferred,state,'SELECT value,pg_is_in_recovery() FROM saved')=='42|f'
-    assert sql(postgres,old,state,'SELECT value,pg_is_in_recovery() FROM saved')=='42|t'
+    # Membership changes before every independent standby and relay is ready.
+    def ready(node, expected):
+        try:return sql(postgres,node,state,'SELECT value,pg_is_in_recovery() FROM saved')==expected
+        except AssertionError:return False
+    until(lambda:ready(preferred,'42|f'))
+    until(lambda:ready(old,'42|t'))
     process.kill();process.wait(timeout=15);services('rds',*args)
     assert writer(api)=='preferred' and sql(postgres,preferred,state,'SELECT value FROM saved')=='42'
     for name in ['writer','preferred','fallback']:api.delete_db_instance(DBInstanceIdentifier=name)

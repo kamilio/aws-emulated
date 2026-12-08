@@ -250,18 +250,20 @@ def test_published_credentials_are_ready_on_aurora_readers(emulator, services, p
     cluster = create(api)
     member(api, 'writer', cluster='managed')
     reader = member(api, 'reader', cluster='managed')
+    observer = member(api, 'observer', cluster='managed')
     secret = cluster['MasterUserSecret']['SecretArn']
     # Pause native replay to prove AWSCURRENT is not published ahead of readers.
     from concurrent.futures import ThreadPoolExecutor
     import subprocess
-    reader_data = next(state.with_suffix('.rds').glob('*/reader/pgdata'))
-    port = (reader_data / 'postmaster.pid').read_text().splitlines()[3]
+    previous = credentials(secrets, secret)
+    port = member_sql(postgres, reader, state, 'SELECT inet_server_port()', password=previous[1])
+    reader_data = next(path for path in state.with_suffix('.rds').glob('*/reader-*/pgdata')
+                       if (path/'postmaster.pid').read_text().splitlines()[3] == port)
     def admin(statement):
         subprocess.run([str(postgres / 'psql'), '-XqAt', '--set=ON_ERROR_STOP=1',
                         '--host=/proc/self/cwd', '--port='+port, '--username=rdsadmin',
                         '--dbname=postgres', '--command='+statement], cwd=reader_data,
                        check=True, capture_output=True, timeout=5)
-    previous = credentials(secrets, secret)
     admin('SELECT pg_wal_replay_pause()')
     with ThreadPoolExecutor(max_workers=1) as pool:
         rotation = pool.submit(rotate, api)
@@ -279,17 +281,20 @@ def test_published_credentials_are_ready_on_aurora_readers(emulator, services, p
         rotate(api)
         current, password = credentials(secrets, secret)
         assert current != previous and password != old
-        assert member_sql(postgres, reader, state, 'SELECT pg_is_in_recovery()', password=password) == 't'
-        assert 'password authentication failed' in member_sql(postgres, reader, state, 'SELECT 1', password=old, success=False)
+        for node in [reader, observer]:
+            assert member_sql(postgres, node, state, 'SELECT pg_is_in_recovery()', password=password) == 't'
+            assert 'password authentication failed' in member_sql(postgres, node, state, 'SELECT 1', password=old, success=False)
     api.failover_db_cluster(DBClusterIdentifier='managed', TargetDBInstanceIdentifier='reader')
     assert member_sql(postgres, reader, state, 'SELECT pg_is_in_recovery()', password=password) == 'f'
     rotate(api)
     _, password = credentials(secrets, secret)
-    assert member_sql(postgres, reader, state, 'SELECT 42', password=password) == '42'
+    for node in [reader, observer]:
+        assert member_sql(postgres, node, state, 'SELECT 42', password=password) == '42'
     api.modify_db_cluster(DBClusterIdentifier='managed', ManageMasterUserPassword=False,
                           MasterUserPassword='manually-managed-password', ApplyImmediately=True)
-    assert member_sql(postgres, reader, state, 'SELECT 42', password='manually-managed-password') == '42'
+    for node in [reader, observer]:
+        assert member_sql(postgres, node, state, 'SELECT 42', password='manually-managed-password') == '42'
     error('ResourceNotFoundException', secrets.get_secret_value, SecretId=secret)
-    for name in ['reader', 'writer']:
+    for name in ['observer', 'reader', 'writer']:
         api.delete_db_instance(DBInstanceIdentifier=name)
     api.delete_db_cluster(DBClusterIdentifier='managed', SkipFinalSnapshot=True)

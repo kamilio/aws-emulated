@@ -66,7 +66,7 @@ def test_encrypted_sql_snapshots_copy_restore_and_crash(services,postgres,kind):
     node=saved(state,'cluster' if kind=='cluster' else 'db','application')
     assert not (state.with_suffix('.rds')/node['Local']['Id']).exists()
     assert (state.with_suffix('.rds-secure')/node['Local']['Id']/'pgdata'/'PG_VERSION').exists()
-    if kind=='cluster':assert (state.with_suffix('.rds-secure')/node['Local']['Id']/'reader'/'pgdata'/'PG_VERSION').exists()
+    if kind=='cluster':assert list((state.with_suffix('.rds-secure')/node['Local']['Id']).glob('reader-*/pgdata/PG_VERSION'))
     no_plaintext(state,payload.encode())
     process.kill();process.wait(timeout=15);process,_,_=start(services,postgres)
     assert sql(postgres,address(target),state,'SELECT value FROM saved')==payload

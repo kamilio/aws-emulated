@@ -361,6 +361,13 @@ async fn finish_failover(
     live: &mut HashMap<String, Child>,
     doc: &mut Value,
 ) -> Result<(), Error> {
+    let target = required(&doc["Local"]["Failover"], "Target")?.to_owned();
+    let target_member = load(&*store.lock()?, ctx, "db", &target)?;
+    if doc["Local"].get("Reader").is_none() {
+        doc["Local"]["Reader"] = readers::selected(doc, &target_member)
+            .ok_or_else(|| runtime_error("Promotion target has no native standby"))?.clone();
+        persist(store, ctx, doc)?;
+    }
     if doc["Local"]["Failover"]["Stage"] == "synchronize" {
         // On recovery the old primary may need crash recovery before its last
         // durable commits can reach the reader. Keep its data until promotion.
@@ -371,9 +378,10 @@ async fn finish_failover(
             }
         }
         runtime.start_native(live, doc).await?;
+        readers::prune(runtime, store, ctx, live, doc).await?;
         runtime.reload(doc).await?;
         readers::start_native(runtime, live, doc).await?;
-        readers::catch_up(runtime, doc).await?;
+        readers::catch_up_reader(runtime, doc, &reader).await?;
         doc["Local"]["Failover"]["Stage"] = json!("promote");
         persist(store, ctx, doc)?;
     }
@@ -385,8 +393,23 @@ async fn finish_failover(
         let member = load(&*store.lock()?, ctx, "db", required(entry, "DBInstanceIdentifier")?)?;
         members::stop(runtime, required(&member["Local"], "Id")?).await?;
     }
+    // Keep the selected standby receiving WAL until the primary is fenced.
+    for reader in readers::documents(doc) {
+        if reader["Local"]["Id"] != doc["Local"]["Reader"]["Id"] {
+            multi_az::fence(runtime, live, &reader).await?;
+        }
+    }
     multi_az::promote(runtime, store, ctx, live, doc).await?;
-    let target = required(&doc["Local"]["Failover"], "Target")?.to_owned();
+    if doc["Local"]["Readers"].is_object() {
+        let previous = doc["DBClusterMembers"].as_array().unwrap().iter().find(|entry| entry["IsClusterWriter"] == true)
+            .ok_or_else(|| runtime_error("Cluster has no previous writer"))?;
+        let previous = load(&*store.lock()?, ctx, "db", required(previous, "DBInstanceIdentifier")?)?;
+        let mut reader = doc["Local"]["Reader"].clone();
+        reader["Member"] = previous["DBInstanceIdentifier"].clone();
+        doc["Local"]["Readers"].as_object_mut().unwrap().remove(required(&target_member["Local"], "Id")?);
+        doc["Local"]["Readers"][required(&previous["Local"], "Id")?] = reader;
+        doc["Local"].as_object_mut().unwrap().remove("Reader");
+    }
     for entry in doc["DBClusterMembers"].as_array_mut().unwrap() {
         entry["IsClusterWriter"] = json!(entry["DBInstanceIdentifier"] == target);
     }
@@ -404,8 +427,9 @@ async fn finish_failover(
             }
         }
     }
-    readers::endpoint(runtime, doc).await?;
-    custom_endpoints::reconcile_cluster(store, runtime, ctx, doc).await?;
+    let current = load(&*store.lock()?, ctx, "cluster", required(doc, "DBClusterIdentifier")?)?;
+    readers::endpoint(runtime, &current).await?;
+    custom_endpoints::reconcile_cluster(store, runtime, ctx, &current).await?;
     proxies::reconcile(store, runtime).await
 }
 
@@ -478,6 +502,7 @@ pub(super) async fn finish(
         persist(store, ctx, doc)?;
         return Err(error);
     }
+    readers::prune(runtime, store, ctx, live, doc).await?;
     if doc["Local"]["ReloadPending"] == true {
         if let Err(error) = runtime.reload(doc).await {
             parameters::set_status(doc, "failed-to-apply");
@@ -561,7 +586,7 @@ pub(super) async fn delete_pending(
 ) -> Result<(), Error> {
     let rows = {
         let db = store.lock()?;
-        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='cluster' AND (json_extract(document,'$.Status') IN ('creating','starting','stopping','rebooting','deleting','failing-over') OR json_extract(document,'$.Local.PasswordPending')=1 OR (json_extract(document,'$.Status')='available' AND json_extract(document,'$.Local.ReloadPending')=1) OR (json_extract(document,'$.Status') IN ('available','failed') AND json_extract(document,'$.Local.Reader') IS NOT NULL))")?;
+        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='cluster' AND (json_extract(document,'$.Status') IN ('creating','starting','stopping','rebooting','deleting','failing-over') OR json_extract(document,'$.Local.PasswordPending')=1 OR (json_extract(document,'$.Status')='available' AND json_extract(document,'$.Local.ReloadPending')=1) OR (json_extract(document,'$.Status') IN ('available','failed') AND (json_extract(document,'$.Local.Reader') IS NOT NULL OR json_extract(document,'$.Local.Readers') IS NOT NULL)))")?;
         q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -582,7 +607,7 @@ pub(super) async fn delete_pending(
         let mut doc: Value = serde_json::from_str(&raw)?;
         let result = async {
             if matches!(text(&doc, "Status"), Some("available" | "failed"))
-                && doc["Local"].get("Reader").is_some()
+                && (doc["Local"].get("Reader").is_some() || doc["Local"].get("Readers").is_some())
             {
                 let running = match live.get_mut(required(&doc["Local"], "Id")?) {
                     Some(child) => child.try_wait().map_err(runtime_error)?.is_none(), None => false,
@@ -607,7 +632,7 @@ pub(super) async fn delete_pending(
                     doc["Status"] = json!("failing-over");
                     persist(store, &ctx, &doc)?;
                 } else if doc["Local"]["PasswordPending"] != true && doc["Local"]["ReloadPending"] != true {
-                    return Ok(());
+                    return readers::prune(runtime, store, &ctx, live, &mut doc).await;
                 }
             }
             finish(runtime, store, &ctx, live, &mut doc).await

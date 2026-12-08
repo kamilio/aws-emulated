@@ -116,7 +116,7 @@ def test_endpoint_validation_atomic_admission_and_reader_crash(services,postgres
         db.execute('DROP TRIGGER reject_endpoint')
         document=json.loads(db.execute("SELECT document FROM rds_resources WHERE kind='cluster'").fetchone()[0])
     assert len(api.describe_db_proxy_endpoints()['DBProxyEndpoints'])==2
-    directory=state.with_suffix('.rds')/document['Local']['Id']/'reader'/'pgdata'
+    directory=next((state.with_suffix('.rds')/document['Local']['Id']).glob('reader-*/pgdata'))
     pidfile=directory/'postmaster.pid';pid=int(pidfile.read_text().splitlines()[0]);os.kill(pid,signal.SIGKILL)
     until(lambda: pidfile.exists() and int(pidfile.read_text().splitlines()[0])!=pid)
     reconcile(api)

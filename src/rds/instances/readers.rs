@@ -13,10 +13,37 @@ pub(super) fn writer(cluster: &Value, member: &Value) -> bool {
 }
 
 pub(super) fn document(cluster: &Value) -> Value {
-    json!({"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"StorageEncrypted":cluster["StorageEncrypted"],"Port":cluster["Local"]["Reader"]["Port"], "ReaderEndpoint":cluster["ReaderEndpoint"],
-        "Local":{"Id":cluster["Local"]["Reader"]["Id"],
+    native(cluster, &cluster["Local"]["Reader"])
+}
+
+fn native(cluster: &Value, reader: &Value) -> Value {
+    json!({"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"StorageEncrypted":cluster["StorageEncrypted"],"Port":reader["Port"], "ReaderEndpoint":cluster["ReaderEndpoint"],
+        "Local":{"Id":reader["Id"],"SeparateStandby":reader["Separate"],
             "StandbySource":cluster["Local"]["Id"],
             "Parameters":cluster["Local"]["Parameters"],"ProxyHosts":cluster["Local"]["ProxyHosts"],"CustomEndpointHosts":cluster["Local"]["CustomEndpointHosts"]}})
+}
+
+pub(super) fn selected<'a>(cluster: &'a Value, member: &Value) -> Option<&'a Value> {
+    cluster["Local"]["Readers"]
+        .get(member["Local"]["Id"].as_str()?)
+        .filter(|reader| reader["Retired"] != true)
+        .or_else(|| cluster["Local"].get("Reader"))
+}
+
+pub(super) fn documents(cluster: &Value) -> Vec<Value> {
+    let mut readers = cluster["Local"]["Readers"]
+        .as_object()
+        .into_iter()
+        .flat_map(|readers| readers.values())
+        .filter(|reader| reader["Retired"] != true)
+        .map(|reader| native(cluster, reader))
+        .collect::<Vec<_>>();
+    if let Some(reader) = cluster["Local"].get("Reader") {
+        if !readers.iter().any(|doc| doc["Local"]["Id"] == reader["Id"]) {
+            readers.push(document(cluster));
+        }
+    }
+    readers
 }
 
 pub(super) async fn start(
@@ -25,14 +52,33 @@ pub(super) async fn start(
     ctx: &Context,
     live: &mut HashMap<String, Child>,
     cluster: &mut Value,
+    member: &Value,
 ) -> Result<u16, Error> {
-    if cluster["Local"].get("Reader").is_none() {
-        let listener = TcpListener::bind((runtime.bind, 0)).map_err(runtime_error)?;
-        cluster["Local"]["Reader"] = json!({"Id":uuid::Uuid::new_v4().to_string(),
-            "Port":listener.local_addr().map_err(runtime_error)?.port()});
-        save_database(store,ctx,cluster)?;
+    let member_id = required(&member["Local"], "Id")?;
+    if cluster["Local"]["Readers"].get(member_id).is_none() {
+        // Adopt the former shared standby for the first recovered reader.
+        let mut reader = if let Some(reader) =
+            cluster["Local"].as_object_mut().unwrap().remove("Reader")
+        {
+            reader
+        } else {
+            let listener = TcpListener::bind((runtime.bind, 0)).map_err(runtime_error)?;
+            json!({"Id":uuid::Uuid::new_v4().to_string(),"Port":listener.local_addr().map_err(runtime_error)?.port(),"Separate":true})
+        };
+        reader["Member"] = member["DBInstanceIdentifier"].clone();
+        if !cluster["Local"]["Readers"].is_object() {
+            cluster["Local"]["Readers"] = json!({});
+        }
+        cluster["Local"]["Readers"][member_id] = reader;
+        save_database(store, ctx, cluster)?;
     }
-    start_native(runtime,live,cluster).await
+    start_reader(
+        runtime,
+        live,
+        cluster,
+        &native(cluster, &cluster["Local"]["Readers"][member_id]),
+    )
+    .await
 }
 
 pub(super) async fn start_native(
@@ -41,13 +87,22 @@ pub(super) async fn start_native(
     cluster: &Value,
 ) -> Result<u16, Error> {
     let reader = document(cluster);
+    start_reader(runtime, live, cluster, &reader).await
+}
+
+async fn start_reader(
+    runtime: &Databases,
+    live: &mut HashMap<String, Child>,
+    cluster: &Value,
+    reader: &Value,
+) -> Result<u16, Error> {
     let id = required(&reader["Local"], "Id")?;
     if let Some(child) = live.get_mut(id)
         && child.try_wait().map_err(runtime_error)?.is_none()
     {
-        return Ok(native_port(&reader)? as u16);
+        return Ok(native_port(reader)? as u16);
     }
-    let directory = runtime.directory(&reader)?;
+    let directory = runtime.directory(reader)?;
     private_directory(&directory).map_err(runtime_error)?;
     let data = directory.join("pgdata");
     let source = runtime.directory(cluster)?.join("pgdata");
@@ -126,22 +181,31 @@ pub(super) async fn start_native(
         .as_bytes(),
     )?;
     private_write(&data.join("standby.signal"), b"")?;
-    runtime.start_native(live, &reader).await?;
-    if let Err(error) = catch_up(runtime, cluster).await {
-        stop(live, cluster).await;
+    runtime.start_native(live, reader).await?;
+    if let Err(error) = catch_up_reader(runtime, cluster, reader).await {
+        if let Some(mut child) = live.remove(id) {
+            stop_child(&mut child).await;
+        }
         return Err(error);
     }
-    Ok(native_port(&reader)? as u16)
+    Ok(native_port(reader)? as u16)
 }
 
 // Readiness and credential publication must wait for replay. Aurora writes remain
 // asynchronous; Multi-AZ instances configure synchronous acknowledgment.
 pub(super) async fn catch_up(runtime: &Databases, cluster: &Value) -> Result<(), Error> {
-    if cluster["Local"].get("Reader").is_none() {
-        return Ok(());
+    for reader in documents(cluster) {
+        catch_up_reader(runtime, cluster, &reader).await?;
     }
-    let reader = document(cluster);
-    let data = runtime.directory(&reader)?.join("pgdata");
+    Ok(())
+}
+
+pub(super) async fn catch_up_reader(
+    runtime: &Databases,
+    cluster: &Value,
+    reader: &Value,
+) -> Result<(), Error> {
+    let data = runtime.directory(reader)?.join("pgdata");
     // A stopped reader will catch up as part of its own startup.
     if !data.join("postmaster.pid").exists() {
         return Ok(());
@@ -159,7 +223,7 @@ pub(super) async fn catch_up(runtime: &Databases, cluster: &Value) -> Result<(),
         let replayed = runtime
             .sql(
                 &data,
-                native_port(&reader)?,
+                native_port(reader)?,
                 &format!(
                     "SELECT pg_is_in_recovery() AND pg_last_wal_replay_lsn() >= {}::pg_lsn;",
                     quote(lsn.trim())
@@ -177,11 +241,87 @@ pub(super) async fn catch_up(runtime: &Databases, cluster: &Value) -> Result<(),
     Ok(())
 }
 
+// Keep stale descriptors until their physical slot and data have been removed.
+// A stopped cluster defers slot cleanup until its primary is running again.
+pub(super) async fn prune(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    live: &mut HashMap<String, Child>,
+    cluster: &mut Value,
+) -> Result<(), Error> {
+    let stale = cluster["Local"]["Readers"]
+        .as_object()
+        .into_iter()
+        .flat_map(|readers| readers.iter())
+        .filter(|(_, reader)| {
+            reader["Retired"] == true
+                || !cluster["DBClusterMembers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|member| {
+                        member["IsClusterWriter"] == false
+                            && member["DBInstanceIdentifier"] == reader["Member"]
+                    })
+        })
+        .map(|(id, reader)| (id.clone(), native(cluster, reader)))
+        .collect::<Vec<_>>();
+    if stale.is_empty() {
+        return Ok(());
+    }
+    for (id, _) in &stale {
+        cluster["Local"]["Readers"][id]["Retired"] = json!(true);
+    }
+    save_database(store, ctx, cluster)?;
+    let running = match live.get_mut(required(&cluster["Local"], "Id")?) {
+        Some(child) => child.try_wait().map_err(runtime_error)?.is_none(),
+        None => false,
+    };
+    for (id, reader) in stale {
+        multi_az::fence(runtime, live, &reader).await?;
+        if !running {
+            continue;
+        }
+        let slot = format!(
+            "reader_{}",
+            uuid::Uuid::parse_str(required(&reader["Local"], "Id")?)
+                .map_err(runtime_error)?
+                .simple()
+        );
+        runtime.sql(&runtime.directory(cluster)?.join("pgdata"), native_port(cluster)?,
+            &format!("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name={};", quote(&slot))).await?;
+        let directory = runtime.directory(&reader)?;
+        match fs::remove_dir_all(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(runtime_error(error)),
+        }
+        cluster["Local"]["Readers"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&id);
+        save_database(store, ctx, cluster)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn stop(live: &mut HashMap<String, Child>, cluster: &Value) {
-    if let Some(id) = cluster["Local"]["Reader"]["Id"].as_str()
-        && let Some(mut child) = live.remove(id)
-    {
-        stop_child(&mut child).await;
+    let mut readers = documents(cluster);
+    readers.extend(
+        cluster["Local"]["Readers"]
+            .as_object()
+            .into_iter()
+            .flat_map(|readers| readers.values())
+            .filter(|reader| reader["Retired"] == true)
+            .map(|reader| native(cluster, reader)),
+    );
+    for reader in readers {
+        if let Some(id) = reader["Local"]["Id"].as_str()
+            && let Some(mut child) = live.remove(id)
+        {
+            stop_child(&mut child).await;
+        }
     }
 }
 
@@ -194,8 +334,8 @@ pub(super) fn running(
         return Ok(true);
     }
     Ok(
-        match cluster["Local"]["Reader"]["Id"]
-            .as_str()
+        match selected(cluster, member)
+            .and_then(|reader| reader["Id"].as_str())
             .and_then(|id| live.get_mut(id))
         {
             Some(child) => child.try_wait().map_err(runtime_error)?.is_none(),
@@ -205,16 +345,18 @@ pub(super) fn running(
 }
 
 pub(super) async fn reload(runtime: &Databases, cluster: &Value) -> Result<(), Error> {
-    if cluster["Local"].get("Reader").is_some()
-        && (cluster["MultiAZ"] == true || cluster["DBClusterMembers"]
+    if cluster["MultiAZ"] == true
+        || cluster["DBClusterMembers"]
             .as_array()
             .is_some_and(|members| {
                 members
                     .iter()
                     .any(|member| member["IsClusterWriter"] == false)
-            }))
+            })
     {
-        runtime.reload(&document(cluster)).await?;
+        for reader in documents(cluster) {
+            runtime.reload(&reader).await?;
+        }
     }
     Ok(())
 }
@@ -260,30 +402,41 @@ pub(super) async fn endpoint(runtime: &Databases, cluster: &Value) -> Result<(),
                 .iter()
                 .any(|member| member["IsClusterWriter"] == false)
         });
-    let target = if has_readers {
-        // Recovery starts member listeners in sequence; wait for the first reader
-        // to initialize the shared standby before switching the cluster endpoint.
-        let Some(port) = cluster["Local"]["Reader"]["Port"].as_u64() else {
-            return Ok(());
-        };
-        port as u16
+    let targets = if has_readers {
+        let relays = runtime.relays.lock().map_err(runtime_error)?;
+        let mut ports = cluster["Local"]["Readers"]
+            .as_object()
+            .into_iter()
+            .flat_map(|readers| readers.iter())
+            .filter(|(id, reader)| {
+                reader["Retired"] != true
+                    && relays.contains_key(*id)
+                    && cluster["DBClusterMembers"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|member| {
+                            member["DBInstanceIdentifier"] == reader["Member"]
+                                && member["IsClusterWriter"] == false
+                        })
+            })
+            .filter_map(|(_, reader)| reader["Port"].as_u64().map(|port| port as u16))
+            .collect::<Vec<_>>();
+        if ports.is_empty()
+            && let Some(port) = cluster["Local"]["Reader"]["Port"].as_u64()
+        {
+            ports.push(port as u16);
+        }
+        ports
     } else {
-        native_port(cluster)? as u16
+        vec![native_port(cluster)? as u16]
     };
     let id = format!("{}:reader-endpoint", required(&cluster["Local"], "Id")?);
-    let changed = runtime
-        .relays
-        .lock()
-        .map_err(runtime_error)?
-        .get(&id)
-        .is_some_and(|relay| relay.targets.borrow().as_slice() != [target]);
-    if changed {
-        stop_endpoint(runtime, cluster).await?;
-    }
+
     members::start(
         runtime,
         &json!({"Local":{"Id":id},"Port":cluster["Port"]}),
         address,
-        vec![target],
+        targets,
     )
 }

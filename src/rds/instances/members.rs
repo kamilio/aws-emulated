@@ -222,6 +222,19 @@ fn membership(db: &Connection, ctx: &Context, doc: &Value, deleting: bool) -> Re
         }
         values[preferred.expect("nonempty members").0]["IsClusterWriter"] = json!(true);
     }
+    if deleting {
+        // Persist retirement with membership removal so recreating a name cannot
+        // reattach its old physical standby after interrupted cleanup.
+        let writer = values.iter().find(|member| member["IsClusterWriter"] == true)
+            .map(|member| member["DBInstanceIdentifier"].clone());
+        if let Some(readers) = cluster["Local"]["Readers"].as_object_mut() {
+            for (id, reader) in readers {
+                if doc["Local"]["Id"] == *id || writer.as_ref() == Some(&reader["Member"]) {
+                    reader["Retired"] = json!(true);
+                }
+            }
+        }
+    }
     parameters::status(&mut cluster);
     save(
         db,
@@ -400,7 +413,8 @@ pub(super) async fn finish(
         )?;
             tx.commit()?;
         }
-        let cluster = parent(&*store.lock()?, ctx, doc)?;
+        let mut cluster = parent(&*store.lock()?, ctx, doc)?;
+        readers::prune(runtime, store, ctx, live, &mut cluster).await?;
         if cluster["Status"] == "available" {
             let remaining = list(&*store.lock()?, ctx, "db")?;
             for mut member in remaining.into_iter().filter(|member| {
@@ -441,12 +455,16 @@ pub(super) async fn finish(
     }
     if doc["DBInstanceStatus"] == "rebooting" {
         stop(runtime, &id).await?;
+        if !readers::writer(&cluster, doc)
+            && let Some(reader) = readers::selected(&cluster, doc)
+            && let Some(mut child) = live.remove(required(reader, "Id")?)
+        { stop_child(&mut child).await; }
     }
     runtime.start(live, &cluster).await?;
     let port = if readers::writer(&cluster, doc) {
         native_port(&cluster)? as u16
     } else {
-        readers::start(runtime, store, ctx, live, &mut cluster).await?
+        readers::start(runtime, store, ctx, live, &mut cluster, doc).await?
     };
     let changed = runtime
         .relays

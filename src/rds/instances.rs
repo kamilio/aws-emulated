@@ -114,7 +114,9 @@ impl Databases {
         } else { &self.root };
         if let Some(source) = text(&document["Local"], "StandbySource") {
             uuid::Uuid::parse_str(source).map_err(runtime_error)?;
-            Ok(root.join(source).join("reader"))
+            Ok(root.join(source).join(if document["Local"]["SeparateStandby"] == true {
+                format!("reader-{id}")
+            } else { "reader".into() }))
         } else {
             Ok(root.join(id))
         }
@@ -625,9 +627,10 @@ impl Databases {
                 quote(required(value, "ParameterValue")?)
             ));
         }
+        // Allow fifteen Aurora readers plus concurrent base-backup senders.
         // Keep startup-only replication settings explicit across Multi-AZ changes.
         // Removing them on reload after promotion requires a PostgreSQL restart.
-        config.push_str("wal_level = replica\nmax_wal_senders = 10\nmax_replication_slots = 10\nmax_slot_wal_keep_size = '256MB'\nhot_standby = on\n");
+        config.push_str("wal_level = replica\nmax_wal_senders = 20\nmax_replication_slots = 20\nmax_slot_wal_keep_size = '256MB'\nhot_standby = on\n");
         config.push_str(&history::configuration(self, document)?);
         if document["MultiAZ"] == true || document["Local"].get("Failover").is_some() {
             let slot = multi_az::slot(document)?;

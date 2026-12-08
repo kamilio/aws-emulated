@@ -61,7 +61,7 @@ def test_readers_enforce_recovery_and_follow_writer_changes(services, postgres, 
     sql(postgres, original, state, 'INSERT INTO jobs VALUES(3)')
     api.delete_db_instance(DBInstanceIdentifier='writer')
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
-    assert not list(state.with_suffix('.rds').glob('*/reader'))
+    assert not list(state.with_suffix('.rds').glob('*/reader*'))
 
 
 def test_reader_crash_and_disposable_copy_recovery(services, postgres):
@@ -71,7 +71,7 @@ def test_reader_crash_and_disposable_copy_recovery(services, postgres):
     original = create(api)
     reader = create(api, 'reader')
     sql(postgres, original, state, 'CREATE TABLE jobs(id int); INSERT INTO jobs VALUES(1)')
-    reader_data = next(state.with_suffix('.rds').glob('*/reader/pgdata'))
+    reader_data = next(state.with_suffix('.rds').glob('*/reader-*/pgdata'))
     pid = int((reader_data / 'postmaster.pid').read_text().splitlines()[0])
     os.kill(pid, signal.SIGKILL)
     sql(postgres, original, state, 'INSERT INTO jobs VALUES(2)')

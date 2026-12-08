@@ -173,7 +173,7 @@ async fn reconcile_one(
     let endpoints = endpoints::refresh(&*store.lock()?, ctx, doc)?;
     let selected = target(&*store.lock()?, ctx, doc)?;
     let mut port = 0;
-    let mut reader_port = 0;
+    let mut reader_ports = Vec::new();
     let mut id = "none".to_owned();
     if let Some(mut selected) = selected {
         id = required(&selected["Local"], "Id")?.to_owned();
@@ -217,9 +217,7 @@ async fn reconcile_one(
                 {
                     let member = load(&db, ctx, "db", required(member, "DBInstanceIdentifier")?)?;
                     if member["DBInstanceStatus"] == "available" {
-                        reader_port =
-                            selected["Local"]["Reader"]["Port"].as_u64().unwrap_or(0) as u16;
-                        break;
+                        reader_ports.push(native_port(&member)? as u16);
                     }
                 }
             }
@@ -261,19 +259,10 @@ async fn reconcile_one(
             required(&endpoint["Local"], "Id")?
         );
         let target = if endpoint["TargetRole"] == "READ_ONLY" {
-            reader_port
+            reader_ports.clone()
         } else {
-            port
+            vec![port]
         };
-        let restart = runtime
-            .relays
-            .lock()
-            .map_err(runtime_error)?
-            .get(&key)
-            .is_some_and(|relay| relay.targets.borrow().as_slice() != [target]);
-        if restart {
-            members::stop(runtime, &key).await?;
-        }
         let address = required(&endpoint, "Endpoint")?
             .parse::<IpAddr>()
             .map_err(runtime_error)?;
@@ -281,7 +270,7 @@ async fn reconcile_one(
             runtime,
             &json!({"Local":{"Id":key},"Port":5432,"RequireTLS":doc["RequireTLS"]}),
             address,
-            vec![target],
+            target,
         )?;
     }
     doc["Status"] = json!("available");
