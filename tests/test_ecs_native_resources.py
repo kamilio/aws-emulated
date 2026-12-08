@@ -145,6 +145,13 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator,
         rds.create_db_instance(DBInstanceIdentifier='aurora-'+member,DBClusterIdentifier='aurora',
             Engine='aurora-postgresql',DBInstanceClass='db.t3.medium')
     databases=[db]+[{'Address':aurora[field],'Port':aurora['Port']} for field in ['Endpoint','ReaderEndpoint']]
+    secret=client(endpoint,'secretsmanager').create_secret(Name='proxy-login',
+        SecretString=json.dumps({'username':'developer','password':'local-password'}))['ARN']
+    proxy=rds.create_db_proxy(DBProxyName='aurora-proxy',EngineFamily='POSTGRES',
+        RoleArn='arn:aws:iam::000000000000:role/local-proxy',VpcSubnetIds=subnets,VpcSecurityGroupIds=[group],
+        RequireTLS=True,Auth=[{'AuthScheme':'SECRETS','SecretArn':secret,'IAMAuth':'DISABLED'}])['DBProxy']
+    rds.register_db_proxy_targets(DBProxyName='aurora-proxy',DBClusterIdentifiers=['aurora'])
+    databases.append({'Address':proxy['Endpoint'],'Port':5432})
     cache.create_cache_subnet_group(CacheSubnetGroupName='app',CacheSubnetGroupDescription='app',SubnetIds=subnets)
     cached=cache.create_replication_group(ReplicationGroupId='app',ReplicationGroupDescription='app',Engine='valkey',EngineVersion='8.1',
         CacheNodeType='cache.t3.micro',NumCacheClusters=1,CacheSubnetGroupName='app',SecurityGroupIds=[group],

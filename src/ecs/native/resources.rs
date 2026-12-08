@@ -130,6 +130,11 @@ fn destinations(store: &Store, network: &Value) -> Result<BTreeMap<SocketAddr, S
     let db = store.lock()?;
     let mut addresses = BTreeSet::new();
     for (kind, _, document) in documents(&db, "rds_resources", account, region)? {
+        if kind == "db-proxy" && document["VpcId"] == vpc {
+            if let Some(host) = document["Endpoint"].as_str() {
+                addresses.extend(address(host, 5432));
+            }
+        }
         if kind == "db" && document["DBSubnetGroup"]["VpcId"] == vpc {
             endpoints(&document["Endpoint"], &mut addresses);
         }

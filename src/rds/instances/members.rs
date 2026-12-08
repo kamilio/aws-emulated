@@ -1,6 +1,7 @@
-//! Aurora members own stable TCP listeners; their cluster owns PostgreSQL and its data.
+//! Stable PostgreSQL TCP listeners for Aurora members and RDS proxies.
 use super::*;
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     task::{JoinHandle, JoinSet},
 };
@@ -96,6 +97,7 @@ pub(super) fn start(
         runtime.bind
     };
     let target = (address, port);
+    let require_tls = doc["RequireTLS"] == true;
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
@@ -105,6 +107,24 @@ pub(super) fn start(
                     let Ok((mut client, _)) = accepted else { break };
                     connections.spawn(async move {
                         if let Ok(Ok(mut upstream)) = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(target)).await {
+                            if require_tls {
+                                let mut header = [0;8];
+                                let negotiation = tokio::time::timeout(Duration::from_secs(5), async {
+                                    client.read_exact(&mut header).await?;
+                                    // libpq can negotiate GSS encryption before requesting TLS.
+                                    if header == [0,0,0,8,4,210,22,48] {
+                                        client.write_all(b"N").await?;
+                                        client.read_exact(&mut header).await?;
+                                    }
+                                    // PostgreSQL cancellation is a separate, token-authenticated
+                                    // connection; it must work even when SQL sessions require TLS.
+                                    if header != [0,0,0,8,4,210,22,47] && header != [0,0,0,16,4,210,22,46] {
+                                        return Err(std::io::Error::other("TLS is required"));
+                                    }
+                                    upstream.write_all(&header).await
+                                }).await;
+                                if !matches!(negotiation,Ok(Ok(()))) { return; }
+                            }
                             let _ = client.set_nodelay(true);
                             let _ = upstream.set_nodelay(true);
                             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;

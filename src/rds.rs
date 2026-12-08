@@ -366,6 +366,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
                 "DBClusterNotFoundFault"
             } else if kind == "db" {
                 "DBInstanceNotFound"
+            } else if kind == "db-proxy" {
+                "DBProxyNotFoundFault"
             } else {
                 "DBSubnetGroupNotFoundFault"
             },
@@ -468,7 +470,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot") || name.is_empty() {
+    if !matches!(kind, "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
@@ -554,7 +556,8 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         .as_object()
         .ok_or_else(|| invalid("Expected Query fields"))?
     {
-        if let Some(tail) = key.strip_prefix(&format!("{prefix}.{member}.")) {
+        if let Some(tail) = key.strip_prefix(&format!("{prefix}.{member}."))
+            .or_else(|| key.strip_prefix(&format!("{prefix}.member."))) {
             let (index, field) = tail.split_once('.').unwrap_or((tail, "Value"));
             let index = index
                 .parse::<usize>()

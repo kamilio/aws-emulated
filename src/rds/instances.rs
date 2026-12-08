@@ -26,6 +26,7 @@ mod engines;
 mod clusters;
 mod members;
 mod readers;
+mod proxies;
 mod pglite;
 mod snapshots;
 mod backups;
@@ -244,6 +245,7 @@ impl Databases {
         }
         clusters::recover(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, true).await?;
+        proxies::reconcile(store, self).await?;
         snapshots::recover(store, self).await?;
         backups::cleanup(store, self)?;
         Ok(())
@@ -383,6 +385,7 @@ impl Databases {
                 tracing::warn!(%error, "PostgreSQL deletion failed");
             }
         }
+        proxies::reconcile(store, self).await?;
         Ok(())
     }
     async fn complete_deletion(
@@ -468,6 +471,7 @@ impl Databases {
         }
         let mut hosts = vec![self.host.as_str()];
         if let Some(reader) = document["ReaderEndpoint"].as_str() { hosts.push(reader); }
+        hosts.extend(document["Local"]["ProxyHosts"].as_array().into_iter().flatten().filter_map(Value::as_str));
         crate::tls::ensure_certificate_for_hosts(&self.root, &directory, &hosts).await?;
         self.configure(document)?;
         let log = OpenOptions::new()
@@ -673,6 +677,7 @@ impl Databases {
             .map_err(|_| runtime_error("PostgreSQL admin command timed out"))?
     }
     async fn remove(&self, document: &Value) -> Result<(), Error> {
+        proxies::stop_target(self, document).await?;
         let path = self.directory(document)?;
         let pid_file = path.join("pgdata/postmaster.pid");
         for attempt in 0..200 {
@@ -727,6 +732,9 @@ pub async fn dispatch_discovered(
     input: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    if action.contains("DBProx") {
+        return proxies::dispatch(store, databases, ctx, action, input).await;
+    }
     if matches!(
         action,
         "CreateDBSubnetGroup" | "ModifyDBSubnetGroup" | "DeleteDBSubnetGroup"
