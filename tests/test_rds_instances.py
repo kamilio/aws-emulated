@@ -122,6 +122,36 @@ def test_instance_validation_and_resource_isolation(emulator, postgres):
     api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
 
 
+def test_storage_growth_settings_preserve_data_and_validate_combined_changes(emulator, postgres):
+    process, endpoint, state = emulator('--postgres-bin', str(postgres)); api = client(endpoint)
+    for maximum in [-1, 19, 21]:
+        error('InvalidParameterValue', create, api=api, MaxAllocatedStorage=maximum)
+    assert not api.describe_db_instances()['DBInstances']
+    instance = create(api, MaxAllocatedStorage=100, StorageType='gp3')
+    assert instance['AllocatedStorage'] == 20 and instance['MaxAllocatedStorage'] == 100
+    sql(postgres, instance, state, "CREATE TABLE saved(value text); INSERT INTO saved VALUES('storage-settings')")
+    for values in [dict(MaxAllocatedStorage=21), dict(AllocatedStorage=101),
+                   dict(AllocatedStorage=30, MaxAllocatedStorage=32), dict(AllocatedStorage=19, MaxAllocatedStorage=100)]:
+        error('InvalidParameterValue', api.modify_db_instance, DBInstanceIdentifier='application', ApplyImmediately=True, **values)
+        current = api.describe_db_instances()['DBInstances'][0]
+        assert current['AllocatedStorage'] == 20 and current['MaxAllocatedStorage'] == 100
+    current = api.modify_db_instance(DBInstanceIdentifier='application', AllocatedStorage=30, MaxAllocatedStorage=33,
+                                    ApplyImmediately=True)['DBInstance']
+    assert current['AllocatedStorage'] == 30 and current['MaxAllocatedStorage'] == 33
+    # AWS applies the autoscaling setting immediately even without ApplyImmediately.
+    current = api.modify_db_instance(DBInstanceIdentifier='application', MaxAllocatedStorage=30, ApplyImmediately=False)['DBInstance']
+    assert current['MaxAllocatedStorage'] == 30
+    current = api.modify_db_instance(DBInstanceIdentifier='application', MaxAllocatedStorage=100)['DBInstance']
+    assert current['MaxAllocatedStorage'] == 100 and current['Endpoint'] == instance['Endpoint']
+    process.kill(); process.wait(timeout=15); emulator()
+    current = api.describe_db_instances()['DBInstances'][0]
+    assert current['AllocatedStorage'] == 30 and current['MaxAllocatedStorage'] == 100
+    assert sql(postgres, current, state, 'SELECT value FROM saved') == 'storage-settings'
+    current = api.modify_db_instance(DBInstanceIdentifier='application', MaxAllocatedStorage=0, ApplyImmediately=True)['DBInstance']
+    assert current['MaxAllocatedStorage'] == 0
+    api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
+
+
 def test_postmaster_crash_recovers_existing_sql_data(emulator, postgres):
     process, endpoint, state = emulator('--postgres-bin', str(postgres))
     api = client(endpoint)

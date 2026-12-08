@@ -977,6 +977,10 @@ pub async fn dispatch_discovered(
                                     .as_str()
                                     .and_then(|v| v.split('.').next()) => {}
                     "ApplyImmediately" if value == "true" => {}
+                    "ApplyImmediately" if value == "false"
+                        && input.get("MaxAllocatedStorage").is_some()
+                        && input.as_object().unwrap().keys().all(|key| matches!(key.as_str(),
+                            "Action" | "Version" | "DBInstanceIdentifier" | "MaxAllocatedStorage" | "ApplyImmediately")) => {}
                     "ApplyImmediately" => {
                         return Err(Error::unsupported(
                             "Deferred RDS modifications; set ApplyImmediately=true",
@@ -1012,12 +1016,18 @@ pub async fn dispatch_discovered(
                             .ok_or_else(|| invalid("AllocatedStorage cannot shrink"))?;
                         document[key] = json!(storage);
                     }
+                    "MaxAllocatedStorage" => {}
                     "PreferredBackupWindow" | "PreferredMaintenanceWindow" => {
                         document[key] = json!(required(input, key)?)
                     }
                     _ => return Err(Error::unsupported(&format!("RDS ModifyDBInstance {key}"))),
                 }
             }
+            document["MaxAllocatedStorage"] = json!(max_allocated_storage(
+                input,
+                document["AllocatedStorage"].as_u64().unwrap_or(20),
+                document["MaxAllocatedStorage"].as_u64().unwrap_or(0),
+            )?);
             if modify_credentials(store, databases, ctx, input, &mut document, #[cfg(feature = "discovery")] services).await? {
                 return Ok(json!({"DBInstance":public(document)}));
             }
@@ -1186,6 +1196,21 @@ impl Databases {
     }
 }
 
+// Local files grow on the host filesystem. Preserve AWS storage settings without
+// reserving GiBs or imposing a local disk quota.
+fn max_allocated_storage(input: &Value, allocated: u64, default: u64) -> Result<u64, Error> {
+    let maximum = match text(input, "MaxAllocatedStorage") {
+        Some(value) => value.parse::<u64>()
+            .map_err(|_| invalid("MaxAllocatedStorage must be a nonnegative integer"))?,
+        None => default,
+    };
+    if maximum != 0 && maximum != allocated
+        && maximum < allocated.saturating_add(allocated.div_ceil(10)) {
+        return Err(invalid("MaxAllocatedStorage must equal AllocatedStorage to disable autoscaling, or be at least 10% greater"));
+    }
+    Ok(maximum)
+}
+
 fn create(
     db: &Connection,
     runtime: &Databases,
@@ -1243,6 +1268,7 @@ fn create(
             | "DBInstanceIdentifier"
             | "DBInstanceClass"
             | "AllocatedStorage"
+            | "MaxAllocatedStorage"
             | "StorageType"
             | "MasterUsername"
             | "MasterUserPassword"
@@ -1266,7 +1292,7 @@ fn create(
             | "EnableCustomerOwnedIp"
             | "DedicatedLogVolume"
                 if value == "false" => {}
-            "BackupRetentionPeriod" | "MonitoringInterval" | "MaxAllocatedStorage"
+            "BackupRetentionPeriod" | "MonitoringInterval"
                 if value == "0" => {}
             "LicenseModel" if value == "postgresql-license" => {}
             "NetworkType" if value == "IPV4" => {}
@@ -1298,6 +1324,7 @@ fn create(
             "AllocatedStorage cannot be smaller than the snapshot",
         ));
     }
+    let maximum = max_allocated_storage(input, storage, 0)?;
     let storage_type = text(input, "StorageType")
         .or_else(|| snapshot.and_then(|s| s["StorageType"].as_str()))
         .unwrap_or("gp2");
@@ -1385,6 +1412,7 @@ fn create(
     let encrypted = snapshot.is_some_and(|source| source["Encrypted"] == true);
     if encrypted && text(input,"StorageEncrypted") == Some("false") { return Err(invalid("An encrypted snapshot cannot be restored without encryption")); }
     document["StorageEncrypted"] = json!(clusters::boolean(input,"StorageEncrypted",encrypted)?);
+    document["MaxAllocatedStorage"] = json!(maximum);
 
     if snapshot.is_none() && input.get("DBName").is_none() {
         document.as_object_mut().expect("instance").remove("DBName");
