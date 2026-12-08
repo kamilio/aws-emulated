@@ -10,13 +10,14 @@ from test_elasticache_serverless import ready as serverless_ready
 from test_elasticache_streams import streams
 from test_rds import client
 from test_rds_clusters import create as cluster
+from test_rds_cluster_snapshots import snapshot, restore
 from test_rds_instances import postgres, sql
 from test_rds_members import create as member
 
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL and Valkey')
 
 
-def test_transactional_outbox_and_worker_crash_recovery(streams, services, postgres):
+def test_transactional_outbox_worker_crash_and_database_restore(streams, services, postgres):
     _, endpoint, state = services('rds', '--postgres-bin', str(postgres))
     rds = client(endpoint)
     database = cluster(rds, EnableHttpEndpoint=True,
@@ -42,6 +43,7 @@ def test_transactional_outbox_and_worker_crash_recovery(streams, services, postg
     assert sql(postgres, reader, state, 'SELECT count(*) FROM jobs') == '0'
     data.commit_transaction(resourceArn=request['resourceArn'], secretArn=secret, transactionId=transaction)
     until(lambda: sql(postgres, reader, state, 'SELECT count(*) FROM jobs') == '1')
+    snapshot(rds)
 
     key = '{jobs}:agent-turns'
     enqueue = """
@@ -88,7 +90,34 @@ def test_transactional_outbox_and_worker_crash_recovery(streams, services, postg
     assert connection.xpending(key, 'agents')['pending'] == 0
     assert connection.xreadgroup('agents', 'replacement', {key: '>'}, block=20) == []
     until(lambda: sql(postgres, reader, state, 'SELECT completions FROM jobs') == '1')
-    for name in ['reader', 'writer']:
+    # The database backup predates completion, but the queue has already
+    # acknowledged and trimmed that work. Restoring SQL does not rewind Valkey.
+    assert connection.xdel(key, message) == 1
+    restored = restore(rds, ServerlessV2ScalingConfiguration=dict(MinCapacity=.5, MaxCapacity=4))
+    rds.enable_http_endpoint(ResourceArn=restored['DBClusterArn'])
+    member(rds, 'restored-writer', cluster='restored', DBInstanceClass='db.serverless')
+    restored_reader = member(rds, 'restored-reader', cluster='restored', DBInstanceClass='db.serverless')
+    request = dict(request, resourceArn=restored['DBClusterArn'])
+    assert data.execute_statement(**request, sql='SELECT completions FROM jobs')['records'] == [[{'longValue': 0}]]
+    assert sql(postgres, restored_reader, state, 'SELECT count(*) FROM effects') == '0'
+    assert connection.eval(enqueue, 2, key, '{jobs}:dedup:'+job_id, job_id) == message
+    assert connection.xlen(key) == 0
+    # A new database resource needs its own deduplication namespace. Replaying
+    # its durable outbox must not be suppressed by the old resource's markers.
+    recovered_key = '{jobs}:recovered:'+restored['DbClusterResourceId']
+    connection.xgroup_create(recovered_key, 'agents', id='0', mkstream=True)
+    pending = data.execute_statement(**request, sql='SELECT job_id FROM outbox WHERE NOT published')['records']
+    assert pending == [[{'stringValue': job_id}]]
+    recovered = connection.eval(enqueue, 2, recovered_key, recovered_key+':dedup:'+job_id, job_id)
+    assert connection.xreadgroup('agents', 'recovery', {recovered_key: '>'})[0][1] == [(recovered, {b'job_id': job_id.encode()})]
+    apply_effect_once()
+    apply_effect_once()
+    assert connection.xack(recovered_key, 'agents', recovered) == 1
+    until(lambda: sql(postgres, restored_reader, state, 'SELECT completions FROM jobs') == '1')
+    assert sql(postgres, reader, state, 'SELECT completions FROM jobs') == '1'
+    for name in ['reader', 'writer', 'restored-reader', 'restored-writer']:
         rds.delete_db_instance(DBInstanceIdentifier=name)
-    rds.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
+    for name in ['application', 'restored']:
+        rds.delete_db_cluster(DBClusterIdentifier=name, SkipFinalSnapshot=True)
+    rds.delete_db_cluster_snapshot(DBClusterSnapshotIdentifier='backup')
     secrets.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True)
