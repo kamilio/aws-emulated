@@ -17,6 +17,30 @@ def summaries(api, algorithm='EC_prime256v1', export='ENABLED'):
     return api.list_certificates(Includes={'keyTypes': [algorithm], 'exportOption': export})['CertificateSummaryList']
 
 
+def test_local_task_trust_contains_only_issued_authority_and_survives_restart(emulator):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    def bundle():
+        response = requests.get(endpoint + '/_aws/ca.pem', timeout=5)
+        response.raise_for_status()
+        assert 'PRIVATE KEY' not in response.text
+        return response.text
+    before = bundle()
+    imported_root = certificate('Imported root', ca=True)
+    api.import_certificate(**material(certificate(issuer=imported_root), [imported_root]))
+    assert bundle() == before
+    arn = api.request_certificate(DomainName='service.example.test', KeyAlgorithm='EC_prime256v1',
+        ValidationMethod='DNS')['CertificateArn']
+    issued = api.get_certificate(CertificateArn=arn)
+    combined = bundle()
+    assert issued['CertificateChain'] in combined
+    assert issued['Certificate'] not in combined
+    assert material(imported_root)['Certificate'].decode() not in combined
+    process.terminate(); process.wait(timeout=20)
+    emulator()
+    assert bundle() == combined
+
+
 def tls_connection(exported, passphrase, path, hostname='export.example.com'):
     cert = path / 'certificate.pem'; key = path / 'key.pem'
     cert.write_text(exported['Certificate'] + exported['CertificateChain'])

@@ -1465,6 +1465,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bundle = (|| -> Result<String, aws_mock::Error> {
                 let mut certificates = std::collections::BTreeSet::new();
                 certificates.extend(api);
+                #[cfg(feature = "acm")]
+                certificates.extend(aws_mock::acm::certificate_authority(&app.store)?);
                 #[cfg(feature = "rds")]
                 certificates.extend(app.databases.certificate_authority()?);
                 #[cfg(feature = "elasticache")]

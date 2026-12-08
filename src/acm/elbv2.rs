@@ -32,14 +32,7 @@ fn material(db: &Connection, ctx: &Context, request: &Value) -> Result<Value, Er
 
 pub fn service(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     if action == "GetCertificateAuthority" {
-        let root: Option<String> = store
-            .lock()?
-            .query_row(
-                "SELECT json_extract(material,'$.Certificate') FROM acm_authority WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let root = certificate_authority(store)?;
         return Ok(json!({"CertificateAuthority":root}));
     }
     let owner = required(input, "owner")?;

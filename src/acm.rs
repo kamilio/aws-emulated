@@ -14,6 +14,15 @@ use std::collections::BTreeMap;
 use tokio_rustls::rustls;
 use x509_parser::{prelude::*, public_key::PublicKey};
 
+/// The public root for locally issued certificates; imported certificates never
+/// add their issuers to the emulator's trust bundle.
+pub fn certificate_authority(store: &Store) -> Result<Option<String>, Error> {
+    Ok(store.lock()?.query_row(
+        "SELECT json_extract(material,'$.Certificate') FROM acm_authority WHERE id=1",
+        [], |row| row.get(0),
+    ).optional()?)
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("ValidationException", message)
 }
