@@ -219,3 +219,33 @@ def test_endpoint_changes_preserve_other_open_transactions(services,postgres):
     finally:
         if session.poll() is None:session.kill();session.wait(timeout=10)
     api.delete_db_proxy(DBProxyName='application-proxy');api.delete_db_instance(DBInstanceIdentifier='application',SkipFinalSnapshot=True)
+
+
+def test_postgres17_direct_tls_through_writer_and_reader_proxies(services,postgres,monkeypatch):
+    if not os.environ.get('AWS_MOCK_POSTGRES17_BIN'):pytest.skip('Set AWS_MOCK_POSTGRES17_BIN for PostgreSQL 17')
+    postgres=Path(os.environ['AWS_MOCK_POSTGRES17_BIN']).resolve()
+    _,url,state=services('rds','--postgres-bin',str(postgres));api=client(url)
+    api.create_db_cluster_parameter_group(DBClusterParameterGroupName='direct-tls',
+        DBParameterGroupFamily='aurora-postgresql17',Description='Proxy enforces TLS')
+    api.modify_db_cluster_parameter_group(DBClusterParameterGroupName='direct-tls',Parameters=[
+        dict(ParameterName='rds.force_ssl',ParameterValue='0',ApplyMethod='immediate')])
+    api.create_db_cluster(DBClusterIdentifier='application',Engine='aurora-postgresql',EngineVersion='17',
+        MasterUsername='developer',MasterUserPassword="local'pass\\word1",DatabaseName='app',BackupRetentionPeriod=0,DBClusterParameterGroupName='direct-tls')
+    writer=member(api);member(api,'reader')
+    doc=proxy(api)
+    api.register_db_proxy_targets(DBProxyName='application-proxy',DBClusterIdentifiers=['application'])
+    reader=endpoint(api,'direct-reads','READ_ONLY')
+    assert sql(postgres,writer,state,'SELECT 1',ssl='disable')=='1'
+    monkeypatch.setenv('PGSSLNEGOTIATION','direct')
+    assert sql(postgres,writer,state,'SELECT pg_is_in_recovery()')=='f'
+    for target,recovery in [(doc,'f'),(reader,'t')]:
+        assert sql(postgres,address(target),state,
+            'SELECT pg_is_in_recovery(),(SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid())')==f'{recovery}|t'
+        assert 'password authentication failed' in sql(postgres,address(target),state,'SELECT 1',password='wrong-password',success=False)
+    # Direct negotiation must not weaken RequireTLS when PostgreSQL allows plaintext.
+    monkeypatch.setenv('PGSSLNEGOTIATION','postgres')
+    for target in [doc,reader]:assert sql(postgres,address(target),state,'SELECT 1',ssl='disable',success=False)
+    api.delete_db_proxy(DBProxyName='application-proxy')
+    for name in ['reader','writer']:api.delete_db_instance(DBInstanceIdentifier=name)
+    api.delete_db_cluster(DBClusterIdentifier='application',SkipFinalSnapshot=True)
+    api.delete_db_cluster_parameter_group(DBClusterParameterGroupName='direct-tls')

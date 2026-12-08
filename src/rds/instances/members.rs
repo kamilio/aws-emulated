@@ -144,7 +144,10 @@ pub(super) fn start(
                                     client.write_all(b"N").await?;
                                     tokio::time::timeout(Duration::from_secs(5),client.read_exact(&mut header)).await??;
                                 }
-                                if header != [0,0,0,8,4,210,22,47] { return Ok(()); }
+                                // PostgreSQL 17 also accepts a direct TLS ClientHello.
+                                // The native server validates TLS and its postgres ALPN.
+                                let direct_tls = header[0] == 22 && header[1] == 3 && header[5] == 1;
+                                if header != [0,0,0,8,4,210,22,47] && !direct_tls { return Ok(()); }
                             }
                             let Some(port) = selected else { return Ok(()); };
                             let mut upstream = tokio::time::timeout(Duration::from_secs(2),TcpStream::connect((address,port))).await??;
