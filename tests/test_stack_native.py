@@ -9,7 +9,7 @@ import time
 import pytest
 
 from test_ecs_native import qmp
-from test_stack_applications import launch, python
+from test_stack_applications import DEPENDENCY_SERVER, launch, python
 
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_ECS_NATIVE') != '1', reason='Requires native ECS and Terraform')
 
@@ -31,7 +31,7 @@ def test_stack_runs_existing_terraform_tasks_and_drains_without_docker(launch, t
               '--endpoint', '${ecs}', '--terraform', terraform, '--']
     apply = json.dumps([*runner, 'apply', '-auto-approve', '-var=endpoint=${ecs}'])
     monitor = r'''
-import boto3,requests,signal,subprocess,sys,time
+import boto3,json,requests,signal,subprocess,sys,time
 from pathlib import Path
 def client(service):
     return boto3.client(service,endpoint_url=sys.argv[1],region_name='us-east-1',aws_access_key_id='000000000000',aws_secret_access_key='test')
@@ -44,8 +44,12 @@ assert task['launchType']=='FARGATE'
 interface=ec2.describe_network_interfaces()['NetworkInterfaces'][0]
 http=requests.Session();http.trust_env=False
 assert http.get('http://'+interface['Association']['PublicIp']+':8080',timeout=10).status_code==200
+dependency=json.loads(Path(sys.argv[3]).read_text())['url']
+assert http.get(dependency,timeout=2).text=='local dependency'
 def stop(*args):
-    subprocess.run(sys.argv[3:],check=True,timeout=160)
+    assert http.get(dependency,timeout=2).text=='local dependency'
+    subprocess.run(sys.argv[4:],check=True,timeout=160)
+    assert http.get(dependency,timeout=2).text=='local dependency'
     assert ec2.describe_network_interfaces()['NetworkInterfaces']==[]
     Path(sys.argv[2]+'.drained').touch()
     raise SystemExit(0)
@@ -53,7 +57,8 @@ signal.signal(signal.SIGTERM,stop)
 Path(sys.argv[2]).touch()
 while True:time.sleep(.1)
 '''
-    process = launch('--setup', apply, '--application', python(monitor, '${ecs}', tmp_path / 'started',
+    process = launch('--dependency', python(DEPENDENCY_SERVER, '${data}/dependency', '${ecs}', ''),
+                     '--setup', apply, '--application', python(monitor, '${ecs}', tmp_path / 'started', '${data}/dependency',
                      *runner, 'destroy', '-auto-approve', '-var=endpoint=${ecs}'), runtime=runtime, services=[])
     try:
         deadline = time.monotonic() + 900
@@ -62,6 +67,7 @@ while True:time.sleep(.1)
             time.sleep(.2)
         process.terminate(); assert process.wait(timeout=180) == 0, (tmp_path / 'stack.log').read_text()
         assert (tmp_path / 'started.drained').exists()
+        assert (tmp_path / 'state/dependency.drained').exists()
         assert (source / 'main.tf').read_text() == configuration
         assert not list(source.glob('*.tfstate*'))
     finally:

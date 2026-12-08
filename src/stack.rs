@@ -15,6 +15,10 @@ pub(crate) struct Args {
     /// Start an HTTP fixture listener alongside AWS services.
     #[arg(long)]
     mocks: Option<PathBuf>,
+    /// External dependency process argv as JSON; supervised before setup until applications stop.
+    /// Setup commands can wait for dependency readiness before provisioning.
+    #[arg(long = "dependency", value_parser = parse_command)]
+    dependencies: Vec<Vec<String>>,
     /// Setup argv as a JSON array; runs in order after services are ready.
     #[arg(long = "setup", value_parser = parse_command)]
     setup: Vec<Vec<String>>,
@@ -110,12 +114,14 @@ pub(crate) async fn run(mut args: Args, mut bind: SocketAddr, tls: bool, runtime
     let publication = Publication::new(&args.data_dir.join("endpoints.json"))?;
     let mut children = Vec::new();
     let mut applications = Vec::new();
+    let mut dependencies = Vec::new();
     let result = tokio::select! {
-        result = serve(&args, bind, tls, &runtime, &publication, &mut children, &mut applications) => result,
+        result = serve(&args, bind, tls, &runtime, &publication, &mut children, &mut applications, &mut dependencies) => result,
         _ = crate::shutdown() => Ok(()),
     };
-    // Draining applications still need service discovery to release AWS resources.
+    // Draining applications still need their dependencies and AWS services.
     stop_applications(&mut applications, 180).await;
+    stop_applications(&mut dependencies, 15).await;
     stop(&mut children, 15).await;
     publication.clear();
     result
@@ -129,6 +135,7 @@ async fn serve(
     publication: &Publication,
     children: &mut Vec<Child>,
     applications: &mut Vec<Application>,
+    dependencies: &mut Vec<Application>,
 ) -> Result<()> {
     for service in &args.services {
         let directory = args.data_dir.join(&service.name);
@@ -257,9 +264,17 @@ async fn serve(
         "data".into(),
         args.data_dir.canonicalize()?.to_string_lossy().into_owned(),
     );
+    for command in &args.dependencies {
+        dependencies.push(application(command, &substitutions)?);
+    }
     for command in &args.setup {
         applications.push(application(command, &substitutions)?);
         loop {
+            for (command, dependency) in args.dependencies.iter().zip(dependencies.iter_mut()) {
+                if let Some(status) = dependency.child.try_wait()? {
+                    return Err(format!("Dependency {} exited during setup: {status}", command[0]).into());
+                }
+            }
             for (service, child) in args.services.iter().zip(children.iter_mut()) {
                 if let Some(status) = child.try_wait()? {
                     return Err(format!("{} exited during setup: {status}", service.name).into());
@@ -288,6 +303,11 @@ async fn serve(
         applications.push(application(command, &substitutions)?);
     }
     loop {
+        for (command, dependency) in args.dependencies.iter().zip(dependencies.iter_mut()) {
+            if let Some(status) = dependency.child.try_wait()? {
+                return Err(format!("Dependency {} exited: {status}", command[0]).into());
+            }
+        }
         for (command, app) in args.applications.iter().zip(applications.iter_mut()) {
             if let Some(status) = app.child.try_wait()? {
                 return Err(format!("Application {} exited: {status}", command[0]).into());

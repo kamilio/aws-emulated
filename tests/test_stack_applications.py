@@ -51,6 +51,25 @@ def python(code, *args):
     return json.dumps([sys.executable, '-c', code, *map(str, args)])
 
 
+DEPENDENCY_SERVER = r'''
+import http.server,json,signal,ssl,sys,urllib.request
+from pathlib import Path
+context=ssl.create_default_context(cafile=sys.argv[3] or None)
+class Handler(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  self.send_response(200);self.end_headers();self.wfile.write(b'local dependency')
+ def log_message(self,*args):pass
+server=http.server.HTTPServer(('127.0.0.1',0),Handler)
+def stop(*args):
+ assert urllib.request.urlopen(sys.argv[2]+'/health',context=context,timeout=2).status==200
+ Path(sys.argv[1]+'.drained').touch()
+ raise SystemExit(0)
+signal.signal(signal.SIGTERM,stop)
+Path(sys.argv[1]).write_text(json.dumps({'url':'http://127.0.0.1:'+str(server.server_port)}))
+server.serve_forever()
+'''
+
+
 @pytest.mark.parametrize('tls', [False, True])
 def test_combined_aws_mocks_and_ordered_setup(launch, tmp_path, tls):
     fixtures = tmp_path / 'fixtures.json'
@@ -274,3 +293,67 @@ Path(marker).touch()
     process = launch('--setup', setup, tls=True, runtime=runtime)
     wait_for(lambda: (tmp_path / 'verified').exists(), process, tmp_path)
     assert (tmp_path / 'state/ca.pem').read_bytes() == original
+
+
+@pytest.mark.parametrize('tls', [False, True])
+def test_dependency_available_during_setup_and_application_drain(launch, tmp_path, tls):
+
+    setup = r'''
+import json,sys,time,urllib.request
+from pathlib import Path
+path=Path(sys.argv[1]);deadline=time.monotonic()+8
+while not path.exists() and time.monotonic()<deadline:time.sleep(.02)
+url=json.loads(path.read_text())['url']
+assert urllib.request.urlopen(url,timeout=2).read()==b'local dependency'
+Path(sys.argv[2]).touch()
+'''
+    app = r'''
+import json,signal,sys,time,urllib.request
+from pathlib import Path
+assert Path(sys.argv[2]).exists()
+url=json.loads(Path(sys.argv[1]).read_text())['url']
+def stop(*args):
+ assert urllib.request.urlopen(url,timeout=2).read()==b'local dependency'
+ Path(sys.argv[3]+'.drained').touch()
+ raise SystemExit(0)
+signal.signal(signal.SIGTERM,stop)
+Path(sys.argv[3]).touch()
+while True:time.sleep(.1)
+'''
+    process = launch('--dependency', python(DEPENDENCY_SERVER, '${data}/dependency', '${s3}', '${ca}' if tls else ''),
+        '--setup', python(setup, '${data}/dependency', '${data}/first'),
+        '--setup', python(setup, '${data}/dependency', '${data}/second'),
+        '--application', python(app, '${data}/dependency', '${data}/second', tmp_path/'started'), tls=tls)
+    wait_for(lambda:(tmp_path/'started').exists(),process,tmp_path)
+    process.terminate();assert process.wait(timeout=15)==0
+    assert (tmp_path/'started.drained').exists()
+    assert (tmp_path/'state/dependency.drained').exists()
+    assert not (tmp_path/'state/endpoints.json').exists()
+    assert not (tmp_path/'state/aws/endpoint.json').exists()
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux process inspection')
+@pytest.mark.parametrize('during_setup', [False, True])
+def test_dependency_failure_stops_stack_and_its_descendants(launch,tmp_path,during_setup):
+    child="import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(120)"
+    dependency=r'''
+import subprocess,sys,time
+from pathlib import Path
+p=subprocess.Popen([sys.executable,'-c',sys.argv[1]])
+Path(sys.argv[2]).write_text(str(p.pid))
+while not Path(sys.argv[3]).exists():time.sleep(.02)
+raise SystemExit(7)
+'''
+    blocked="from pathlib import Path;import sys,time;Path(sys.argv[1]).touch();time.sleep(120)"
+    command=python(blocked,tmp_path/'trigger')
+    process=launch('--dependency',python(dependency,child,tmp_path/'descendant',tmp_path/'trigger'),
+        '--setup' if during_setup else '--application',command)
+    wait_for(lambda:(tmp_path/'descendant').exists(),process,tmp_path)
+    pid=int((tmp_path/'descendant').read_text())
+    try:
+        assert process.wait(timeout=15)==1
+        assert not running(pid)
+        assert not (tmp_path/'state/endpoints.json').exists()
+        assert 'Dependency' in (tmp_path/'stack.log').read_text()
+    finally:
+        if running(pid):os.kill(pid,signal.SIGKILL)
