@@ -24,6 +24,7 @@ mod role;
 mod logging;
 mod engines;
 mod clusters;
+mod custom_endpoints;
 mod members;
 mod readers;
 mod proxies;
@@ -246,6 +247,7 @@ impl Databases {
         clusters::recover(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, true).await?;
         proxies::reconcile(store, self).await?;
+        custom_endpoints::reconcile(store, self).await?;
         snapshots::recover(store, self).await?;
         backups::cleanup(store, self)?;
         Ok(())
@@ -386,6 +388,7 @@ impl Databases {
             }
         }
         proxies::reconcile(store, self).await?;
+        custom_endpoints::reconcile(store, self).await?;
         Ok(())
     }
     async fn complete_deletion(
@@ -469,10 +472,7 @@ impl Databases {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let mut hosts = vec![self.host.as_str()];
-        if let Some(reader) = document["ReaderEndpoint"].as_str() { hosts.push(reader); }
-        hosts.extend(document["Local"]["ProxyHosts"].as_array().into_iter().flatten().filter_map(Value::as_str));
-        crate::tls::ensure_certificate_for_hosts(&self.root, &directory, &hosts).await?;
+        self.certificate(document).await?;
         self.configure(document)?;
         let log = OpenOptions::new()
             .create(true)
@@ -577,12 +577,21 @@ impl Databases {
         replace_configuration(&data.join("pg_hba.conf"),format!("local all all trust\nlocal replication rdsadmin trust\nhost all rdsadmin 0.0.0.0/0 reject\nhost all rdsadmin ::/0 reject\n{transport} all all 0.0.0.0/0 scram-sha-256\n{transport} all all ::/0 scram-sha-256\n").as_bytes())?;
         Ok(())
     }
+    async fn certificate(&self, document: &Value) -> Result<(), Error> {
+        let mut hosts = vec![self.host.as_str()];
+        if let Some(reader) = document["ReaderEndpoint"].as_str() { hosts.push(reader); }
+        for field in ["ProxyHosts", "CustomEndpointHosts"] {
+            hosts.extend(document["Local"][field].as_array().into_iter().flatten().filter_map(Value::as_str));
+        }
+        crate::tls::ensure_certificate_for_hosts(&self.root, &self.directory(document)?, &hosts).await
+    }
     async fn reload(&self, document: &Value) -> Result<(), Error> {
         if self.pglite.is_some() {
             return Err(Error::unsupported("PGlite parameter group changes"));
         }
         let data = self.directory(document)?.join("pgdata");
         let port = native_port(document)?;
+        self.certificate(document).await?;
         let before = self
             .sql(&data, port, "SELECT pg_conf_load_time()::text;")
             .await?;
@@ -746,6 +755,9 @@ pub async fn dispatch_discovered(
     }
     if databases.pglite.is_some() {
         pglite::validate(action, input)?;
+    }
+    if matches!(action, "CreateDBClusterEndpoint" | "ModifyDBClusterEndpoint" | "DeleteDBClusterEndpoint") {
+        return custom_endpoints::dispatch(store, databases, ctx, action, input).await;
     }
     if action == "DescribeDBEngineVersions" {
         return engines::describe(databases, ctx, input).await;

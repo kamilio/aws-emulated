@@ -168,6 +168,7 @@ def test_external_bind_uses_member_readers_instead_of_advertising_writable_reade
     create(api)
     reader = create(api, 'reader')
     assert 'ReaderEndpoint' not in api.describe_db_clusters()['DBClusters'][0]
+    assert [endpoint['EndpointType'] for endpoint in api.describe_db_cluster_endpoints()['DBClusterEndpoints']] == ['WRITER']
     assert sql(postgres, reader, state, 'SELECT pg_is_in_recovery()') == 't'
     assert 'read-only' in sql(postgres, reader, state, 'CREATE TABLE forbidden(id int)', success=False)
     api.delete_db_instance(DBInstanceIdentifier='reader')

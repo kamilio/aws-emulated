@@ -366,6 +366,7 @@ pub(super) async fn finish(
         status.as_str(),
         "stopped" | "stopping" | "rebooting" | "deleting"
     ) {
+        custom_endpoints::stop(runtime, doc).await?;
         readers::stop_endpoint(runtime, doc).await?;
         members::stop_cluster(
             runtime,
@@ -394,6 +395,7 @@ pub(super) async fn finish(
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         delete_managed_secret(&tx, ctx, doc)?;
+        tx.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='cluster-endpoint' AND json_extract(document,'$.Local.ClusterId')=?3",params![ctx.account,ctx.region,required(&doc["Local"],"Id")?])?;
         tx.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='cluster' AND name=?3",params![ctx.account,ctx.region,required(doc,"DBClusterIdentifier")?])?;
         tx.commit()?;
         return Ok(());
@@ -440,6 +442,7 @@ pub(super) async fn finish(
         members::start_cluster(runtime, store, ctx, live, doc).await?;
         let current = load(&*store.lock()?, ctx, "cluster", required(doc, "DBClusterIdentifier")?)?;
         readers::endpoint(runtime, &current).await?;
+        custom_endpoints::reconcile_cluster(store, runtime, ctx, &current).await?;
     }
     Ok(())
 }

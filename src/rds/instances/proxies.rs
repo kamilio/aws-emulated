@@ -202,23 +202,6 @@ async fn reconcile_one(
                     required(&doc["Local"]["Target"], "Name")?,
                     &selected,
                 )?;
-                let mut hosts = vec![runtime.host.as_str()];
-                if let Some(reader) = selected["ReaderEndpoint"].as_str() {
-                    hosts.push(reader);
-                }
-                hosts.extend(
-                    selected["Local"]["ProxyHosts"]
-                        .as_array()
-                        .expect("hosts")
-                        .iter()
-                        .filter_map(Value::as_str),
-                );
-                crate::tls::ensure_certificate_for_hosts(
-                    &runtime.root,
-                    &runtime.directory(&selected)?,
-                    &hosts,
-                )
-                .await?;
                 runtime.reload(&selected).await?;
                 if selected.get("DBClusterArn").is_some() {
                     readers::reload(runtime, &selected).await?;
@@ -287,7 +270,7 @@ async fn reconcile_one(
             .lock()
             .map_err(runtime_error)?
             .get(&key)
-            .is_some_and(|relay| relay.target != target);
+            .is_some_and(|relay| relay.targets.borrow().as_slice() != [target]);
         if restart {
             members::stop(runtime, &key).await?;
         }
@@ -298,7 +281,7 @@ async fn reconcile_one(
             runtime,
             &json!({"Local":{"Id":key},"Port":5432,"RequireTLS":doc["RequireTLS"]}),
             address,
-            target,
+            vec![target],
         )?;
     }
     doc["Status"] = json!("available");

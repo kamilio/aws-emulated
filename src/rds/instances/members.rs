@@ -8,7 +8,7 @@ use tokio::{
 
 pub(super) struct Relay {
     task: JoinHandle<()>,
-    pub(super) target: u16,
+    pub(super) targets: tokio::sync::watch::Sender<Vec<u16>>,
 }
 impl Drop for Relay {
     fn drop(&mut self) {
@@ -74,14 +74,12 @@ pub(super) fn start(
     runtime: &Databases,
     doc: &Value,
     bind: IpAddr,
-    port: u16,
+    ports: Vec<u16>,
 ) -> Result<(), Error> {
     let mut relays = runtime.relays.lock().map_err(runtime_error)?;
     let id = required(&doc["Local"], "Id")?;
-    if relays
-        .get(id)
-        .is_some_and(|relay| !relay.task.is_finished() && relay.target == port)
-    {
+    if let Some(relay) = relays.get(id).filter(|relay| !relay.task.is_finished()) {
+        relay.targets.send_replace(ports);
         return Ok(());
     }
     let listener = TcpListener::bind((bind, native_port(doc)? as u16)).map_err(runtime_error)?;
@@ -96,45 +94,73 @@ pub(super) fn start(
     } else {
         runtime.bind
     };
-    let target = (address, port);
+    let (targets, route) = tokio::sync::watch::channel(ports);
     let require_tls = doc["RequireTLS"] == true;
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
+        let mut active = BTreeMap::<u16, usize>::new();
+        let mut next = 0usize;
         loop {
             tokio::select! {
-                _ = connections.join_next(), if !connections.is_empty() => {},
+                finished = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(Ok(Some(port))) = finished {
+                        if let Some(count) = active.get_mut(&port) {
+                            *count -= 1;
+                            if *count == 0 { active.remove(&port); }
+                        }
+                    }
+                },
                 accepted = listener.accept() => {
                     let Ok((mut client, _)) = accepted else { break };
+                    let ports = route.borrow().clone();
+                    let selected = if ports.is_empty() { None } else {
+                        let port = ports[next % ports.len()];
+                        next = next.wrapping_add(1);
+                        Some(port)
+                    };
+                    // A CancelRequest uses a new connection. Forward its native
+                    // PID/secret to current targets and members with live sessions,
+                    // including sessions retained across membership changes.
+                    let cancel_ports = ports.into_iter().chain(active.keys().copied()).collect::<BTreeSet<_>>();
+                    if let Some(port) = selected { *active.entry(port).or_default() += 1; }
                     connections.spawn(async move {
-                        if let Ok(Ok(mut upstream)) = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(target)).await {
-                            if require_tls {
-                                let mut header = [0;8];
-                                let negotiation = tokio::time::timeout(Duration::from_secs(5), async {
-                                    client.read_exact(&mut header).await?;
-                                    // libpq can negotiate GSS encryption before requesting TLS.
-                                    if header == [0,0,0,8,4,210,22,48] {
-                                        client.write_all(b"N").await?;
-                                        client.read_exact(&mut header).await?;
+                        let result: Result<(), std::io::Error> = async {
+                            let mut header = [0;8];
+                            tokio::time::timeout(Duration::from_secs(5),client.read_exact(&mut header)).await??;
+                            if header == [0,0,0,16,4,210,22,46] {
+                                let mut packet = [0;16]; packet[..8].copy_from_slice(&header);
+                                tokio::time::timeout(Duration::from_secs(5),client.read_exact(&mut packet[8..])).await??;
+                                for port in cancel_ports {
+                                    if let Ok(Ok(mut upstream)) = tokio::time::timeout(Duration::from_secs(2),TcpStream::connect((address,port))).await {
+                                        let _ = upstream.write_all(&packet).await;
+                                        let _ = upstream.shutdown().await;
                                     }
-                                    // PostgreSQL cancellation is a separate, token-authenticated
-                                    // connection; it must work even when SQL sessions require TLS.
-                                    if header != [0,0,0,8,4,210,22,47] && header != [0,0,0,16,4,210,22,46] {
-                                        return Err(std::io::Error::other("TLS is required"));
-                                    }
-                                    upstream.write_all(&header).await
-                                }).await;
-                                if !matches!(negotiation,Ok(Ok(()))) { return; }
+                                }
+                                return Ok(());
                             }
-                            let _ = client.set_nodelay(true);
-                            let _ = upstream.set_nodelay(true);
-                            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                        }
+                            if require_tls {
+                                // libpq can negotiate GSS encryption before TLS.
+                                if header == [0,0,0,8,4,210,22,48] {
+                                    client.write_all(b"N").await?;
+                                    tokio::time::timeout(Duration::from_secs(5),client.read_exact(&mut header)).await??;
+                                }
+                                if header != [0,0,0,8,4,210,22,47] { return Ok(()); }
+                            }
+                            let Some(port) = selected else { return Ok(()); };
+                            let mut upstream = tokio::time::timeout(Duration::from_secs(2),TcpStream::connect((address,port))).await??;
+                            let _ = client.set_nodelay(true); let _ = upstream.set_nodelay(true);
+                            upstream.write_all(&header).await?;
+                            tokio::io::copy_bidirectional(&mut client,&mut upstream).await?;
+                            Ok(())
+                        }.await;
+                        let _ = result;
+                        selected
                     });
                 }
             }
         }
     });
-    relays.insert(id.to_owned(), Relay { task, target: port });
+    relays.insert(id.to_owned(), Relay { task, targets });
     Ok(())
 }
 pub(super) async fn stop(runtime: &Databases, id: &str) -> Result<(), Error> {
@@ -171,6 +197,7 @@ fn tier(input: &Value, default: u64) -> Result<u64, Error> {
 fn membership(db: &Connection, ctx: &Context, doc: &Value, deleting: bool) -> Result<(), Error> {
     let mut cluster = parent(db, ctx, doc)?;
     let name = required(doc, "DBInstanceIdentifier")?;
+    if deleting { custom_endpoints::remove_member(db, ctx, &cluster["Local"]["Id"], name)?; }
     let values = cluster["DBClusterMembers"]
         .as_array_mut()
         .ok_or_else(|| runtime_error("Invalid cluster membership"))?;
@@ -378,10 +405,10 @@ pub(super) async fn finish(
                     .lock()
                     .map_err(runtime_error)?
                     .get(required(&member["Local"], "Id")?)
-                    .is_some_and(|relay| relay.target != port);
+                    .is_some_and(|relay| relay.targets.borrow().as_slice() != [port]);
                 if changed {
                     stop(runtime, required(&member["Local"], "Id")?).await?;
-                    if let Err(error) = start(runtime, &member, runtime.bind, port) {
+                    if let Err(error) = start(runtime, &member, runtime.bind, vec![port]) {
                         member["DBInstanceStatus"] = json!("failed");
                         save_database(store, ctx, &member)?;
                         return Err(error);
@@ -390,6 +417,7 @@ pub(super) async fn finish(
             }
         }
         readers::endpoint(runtime, &cluster).await?;
+        custom_endpoints::reconcile_cluster(store, runtime, ctx, &cluster).await?;
         return Ok(());
     }
     let mut cluster = parent(&*store.lock()?, ctx, doc)?;
@@ -417,18 +445,19 @@ pub(super) async fn finish(
         .lock()
         .map_err(runtime_error)?
         .get(&id)
-        .is_some_and(|relay| relay.target != port);
+        .is_some_and(|relay| relay.targets.borrow().as_slice() != [port]);
     if changed {
         stop(runtime, &id).await?;
     }
-    if let Err(error) = start(runtime, doc, runtime.bind, port) {
+    if let Err(error) = start(runtime, doc, runtime.bind, vec![port]) {
         doc["DBInstanceStatus"] = json!("failed");
         save_database(store, ctx, doc)?;
         return Err(error);
     }
     readers::endpoint(runtime, &cluster).await?;
     doc["DBInstanceStatus"] = json!("available");
-    save_database(store, ctx, doc)
+    save_database(store, ctx, doc)?;
+    custom_endpoints::reconcile_cluster(store, runtime, ctx, &cluster).await
 }
 pub(super) async fn stop_cluster(
     runtime: &Databases,

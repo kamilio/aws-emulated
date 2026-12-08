@@ -69,13 +69,19 @@ fn handle_checked(
             // Built-in endpoints have no endpoint identifier, ARN, or custom
             // membership list. Those fields belong to custom endpoints only.
             if text(input, "DBClusterEndpointIdentifier").is_none_or(str::is_empty) {
-                for cluster in clusters.into_iter().map(public) {
+                for cluster in clusters.iter().cloned().map(public) {
                     for (kind, field) in [("WRITER", "Endpoint"), ("READER", "ReaderEndpoint")] {
                         if let Some(host) = cluster[field].as_str() {
                             endpoints.push(json!({"DBClusterIdentifier":cluster["DBClusterIdentifier"],
                                 "Endpoint":host,"Status":"available","EndpointType":kind}));
                         }
                     }
+                }
+            }
+            for endpoint in list(&tx, ctx, "cluster-endpoint")? {
+                if clusters.iter().any(|cluster| cluster["Local"]["Id"] == endpoint["Local"]["ClusterId"])
+                    && text(input,"DBClusterEndpointIdentifier").filter(|id| !id.is_empty()).is_none_or(|id| endpoint["DBClusterEndpointIdentifier"] == id.to_ascii_lowercase()) {
+                    endpoints.push(public(endpoint));
                 }
             }
             for filter in members(input, "Filters")?.into_values() {
@@ -362,6 +368,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
                 "DBClusterSnapshotNotFoundFault"
             } else if kind == "snapshot" {
                 "DBSnapshotNotFound"
+            } else if kind == "cluster-endpoint" {
+                "DBClusterEndpointNotFoundFault"
             } else if kind == "cluster" {
                 "DBClusterNotFoundFault"
             } else if kind == "db" {
@@ -398,6 +406,8 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
                 "DBClusterSnapshotAlreadyExistsFault"
             } else if kind == "snapshot" {
                 "DBSnapshotAlreadyExists"
+            } else if kind == "cluster-endpoint" {
+                "DBClusterEndpointAlreadyExistsFault"
             } else if kind == "cluster" {
                 "DBClusterAlreadyExistsFault"
             } else if kind == "db" {
@@ -437,6 +447,7 @@ fn public(mut document: Value) -> Value {
     if let Some(map) = document.as_object_mut() {
         if let Some(tags) = map.remove("Tags")
             && (map.contains_key("DBInstanceIdentifier") || map.contains_key("DBClusterIdentifier"))
+            && !map.contains_key("DBClusterEndpointIdentifier")
             && let Some(tags) = tags.as_object()
         {
             map.insert(
@@ -472,7 +483,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint") || name.is_empty() {
+    if !matches!(kind, "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
