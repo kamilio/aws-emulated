@@ -196,6 +196,11 @@ pub(super) fn modify(
         prepare(doc)?;
         if !before {
             doc["Local"]["LegacyPlaintext"] = json!(true);
+            if group["ClusterEnabled"] == true {
+                // Changing tls-cluster leaves existing gossip sockets plaintext.
+                // Reuse durable native restart to encrypt every cluster link.
+                doc["Local"]["RestartRequired"] = json!(true);
+            }
         }
         doc["TransitEncryptionEnabled"] = json!(true);
         doc["TransitEncryptionMode"] = json!(mode);
@@ -236,6 +241,9 @@ pub(super) async fn reconcile(
         for (key, value) in caches.tls_settings(store, doc).await? {
             args.extend([key, value]);
         }
+        for (key, value) in super::cluster::transport_settings(doc) {
+            args.extend([key.into(), value]);
+        }
         command(caches, doc, &args).await?;
         bind(caches, doc).await?;
         if doc["TransitEncryptionMode"] == "required" {
@@ -273,11 +281,8 @@ pub(super) async fn reconcile(
                 .remove("LegacyTls");
         }
     }
-    let primary = docs
-        .iter()
-        .find(|doc| doc["CacheClusterId"] == group["Local"]["Primary"])
-        .ok_or_else(|| Error::internal("Missing replication primary"))?;
-    if primary["Local"]["LegacyPlaintext"] == true {
+    for primary in docs.iter().filter(|doc| super::cluster::is_primary(group, doc)
+        && doc["Local"]["LegacyPlaintext"] == true) {
         // Changing tls-replication only affects new replication connections.
         // Reconnect old plaintext links after every node can serve native TLS.
         let endpoint = super::endpoints::address(&primary["CacheNodes"][0]["Endpoint"])?;
@@ -315,8 +320,42 @@ pub(super) async fn reconcile(
     // reconnect. A slow synchronization remains pending and retries without
     // repeatedly disconnecting already encrypted replication links.
     for doc in &docs {
-        if doc["CacheClusterId"] != group["Local"]["Primary"] {
+        if !super::cluster::is_primary(group, doc) {
             super::replication::wait_synced(caches, doc).await?;
+        }
+    }
+    if group["ClusterEnabled"] == true {
+        let mut expected = json!({});
+        for doc in &docs {
+            expected[required(&doc["Local"], "ClusterNodeId")?] = doc["CacheNodes"][0]["Endpoint"]["Port"].clone();
+        }
+        // Native gossip propagates the two advertised client ports asynchronously.
+        // Inspect both ports without relying on the caller's TLS/plaintext view.
+        let check = r#"
+            local expected = cjson.decode(ARGV[1])
+            local seen = 0
+            for _, shard in ipairs(redis.call('CLUSTER', 'SHARDS')) do
+                for i = 1, #shard, 2 do
+                    if shard[i] == 'nodes' then
+                        for _, node in ipairs(shard[i + 1]) do
+                            local fields = {}
+                            for j = 1, #node, 2 do fields[node[j]] = node[j + 1] end
+                            local port = expected[fields.id]
+                            if not port or fields['tls-port'] ~= port
+                                or (ARGV[2] == 'preferred' and fields.port ~= port) then return 0 end
+                            seen = seen + 1
+                        end
+                    end
+                end
+            end
+            return seen == tonumber(ARGV[3]) and 1 or 0
+        "#;
+        let args = vec!["EVAL_RO".into(), check.into(), "0".into(), expected.to_string(),
+            required(group, "TransitEncryptionMode")?.into(), docs.len().to_string()];
+        for doc in &docs {
+            if command(caches, doc, &args).await? != b"1" {
+                return Err(runtime_error("Cluster TLS migration is waiting for advertised ports to converge"));
+            }
         }
     }
     let mut db = store.lock()?;

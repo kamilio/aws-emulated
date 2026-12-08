@@ -848,14 +848,6 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             "Deferred replication authentication, transport or failover updates; set ApplyImmediately=true",
         ));
     }
-    if group["ClusterEnabled"] == true
-        && (text(input, "TransitEncryptionEnabled")
-            .is_some_and(|v| (v == "true") != (group["TransitEncryptionEnabled"] == true))
-            || text(input, "TransitEncryptionMode")
-                .is_some_and(|v| group["TransitEncryptionMode"] != v))
-    {
-        return Err(Error::unsupported("Cluster-mode live TLS migration"));
-    }
     let mut clusters = cluster_names(&group)?
         .into_iter()
         .map(|n| load(db, ctx, "cluster", &n))

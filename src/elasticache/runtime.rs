@@ -486,6 +486,13 @@ impl Caches {
                 continue;
             }
             if doc["Local"]["RestartRequired"] == true {
+                if doc["Local"].get("Shard").is_some()
+                    && doc["Local"]["LegacyPlaintext"] == true
+                    && let Err(error) = self.tls_settings(store, &doc).await
+                {
+                    tracing::warn!(%error,cluster=%doc["CacheClusterId"],"Cache TLS preparation will retry before native restart");
+                    continue;
+                }
                 if let Some(mut child) = live.remove(required(&doc["Local"], "Id")?) {
                     stop_child(&mut child).await;
                 }

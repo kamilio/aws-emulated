@@ -242,24 +242,27 @@ pub(super) fn configuration(doc: &Value) -> Result<String, Error> {
         return Ok(String::new());
     }
     let endpoint = &doc["CacheNodes"][0]["Endpoint"];
-    let encrypted = doc["TransitEncryptionEnabled"] == true;
-    Ok(format!(
-        "cluster-enabled yes\ncluster-config-file nodes.conf\ncluster-node-timeout 3000\ncluster-replica-no-failover yes\ncluster-allow-replica-migration no\ncluster-port {}\ncluster-announce-bus-port {}\ncluster-announce-ip {}\ncluster-announce-port {}\ncluster-announce-tls-port {}\ntls-cluster {}\n",
+    let mut config = format!(
+        "cluster-enabled yes\ncluster-config-file nodes.conf\ncluster-node-timeout 3000\ncluster-replica-no-failover yes\ncluster-allow-replica-migration no\ncluster-port {}\ncluster-announce-bus-port {}\ncluster-announce-ip {}\n",
         doc["Local"]["ClusterBusPort"],
         doc["Local"]["ClusterBusPort"],
         required(endpoint, "Address")?,
-        if encrypted {
-            json!(0)
-        } else {
-            endpoint["Port"].clone()
-        },
-        if encrypted {
-            endpoint["Port"].clone()
-        } else {
-            json!(0)
-        },
-        if encrypted { "yes" } else { "no" }
-    ))
+    );
+    for (key, value) in transport_settings(doc) {
+        config.push_str(&format!("{key} {value}\n"));
+    }
+    Ok(config)
+}
+
+pub(super) fn transport_settings(doc: &Value) -> Vec<(&'static str, String)> {
+    if doc["Local"].get("Shard").is_none() { return vec![]; }
+    let encrypted = doc["TransitEncryptionEnabled"] == true;
+    let port = doc["CacheNodes"][0]["Endpoint"]["Port"].to_string();
+    vec![
+        ("cluster-announce-port", if !encrypted || doc["TransitEncryptionMode"] == "preferred" { port.clone() } else { "0".into() }),
+        ("cluster-announce-tls-port", if encrypted { port } else { "0".into() }),
+        ("tls-cluster", if encrypted { "yes" } else { "no" }.into()),
+    ]
 }
 
 pub(super) async fn reconcile(
@@ -270,6 +273,7 @@ pub(super) async fn reconcile(
 ) -> Result<(), Error> {
     let ctx = context(&group)?;
     let id = required(&group, "ReplicationGroupId")?.to_owned();
+    super::transport::reconcile(store, caches, live, &mut group).await?;
     if group["Local"].get("Resharding").is_none() {
         promote(store, caches, live, &mut group).await?;
     }
