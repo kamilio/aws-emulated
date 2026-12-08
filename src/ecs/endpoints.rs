@@ -1,27 +1,7 @@
 //! AWS names advertised to native tasks, separate from host socket bindings.
 use super::*;
 
-pub fn load_balancer_name(document: &Value) -> Option<String> {
-    let arn = document["LoadBalancerArn"].as_str()?;
-    let region = arn.split(':').nth(3)?;
-    let id = arn.rsplit('/').next()?;
-    let name = document["LoadBalancerName"].as_str()?;
-    let internal = if document["Scheme"] == "internal" {
-        "internal-"
-    } else {
-        ""
-    };
-    let suffix = if arn.starts_with("arn:aws-cn:") {
-        "amazonaws.com.cn"
-    } else {
-        "amazonaws.com"
-    };
-    Some(if document["Type"] == "network" {
-        format!("{internal}{name}-{id}.elb.{region}.{suffix}")
-    } else {
-        format!("{internal}{name}-{id}.{region}.elb.{suffix}")
-    })
-}
+pub use crate::elbv2_catalog::load_balancer_name;
 
 pub fn interface_name(document: &Value) -> Option<String> {
     let id = document["vpcEndpointId"].as_str()?;

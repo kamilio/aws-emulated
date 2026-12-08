@@ -114,3 +114,50 @@ def test_dns_bind_failure_releases_the_other_transport(tmp_path):
         result=subprocess.run([str(target),'--bind','127.0.0.1:0','--data',str(tmp_path/'failed.sqlite'),'--dns-bind',f'127.0.0.1:{port}'],capture_output=True,text=True,timeout=15)
         assert result.returncode!=0 and 'Address already in use' in result.stderr
         with socket.socket() as tcp:tcp.bind(('127.0.0.1',port))
+
+
+def test_dns_load_balancer_aliases_advertised_and_legacy_names(emulator):
+    from test_elbv2 import client as elb_client, network
+    from test_instances import ec2_client
+    process,endpoint,_,host,port=start(emulator)
+    api=client(endpoint);elb=elb_client(endpoint)
+    _,subnets=network(ec2_client(endpoint))
+    zone=api.create_hosted_zone(Name='balancers.test',CallerReference='balancers')['HostedZone']['Id']
+    aliases=[]
+    for kind in ['application','network']:
+        lb=elb.create_load_balancer(Name=kind,Type=kind,Scheme='internal',Subnets=subnets)['LoadBalancers'][0]
+        identifier=lb['LoadBalancerArn'].rsplit('/',1)[-1]
+        suffix='elb.us-east-1.amazonaws.com' if kind=='network' else 'us-east-1.elb.amazonaws.com'
+        advertised=f'internal-{kind}-{identifier}.{suffix}'
+        for index,target in enumerate([lb['DNSName'],advertised,'dualstack.'+advertised.upper()+'.']):
+            name=f'{kind}-{index}.balancers.test'
+            alias={'Name':name,'Type':'A','AliasTarget':{'DNSName':target,'HostedZoneId':lb['CanonicalHostedZoneId'],'EvaluateTargetHealth':False}}
+            change(api,zone,('CREATE',alias))
+            aliases.append((name,lb['DNSName']))
+        # A valid target name with a wrong zone must not resolve.
+        change(api,zone,('CREATE',{'Name':'wrong-'+kind+'.balancers.test','Type':'A','AliasTarget':{
+            'DNSName':advertised,'HostedZoneId':'ZWRONG','EvaluateTargetHealth':False}}))
+        assert query(host,port,'wrong-'+kind+'.balancers.test').rcode()==dns.rcode.SERVFAIL
+        # IPv4-only balancers return NODATA for AAAA, not SERVFAIL.
+        change(api,zone,('CREATE',{'Name':kind+'.balancers.test','Type':'AAAA','AliasTarget':{
+            'DNSName':advertised,'HostedZoneId':lb['CanonicalHostedZoneId'],'EvaluateTargetHealth':False}}))
+        answer=query(host,port,kind+'.balancers.test','AAAA')
+        assert answer.rcode()==dns.rcode.NOERROR and not answer.answer
+    for tcp in [False,True]:
+        for name,address in aliases:
+            answer=query(host,port,name,tcp=tcp)
+            assert values(answer)=={address} and answer.answer[0].name.to_text()==name+'.'
+    # A different account cannot use the other account's balancer as an alias.
+    other=client(endpoint,key='222222222222')
+    other_zone=other.create_hosted_zone(Name='other.test',CallerReference='other')['HostedZone']['Id']
+    change(other,other_zone,('CREATE',{'Name':'other.test','Type':'A','AliasTarget':{
+        'DNSName':advertised,'HostedZoneId':lb['CanonicalHostedZoneId'],'EvaluateTargetHealth':False}}))
+    process.terminate();process.wait(timeout=30)
+    process,_,_,host,port=start(emulator,account='222222222222')
+    assert query(host,port,'other.test').rcode()==dns.rcode.SERVFAIL
+    process.terminate();process.wait(timeout=30)
+    _,_,_,host,port=start(emulator)
+    for name,address in aliases:
+        assert values(query(host,port,name))=={address}
+    elb.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn'])
+    assert query(host,port,'network-1.balancers.test').rcode()==dns.rcode.SERVFAIL

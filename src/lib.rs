@@ -212,7 +212,7 @@ mod ec2_dns;
 #[cfg(feature = "ec2")]
 pub mod ec2_metrics;
 
-#[cfg(any(feature = "elbv2", feature = "ecs"))]
+#[cfg(any(feature = "elbv2", feature = "ecs", feature = "route53"))]
 pub mod elbv2_catalog;
 
 #[cfg(feature = "ecr")]

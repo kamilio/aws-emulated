@@ -183,11 +183,13 @@ impl Resolver<'_> {
             let mut addresses = vec![];
             for row in stmt.query_map([self.account], |r| r.get::<_, String>(0))? {
                 let lb: Value = serde_json::from_str(&row?)?;
+                let target_name = target_name.strip_prefix("dualstack.").unwrap_or(target_name);
+                let advertised = crate::elbv2_catalog::load_balancer_name(&lb)
+                    .map(|name| dns_name(&name))
+                    .transpose()?;
                 if lb["CanonicalHostedZoneId"] == zone
-                    && dns_name(text(&lb, "DNSName"))?
-                        == target_name
-                            .strip_prefix("dualstack.")
-                            .unwrap_or(target_name)
+                    && (dns_name(text(&lb, "DNSName"))? == target_name
+                        || advertised.as_deref() == Some(target_name))
                     && let Ok(ip) = text(&lb, "DNSName").parse::<std::net::Ipv4Addr>()
                 {
                     addresses.push(ip)

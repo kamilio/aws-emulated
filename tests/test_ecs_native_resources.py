@@ -168,6 +168,9 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator,
         CacheNodeType='cache.t3.micro',NumCacheClusters=1,CacheSubnetGroupName='app',SecurityGroupIds=[group],
         TransitEncryptionEnabled=True,SnapshotRetentionLimit=0)['ReplicationGroup']['NodeGroups'][0]['PrimaryEndpoint']
     lb=elb.create_load_balancer(Name='app',Type='application',Scheme='internal',Subnets=subnets,SecurityGroups=[group])['LoadBalancers'][0]
+    r53.change_resource_record_sets(HostedZoneId=zone,ChangeBatch={'Changes':[{'Action':'CREATE','ResourceRecordSet':{
+        'Name':'balancer.private.amazonaws.com','Type':'A','AliasTarget':{'DNSName':lb['DNSName'],
+        'HostedZoneId':lb['CanonicalHostedZoneId'],'EvaluateTargetHealth':False}}}]})
     listener=elb.create_listener(LoadBalancerArn=lb['LoadBalancerArn'],Protocol='HTTP',Port=80,
         DefaultActions=[{'Type':'fixed-response','FixedResponseConfig':{'StatusCode':'200','ContentType':'text/plain','MessageBody':'local resource'}}])['Listeners'][0]
     nlb=elb.create_load_balancer(Name='private-native',Type='network',Scheme='internal',Subnets=subnets[:1])['LoadBalancers'][0]
@@ -231,7 +234,7 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator,
             '-o',f'UserKnownHostsFile={root}/known_hosts','root@127.0.0.1',shlex.join(['podman','exec','-i',running['containers'][0]['runtimeId'],'python3','-c',PROBE])]
         from urllib.parse import urlparse
         origin=urlparse(endpoint)
-        values={'mock':mock['DnsEntries'][0]['DnsName'],'private':private_name,'private_allowed':True,'write':True,'databases':databases,'cache':cached,'serverless':serverless,'blocked':[[foreign_lb['DNSName'],80]],'lb':lb['DNSName'],'port':80,'api':[origin.hostname,origin.port]}
+        values={'mock':mock['DnsEntries'][0]['DnsName'],'private':private_name,'private_allowed':True,'write':True,'databases':databases,'cache':cached,'serverless':serverless,'blocked':[[foreign_lb['DNSName'],80]],'lb':'balancer.private.amazonaws.com','port':80,'api':[origin.hostname,origin.port]}
         from botocore.auth import SigV4Auth
         from botocore.awsrequest import AWSRequest
         from botocore.credentials import Credentials
