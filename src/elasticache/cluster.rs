@@ -17,6 +17,11 @@ pub(super) fn requested(db: &Connection, ctx: &Context, input: &Value) -> Result
     {
         return Ok(true);
     }
+    if let Some(snapshot) = text(input, "SnapshotName")
+        && load(db, ctx, "snapshot", &snapshot.to_lowercase())?["Local"].get("Sources").is_some()
+    {
+        return Ok(true);
+    }
     if let Some(name) = text(input, "CacheParameterGroupName") {
         return Ok(
             load(db, ctx, "parametergroup", name)?["Parameters"]["cluster-enabled"]["ParameterValue"]
@@ -32,13 +37,9 @@ pub(super) fn create(
     input: &Value,
     prepared: Option<&network::Prepared>,
 ) -> Result<(Value, Vec<Value>), Error> {
-    if input.get("SnapshotName").is_some()
-        || text(input, "SnapshotRetentionLimit").is_some_and(|v| v != "0")
-    {
-        return Err(Error::unsupported(
-            "Cluster-mode snapshot restore/automatic capture",
-        ));
-    }
+    let snapshot = text(input, "SnapshotName")
+        .map(|name| load(db, ctx, "snapshot", &name.to_lowercase())).transpose()?;
+    let saved = snapshot.as_ref().and_then(|snapshot| snapshot["NodeSnapshots"].as_array());
     if input.get("NumCacheClusters").is_some() {
         return Err(invalid(
             "Use NumNodeGroups and ReplicasPerNodeGroup for cluster mode",
@@ -49,7 +50,7 @@ pub(super) fn create(
         .map(str::parse::<usize>)
         .transpose()
         .map_err(|_| invalid("Invalid NumNodeGroups"))?
-        .unwrap_or(configs.len().max(1));
+        .unwrap_or_else(|| if configs.is_empty() {saved.map_or(1, Vec::len)} else {configs.len()});
     if !(1..=90).contains(&count) || !configs.is_empty() && configs.len() != count {
         return Err(invalid(
             "Supply 1 to 90 node groups and matching configuration",
@@ -57,6 +58,9 @@ pub(super) fn create(
     }
     if text(input, "ClusterMode") == Some("compatible") && count != 1 {
         return Err(invalid("Compatible mode requires one shard"));
+    }
+    if saved.is_some_and(|nodes| nodes.len() != count) {
+        return Err(invalid("Snapshot restore must retain the original shard count and slot ranges"));
     }
     let id = required(input, "ReplicationGroupId")?;
     let mut result = None;
@@ -78,6 +82,7 @@ pub(super) fn create(
         }
         let shard = text(&config, "NodeGroupId")
             .map(str::to_owned)
+            .or_else(|| saved.and_then(|nodes| text(&nodes[index], "NodeGroupId")).map(str::to_owned))
             .unwrap_or_else(|| format!("{:04}", index + 1));
         if shard.len() != 4
             || !shard.bytes().all(|b| b.is_ascii_digit())
@@ -96,10 +101,13 @@ pub(super) fn create(
             .ok_or_else(|| invalid("ReplicaCount must be 0 to 5"))?;
         let mut base = input.clone();
         base.as_object_mut().unwrap().retain(|k, _| {
-            !matches!(k.as_str(), "NumNodeGroups" | "ReplicasPerNodeGroup")
+            !matches!(k.as_str(), "NumNodeGroups" | "ReplicasPerNodeGroup" | "SnapshotName")
                 && !k.starts_with("NodeGroupConfiguration.")
         });
         base["ClusterMode"] = json!("disabled");
+        if snapshot.as_ref().is_some_and(|snapshot| snapshot["AtRestEncryptionEnabled"] == true) {
+            base["AtRestEncryptionEnabled"] = json!("true");
+        }
         base["NumCacheClusters"] = json!((replicas + 1).to_string());
         base["AutomaticFailoverEnabled"] = json!(if replicas > 0
             && boolean(input, "AutomaticFailoverEnabled", true)?
@@ -141,6 +149,9 @@ pub(super) fn create(
             doc["CacheClusterId"] = json!(name);
             doc["ARN"] = json!(arn(ctx, "cluster", &name));
             doc["Local"]["Shard"] = json!(shard);
+            if member_names.is_empty() && let Some(snapshot) = text(input, "SnapshotName") {
+                super::snapshots::restore(db, ctx, doc, snapshot)?;
+            }
             let address = super::endpoints::address(&doc["CacheNodes"][0]["Endpoint"])?;
             let bus = std::net::TcpListener::bind((address.ip(), 0)).map_err(runtime_error)?;
             doc["Local"]["ClusterBusPort"] = json!(bus.local_addr().map_err(runtime_error)?.port());
@@ -153,7 +164,16 @@ pub(super) fn create(
         let end = (index + 1) * 16384 / count - 1;
         let slots = text(&config, "Slots")
             .map(str::to_owned)
+            .or_else(|| saved.and_then(|nodes| nodes.iter().find(|node| node["NodeGroupId"] == shard))
+                .and_then(|node| text(&node["NodeGroupConfiguration"], "Slots")).map(str::to_owned))
             .unwrap_or_else(|| format!("{start}-{end}"));
+        if let Some(saved) = saved {
+            let original = saved.iter().find(|node| node["NodeGroupId"] == shard)
+                .ok_or_else(|| invalid("Snapshot has no matching node group"))?;
+            if text(&original["NodeGroupConfiguration"], "Slots").is_some_and(|range| range != slots) {
+                return Err(invalid("Snapshot restore must retain the original shard count and slot ranges"));
+            }
+        }
         node_group["Slots"] = json!(slots);
         for (i, member) in node_group["NodeGroupMembers"]
             .as_array_mut()
@@ -339,18 +359,28 @@ pub(super) async fn reconcile(
             })
             .ok_or_else(|| runtime_error("Native cluster has no local node"))?;
         let (start, end) = slots(&shard)?;
-        if mine.split_whitespace().count() == 8 {
-            command(
-                caches,
-                primary,
-                &[
-                    "CLUSTER".into(),
-                    "ADDSLOTSRANGE".into(),
-                    start.to_string(),
-                    end.to_string(),
-                ],
-            )
-            .await?;
+        // Loading an RDB can assign only the slots containing restored keys.
+        // Fill the remaining configured ranges before advertising readiness.
+        let mut assigned = vec![false; 16384];
+        for range in mine.split_whitespace().skip(8) {
+            let (low, high) = range.split_once('-').unwrap_or((range, range));
+            let low = low.parse::<usize>().map_err(runtime_error)?;
+            let high = high.parse::<usize>().map_err(runtime_error)?;
+            if low < start || high > end || low > high {
+                return Err(runtime_error("Native shard owns slots outside its configured range"));
+            }
+            assigned[low..=high].fill(true);
+        }
+        let mut add = vec!["CLUSTER".into(), "ADDSLOTSRANGE".into()];
+        let mut slot = start;
+        while slot <= end {
+            if assigned[slot] { slot += 1; continue; }
+            let low = slot;
+            while slot <= end && !assigned[slot] { slot += 1; }
+            add.extend([low.to_string(), (slot-1).to_string()]);
+        }
+        if add.len() > 2 {
+            command(caches, primary, &add).await?;
         }
         let primary_id = required(&primary["Local"], "ClusterNodeId")?;
         let mut readers = vec![];

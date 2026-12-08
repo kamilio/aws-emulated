@@ -854,11 +854,6 @@ fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     {
         return Err(Error::unsupported("Cluster-mode live TLS migration"));
     }
-    if group["ClusterEnabled"] == true
-        && text(input, "SnapshotRetentionLimit").is_some_and(|v| v != "0")
-    {
-        return Err(Error::unsupported("Cluster-mode automatic snapshots"));
-    }
     let mut clusters = cluster_names(&group)?
         .into_iter()
         .map(|n| load(db, ctx, "cluster", &n))

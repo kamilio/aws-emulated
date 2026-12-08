@@ -93,7 +93,9 @@ pub(super) fn create(
             "Cluster must be available",
         ));
     }
-    if cluster["Local"].get("Shard").is_some() { return Err(Error::unsupported("Cluster-mode snapshot capture")); }
+    if cluster["Local"].get("Shard").is_some() && group.is_none() {
+        return Err(invalid("Supply ReplicationGroupId to snapshot every shard"));
+    }
     if cluster["CacheNodeType"] == "cache.t1.micro" {
         return Err(Error::new(
             "SnapshotFeatureNotSupportedFault",
@@ -125,7 +127,7 @@ pub(super) fn create(
     doc["Port"] = cluster["CacheNodes"][0]["Endpoint"]["Port"].clone();
     doc["NumCacheNodes"] = json!(1);
     let mut node = json!({"CacheClusterId":cluster["CacheClusterId"],"CacheNodeId":"0001","CacheNodeCreateTime":cluster["CacheNodes"][0]["CacheNodeCreateTime"]});
-    if let Some(group) = group {
+    if let Some(group) = &group {
         doc["ReplicationGroupId"] = group["ReplicationGroupId"].clone();
         doc["ReplicationGroupDescription"] = group["Description"].clone();
         doc["NumNodeGroups"] = json!(1);
@@ -140,8 +142,45 @@ pub(super) fn create(
         doc["CacheClusterId"] = cluster["CacheClusterId"].clone();
     }
     doc["NodeSnapshots"] = json!([node]);
+    if let Some(group) = group.filter(|group| group["ClusterEnabled"] == true) {
+        let mut nodes = vec![];
+        let mut sources = json!({});
+        for shard in group["NodeGroups"].as_array().expect("shards") {
+            let id = required(shard, "NodeGroupId")?;
+            let primary = required(&group["Local"]["Shards"][id], "Primary")?;
+            let source = load(db, ctx, "cluster", primary)?;
+            if source["CacheClusterStatus"] != "available" {
+                return Err(Error::new("InvalidCacheClusterState", "Every snapshot shard must be available"));
+            }
+            let members = shard["NodeGroupMembers"].as_array().expect("members");
+            let zone = members.iter().find(|member| member["CacheClusterId"] == primary)
+                .ok_or_else(|| Error::internal("Snapshot shard has no primary"))?["PreferredAvailabilityZone"].clone();
+            nodes.push(json!({"CacheClusterId":primary,"CacheNodeId":"0001","NodeGroupId":id,
+                "CacheNodeCreateTime":source["CacheNodes"][0]["CacheNodeCreateTime"],
+                "NodeGroupConfiguration":{"NodeGroupId":id,"Slots":shard["Slots"],"PrimaryAvailabilityZone":zone,"ReplicaCount":members.len()-1}}));
+            sources[id] = json!({"SourceCluster":primary,"SourceId":source["Local"]["Id"]});
+        }
+        doc["NumNodeGroups"] = json!(nodes.len());
+        doc["NodeSnapshots"] = json!(nodes);
+        doc["Local"]["Sources"] = sources;
+    }
     save(db, ctx, "snapshot", &name, &doc)?;
     Ok(doc)
+}
+
+fn source(doc: &Value, index: usize) -> &Value {
+    if let Some(sources) = doc["Local"].get("Sources") {
+        &sources[doc["NodeSnapshots"][index]["NodeGroupId"].as_str().expect("shard id")]
+    } else {
+        &doc["Local"]
+    }
+}
+fn archive_name(doc: &Value, index: usize) -> String {
+    if doc["Local"].get("Sources").is_some() {
+        format!("snapshot-{}.rdb", doc["NodeSnapshots"][index]["NodeGroupId"].as_str().expect("shard id"))
+    } else {
+        "snapshot.rdb".into()
+    }
 }
 
 pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
@@ -204,7 +243,9 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
 pub(super) fn guard_source(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
     if list(db, ctx, "snapshot")?
         .iter()
-        .any(|s| s["SnapshotStatus"] == "creating" && s["Local"]["SourceId"] == doc["Local"]["Id"])
+        .any(|s| s["SnapshotStatus"] == "creating" && s["Local"].get("CopySourceId").is_none()
+            && (0..s["NodeSnapshots"].as_array().expect("nodes").len())
+                .any(|index| source(s,index)["SourceId"] == doc["Local"]["Id"]))
     {
         return Err(Error::new(
             "InvalidCacheClusterState",
@@ -271,25 +312,25 @@ pub(super) async fn finish_final(
         ));
     }
     if snapshot["SnapshotStatus"] == "creating" {
-        let source = load(
-            &*store.lock()?,
-            &ctx,
-            "cluster",
-            required(&snapshot["Local"], "SourceCluster")?,
-        )
-        .map_err(runtime_error)?;
-        if source["Local"]["Id"] != snapshot["Local"]["SourceId"] {
-            return Err(runtime_error("The final snapshot source was replaced"));
+        for index in 0..snapshot["NodeSnapshots"].as_array().expect("nodes").len() {
+            if caches.directory(&snapshot)?.join(archive_name(&snapshot,index)).exists() {
+                continue;
+            }
+            let selected = source(&snapshot,index);
+            let node = load(&*store.lock()?, &ctx, "cluster", required(selected,"SourceCluster")?).map_err(runtime_error)?;
+            if node["Local"]["Id"] != selected["SourceId"] {
+                return Err(runtime_error("The final snapshot source was replaced"));
+            }
+            caches.start(store, live, &node).await?;
         }
-        caches.start(store, live, &source).await?;
         reconcile_one(store, caches, &mut snapshot).await?;
     }
     ready(&snapshot).map_err(runtime_error)?;
-    let archive = caches.directory(&snapshot)?.join("snapshot.rdb");
-    if snapshot["Local"]["ArchiveSHA256"] != archive_digest(&archive)? {
-        return Err(runtime_error(
-            "Final snapshot archive changed; refusing to delete cache data",
-        ));
+    for index in 0..snapshot["NodeSnapshots"].as_array().expect("nodes").len() {
+        let archive = caches.directory(&snapshot)?.join(archive_name(&snapshot,index));
+        if source(&snapshot,index)["ArchiveSHA256"] != archive_digest(&archive)? {
+            return Err(runtime_error("Final snapshot archive changed; refusing to delete cache data"));
+        }
     }
     Ok(())
 }
@@ -346,6 +387,9 @@ pub(super) async fn dispatch(
                 doc["SnapshotStatus"] = json!("creating");
                 doc["Tags"] = json!(tags(input)?);
                 doc["Local"] = json!({"Id":uuid::Uuid::new_v4().to_string(),"CopySourceId":source["Local"]["Id"]});
+                if let Some(sources) = source["Local"].get("Sources") {
+                    doc["Local"]["Sources"] = sources.clone();
+                }
                 save(&tx, ctx, "snapshot", &name, &doc)?;
                 doc
             }
@@ -420,35 +464,37 @@ async fn reconcile_one(store: &Store, caches: &Caches, doc: &mut Value) -> Resul
             required(doc, "SnapshotName")?,
         )?;
     } else if doc["SnapshotStatus"] == "creating" {
-        let archive = directory.join("snapshot.rdb");
-        if !archive.exists() {
-            if let Some(id) = text(&doc["Local"], "CopySourceId") {
-                let source = caches.directory(&json!({"Local":{"Id":id},"AtRestEncryptionEnabled":doc["AtRestEncryptionEnabled"]}))?;
-                copy_file(&source.join("snapshot.rdb"), &archive)?;
-            } else {
-                let source = load(
-                    &*store.lock()?,
-                    &ctx,
-                    "cluster",
-                    required(&doc["Local"], "SourceCluster")?,
-                )?;
-                if source["Local"]["Id"] != doc["Local"]["SourceId"] {
-                    return Err(runtime_error("Snapshot source node was replaced"));
+        for index in 0..doc["NodeSnapshots"].as_array().expect("nodes").len() {
+            let file = archive_name(doc,index);
+            let archive = directory.join(&file);
+            if !archive.exists() {
+                if let Some(id) = text(&doc["Local"], "CopySourceId") {
+                    let source = caches.directory(&json!({"Local":{"Id":id},"AtRestEncryptionEnabled":doc["AtRestEncryptionEnabled"]}))?;
+                    copy_file(&source.join(&file), &archive)?;
+                } else {
+                    let selected = source(doc,index);
+                    let node = load(&*store.lock()?, &ctx, "cluster", required(selected,"SourceCluster")?)?;
+                    if node["Local"]["Id"] != selected["SourceId"] {
+                        return Err(runtime_error("Snapshot source node was replaced"));
+                    }
+                    // Each shard publishes one immutable native RDB checkpoint.
+                    // A retry never recaptures a shard that already completed.
+                    command(caches, &node, &["SAVE".into()]).await?;
+                    copy_file(&caches.directory(&node)?.join("dump.rdb"), &archive)?;
                 }
-                // SAVE gives an acknowledged, consistent checkpoint including all
-                // Redis databases, TTLs, streams and native data types.
-                command(caches, &source, &["SAVE".into()]).await?;
-                copy_file(&caches.directory(&source)?.join("dump.rdb"), &archive)?;
+            }
+            if doc["Local"].get("CopySourceId").is_none() {
+                let captured = fs::metadata(&archive).and_then(|v| v.modified()).map_err(runtime_error)?;
+                doc["NodeSnapshots"][index]["SnapshotCreateTime"] = json!(chrono::DateTime::<chrono::Utc>::from(captured).to_rfc3339());
+            }
+            let digest = json!(archive_digest(&archive)?);
+            if doc["Local"].get("Sources").is_some() {
+                let shard = required(&doc["NodeSnapshots"][index],"NodeGroupId")?.to_owned();
+                doc["Local"]["Sources"][shard]["ArchiveSHA256"] = digest;
+            } else {
+                doc["Local"]["ArchiveSHA256"] = digest;
             }
         }
-        if doc["Local"].get("CopySourceId").is_none() {
-            let captured = fs::metadata(&archive)
-                .and_then(|v| v.modified())
-                .map_err(runtime_error)?;
-            doc["NodeSnapshots"][0]["SnapshotCreateTime"] =
-                json!(chrono::DateTime::<chrono::Utc>::from(captured).to_rfc3339());
-        }
-        doc["Local"]["ArchiveSHA256"] = json!(archive_digest(&archive)?);
         doc["SnapshotStatus"] = json!("available");
         save(
             &*store.lock()?,
@@ -489,6 +535,12 @@ pub(super) fn restore(
     let snapshot = load(db, ctx, "snapshot", &name.to_lowercase())?;
     ready(&snapshot)?;
     super::engine::compatible(&snapshot, doc)?;
+    if snapshot["Local"].get("Sources").is_some() {
+        let shard = text(&doc["Local"],"Shard").ok_or_else(|| invalid("A sharded snapshot requires cluster mode"))?;
+        let index = snapshot["NodeSnapshots"].as_array().expect("nodes").iter()
+            .position(|node| node["NodeGroupId"] == shard).ok_or_else(|| invalid("Snapshot has no matching node group"))?;
+        doc["Local"]["RestoreSnapshotFile"] = json!(archive_name(&snapshot,index));
+    }
     if snapshot["AtRestEncryptionEnabled"] == true {
         doc["AtRestEncryptionEnabled"] = json!(true);
     }
@@ -512,7 +564,7 @@ pub(super) fn seed(caches: &Caches, doc: &Value) -> Result<(), Error> {
     }
     let source = caches.directory(&json!({"Local":{"Id":id},"AtRestEncryptionEnabled":doc["Local"]["RestoreSnapshotEncrypted"]}))?;
     copy_file(
-        &source.join("snapshot.rdb"),
+        &source.join(text(&doc["Local"],"RestoreSnapshotFile").unwrap_or("snapshot.rdb")),
         &directory.join("appendonly.aof.1.base.rdb"),
     )?;
     let pending = manifest.with_extension("pending");
