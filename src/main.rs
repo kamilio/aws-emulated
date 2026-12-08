@@ -15,6 +15,12 @@ mod kafka;
 #[cfg(feature = "msk")]
 mod msk;
 mod stack;
+mod local;
+mod endpoint_cli;
+#[cfg(any(feature = "ecs", feature = "rds", feature = "elasticache"))]
+mod doctor;
+#[cfg(feature = "ecs")]
+mod ecs_cli;
 #[cfg(feature = "ecs")]
 mod container;
 mod mock;
@@ -199,6 +205,14 @@ enum Command {
     /// Use Podman's remote client with the emulator's native container runtime.
     #[cfg(feature = "ecs")]
     Container(container::Args),
+    /// Start or drain local ECS services.
+    #[cfg(feature = "ecs")]
+    Ecs(ecs_cli::Args),
+    /// Resolve local workload addresses and register PrivateLink targets.
+    Endpoint(endpoint_cli::Args),
+    /// Check selected native runtimes and print manual installation instructions.
+    #[cfg(any(feature = "ecs", feature = "rds", feature = "elasticache"))]
+    Doctor(doctor::Args),
 }
 
 struct App {
@@ -277,6 +291,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Command::Terraform(terraform_args)) => return terraform::run(terraform_args).await,
         #[cfg(feature = "ecs")]
         Some(Command::Container(container_args)) => return container::run(container_args).await,
+        #[cfg(feature = "ecs")]
+        Some(Command::Ecs(options)) => return ecs_cli::run(options).await,
+        Some(Command::Endpoint(options)) => return endpoint_cli::run(options).await,
+        #[cfg(any(feature = "ecs", feature = "rds", feature = "elasticache"))]
+        Some(Command::Doctor(options)) => return doctor::run(options, &args).await,
         None => {}
     }
     let publication = args

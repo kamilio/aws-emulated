@@ -67,75 +67,17 @@ impl Discovery {
             .host_str()
             .ok_or_else(|| Error::internal("Missing workload callback host"))?;
         for (service, value) in records {
-            // SDK environment names use Smithy service IDs, not signing names.
-            let ids: &[&str] = match service.as_str() {
-                "s3" => &["S3"],
-                "sqs" => &["SQS"],
-                "sts" => &["STS"],
-                "iam" => &["IAM"],
-                "ec2" => &["EC2"],
-                "eks" => &["EKS"],
-                "ecs" => &["ECS"],
-                "ecr" => &["ECR"],
-                "autoscaling" => &["AUTO_SCALING"],
-                "application-autoscaling" => &["APPLICATION_AUTO_SCALING"],
-                "elasticloadbalancing" => &["ELASTIC_LOAD_BALANCING_V2"],
-                "cognito-identity" => &["COGNITO_IDENTITY"],
-                "cognito-idp" => &["COGNITO_IDENTITY_PROVIDER"],
-                "logs" => &["CLOUDWATCH_LOGS"],
-                "cloudwatch" => &["CLOUDWATCH"],
-                "cloudfront" => &["CLOUDFRONT"],
-                "cloudfront-keyvaluestore" => &["CLOUDFRONT_KEYVALUESTORE"],
-                "events" => &["EVENTBRIDGE"],
-                "eventsv2" => &["EVENTBRIDGEV2"],
-                "states" => &["SFN"],
-                "scheduler" => &["SCHEDULER"],
-                "pipes" => &["PIPES"],
-                "dynamodb" => &["DYNAMODB", "DYNAMODB_STREAMS"],
-                "kinesis" => &["KINESIS"],
-                "firehose" => &["FIREHOSE"],
-                "lambda" => &["LAMBDA"],
-                "sns" => &["SNS"],
-                "ssm" => &["SSM"],
-                "secretsmanager" => &["SECRETS_MANAGER"],
-                "kms" => &["KMS"],
-                "rds" => &["RDS"],
-                "rds-data" => &["RDS_DATA"],
-                "elasticache" => &["ELASTICACHE"],
-                "kafka" => &["KAFKA"],
-                "route53" => &["ROUTE_53"],
-                "acm" => &["ACM"],
-                "servicediscovery" => &["SERVICEDISCOVERY"],
-                "apigateway" => &["API_GATEWAY"],
-                "apigatewayv2" => &["APIGATEWAYV2"],
-                "ses" => &["SES", "SESV2"],
-                "aps" => &["AMP"],
-                "efs" => &["EFS"],
-                "servicequotas" => &["SERVICE_QUOTAS"],
-                "rum" => &["RUM"],
-                "oam" => &["OAM"],
-                "xray" => &["XRAY"],
-                "resource-groups" => &["RESOURCE_GROUPS"],
-                "resourcegroupstaggingapi" => &["RESOURCE_GROUPS_TAGGING_API"],
-                "route53resolver" => &["ROUTE53RESOLVER"],
-                "cloudtrail" => &["CLOUDTRAIL"],
-                "appconfig" => &["APPCONFIG"],
-                "appconfigdata" => &["APPCONFIGDATA"],
-                _ => continue,
-            };
+            let ids = endpoint_ids(service);
+            if ids.is_empty() { continue; }
             let raw = value
                 .as_str()
                 .ok_or_else(|| Error::internal("Invalid discovered service endpoint"))?;
             let mut url = crate::discovery::Discovery::local_endpoint(raw)?;
             // Workloads reach the emulator host through their configured callback address.
             // Each service must listen on an interface reachable from that network.
-            // KeyValueStore SDKs prepend the account even for custom endpoints.
-            // Native loopback workloads need a hostname whose subdomains also resolve locally.
-            let sdk_host = if service == "cloudfront-keyvaluestore" && matches!(host, "127.0.0.1" | "localhost") {
-                "localhost.floci.io"
-            } else { host };
-            url.set_host(Some(sdk_host))
+            url.set_host(Some(host))
                 .map_err(|_| Error::internal("Invalid workload callback host"))?;
+            let url = sdk_endpoint(service, url)?;
             for id in ids {
                 values.insert(
                     format!("AWS_ENDPOINT_URL_{id}"),
@@ -395,4 +337,71 @@ impl Discovery {
         self.json(&ctx, "sqs", "AmazonSQS.SendMessage", &input)
             .await
     }
+}
+
+/// SDK environment variables use Smithy service IDs, which can differ from signing names.
+pub fn endpoint_ids(service: &str) -> &'static [&'static str] {
+    match service {
+        "s3" => &["S3"],
+        "sqs" => &["SQS"],
+        "sts" => &["STS"],
+        "iam" => &["IAM"],
+        "ec2" => &["EC2"],
+        "eks" => &["EKS"],
+        "ecs" => &["ECS"],
+        "ecr" => &["ECR"],
+        "autoscaling" => &["AUTO_SCALING"],
+        "application-autoscaling" => &["APPLICATION_AUTO_SCALING"],
+        "elasticloadbalancing" => &["ELASTIC_LOAD_BALANCING_V2"],
+        "cognito-identity" => &["COGNITO_IDENTITY"],
+        "cognito-idp" => &["COGNITO_IDENTITY_PROVIDER"],
+        "logs" => &["CLOUDWATCH_LOGS"],
+        "cloudwatch" => &["CLOUDWATCH"],
+        "cloudfront" => &["CLOUDFRONT"],
+        "cloudfront-keyvaluestore" => &["CLOUDFRONT_KEYVALUESTORE"],
+        "events" => &["EVENTBRIDGE"],
+        "eventsv2" => &["EVENTBRIDGEV2"],
+        "states" => &["SFN"],
+        "scheduler" => &["SCHEDULER"],
+        "pipes" => &["PIPES"],
+        "dynamodb" => &["DYNAMODB", "DYNAMODB_STREAMS"],
+        "kinesis" => &["KINESIS"],
+        "firehose" => &["FIREHOSE"],
+        "lambda" => &["LAMBDA"],
+        "sns" => &["SNS"],
+        "ssm" => &["SSM"],
+        "secretsmanager" => &["SECRETS_MANAGER"],
+        "kms" => &["KMS"],
+        "rds" => &["RDS"],
+        "rds-data" => &["RDS_DATA"],
+        "elasticache" => &["ELASTICACHE"],
+        "kafka" => &["KAFKA"],
+        "route53" => &["ROUTE_53"],
+        "acm" => &["ACM"],
+        "servicediscovery" => &["SERVICEDISCOVERY"],
+        "apigateway" => &["API_GATEWAY"],
+        "apigatewayv2" => &["APIGATEWAYV2"],
+        "ses" => &["SES", "SESV2"],
+        "aps" => &["AMP"],
+        "efs" => &["EFS"],
+        "servicequotas" => &["SERVICE_QUOTAS"],
+        "rum" => &["RUM"],
+        "oam" => &["OAM"],
+        "xray" => &["XRAY"],
+        "resource-groups" => &["RESOURCE_GROUPS"],
+        "resourcegroupstaggingapi" => &["RESOURCE_GROUPS_TAGGING_API"],
+        "route53resolver" => &["ROUTE53RESOLVER"],
+        "cloudtrail" => &["CLOUDTRAIL"],
+        "appconfig" => &["APPCONFIG"],
+        "appconfigdata" => &["APPCONFIGDATA"],
+        _ => &[],
+    }
+}
+
+/// KeyValueStore SDKs prepend the account; its endpoint needs resolvable subdomains.
+pub fn sdk_endpoint(service: &str, mut url: url::Url) -> Result<url::Url, Error> {
+    if service == "cloudfront-keyvaluestore" && matches!(url.host_str(), Some("127.0.0.1" | "localhost")) {
+        url.set_host(Some("localhost.floci.io")).map_err(|_| Error::internal("Invalid SDK endpoint host"))?;
+    }
+    Ok(url)
 }

@@ -12,6 +12,11 @@ pub(crate) struct Args {
     /// Defaults to this executable's AWS services.
     #[arg(long = "service", value_parser = parse_service)]
     services: Vec<Service>,
+    /// Bootstrap account and region for setup, dependencies and applications.
+    #[arg(long, default_value = "000000000000")]
+    account: String,
+    #[arg(long, default_value = "us-east-1")]
+    region: String,
     /// Start an HTTP fixture listener alongside AWS services.
     #[arg(long)]
     mocks: Option<PathBuf>,
@@ -264,11 +269,36 @@ async fn serve(
         "data".into(),
         args.data_dir.canonicalize()?.to_string_lossy().into_owned(),
     );
+    let endpoint = substitutions.iter().find(|(name, _)| !matches!(name.as_str(), "http" | "ca" | "data"))
+        .ok_or("Stack has no AWS services")?.1;
+    let mut environment = BTreeMap::new();
+    for (service, address) in &substitutions {
+        for id in aws_mock::discovery::endpoint_ids(service) {
+            let endpoint = aws_mock::discovery::sdk_endpoint(service, url::Url::parse(address)?)?;
+            environment.insert(format!("AWS_ENDPOINT_URL_{id}"), endpoint.as_str().trim_end_matches('/').to_owned());
+        }
+    }
+    environment.extend([
+        ("AWS_ENDPOINT_URL".into(), endpoint.clone()),
+        ("AWS_ACCESS_KEY_ID".into(), args.account.clone()),
+        ("AWS_SECRET_ACCESS_KEY".into(), "local-emulator-only".into()),
+        ("AWS_MOCK_ACCOUNT".into(), args.account.clone()),
+        ("AWS_REGION".into(), args.region.clone()),
+        ("AWS_DEFAULT_REGION".into(), args.region.clone()),
+        ("AWS_EC2_METADATA_DISABLED".into(), "true".into()),
+        ("AWS_SHARED_CREDENTIALS_FILE".into(), "/dev/null".into()),
+        ("AWS_CONFIG_FILE".into(), "/dev/null".into()),
+        ("AWS_PAGER".into(), String::new()),
+    ]);
+    if let Some(ca) = substitutions.get("ca") {
+        environment.insert("AWS_CA_BUNDLE".into(), ca.clone());
+        environment.insert("NODE_EXTRA_CA_CERTS".into(), ca.clone());
+    }
     for command in &args.dependencies {
-        dependencies.push(application(command, &substitutions)?);
+        dependencies.push(application(command, &substitutions, &environment)?);
     }
     for command in &args.setup {
-        applications.push(application(command, &substitutions)?);
+        applications.push(application(command, &substitutions, &environment)?);
         loop {
             for (command, dependency) in args.dependencies.iter().zip(dependencies.iter_mut()) {
                 if let Some(status) = dependency.child.try_wait()? {
@@ -300,7 +330,7 @@ async fn serve(
         }
     }
     for command in &args.applications {
-        applications.push(application(command, &substitutions)?);
+        applications.push(application(command, &substitutions, &environment)?);
     }
     loop {
         for (command, dependency) in args.dependencies.iter().zip(dependencies.iter_mut()) {
@@ -353,7 +383,7 @@ async fn refresh_certificates(
     Ok(())
 }
 
-fn application(argv: &[String], substitutions: &BTreeMap<String, String>) -> Result<Application> {
+fn application(argv: &[String], substitutions: &BTreeMap<String, String>, environment: &BTreeMap<String, String>) -> Result<Application> {
     let argv = argv
         .iter()
         .map(|arg| {
@@ -365,6 +395,11 @@ fn application(argv: &[String], substitutions: &BTreeMap<String, String>) -> Res
         })
         .collect::<Vec<_>>();
     let mut command = Command::new(&argv[0]);
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy();
+        if key.starts_with("AWS_") && !key.starts_with("AWS_MOCK_") { command.env_remove(name); }
+    }
+    command.envs(environment);
     command
         .args(&argv[1..])
         .stdin(Stdio::null())

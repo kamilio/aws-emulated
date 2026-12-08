@@ -418,13 +418,18 @@ ENTRYPOINT ["sh", "-ec"]
     try:
         image = 'localhost/configured:local'
         podman('build', '--build-arg', 'PREFIX=built', '-t', image, str(context))
+        ecr = client(endpoint, 'ecr')
+        repository = ecr.create_repository(repositoryName='built')['repository']['repositoryUri']
+        digest = podman('publish', image, repository + ':local').stdout.strip()
+        assert digest == ecr.describe_images(repositoryName='built', imageIds=[{'imageTag': 'local'}])['imageDetails'][0]['imageDigest']
+        assert digest.startswith('sha256:') and len(digest) == 71
         inspect = json.loads(podman('image', 'inspect', image).stdout)[0]
         assert inspect['Config']['User'] == '1000:1000'
         podman('run', '--rm', image)
         (context / 'Dockerfile').write_text('FROM docker.io/library/alpine:3.21\nNOT_A_DOCKERFILE_INSTRUCTION nope\n')
         assert 'NOT_A_DOCKERFILE_INSTRUCTION' in podman('build', str(context), success=False).stderr.upper()
         ecs = client(endpoint, 'ecs'); ecs.create_cluster(clusterName='app')
-        ecs.register_task_definition(family='built', networkMode='none', containerDefinitions=[{'name':'runtime','image':image,'memory':64,
+        ecs.register_task_definition(family='built', networkMode='none', containerDefinitions=[{'name':'runtime','image':repository+'@'+digest,'memory':64,
             'command':['test "$(cat /result)" = built:payload && test "$SSL_CERT_FILE" = /application.pem && test -f "$SSL_CERT_FILE"']}])
         arn = ecs.run_task(cluster='app', taskDefinition='built')['tasks'][0]['taskArn']
         def stopped():
@@ -435,6 +440,17 @@ ENTRYPOINT ["sh", "-ec"]
         # Task trust modifies only the container layer, including when the image
         # defines a custom CA path. Ordinary runs of the image remain unchanged.
         podman('run', '--rm', image, 'test ! -e /application.pem && test ! -e /etc/aws-emulated/ca.pem')
+        # Interrupting setup must also drain a standalone bootstrap task.
+        ecs.register_task_definition(family='bootstrap', networkMode='none', containerDefinitions=[{
+            'name':'bootstrap', 'image':repository+'@'+digest, 'memory':64,
+            'entryPoint':['sh','-c'], 'command':['sleep 120']}])
+        bootstrap = ecs.run_task(cluster='app', taskDefinition='bootstrap')['tasks'][0]['taskArn']
+        until(lambda: ecs.describe_tasks(cluster='app', tasks=[bootstrap])['tasks'][0]['lastStatus'] == 'RUNNING')
+        stopped = subprocess.run([binary, 'ecs', '--endpoint', endpoint, 'stop', '--cluster', 'app', '--all'],
+            text=True, capture_output=True, timeout=180)
+        assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+        assert ecs.describe_tasks(cluster='app', tasks=[bootstrap])['tasks'][0]['lastStatus'] == 'STOPPED'
+
         process.terminate(); assert process.wait(timeout=20) == 0
         port = json.loads((root / 'runtime.json').read_text())['ssh']
         with pytest.raises(OSError):

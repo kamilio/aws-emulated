@@ -22,13 +22,13 @@ pub(crate) struct Args {
     #[arg(long, default_value = "data/terraform")]
     data_dir: PathBuf,
     /// Local emulator API URL. Every AWS provider endpoint is overridden.
-    #[arg(long)]
+    #[arg(long, env = "AWS_ENDPOINT_URL")]
     endpoint: String,
     /// CA certificate for a local HTTPS endpoint.
-    #[arg(long)]
+    #[arg(long, env = "AWS_CA_BUNDLE")]
     ca_bundle: Option<PathBuf>,
     /// Emulated account; may match account IDs embedded in the configuration.
-    #[arg(long, default_value = "000000000000")]
+    #[arg(long, env = "AWS_MOCK_ACCOUNT", default_value = "000000000000")]
     account: String,
     /// Standard Terraform override file applied only to the disposable root module.
     #[arg(long = "override")]

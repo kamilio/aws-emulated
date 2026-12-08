@@ -98,6 +98,23 @@ State remains under `data/local-stack/s3/state.sqlite` and `data/local-stack/sqs
 
 Each `--service` name must match the sole service reported by that executable's `/health` response, except `--service aws=EXECUTABLE`, which explicitly accepts one combined AWS build. This prevents accidentally starting a full emulator for each requested service. EKS can also be built independently with `cli,eks`; its workload backend supports native QEMU with `--eks-native` or Docker, while EC2, Auto Scaling, IAM and Logs can have separate discovered owners. Native runtime paths can be supplied through the existing `AWS_MOCK_*` environment variables.
 
+Setup, dependency and application processes inherit local AWS credentials, region, per-service SDK endpoints and certificate trust automatically. `stack --account ACCOUNT --region REGION` selects their bootstrap identity (defaults: `000000000000`, `us-east-1`). Ambient AWS profiles, session credentials and endpoint overrides are removed from these children. `terraform` and `container` use the inherited endpoint/CA settings; Terraform also inherits the stack account. Commands launched outside the stack can still pass these settings explicitly.
+
+Native prerequisites remain manually installed. `aws-mock doctor ecs postgres valkey encrypted-storage` checks the selected runtimes using their existing `AWS_MOCK_*` paths and reports missing binaries with installation instructions. It does not install anything; database/cache engine creation still validates that the installed version matches the requested AWS engine version.
+
+The local lifecycle commands use the normal ECS API. Select only the services owned by your stack; unrelated services and standalone tasks are left alone. `start` waits for the requested running count and optional HTTP readiness. `stop` scales those services to zero and explicitly stops their tasks, including protected tasks, then waits for their normal termination grace. Suspend autoscaling for locally controlled services in your Terraform override so it cannot fight those counts. For a dedicated cluster, `ecs stop --cluster app --all` also discovers its services and stops standalone tasks, including interrupted bootstraps. Projects retain control of startup order and call `stop` during shutdown.
+
+```sh
+aws-mock ecs start --cluster app --service coordinator --ready-url http://127.0.0.1:8080/ready
+aws-mock ecs start --cluster app --service worker
+aws-mock ecs stop --cluster app --service coordinator --service worker
+aws-mock container publish localhost/app:local "$REPOSITORY:local" # prints sha256 digest
+aws-mock endpoint resolve "$SERVICE_ORIGIN"
+aws-mock endpoint register --service-name "$PRIVATELINK_SERVICE" --target 127.0.0.1:9000 --port 80
+```
+
+`container publish` authenticates to emulated ECR and reads the pushed manifest digest from the registry. Other `container` arguments retain their normal Podman behavior. Local CLI commands accept `--endpoint`, `--ca-bundle`, `--account`, and `--region` before their operation, or use stack-provided settings. They reject upstream AWS endpoints.
+
 The launcher can also own external-dependency fixtures, setup commands and host applications:
 
 ```sh
@@ -109,7 +126,7 @@ aws-mock stack --data-dir data/backend --service aws=./target/debug/aws-mock \
 
 `--setup` and `--application` accept JSON argv arrays and may be repeated. The launcher substitutes published service URLs (`${s3}`, `${sqs}`, `${http}`, etc.) and the absolute state directory (`${data}`) in arguments; it does not invoke a shell. Setup runs sequentially after AWS and mock readiness. Applications start only after all setup succeeds. Discovery is available during setup and describes dependency readiness, not application readiness. Duplicate service providers fail startup. Native runtime paths come from the existing environment variables. With `--tls`, argv substitutions use HTTPS for AWS services and `${ca}` names the generated public CA bundle at `<data-dir>/ca.pem`; internal discovery stays HTTP and the HTTP fixture listener stays HTTP. Pass the bundle to Terraform with `--ca-bundle` or configure application trust through its normal environment.
 
-An application exit, including exit code zero, stops the stack. On shutdown applications receive SIGTERM first and have up to 120 seconds to drain while AWS and mocks remain available; dependencies then have 15 seconds to stop. On Unix each setup/application command owns a process group, and leftover descendants are killed when its leader exits. Setup commands must finish their work before exiting. Linux parent-death signals also notify immediate children if the launcher dies abruptly; applications remain responsible for their own cleanup after such a crash. Applications inherit the caller's environment; this is process supervision, not a network or credential sandbox. Configure local credentials, endpoints and CA trust explicitly.
+An application exit, including exit code zero, stops the stack. On shutdown applications receive SIGTERM first and have up to 120 seconds to drain while AWS and mocks remain available; dependencies then have 15 seconds to stop. On Unix each setup/application command owns a process group, and leftover descendants are killed when its leader exits. Setup commands must finish their work before exiting. Linux parent-death signals also notify immediate children if the launcher dies abruptly; applications remain responsible for their own cleanup after such a crash. Applications inherit other caller environment settings, with the local AWS settings described above. The supervisor does not restrict their network access.
 
 **S3 queue and topic notifications work across independent S3, SNS and SQS processes.** The launcher passes its discovery file to each child automatically. S3 validates destinations through the discovered SQS or SNS API, sends the ordinary test event, and delivers saved object notifications using AWS JSON or Query calls. Filters, account/region scope, and normal Terraform notification resources work across separate databases. Network requests release the source database lock; concurrent bucket changes remain intact. Failed deliveries remain queued and retry with bounded exponential backoff. A successful send followed by a lost source acknowledgement can produce a duplicate, matching S3's at-least-once notification contract.
 

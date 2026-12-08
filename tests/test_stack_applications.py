@@ -357,3 +357,39 @@ raise SystemExit(7)
         assert 'Dependency' in (tmp_path/'stack.log').read_text()
     finally:
         if running(pid):os.kill(pid,signal.SIGKILL)
+
+
+@pytest.mark.parametrize('tls', [False, True])
+def test_children_inherit_local_aws_configuration(launch, tmp_path, monkeypatch, tls):
+    # Ambient profiles, per-service endpoints and session tokens must not win.
+    monkeypatch.setenv('AWS_ACCESS_KEY_ID', 'ambient-key')
+    monkeypatch.setenv('AWS_SECRET_ACCESS_KEY', 'ambient-secret')
+    monkeypatch.setenv('AWS_SESSION_TOKEN', 'ambient-token')
+    monkeypatch.setenv('AWS_ENDPOINT_URL_S3', 'http://127.0.0.1:1')
+    monkeypatch.setenv('AWS_ENDPOINT_URL_SECRETS_MANAGER', 'http://127.0.0.1:1')
+    monkeypatch.setenv('AWS_PROFILE', 'missing-profile')
+    probe = r'''
+import boto3,json,os,sys,time
+from pathlib import Path
+assert os.environ['AWS_ACCESS_KEY_ID']=='123456789012'
+assert os.environ['AWS_REGION']=='eu-west-1'
+assert 'localhost.floci.io' in os.environ['AWS_ENDPOINT_URL_CLOUDFRONT_KEYVALUESTORE']
+assert 'AWS_SESSION_TOKEN' not in os.environ
+assert 'AWS_PROFILE' not in os.environ
+s3=boto3.client('s3')
+s3.create_bucket(Bucket='local-'+sys.argv[1],CreateBucketConfiguration={'LocationConstraint':'eu-west-1'})
+secret=boto3.client('secretsmanager').create_secret(Name=sys.argv[1],SecretString='fixture')
+assert ':eu-west-1:123456789012:' in secret['ARN']
+if sys.argv[3]=='True':
+ assert os.environ['AWS_CA_BUNDLE']==os.environ['NODE_EXTRA_CA_CERTS']
+ assert s3.meta.endpoint_url.startswith('https://')
+Path(sys.argv[2]).touch()
+if sys.argv[1]!='setup':time.sleep(60)
+'''
+    process = launch('--account', '123456789012', '--region', 'eu-west-1',
+        '--dependency', python(probe, 'dependency', tmp_path / 'dependency', tls),
+        '--setup', python(probe, 'setup', tmp_path / 'setup', tls),
+        '--application', python(probe, 'application', tmp_path / 'application', tls), tls=tls)
+    wait_for(lambda: all((tmp_path / name).exists() for name in ('dependency', 'setup', 'application')), process, tmp_path)
+    process.terminate()
+    assert process.wait(timeout=15) == 0, (tmp_path / 'stack.log').read_text()
