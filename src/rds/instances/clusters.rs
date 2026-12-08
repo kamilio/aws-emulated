@@ -45,6 +45,43 @@ pub(super) fn boolean(input: &Value, key: &str, default: bool) -> Result<bool, E
         _ => Err(invalid(format!("{key} must be true or false"))),
     }
 }
+fn scaling(input: &Value, previous: Option<&Value>) -> Result<Option<Value>, Error> {
+    let prefix = "ServerlessV2ScalingConfiguration.";
+    let fields = input.as_object().ok_or_else(|| invalid("Expected Query fields"))?;
+    let keys = fields.keys().filter_map(|key| key.strip_prefix(prefix)).collect::<Vec<_>>();
+    if keys.is_empty() { return Ok(None); }
+    if keys.iter().any(|key| !matches!(*key, "MinCapacity" | "MaxCapacity" | "SecondsUntilAutoPause")) {
+        return Err(invalid("Unknown ServerlessV2ScalingConfiguration member"));
+    }
+    let mut result = previous.cloned().unwrap_or_else(|| json!({}));
+    for (key, minimum) in [("MinCapacity", 0.0), ("MaxCapacity", 1.0)] {
+        let value = if let Some(value) = text(input, &format!("{prefix}{key}")) {
+            value.parse::<f64>().map_err(|_| invalid(format!("{key} must be an ACU value")))?
+        } else {
+            result[key].as_f64().ok_or_else(|| Error::new("InvalidParameterCombination",
+                "ServerlessV2ScalingConfiguration requires MinCapacity and MaxCapacity"))?
+        };
+        if !value.is_finite() || value < minimum || value > 256.0 || (value * 2.0).fract() != 0.0 {
+            return Err(invalid(format!("{key} must be {minimum} to 256 ACUs in half-step increments")));
+        }
+        result[key] = json!(value);
+    }
+    if result["MinCapacity"].as_f64().unwrap() > result["MaxCapacity"].as_f64().unwrap() {
+        return Err(Error::new("InvalidParameterCombination", "MaxCapacity must be at least MinCapacity"));
+    }
+    let seconds = match text(input, &format!("{prefix}SecondsUntilAutoPause")) {
+        Some(value) => value.parse::<u64>().ok().filter(|n| (300..=86400).contains(n))
+            .ok_or_else(|| invalid("SecondsUntilAutoPause must be 300 to 86400 seconds"))?,
+        None => result["SecondsUntilAutoPause"].as_u64().unwrap_or(300),
+    };
+    if result["MinCapacity"].as_f64() == Some(0.0) {
+        result["SecondsUntilAutoPause"] = json!(seconds);
+    } else {
+        result.as_object_mut().unwrap().remove("SecondsUntilAutoPause");
+    }
+    Ok(Some(result))
+}
+
 fn persist(store: &Store, ctx: &Context, doc: &Value) -> Result<(), Error> {
     save(
         &*store.lock()?,
@@ -121,7 +158,7 @@ fn create(
                 if value == "false" => {}
             "NetworkType" if value == "IPV4" => {}
             "EngineLifecycleSupport" if value == "open-source-rds-extended-support-disabled" => {}
-            "DBClusterParameterGroupName" => {}
+            "DBClusterParameterGroupName" | "ServerlessV2ScalingConfiguration" => {}
             "ManageMasterUserPassword" => { boolean(input, field, false)?; }
             _ => return Err(Error::unsupported(&format!("RDS CreateDBCluster {field}"))),
         }
@@ -190,6 +227,7 @@ fn create(
         "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
         "AssociatedRoles":[],"EnabledCloudwatchLogsExports":[],"PendingModifiedValues":{},"NetworkType":"IPV4","ClusterCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    if let Some(scaling) = scaling(input, None)? { doc["ServerlessV2ScalingConfiguration"] = scaling; }
     if input.get("DatabaseName").is_none() && snapshot.is_none_or(|doc| doc["Local"]["DatabaseName"].is_null()) {
         doc.as_object_mut().unwrap().remove("DatabaseName");
     }
@@ -807,6 +845,7 @@ pub(super) async fn dispatch(
             {
                 match key.as_str() {
                     "Action" | "Version" | "DBClusterIdentifier" | "MasterUserPassword" => {}
+                    key if key.starts_with("ServerlessV2ScalingConfiguration.") => {}
                     "ApplyImmediately" | "AllowMajorVersionUpgrade" => {
                         boolean(input, key, false)?;
                     }
@@ -850,6 +889,9 @@ pub(super) async fn dispatch(
                         if value == "false" => {}
                     _ => return Err(Error::unsupported(&format!("RDS ModifyDBCluster {key}"))),
                 }
+            }
+            if let Some(scaling) = scaling(input, doc.get("ServerlessV2ScalingConfiguration"))? {
+                doc["ServerlessV2ScalingConfiguration"] = scaling;
             }
             if modify_credentials(store, runtime, ctx, input, &mut doc, #[cfg(feature = "discovery")] services).await? {
                 return Ok(json!({"DBCluster":public(doc)}));

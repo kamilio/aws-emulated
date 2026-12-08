@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reas
 
 def create(api, name='writer', cluster='application', **kwargs):
     return api.create_db_instance(DBInstanceIdentifier=name, DBClusterIdentifier=cluster,
-        DBInstanceClass='db.t3.medium', Engine='aurora-postgresql', **kwargs)['DBInstance']
+        DBInstanceClass=kwargs.pop('DBInstanceClass', 'db.t3.medium'), Engine='aurora-postgresql', **kwargs)['DBInstance']
 
 
 def members(api):

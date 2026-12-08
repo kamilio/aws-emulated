@@ -222,6 +222,9 @@ fn create(
         return Err(invalid("EngineVersion must match the DB cluster"));
     }
     let class = required(input, "DBInstanceClass")?;
+    if class == "db.serverless" && cluster.get("ServerlessV2ScalingConfiguration").is_none() {
+        return Err(Error::new("InvalidParameterCombination", "Configure the cluster ServerlessV2ScalingConfiguration before creating a db.serverless member"));
+    }
     if !class.starts_with("db.") {
         return Err(invalid("DBInstanceClass must start with db."));
     }
@@ -537,6 +540,9 @@ pub(super) async fn dispatch(
                     clusters::boolean(input, key, false)?;
                 }
                 "DBInstanceClass" if value.as_str().is_some_and(|v| v.starts_with("db.")) => {
+                    if value == "db.serverless" && cluster.get("ServerlessV2ScalingConfiguration").is_none() {
+                        return Err(Error::new("InvalidParameterCombination", "Configure the cluster ServerlessV2ScalingConfiguration before using db.serverless"));
+                    }
                     doc[key] = value.clone()
                 }
                 "PubliclyAccessible" | "AutoMinorVersionUpgrade" | "CopyTagsToSnapshot" => {
