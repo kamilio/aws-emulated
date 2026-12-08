@@ -1,5 +1,6 @@
 """Native PostgreSQL 17, including physical snapshot version fencing."""
 import os
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -67,4 +68,23 @@ def test_aurora17_parameter_family_and_sql(emulator):
     assert cluster['DBClusterParameterGroup'] == 'default.aurora-postgresql17'
     endpoint = {'Endpoint': {'Address': cluster['Endpoint'], 'Port': cluster['Port']}}
     assert sql(binaries, endpoint, state, "SELECT current_setting('server_version_num')::int >= 170000;") == 't'
+    member = dict(DBClusterIdentifier='application', Engine='aurora-postgresql', DBInstanceClass='db.t3.medium')
+    writer = api.create_db_instance(DBInstanceIdentifier='writer', **member)['DBInstance']
+    assert writer['DBParameterGroups'] == [{'DBParameterGroupName': 'default.aurora-postgresql17', 'ParameterApplyStatus': 'in-sync'}]
+    reader = api.create_db_instance(DBInstanceIdentifier='reader', DBParameterGroupName='default.aurora-postgresql17', **member)['DBInstance']
+    assert sql(binaries, reader, state, "SELECT current_setting('server_version_num')::int >= 170000;") == 't'
+    error('InvalidParameterValue', api.create_db_instance, DBInstanceIdentifier='wrong-member',
+          DBParameterGroupName='default.aurora-postgresql16', **member)
+    error('InvalidParameterValue', api.modify_db_instance, DBInstanceIdentifier='writer',
+          DBParameterGroupName='default.aurora-postgresql16', ApplyImmediately=True)
+    modified = api.modify_db_instance(DBInstanceIdentifier='writer',
+        DBParameterGroupName='default.aurora-postgresql17', ApplyImmediately=True)['DBInstance']
+    assert modified['DBParameterGroups'] == writer['DBParameterGroups']
+    emulator.stop()
+    with sqlite3.connect(state) as db:
+        db.execute("UPDATE rds_resources SET document=json_set(document,'$.DBParameterGroups[0].DBParameterGroupName','default.aurora-postgresql16') WHERE kind='db' AND name='writer'")
+    emulator()
+    assert api.describe_db_instances(DBInstanceIdentifier='writer')['DBInstances'][0]['DBParameterGroups'] == writer['DBParameterGroups']
+    for name in ['writer', 'reader']:
+        api.delete_db_instance(DBInstanceIdentifier=name)
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True, DeleteAutomatedBackups=True)

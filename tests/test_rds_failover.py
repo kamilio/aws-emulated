@@ -146,3 +146,22 @@ def test_failover_rejects_unavailable_cluster_or_reader_without_changing_writer(
     assert writer(api) == 'reader' and sql(postgres, reader, state, 'SELECT value FROM saved') == '42'
     for name in ['writer', 'reader']: api.delete_db_instance(DBInstanceIdentifier=name)
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
+
+
+def test_default_failover_and_writer_deletion_respect_promotion_tiers(services, postgres):
+    _, endpoint, state = services('rds', '--postgres-bin', str(postgres))
+    api = client(endpoint)
+    create_cluster(api)
+    original = create(api, 'writer', PromotionTier=15)
+    create(api, 'earlier-low-priority', PromotionTier=10)
+    create(api, 'preferred', PromotionTier=0)
+    create(api, 'fallback', PromotionTier=2)
+    sql(postgres, original, state, 'CREATE TABLE saved(value integer); INSERT INTO saved VALUES(42)')
+    api.failover_db_cluster(DBClusterIdentifier='application')
+    assert writer(api) == 'preferred'
+    api.delete_db_instance(DBInstanceIdentifier='preferred')
+    assert writer(api) == 'fallback'
+    assert sql(postgres, original, state, 'SELECT value FROM saved') == '42'
+    for name in ['writer', 'earlier-low-priority', 'fallback']:
+        api.delete_db_instance(DBInstanceIdentifier=name)
+    api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)

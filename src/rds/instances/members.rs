@@ -16,6 +16,12 @@ impl Drop for Relay {
 fn state_error(message: &str) -> Error {
     Error::new("InvalidDBInstanceState", message)
 }
+fn parameter_group(cluster: &Value) -> Result<String, Error> {
+    Ok(format!(
+        "default.aurora-postgresql{}",
+        required(cluster, "EngineVersion")?.split('.').next().unwrap()
+    ))
+}
 pub(super) fn parent(db: &Connection, ctx: &Context, doc: &Value) -> Result<Value, Error> {
     let cluster = load(db, ctx, "cluster", required(doc, "DBClusterIdentifier")?)?;
     if cluster["Local"]["Id"] != doc["Local"]["ClusterId"] {
@@ -149,7 +155,10 @@ fn membership(db: &Connection, ctx: &Context, doc: &Value, deleting: bool) -> Re
         values.push(json!({"DBInstanceIdentifier":name,"IsClusterWriter":values.is_empty(),"PromotionTier":doc["PromotionTier"],"DBClusterParameterGroupStatus":"in-sync"}));
     }
     if !values.is_empty() && !values.iter().any(|value| value["IsClusterWriter"] == true) {
-        values[0]["IsClusterWriter"] = json!(true);
+        let preferred = values.iter_mut()
+            .min_by_key(|member| member["PromotionTier"].as_u64().unwrap_or(1))
+            .expect("nonempty members");
+        preferred["IsClusterWriter"] = json!(true);
     }
     parameters::status(&mut cluster);
     save(
@@ -205,6 +214,7 @@ fn create(
     if !class.starts_with("db.") {
         return Err(invalid("DBInstanceClass must start with db."));
     }
+    let parameter_group = parameter_group(&cluster)?;
     for (key, value) in input
         .as_object()
         .ok_or_else(|| invalid("Expected Query fields"))?
@@ -225,7 +235,11 @@ fn create(
             | "CopyTagsToSnapshot"
             | "PreferredMaintenanceWindow" => {}
             "DBSubnetGroupName" if *value == cluster["DBSubnetGroup"] => {}
-            "DBParameterGroupName" if value == "default.aurora-postgresql16" => {}
+            "DBParameterGroupName" => {
+                if value != &parameter_group {
+                    return Err(invalid("Parameter group must match the cluster engine version"));
+                }
+            }
             "MonitoringInterval" if value == "0" => {}
             "EnablePerformanceInsights"
             | "MultiAZ"
@@ -255,7 +269,7 @@ fn create(
     let mut doc = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),
         "DBInstanceStatus":"creating","DBClusterIdentifier":cluster["DBClusterIdentifier"],"DBInstanceClass":class,"Engine":cluster["Engine"],"EngineVersion":cluster["EngineVersion"],
         "MasterUsername":cluster["MasterUsername"],"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"AvailabilityZone":zone,"PromotionTier":tier(input,1)?,
-        "DBParameterGroups":[{"DBParameterGroupName":"default.aurora-postgresql16","ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":cluster["VpcSecurityGroups"],"DBSecurityGroups":[],"OptionGroupMemberships":[],
+        "DBParameterGroups":[{"DBParameterGroupName":parameter_group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":cluster["VpcSecurityGroups"],"DBSecurityGroups":[],"OptionGroupMemberships":[],
         "PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"MultiAZ":false,"AllocatedStorage":1,"StorageType":"aurora","StorageEncrypted":false,
         "IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"NetworkType":"IPV4","LicenseModel":"postgresql-license","InstanceCreateTime":chrono::Utc::now().to_rfc3339(),
         "PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").map(Value::from).unwrap_or_else(||cluster["PreferredMaintenanceWindow"].clone()),"PreferredBackupWindow":cluster["PreferredBackupWindow"],"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"Tags":tags(input)?,
@@ -312,6 +326,8 @@ async fn finish(
         return Ok(());
     }
     let cluster = parent(&*store.lock()?, ctx, doc)?;
+    // Older versions advertised the 16 family even for a PostgreSQL 17 member.
+    doc["DBParameterGroups"][0]["DBParameterGroupName"] = json!(parameter_group(&cluster)?);
     if cluster["Status"] == "stopped" || cluster["Status"] == "stopping" {
         stop(runtime, &id).await?;
         doc["DBInstanceStatus"] = json!("stopped");
@@ -438,6 +454,7 @@ pub(super) async fn dispatch(
             return Err(state_error("Member and cluster must be available"));
         }
         let promotion = tier(input, doc["PromotionTier"].as_u64().unwrap_or(1))?;
+        let parameter_group = parameter_group(&cluster)?;
         for (key, value) in input
             .as_object()
             .ok_or_else(|| invalid("Expected Query fields"))?
@@ -454,7 +471,11 @@ pub(super) async fn dispatch(
                     doc[key] = json!(clusters::boolean(input, key, false)?)
                 }
                 "PreferredMaintenanceWindow" => doc[key] = json!(required(input, key)?),
-                "DBParameterGroupName" if value == "default.aurora-postgresql16" => {}
+                "DBParameterGroupName" => {
+                    if value != &parameter_group {
+                        return Err(invalid("Parameter group must match the cluster engine version"));
+                    }
+                }
                 "MonitoringInterval" if value == "0" => {}
                 "EnablePerformanceInsights" if value == "false" => {}
                 "EngineVersion"
@@ -471,6 +492,7 @@ pub(super) async fn dispatch(
             }
         }
         doc["PromotionTier"] = json!(promotion);
+        doc["DBParameterGroups"][0]["DBParameterGroupName"] = json!(parameter_group);
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         save(&tx, ctx, "db", &name, &doc)?;

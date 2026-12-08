@@ -741,7 +741,8 @@ pub(super) async fn dispatch(
             let values = doc["DBClusterMembers"]
                 .as_array()
                 .ok_or_else(|| runtime_error("Invalid cluster membership"))?;
-            let reader = values.iter().find(|member| member["IsClusterWriter"] == false)
+            let reader = values.iter().filter(|member| member["IsClusterWriter"] == false)
+                .min_by_key(|member| member["PromotionTier"].as_u64().unwrap_or(1))
                 .ok_or_else(|| state_error("Cluster has no reader instance to fail over to"))?;
             let target = match text(input, "TargetDBInstanceIdentifier").filter(|value| !value.trim().is_empty()) {
                 Some(value) => instance_name(ctx, value)?,
