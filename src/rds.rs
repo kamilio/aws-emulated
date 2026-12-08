@@ -118,7 +118,7 @@ fn handle_checked(
             }
             json!({"GlobalClusters":[]})
         }
-        "DescribeDBClusterAutomatedBackups" => backups::describe(&tx, ctx, input)?,
+        "DescribeDBClusterAutomatedBackups" | "DescribeDBInstanceAutomatedBackups" => backups::describe(&tx, ctx, input, action == "DescribeDBClusterAutomatedBackups")?,
         "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" => {
             snapshots::describe(&tx, ctx, action, input)?
         }
@@ -262,6 +262,11 @@ fn handle_checked(
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" => {
             no_filters(input)?;
             let (kind, name) = resource(ctx, required(input, "ResourceName")?)?;
+            let normalized;
+            let name = if matches!(kind, "auto-backup" | "cluster-auto-backup") {
+                normalized = name.to_lowercase();
+                normalized.as_str()
+            } else { name };
             let mut document = load(&tx, ctx, kind, name)?;
             let mut current: BTreeMap<String, String> =
                 serde_json::from_value(document["Tags"].clone())?;
@@ -364,6 +369,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
                 "DBParameterGroupNotFound"
             } else if kind == "cluster-auto-backup" || kind == "cluster-restore" {
                 "DBClusterAutomatedBackupNotFoundFault"
+            } else if kind == "auto-backup" || kind == "db-restore" {
+                "DBInstanceAutomatedBackupNotFound"
             } else if kind == "cluster-snapshot" {
                 "DBClusterSnapshotNotFoundFault"
             } else if kind == "snapshot" {
@@ -437,7 +444,8 @@ fn public(mut document: Value) -> Value {
     {
         document.as_object_mut().unwrap().remove("ReaderEndpoint");
     }
-    if document.get("DBClusterArn").is_some() && document["Status"] == "available"
+    if (document.get("DBClusterArn").is_some() && document["Status"] == "available"
+        || document.get("DBClusterIdentifier").is_none() && document["DBInstanceStatus"] == "available")
         && document["BackupRetentionPeriod"].as_u64().unwrap_or(0) > 0
         && let Ok(window) = backups::window(&document)
     {
@@ -483,7 +491,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint") || name.is_empty() {
+    if !matches!(kind, "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))

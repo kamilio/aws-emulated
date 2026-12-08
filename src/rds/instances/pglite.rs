@@ -122,7 +122,7 @@ impl Databases {
 pub(super) fn validate(action: &str, input: &Value) -> Result<(), Error> {
     if matches!(
         action,
-        "CreateDBSnapshot" | "CopyDBSnapshot" | "RestoreDBInstanceFromDBSnapshot"
+        "CreateDBSnapshot" | "CopyDBSnapshot" | "RestoreDBInstanceFromDBSnapshot" | "RestoreDBInstanceToPointInTime"
     ) {
         return Err(Error::unsupported("PGlite RDS snapshots"));
     }
@@ -132,6 +132,9 @@ pub(super) fn validate(action: &str, input: &Value) -> Result<(), Error> {
         ));
     }
     if matches!(action, "CreateDBInstance" | "ModifyDBInstance") {
+        if crate::rds::backups::retention(input, 0)? > 0 {
+            return Err(Error::unsupported("PGlite automated backups require native PostgreSQL"));
+        }
         if input.get("Port").is_some() || text(input, "DBName").is_some_and(|v| v != "postgres") {
             return Err(Error::unsupported(
                 "PGlite uses the postgres database over a private Unix socket, without a TCP port",

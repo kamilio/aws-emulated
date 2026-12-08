@@ -609,7 +609,7 @@ pub(super) async fn dispatch(
     let result = async {
         if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime") {
             let version = runtime.version().await?;
-            let point_restore = if action == "RestoreDBClusterToPointInTime" { Some(backups::restore_source(store,runtime,ctx,input).await?) } else { None };
+            let point_restore = if action == "RestoreDBClusterToPointInTime" { Some(backups::restore_source(store,runtime,ctx,input,true).await?) } else { None };
             let input = point_restore.as_ref().map(|(_,fields)|fields).unwrap_or(input);
             let snapshot = if action == "RestoreDBClusterFromSnapshot" {
                 let db = store.lock()?;
@@ -673,13 +673,13 @@ pub(super) async fn dispatch(
                 let tx = db.transaction()?;
                 network::recheck(&tx, ctx, prepared.as_ref())?;
                 if let Some(previous) = snapshot.as_ref() {
-                    let (kind,name,status) = if action == "RestoreDBClusterToPointInTime" {
-                        if previous["Local"]["RestoreCopy"] == true { ("cluster-restore",required(&previous["Local"],"Id")?.to_owned(),"retained") }
-                        else { ("cluster-auto-backup",required(previous,"DbClusterResourceId")?.to_lowercase(),"retained") }
-                    } else { ("cluster-snapshot",required(previous,"DBClusterSnapshotIdentifier")?.to_owned(),"available") };
-                    let current = load(&tx, ctx, kind, &name)?;
-                    if current["Status"] != status || current["Local"]["Id"] != previous["Local"]["Id"] {
-                        return Err(Error::new("InvalidDBClusterSnapshotStateFault", "Original restore snapshot is no longer available"));
+                    if action == "RestoreDBClusterToPointInTime" {
+                        backups::recheck(&tx,ctx,previous)?;
+                    } else {
+                        let current = load(&tx,ctx,"cluster-snapshot",required(previous,"DBClusterSnapshotIdentifier")?)?;
+                        if current["Status"] != "available" || current["Local"]["Id"] != previous["Local"]["Id"] {
+                            return Err(Error::new("InvalidDBClusterSnapshotStateFault", "Original restore snapshot is no longer available"));
+                        }
                     }
                 }
                 let group = load(&tx, ctx, "cluster-pg", required(&doc, "DBClusterParameterGroup")?)?;

@@ -91,6 +91,7 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "DBClusters" => "DBCluster",
                 "DBClusterEndpoints" => "DBClusterEndpointList",
                 "DBClusterAutomatedBackups" => "DBClusterAutomatedBackup",
+                "DBInstanceAutomatedBackups" => "DBInstanceAutomatedBackup",
                 "DBClusterMembers" => "DBClusterMember",
                 "AvailabilityZones" => "AvailabilityZone",
                 "AssociatedRoles" => "DBClusterRole",

@@ -74,7 +74,7 @@ pub(super) async fn prepare(
 ) -> Result<Option<Prepared>, Error> {
     let creation = matches!(
         action,
-        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" | "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime"
+        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" | "RestoreDBInstanceToPointInTime" | "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime"
     );
     if !creation && !matches!(action, "CreateDBSubnetGroup" | "ModifyDBSubnetGroup") {
         return Ok(None);
@@ -133,7 +133,8 @@ pub(super) async fn prepare(
             .map(|v| Ok(required(&v, "Value")?.to_owned()))
             .collect::<Result<_, Error>>()?;
         let cluster = matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime");
-        let owner = arn(ctx, if cluster {"cluster"} else {"db"}, &name(input, if cluster {"DBClusterIdentifier"} else {"DBInstanceIdentifier"})?);
+        let owner = arn(ctx, if cluster {"cluster"} else {"db"}, &name(input, if cluster {"DBClusterIdentifier"}
+            else if action == "RestoreDBInstanceToPointInTime" {"TargetDBInstanceIdentifier"} else {"DBInstanceIdentifier"})?);
         let token = uuid::Uuid::new_v4().to_string();
         // The runtime's operation lock spans this intent through instance commit.
         // Cleanup can therefore distinguish interrupted creation from active work.

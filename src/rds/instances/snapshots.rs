@@ -153,7 +153,7 @@ fn snapshot(ctx: &Context, source: &Value, name: &str, tags: Value) -> Value {
         "Status":"creating","SnapshotType":"manual","PercentProgress":0,
         "Encrypted":source["StorageEncrypted"],"SnapshotCreateTime":now,"OriginalSnapshotCreateTime":now,
         "Port":source["Endpoint"]["Port"],"Tags":tags,
-        "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"],"DBName":source["DBName"],"DBInstanceClass":source["DBInstanceClass"]}
+        "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"],"DBName":source["DBName"],"DBInstanceClass":source["DBInstanceClass"],"BackupRetentionPeriod":source["BackupRetentionPeriod"]}
     });
     for key in [
         "DBInstanceIdentifier",

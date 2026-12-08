@@ -413,6 +413,7 @@ impl Databases {
         document: &mut Value,
     ) -> Result<(), Error> {
         snapshots::finish_final(store, self, ctx, live, document).await?;
+        backups::finish(store, self, ctx, live, document).await?;
         if let Some(mut child) = live.remove(required(&document["Local"], "Id")?) {
             stop_child(&mut child).await;
         }
@@ -789,7 +790,7 @@ pub async fn dispatch_discovered(
     }
     if matches!(
         action,
-        "DescribeDBClusterEndpoints" | "DescribeDBClusterAutomatedBackups" | "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
+        "DescribeDBClusterEndpoints" | "DescribeDBClusterAutomatedBackups" | "DescribeDBInstanceAutomatedBackups" | "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
     ) {
         return handle(store, ctx, action, input);
     }
@@ -801,7 +802,7 @@ pub async fn dispatch_discovered(
     #[cfg(not(feature = "discovery"))]
     let prepared: Option<network::Prepared> = None;
     let result = match action {
-        "DeleteDBClusterAutomatedBackup" => backups::delete(store, databases, ctx, input),
+        "DeleteDBClusterAutomatedBackup" | "DeleteDBInstanceAutomatedBackup" => backups::delete(store, databases, ctx, input, action == "DeleteDBClusterAutomatedBackup"),
         "CreateDBSnapshot" | "DeleteDBSnapshot" | "CopyDBSnapshot" | "CreateDBClusterSnapshot" | "DeleteDBClusterSnapshot" | "CopyDBClusterSnapshot" => {
             snapshots::dispatch(store, databases, ctx, action, input).await
         }
@@ -816,7 +817,11 @@ pub async fn dispatch_discovered(
             databases.reload_pending(store, ctx).await?;
             Ok(result)
         }
-        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" => {
+        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" | "RestoreDBInstanceToPointInTime" => {
+            let point_restore = if action == "RestoreDBInstanceToPointInTime" {
+                Some(backups::restore_source(store,databases,ctx,input,false).await?)
+            } else {None};
+            let input = point_restore.as_ref().map(|(_,fields)| fields).unwrap_or(input);
             if action == "CreateDBInstance" && required(input, "Engine")? != "postgres" {
                 return Err(Error::unsupported(
                     "Only PostgreSQL instances are supported",
@@ -839,8 +844,9 @@ pub async fn dispatch_discovered(
                 let snapshot = if action == "RestoreDBInstanceFromDBSnapshot" {
                     Some(snapshots::restore_source(&tx, ctx, input)?)
                 } else {
-                    None
+                    point_restore.as_ref().map(|(backup,_)| backup.clone())
                 };
+                if let Some((backup,_)) = &point_restore { backups::recheck(&tx,ctx,backup)?; }
                 let mut document = create(
                     &tx,
                     databases,
@@ -909,6 +915,7 @@ pub async fn dispatch_discovered(
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 network::recheck(&tx, ctx, prepared.as_ref())?;
+                if let Some((backup,_)) = &point_restore { backups::recheck(&tx,ctx,backup)?; }
                 let name = required(&document, "DBInstanceIdentifier")?;
                 absent(&tx, ctx, "db", name)?;
                 if !remote {
@@ -927,7 +934,7 @@ pub async fn dispatch_discovered(
                 }
                 tx.commit()?;
             }
-            if action == "RestoreDBInstanceFromDBSnapshot" {
+            if action != "CreateDBInstance" {
                 return Ok(json!({"DBInstance":public(document)}));
             }
             let directory = databases.directory(&document)?;
@@ -969,7 +976,7 @@ pub async fn dispatch_discovered(
                     "MasterUserSecretKmsKeyId" => {}
                     "RotateMasterUserPassword" if value == "true" || value == "false" => {}
                     "AllowMajorVersionUpgrade" if value == "true" || value == "false" => {}
-                    "BackupRetentionPeriod" if value == "0" => {}
+                    "BackupRetentionPeriod" => { document[key] = json!(crate::rds::backups::retention(input,0)?); }
                     "EngineVersion"
                         if *value == document["EngineVersion"]
                             || value.as_str()
@@ -1111,14 +1118,18 @@ pub async fn dispatch_discovered(
                         "Instance is already being deleted",
                     ));
                 }
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let retained = backups::prepare(&tx,ctx,&mut document,input)?;
                 if !skip {
                     let snapshot = super::name(input, "FinalDBSnapshotIdentifier")?;
-                    let mut db = store.lock()?;
-                    let tx = db.transaction()?;
                     snapshots::prepare_final(&tx, ctx, &mut document, &snapshot)?;
-                    tx.commit()?;
-                    return Ok(json!({"DBInstance":public(document)}));
+                } else if retained {
+                    document["DBInstanceStatus"] = json!("deleting");
+                    save(&tx,ctx,"db",&name,&document)?;
                 }
+                tx.commit()?;
+                if !skip || retained { return Ok(json!({"DBInstance":public(document)})); }
             } else {
                 let expected = if action == "StartDBInstance" {
                     "stopped"
@@ -1174,7 +1185,7 @@ pub async fn dispatch_discovered(
     #[cfg(feature = "discovery")]
     if matches!(
         action,
-        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" | "DeleteDBInstance"
+        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" | "RestoreDBInstanceToPointInTime" | "DeleteDBInstance"
     ) && let Err(error) = network::cleanup(store, services).await
     {
         tracing::warn!(%error, "RDS network cleanup will retry");
@@ -1292,8 +1303,8 @@ fn create(
             | "EnableCustomerOwnedIp"
             | "DedicatedLogVolume"
                 if value == "false" => {}
-            "BackupRetentionPeriod" | "MonitoringInterval"
-                if value == "0" => {}
+            "BackupRetentionPeriod" => { crate::rds::backups::retention(input,0)?; }
+            "MonitoringInterval" if value == "0" => {}
             "LicenseModel" if value == "postgresql-license" => {}
             "NetworkType" if value == "IPV4" => {}
             "DatabaseInsightsMode" if value == "standard" => {}
@@ -1413,6 +1424,10 @@ fn create(
     if encrypted && text(input,"StorageEncrypted") == Some("false") { return Err(invalid("An encrypted snapshot cannot be restored without encryption")); }
     document["StorageEncrypted"] = json!(clusters::boolean(input,"StorageEncrypted",encrypted)?);
     document["MaxAllocatedStorage"] = json!(maximum);
+    let retention = snapshot.and_then(|source| source["BackupRetentionPeriod"].as_u64()
+        .or_else(|| source["Local"]["BackupRetentionPeriod"].as_u64()))
+        .unwrap_or(if runtime.pglite.is_some() {0} else {1});
+    document["BackupRetentionPeriod"] = json!(crate::rds::backups::retention(input,retention)?);
 
     if snapshot.is_none() && input.get("DBName").is_none() {
         document.as_object_mut().expect("instance").remove("DBName");

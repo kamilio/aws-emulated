@@ -1,39 +1,16 @@
-//! Physical copies backing Aurora retained backups and Floci-style point-in-time restores.
+//! Verified physical backups shared by native instances and Aurora clusters.
 use super::*;
 use crate::rds::backups as catalog;
 
-fn state_error(message: &str) -> Error {
-    Error::new("InvalidDBClusterAutomatedBackupStateFault", message)
-}
-
-fn document(ctx: &Context, source: &Value) -> Result<Value, Error> {
-    let resource = required(source, "DbClusterResourceId")?;
-    let mut doc = json!({"DbClusterResourceId":resource,"Region":ctx.region,"Status":"creating",
-        "DBClusterAutomatedBackupsArn":arn(ctx,"cluster-auto-backup",resource),
-        "RestoreWindow":catalog::window(source)?,"Tags":source["Tags"],
-        "VpcId":source["Local"]["SubnetGroup"]["VpcId"],
-        "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"],"DatabaseName":source["DatabaseName"]}});
-    for key in [
-        "DBClusterIdentifier",
-        "DBClusterArn",
-        "ClusterCreateTime",
-        "MasterUsername",
-        "Engine",
-        "EngineVersion",
-        "EngineMode",
-        "StorageEncrypted",
-        "AllocatedStorage",
-        "Port",
-        "AvailabilityZones",
-        "BackupRetentionPeriod",
-        "PreferredBackupWindow",
-        "IAMDatabaseAuthenticationEnabled",
-    ] {
-        if let Some(value) = source.get(key) {
-            doc[key] = value.clone();
-        }
-    }
-    Ok(doc)
+fn state_error(cluster: bool, message: &str) -> Error {
+    Error::new(
+        if cluster {
+            "InvalidDBClusterAutomatedBackupStateFault"
+        } else {
+            "InvalidDBInstanceAutomatedBackupState"
+        },
+        message,
+    )
 }
 
 // The caller commits this with the source's accepted deletion intent.
@@ -43,6 +20,17 @@ pub(super) fn prepare(
     source: &mut Value,
     input: &Value,
 ) -> Result<bool, Error> {
+    let cluster = source.get("DBClusterArn").is_some();
+    let kind = if cluster {
+        "cluster-auto-backup"
+    } else {
+        "auto-backup"
+    };
+    let status = if cluster {
+        "Status"
+    } else {
+        "DBInstanceStatus"
+    };
     source["Local"]
         .as_object_mut()
         .expect("local database")
@@ -52,20 +40,33 @@ pub(super) fn prepare(
     {
         return Ok(false);
     }
-    if !matches!(text(source, "Status"), Some("available" | "stopped")) {
+    if !matches!(text(source, status), Some("available" | "stopped")) {
         return Err(Error::new(
-            "InvalidDBClusterStateFault",
-            "Retaining a backup requires an available or stopped cluster",
+            if cluster {
+                "InvalidDBClusterStateFault"
+            } else {
+                "InvalidDBInstanceState"
+            },
+            "Retaining a backup requires an available or stopped database",
         ));
     }
-    let mut backup = document(ctx, source)?;
-    let name = required(source, "DbClusterResourceId")?.to_lowercase();
-    match load(db, ctx, "cluster-auto-backup", &name) {
+    let mut backup = catalog::document(ctx, source)?;
+    let name = required(
+        source,
+        if cluster {
+            "DbClusterResourceId"
+        } else {
+            "DbiResourceId"
+        },
+    )?
+    .to_lowercase();
+    match load(db, ctx, kind, &name) {
         Ok(previous) => {
             if previous["Status"] != "creating"
                 || previous["Local"]["SourceId"] != source["Local"]["Id"]
             {
                 return Err(state_error(
+                    cluster,
                     "A retained backup already owns this resource ID",
                 ));
             }
@@ -75,7 +76,7 @@ pub(super) fn prepare(
         Err(error) => return Err(error),
     }
     source["Local"]["AutomatedBackup"] = json!({"Id":backup["Local"]["Id"],"Name":name});
-    save(db, ctx, "cluster-auto-backup", &name, &backup)?;
+    save(db, ctx, kind, &name, &backup)?;
     Ok(true)
 }
 
@@ -86,15 +87,24 @@ pub(super) async fn finish(
     live: &mut HashMap<String, Child>,
     source: &mut Value,
 ) -> Result<(), Error> {
+    let cluster = source.get("DBClusterArn").is_some();
+    let kind = if cluster {
+        "cluster-auto-backup"
+    } else {
+        "auto-backup"
+    };
     let Some(pending) = source["Local"].get("AutomatedBackup").cloned() else {
         return Ok(());
     };
     let name = required(&pending, "Name")?;
-    let mut backup = load(&*store.lock()?, ctx, "cluster-auto-backup", name)?;
+    let mut backup = load(&*store.lock()?, ctx, kind, name)?;
     if backup["Local"]["Id"] != pending["Id"]
         || backup["Local"]["SourceId"] != source["Local"]["Id"]
     {
-        return Err(state_error("Original retained backup was replaced"));
+        return Err(state_error(
+            cluster,
+            "Original retained backup was replaced",
+        ));
     }
     if backup["Status"] == "retained" {
         output(
@@ -110,7 +120,9 @@ pub(super) async fn finish(
         snapshots::copy_archive(
             runtime,
             &runtime
-                .directory(&json!({"Local":{"Id":id},"StorageEncrypted":source["StorageEncrypted"]}))?
+                .directory(
+                    &json!({"Local":{"Id":id},"StorageEncrypted":source["StorageEncrypted"]}),
+                )?
                 .join("backup"),
             &backup,
         )
@@ -122,12 +134,13 @@ pub(super) async fn finish(
         snapshots::capture_native(runtime, source, &backup).await?;
     }
     backup["Status"] = json!("retained");
-    save(&*store.lock()?, ctx, "cluster-auto-backup", name, &backup)
+    save(&*store.lock()?, ctx, kind, name, &backup)
 }
 
 fn referenced(db: &Connection, ctx: &Context, id: &Value) -> Result<bool, Error> {
     Ok(list(db, ctx, "cluster")?
         .iter()
+        .chain(list(db, ctx, "db")?.iter())
         .any(|s| s["Local"]["RestoreSnapshotId"] == *id))
 }
 
@@ -136,29 +149,60 @@ pub(super) fn delete(
     runtime: &Databases,
     ctx: &Context,
     input: &Value,
+    cluster: bool,
 ) -> Result<Value, Error> {
-    let resource = required(input, "DbClusterResourceId")?;
+    let kind = if cluster {
+        "cluster-auto-backup"
+    } else {
+        "auto-backup"
+    };
+    let resource_key = if cluster {
+        "DbClusterResourceId"
+    } else {
+        "DbiResourceId"
+    };
+    let resource = if !cluster && input.get("DBInstanceAutomatedBackupsArn").is_some() {
+        if input.get(resource_key).is_some() {
+            return Err(invalid("Specify one backup identifier"));
+        }
+        let (kind, id) = resource(ctx, required(input, "DBInstanceAutomatedBackupsArn")?)?;
+        if kind != "auto-backup" {
+            return Err(invalid("Expected an automated backup ARN"));
+        }
+        id
+    } else {
+        required(input, resource_key)?
+    };
     let name = resource.to_lowercase();
     let mut backup = {
         let db = store.lock()?;
-        if list(&db, ctx, "cluster")?.iter().any(|s| {
-            text(s, "DbClusterResourceId").is_some_and(|id| id.eq_ignore_ascii_case(resource))
-        }) {
-            return Err(state_error("The backup belongs to a live cluster"));
+        if list(&db, ctx, if cluster { "cluster" } else { "db" })?
+            .iter()
+            .any(|s| text(s, resource_key).is_some_and(|id| id.eq_ignore_ascii_case(resource)))
+        {
+            return Err(state_error(
+                cluster,
+                "The backup belongs to a live database",
+            ));
         }
-        let doc = load(&db, ctx, "cluster-auto-backup", &name)?;
+        let doc = load(&db, ctx, kind, &name)?;
         if referenced(&db, ctx, &doc["Local"]["Id"])? {
-            return Err(state_error("An unfinished restore requires this backup"));
+            return Err(state_error(
+                cluster,
+                "An unfinished restore requires this backup",
+            ));
         }
         if doc["Status"] != "retained" && doc["Status"] != "deleting" {
-            return Err(state_error("Backup is not retained"));
+            return Err(state_error(cluster, "Backup is not retained"));
         }
         doc
     };
     backup["Status"] = json!("deleting");
-    save(&*store.lock()?, ctx, "cluster-auto-backup", &name, &backup)?;
-    remove(store, runtime, ctx, "cluster-auto-backup", &name, &backup)?;
-    Ok(json!({"DBClusterAutomatedBackup":public(backup)}))
+    save(&*store.lock()?, ctx, kind, &name, &backup)?;
+    remove(store, runtime, ctx, kind, &name, &backup)?;
+    Ok(
+        json!({if cluster {"DBClusterAutomatedBackup"} else {"DBInstanceAutomatedBackup"}:public(backup)}),
+    )
 }
 
 fn remove(
@@ -184,7 +228,7 @@ fn remove(
 pub(super) fn cleanup(store: &Store, runtime: &Databases) -> Result<(), Error> {
     let rows = {
         let db = store.lock()?;
-        let mut query = db.prepare("SELECT account,region,kind,name,document FROM rds_resources WHERE kind IN ('cluster-auto-backup','cluster-restore')")?;
+        let mut query = db.prepare("SELECT account,region,kind,name,document FROM rds_resources WHERE kind IN ('cluster-auto-backup','cluster-restore','auto-backup','db-restore')")?;
         query
             .query_map([], |r| {
                 Ok((
@@ -208,16 +252,21 @@ pub(super) fn cleanup(store: &Store, runtime: &Databases) -> Result<(), Error> {
         let mut backup: Value = serde_json::from_str(&raw)?;
         let discard = {
             let db = store.lock()?;
-            let clusters = list(&db, &ctx, "cluster")?;
-            let source = clusters
+            let cluster = backup.get("DBClusterArn").is_some();
+            let sources = list(&db, &ctx, if cluster { "cluster" } else { "db" })?;
+            let source = sources
                 .iter()
                 .find(|s| s["Local"]["Id"] == backup["Local"]["SourceId"]);
             !referenced(&db, &ctx, &backup["Local"]["Id"])?
-                && (kind == "cluster-restore"
+                && (matches!(kind.as_str(), "cluster-restore" | "db-restore")
                     || backup["Status"] == "deleting"
                     || backup["Status"] == "creating"
                         && source.is_none_or(|s| {
-                            s["Status"] != "deleting"
+                            s[if cluster {
+                                "Status"
+                            } else {
+                                "DBInstanceStatus"
+                            }] != "deleting"
                                 || s["Local"]["AutomatedBackup"]["Id"] != backup["Local"]["Id"]
                         })
                     || source.is_none() && catalog::expired(&backup))
@@ -236,51 +285,104 @@ pub(super) async fn restore_source(
     runtime: &Databases,
     ctx: &Context,
     input: &Value,
+    cluster: bool,
 ) -> Result<(Value, Value), Error> {
-    let target = clusters::cluster_name(ctx, required(input, "DBClusterIdentifier")?)?;
-    absent(&*store.lock()?, ctx, "cluster", &target)?;
-    let id = text(input, "SourceDBClusterIdentifier");
-    let resource = text(input, "SourceDbClusterResourceId");
-    if id.is_some() == resource.is_some() {
+    let source_kind = if cluster { "cluster" } else { "db" };
+    let backup_kind = if cluster {
+        "cluster-auto-backup"
+    } else {
+        "auto-backup"
+    };
+    let resource_key = if cluster {
+        "DbClusterResourceId"
+    } else {
+        "DbiResourceId"
+    };
+    let target = if cluster {
+        clusters::cluster_name(ctx, required(input, "DBClusterIdentifier")?)?
+    } else {
+        instance_name(ctx, required(input, "TargetDBInstanceIdentifier")?)?
+    };
+    absent(&*store.lock()?, ctx, source_kind, &target)?;
+    let id = text(
+        input,
+        if cluster {
+            "SourceDBClusterIdentifier"
+        } else {
+            "SourceDBInstanceIdentifier"
+        },
+    );
+    let mut resource_id = text(
+        input,
+        if cluster {
+            "SourceDbClusterResourceId"
+        } else {
+            "SourceDbiResourceId"
+        },
+    );
+    if !cluster && let Some(backup_arn) = text(input, "SourceDBInstanceAutomatedBackupsArn") {
+        if id.is_some() || resource_id.is_some() {
+            return Err(invalid("Specify one source database identifier"));
+        }
+        let (kind, id) = resource(ctx, backup_arn)?;
+        if kind != "auto-backup" {
+            return Err(invalid("Expected an automated backup ARN"));
+        }
+        resource_id = Some(id);
+    }
+    if id.is_some() == resource_id.is_some() {
         return Err(Error::new(
             "InvalidParameterCombination",
-            "Specify one source cluster identifier or resource ID",
+            "Specify one source database identifier or resource ID",
         ));
     }
-    if text(input, "RestoreType").is_some_and(|v| !matches!(v, "full-copy" | "copy-on-write")) {
+    if cluster
+        && text(input, "RestoreType").is_some_and(|v| !matches!(v, "full-copy" | "copy-on-write"))
+    {
         return Err(invalid("RestoreType must be full-copy or copy-on-write"));
     }
     let (source, retained) = {
         let db = store.lock()?;
         if let Some(id) = id {
-            (
-                load(&db, ctx, "cluster", &clusters::cluster_name(ctx, id)?)?,
-                false,
-            )
+            let name = if cluster {
+                clusters::cluster_name(ctx, id)?
+            } else {
+                instance_name(ctx, id)?
+            };
+            (load(&db, ctx, source_kind, &name)?, false)
         } else {
-            let resource = resource.unwrap();
-            if let Some(source) = list(&db, ctx, "cluster")?
+            let resource = resource_id.unwrap();
+            if let Some(source) = list(&db, ctx, source_kind)?
                 .into_iter()
-                .find(|s| s["DbClusterResourceId"] == resource)
+                .find(|s| text(s, resource_key).is_some_and(|v| v.eq_ignore_ascii_case(resource)))
             {
                 (source, false)
             } else {
-                (
-                    load(&db, ctx, "cluster-auto-backup", &resource.to_lowercase())?,
-                    true,
-                )
+                (load(&db, ctx, backup_kind, &resource.to_lowercase())?, true)
             }
         }
     };
     if retained && (source["Status"] != "retained" || catalog::expired(&source)) {
-        return Err(catalog::missing());
+        return Err(catalog::missing(cluster));
+    }
+    if text(input, "Engine").is_some_and(|engine| source["Engine"] != engine) {
+        return Err(invalid("Engine must match the source database"));
     }
     if !retained
-        && (source["Status"] != "available"
-            || source["BackupRetentionPeriod"].as_u64().unwrap_or(0) == 0)
+        && (source[if cluster {
+            "Status"
+        } else {
+            "DBInstanceStatus"
+        }] != "available"
+            || source["BackupRetentionPeriod"].as_u64().unwrap_or(0) == 0
+            || !cluster && source.get("DBClusterIdentifier").is_some())
     {
         return Err(Error::new(
-            "InvalidDBClusterStateFault",
+            if cluster {
+                "InvalidDBClusterStateFault"
+            } else {
+                "InvalidDBInstanceState"
+            },
             "Source must be available with backups enabled",
         ));
     }
@@ -290,30 +392,45 @@ pub(super) async fn restore_source(
         catalog::window(&source)?
     };
     let latest = clusters::boolean(input, "UseLatestRestorableTime", false)?;
-    if latest == input.get("RestoreToTime").is_some() {
+    let time_key = if cluster {
+        "RestoreToTime"
+    } else {
+        "RestoreTime"
+    };
+    if latest == input.get(time_key).is_some() {
         return Err(Error::new(
             "InvalidParameterCombination",
-            "Specify RestoreToTime or UseLatestRestorableTime=true",
+            "Specify a restore time or UseLatestRestorableTime=true",
         ));
     }
-    if let Some(time) = input.get("RestoreToTime") {
+    if let Some(time) = input.get(time_key) {
         let time = catalog::time(time)?;
         if time < catalog::time(&window["EarliestTime"])?
             || time > catalog::time(&window["LatestTime"])?
         {
-            return Err(invalid("RestoreToTime is outside the restorable window"));
+            return Err(invalid("Restore time is outside the restorable window"));
+        }
+        if !cluster {
+            return Err(Error::unsupported(
+                "Historical PostgreSQL WAL recovery; use UseLatestRestorableTime=true",
+            ));
         }
     }
     let backup = if retained {
         source
     } else {
-        let mut backup = document(ctx, &source)?;
+        let mut backup = catalog::document(ctx, &source)?;
         backup["Local"]["RestoreCopy"] = json!(true);
         let name = required(&backup["Local"], "Id")?.to_owned();
-        save(&*store.lock()?, ctx, "cluster-restore", &name, &backup)?;
+        let kind = if cluster {
+            "cluster-restore"
+        } else {
+            "db-restore"
+        };
+        save(&*store.lock()?, ctx, kind, &name, &backup)?;
         snapshots::capture_native(runtime, &source, &backup).await?;
         backup["Status"] = json!("retained");
-        save(&*store.lock()?, ctx, "cluster-restore", &name, &backup)?;
+        save(&*store.lock()?, ctx, kind, &name, &backup)?;
         backup
     };
     let mut fields = input.clone();
@@ -323,10 +440,58 @@ pub(super) async fn restore_source(
         "RestoreToTime",
         "UseLatestRestorableTime",
         "RestoreType",
+        "SourceDBInstanceIdentifier",
+        "SourceDbiResourceId",
+        "SourceDBInstanceAutomatedBackupsArn",
+        "TargetDBInstanceIdentifier",
+        "RestoreTime",
     ] {
         fields.as_object_mut().expect("Query fields").remove(key);
     }
     fields["Engine"] = backup["Engine"].clone();
-    fields["EngineVersion"] = backup["EngineVersion"].clone();
+    if cluster {
+        fields["EngineVersion"] = backup["EngineVersion"].clone();
+    } else {
+        fields["DBInstanceIdentifier"] = json!(target);
+    }
     Ok((backup, fields))
+}
+
+pub(super) fn recheck(db: &Connection, ctx: &Context, backup: &Value) -> Result<(), Error> {
+    let cluster = backup.get("DBClusterArn").is_some();
+    let (kind, name) = if backup["Local"]["RestoreCopy"] == true {
+        (
+            if cluster {
+                "cluster-restore"
+            } else {
+                "db-restore"
+            },
+            required(&backup["Local"], "Id")?.to_owned(),
+        )
+    } else {
+        (
+            if cluster {
+                "cluster-auto-backup"
+            } else {
+                "auto-backup"
+            },
+            required(
+                backup,
+                if cluster {
+                    "DbClusterResourceId"
+                } else {
+                    "DbiResourceId"
+                },
+            )?
+            .to_lowercase(),
+        )
+    };
+    let current = load(db, ctx, kind, &name)?;
+    if current["Status"] != "retained" || current["Local"]["Id"] != backup["Local"]["Id"] {
+        return Err(state_error(
+            cluster,
+            "Original backup is no longer available",
+        ));
+    }
+    Ok(())
 }
