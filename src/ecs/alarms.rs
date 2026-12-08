@@ -31,6 +31,7 @@ pub(super) fn validate(config: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(any(feature = "cloudwatch", feature = "discovery"))]
 pub(super) async fn observe(
     tasks: &Tasks,
     ctx: &Context,

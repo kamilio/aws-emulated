@@ -528,6 +528,7 @@ pub(super) async fn reconcile(tasks: &Tasks) -> Result<(), Error> {
     Ok(())
 }
 async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Result<(), Error> {
+    #[cfg(any(feature = "cloudwatch", feature = "discovery"))]
     if let Err(error) = alarms::observe(tasks, ctx, cluster, arn).await {
         tracing::warn!(%arn,%error,"ECS deployment alarm monitoring will retry");
     }
@@ -535,6 +536,12 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
         let mut db = tasks.store.lock()?;
         let tx = db.transaction()?;
         let (mut doc, mut internal) = load(&tx, ctx, cluster, arn)?;
+        if !cfg!(any(feature = "cloudwatch", feature = "discovery"))
+            && doc["deploymentConfiguration"]["alarms"]["enable"] == true
+            && doc["status"] == "ACTIVE"
+        {
+            return Err(Error::unsupported("Deployment alarms require CloudWatch or service discovery"));
+        }
         if !cfg!(feature = "elbv2")
             && !balancers::remote(&internal)
             && balancers::configured(&doc)
