@@ -449,6 +449,10 @@ fn save(
     Ok(())
 }
 fn public(mut document: Value) -> Value {
+    // Preserve proxies created before the PostgreSQL engine enum was corrected.
+    if document.get("DBProxyName").is_some() && document["EngineFamily"] == "POSTGRES" {
+        document["EngineFamily"] = json!("POSTGRESQL");
+    }
     if document.get("DBClusterArn").is_some() && document["ReaderEndpoint"] == document["Endpoint"]
         && document["DBClusterMembers"].as_array().is_some_and(|members| members.iter().any(|member| member["IsClusterWriter"] == false))
     {

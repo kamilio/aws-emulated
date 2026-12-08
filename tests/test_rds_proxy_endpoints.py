@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reas
 
 
 def proxy(api, **kwargs):
-    return api.create_db_proxy(DBProxyName='application-proxy', EngineFamily='POSTGRES',
+    return api.create_db_proxy(DBProxyName='application-proxy', EngineFamily='POSTGRESQL',
         RoleArn='arn:aws:iam::000000000000:role/local-proxy', RequireTLS=True,
         Auth=[dict(SecretArn='arn:aws:secretsmanager:us-east-1:000000000000:secret:local')],
         **dict(dict(VpcSubnetIds=['subnet-one','subnet-two']), **kwargs))['DBProxy']
@@ -185,7 +185,7 @@ def test_endpoint_quota_pagination_and_legacy_default_recovery(services,postgres
     services('rds','--postgres-bin',str(postgres))
     assert api.describe_db_proxy_endpoints()['DBProxyEndpoints']==[default]
     for index in range(20):endpoint(api,f'endpoint-{index}')
-    error('DBProxyAlreadyExistsFault',api.create_db_proxy,DBProxyName='endpoint-0',EngineFamily='POSTGRES',
+    error('DBProxyAlreadyExistsFault',api.create_db_proxy,DBProxyName='endpoint-0',EngineFamily='POSTGRESQL',
           RoleArn='arn:aws:iam::000000000000:role/local-proxy',VpcSubnetIds=['subnet-one','subnet-two'],
           Auth=[dict(SecretArn='arn:aws:secretsmanager:us-east-1:000000000000:secret:local')])
     error('DBProxyEndpointQuotaExceededFault',api.create_db_proxy_endpoint,DBProxyName='application-proxy',DBProxyEndpointName='extra',VpcSubnetIds=['subnet-one','subnet-two'])

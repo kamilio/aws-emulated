@@ -151,7 +151,7 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator,
     databases=[db]+[{'Address':aurora[field],'Port':aurora['Port']} for field in ['Endpoint','ReaderEndpoint']]
     secret=client(endpoint,'secretsmanager').create_secret(Name='proxy-login',
         SecretString=json.dumps({'username':'developer','password':'local-password'}))['ARN']
-    proxy=rds.create_db_proxy(DBProxyName='aurora-proxy',EngineFamily='POSTGRES',
+    proxy=rds.create_db_proxy(DBProxyName='aurora-proxy',EngineFamily='POSTGRESQL',
         RoleArn='arn:aws:iam::000000000000:role/local-proxy',VpcSubnetIds=subnets,VpcSecurityGroupIds=[group],
         RequireTLS=True,Auth=[{'AuthScheme':'SECRETS','SecretArn':secret,'IAMAuth':'DISABLED'}])['DBProxy']
     rds.register_db_proxy_targets(DBProxyName='aurora-proxy',DBClusterIdentifiers=['aurora'])

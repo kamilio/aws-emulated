@@ -2,6 +2,7 @@
 import json
 import os
 import socket
+import sqlite3
 
 import pytest
 
@@ -28,7 +29,7 @@ def test_proxy_native_sql_tls_targets_and_restart(services, postgres, kind):
     else:
         target = instance(api)
     field = 'DBClusterIdentifiers' if kind == 'cluster' else 'DBInstanceIdentifiers'
-    proxy = api.create_db_proxy(DBProxyName='application-proxy', EngineFamily='POSTGRES',
+    proxy = api.create_db_proxy(DBProxyName='application-proxy', EngineFamily='POSTGRESQL',
         RoleArn='arn:aws:iam::000000000000:role/local-proxy', VpcSubnetIds=['subnet-one', 'subnet-two'],
         RequireTLS=True, Auth=[dict(AuthScheme='SECRETS', SecretArn=secret, IAMAuth='DISABLED')],
         Tags=[dict(Key='Environment', Value='local')])['DBProxy']
@@ -39,6 +40,7 @@ def test_proxy_native_sql_tls_targets_and_restart(services, postgres, kind):
     assert api.describe_db_proxy_targets(DBProxyName='application-proxy')['Targets'] == []
     registered = api.register_db_proxy_targets(DBProxyName='application-proxy', **{field: ['application']})['DBProxyTargets']
     assert registered[0]['TargetHealth']['State'] == 'AVAILABLE'
+    assert registered[0]['RdsResourceId'] == 'application'
     assert api.describe_db_proxy_targets(DBProxyName='application-proxy')['Targets'] == registered
     discovery = api.describe_db_proxy_endpoints(DBProxyName='application-proxy')['DBProxyEndpoints']
     assert len(discovery) == 1 and discovery[0]['IsDefault'] and discovery[0]['Endpoint'] == proxy['Endpoint']
@@ -52,9 +54,13 @@ def test_proxy_native_sql_tls_targets_and_restart(services, postgres, kind):
         error('DBProxyNotFoundFault', foreign.describe_db_proxies, DBProxyName='application-proxy')
     api.modify_db_proxy_target_group(DBProxyName='application-proxy', TargetGroupName='default',
         ConnectionPoolConfig=dict(MaxConnectionsPercent=75, MaxIdleConnectionsPercent=25, ConnectionBorrowTimeout=30))
+    # Proxies persisted by older builds used a non-AWS engine value.
+    with sqlite3.connect(state) as db:
+        db.execute("UPDATE rds_resources SET document=json_set(document,'$.EngineFamily','POSTGRES') WHERE kind='db-proxy'")
     process.kill(); process.wait(timeout=15)
     services('rds', '--postgres-bin', str(postgres))
-    assert api.describe_db_proxies()['DBProxies'][0]['Endpoint'] == proxy['Endpoint']
+    restored = api.describe_db_proxies()['DBProxies'][0]
+    assert restored['Endpoint'] == proxy['Endpoint'] and restored['EngineFamily'] == 'POSTGRESQL'
     assert sql(postgres, address, state, 'SELECT id FROM through_proxy') == '42'
     assert api.describe_db_proxy_target_groups(DBProxyName='application-proxy')['TargetGroups'][0]['ConnectionPoolConfig']['MaxConnectionsPercent'] == 75
     if kind == 'cluster':
@@ -107,10 +113,11 @@ def test_proxy_native_sql_tls_targets_and_restart(services, postgres, kind):
 def test_proxy_validation_does_not_advertise_unsupported_authentication(services, postgres):
     _, endpoint, _ = services('rds', '--postgres-bin', str(postgres))
     api = client(endpoint)
-    request = dict(DBProxyName='validated', EngineFamily='POSTGRES', VpcSubnetIds=['subnet-one', 'subnet-two'],
+    request = dict(DBProxyName='validated', EngineFamily='POSTGRESQL', VpcSubnetIds=['subnet-one', 'subnet-two'],
                    RoleArn='arn:aws:iam::000000000000:role/local-proxy',
                    Auth=[dict(AuthScheme='SECRETS', SecretArn='arn:aws:secretsmanager:us-east-1:000000000000:secret:local', IAMAuth='DISABLED')])
     for fields, code in [(dict(EngineFamily='MYSQL'), 'NotImplemented'),
+                         (dict(EngineFamily='POSTGRES'), 'NotImplemented'),
                          (dict(DefaultAuthScheme='IAM_AUTH'), 'NotImplemented'),
                          (dict(EndpointNetworkType='IPV6'), 'NotImplemented'),
                          (dict(VpcSubnetIds=['subnet-one']), 'InvalidParameterValue'),
@@ -118,6 +125,7 @@ def test_proxy_validation_does_not_advertise_unsupported_authentication(services
         error(code, api.create_db_proxy, **dict(request, **fields))
     assert api.describe_db_proxies()['DBProxies'] == []
     first = api.create_db_proxy(**request)['DBProxy']
+    assert first['EngineFamily'] == 'POSTGRESQL'
     second = api.create_db_proxy(**dict(request, DBProxyName='another'))['DBProxy']
     assert first['Endpoint'] != second['Endpoint']
     error('DBProxyAlreadyExistsFault', api.modify_db_proxy, DBProxyName='validated', NewDBProxyName='another')
@@ -145,7 +153,7 @@ def test_proxy_requires_tls_even_when_database_allows_plaintext(services, postgr
         dict(ParameterName='rds.force_ssl', ParameterValue='0', ApplyMethod='immediate')])
     database = instance(api, DBParameterGroupName='plaintext')
     assert sql(postgres, database, state, 'SELECT 1', ssl='disable') == '1'
-    proxy = api.create_db_proxy(DBProxyName='tls-proxy', EngineFamily='POSTGRES',
+    proxy = api.create_db_proxy(DBProxyName='tls-proxy', EngineFamily='POSTGRESQL',
         RoleArn='arn:aws:iam::000000000000:role/local-proxy', VpcSubnetIds=['subnet-one', 'subnet-two'],
         RequireTLS=True, Auth=[dict(AuthScheme='SECRETS', SecretArn='arn:aws:secretsmanager:us-east-1:000000000000:secret:local', IAMAuth='DISABLED')])['DBProxy']
     api.register_db_proxy_targets(DBProxyName='tls-proxy', DBInstanceIdentifiers=['application'])
@@ -178,7 +186,7 @@ def test_proxy_validates_vpc_and_target_placement(emulator, services, postgres, 
     subnet_group(api, foreign_subnets[:2], name='foreign')
     cluster(api, DBSubnetGroupName='database')
     cluster(api, name='foreign', DBSubnetGroupName='foreign')
-    request = dict(DBProxyName='placed', EngineFamily='POSTGRES', VpcSubnetIds=subnets[:2],
+    request = dict(DBProxyName='placed', EngineFamily='POSTGRESQL', VpcSubnetIds=subnets[:2],
                    VpcSecurityGroupIds=[security], RoleArn='arn:aws:iam::000000000000:role/local-proxy',
                    Auth=[dict(SecretArn='arn:aws:secretsmanager:us-east-1:000000000000:secret:local')])
     for fields in [dict(VpcSubnetIds=[subnets[0],foreign_subnets[1]]),

@@ -109,7 +109,7 @@ fn targets(db: &Connection, ctx: &Context, doc: &Value) -> Result<Vec<Value>, Er
             "DBInstanceStatus"
         }] == "available"
     }) && doc["Local"]["CertificateReady"] == true;
-    let mut result = json!({"TargetArn":selected["Arn"],"RdsResourceId":selected["ResourceId"],
+    let mut result = json!({"TargetArn":selected["Arn"],"RdsResourceId":selected["Name"],
         "Type":if cluster {"TRACKED_CLUSTER"} else {"RDS_INSTANCE"},"Role":"READ_WRITE",
         "TargetHealth":{"State":if available {"AVAILABLE"} else {"UNAVAILABLE"}}});
     if cluster {
@@ -355,7 +355,7 @@ pub(super) async fn dispatch(
                 "Local proxy endpoints require a loopback PostgreSQL bind",
             ));
         }
-        if required(input, "EngineFamily")? != "POSTGRES" {
+        if required(input, "EngineFamily")? != "POSTGRESQL" {
             return Err(Error::unsupported(
                 "RDS Proxy engines other than PostgreSQL",
             ));
@@ -397,7 +397,7 @@ pub(super) async fn dispatch(
         let id = format!("prx-{}", uuid::Uuid::new_v4().simple());
         let endpoint = endpoints::address()?;
         let now = chrono::Utc::now().to_rfc3339();
-        let mut doc = json!({"DBProxyName":name,"DBProxyArn":arn(ctx,"db-proxy",&id),"Status":"creating","EngineFamily":"POSTGRES",
+        let mut doc = json!({"DBProxyName":name,"DBProxyArn":arn(ctx,"db-proxy",&id),"Status":"creating","EngineFamily":"POSTGRESQL",
             "RoleArn":required(input,"RoleArn")?,"VpcSubnetIds":subnets,"VpcSecurityGroupIds":groups,
             "Endpoint":endpoint,"Auth":authentication,"DefaultAuthScheme":"NONE","RequireTLS":clusters::boolean(input,"RequireTLS",false)?,
             "IdleClientTimeout":number(input,"IdleClientTimeout",1800,1,28800)?,"DebugLogging":clusters::boolean(input,"DebugLogging",false)?,
@@ -618,8 +618,7 @@ pub(super) async fn dispatch(
                     ));
                 }
                 doc["Local"]["Target"] = json!({"Kind":kind,"Name":name,"Id":selected["Local"]["Id"],
-                    "Arn":selected[if kind=="cluster" {"DBClusterArn"} else {"DBInstanceArn"}],
-                    "ResourceId":selected[if kind=="cluster" {"DbClusterResourceId"} else {"DbiResourceId"}]});
+                    "Arn":selected[if kind=="cluster" {"DBClusterArn"} else {"DBInstanceArn"}]});
             }
             doc["Local"]["CertificateReady"] = json!(false);
             save_proxy(&*store.lock()?, ctx, &doc)?;
