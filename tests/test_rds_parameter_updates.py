@@ -115,7 +115,8 @@ def test_reload_failure_remains_visible_and_recovers_without_losing_other_instan
     create_parameters(api, 'shared')
     first = create(api, DBParameterGroupName='shared')
     second = create(api, name='second', DBParameterGroupName='shared')
-    data = next(p.parent for p in state.with_suffix('.rds').glob('*/pgdata/postmaster.pid') if p.read_text().splitlines()[3] == str(first['Endpoint']['Port']))
+    native_port = sql(postgres, first, state, 'SELECT inet_server_port()')
+    data = next(p.parent for p in state.with_suffix('.rds').glob('*/pgdata/postmaster.pid') if p.read_text().splitlines()[3] == native_port)
     obstruction = data / 'postgresql.conf.next'
     obstruction.mkdir()
     try:

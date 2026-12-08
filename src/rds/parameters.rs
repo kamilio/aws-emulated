@@ -29,6 +29,12 @@ pub(super) fn defaults() -> BTreeMap<String, Value> {
         ("maintenance_work_mem","65536","dynamic","integer","1024-2147483647"),
         ("statement_timeout","0","dynamic","integer","0-2147483647"),
         ("idle_in_transaction_session_timeout","0","dynamic","integer","0-2147483647"),
+        ("tcp_keepalives_idle","0","dynamic","integer","0-2147483647"),
+        ("tcp_keepalives_interval","0","dynamic","integer","0-2147483647"),
+        ("tcp_keepalives_count","0","dynamic","integer","0-2147483647"),
+        ("shared_preload_libraries","","static","list","pg_stat_statements,pg_cron"),
+        ("cron.database_name","postgres","static","string","PostgreSQL database name"),
+        ("cron.log_run","on","static","boolean","on,off,true,false,0,1"),
         ("log_min_duration_statement","-1","dynamic","integer","-1-2147483647"),
         ("log_statement","none","dynamic","string","none,ddl,mod,all"),
         ("rds.force_ssl","1","dynamic","boolean","0,1"),
@@ -159,7 +165,7 @@ pub(super) fn handle(
             parameters.remove(name);
             continue;
         }
-        let requested = required(&parameter, "ParameterValue")?;
+        let requested = parameter["ParameterValue"].as_str().ok_or_else(|| invalid("Missing ParameterValue"))?;
         validate(&value, requested)?;
         value["ParameterValue"] = json!(requested);
         value["ApplyMethod"] = json!(method);
@@ -227,7 +233,12 @@ pub(super) fn handle(
 }
 fn validate(parameter: &Value, value: &str) -> Result<(), Error> {
     let allowed = required(parameter, "AllowedValues")?;
-    let valid = if parameter["DataType"] == "integer" {
+    let valid = if parameter["ParameterName"] == "cron.database_name" {
+        !value.is_empty() && value.len() <= 63 && value.as_bytes()[0].is_ascii_alphabetic()
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    } else if parameter["DataType"] == "list" {
+        value.is_empty() || value.split(',').all(|entry| allowed.split(',').any(|name| name == entry.trim()))
+    } else if parameter["DataType"] == "integer" {
         let split = allowed[1..]
             .find('-')
             .map(|i| i + 1)

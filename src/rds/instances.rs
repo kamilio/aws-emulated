@@ -594,6 +594,9 @@ impl Databases {
         let started = tokio::time::timeout(startup_timeout, async {
             loop {
                 if child.try_wait().map_err(runtime_error)?.is_some() {
+                    if text(&document["Local"]["Parameters"]["shared_preload_libraries"], "ParameterValue").is_some_and(|v| !v.is_empty()) {
+                        return Err(runtime_error("PostgreSQL exited during startup; inspect postgres.log. Preload extensions require matching PostgreSQL packages in the --postgres-bin installation: postgresql-contrib for pg_stat_statements, postgresql-<major>-cron for pg_cron, and postgresql-<major>-pgextwlist for restricted extension installation. Install them manually with your package manager or build against that installation's pg_config."));
+                    }
                     return Err(runtime_error(
                         "PostgreSQL exited during startup; inspect its postgres.log",
                     ));
@@ -617,6 +620,15 @@ impl Databases {
                         )
                         .await?;
                         fs::remove_file(bootstrap).map_err(runtime_error)?;
+                    }
+                    if let Some(username) = text(document, "MasterUsername") {
+                        let extensions = text(&document["Local"]["Parameters"]["shared_preload_libraries"], "ParameterValue").unwrap_or("");
+                        let sql = if extensions.is_empty() {
+                            format!("ALTER ROLE {} RESET extwlist.extensions", identifier(username))
+                        } else {
+                            format!("ALTER ROLE {} SET extwlist.extensions = {}", identifier(username), quote(extensions))
+                        };
+                        self.sql(&data, native_port(document)?, &sql).await?;
                     }
                     return Ok(());
                 }
@@ -647,9 +659,17 @@ impl Databases {
             if name == "rds.force_ssl" {
                 continue;
             }
+            if name == "shared_preload_libraries" && text(value, "ParameterValue").is_some_and(|v| !v.is_empty()) {
+                config.push_str(&format!("shared_preload_libraries = {}\n", quote(&format!("pgextwlist,{}", required(value, "ParameterValue")?))));
+                let hooks = self.directory(document)?.join("extension-hooks");
+                private_directory(&hooks.join("pg_cron")).map_err(runtime_error)?;
+                private_write(&hooks.join("pg_cron/after-create.sql"), b"GRANT USAGE ON SCHEMA cron TO @database_owner@;\n")?;
+                config.push_str(&format!("extwlist.custom_path = {}\ncron.use_background_workers = on\n", quote(&hooks.to_string_lossy())));
+                continue;
+            }
             config.push_str(&format!(
                 "{name} = {}\n",
-                quote(required(value, "ParameterValue")?)
+                quote(value["ParameterValue"].as_str().ok_or_else(|| runtime_error("Missing parameter value"))?)
             ));
         }
         // Allow fifteen Aurora readers plus concurrent base-backup senders.
