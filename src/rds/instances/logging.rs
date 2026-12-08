@@ -17,16 +17,19 @@ pub(super) fn archive(
     store: &Store,
     ctx: &Context,
     document: &Value,
+    source: &Value,
 ) -> Result<(), Error> {
-    let current = path(databases, document)?;
+    let current = path(databases, source)?;
     if !current.exists() {
         return Ok(());
     }
-    let id = required(&document["Local"], "Id")?;
+    let id = required(&source["Local"], "Id")?;
     let cluster = document.get("DBClusterIdentifier").is_some();
     let archive = if document["StorageEncrypted"] == true {
         databases.encrypted.path()?.join("logs")
-    } else { databases.root.with_extension("rds-logs") };
+    } else {
+        databases.root.with_extension("rds-logs")
+    };
     private_directory(&archive).map_err(runtime_error)?;
     store.lock()?.execute(
         "INSERT INTO rds_log_sources(account,region,instance,name,archived,kind) VALUES(?1,?2,?3,?4,1,?5)
@@ -59,11 +62,11 @@ impl Databases {
 
     async fn collect_output(&self, store: &Store, discovered: bool) -> Result<(), Error> {
         // Serialize file discovery with instance start, stop, and archive operations.
-        let _live = self.children.lock().await;
+        let mut live = self.children.lock().await;
         let rows = {
             let db = store.lock()?;
             let mut stmt =
-                db.prepare("SELECT account,region,document FROM rds_resources WHERE kind IN ('db','cluster')")?;
+                db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='cluster' OR (kind='db' AND json_extract(document,'$.Local.ClusterId') IS NULL)")?;
             stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -73,6 +76,7 @@ impl Databases {
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
+        let mut sources = BTreeSet::new();
         for (account, region, raw) in rows {
             let ctx = Context {
                 account,
@@ -81,33 +85,50 @@ impl Databases {
                 identity: None,
                 access_key: String::new(),
             };
-            let result = (|| -> Result<(), Error> {
-                let document: Value = serde_json::from_str(&raw)?;
-                let cluster = document.get("DBClusterIdentifier").is_some();
-                sync(
-                    store,
-                    discovered,
-                    &ctx,
-                    required(&document["Local"], "Id")?,
-                    required(&document, if cluster {"DBClusterIdentifier"} else {"DBInstanceIdentifier"})?,
-                    if cluster {"cluster"} else {"instance"},
-                    &path(self, &document)?,
-                    matches!(
-                        text(&document, if cluster {"Status"} else {"DBInstanceStatus"}),
-                        Some("stopped" | "failed")
-                    ),
-                )?;
-                Ok(())
-            })();
-            if let Err(error) = result {
-                tracing::warn!(%error,"RDS log delivery will retry");
+            let document: Value = serde_json::from_str(&raw)?;
+            let cluster = document.get("DBClusterIdentifier").is_some();
+            for source in
+                std::iter::once(document.clone()).chain(readers::documents(&document, true))
+            {
+                let id = required(&source["Local"], "Id")?;
+                let result = (|| -> Result<(), Error> {
+                    let current = path(self, &source)?;
+                    if current.exists() {
+                        sources.insert(id.to_owned());
+                    }
+                    let stopped = match live.get_mut(id) {
+                        Some(child) => child.try_wait().map_err(runtime_error)?.is_some(),
+                        None => true,
+                    };
+                    sync(
+                        store,
+                        discovered,
+                        &ctx,
+                        id,
+                        required(
+                            &document,
+                            if cluster {
+                                "DBClusterIdentifier"
+                            } else {
+                                "DBInstanceIdentifier"
+                            },
+                        )?,
+                        if cluster { "cluster" } else { "instance" },
+                        &current,
+                        stopped,
+                    )?;
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    tracing::warn!(%id,%error,"RDS log delivery will retry");
+                }
             }
         }
         let archived = {
             let db = store.lock()?;
-            let mut stmt = db.prepare("SELECT s.account,s.region,s.instance,s.name,s.kind FROM rds_log_sources s
-                WHERE s.archived=1 AND NOT EXISTS(SELECT 1 FROM rds_resources r WHERE r.account=s.account
-                AND r.region=s.region AND r.kind IN ('db','cluster') AND r.name=s.name AND json_extract(r.document,'$.Local.Id')=s.instance)")?;
+            let mut stmt = db.prepare(
+                "SELECT account,region,instance,name,kind FROM rds_log_sources WHERE archived=1",
+            )?;
             stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -129,10 +150,24 @@ impl Databases {
             };
             let result = (|| -> Result<(), Error> {
                 uuid::Uuid::parse_str(&id).map_err(runtime_error)?;
-                let mut file = self.root.with_extension("rds-logs").join(format!("{id}.log"));
+                let mut file = self
+                    .root
+                    .with_extension("rds-logs")
+                    .join(format!("{id}.log"));
                 if !file.exists() && self.encrypted.exists() {
-                    let encrypted = self.encrypted.path()?.join("logs").join(format!("{id}.log"));
-                    if encrypted.exists() { file = encrypted; }
+                    let encrypted = self
+                        .encrypted
+                        .path()?
+                        .join("logs")
+                        .join(format!("{id}.log"));
+                    if encrypted.exists() {
+                        file = encrypted;
+                    }
+                }
+                // A crash can leave the archive marker committed before the
+                // rename. Keep that live source's checkpoint until archive retries.
+                if !file.exists() && sources.contains(&id) {
+                    return Ok(());
                 }
                 if sync(store, discovered, &ctx, &id, &name, &kind, &file, true)? {
                     match fs::remove_file(file) {

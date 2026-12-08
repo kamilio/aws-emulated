@@ -238,6 +238,7 @@ pub(super) async fn apply(
         readers::stop(live, document).await;
         runtime.sql(&runtime.directory(document)?.join("pgdata"),native_port(document)?,&format!(
             "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name={}",quote(&slot(document)?))).await?;
+        logging::archive(runtime, store, ctx, document, &reader)?;
         let path = runtime.directory(&reader)?;
         if path.exists() {
             fs::remove_dir_all(path).map_err(runtime_error)?;

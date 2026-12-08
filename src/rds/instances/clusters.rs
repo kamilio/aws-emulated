@@ -394,7 +394,7 @@ async fn finish_failover(
         members::stop(runtime, required(&member["Local"], "Id")?).await?;
     }
     // Keep the selected standby receiving WAL until the primary is fenced.
-    for reader in readers::documents(doc) {
+    for reader in readers::documents(doc, true) {
         if reader["Local"]["Id"] != doc["Local"]["Reader"]["Id"] {
             multi_az::fence(runtime, live, &reader).await?;
         }
@@ -477,7 +477,9 @@ pub(super) async fn finish(
         stop_child(&mut child).await;
     }
     if status == "deleting" {
-        logging::archive(runtime, store, ctx, doc)?;
+        for source in std::iter::once(doc.clone()).chain(readers::documents(doc, true)) {
+            logging::archive(runtime, store, ctx, doc, &source)?;
+        }
         runtime.remove(doc).await?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;

@@ -440,7 +440,9 @@ impl Databases {
             stop_child(&mut child).await;
         }
         readers::stop(live,document).await;
-        logging::archive(self, store, ctx, document)?;
+        for source in std::iter::once(document.clone()).chain(readers::documents(document, true)) {
+            logging::archive(self, store, ctx, document, &source)?;
+        }
         self.remove(document).await?;
         delete_instance(store, ctx, document)
     }

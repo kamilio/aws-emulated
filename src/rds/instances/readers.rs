@@ -30,12 +30,12 @@ pub(super) fn selected<'a>(cluster: &'a Value, member: &Value) -> Option<&'a Val
         .or_else(|| cluster["Local"].get("Reader"))
 }
 
-pub(super) fn documents(cluster: &Value) -> Vec<Value> {
+pub(super) fn documents(cluster: &Value, include_retired: bool) -> Vec<Value> {
     let mut readers = cluster["Local"]["Readers"]
         .as_object()
         .into_iter()
         .flat_map(|readers| readers.values())
-        .filter(|reader| reader["Retired"] != true)
+        .filter(|reader| include_retired || reader["Retired"] != true)
         .map(|reader| native(cluster, reader))
         .collect::<Vec<_>>();
     if let Some(reader) = cluster["Local"].get("Reader") {
@@ -194,7 +194,7 @@ async fn start_reader(
 // Readiness and credential publication must wait for replay. Aurora writes remain
 // asynchronous; Multi-AZ instances configure synchronous acknowledgment.
 pub(super) async fn catch_up(runtime: &Databases, cluster: &Value) -> Result<(), Error> {
-    for reader in documents(cluster) {
+    for reader in documents(cluster, false) {
         catch_up_reader(runtime, cluster, &reader).await?;
     }
     Ok(())
@@ -280,6 +280,7 @@ pub(super) async fn prune(
     };
     for (id, reader) in stale {
         multi_az::fence(runtime, live, &reader).await?;
+        logging::archive(runtime, store, ctx, cluster, &reader)?;
         if !running {
             continue;
         }
@@ -307,16 +308,7 @@ pub(super) async fn prune(
 }
 
 pub(super) async fn stop(live: &mut HashMap<String, Child>, cluster: &Value) {
-    let mut readers = documents(cluster);
-    readers.extend(
-        cluster["Local"]["Readers"]
-            .as_object()
-            .into_iter()
-            .flat_map(|readers| readers.values())
-            .filter(|reader| reader["Retired"] == true)
-            .map(|reader| native(cluster, reader)),
-    );
-    for reader in readers {
+    for reader in documents(cluster, true) {
         if let Some(id) = reader["Local"]["Id"].as_str()
             && let Some(mut child) = live.remove(id)
         {
@@ -354,7 +346,7 @@ pub(super) async fn reload(runtime: &Databases, cluster: &Value) -> Result<(), E
                     .any(|member| member["IsClusterWriter"] == false)
             })
     {
-        for reader in documents(cluster) {
+        for reader in documents(cluster, false) {
             runtime.reload(&reader).await?;
         }
     }
