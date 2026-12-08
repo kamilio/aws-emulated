@@ -20,14 +20,9 @@ pub(super) fn time(value: &Value) -> Result<chrono::DateTime<chrono::Utc>, Error
 
 pub(super) fn window(source: &Value) -> Result<Value, Error> {
     let now = chrono::Utc::now();
-    let earliest = time(
-        &source[if source.get("DBClusterArn").is_some() {
-            "ClusterCreateTime"
-        } else {
-            "InstanceCreateTime"
-        }],
-    )?
-    .max(now - chrono::Duration::days(source["BackupRetentionPeriod"].as_i64().unwrap_or(1)));
+    let Some(first) = source["Local"]["History"].as_array().and_then(|v| v.first()) else { return Ok(json!({})); };
+    let earliest = time(&first["Time"])?
+        .max(now - chrono::Duration::days(source["BackupRetentionPeriod"].as_i64().unwrap_or(1)));
     Ok(json!({"EarliestTime":earliest.to_rfc3339(),"LatestTime":now.to_rfc3339()}))
 }
 

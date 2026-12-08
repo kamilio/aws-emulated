@@ -688,7 +688,10 @@ async fn capture(
 }
 
 pub(super) async fn capture_native(runtime: &Databases, source: &Value, doc: &Value) -> Result<(), Error> {
-    let directory = runtime.directory(doc)?;
+    capture_to(runtime, source, &runtime.directory(doc)?).await
+}
+
+pub(super) async fn capture_to(runtime: &Databases, source: &Value, directory: &Path) -> Result<(), Error> {
     let archive = directory.join("backup");
     if archive.exists() {
         output(runtime.command("pg_verifybackup").arg(&archive)).await?;
@@ -910,6 +913,7 @@ pub(super) async fn seed(runtime: &Databases, document: &Value) -> Result<(), Er
     .map_err(runtime_error)??;
     output(runtime.command("pg_verifybackup").arg(&staging)).await?;
     fs::remove_file(staging.join("backup_manifest")).map_err(runtime_error)?;
+    history::prepare_restore(runtime, document, &staging)?;
     fs::File::open(&staging)
         .and_then(|f| f.sync_all())
         .map_err(runtime_error)?;
@@ -920,7 +924,7 @@ pub(super) async fn seed(runtime: &Databases, document: &Value) -> Result<(), Er
     Ok(())
 }
 
-fn copy_backup(source: &Path, target: &Path) -> Result<(), Error> {
+pub(super) fn copy_backup(source: &Path, target: &Path) -> Result<(), Error> {
     private_directory(target).map_err(runtime_error)?;
     for entry in fs::read_dir(source).map_err(runtime_error)? {
         let entry = entry.map_err(runtime_error)?;

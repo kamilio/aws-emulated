@@ -13,7 +13,7 @@ pub(super) fn writer(cluster: &Value, member: &Value) -> bool {
 }
 
 pub(super) fn document(cluster: &Value) -> Value {
-    json!({"StorageEncrypted":cluster["StorageEncrypted"],"Port":cluster["Local"]["Reader"]["Port"], "ReaderEndpoint":cluster["ReaderEndpoint"],
+    json!({"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"StorageEncrypted":cluster["StorageEncrypted"],"Port":cluster["Local"]["Reader"]["Port"], "ReaderEndpoint":cluster["ReaderEndpoint"],
         "Local":{"Id":cluster["Local"]["Reader"]["Id"],
             "StandbySource":cluster["Local"]["Id"],
             "Parameters":cluster["Local"]["Parameters"],"ProxyHosts":cluster["Local"]["ProxyHosts"],"CustomEndpointHosts":cluster["Local"]["CustomEndpointHosts"]}})

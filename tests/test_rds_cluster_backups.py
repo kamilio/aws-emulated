@@ -1,4 +1,4 @@
-"""Native Aurora retained backups and Floci-style point-in-time copies."""
+"""Native Aurora retained backups and historical point-in-time recovery."""
 import datetime
 import json
 import os
@@ -76,9 +76,9 @@ def test_live_point_in_time_copy_validation_scope_and_expiration(services, postg
     sql(postgres, source, state, "CREATE TABLE saved(value text); INSERT INTO saved VALUES('first')")
     timestamp = datetime.datetime.now(datetime.timezone.utc)
     sql(postgres, source, state, "INSERT INTO saved VALUES('second')")
-    # Floci validates the window but copies current source data, not historical WAL.
+    # Both restore types recover the requested historical state.
     restored = restore(api, SourceDBClusterIdentifier=source['DBClusterArn'], RestoreToTime=timestamp, RestoreType='copy-on-write')
-    assert sql(postgres, restored, state, 'SELECT value FROM saved ORDER BY value') == 'first\nsecond'
+    assert sql(postgres, restored, state, 'SELECT value FROM saved ORDER BY value') == 'first'
     until(lambda: count(state, 'rds_resources', "kind='cluster-restore'") == 0)
     error('InvalidParameterCombination', api.restore_db_cluster_to_point_in_time, DBClusterIdentifier='bad', SourceDBClusterIdentifier='application')
     error('InvalidParameterCombination', api.restore_db_cluster_to_point_in_time, DBClusterIdentifier='bad', SourceDBClusterIdentifier='application', SourceDbClusterResourceId=source['DbClusterResourceId'], UseLatestRestorableTime=True)
@@ -118,14 +118,15 @@ def test_failed_backup_checkpoint_keeps_source_and_reuses_published_archive(serv
     with sqlite3.connect(state) as db: db.execute('DROP TRIGGER fail_backup')
     services('rds', '--postgres-bin', str(postgres)); wait_deleted(api)
     assert (archive/'backup_manifest').read_bytes() == marker
+    # The base backup is reused, and archived WAL preserves later acknowledged writes.
     restored = restore(api, SourceDbClusterResourceId=source['DbClusterResourceId'], UseLatestRestorableTime=True)
-    assert sql(postgres, restored, state, 'SELECT value FROM saved') == 'captured'
+    assert sql(postgres, restored, state, 'SELECT value FROM saved') == 'captured\nlater'
     api.delete_db_cluster(DBClusterIdentifier='restored', SkipFinalSnapshot=True)
     api.delete_db_cluster_automated_backup(DbClusterResourceId=source['DbClusterResourceId'])
 
 
 @pytest.mark.parametrize('expired', [False, True])
-def test_pending_restore_protects_backup_and_never_recopies_published_sql(services, postgres, expired):
+def test_pending_restore_survives_backup_removal_without_replaying_published_sql(services, postgres, expired):
     process, endpoint, state = services('rds', '--postgres-bin', str(postgres)); api = client(endpoint)
     source = create(api)
     sql(postgres, source, state, "CREATE TABLE saved(value text); INSERT INTO saved VALUES('backup')")
@@ -138,17 +139,17 @@ def test_pending_restore_protects_backup_and_never_recopies_published_sql(servic
     log = state.with_suffix('.rds')/doc['Local']['Id']/'postgres.log'
     until(lambda: log.exists() and 'database system is ready to accept connections' in log.read_text())
     sql(postgres, restored, state, "INSERT INTO saved VALUES('new write')")
-    error('InvalidDBClusterAutomatedBackupStateFault', api.delete_db_cluster_automated_backup, DbClusterResourceId=resource)
+    # Historical replay owns an isolated base backup and WAL archive.
     if expired:
         with sqlite3.connect(state) as db:
             db.execute("UPDATE rds_resources SET document=json_set(document,'$.RestoreWindow.LatestTime','2000-01-01T00:00:00Z') WHERE kind='cluster-auto-backup'")
+    else: api.delete_db_cluster_automated_backup(DbClusterResourceId=resource)
     process.kill(); process.wait(timeout=15)
     with sqlite3.connect(state) as db: db.execute('DROP TRIGGER fail_restored')
     services('rds', '--postgres-bin', str(postgres))
     assert api.describe_db_clusters()['DBClusters'][0]['Status'] == 'available'
     assert sql(postgres, restored, state, 'SELECT value FROM saved ORDER BY value') == 'backup\nnew write'
     if expired: until(lambda: count(state, 'rds_resources', "kind='cluster-auto-backup'") == 0)
-    else: api.delete_db_cluster_automated_backup(DbClusterResourceId=resource)
     api.delete_db_cluster(DBClusterIdentifier='restored', SkipFinalSnapshot=True)
 
 

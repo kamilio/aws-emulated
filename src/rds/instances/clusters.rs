@@ -236,6 +236,7 @@ fn create(
     }
     if let Some(snapshot) = snapshot {
         doc["Local"]["RestoreSnapshotId"] = snapshot["Local"]["Id"].clone();
+        if let Some(time) = snapshot["Local"].get("RestoreTime") { doc["Local"]["RestoreTime"] = time.clone(); }
         doc["Local"]["RestoreSnapshotEncrypted"] = snapshot["StorageEncrypted"].clone();
     }
     for (source, target) in [
@@ -501,6 +502,7 @@ pub(super) async fn finish(
     persist(store, ctx, doc)?;
     password(runtime, store, ctx, doc).await?;
     if doc["Status"] == "available" {
+        history::maintain(runtime, store, ctx, doc).await?;
         members::start_cluster(runtime, store, ctx, live, doc).await?;
         let current = load(&*store.lock()?, ctx, "cluster", required(doc, "DBClusterIdentifier")?)?;
         readers::endpoint(runtime, &current).await?;
@@ -983,10 +985,8 @@ pub(super) async fn dispatch(
             if let Some(scaling) = scaling(input, doc.get("ServerlessV2ScalingConfiguration"))? {
                 doc["ServerlessV2ScalingConfiguration"] = scaling;
             }
-            if modify_credentials(store, runtime, ctx, input, &mut doc, #[cfg(feature = "discovery")] services).await? {
-                return Ok(json!({"DBCluster":public(doc)}));
-            }
-            if input.get("MasterUserPassword").is_some() {
+            let credentials_changed = modify_credentials(store, runtime, ctx, input, &mut doc, #[cfg(feature = "discovery")] services).await?;
+            if !credentials_changed && input.get("MasterUserPassword").is_some() {
                 if doc.get("MasterUserSecret").is_some() { return Err(invalid("The master password is managed by RDS")); }
                 if doc["Status"] != "available" {
                     return Err(state_error("Password changes require an available cluster"));
@@ -1009,6 +1009,11 @@ pub(super) async fn dispatch(
                 password(runtime, store, ctx, &mut doc).await?;
             } else {
                 persist(store, ctx, &doc)?;
+            }
+            if input.get("BackupRetentionPeriod").is_some() && doc["Status"] == "available" {
+                runtime.reload(&doc).await?;
+                readers::reload(runtime, &doc).await?;
+                history::maintain(runtime, store, ctx, &mut doc).await?;
             }
             return Ok(json!({"DBCluster":public(doc)}));
         }

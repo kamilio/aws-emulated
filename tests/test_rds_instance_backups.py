@@ -109,7 +109,6 @@ def test_live_latest_copy_validation_and_backup_settings(services, postgres):
     error('InvalidParameterCombination', restore, api=api, SourceDBInstanceIdentifier='application')
     error('InvalidParameterValue', restore, api=api, SourceDBInstanceIdentifier='application', UseLatestRestorableTime=True, Engine='mysql')
     timestamp = datetime.datetime.now(datetime.timezone.utc)
-    error('NotImplemented', restore, api=api, SourceDBInstanceIdentifier='application', RestoreTime=timestamp)
     error('InvalidParameterCombination', restore, api=api, SourceDBInstanceIdentifier='application', RestoreTime=timestamp, UseLatestRestorableTime=True)
     error('InvalidParameterValue', restore, api=api, SourceDBInstanceIdentifier='application', RestoreTime=timestamp+datetime.timedelta(days=1))
     for isolated in [client(api.meta.endpoint_url, region='eu-west-1'), client(api.meta.endpoint_url, account='111122223333')]:
@@ -145,8 +144,9 @@ def test_backup_completion_failure_keeps_source_and_reuses_published_archive(ser
     with sqlite3.connect(state) as db: db.execute('DROP TRIGGER fail_backup')
     start(services, postgres); deleted(api)
     assert (archive/'backup_manifest').read_bytes() == manifest
+    # The base backup is reused, and archived WAL preserves later acknowledged writes.
     recovered = restore(api, SourceDbiResourceId=source['DbiResourceId'], UseLatestRestorableTime=True)
-    assert sql(postgres, recovered, state, 'SELECT value FROM saved') == 'captured'
+    assert sql(postgres, recovered, state, 'SELECT value FROM saved') == 'captured\nlater'
     api.delete_db_instance(DBInstanceIdentifier='restored', SkipFinalSnapshot=True)
     api.delete_db_instance_automated_backup(DbiResourceId=source['DbiResourceId'])
     if final: api.delete_db_snapshot(DBSnapshotIdentifier='final')
@@ -175,7 +175,7 @@ def test_backup_admission_failure_is_atomic_and_expiry_removes_archive(services,
 
 
 @pytest.mark.parametrize('expired', [False, True])
-def test_pending_restore_protects_backup_and_never_replays_published_sql(services, postgres, expired):
+def test_pending_restore_survives_backup_removal_without_replaying_published_sql(services, postgres, expired):
     process, api, state = start(services, postgres)
     source = create(api)
     sql(postgres, source, state, "CREATE TABLE saved(value text); INSERT INTO saved VALUES('backup')")
@@ -188,17 +188,17 @@ def test_pending_restore_protects_backup_and_never_replays_published_sql(service
     log = state.with_suffix('.rds')/doc['Local']['Id']/'postgres.log'
     until(lambda: log.exists() and 'database system is ready to accept connections' in log.read_text())
     sql(postgres, restored, state, "INSERT INTO saved VALUES('new write')")
-    error('InvalidDBInstanceAutomatedBackupState', api.delete_db_instance_automated_backup, DbiResourceId=resource)
+    # Historical replay owns an isolated base backup and WAL archive.
     if expired:
         with sqlite3.connect(state) as db:
             db.execute("UPDATE rds_resources SET document=json_set(document,'$.RestoreWindow.LatestTime','2000-01-01T00:00:00Z') WHERE kind='auto-backup'")
+    else: api.delete_db_instance_automated_backup(DbiResourceId=resource)
     process.kill(); process.wait(timeout=15)
     with sqlite3.connect(state) as db: db.execute('DROP TRIGGER fail_restored')
     start(services, postgres)
     assert api.describe_db_instances()['DBInstances'][0]['DBInstanceStatus'] == 'available'
     assert sql(postgres, restored, state, 'SELECT value FROM saved ORDER BY value') == 'backup\nnew write'
     if expired: until(lambda: count(state,'rds_resources',"kind='auto-backup'") == 0)
-    else: api.delete_db_instance_automated_backup(DbiResourceId=resource)
     api.delete_db_instance(DBInstanceIdentifier='restored', SkipFinalSnapshot=True)
 
 

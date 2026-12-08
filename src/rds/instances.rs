@@ -32,6 +32,7 @@ mod proxies;
 mod pglite;
 mod snapshots;
 mod backups;
+mod history;
 
 /// PostgreSQL runtime settings and owned child processes.
 pub struct Databases {
@@ -268,6 +269,7 @@ impl Databases {
         custom_endpoints::reconcile(store, self).await?;
         snapshots::recover(store, self).await?;
         backups::cleanup(store, self)?;
+        history::reconcile(self, store).await?;
         Ok(())
     }
     async fn complete_creation(
@@ -307,6 +309,11 @@ impl Databases {
         }
         parameters::applied(document);
         save_database(store, ctx, document)?;
+        // Remote credentials may still be awaiting publication. The regular
+        // reconciler captures their first backup once the instance is available.
+        if document["DBInstanceStatus"] == "available" {
+            history::maintain(self, store, ctx, document).await?;
+        }
         Ok(())
     }
     /// Finish accepted snapshot restores. Embedders should call this periodically.
@@ -388,6 +395,7 @@ impl Databases {
         clusters::delete_pending(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, false).await?;
         backups::cleanup(store, self)?;
+        history::reconcile(self, store).await?;
         for (account, region, name) in rows {
             let ctx = Context {
                 account,
@@ -508,6 +516,12 @@ impl Databases {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        // Recovery targets are startup-only settings: removing them while the
+        // server is running makes later configuration reloads fail. They are
+        // inert after promotion and can be cleared at the next ordinary boot.
+        if document["Local"].get("StandbySource").is_none() && !data.join("recovery.signal").exists() {
+            private_write(&data.join("postgresql.auto.conf"), b"")?;
+        }
         self.certificate(document).await?;
         self.configure(document)?;
         let log = OpenOptions::new()
@@ -540,7 +554,13 @@ impl Databases {
             }
         }
         let mut child = command.spawn().map_err(runtime_error)?;
-        let started = tokio::time::timeout(Duration::from_secs(10), async {
+        // Historical replay can take substantially longer than an ordinary boot.
+        let startup_timeout = if document["Local"].get("RestoreTime").is_some() {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(10)
+        };
+        let started = tokio::time::timeout(startup_timeout, async {
             loop {
                 if child.try_wait().map_err(runtime_error)?.is_some() {
                     return Err(runtime_error(
@@ -551,10 +571,10 @@ impl Databases {
                     .sql(
                         &data,
                         native_port(document)?,
-                        "SELECT 1;\n",
+                        if document["Local"].get("StandbySource").is_some() { "SELECT true" } else { "SELECT NOT pg_is_in_recovery()" },
                     )
                     .await
-                    .is_ok()
+                    .is_ok_and(|result| result.trim() == "t")
                 {
                     let bootstrap = directory.join("bootstrap.sql");
                     if bootstrap.exists() {
@@ -604,6 +624,7 @@ impl Databases {
         // Keep startup-only replication settings explicit across Multi-AZ changes.
         // Removing them on reload after promotion requires a PostgreSQL restart.
         config.push_str("wal_level = replica\nmax_wal_senders = 10\nmax_replication_slots = 10\nmax_slot_wal_keep_size = '256MB'\nhot_standby = on\n");
+        config.push_str(&history::configuration(self, document)?);
         if document["MultiAZ"] == true || document["Local"].get("Failover").is_some() {
             let slot = multi_az::slot(document)?;
             config.push_str(&format!("synchronous_standby_names = {}\nsynchronous_commit = on\n",quote(&slot)));
@@ -1067,11 +1088,8 @@ pub async fn dispatch_discovered(
                 document["AllocatedStorage"].as_u64().unwrap_or(20),
                 document["MaxAllocatedStorage"].as_u64().unwrap_or(0),
             )?);
-            if modify_credentials(store, databases, ctx, input, &mut document, #[cfg(feature = "discovery")] services).await? {
-                multi_az::modify(databases,store,ctx,&mut live,input,&mut document).await?;
-                return Ok(json!({"DBInstance":public(document)}));
-            }
-            if input.get("MasterUserPassword").is_some() {
+            let credentials_changed = modify_credentials(store, databases, ctx, input, &mut document, #[cfg(feature = "discovery")] services).await?;
+            if !credentials_changed && input.get("MasterUserPassword").is_some() {
                 if document.get("MasterUserSecret").is_some() {
                     return Err(invalid("The master password is managed by RDS"));
                 }
@@ -1100,6 +1118,11 @@ pub async fn dispatch_discovered(
             readers::catch_up(databases,&document).await?;
             multi_az::modify(databases,store,ctx,&mut live,input,&mut document).await?;
             save_database(store, ctx, &document)?;
+            if input.get("BackupRetentionPeriod").is_some() && document["DBInstanceStatus"] == "available" {
+                databases.reload(&document).await?;
+                readers::reload(databases, &document).await?;
+                history::maintain(databases, store, ctx, &mut document).await?;
+            }
             Ok(json!({"DBInstance":public(document)}))
         }
         "StopDBInstance" | "StartDBInstance" | "RebootDBInstance" | "DeleteDBInstance" => {
@@ -1548,6 +1571,7 @@ fn create(
     }
     if let Some(snapshot) = snapshot {
         document["Local"]["RestoreSnapshotId"] = snapshot["Local"]["Id"].clone();
+        if let Some(time) = snapshot["Local"].get("RestoreTime") { document["Local"]["RestoreTime"] = time.clone(); }
         document["Local"]["RestoreSnapshotEncrypted"] = snapshot["Encrypted"].clone();
         if snapshot["Local"]["DBName"].as_str().is_none() {
             document.as_object_mut().expect("instance").remove("DBName");

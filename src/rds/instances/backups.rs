@@ -133,6 +133,11 @@ pub(super) async fn finish(
         }
         snapshots::capture_native(runtime, source, &backup).await?;
     }
+    runtime.start(live, source).await?;
+    history::maintain(runtime, store, ctx, source).await?;
+    let window = catalog::window(source)?;
+    history::retain(runtime, source, &mut backup).await?;
+    backup["RestoreWindow"] = window;
     backup["Status"] = json!("retained");
     save(&*store.lock()?, ctx, kind, name, &backup)
 }
@@ -341,7 +346,7 @@ pub(super) async fn restore_source(
     {
         return Err(invalid("RestoreType must be full-copy or copy-on-write"));
     }
-    let (source, retained) = {
+    let (mut source, retained) = {
         let db = store.lock()?;
         if let Some(id) = id {
             let name = if cluster {
@@ -386,6 +391,7 @@ pub(super) async fn restore_source(
             "Source must be available with backups enabled",
         ));
     }
+    if !retained { history::maintain(runtime, store, ctx, &mut source).await?; }
     let window = if retained {
         source["RestoreWindow"].clone()
     } else {
@@ -403,32 +409,31 @@ pub(super) async fn restore_source(
             "Specify a restore time or UseLatestRestorableTime=true",
         ));
     }
-    if let Some(time) = input.get(time_key) {
-        let time = catalog::time(time)?;
-        if time < catalog::time(&window["EarliestTime"])?
-            || time > catalog::time(&window["LatestTime"])?
-        {
+    let restore_time = if latest && retained && source["Local"]["History"].as_array().is_some_and(|v| !v.is_empty()) {
+        Some(catalog::time(&window["LatestTime"])?)
+    } else { input.get(time_key).map(catalog::time).transpose()? };
+    if let Some(time) = restore_time {
+        if time < catalog::time(&window["EarliestTime"])? || time > catalog::time(&window["LatestTime"])? {
             return Err(invalid("Restore time is outside the restorable window"));
         }
-        if !cluster {
-            return Err(Error::unsupported(
-                "Historical PostgreSQL WAL recovery; use UseLatestRestorableTime=true",
-            ));
-        }
     }
-    let backup = if retained {
+    let backup = if retained && restore_time.is_none() {
         source
     } else {
-        let mut backup = catalog::document(ctx, &source)?;
+        let mut backup = if retained { source.clone() } else { catalog::document(ctx, &source)? };
+        backup["Local"]["Id"] = json!(uuid::Uuid::new_v4().to_string());
+        backup["Local"].as_object_mut().unwrap().remove("History");
         backup["Local"]["RestoreCopy"] = json!(true);
+        backup["Status"] = json!("creating");
         let name = required(&backup["Local"], "Id")?.to_owned();
-        let kind = if cluster {
-            "cluster-restore"
-        } else {
-            "db-restore"
-        };
+        let kind = if cluster { "cluster-restore" } else { "db-restore" };
         save(&*store.lock()?, ctx, kind, &name, &backup)?;
-        snapshots::capture_native(runtime, &source, &backup).await?;
+        if let Some(time) = restore_time {
+            if !retained { history::flush(runtime, &source).await?; }
+            history::materialize(runtime, &source, &mut backup, time).await?;
+        } else {
+            snapshots::capture_native(runtime, &source, &backup).await?;
+        }
         backup["Status"] = json!("retained");
         save(&*store.lock()?, ctx, kind, &name, &backup)?;
         backup

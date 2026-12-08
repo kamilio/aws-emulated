@@ -448,6 +448,7 @@ fn public(mut document: Value) -> Value {
         || document.get("DBClusterIdentifier").is_none() && document["DBInstanceStatus"] == "available")
         && document["BackupRetentionPeriod"].as_u64().unwrap_or(0) > 0
         && let Ok(window) = backups::window(&document)
+        && window.get("EarliestTime").is_some()
     {
         document["EarliestRestorableTime"] = window["EarliestTime"].clone();
         document["LatestRestorableTime"] = window["LatestTime"].clone();

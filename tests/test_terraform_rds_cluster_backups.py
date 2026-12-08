@@ -1,5 +1,6 @@
 """Terraform retains Aurora backups and restores actual SQL after source destruction."""
 import json
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
@@ -21,7 +22,7 @@ def test_cluster_retention_and_point_restore_terraform_lifecycle(services, postg
     work = tmp_path/'terraform'; shutil.copytree('tests/terraform/rds-cluster-backups', work)
     path = work/'main.tf'; original = path.read_text().replace('= 6.74.0', '= '+version); path.write_text(original)
     shutil.copyfile('tests/terraform/provider-compatibility/'+version+'.lock.hcl', work/'.terraform.lock.hcl')
-    terraform = str(Path('.tools/terraform').resolve()); variables = dict(endpoint=endpoint)
+    terraform = shutil.which('terraform') or str(Path('.tools/terraform').resolve()); variables = dict(endpoint=endpoint)
     def run(*args):
         (work/'settings.auto.tfvars.json').write_text(json.dumps(variables))
         flags = [] if args[0] == 'state' else ['-input=false', '-no-color']
@@ -35,9 +36,12 @@ def test_cluster_retention_and_point_restore_terraform_lifecycle(services, postg
     resource = cluster('source')['DbClusterResourceId']
     assert cluster('source')['BackupRetentionPeriod'] == 7
     query('source', "CREATE TABLE saved(value text); INSERT INTO saved VALUES('before')")
-    variables['restore_source_resource_id'] = resource; run('apply', '-auto-approve')
-    assert query('restored', 'SELECT value FROM saved') == 'before'
+    # The provider must pass the real historical timestamp through to WAL replay.
+    when = datetime.now(timezone.utc).isoformat()
+    historical = original.replace('use_latest_restorable_time = true', 'restore_to_time = "'+when+'"')
+    path.write_text(historical)
     query('source', "INSERT INTO saved VALUES('later')")
+    variables['restore_source_resource_id'] = resource; run('apply', '-auto-approve')
     assert query('restored', 'SELECT value FROM saved') == 'before'
     assert 'No changes' in run('plan', '-detailed-exitcode')
     for name in ['source','restored']:
