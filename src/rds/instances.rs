@@ -22,6 +22,7 @@ mod remote_credentials;
 mod role;
 
 mod logging;
+mod engines;
 mod clusters;
 mod members;
 mod readers;
@@ -122,7 +123,10 @@ impl Databases {
                 .trim()
                 .into());
         }
-        let output = output(self.command("postgres").arg("--version")).await?;
+        let output = output(self.command("postgres").arg("--version")).await.map_err(|mut error| {
+            error.message.push_str("; install PostgreSQL 16 or 17 with its client tools, then set --postgres-bin or AWS_MOCK_POSTGRES_BIN to the bin directory");
+            error
+        })?;
         let version = output
             .split_whitespace()
             .find(|v| v.starts_with("16.") || v.starts_with("17."))
@@ -734,6 +738,9 @@ pub async fn dispatch_discovered(
     }
     if databases.pglite.is_some() {
         pglite::validate(action, input)?;
+    }
+    if action == "DescribeDBEngineVersions" {
+        return engines::describe(databases, ctx, input).await;
     }
     if clusters::is_action(action) {
         return clusters::dispatch(store, databases, ctx, action, input, #[cfg(feature = "discovery")] services).await;
