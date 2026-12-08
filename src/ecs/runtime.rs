@@ -1558,6 +1558,7 @@ impl Tasks {
                 && let Ok(bytes) = self.command(&["image".into(), "inspect".into(), required(&config, "Image")?.into()]).await
             {
                 let image: Value = serde_json::from_slice(&bytes)?;
+                native::trust::environment(&mut config, &image[0], internal).await?;
                 for key in native::trust::VARIABLES {
                     let prefix = format!("{key}=");
                     if !config["Env"].as_array().into_iter().flatten()

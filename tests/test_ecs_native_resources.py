@@ -6,6 +6,8 @@ import sqlite3
 import subprocess
 import socket
 import re
+import ssl
+from pathlib import Path
 
 import pytest
 import requests
@@ -51,13 +53,16 @@ for endpoint in values['blocked']:
 postgres_ca=os.environ['PGSSLROOTCERT']
 postgres_context=ssl.create_default_context(cafile=None if postgres_ca=='system' else postgres_ca)
 assert postgres_context.check_hostname and postgres_context.verify_mode==ssl.CERT_REQUIRED
+inline_context=ssl.create_default_context(cadata=os.environ['DATABASE_CA'])
+assert os.environ['DATABASE_CA'].count('-----BEGIN CERTIFICATE-----')>1
 for endpoint in values['databases']:
-    with socket.create_connection((endpoint['Address'],endpoint['Port']),timeout=5) as raw:
-        raw.sendall(struct.pack('!II',8,80877103)); assert raw.recv(1)==b'S'
-        with postgres_context.wrap_socket(raw,server_hostname=endpoint['Address']) as secure:
-            payload=struct.pack('!I',196608)+b'user\0developer\0database\0application\0\0'
-            secure.sendall(struct.pack('!I',len(payload)+4)+payload)
-            assert secure.recv(1)==b'R' # PostgreSQL authentication, through verified TLS.
+    for verification in [postgres_context,inline_context]:
+        with socket.create_connection((endpoint['Address'],endpoint['Port']),timeout=5) as raw:
+            raw.sendall(struct.pack('!II',8,80877103)); assert raw.recv(1)==b'S'
+            with verification.wrap_socket(raw,server_hostname=endpoint['Address']) as secure:
+                payload=struct.pack('!I',196608)+b'user\0developer\0database\0application\0\0'
+                secure.sendall(struct.pack('!I',len(payload)+4)+payload)
+                assert secure.recv(1)==b'R' # PostgreSQL authentication, through verified TLS.
 for rejected in ['wrong-hostname', 'untrusted-ca']:
     verification=context if rejected=='wrong-hostname' else ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     endpoint=values['cache']
@@ -207,8 +212,10 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator,
     assert queue=='https://sqs.us-east-1.amazonaws.com/000000000000/native'
     client(endpoint,'sqs').send_message(QueueUrl=queue,MessageBody='local-only')
     assert client(endpoint,'sqs').receive_message(QueueUrl=queue)['Messages'][0]['Body']=='local-only'
+    public_ca = re.search(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----',
+        Path(ssl.get_default_verify_paths().cafile).read_text(), re.S).group()
     ecs.register_task_definition(family='resources',networkMode='awsvpc',requiresCompatibilities=['FARGATE'],cpu='256',memory='512',
-        containerDefinitions=[{'name':'app','image':'docker.io/library/python:3.13-alpine','readonlyRootFilesystem':True,'user':'1000:1000','environment':[{'name':'SSL_CERT_FILE','value':'/app/custom-ca.pem'},{'name':'PGSSLROOTCERT','value':postgres_ca}],'entryPoint':['sh','-ec'],'command':['exec sleep 900'],'stopTimeout':2}])
+        containerDefinitions=[{'name':'app','image':'docker.io/library/python:3.13-alpine','readonlyRootFilesystem':True,'user':'1000:1000','environment':[{'name':'SSL_CERT_FILE','value':'/app/custom-ca.pem'},{'name':'PGSSLROOTCERT','value':postgres_ca},{'name':'DATABASE_CA','value':public_ca}],'entryPoint':['sh','-ec'],'command':['exec sleep 900'],'stopTimeout':2}])
     try:
         arn=ecs.run_task(cluster='app',taskDefinition='resources',launchType='FARGATE',networkConfiguration=configuration(subnets[0],group))['tasks'][0]['taskArn']
         def state(status):
