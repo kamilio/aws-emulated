@@ -175,10 +175,17 @@ impl Databases {
                 access_key: String::new(),
             };
             if document["Local"].get("Failover").is_some() {
-                multi_az::finish(self,store,&ctx,&mut live,&mut document).await?;
+                if let Err(error) = multi_az::finish(self,store,&ctx,&mut live,&mut document).await {
+                    tracing::warn!(%error, "Interrupted Multi-AZ promotion will retry after startup");
+                    // Do not start the old primary while promotion is pending.
+                    continue;
+                }
             }
             if document["DBInstanceStatus"] == "modifying" && document.get("DBClusterIdentifier").is_none() {
-                multi_az::apply(self,store,&ctx,&mut live,&mut document).await?;
+                if let Err(error) = multi_az::apply(self,store,&ctx,&mut live,&mut document).await {
+                    tracing::warn!(%error, "Interrupted Multi-AZ modification will retry after startup");
+                    continue;
+                }
             }
             if document["Local"]["DisableManagedSecret"] != true {
                 let path = self.directory(&document)?.join("unmanaged-password.sql");

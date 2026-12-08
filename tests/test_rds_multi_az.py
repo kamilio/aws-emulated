@@ -138,6 +138,49 @@ def test_interrupted_promotion_resumes_without_losing_data_or_changing_endpoint(
     api.delete_db_instance(DBInstanceIdentifier='application',SkipFinalSnapshot=True)
 
 
+@pytest.mark.parametrize('operation',['swap','rebuild','complete','enable','disable'])
+def test_failed_operation_recovery_keeps_api_and_other_databases_available(services,postgres,operation):
+    process,api,state=start(services,postgres)
+    target=create(api,MultiAZ=operation!='enable')
+    healthy=create(api,name='healthy')
+    for database in [target,healthy]:
+        sql(postgres,database,state,"CREATE TABLE saved(value text); INSERT INTO saved VALUES('committed')")
+    modifying=operation in ['enable','disable']
+    if modifying:
+        condition="json_extract(OLD.document,'$.DBInstanceStatus')='modifying' AND json_extract(NEW.document,'$.DBInstanceStatus')='available'"
+    elif operation=='complete':
+        condition="json_extract(OLD.document,'$.Local.Failover.Stage')='rebuild' AND json_extract(NEW.document,'$.Local.Failover') IS NULL"
+    else:
+        condition="json_extract(NEW.document,'$.Local.Failover.Stage')='"+operation+"'"
+    with sqlite3.connect(state) as db:
+        db.execute("CREATE TRIGGER fail_operation BEFORE UPDATE ON rds_resources WHEN NEW.kind='db' AND NEW.name='application' AND "+condition+" BEGIN SELECT RAISE(ABORT,'persistent recovery checkpoint failure'); END")
+    if modifying:
+        error('InternalError',api.modify_db_instance,DBInstanceIdentifier='application',MultiAZ=operation=='enable',ApplyImmediately=True)
+    else:
+        error('InternalError',api.reboot_db_instance,DBInstanceIdentifier='application',ForceFailover=True)
+    pending=document(state)
+    process.kill();process.wait(timeout=15)
+    # Leave the underlying fault in place while recovering the whole service.
+    start(services,postgres)
+    status='modifying' if modifying else 'rebooting'
+    assert api.describe_db_instances(DBInstanceIdentifier='application')['DBInstances'][0]['DBInstanceStatus']==status
+    assert sql(postgres,healthy,state,'SELECT value FROM saved')=='committed'
+    sql(postgres,healthy,state,"INSERT INTO saved VALUES('while-other-database-is-unavailable')")
+    if not modifying:
+        assert document(state)['Local']['Failover']==pending['Local']['Failover']
+        if operation in ['swap','rebuild']:
+            assert sql(postgres,target,state,'SELECT 1',success=False)
+    with sqlite3.connect(state) as db:db.execute('DROP TRIGGER fail_operation')
+    recovered=available(api,None if modifying else target['SecondaryAvailabilityZone'])
+    assert recovered['Endpoint']==target['Endpoint']
+    assert recovered['MultiAZ']==(operation!='disable')
+    assert sql(postgres,recovered,state,'SELECT value FROM saved')=='committed'
+    assert sql(postgres,healthy,state,'SELECT count(*) FROM saved')=='2'
+    assert 'Failover' not in document(state)['Local']
+    for name in ['application','healthy']:
+        api.delete_db_instance(DBInstanceIdentifier=name,SkipFinalSnapshot=True)
+
+
 def test_multi_az_snapshot_and_retained_backup_restore_keep_native_standby(services,postgres):
     from test_rds_restore import restore
     from test_rds_instance_backups import restore as restore_latest,deleted
