@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -703,13 +704,27 @@ impl Tasks {
             if rows.is_empty() { native.stop_idle().await?; return Ok(()) }
             if !native.ensure().await? { return Ok(()) }
         }
+        let mut networks = std::collections::BTreeMap::<String, Vec<(Value, Value)>>::new();
         for (arn, doc, internal) in rows {
             let task: Value = serde_json::from_str(&doc)?;
             let internal: Value = serde_json::from_str(&internal)?;
-            if let Err(error) = self.reconcile(task, internal).await {
-                tracing::warn!(%arn,%error,"ECS task reconciliation will retry");
-            }
+            // Tasks sharing a bridge also share DNS and credential helpers. Keep
+            // their creation and final cleanup ordered, while unrelated networks
+            // progress independently of slow image pulls and runtime operations.
+            let network = internal["network"]["name"].as_str()
+                .or_else(|| internal["credentials"]["network"]["name"].as_str())
+                .unwrap_or(&arn).to_owned();
+            networks.entry(network).or_default().push((task, internal));
         }
+        futures_util::stream::iter(networks.into_values())
+            .for_each_concurrent(4, |rows| async {
+                for (task, internal) in rows {
+                    let arn = task["taskArn"].as_str().unwrap_or_default().to_owned();
+                    if let Err(error) = self.reconcile(task, internal).await {
+                        tracing::warn!(%arn,%error,"ECS task reconciliation will retry");
+                    }
+                }
+            }).await;
         Ok(())
     }
     async fn reconcile(&self, mut task: Value, mut internal: Value) -> Result<(), Error> {
