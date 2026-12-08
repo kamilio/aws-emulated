@@ -141,3 +141,94 @@ def test_transactional_outbox_worker_crash_and_database_restore(streams, service
         rds.delete_db_cluster(DBClusterIdentifier=name, SkipFinalSnapshot=True)
     if recovery=='snapshot': rds.delete_db_cluster_snapshot(DBClusterSnapshotIdentifier='backup')
     secrets.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True)
+
+
+@pytest.mark.parametrize('major',['16','17'])
+def test_proxy_workers_recover_committed_and_uncommitted_jobs_after_failover(streams,services,postgres,major):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from test_rds_custom_endpoints import cluster as create_database, session
+    from test_rds_proxy_endpoints import proxy, endpoint as proxy_endpoint, address
+    from test_rds_proxy_initialization import configure, remove
+    if major=='17':
+        if not os.environ.get('AWS_MOCK_POSTGRES17_BIN'):pytest.skip('Set AWS_MOCK_POSTGRES17_BIN')
+        postgres=Path(os.environ['AWS_MOCK_POSTGRES17_BIN']).resolve()
+    process,url,state=services('rds','--postgres-bin',str(postgres));api=client(url)
+    create_database(api,major=major);member(api);member(api,'reader-a');member(api,'reader-b')
+    doc=proxy(api)
+    configure(api,"SET search_path=worker,public; SET application_name='stream-worker'; SET statement_timeout=5000")
+    api.register_db_proxy_targets(DBProxyName='application-proxy',DBClusterIdentifiers=['application'])
+    reader=proxy_endpoint(api,'reads','READ_ONLY')
+    database=address(doc);read_database=address(reader);count=40
+    sql(postgres,database,state,f'''
+        CREATE SCHEMA worker;
+        CREATE TABLE jobs(id int PRIMARY KEY,completions int NOT NULL DEFAULT 0,payload bytea);
+        CREATE TABLE outbox(job_id int PRIMARY KEY REFERENCES jobs,published boolean NOT NULL DEFAULT false);
+        CREATE TABLE effects(job_id int PRIMARY KEY REFERENCES jobs);
+        INSERT INTO jobs(id) SELECT generate_series(0,{count-1});
+        INSERT INTO outbox(job_id) SELECT id FROM jobs;
+    ''')
+    key='{jobs}:proxy-workers';queue=streams['connect']()
+    queue.xgroup_create(key,'agents',id='0',mkstream=True)
+    enqueue="""
+        local previous = redis.call('GET', KEYS[2])
+        if previous then return previous end
+        local id = redis.call('XADD', KEYS[1], '*', 'job_id', ARGV[1], 'payload', ARGV[2])
+        redis.call('SET', KEYS[2], id)
+        return id
+    """
+    payloads={index:f'job-{index}'.encode()+b'\x00\xff'*256 for index in range(count)}
+    pending=sql(postgres,database,state,'SELECT job_id FROM outbox WHERE NOT published ORDER BY job_id')
+    messages={int(index):queue.eval(enqueue,2,key,key+':dedup:'+index,index,payloads[int(index)]) for index in pending.splitlines()}
+    def effect(payload):
+        job=int(payload[b'job_id']);encoded=payload[b'payload'].hex()
+        return f"WITH applied AS (INSERT INTO effects(job_id) VALUES({job}) ON CONFLICT DO NOTHING RETURNING job_id) UPDATE jobs SET completions=completions+1,payload=decode('{encoded}','hex') FROM applied WHERE jobs.id=applied.job_id;"
+    lost=queue.xreadgroup('agents','lost-worker',{key:'>'},count=2)[0][1]
+    # One worker committed but lost its ACK; another loses an open transaction.
+    sql(postgres,database,state,effect(lost[0][1]))
+    active=session(postgres,doc,{'Port':5432},state)
+    try:
+        active.stdin.write('BEGIN; '+effect(lost[1][1])+" SELECT current_setting('application_name');\n");active.stdin.flush()
+        assert active.stdout.readline().strip()=='stream-worker'
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            promotion=pool.submit(api.failover_db_cluster,DBClusterIdentifier='application',TargetDBInstanceIdentifier='reader-a')
+            streams['process'].kill();streams['process'].wait(timeout=15);streams['restart']()
+            promotion.result(timeout=30)
+        _,failure=active.communicate('COMMIT;\n',timeout=10)
+        assert active.returncode!=0,failure
+    finally:
+        if active.poll() is None:active.kill();active.wait(timeout=10)
+    assert writer(api)=='reader-a'
+    assert api.describe_db_proxies()['DBProxies'][0]['Endpoint']==doc['Endpoint']
+    assert sql(postgres,database,state,'SELECT job_id FROM effects')=='0'
+    assert sql(postgres,database,state,'SELECT sum(completions) FROM jobs')=='1'
+    (serverless_ready if streams['kind']=='serverless' else ready)(streams['api'],'streams')
+    queue=streams['connect']()
+    assert queue.xpending(key,'agents')['pending']==2
+    recovered=queue.xautoclaim(key,'agents','replacement',min_idle_time=0,count=count)[1]
+    assert recovered==lost
+    fresh=queue.xreadgroup('agents','replacement',{key:'>'},count=count)[0][1]
+    deliveries=recovered+fresh
+    consumers=[streams['connect']() for _ in range(4)]
+    def work(index):
+        for message,payload in deliveries[index::len(consumers)]:
+            sql(postgres,database,state,effect(payload))
+            assert consumers[index].xack(key,'agents',message)==1
+    with ThreadPoolExecutor(max_workers=len(consumers)) as pool:list(pool.map(work,range(len(consumers))))
+    assert sql(postgres,database,state,'SELECT count(*),sum(completions),min(completions),max(completions) FROM jobs')==f'{count}|{count}|1|1'
+    assert sql(postgres,database,state,'SELECT count(*) FROM effects')==str(count)
+    expected='\n'.join(f'{index}|{payload.hex()}' for index,payload in payloads.items())
+    until(lambda:sql(postgres,read_database,state,"SELECT id,encode(payload,'hex') FROM jobs ORDER BY id")==expected)
+    assert sql(postgres,read_database,state,'SELECT pg_is_in_recovery()')=='t'
+    assert queue.xpending(key,'agents')['pending']==0
+    assert queue.xreadgroup('agents','replacement',{key:'>'},block=20)==[]
+    # Retrying the publisher's lost checkpoint must not enqueue completed jobs again.
+    for index,payload in payloads.items():
+        assert queue.eval(enqueue,2,key,key+f':dedup:{index}',str(index),payload)==messages[index]
+    assert queue.xlen(key)==count
+    sql(postgres,database,state,'UPDATE outbox SET published=true')
+    process.kill();process.wait(timeout=15);services('rds','--postgres-bin',str(postgres))
+    assert sql(postgres,database,state,'SELECT sum(completions) FROM jobs')==str(count)
+    assert sql(postgres,read_database,state,'SELECT count(*) FROM outbox WHERE published')==str(count)
+    assert queue.xpending(key,'agents')['pending']==0
+    remove(api)
