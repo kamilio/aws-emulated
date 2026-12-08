@@ -81,7 +81,7 @@ def test_service_control_pagination_tags_isolation_restart_and_definition_retent
     {'deploymentController': {'type': 'CODE_DEPLOY'}},
     {'deploymentConfiguration': {'minimumHealthyPercent': 101}},
     {'deploymentConfiguration': {'maximumPercent': 99}},
-    {'deploymentConfiguration': {'deploymentCircuitBreaker': {'enable': True, 'rollback': True}}},
+    {'deploymentConfiguration': {'strategy': 'BLUE_GREEN'}},
     {'loadBalancers': [{'targetGroupArn': 'arn:aws:elasticloadbalancing:us-east-1:000000000000:targetgroup/x/1', 'containerName': 'web', 'containerPort': 80}]},
     {'propagateTags': 'BAD'}, {'enableExecuteCommand': True}, {'launchType': 'FARGATE'},
 ])

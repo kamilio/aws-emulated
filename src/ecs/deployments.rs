@@ -202,7 +202,12 @@ pub(super) fn record(db: &Connection, ctx: &Context, service: &Value) -> Result<
                 }
             }
         }
-        if deployment["status"] != "PRIMARY" || service["status"] != "ACTIVE" {
+        if deployment["rolloutState"] == "FAILED" {
+            doc["status"] = json!("STOPPED");
+            doc["statusReason"] = deployment["rolloutStateReason"].clone();
+            doc["stoppedAt"] = json!(now());
+            doc["finishedAt"] = doc["stoppedAt"].clone();
+        } else if deployment["status"] != "PRIMARY" || service["status"] != "ACTIVE" {
             doc["status"] = json!("STOPPED");
             doc["statusReason"] = json!("Deployment superseded or service deleted");
             doc["stoppedAt"] = json!(now());

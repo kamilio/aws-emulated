@@ -195,6 +195,8 @@ pub(crate) fn handle(
                 .any(|field| before[*field] != doc[*field])
             {
                 deploy(&mut doc);
+                internal.as_object_mut().expect("internal").remove("rollingBack");
+                internal.as_object_mut().expect("internal").remove("launchFailures");
             }
             for deployment in doc["deployments"].as_array_mut().expect("deployments") {
                 if deployment["status"] == "PRIMARY" {
@@ -330,9 +332,6 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
         }
         if config.get("strategy").is_some_and(|v| v != "ROLLING")
             || config.get("alarms").is_some_and(|v| v["enable"] != false)
-            || config
-                .get("deploymentCircuitBreaker")
-                .is_some_and(|v| v["enable"] != false)
             || [
                 "lifecycleHooks",
                 "linearConfiguration",
@@ -343,8 +342,13 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
             .any(|field| config.get(*field).is_some())
         {
             return Err(Error::unsupported(
-                "ECS deployment strategies, hooks, alarms or circuit breakers",
+                "ECS deployment strategies, hooks or alarms",
             ));
+        }
+        if let Some(breaker) = config.get("deploymentCircuitBreaker") {
+            if !breaker.is_object() || ["enable", "rollback"].iter().any(|key| !breaker[*key].is_boolean()) {
+                return Err(invalid("deploymentCircuitBreaker requires enable and rollback booleans"));
+            }
         }
         for field in ["strategy", "alarms", "deploymentCircuitBreaker"] {
             if let Some(value) = config.get(field) {
@@ -672,21 +676,65 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                         .count()
                 );
                 if deployment["status"] == "PRIMARY" {
+                    deployment["failedTasks"] = json!(deployment["failedTasks"].as_u64().unwrap_or(0)
+                        + internal["launchFailures"].as_u64().unwrap_or(0));
                     deployment["desiredCount"] = json!(desired);
                     let complete =
                         live.len() == desired && current.len() == desired && healthy == desired;
-                    deployment["rolloutState"] =
-                        json!(if complete { "COMPLETED" } else { "IN_PROGRESS" });
-                    deployment["rolloutStateReason"] = json!(if complete {
-                        "Service has reached a steady state"
-                    } else {
-                        "Reconciling the desired tasks"
-                    });
+                    // A completed rollout stays completed while its service
+                    // replaces tasks or scales. Only a new rollout can trip.
+                    if deployment["rolloutState"] == "IN_PROGRESS" {
+                        deployment["rolloutState"] = json!(if complete { "COMPLETED" } else { "IN_PROGRESS" });
+                        deployment["rolloutStateReason"] = json!(if complete {
+                            "Service has reached a steady state"
+                        } else {
+                            "Reconciling the desired tasks"
+                        });
+                    }
                 }
                 if *deployment != previous {
                     deployment["updatedAt"] = json!(now());
                 }
             }
+            let breaker = doc["deploymentConfiguration"]["deploymentCircuitBreaker"].clone();
+            if doc["status"] == "ACTIVE" && desired > 0 && breaker["enable"] == true
+                && doc["deployments"][0]["rolloutState"] == "IN_PROGRESS"
+                && doc["deployments"][0]["failedTasks"].as_u64().unwrap_or(0) >= desired.div_ceil(2).clamp(3, 200) as u64
+            {
+                doc["deployments"][0]["rolloutState"] = json!("FAILED");
+                doc["deployments"][0]["rolloutStateReason"] = json!("Deployment circuit breaker: task failure threshold reached");
+                event(&mut doc, "Deployment circuit breaker stopped the failed deployment");
+                if breaker["rollback"] == true && internal["rollingBack"] != true {
+                    // Reuse the immutable revision catalog, scoped to this service
+                    // lifetime so recreating a service cannot revive old settings.
+                    let previous: Option<String> = tx.query_row(
+                        "SELECT revision FROM ecs_service_deployments WHERE account=?1 AND region=?2 AND service=?3 AND json_extract(document,'$.status')='SUCCESSFUL' AND json_extract(document,'$.createdAt')>=?4 ORDER BY json_extract(document,'$.createdAt') DESC,arn DESC LIMIT 1",
+                        params![ctx.account,ctx.region,arn,doc["createdAt"].as_f64().unwrap_or(0.0)], |row| row.get(0)).optional()?;
+                    if let Some(previous) = previous {
+                        let previous: Value = serde_json::from_str(&previous)?;
+                        for field in ["taskDefinition", "launchType", "networkConfiguration", "platformVersion", "loadBalancers", "serviceRegistries", "capacityProviderStrategy"] {
+                            if let Some(value) = previous.get(field) {
+                                doc[field] = value.clone();
+                            } else {
+                                doc.as_object_mut().expect("service").remove(field);
+                            }
+                        }
+                        deploy(&mut doc);
+                        internal["rollingBack"] = json!(true);
+                        internal.as_object_mut().expect("internal").remove("launchFailures");
+                        internal["scalingRevision"] = json!(uuid::Uuid::new_v4().to_string());
+                        event(&mut doc, "Rolling back to the last completed service revision");
+                        save(&tx, ctx, &doc, &internal)?;
+                        drop(stmt);
+                        tx.commit()?;
+                        return Ok(());
+                    }
+                }
+            }
+            if doc["deployments"][0]["rolloutState"] == "COMPLETED" {
+                internal.as_object_mut().expect("internal").remove("rollingBack");
+            }
+            let failed = doc["deployments"][0]["rolloutState"] == "FAILED";
             doc["deployments"]
                 .as_array_mut()
                 .expect("deployments")
@@ -727,6 +775,8 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                 live.iter()
                     .copied()
                     .find(|t| t["desiredStatus"] == "RUNNING" && (doc["status"] == "DRAINING" || unprotected(t)))
+            } else if failed {
+                current.iter().copied().find(|task| unprotected(task))
             } else if !unhealthy_tasks.is_empty() {
                 // Keep the unhealthy task until a replacement is ready when capacity permits.
                 // At the deployment ceiling, free one slot if no sufficient replacement is in flight.
@@ -787,7 +837,7 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                     )
                 };
                 internal["pending"] = json!({"action":"StopTask","request":{"cluster":cluster,"task":task["taskArn"],"reason":reason}});
-            } else if doc["status"] == "ACTIVE" && usable_current < desired && live.len() < maximum
+            } else if doc["status"] == "ACTIVE" && !failed && usable_current < desired && live.len() < maximum
             {
                 let recent_failure = all.iter().any(|t| {
                     t["startedBy"] == primary
@@ -836,6 +886,10 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
         Ok(output) => {
             internal["retryAt"] = json!(0);
             if action == "RunTask" {
+                let failures = output["failures"].as_array().map_or(0, Vec::len) as u64;
+                if failures > 0 {
+                    internal["launchFailures"] = json!(internal["launchFailures"].as_u64().unwrap_or(0) + failures);
+                }
                 event(
                     &mut doc,
                     &format!(
@@ -846,6 +900,9 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
             }
         }
         Err(error) => {
+            if action == "RunTask" {
+                internal["launchFailures"] = json!(internal["launchFailures"].as_u64().unwrap_or(0) + 1);
+            }
             internal["retryAt"] = json!(now() + 5.0);
             event(
                 &mut doc,
