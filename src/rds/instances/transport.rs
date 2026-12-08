@@ -1,6 +1,7 @@
 //! Inspect encrypted startup/cancellation packets at endpoints that route sessions.
 //! SQL and SCRAM authentication remain native, with the same certificate on both TLS legs.
 use super::*;
+mod initialization;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -87,20 +88,39 @@ async fn cancel(
     let mut packet = [0; 16];
     packet[..8].copy_from_slice(&CANCEL);
     tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut packet[8..])).await??;
+    cancel_packet(address, ports, &packet).await;
+    Ok(())
+}
+async fn cancel_packet(address: IpAddr, ports: &BTreeSet<u16>, packet: &[u8; 16]) {
     for &port in ports {
         if let Ok(mut upstream) = connect(address, port).await {
-            let _ = upstream.write_all(&packet).await;
+            let _ = upstream.write_all(packet).await;
             let _ = upstream.shutdown().await;
         }
     }
-    Ok(())
 }
 async fn copy(
     client: &mut (impl AsyncRead + AsyncWrite + Unpin),
     upstream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     header: &[u8; 8],
+    initialization: &Value,
+    address: IpAddr,
+    cancel_ports: &BTreeSet<u16>,
 ) -> std::io::Result<()> {
     upstream.write_all(header).await?;
+    if text(initialization, "InitQuery").is_some_and(|query| !query.is_empty())
+        && !initialization::run(
+            client,
+            upstream,
+            header,
+            initialization,
+            address,
+            cancel_ports,
+        )
+        .await?
+    {
+        return Ok(());
+    }
     tokio::io::copy_bidirectional(client, upstream).await?;
     Ok(())
 }
@@ -113,6 +133,7 @@ pub(super) async fn forward(
     require_tls: bool,
     route_cancellation: bool,
     certificates: Arc<Certificates>,
+    initialization: Value,
 ) -> std::io::Result<()> {
     client.set_nodelay(true)?;
     let mut client = BufReader::new(client);
@@ -144,7 +165,15 @@ pub(super) async fn forward(
             tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
             return Ok(());
         }
-        return copy(&mut client, &mut upstream, &first).await;
+        return copy(
+            &mut client,
+            &mut upstream,
+            &first,
+            &initialization,
+            address,
+            &cancel_ports,
+        )
+        .await;
     }
     // An inactive endpoint may still have sessions on a removed member. It can
     // negotiate TLS to cancel those sessions, but cannot accept a new SQL session.
@@ -207,5 +236,13 @@ pub(super) async fn forward(
     if selected.is_none() {
         return Ok(());
     }
-    copy(&mut client, &mut upstream, &first).await
+    copy(
+        &mut client,
+        &mut upstream,
+        &first,
+        &initialization,
+        address,
+        &cancel_ports,
+    )
+    .await
 }

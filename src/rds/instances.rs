@@ -127,12 +127,11 @@ impl Databases {
     fn command(&self, name: &str) -> Command {
         let mut command = Command::new(self.bin.join(name));
         command.kill_on_drop(true);
-        command
-            .env_remove("PGPASSWORD")
-            .env_remove("PGSERVICE")
-            .env_remove("PGSERVICEFILE")
-            .env_remove("PGOPTIONS")
-            .env_remove("PGHOSTADDR");
+        // Application libpq settings must not redirect or constrain native admin
+        // connections. Each helper sets its own PostgreSQL connection options.
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"PG") { command.env_remove(key); }
+        }
         command
     }
     async fn version(&self) -> Result<String, Error> {

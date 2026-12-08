@@ -268,10 +268,10 @@ async fn reconcile_one(
             .map_err(runtime_error)?;
         members::start(
             runtime,
-            &json!({"Local":{"Id":key},"Port":5432,"RequireTLS":doc["RequireTLS"]}),
+            &json!({"Local":{"Id":key},"Port":5432,"RequireTLS":doc["RequireTLS"],"ConnectionPoolConfig":doc["Local"]["Pool"]}),
             address,
             target,
-        true,
+            true,
         )?;
     }
     doc["Status"] = json!("available");
@@ -635,16 +635,13 @@ pub(super) async fn dispatch(
             if text(input, "NewName").is_some_and(|name| name != "default") {
                 return Err(invalid("The default target group cannot be renamed"));
             }
-            if text(input, "ConnectionPoolConfig.InitQuery").is_some_and(|query| !query.is_empty())
-                || input
-                    .as_object()
-                    .expect("query")
-                    .keys()
-                    .any(|key| key.starts_with("ConnectionPoolConfig.SessionPinningFilters."))
+            if input
+                .as_object()
+                .expect("query")
+                .keys()
+                .any(|key| key.starts_with("ConnectionPoolConfig.SessionPinningFilters."))
             {
-                return Err(Error::unsupported(
-                    "RDS Proxy initialization queries and session pooling",
-                ));
+                return Err(Error::unsupported("RDS Proxy session pooling"));
             }
             if input
                 .get("ConnectionPoolConfig.MaxConnectionsPercent")
@@ -683,8 +680,13 @@ pub(super) async fn dispatch(
                     "MaxIdleConnectionsPercent cannot exceed MaxConnectionsPercent",
                 ));
             }
+            if let Some(query) = text(input, "ConnectionPoolConfig.InitQuery") {
+                if query.contains('\0') { return Err(invalid("InitQuery cannot contain a null character")); }
+                doc["Local"]["Pool"]["InitQuery"] = json!(query);
+            }
             doc["UpdatedDate"] = json!(chrono::Utc::now().to_rfc3339());
             save_proxy(&*store.lock()?, ctx, &doc)?;
+            reconcile_one(store, runtime, ctx, &mut doc).await?;
             return Ok(json!({"DBProxyTargetGroup":group(&doc)}));
         }
         _ => return Err(Error::unsupported(action)),

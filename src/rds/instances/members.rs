@@ -4,6 +4,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 pub(super) struct Relay {
     task: JoinHandle<()>,
+    initialization: tokio::sync::watch::Sender<Value>,
     pub(super) targets: tokio::sync::watch::Sender<Vec<u16>>,
 }
 impl Drop for Relay {
@@ -73,10 +74,12 @@ pub(super) fn start(
     ports: Vec<u16>,
     route_cancellation: bool,
 ) -> Result<(), Error> {
+    let initialization = doc["ConnectionPoolConfig"].clone();
     let mut relays = runtime.relays.lock().map_err(runtime_error)?;
     let id = required(&doc["Local"], "Id")?;
     if let Some(relay) = relays.get(id).filter(|relay| !relay.task.is_finished()) {
         relay.targets.send_replace(ports);
+        relay.initialization.send_replace(initialization);
         return Ok(());
     }
     let listener = TcpListener::bind((bind, native_port(doc)? as u16)).map_err(runtime_error)?;
@@ -92,6 +95,7 @@ pub(super) fn start(
         runtime.bind
     };
     let (targets, route) = tokio::sync::watch::channel(ports);
+    let (initialization, settings) = tokio::sync::watch::channel(initialization);
     let require_tls = doc["RequireTLS"] == true;
     let certificates = runtime.certificates.clone();
     let task = tokio::spawn(async move {
@@ -122,15 +126,16 @@ pub(super) fn start(
                     let cancel_ports = ports.into_iter().chain(active.keys().copied()).collect::<BTreeSet<_>>();
                     if let Some(port) = selected { *active.entry(port).or_default() += 1; }
                     let certificates = certificates.clone();
+                    let initialization = settings.borrow().clone();
                     connections.spawn(async move {
-                        let _ = transport::forward(client,address,selected,cancel_ports,require_tls,route_cancellation,certificates).await;
+                        let _ = transport::forward(client,address,selected,cancel_ports,require_tls,route_cancellation,certificates,initialization).await;
                         selected
                     });
                 }
             }
         }
     });
-    relays.insert(id.to_owned(), Relay { task, targets });
+    relays.insert(id.to_owned(), Relay { task, targets, initialization });
     Ok(())
 }
 pub(super) async fn stop(runtime: &Databases, id: &str) -> Result<(), Error> {

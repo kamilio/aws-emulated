@@ -124,7 +124,7 @@ def test_proxy_validation_does_not_advertise_unsupported_authentication(services
     error('InvalidParameterValue', api.modify_db_proxy_target_group, DBProxyName='validated', TargetGroupName='default',
           ConnectionPoolConfig=dict(MaxConnectionsPercent=10, MaxIdleConnectionsPercent=50))
     error('NotImplemented', api.modify_db_proxy_target_group, DBProxyName='validated', TargetGroupName='default',
-          ConnectionPoolConfig=dict(InitQuery='SET application_name=hidden'))
+          ConnectionPoolConfig=dict(SessionPinningFilters=['EXCLUDE_VARIABLE_SETS']))
     assert api.describe_db_proxy_target_groups(DBProxyName='validated')['TargetGroups'][0]['ConnectionPoolConfig']['MaxConnectionsPercent'] == 100
     renamed = api.modify_db_proxy(DBProxyName='validated', NewDBProxyName='renamed')['DBProxy']
     assert renamed['DBProxyArn'] == first['DBProxyArn'] and renamed['Endpoint'] == first['Endpoint']
