@@ -41,6 +41,7 @@ def test_proxy_native_sql_tls_targets_and_restart(services, postgres, kind):
     registered = api.register_db_proxy_targets(DBProxyName='application-proxy', **{field: ['application']})['DBProxyTargets']
     assert registered[0]['TargetHealth']['State'] == 'AVAILABLE'
     assert registered[0]['RdsResourceId'] == 'application'
+    assert registered[0]['Port'] == (target['Port'] if kind == 'cluster' else target['Endpoint']['Port'])
     assert api.describe_db_proxy_targets(DBProxyName='application-proxy')['Targets'] == registered
     discovery = api.describe_db_proxy_endpoints(DBProxyName='application-proxy')['DBProxyEndpoints']
     assert len(discovery) == 1 and discovery[0]['IsDefault'] and discovery[0]['Endpoint'] == proxy['Endpoint']

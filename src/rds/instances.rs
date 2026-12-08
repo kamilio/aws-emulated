@@ -441,6 +441,7 @@ impl Databases {
         if let Some(mut child) = live.remove(required(&document["Local"], "Id")?) {
             stop_child(&mut child).await;
         }
+        members::stop(self, &format!("{}:endpoint", required(&document["Local"], "Id")?)).await?;
         readers::stop(live,document).await;
         for source in std::iter::once(document.clone()).chain(readers::documents(document, true)) {
             logging::archive(self, store, ctx, document, &source)?;
@@ -464,7 +465,20 @@ impl Databases {
         live: &mut HashMap<String, Child>,
         document: &Value,
     ) -> Result<(), Error> {
-        self.start_native(live,document).await?;
+        // Reserve the advertised endpoint before starting PostgreSQL, so a bind
+        // conflict cannot leave an apparently stopped instance running.
+        if document["Local"].get("NativePort").is_some() {
+            let endpoint = &document["Endpoint"];
+            let relay = json!({"Local":{"Id":format!("{}:endpoint", required(&document["Local"], "Id")?)},"Port":endpoint["Port"]});
+            members::start(self, &relay, required(endpoint, "Address")?.parse().map_err(runtime_error)?,
+                vec![native_port(document)? as u16], false)?;
+            if let Err(error) = self.start_native(live,document).await {
+                members::stop(self, required(&relay["Local"], "Id")?).await?;
+                return Err(error);
+            }
+        } else {
+            self.start_native(live,document).await?;
+        }
         if document["MultiAZ"] == true {
             readers::start_native(self,live,document).await?;
         }
@@ -652,6 +666,7 @@ impl Databases {
     }
     async fn certificate(&self, document: &Value) -> Result<(), Error> {
         let mut hosts = vec![self.host.as_str()];
+        if let Some(address) = document["Endpoint"]["Address"].as_str() { hosts.push(address); }
         if let Some(reader) = document["ReaderEndpoint"].as_str() { hosts.push(reader); }
         for field in ["ProxyHosts", "CustomEndpointHosts"] {
             hosts.extend(document["Local"][field].as_array().into_iter().flatten().filter_map(Value::as_str));
@@ -1140,9 +1155,7 @@ pub async fn dispatch_discovered(
                 databases
                     .sql(
                         &data,
-                        document["Endpoint"]["Port"]
-                            .as_u64()
-                            .expect("database port"),
+                        native_port(&document)?,
                         &format!(
                             "ALTER ROLE {} PASSWORD {};",
                             identifier(required(&document, "MasterUsername")?),
@@ -1266,6 +1279,7 @@ pub async fn dispatch_discovered(
             if let Some(mut child) = live.remove(&id) {
                 stop_child(&mut child).await;
             }
+            members::stop(databases, &format!("{id}:endpoint")).await?;
             readers::stop(&mut live,&document).await;
             if matches!(action, "StartDBInstance" | "RebootDBInstance") {
                 if let Err(error) = databases.start(&mut live, &document).await {
@@ -1516,6 +1530,7 @@ fn create(
         return Err(Error::unsupported("PGlite custom parameter groups"));
     }
     let settings = super::parameters::settings(&parameters)?;
+    let loopback = runtime.pglite.is_none() && readers::endpoint_address(runtime).is_some();
     let port = if runtime.pglite.is_some() {
         0
     } else if let Some(port) = text(input, "Port") {
@@ -1523,6 +1538,8 @@ fn create(
             .ok()
             .filter(|p| *p >= 1150)
             .ok_or_else(|| invalid("Port must be 1150 to 65535"))?
+    } else if loopback {
+        5432
     } else {
         TcpListener::bind((runtime.bind, 0))
             .map_err(runtime_error)?
@@ -1531,6 +1548,11 @@ fn create(
             .port()
     };
     let mut document = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),"DBInstanceStatus":"creating","DBInstanceClass":class,"Engine":"postgres","EngineVersion":version,"MasterUsername":username,"DBName":database,"AllocatedStorage":storage,"StorageType":storage_type,"StorageEncrypted":false,"BackupRetentionPeriod":0,"MultiAZ":false,"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"DBParameterGroups":[{"DBParameterGroupName":group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":[],"DBSecurityGroups":[],"OptionGroupMemberships":[],"PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"LicenseModel":"postgresql-license","NetworkType":"IPV4","MaxAllocatedStorage":0,"InstanceCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    if loopback {
+        document["Endpoint"]["Address"] = json!(loopback_address(port)?);
+        document["Local"]["NativePort"] = json!(TcpListener::bind((runtime.bind, 0))
+            .map_err(runtime_error)?.local_addr().map_err(runtime_error)?.port());
+    }
     let encrypted = snapshot.is_some_and(|source| source["Encrypted"] == true);
     if encrypted && text(input,"StorageEncrypted") == Some("false") { return Err(invalid("An encrypted snapshot cannot be restored without encryption")); }
     document["StorageEncrypted"] = json!(clusters::boolean(input,"StorageEncrypted",encrypted)?);
@@ -1924,8 +1946,16 @@ fn save_database(store: &Store, ctx: &Context, document: &Value) -> Result<(), E
         required(document, if cluster { "DBClusterIdentifier" } else { "DBInstanceIdentifier" })?, document)
 }
 
+fn loopback_address(port: u16) -> Result<String, Error> {
+    (0..256).find_map(|_| {
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        let ip = std::net::Ipv4Addr::new(127, bytes[0].max(1), bytes[1], bytes[2].max(1));
+        TcpListener::bind((ip, port)).is_ok().then(|| ip.to_string())
+    }).ok_or_else(|| runtime_error("Could not allocate an IPv4 loopback endpoint for RDS"))
+}
+
 fn native_port(document: &Value) -> Result<u64, Error> {
-    document["Port"].as_u64().or_else(|| document["Endpoint"]["Port"].as_u64())
+    document["Local"]["NativePort"].as_u64().or_else(|| document["Port"].as_u64()).or_else(|| document["Endpoint"]["Port"].as_u64())
         .filter(|port| *port > 0 && *port <= 65535).ok_or_else(|| runtime_error("Invalid native database port"))
 }
 fn quote(value: &str) -> String {

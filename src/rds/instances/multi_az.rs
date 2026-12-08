@@ -132,6 +132,7 @@ pub(super) async fn finish(
     document: &mut Value,
 ) -> Result<(), Error> {
     promote(runtime, store, ctx, live, document).await?;
+    runtime.start(live, document).await?;
     document["AvailabilityZone"] = document["Local"]["Failover"]["StandbyZone"].clone();
     document["SecondaryAvailabilityZone"] = document["Local"]["Failover"]["PrimaryZone"].clone();
     document["Local"]
@@ -250,6 +251,7 @@ pub(super) async fn apply(
             .unwrap()
             .remove("SecondaryAvailabilityZone");
     }
+    runtime.start(live, document).await?;
     document["DBInstanceStatus"] = json!("available");
     save_database(store, ctx, document)
 }

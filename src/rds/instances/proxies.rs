@@ -121,7 +121,7 @@ fn targets(db: &Connection, ctx: &Context, doc: &Value) -> Result<Vec<Value>, Er
         } else {
             target["Endpoint"]["Address"].clone()
         };
-        result["Port"] = json!(native_port(&target)?);
+        result["Port"] = if cluster { target["Port"].clone() } else { target["Endpoint"]["Port"].clone() };
     }
     if !available {
         result["TargetHealth"]["Description"] =

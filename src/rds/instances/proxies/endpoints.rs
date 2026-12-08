@@ -2,15 +2,7 @@
 use super::*;
 
 pub(super) fn address() -> Result<String, Error> {
-    (0..256)
-        .find_map(|_| {
-            let bytes = uuid::Uuid::new_v4().into_bytes();
-            let ip = std::net::Ipv4Addr::new(127, bytes[0].max(1), bytes[1], bytes[2].max(1));
-            TcpListener::bind((ip, 5432))
-                .is_ok()
-                .then(|| ip.to_string())
-        })
-        .ok_or_else(|| runtime_error("Could not allocate an IPv4 loopback endpoint for RDS Proxy"))
+    loopback_address(5432)
 }
 
 pub(super) async fn network(

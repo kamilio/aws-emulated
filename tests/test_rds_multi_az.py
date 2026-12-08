@@ -41,7 +41,8 @@ def pid(path):
 
 def standby(state):
     doc = document(state)
-    return {'Endpoint':{'Address':doc['Endpoint']['Address'],'Port':doc['Local']['Reader']['Port']}}
+    # The standby is an internal process, separate from the public instance endpoint.
+    return {'Endpoint':{'Address':'127.0.0.1','Port':doc['Local']['Reader']['Port']}}
 
 
 def available(api, zone=None):

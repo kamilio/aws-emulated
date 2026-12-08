@@ -142,6 +142,7 @@ def test_native_resource_tls_pubsub_listener_updates_and_owner_restart(emulator,
     db=rds.create_db_instance(DBInstanceIdentifier='app',DBInstanceClass='db.t3.micro',Engine='postgres',EngineVersion='17',
         MasterUsername='developer',MasterUserPassword='local-password',DBName='application',AllocatedStorage=20,
         BackupRetentionPeriod=0,DBSubnetGroupName='app',VpcSecurityGroupIds=[group])['DBInstance']['Endpoint']
+    assert db['Port']==5432
     aurora=rds.create_db_cluster(DBClusterIdentifier='aurora',Engine='aurora-postgresql',EngineVersion='17',
         MasterUsername='developer',MasterUserPassword='local-password',DatabaseName='application',
         BackupRetentionPeriod=0,DBSubnetGroupName='app',VpcSecurityGroupIds=[group])['DBCluster']
