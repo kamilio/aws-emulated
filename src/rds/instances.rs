@@ -24,6 +24,7 @@ mod role;
 mod logging;
 mod clusters;
 mod members;
+mod readers;
 mod pglite;
 mod snapshots;
 mod backups;
@@ -96,7 +97,12 @@ impl Databases {
         let id = required(&document["Local"], "Id")?;
         uuid::Uuid::parse_str(id)
             .map_err(|_| Error::internal("Invalid database directory identifier"))?;
-        Ok(self.root.join(id))
+        if let Some(source) = text(&document["Local"], "StandbySource") {
+            uuid::Uuid::parse_str(source).map_err(runtime_error)?;
+            Ok(self.root.join(source).join("reader"))
+        } else {
+            Ok(self.root.join(id))
+        }
     }
     fn command(&self, name: &str) -> Command {
         let mut command = Command::new(self.bin.join(name));
@@ -421,7 +427,9 @@ impl Databases {
         }
         let directory = self.directory(document)?;
         let data = directory.join("pgdata");
-        snapshots::seed(self, document).await?;
+        if document["Local"].get("StandbySource").is_none() {
+            snapshots::seed(self, document).await?;
+        }
         if !data.join("PG_VERSION").exists() {
             let initializing = document["DBInstanceStatus"] == "creating"
                 || (document.get("DBClusterIdentifier").is_some()
@@ -454,7 +462,9 @@ impl Databases {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        crate::tls::ensure_certificate(&self.root, &directory, &self.host).await?;
+        let mut hosts = vec![self.host.as_str()];
+        if let Some(reader) = document["ReaderEndpoint"].as_str() { hosts.push(reader); }
+        crate::tls::ensure_certificate_for_hosts(&self.root, &directory, &hosts).await?;
         self.configure(document)?;
         let log = OpenOptions::new()
             .create(true)
@@ -547,6 +557,9 @@ impl Databases {
                 quote(required(value, "ParameterValue")?)
             ));
         }
+        if document["Engine"] == "aurora-postgresql" || document["Local"].get("StandbySource").is_some() {
+            config.push_str("wal_level = replica\nmax_wal_senders = 10\nmax_replication_slots = 10\nmax_slot_wal_keep_size = '256MB'\nhot_standby = on\n");
+        }
         replace_configuration(&data.join("postgresql.conf"), config.as_bytes())?;
         let transport = if settings["rds.force_ssl"]["ParameterValue"] == "0" {
             "host"
@@ -591,7 +604,10 @@ impl Databases {
                     continue;
                 }
                 match self.reload(&instance).await {
-                    Ok(()) => parameters::applied(&mut instance),
+                    Ok(()) => {
+                        if kind == "cluster" { readers::reload(self, &instance).await?; }
+                        parameters::applied(&mut instance);
+                    },
                     Err(error) => {
                         parameters::set_status(&mut instance, "failed-to-apply");
                         if failure.is_none() { failure = Some(error); }
@@ -1816,6 +1832,7 @@ fn describe_instances(
             let id = required(&document["Local"], "Id")?;
             let running = if document.get("DBClusterIdentifier").is_some() {
                 members::running(runtime, document)?
+                    && readers::running(live, &members::parent(&db, ctx, document)?, document)?
                     && match live.get_mut(required(&document["Local"],"ClusterId")?) { Some(child) => child.try_wait().map_err(runtime_error)?.is_none(), None => false }
             } else if let Some(child) = live.get_mut(id) {
                 child.try_wait().map_err(runtime_error)?.is_none()

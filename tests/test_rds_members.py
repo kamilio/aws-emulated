@@ -29,6 +29,7 @@ def test_member_sql_lifecycle_and_cluster_ownership(services, postgres):
     process, endpoint, state = services('rds', '--postgres-bin', str(postgres)); api = client(endpoint)
     cluster = create_cluster(api)
     writer = create(api, Tags=[{'Key': 'role', 'Value': 'writer'}])
+    sql(postgres, writer, state, 'CREATE TABLE saved(value integer); INSERT INTO saved VALUES(42)')
     reader = create(api, 'reader', PromotionTier=3)
     assert writer['Endpoint']['Port'] != reader['Endpoint']['Port'] != cluster['Port']
     assert writer['DBClusterIdentifier'] == reader['DBClusterIdentifier'] == 'application'
@@ -38,7 +39,6 @@ def test_member_sql_lifecycle_and_cluster_ownership(services, postgres):
                            dict(DBInstanceIdentifier='reader', IsClusterWriter=False, PromotionTier=3, DBClusterParameterGroupStatus='in-sync')]
     assert len(list(state.with_suffix('.rds').glob('*/pgdata'))) == 1
     assert sql(postgres, writer, state, 'SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()') == 't'
-    sql(postgres, writer, state, 'CREATE TABLE saved(value integer); INSERT INTO saved VALUES(42)')
     assert sql(postgres, reader, state, 'SELECT value FROM saved') == '42'
     pid = next(state.with_suffix('.rds').glob('*/pgdata/postmaster.pid'))
     backend = pid.read_text().splitlines()[0]
@@ -196,7 +196,7 @@ def test_member_deletion_closes_connections_and_recovers_failed_membership_check
     env = dict(os.environ, PGPASSWORD="local'pass\\word1", PGSSLMODE='verify-full', PGSSLROOTCERT=str(state.with_suffix('.rds')/'ca.crt'), PGAPPNAME='owned-member-connection')
     connection = subprocess.Popen([str(postgres/'psql'), '--no-psqlrc', '--host='+reader['Endpoint']['Address'], '--port='+str(reader['Endpoint']['Port']), '--username=developer', '--dbname=app', '--command=SELECT pg_sleep(60)'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
     try:
-        until(lambda: sql(postgres, writer, state, "SELECT count(*) FROM pg_stat_activity WHERE application_name='owned-member-connection'") == '1')
+        until(lambda: sql(postgres, reader, state, "SELECT count(*) FROM pg_stat_activity WHERE application_name='owned-member-connection'") == '1')
         with sqlite3.connect(state) as db:
             db.execute("CREATE TRIGGER fail_member_delete BEFORE UPDATE ON rds_resources WHEN NEW.kind='cluster' BEGIN SELECT RAISE(FAIL,'member removal'); END")
         error('InternalError', api.delete_db_instance, DBInstanceIdentifier='reader', SkipFinalSnapshot=True)

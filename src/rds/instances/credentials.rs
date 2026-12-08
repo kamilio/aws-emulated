@@ -55,6 +55,7 @@ impl Databases {
             ),
         )
         .await?;
+        readers::catch_up(self, document).await?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         if document["Local"]["DisableManagedSecret"] == true {

@@ -185,7 +185,7 @@ fn create(
     let settings = parameters::settings(&group)?;
     let mut doc = json!({"DBClusterIdentifier":name,"DBClusterArn":arn(ctx,"cluster",&name),"DbClusterResourceId":format!("cluster-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),
         "Status":"creating","Engine":"aurora-postgresql","EngineVersion":version,"EngineMode":"provisioned","MasterUsername":username,"DatabaseName":database,
-        "Endpoint":runtime.host,"ReaderEndpoint":runtime.host,"Port":port,"HostedZoneId":"LOCAL","DBClusterMembers":[],"VpcSecurityGroups":[],"AvailabilityZones":[],
+        "Endpoint":runtime.host,"ReaderEndpoint":readers::endpoint_address(runtime).map(|ip|ip.to_string()).unwrap_or_else(||runtime.host.clone()),"Port":port,"HostedZoneId":"LOCAL","DBClusterMembers":[],"VpcSecurityGroups":[],"AvailabilityZones":[],
         "DBClusterParameterGroup":group_name,"BackupRetentionPeriod":crate::rds::backups::retention(input,1)?,"AllocatedStorage":1,"StorageEncrypted":false,"IAMDatabaseAuthenticationEnabled":false,"MultiAZ":false,
         "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
         "AssociatedRoles":[],"EnabledCloudwatchLogsExports":[],"PendingModifiedValues":{},"NetworkType":"IPV4","ClusterCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
@@ -297,6 +297,7 @@ async fn password(
                 &sql,
             )
             .await?;
+        readers::catch_up(runtime, doc).await?;
         doc["Local"]
             .as_object_mut()
             .unwrap()
@@ -327,6 +328,7 @@ pub(super) async fn finish(
         status.as_str(),
         "stopped" | "stopping" | "rebooting" | "deleting"
     ) {
+        readers::stop_endpoint(runtime, doc).await?;
         members::stop_cluster(
             runtime,
             store,
@@ -339,6 +341,9 @@ pub(super) async fn finish(
             },
         )
         .await?;
+    }
+    if matches!(status.as_str(), "deleting" | "stopping" | "rebooting") {
+        readers::stop(live, doc).await;
     }
     if matches!(status.as_str(), "deleting" | "stopping" | "rebooting")
         && let Some(mut child) = live.remove(&id)
@@ -361,6 +366,9 @@ pub(super) async fn finish(
     }
     if status == "stopped" {
         return Ok(());
+    }
+    if let Some(address) = readers::endpoint_address(runtime) {
+        doc["ReaderEndpoint"] = json!(address.to_string());
     }
     if let Err(error) = runtime.start(live, doc).await {
         doc["Status"] = json!("failed");
@@ -390,7 +398,11 @@ pub(super) async fn finish(
     doc["Status"] = json!(if status == "creating" && doc["Local"].get("SecretToken").is_some() && doc["Local"].get("PendingSecretVersion").is_some() { "creating" } else { "available" });
     persist(store, ctx, doc)?;
     password(runtime, store, ctx, doc).await?;
-    if doc["Status"] == "available" { members::start_cluster(runtime, store, ctx, live, doc).await?; }
+    if doc["Status"] == "available" {
+        members::start_cluster(runtime, store, ctx, live, doc).await?;
+        let current = load(&*store.lock()?, ctx, "cluster", required(doc, "DBClusterIdentifier")?)?;
+        readers::endpoint(runtime, &current).await?;
+    }
     Ok(())
 }
 pub(super) async fn recover(
@@ -741,12 +753,24 @@ pub(super) async fn dispatch(
             let values = doc["DBClusterMembers"]
                 .as_array()
                 .ok_or_else(|| runtime_error("Invalid cluster membership"))?;
-            let reader = values.iter().filter(|member| member["IsClusterWriter"] == false)
-                .min_by_key(|member| member["PromotionTier"].as_u64().unwrap_or(1))
-                .ok_or_else(|| state_error("Cluster has no reader instance to fail over to"))?;
+            let mut candidates = values.iter().filter(|member| member["IsClusterWriter"] == false).collect::<Vec<_>>();
+            if candidates.is_empty() { return Err(state_error("Cluster has no reader instance to fail over to")); }
+            candidates.sort_by_key(|member| member["PromotionTier"].as_u64().unwrap_or(1));
             let target = match text(input, "TargetDBInstanceIdentifier").filter(|value| !value.trim().is_empty()) {
                 Some(value) => instance_name(ctx, value)?,
-                None => required(reader, "DBInstanceIdentifier")?.to_owned(),
+                None => {
+                    let mut selected = None;
+                    for candidate in candidates {
+                        let name = required(candidate, "DBInstanceIdentifier")?;
+                        let member = load(&*store.lock()?, ctx, "db", name)?;
+                        if member["DBInstanceStatus"] == "available" && members::running(runtime, &member)?
+                            && readers::running(&mut live, &doc, &member)? {
+                            selected = Some(name.to_owned());
+                            break;
+                        }
+                    }
+                    selected.ok_or_else(|| Error::new("InvalidDBInstanceState", "No reader member is available"))?
+                }
             };
             if !values.iter().any(|member| member["DBInstanceIdentifier"] == target && member["IsClusterWriter"] == false) {
                 return Err(Error::new("InvalidDBInstanceState", "Target must be a reader in this cluster"));
@@ -755,15 +779,22 @@ pub(super) async fn dispatch(
             if member["Local"]["ClusterId"] != doc["Local"]["Id"]
                 || member["DBInstanceStatus"] != "available"
                 || !members::running(runtime, &member)?
+                || !readers::running(&mut live, &doc, &member)?
             {
                 return Err(Error::new("InvalidDBInstanceState", "Target member must be available"));
             }
             for member in doc["DBClusterMembers"].as_array_mut().unwrap() {
                 member["IsClusterWriter"] = json!(member["DBInstanceIdentifier"] == target);
             }
-            // Members share PostgreSQL. Switching the writer changes which member's
-            // reboot controls that backend; their existing SQL connections stay live.
             persist(store, ctx, &doc)?;
+            for entry in doc["DBClusterMembers"].as_array().unwrap() {
+                let mut member = load(&*store.lock()?, ctx, "db", required(entry, "DBInstanceIdentifier")?)?;
+                // An unrelated failed reader must not turn successful promotion
+                // into a failed API call; its ordinary reconciliation will retry.
+                if member["DBInstanceStatus"] == "available" {
+                    members::finish(runtime, store, ctx, &mut live, &mut member).await?;
+                }
+            }
             return Ok(json!({"DBCluster":public(doc)}));
         }
         if action == "ModifyDBCluster" {

@@ -380,6 +380,11 @@ fn save(
     Ok(())
 }
 fn public(mut document: Value) -> Value {
+    if document.get("DBClusterArn").is_some() && document["ReaderEndpoint"] == document["Endpoint"]
+        && document["DBClusterMembers"].as_array().is_some_and(|members| members.iter().any(|member| member["IsClusterWriter"] == false))
+    {
+        document.as_object_mut().unwrap().remove("ReaderEndpoint");
+    }
     if document.get("DBClusterArn").is_some() && document["Status"] == "available"
         && document["BackupRetentionPeriod"].as_u64().unwrap_or(0) > 0
         && let Ok(window) = backups::window(&document)

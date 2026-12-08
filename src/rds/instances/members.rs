@@ -7,6 +7,7 @@ use tokio::{
 
 pub(super) struct Relay {
     task: JoinHandle<()>,
+    pub(super) target: u16,
 }
 impl Drop for Relay {
     fn drop(&mut self) {
@@ -19,7 +20,10 @@ fn state_error(message: &str) -> Error {
 fn parameter_group(cluster: &Value) -> Result<String, Error> {
     Ok(format!(
         "default.aurora-postgresql{}",
-        required(cluster, "EngineVersion")?.split('.').next().unwrap()
+        required(cluster, "EngineVersion")?
+            .split('.')
+            .next()
+            .unwrap()
     ))
 }
 pub(super) fn parent(db: &Connection, ctx: &Context, doc: &Value) -> Result<Value, Error> {
@@ -65,17 +69,21 @@ pub(super) fn running(runtime: &Databases, doc: &Value) -> Result<bool, Error> {
         .get(required(&doc["Local"], "Id")?)
         .is_some_and(|relay| !relay.task.is_finished()))
 }
-fn start(runtime: &Databases, doc: &Value, cluster: &Value) -> Result<(), Error> {
+pub(super) fn start(
+    runtime: &Databases,
+    doc: &Value,
+    bind: IpAddr,
+    port: u16,
+) -> Result<(), Error> {
     let mut relays = runtime.relays.lock().map_err(runtime_error)?;
     let id = required(&doc["Local"], "Id")?;
     if relays
         .get(id)
-        .is_some_and(|relay| !relay.task.is_finished())
+        .is_some_and(|relay| !relay.task.is_finished() && relay.target == port)
     {
         return Ok(());
     }
-    let listener =
-        TcpListener::bind((runtime.bind, native_port(doc)? as u16)).map_err(runtime_error)?;
+    let listener = TcpListener::bind((bind, native_port(doc)? as u16)).map_err(runtime_error)?;
     listener.set_nonblocking(true).map_err(runtime_error)?;
     let listener = tokio::net::TcpListener::from_std(listener).map_err(runtime_error)?;
     let address = if runtime.bind.is_unspecified() {
@@ -87,7 +95,7 @@ fn start(runtime: &Databases, doc: &Value, cluster: &Value) -> Result<(), Error>
     } else {
         runtime.bind
     };
-    let target = (address, native_port(cluster)? as u16);
+    let target = (address, port);
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
@@ -97,6 +105,8 @@ fn start(runtime: &Databases, doc: &Value, cluster: &Value) -> Result<(), Error>
                     let Ok((mut client, _)) = accepted else { break };
                     connections.spawn(async move {
                         if let Ok(Ok(mut upstream)) = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(target)).await {
+                            let _ = client.set_nodelay(true);
+                            let _ = upstream.set_nodelay(true);
                             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                         }
                     });
@@ -104,10 +114,10 @@ fn start(runtime: &Databases, doc: &Value, cluster: &Value) -> Result<(), Error>
             }
         }
     });
-    relays.insert(id.to_owned(), Relay { task });
+    relays.insert(id.to_owned(), Relay { task, target: port });
     Ok(())
 }
-async fn stop(runtime: &Databases, id: &str) -> Result<(), Error> {
+pub(super) async fn stop(runtime: &Databases, id: &str) -> Result<(), Error> {
     let relay = runtime.relays.lock().map_err(runtime_error)?.remove(id);
     if let Some(mut relay) = relay {
         relay.task.abort();
@@ -155,7 +165,8 @@ fn membership(db: &Connection, ctx: &Context, doc: &Value, deleting: bool) -> Re
         values.push(json!({"DBInstanceIdentifier":name,"IsClusterWriter":values.is_empty(),"PromotionTier":doc["PromotionTier"],"DBClusterParameterGroupStatus":"in-sync"}));
     }
     if !values.is_empty() && !values.iter().any(|value| value["IsClusterWriter"] == true) {
-        let preferred = values.iter_mut()
+        let preferred = values
+            .iter_mut()
             .min_by_key(|member| member["PromotionTier"].as_u64().unwrap_or(1))
             .expect("nonempty members");
         preferred["IsClusterWriter"] = json!(true);
@@ -237,7 +248,9 @@ fn create(
             "DBSubnetGroupName" if *value == cluster["DBSubnetGroup"] => {}
             "DBParameterGroupName" => {
                 if value != &parameter_group {
-                    return Err(invalid("Parameter group must match the cluster engine version"));
+                    return Err(invalid(
+                        "Parameter group must match the cluster engine version",
+                    ));
                 }
             }
             "MonitoringInterval" if value == "0" => {}
@@ -301,7 +314,7 @@ fn create(
     membership(db, ctx, &doc, false)?;
     Ok(doc)
 }
-async fn finish(
+pub(super) async fn finish(
     runtime: &Databases,
     store: &Store,
     ctx: &Context,
@@ -311,10 +324,11 @@ async fn finish(
     let id = required(&doc["Local"], "Id")?.to_owned();
     if doc["DBInstanceStatus"] == "deleting" {
         stop(runtime, &id).await?;
-        let mut db = store.lock()?;
-        let tx = db.transaction()?;
-        membership(&tx, ctx, doc, true)?;
-        tx.execute(
+        {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            membership(&tx, ctx, doc, true)?;
+            tx.execute(
             "DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db' AND name=?3",
             params![
                 ctx.account,
@@ -322,10 +336,36 @@ async fn finish(
                 required(doc, "DBInstanceIdentifier")?
             ],
         )?;
-        tx.commit()?;
+            tx.commit()?;
+        }
+        let cluster = parent(&*store.lock()?, ctx, doc)?;
+        if cluster["Status"] == "available" {
+            let remaining = list(&*store.lock()?, ctx, "db")?;
+            for mut member in remaining.into_iter().filter(|member| {
+                member["Local"]["ClusterId"] == cluster["Local"]["Id"]
+                    && readers::writer(&cluster, member)
+            }) {
+                let port = native_port(&cluster)? as u16;
+                let changed = runtime
+                    .relays
+                    .lock()
+                    .map_err(runtime_error)?
+                    .get(required(&member["Local"], "Id")?)
+                    .is_some_and(|relay| relay.target != port);
+                if changed {
+                    stop(runtime, required(&member["Local"], "Id")?).await?;
+                    if let Err(error) = start(runtime, &member, runtime.bind, port) {
+                        member["DBInstanceStatus"] = json!("failed");
+                        save_database(store, ctx, &member)?;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        readers::endpoint(runtime, &cluster).await?;
         return Ok(());
     }
-    let cluster = parent(&*store.lock()?, ctx, doc)?;
+    let mut cluster = parent(&*store.lock()?, ctx, doc)?;
     // Older versions advertised the 16 family even for a PostgreSQL 17 member.
     doc["DBParameterGroups"][0]["DBParameterGroupName"] = json!(parameter_group(&cluster)?);
     if cluster["Status"] == "stopped" || cluster["Status"] == "stopping" {
@@ -340,11 +380,26 @@ async fn finish(
         stop(runtime, &id).await?;
     }
     runtime.start(live, &cluster).await?;
-    if let Err(error) = start(runtime, doc, &cluster) {
+    let port = if readers::writer(&cluster, doc) {
+        native_port(&cluster)? as u16
+    } else {
+        readers::start(runtime, store, ctx, live, &mut cluster).await?
+    };
+    let changed = runtime
+        .relays
+        .lock()
+        .map_err(runtime_error)?
+        .get(&id)
+        .is_some_and(|relay| relay.target != port);
+    if changed {
+        stop(runtime, &id).await?;
+    }
+    if let Err(error) = start(runtime, doc, runtime.bind, port) {
         doc["DBInstanceStatus"] = json!("failed");
         save_database(store, ctx, doc)?;
         return Err(error);
     }
+    readers::endpoint(runtime, &cluster).await?;
     doc["DBInstanceStatus"] = json!("available");
     save_database(store, ctx, doc)
 }
@@ -397,7 +452,7 @@ pub(super) async fn reconcile(
 ) -> Result<(), Error> {
     let rows = {
         let db = store.lock()?;
-        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db' AND json_extract(document,'$.DBClusterIdentifier') IS NOT NULL AND (?1 OR json_extract(document,'$.DBInstanceStatus') IN ('creating','rebooting','deleting','failed'))")?;
+        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='db' AND json_extract(document,'$.DBClusterIdentifier') IS NOT NULL AND (?1 OR json_extract(document,'$.DBInstanceStatus') IN ('creating','rebooting','deleting','failed','available'))")?;
         q.query_map([recovering], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -415,7 +470,24 @@ pub(super) async fn reconcile(
             identity: None,
             access_key: String::new(),
         };
-        let mut doc = serde_json::from_str(&raw)?;
+        let mut doc: Value = serde_json::from_str(&raw)?;
+        if !recovering && doc["DBInstanceStatus"] == "available" {
+            let cluster = parent(&*store.lock()?, &ctx, &doc)?;
+            let primary_running = match live.get_mut(required(&cluster["Local"], "Id")?) {
+                Some(child) => child.try_wait().map_err(runtime_error)?.is_none(),
+                None => false,
+            };
+            // Reader failures should heal without a Describe call. Primary
+            // failures retain the existing explicit cluster recovery behavior.
+            if cluster["Status"] != "available"
+                || !primary_running
+                || running(runtime, &doc)? && readers::running(live, &cluster, &doc)?
+            {
+                continue;
+            }
+            doc["DBInstanceStatus"] = json!("failed");
+            save_database(store, &ctx, &doc)?;
+        }
         if let Err(error) = finish(runtime, store, &ctx, live, &mut doc).await {
             tracing::warn!(%error,"Aurora member recovery will retry");
         }
@@ -473,7 +545,9 @@ pub(super) async fn dispatch(
                 "PreferredMaintenanceWindow" => doc[key] = json!(required(input, key)?),
                 "DBParameterGroupName" => {
                     if value != &parameter_group {
-                        return Err(invalid("Parameter group must match the cluster engine version"));
+                        return Err(invalid(
+                            "Parameter group must match the cluster engine version",
+                        ));
                     }
                 }
                 "MonitoringInterval" if value == "0" => {}

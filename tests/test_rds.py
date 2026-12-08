@@ -71,7 +71,7 @@ def test_parameter_validation_defaults_pagination_and_isolation(emulator):
     _, endpoint, _ = emulator()
     api = client(endpoint)
     default = api.describe_db_parameter_groups()['DBParameterGroups']
-    assert [p['DBParameterGroupName'] for p in default] == ['default.postgres16', 'default.postgres19']
+    assert [p['DBParameterGroupName'] for p in default] == ['default.postgres16', 'default.postgres17', 'default.postgres19']
     engine = api.describe_engine_default_parameters(DBParameterGroupFamily='postgres16')['EngineDefaults']
     assert engine['DBParameterGroupFamily'] == 'postgres16'
     assert engine['Parameters'] == list(parameters(api, 'default.postgres16').values())
@@ -86,10 +86,10 @@ def test_parameter_validation_defaults_pagination_and_isolation(emulator):
     page = api.describe_db_parameter_groups(MaxRecords=20)
     assert len(page['DBParameterGroups']) == 20
     rest = api.describe_db_parameter_groups(Marker=page['Marker'])
-    assert len(rest['DBParameterGroups']) == 5 and 'Marker' not in rest
-    assert len({p['DBParameterGroupName'] for p in page['DBParameterGroups'] + rest['DBParameterGroups']}) == 25
+    assert len(rest['DBParameterGroups']) == 6 and 'Marker' not in rest
+    assert len({p['DBParameterGroupName'] for p in page['DBParameterGroups'] + rest['DBParameterGroups']}) == 26
     for other in [client(endpoint, region='eu-west-1'), client(endpoint, account='123456789012')]:
-        assert len(other.describe_db_parameter_groups()['DBParameterGroups']) == 2
+        assert len(other.describe_db_parameter_groups()['DBParameterGroups']) == 3
         error('DBParameterGroupNotFound', other.describe_db_parameter_groups, DBParameterGroupName='group-00')
         error('InvalidParameterValue', other.describe_db_parameter_groups, Marker=page['Marker'])
     error('InvalidParameterValue', api.describe_db_parameters, DBParameterGroupName='group-00', Marker=page['Marker'])

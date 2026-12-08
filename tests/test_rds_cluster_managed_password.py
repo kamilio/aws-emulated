@@ -235,3 +235,56 @@ def test_local_enable_disable_and_due_rotation_waits_for_start(emulator, postgre
     assert sql(postgres, cluster, state, 'SELECT value FROM saved', password='caller-managed-password') == 'preserved'
     assert 'password authentication failed' in sql(postgres, cluster, state, 'SELECT 1', password=rotated, success=False)
     api.delete_db_cluster(DBClusterIdentifier='managed', SkipFinalSnapshot=True)
+
+
+@pytest.mark.parametrize('independent', [False, True])
+def test_published_credentials_are_ready_on_aurora_readers(emulator, services, postgres, independent):
+    from test_rds_cluster_credentials import owners
+    from test_rds_members import create as member
+    from test_rds_instances import sql as member_sql
+    if independent:
+        (_, api, state), (_, secrets, _), _ = owners(services, postgres)
+    else:
+        _, endpoint, state = emulator('--postgres-bin', str(postgres))
+        api, secrets = client(endpoint), client(endpoint, 'secretsmanager')
+    cluster = create(api)
+    member(api, 'writer', cluster='managed')
+    reader = member(api, 'reader', cluster='managed')
+    secret = cluster['MasterUserSecret']['SecretArn']
+    # Pause native replay to prove AWSCURRENT is not published ahead of readers.
+    from concurrent.futures import ThreadPoolExecutor
+    import subprocess
+    reader_data = next(state.with_suffix('.rds').glob('*/reader/pgdata'))
+    port = (reader_data / 'postmaster.pid').read_text().splitlines()[3]
+    def admin(statement):
+        subprocess.run([str(postgres / 'psql'), '-XqAt', '--set=ON_ERROR_STOP=1',
+                        '--host=/proc/self/cwd', '--port='+port, '--username=rdsadmin',
+                        '--dbname=postgres', '--command='+statement], cwd=reader_data,
+                       check=True, capture_output=True, timeout=5)
+    previous = credentials(secrets, secret)
+    admin('SELECT pg_wal_replay_pause()')
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        rotation = pool.submit(rotate, api)
+        try:
+            def pending():
+                assert not rotation.done(), 'Rotation completed before reader replay'
+                return any('AWSPENDING' in stages for stages in secrets.describe_secret(SecretId=secret)['VersionIdsToStages'].values())
+            until(pending, timeout=5)
+            assert credentials(secrets, secret) == previous
+        finally:
+            admin('SELECT pg_wal_replay_resume()')
+        rotation.result(timeout=15)
+    for _ in range(3):
+        previous, old = credentials(secrets, secret)
+        rotate(api)
+        current, password = credentials(secrets, secret)
+        assert current != previous and password != old
+        assert member_sql(postgres, reader, state, 'SELECT pg_is_in_recovery()', password=password) == 't'
+        assert 'password authentication failed' in member_sql(postgres, reader, state, 'SELECT 1', password=old, success=False)
+    api.modify_db_cluster(DBClusterIdentifier='managed', ManageMasterUserPassword=False,
+                          MasterUserPassword='manually-managed-password', ApplyImmediately=True)
+    assert member_sql(postgres, reader, state, 'SELECT 42', password='manually-managed-password') == '42'
+    error('ResourceNotFoundException', secrets.get_secret_value, SecretId=secret)
+    for name in ['reader', 'writer']:
+        api.delete_db_instance(DBInstanceIdentifier=name)
+    api.delete_db_cluster(DBClusterIdentifier='managed', SkipFinalSnapshot=True)

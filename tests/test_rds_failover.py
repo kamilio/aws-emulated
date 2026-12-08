@@ -25,7 +25,7 @@ def writer(api):
 
 
 @pytest.mark.parametrize('region', ['us-east-1', 'cn-north-1', 'us-gov-west-1'])
-def test_failover_matches_floci_member_selection_and_scope(services, postgres, region):
+def test_failover_respects_member_priority_and_scope(services, postgres, region):
     _, endpoint, _ = services('rds', '--postgres-bin', str(postgres)); api = client(endpoint, region=region)
     error('DBClusterNotFoundFault', api.failover_db_cluster, DBClusterIdentifier='missing')
     cluster = create_cluster(api)
@@ -34,9 +34,9 @@ def test_failover_matches_floci_member_selection_and_scope(services, postgres, r
     error('InvalidDBClusterStateFault', api.failover_db_cluster, DBClusterIdentifier='application')
     create(api, 'first-reader', PromotionTier=15)
     last = create(api, 'last-reader', PromotionTier=0)
-    # Pinned Floci chooses the first reader; promotion tiers remain metadata.
+    # Aurora promotes the available reader with the lowest promotion tier.
     response = api.failover_db_cluster(DBClusterIdentifier='APPLICATION')['DBCluster']
-    assert response['Status'] == 'available' and writer(api) == 'first-reader'
+    assert response['Status'] == 'available' and writer(api) == 'last-reader'
     assert response['Endpoint'] == cluster['Endpoint'] and response['Port'] == cluster['Port']
     assert 'Local' not in response
     api.failover_db_cluster(DBClusterIdentifier=cluster['DBClusterArn'], TargetDBInstanceIdentifier='WRITER')
@@ -57,7 +57,7 @@ def test_failover_matches_floci_member_selection_and_scope(services, postgres, r
     for name in ['application', 'foreign']: api.delete_db_cluster(DBClusterIdentifier=name, SkipFinalSnapshot=True)
 
 
-def test_failover_preserves_sql_transactions_endpoints_and_reboot_ownership(services, postgres):
+def test_failover_aborts_member_transactions_and_preserves_endpoints_and_reboot_ownership(services, postgres):
     process, endpoint, state = services('rds', '--postgres-bin', str(postgres)); api = client(endpoint)
     cluster = create_cluster(api)
     original = create(api); promoted = create(api, 'reader')
@@ -72,7 +72,9 @@ def test_failover_preserves_sql_transactions_endpoints_and_reboot_ownership(serv
     backend = pid.read_text().splitlines()[0]
     api.failover_db_cluster(DBClusterIdentifier='application', TargetDBInstanceIdentifier='reader')
     assert pid.read_text().splitlines()[0] == backend
-    data.commit_transaction(resourceArn=original['DBInstanceArn'], secretArn=secret, transactionId=transaction)
+    error('TransactionNotFoundException', data.commit_transaction, resourceArn=original['DBInstanceArn'], secretArn=secret, transactionId=transaction)
+    assert sql(postgres, promoted, state, 'SELECT count(*) FROM saved') == '0'
+    sql(postgres, promoted, state, 'INSERT INTO saved VALUES(42)')
     assert data.execute_statement(**dict(request, resourceArn=cluster['DBClusterArn']), sql='SELECT value FROM saved')['records'] == [[{'longValue': 42}]]
     assert sql(postgres, promoted, state, 'SELECT value FROM saved') == '42'
     api.reboot_db_instance(DBInstanceIdentifier='writer')
@@ -163,5 +165,27 @@ def test_default_failover_and_writer_deletion_respect_promotion_tiers(services, 
     assert writer(api) == 'fallback'
     assert sql(postgres, original, state, 'SELECT value FROM saved') == '42'
     for name in ['writer', 'earlier-low-priority', 'fallback']:
+        api.delete_db_instance(DBInstanceIdentifier=name)
+    api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
+
+
+def test_default_failover_skips_unavailable_higher_priority_reader(services, postgres):
+    _, endpoint, state = services('rds', '--postgres-bin', str(postgres))
+    api = client(endpoint)
+    create_cluster(api)
+    create(api, 'writer', PromotionTier=15)
+    preferred = create(api, 'preferred', PromotionTier=0)
+    fallback = create(api, 'fallback', PromotionTier=2)
+    api.stop_db_cluster(DBClusterIdentifier='application')
+    with socket.socket() as blocker:
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        blocker.bind(('127.0.0.1', preferred['Endpoint']['Port'])); blocker.listen()
+        error('InternalError', api.start_db_cluster, DBClusterIdentifier='application')
+        assert api.describe_db_instances(DBInstanceIdentifier='preferred')['DBInstances'][0]['DBInstanceStatus'] == 'failed'
+        api.failover_db_cluster(DBClusterIdentifier='application')
+        assert writer(api) == 'fallback'
+        assert sql(postgres, fallback, state, 'SELECT pg_is_in_recovery()') == 'f'
+    until(lambda: api.describe_db_instances(DBInstanceIdentifier='preferred')['DBInstances'][0]['DBInstanceStatus'] == 'available')
+    for name in ['writer', 'preferred', 'fallback']:
         api.delete_db_instance(DBInstanceIdentifier=name)
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)

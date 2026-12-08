@@ -88,6 +88,7 @@ impl Databases {
                 &sql,
             )
             .await?;
+            readers::catch_up(self, document).await?;
             call(
                 ctx,
                 "ReleaseRdsSecret",
@@ -131,6 +132,7 @@ impl Databases {
             ),
         )
         .await?;
+        readers::catch_up(self, document).await?;
         let result = call(ctx, "FinishRdsRotation", &request, discovery).await?;
         let next = result["NextRotationDate"]
             .as_f64()
