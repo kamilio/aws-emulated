@@ -640,11 +640,13 @@ pub(super) async fn dispatch(
                 json!({"ReplicationGroup":public(load(&*store.lock()?,ctx,"replicationgroup",required(&group,"ReplicationGroupId")?)?)}),
             )
         }
-        "IncreaseReplicaCount" | "DecreaseReplicaCount" => {
+        "IncreaseReplicaCount" | "DecreaseReplicaCount" | "ModifyReplicationGroupShardConfiguration" => {
             let group = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
-                let group = super::scaling::change(&tx, ctx, action, input)?;
+                let group = if action == "ModifyReplicationGroupShardConfiguration" {
+                    super::resharding::change(&tx,ctx,input)?
+                } else { super::scaling::change(&tx, ctx, action, input)? };
                 tx.commit()?;
                 group
             };

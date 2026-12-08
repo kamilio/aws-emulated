@@ -20,6 +20,7 @@ mod replication;
 mod role;
 mod runtime;
 mod scaling;
+mod resharding;
 mod serverless;
 mod snapshots;
 mod transport;
@@ -631,6 +632,9 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         "PreferredCacheClusterAZs" => "AvailabilityZone",
         "CacheNodeIdsToReboot" => "CacheNodeId",
         "ReplicaConfiguration" => "ConfigureShard",
+        "ReshardingConfiguration" => "ReshardingConfiguration",
+        "NodeGroupsToRemove" => "NodeGroupToRemove",
+        "NodeGroupsToRetain" => "NodeGroupToRetain",
         "SnapshotArnsToRestore" => "SnapshotArn",
         "NodeGroupConfiguration" => "NodeGroupConfiguration",
         "ReplicaAvailabilityZones" => "AvailabilityZone",
@@ -647,6 +651,8 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
             .or_else(|| {
                 if prefix == "SubnetIds" {
                     key.strip_prefix("SubnetIds.SubnetId.")
+                } else if prefix == "PreferredAvailabilityZones" {
+                    key.strip_prefix("PreferredAvailabilityZones.AvailabilityZone.")
                 } else {
                     None
                 }

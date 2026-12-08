@@ -225,7 +225,7 @@ pub(super) fn create(
     Ok((group, nodes))
 }
 
-fn slots(shard: &Value) -> Result<(usize, usize), Error> {
+pub(super) fn slots(shard: &Value) -> Result<(usize, usize), Error> {
     let (start, end) = required(shard, "Slots")?
         .split_once('-')
         .ok_or_else(|| invalid("Slots must be start-end"))?;
@@ -244,7 +244,7 @@ pub(super) fn configuration(doc: &Value) -> Result<String, Error> {
     let endpoint = &doc["CacheNodes"][0]["Endpoint"];
     let encrypted = doc["TransitEncryptionEnabled"] == true;
     Ok(format!(
-        "cluster-enabled yes\ncluster-config-file nodes.conf\ncluster-node-timeout 3000\ncluster-replica-no-failover yes\ncluster-port {}\ncluster-announce-bus-port {}\ncluster-announce-ip {}\ncluster-announce-port {}\ncluster-announce-tls-port {}\ntls-cluster {}\n",
+        "cluster-enabled yes\ncluster-config-file nodes.conf\ncluster-node-timeout 3000\ncluster-replica-no-failover yes\ncluster-allow-replica-migration no\ncluster-port {}\ncluster-announce-bus-port {}\ncluster-announce-ip {}\ncluster-announce-port {}\ncluster-announce-tls-port {}\ntls-cluster {}\n",
         doc["Local"]["ClusterBusPort"],
         doc["Local"]["ClusterBusPort"],
         required(endpoint, "Address")?,
@@ -270,7 +270,9 @@ pub(super) async fn reconcile(
 ) -> Result<(), Error> {
     let ctx = context(&group)?;
     let id = required(&group, "ReplicationGroupId")?.to_owned();
-    promote(store, caches, live, &mut group).await?;
+    if group["Local"].get("Resharding").is_none() {
+        promote(store, caches, live, &mut group).await?;
+    }
     let mut nodes = vec![];
     for name in super::replication::cluster_names(&group)? {
         let mut doc = load(&*store.lock()?, &ctx, "cluster", &name)?;
@@ -358,29 +360,31 @@ pub(super) async fn reconcile(
                     .is_some_and(|f| f.split(',').any(|v| v == "myself"))
             })
             .ok_or_else(|| runtime_error("Native cluster has no local node"))?;
-        let (start, end) = slots(&shard)?;
-        // Loading an RDB can assign only the slots containing restored keys.
-        // Fill the remaining configured ranges before advertising readiness.
-        let mut assigned = vec![false; 16384];
-        for range in mine.split_whitespace().skip(8) {
-            let (low, high) = range.split_once('-').unwrap_or((range, range));
-            let low = low.parse::<usize>().map_err(runtime_error)?;
-            let high = high.parse::<usize>().map_err(runtime_error)?;
-            if low < start || high > end || low > high {
-                return Err(runtime_error("Native shard owns slots outside its configured range"));
+        if group["Local"].get("Resharding").is_none() {
+            let (start, end) = slots(&shard)?;
+            // Loading an RDB can assign only the slots containing restored keys.
+            // Fill the remaining configured ranges before advertising readiness.
+            let mut assigned = vec![false; 16384];
+            for range in mine.split_whitespace().skip(8) {
+                let (low, high) = range.split_once('-').unwrap_or((range, range));
+                let low = low.parse::<usize>().map_err(runtime_error)?;
+                let high = high.parse::<usize>().map_err(runtime_error)?;
+                if low < start || high > end || low > high {
+                    return Err(runtime_error("Native shard owns slots outside its configured range"));
+                }
+                assigned[low..=high].fill(true);
             }
-            assigned[low..=high].fill(true);
-        }
-        let mut add = vec!["CLUSTER".into(), "ADDSLOTSRANGE".into()];
-        let mut slot = start;
-        while slot <= end {
-            if assigned[slot] { slot += 1; continue; }
-            let low = slot;
-            while slot <= end && !assigned[slot] { slot += 1; }
-            add.extend([low.to_string(), (slot-1).to_string()]);
-        }
-        if add.len() > 2 {
-            command(caches, primary, &add).await?;
+            let mut add = vec!["CLUSTER".into(), "ADDSLOTSRANGE".into()];
+            let mut slot = start;
+            while slot <= end {
+                if assigned[slot] { slot += 1; continue; }
+                let low = slot;
+                while slot <= end && !assigned[slot] { slot += 1; }
+                add.extend([low.to_string(), (slot-1).to_string()]);
+            }
+            if add.len() > 2 {
+                command(caches, primary, &add).await?;
+            }
         }
         let primary_id = required(&primary["Local"], "ClusterNodeId")?;
         let mut readers = vec![];
@@ -431,7 +435,7 @@ pub(super) async fn reconcile(
         if readers.is_empty() && shard["NodeGroupMembers"].as_array().unwrap().len() == 1 {
             readers.push(writer);
         }
-        let key = if group["NodeGroups"][0]["NodeGroupId"] == shard_id {
+        let key = if shard["PrimaryEndpoint"] == group["ConfigurationEndpoint"] {
             required(&group, "ARN")?.to_owned()
         } else {
             format!("{}:{shard_id}", required(&group, "ARN")?)
@@ -450,9 +454,32 @@ pub(super) async fn reconcile(
                 .map_err(runtime_error)?;
         ready &= status.lines().any(|line| line == "cluster_state:ok");
     }
+    // The configuration address survives removal of its original first shard.
+    if group["NodeGroups"][0]["PrimaryEndpoint"] != group["ConfigurationEndpoint"] {
+        let first = &group["NodeGroups"][0];
+        let primary = required(&group["Local"]["Shards"][required(first,"NodeGroupId")?],"Primary")?;
+        let node = nodes.iter().find(|node|node["CacheClusterId"]==primary).ok_or_else(||runtime_error("Missing configuration target"))?;
+        let writer = super::endpoints::address(&node["CacheNodes"][0]["Endpoint"])?;
+        let key = required(&group,"ARN")?.to_owned();
+        let mut endpoints = caches.endpoints.lock().await;
+        if !endpoints.contains_key(&key) {
+            endpoints.insert(key.clone(),super::endpoints::Endpoints::bind(&json!({"NodeGroups":[{
+                "PrimaryEndpoint":group["ConfigurationEndpoint"],"ReaderEndpoint":group["Local"]["ConfigurationReaderEndpoint"]}]})).await?);
+        }
+        let mut readers = nodes.iter().filter(|node|node["Local"]["Shard"]==first["NodeGroupId"] && node["CacheClusterId"]!=primary)
+            .map(|node|super::endpoints::address(&node["CacheNodes"][0]["Endpoint"])).collect::<Result<Vec<_>,_>>()?;
+        if readers.is_empty() { readers.push(writer); }
+        endpoints.get(&key).expect("configuration endpoint").update(vec![writer],readers);
+    }
+    let prefix = format!("{}:",required(&group,"ARN")?);
+    caches.endpoints.lock().await.retain(|key,_|!key.starts_with(&prefix)
+        || group["NodeGroups"].as_array().expect("shards").iter().any(|shard|key==&format!("{prefix}{}",shard["NodeGroupId"].as_str().expect("id"))));
     super::auth::reconcile(store, caches, live, &mut group).await?;
     if ready {
         super::rbac::reconcile(store, caches, live, &mut group).await?;
+    }
+    if ready {
+        ready = super::resharding::advance(store,caches,&mut group,&nodes).await?;
     }
     group["Status"] = json!(if ready {
         "available"
@@ -465,10 +492,12 @@ pub(super) async fn reconcile(
     for shard in group["NodeGroups"].as_array_mut().unwrap() {
         shard["Status"] = status.clone();
     }
-    save(&*store.lock()?, &ctx, "replicationgroup", &id, &group)
+    let db = store.lock()?;
+    group["Tags"] = load(&db,&ctx,"replicationgroup",&id)?["Tags"].clone();
+    save(&db, &ctx, "replicationgroup", &id, &group)
 }
 
-async fn replication_info(
+pub(super) async fn replication_info(
     caches: &Caches,
     node: &Value,
 ) -> Result<BTreeMap<String, String>, Error> {

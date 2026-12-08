@@ -202,35 +202,8 @@ fn change_shard(
                     .clone()
             });
             used.push(zone.clone());
-            let mut doc = base.clone();
-            doc["CacheClusterId"] = json!(name);
-            doc["ARN"] = json!(arn(ctx, "cluster", &name));
-            doc["CacheClusterStatus"] = json!("creating");
-            doc["CacheClusterCreateTime"] = json!(chrono::Utc::now().to_rfc3339());
-            doc["PreferredAvailabilityZone"] = json!(zone);
+            let mut doc = new_member(ctx, &base, &name, &zone)?;
             doc["Tags"] = group["Tags"].clone();
-            doc["Local"]["Id"] = json!(uuid::Uuid::new_v4().to_string());
-            doc["Local"]["Initialized"] = json!(false);
-            doc["Local"].as_object_mut().expect("local state").remove("ClusterNodeId");
-            doc["CacheNodes"][0]["CacheNodeStatus"] = json!("creating");
-            doc["CacheNodes"][0]["CacheNodeCreateTime"] = doc["CacheClusterCreateTime"].clone();
-            doc["CacheNodes"][0]["CustomerAvailabilityZone"] = json!(zone);
-            let port = doc["CacheNodes"][0]["Endpoint"]["Port"]
-                .as_u64()
-                .expect("port") as u16;
-            doc["CacheNodes"][0]["Endpoint"]["Address"] = json!(allocate_address(port)?);
-            if group["ClusterEnabled"] == true {
-                let address = super::endpoints::address(&doc["CacheNodes"][0]["Endpoint"])?;
-                let bus = std::net::TcpListener::bind((address.ip(), 0)).map_err(runtime_error)?;
-                doc["Local"]["ClusterBusPort"] = json!(bus.local_addr().map_err(runtime_error)?.port());
-            }
-            if doc["Local"].get("Transport").is_some() {
-                doc["Local"]
-                    .as_object_mut()
-                    .expect("local state")
-                    .remove("Transport");
-                super::transport::prepare(&mut doc)?;
-            }
             save(db, ctx, "cluster", &name, &doc)?;
             group["NodeGroups"][index]["NodeGroupMembers"].as_array_mut().expect("members").push(json!({
                 "CacheClusterId":name,"CacheNodeId":"0001","ReadEndpoint":doc["CacheNodes"][0]["Endpoint"],
@@ -301,4 +274,44 @@ fn change_shard(
         .map(|member| member["CacheClusterId"].clone()).collect::<Vec<_>>());
     group["NodeGroups"][index]["Status"] = json!("modifying");
     Ok(())
+}
+
+pub(super) fn new_member(
+    ctx: &Context,
+    base: &Value,
+    name: &str,
+    zone: &str,
+) -> Result<Value, Error> {
+    let mut doc = base.clone();
+    doc["CacheClusterId"] = json!(name);
+    doc["ARN"] = json!(arn(ctx, "cluster", &name));
+    doc["CacheClusterStatus"] = json!("creating");
+    doc["CacheClusterCreateTime"] = json!(chrono::Utc::now().to_rfc3339());
+    doc["PreferredAvailabilityZone"] = json!(zone);
+    doc["Local"]["Id"] = json!(uuid::Uuid::new_v4().to_string());
+    doc["Local"]["Initialized"] = json!(false);
+    doc["Local"]
+        .as_object_mut()
+        .expect("local state")
+        .remove("ClusterNodeId");
+    doc["CacheNodes"][0]["CacheNodeStatus"] = json!("creating");
+    doc["CacheNodes"][0]["CacheNodeCreateTime"] = doc["CacheClusterCreateTime"].clone();
+    doc["CacheNodes"][0]["CustomerAvailabilityZone"] = json!(zone);
+    let port = doc["CacheNodes"][0]["Endpoint"]["Port"]
+        .as_u64()
+        .expect("port") as u16;
+    doc["CacheNodes"][0]["Endpoint"]["Address"] = json!(allocate_address(port)?);
+    if doc["Local"].get("Shard").is_some() {
+        let address = super::endpoints::address(&doc["CacheNodes"][0]["Endpoint"])?;
+        let bus = std::net::TcpListener::bind((address.ip(), 0)).map_err(runtime_error)?;
+        doc["Local"]["ClusterBusPort"] = json!(bus.local_addr().map_err(runtime_error)?.port());
+    }
+    if doc["Local"].get("Transport").is_some() {
+        doc["Local"]
+            .as_object_mut()
+            .expect("local state")
+            .remove("Transport");
+        super::transport::prepare(&mut doc)?;
+    }
+    Ok(doc)
 }

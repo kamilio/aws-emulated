@@ -336,6 +336,9 @@ impl Caches {
                 "replicationgroup",
                 replication,
             )?;
+            for endpoint in [&topology["ConfigurationEndpoint"], &topology["Local"]["ConfigurationReaderEndpoint"]] {
+                if let Some(address) = text(endpoint,"Address") { hosts.push(address.to_owned()); }
+            }
             for shard in topology["NodeGroups"].as_array().expect("shards") {
                 for key in ["PrimaryEndpoint", "ReaderEndpoint"] {
                     hosts.push(required(&shard[key], "Address")?.to_owned());
@@ -735,52 +738,127 @@ pub(super) async fn acl_users(caches: &Caches, doc: &Value) -> Result<Vec<String
     .await
     .map_err(|_| runtime_error("Redis user list timed out"))?
 }
+// Reuse authenticated Unix connections for bulk topology operations.
+pub(super) struct Native(BufReader<UnixStream>);
+impl Native {
+    pub(super) async fn open(caches: &Caches, doc: &Value) -> Result<Self, Error> {
+        tokio::time::timeout(Duration::from_secs(2), connection(caches, doc))
+            .await
+            .map_err(|_| runtime_error("Redis control connection timed out"))?
+            .map(Self)
+    }
+    async fn send(&mut self, args: &[impl AsRef<[u8]>]) -> Result<String, Error> {
+        self.0
+            .get_mut()
+            .write_all(&request_bytes(args))
+            .await
+            .map_err(runtime_error)?;
+        let mut line = String::new();
+        self.0.read_line(&mut line).await.map_err(runtime_error)?;
+        Ok(line)
+    }
+    async fn bulk(&mut self, line: &str) -> Result<Vec<u8>, Error> {
+        let len = line
+            .strip_prefix('$')
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|len| *len <= 512 * 1024 * 1024)
+            .ok_or_else(|| runtime_error("Invalid Redis response length"))?;
+        let mut result = vec![0; len + 2];
+        self.0
+            .read_exact(&mut result)
+            .await
+            .map_err(runtime_error)?;
+        if &result[len..] != b"\r\n" {
+            return Err(runtime_error("Invalid Redis bulk terminator"));
+        }
+        result.truncate(len);
+        Ok(result)
+    }
+    pub(super) async fn command(&mut self, args: &[impl AsRef<[u8]>]) -> Result<Vec<u8>, Error> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let line = self.send(args).await?;
+            if let Some(value) = line.strip_prefix('+').or_else(|| line.strip_prefix(':')) {
+                return Ok(value.trim_end_matches("\r\n").as_bytes().to_vec());
+            }
+            if line.starts_with('$') {
+                return self.bulk(&line).await;
+            }
+            Err(runtime_error(format!(
+                "Redis command failed: {}",
+                line.trim()
+            )))
+        })
+        .await
+        .map_err(|_| runtime_error("Redis command timed out"))?
+    }
+    pub(super) async fn batch(&mut self, commands: &[Vec<String>]) -> Result<(), Error> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut wire = vec![];
+            for command in commands {
+                wire.extend(request(command));
+            }
+            self.0
+                .get_mut()
+                .write_all(&wire)
+                .await
+                .map_err(runtime_error)?;
+            for _ in commands {
+                let mut line = String::new();
+                self.0.read_line(&mut line).await.map_err(runtime_error)?;
+                if !line.starts_with('+') && !line.starts_with(':') {
+                    return Err(runtime_error(format!(
+                        "Redis topology command failed: {}",
+                        line.trim()
+                    )));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| runtime_error("Redis topology batch timed out"))?
+    }
+    pub(super) async fn keys(&mut self, slot: usize) -> Result<Vec<Vec<u8>>, Error> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let line = self
+                .send(&["CLUSTER", "GETKEYSINSLOT", &slot.to_string(), "128"])
+                .await?;
+            let count = line
+                .strip_prefix('*')
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|count| *count <= 128)
+                .ok_or_else(|| runtime_error("Invalid Redis slot key list"))?;
+            let mut keys = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut line = String::new();
+                self.0.read_line(&mut line).await.map_err(runtime_error)?;
+                keys.push(self.bulk(&line).await?);
+            }
+            Ok(keys)
+        })
+        .await
+        .map_err(|_| runtime_error("Redis slot key lookup timed out"))?
+    }
+}
 pub(super) async fn command(
     caches: &Caches,
     doc: &Value,
     args: &[String],
 ) -> Result<Vec<u8>, Error> {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let mut reader = connection(caches, doc).await?;
-        reader
-            .get_mut()
-            .write_all(&request(args))
-            .await
-            .map_err(runtime_error)?;
-        let mut line = String::new();
-        reader.read_line(&mut line).await.map_err(runtime_error)?;
-        if let Some(value) = line.strip_prefix('+').or_else(|| line.strip_prefix(':')) {
-            return Ok(value.trim_end_matches("\r\n").as_bytes().to_vec());
-        }
-        if let Some(value) = line.strip_prefix('$') {
-            let len = value
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .filter(|v| *v < 65536)
-                .ok_or_else(|| runtime_error("Invalid Redis response length"))?;
-            let mut result = vec![0; len + 2];
-            reader
-                .read_exact(&mut result)
-                .await
-                .map_err(runtime_error)?;
-            result.truncate(len);
-            return Ok(result);
-        }
-        Err(runtime_error(format!(
-            "Redis command failed: {}",
-            line.trim()
-        )))
-    })
-    .await
-    .map_err(|_| runtime_error("Redis command timed out"))?
+    Native::open(caches, doc).await?.command(args).await
 }
 
 fn request(args: &[String]) -> Vec<u8> {
+    request_bytes(args)
+}
+fn request_bytes(args: &[impl AsRef<[u8]>]) -> Vec<u8> {
     let mut data = format!("*{}\r\n", args.len()).into_bytes();
     for arg in args {
+        let arg = arg.as_ref();
         data.extend(format!("${}\r\n", arg.len()).bytes());
-        data.extend(arg.as_bytes());
+        data.extend(arg);
         data.extend(b"\r\n");
     }
     data
@@ -1013,6 +1091,7 @@ async fn dispatch_checked(
             | "TestFailover"
             | "IncreaseReplicaCount"
             | "DecreaseReplicaCount"
+            | "ModifyReplicationGroupShardConfiguration"
     ) {
         return super::replication::dispatch(
             store,
