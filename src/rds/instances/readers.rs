@@ -16,7 +16,7 @@ fn document(cluster: &Value) -> Value {
     json!({"Port":cluster["Local"]["Reader"]["Port"], "ReaderEndpoint":cluster["ReaderEndpoint"],
         "Local":{"Id":cluster["Local"]["Reader"]["Id"],
             "StandbySource":cluster["Local"]["Id"],
-            "Parameters":cluster["Local"]["Parameters"]}})
+            "Parameters":cluster["Local"]["Parameters"],"ProxyHosts":cluster["Local"]["ProxyHosts"]}})
 }
 
 pub(super) async fn start(
@@ -212,7 +212,12 @@ pub(super) async fn reload(runtime: &Databases, cluster: &Value) -> Result<(), E
                     .any(|member| member["IsClusterWriter"] == false)
             })
     {
-        runtime.reload(&document(cluster)).await?;
+        let reader = document(cluster);
+        let mut hosts = vec![runtime.host.as_str()];
+        if let Some(address) = cluster["ReaderEndpoint"].as_str() { hosts.push(address); }
+        hosts.extend(cluster["Local"]["ProxyHosts"].as_array().into_iter().flatten().filter_map(Value::as_str));
+        crate::tls::ensure_certificate_for_hosts(&runtime.root, &runtime.directory(&reader)?, &hosts).await?;
+        runtime.reload(&reader).await?;
     }
     Ok(())
 }

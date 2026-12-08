@@ -1,6 +1,7 @@
 //! Password-authenticated PostgreSQL passthrough behind the RDS Proxy API.
 //! Native PostgreSQL owns authentication and SQL sessions; there is no pool here.
 use super::*;
+mod endpoints;
 
 fn missing() -> Error {
     let mut error = Error::new("DBProxyNotFoundFault", "DB proxy does not exist");
@@ -169,8 +170,10 @@ async fn reconcile_one(
     ctx: &Context,
     doc: &mut Value,
 ) -> Result<(), Error> {
+    let endpoints = endpoints::refresh(&*store.lock()?, ctx, doc)?;
     let selected = target(&*store.lock()?, ctx, doc)?;
     let mut port = 0;
+    let mut reader_port = 0;
     let mut id = "none".to_owned();
     if let Some(mut selected) = selected {
         id = required(&selected["Local"], "Id")?.to_owned();
@@ -181,27 +184,24 @@ async fn reconcile_one(
         }] == "available"
         {
             if doc["Local"]["CertificateReady"] != true {
-                let host = doc["Endpoint"].clone();
                 if !selected["Local"]["ProxyHosts"].is_array() {
                     selected["Local"]["ProxyHosts"] = json!([]);
                 }
-                if !selected["Local"]["ProxyHosts"]
-                    .as_array()
-                    .expect("hosts")
-                    .contains(&host)
-                {
-                    selected["Local"]["ProxyHosts"]
+                for endpoint in &endpoints {
+                    let hosts = selected["Local"]["ProxyHosts"]
                         .as_array_mut()
-                        .expect("hosts")
-                        .push(host);
-                    save(
-                        &*store.lock()?,
-                        ctx,
-                        required(&doc["Local"]["Target"], "Kind")?,
-                        required(&doc["Local"]["Target"], "Name")?,
-                        &selected,
-                    )?;
+                        .expect("hosts");
+                    if !hosts.contains(&endpoint["Endpoint"]) {
+                        hosts.push(endpoint["Endpoint"].clone());
+                    }
                 }
+                save(
+                    &*store.lock()?,
+                    ctx,
+                    required(&doc["Local"]["Target"], "Kind")?,
+                    required(&doc["Local"]["Target"], "Name")?,
+                    &selected,
+                )?;
                 let mut hosts = vec![runtime.host.as_str()];
                 if let Some(reader) = selected["ReaderEndpoint"].as_str() {
                     hosts.push(reader);
@@ -220,9 +220,26 @@ async fn reconcile_one(
                 )
                 .await?;
                 runtime.reload(&selected).await?;
+                if selected.get("DBClusterArn").is_some() {
+                    readers::reload(runtime, &selected).await?;
+                }
                 doc["Local"]["CertificateReady"] = json!(true);
             }
             port = native_port(&selected)? as u16;
+            if let Some(members) = selected["DBClusterMembers"].as_array() {
+                let db = store.lock()?;
+                for member in members
+                    .iter()
+                    .filter(|member| member["IsClusterWriter"] == false)
+                {
+                    let member = load(&db, ctx, "db", required(member, "DBInstanceIdentifier")?)?;
+                    if member["DBInstanceStatus"] == "available" {
+                        reader_port =
+                            selected["Local"]["Reader"]["Port"].as_u64().unwrap_or(0) as u16;
+                        break;
+                    }
+                }
+            }
             let vpc = if selected.get("DBClusterArn").is_some() {
                 &selected["Local"]["SubnetGroup"]["VpcId"]
             } else {
@@ -233,27 +250,61 @@ async fn reconcile_one(
             }
         }
     }
-    let key = format!("proxy:{}:{id}", required(&doc["Local"], "Id")?);
-    let restart = runtime
+    let prefix = format!("proxy:{}:", required(&doc["Local"], "Id")?);
+    let wanted = endpoints
+        .iter()
+        .map(|endpoint| {
+            Ok(format!(
+                "{prefix}{}:{id}",
+                required(&endpoint["Local"], "Id")?
+            ))
+        })
+        .collect::<Result<BTreeSet<_>, Error>>()?;
+    let stale = runtime
         .relays
         .lock()
         .map_err(runtime_error)?
-        .get(&key)
-        .is_none_or(|relay| relay.target != port);
-    if restart {
-        stop(runtime, doc).await?;
+        .keys()
+        .filter(|key| key.starts_with(&prefix) && !wanted.contains(*key))
+        .cloned()
+        .collect::<Vec<_>>();
+    for key in stale {
+        members::stop(runtime, &key).await?;
     }
-    let address = required(doc, "Endpoint")?
-        .parse::<IpAddr>()
-        .map_err(runtime_error)?;
-    members::start(
-        runtime,
-        &json!({"Local":{"Id":key},"Port":5432,"RequireTLS":doc["RequireTLS"]}),
-        address,
-        port,
-    )?;
+    for endpoint in endpoints {
+        let key = format!(
+            "proxy:{}:{}:{id}",
+            required(&doc["Local"], "Id")?,
+            required(&endpoint["Local"], "Id")?
+        );
+        let target = if endpoint["TargetRole"] == "READ_ONLY" {
+            reader_port
+        } else {
+            port
+        };
+        let restart = runtime
+            .relays
+            .lock()
+            .map_err(runtime_error)?
+            .get(&key)
+            .is_some_and(|relay| relay.target != target);
+        if restart {
+            members::stop(runtime, &key).await?;
+        }
+        let address = required(&endpoint, "Endpoint")?
+            .parse::<IpAddr>()
+            .map_err(runtime_error)?;
+        members::start(
+            runtime,
+            &json!({"Local":{"Id":key},"Port":5432,"RequireTLS":doc["RequireTLS"]}),
+            address,
+            target,
+        )?;
+    }
     doc["Status"] = json!("available");
-    save_proxy(&*store.lock()?, ctx, doc)
+    let db = store.lock()?;
+    doc["Tags"] = load(&db, ctx, "db-proxy", required(&doc["Local"], "Id")?)?["Tags"].clone();
+    save_proxy(&db, ctx, doc)
 }
 pub(super) async fn reconcile(store: &Store, runtime: &Databases) -> Result<(), Error> {
     let rows = {
@@ -296,20 +347,24 @@ pub(super) async fn dispatch(
 ) -> Result<Value, Error> {
     no_filters(input)?;
     let _live = runtime.children.lock().await;
-    if action == "DescribeDBProxies" || action == "DescribeDBProxyEndpoints" {
+    if action.ends_with("DBProxyEndpoint") || action == "DescribeDBProxyEndpoints" {
+        return endpoints::dispatch(
+            store,
+            runtime,
+            ctx,
+            action,
+            input,
+            #[cfg(feature = "discovery")]
+            services,
+        )
+        .await;
+    }
+    if action == "DescribeDBProxies" {
         let docs = if let Some(name) = text(input, "DBProxyName") {
             vec![proxy(&*store.lock()?, ctx, name)?]
         } else {
             list(&*store.lock()?, ctx, "db-proxy")?
         };
-        if action == "DescribeDBProxyEndpoints" {
-            let endpoints = docs.into_iter().filter(|doc| text(input,"DBProxyEndpointName").is_none_or(|name| doc["DBProxyName"] == name))
-                .map(|doc| json!({"DBProxyEndpointName":doc["DBProxyName"],"DBProxyEndpointArn":doc["Local"]["EndpointArn"],
-                    "DBProxyName":doc["DBProxyName"],"Status":doc["Status"],"VpcId":doc["VpcId"],"VpcSubnetIds":doc["VpcSubnetIds"],
-                    "VpcSecurityGroupIds":doc["VpcSecurityGroupIds"],"Endpoint":doc["Endpoint"],"CreatedDate":doc["CreatedDate"],
-                    "TargetRole":"READ_WRITE","IsDefault":true})).collect();
-            return page(ctx, action, input, "DBProxyEndpoints", endpoints);
-        }
         return page(
             ctx,
             action,
@@ -339,10 +394,13 @@ pub(super) async fn dispatch(
         if list(&*store.lock()?, ctx, "db-proxy")?
             .iter()
             .any(|doc| doc["DBProxyName"] == name)
+            || list(&*store.lock()?, ctx, "db-proxy-endpoint")?
+                .iter()
+                .any(|doc| doc["DBProxyEndpointName"] == name)
         {
             return Err(Error::new(
                 "DBProxyAlreadyExistsFault",
-                "DB proxy already exists",
+                "DB proxy or its default endpoint name already exists",
             ));
         }
         for field in ["EndpointNetworkType", "TargetConnectionNetworkType"] {
@@ -351,64 +409,20 @@ pub(super) async fn dispatch(
             }
         }
         let subnets = strings(input, "VpcSubnetIds")?;
-        if subnets.len() < 2 || subnets.iter().collect::<BTreeSet<_>>().len() != subnets.len() {
-            return Err(invalid(
-                "VpcSubnetIds must contain at least two distinct subnets",
-            ));
-        }
         let groups = strings(input, "VpcSecurityGroupIds")?;
-        #[cfg(feature = "discovery")]
-        let prepared =
-            network::prepare_proxy(store, ctx, None, &subnets, &groups, services).await?;
-        #[cfg(not(feature = "discovery"))]
-        let prepared: Option<network::Prepared> = None;
-        let vpc = {
-            let db = store.lock()?;
-            let available: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='ec2_resources')",
-                [],
-                |row| row.get(0),
-            )?;
-            let mut vpc = None;
-            if available || prepared.is_some() {
-                let mut zones = BTreeSet::new();
-                for id in &subnets {
-                    let subnet = network::resource(&db, ctx, "subnet", id, prepared.as_ref())?;
-                    let selected = required(&subnet, "vpcId")?.to_owned();
-                    if vpc.as_ref().is_some_and(|vpc| vpc != &selected) {
-                        return Err(invalid("Proxy subnets must belong to one VPC"));
-                    }
-                    vpc = Some(selected);
-                    zones.insert(required(&subnet, "availabilityZone")?.to_owned());
-                }
-                if zones.len() < 2 {
-                    return Err(invalid(
-                        "Proxy subnets must span at least two availability zones",
-                    ));
-                }
-                for id in &groups {
-                    if network::resource(&db, ctx, "security-group", id, prepared.as_ref())?["vpcId"].as_str()
-                        != vpc.as_deref()
-                    {
-                        return Err(invalid("Proxy security groups must belong to its VPC"));
-                    }
-                }
-            }
-            vpc
-        };
+        let placement = endpoints::network(
+            store,
+            ctx,
+            None,
+            &subnets,
+            &groups,
+            #[cfg(feature = "discovery")]
+            services,
+        )
+        .await?;
         let authentication = auth(input)?;
         let id = format!("prx-{}", uuid::Uuid::new_v4().simple());
-        let endpoint = (0..256)
-            .find_map(|_| {
-                let bytes = uuid::Uuid::new_v4().into_bytes();
-                let ip = std::net::Ipv4Addr::new(127, bytes[0].max(1), bytes[1], bytes[2].max(1));
-                TcpListener::bind((ip, 5432))
-                    .is_ok()
-                    .then(|| ip.to_string())
-            })
-            .ok_or_else(|| {
-                runtime_error("Could not allocate an IPv4 loopback endpoint for RDS Proxy")
-            })?;
+        let endpoint = endpoints::address()?;
         let now = chrono::Utc::now().to_rfc3339();
         let mut doc = json!({"DBProxyName":name,"DBProxyArn":arn(ctx,"db-proxy",&id),"Status":"creating","EngineFamily":"POSTGRES",
             "RoleArn":required(input,"RoleArn")?,"VpcSubnetIds":subnets,"VpcSecurityGroupIds":groups,
@@ -418,9 +432,9 @@ pub(super) async fn dispatch(
             "Local":{"Id":id,"EndpointArn":arn(ctx,"db-proxy-endpoint",&format!("prx-endpoint-{}",uuid::Uuid::new_v4().simple())),
                 "TargetGroupArn":arn(ctx,"target-group",&format!("prx-tg-{}",uuid::Uuid::new_v4().simple())),
                 "Pool":{"MaxConnectionsPercent":100,"MaxIdleConnectionsPercent":50,"ConnectionBorrowTimeout":120}}});
-        if let Some(vpc) = vpc {
+        if let Some((vpc, source)) = placement {
             doc["VpcId"] = json!(vpc);
-            doc["Local"]["NetworkSource"] = json!(if prepared.is_some() { "ec2" } else { "local" });
+            doc["Local"]["NetworkSource"] = json!(source);
         }
         save_proxy(&*store.lock()?, ctx, &doc)?;
         reconcile_one(store, runtime, ctx, &mut doc).await?;
@@ -563,7 +577,13 @@ pub(super) async fn dispatch(
         }
         "DeleteDBProxy" => {
             stop(runtime, &doc).await?;
-            store.lock()?.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db-proxy' AND name=?3",params![ctx.account,ctx.region,required(&doc["Local"],"Id")?])?;
+            {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                tx.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db-proxy-endpoint' AND json_extract(document,'$.Local.ProxyId')=?3",params![ctx.account,ctx.region,required(&doc["Local"],"Id")?])?;
+                tx.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db-proxy' AND name=?3",params![ctx.account,ctx.region,required(&doc["Local"],"Id")?])?;
+                tx.commit()?;
+            }
             doc["Status"] = json!("deleting");
             return Ok(json!({"DBProxy":public(doc)}));
         }
@@ -596,6 +616,16 @@ pub(super) async fn dispatch(
                 let selected = load(&*store.lock()?, ctx, kind, &name)?;
                 if selected.get("DBClusterIdentifier").is_some() && kind == "db" {
                     return Err(invalid("Register Aurora using DBClusterIdentifiers"));
+                }
+                if kind == "db"
+                    && endpoints::refresh(&*store.lock()?, ctx, &doc)?
+                        .iter()
+                        .any(|endpoint| endpoint["TargetRole"] == "READ_ONLY")
+                {
+                    return Err(Error::new(
+                        "InvalidDBProxyStateFault",
+                        "Read-only endpoints require an Aurora cluster target",
+                    ));
                 }
                 let vpc = if kind == "cluster" {
                     &selected["Local"]["SubnetGroup"]["VpcId"]
