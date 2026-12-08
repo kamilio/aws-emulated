@@ -1,4 +1,5 @@
 //! Persistent load-balancer targets shared by service schedulers and the ELB API.
+pub mod deployments;
 #[cfg(feature = "elbv2")]
 pub mod metrics;
 

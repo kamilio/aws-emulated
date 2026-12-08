@@ -428,6 +428,7 @@ impl Store {
         #[cfg(feature = "elbv2")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS elbv2_autoscaling_references(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
         CREATE TABLE IF NOT EXISTS elbv2_ecs_references(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
+        CREATE TABLE IF NOT EXISTS elbv2_ecs_traffic(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,token TEXT NOT NULL,sequence INTEGER NOT NULL,request TEXT NOT NULL,active INTEGER NOT NULL,PRIMARY KEY(account,region,owner,token));
         CREATE TABLE IF NOT EXISTS elbv2_ecs_tasks(account TEXT NOT NULL,region TEXT NOT NULL,task TEXT NOT NULL,request TEXT NOT NULL,targets TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,task));
         CREATE TABLE IF NOT EXISTS elbv2_autoscaling_updates(account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,revision INTEGER NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,targets TEXT NOT NULL,PRIMARY KEY(account,region,owner));
         CREATE TABLE IF NOT EXISTS elbv2_certificates(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL);

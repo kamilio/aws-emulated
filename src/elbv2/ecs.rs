@@ -36,8 +36,16 @@ fn reference(db: &Connection, ctx: &Context, token: &str) -> Result<Option<(Valu
 fn groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let selected = input["groups"]
         .as_array()
-        .filter(|v| !v.is_empty() && v.len() <= 5)
-        .ok_or_else(|| invalid("Specify 1 to 5 target groups"))?;
+        .filter(|v| {
+            !v.is_empty()
+                && v.len()
+                    <= if input.get("bindings").is_some() {
+                        10
+                    } else {
+                        5
+                    }
+        })
+        .ok_or_else(|| invalid("Specify at most five pairs of deployment target groups"))?;
     let mut result = serde_json::Map::new();
     for arn in selected {
         let arn = arn
@@ -48,13 +56,40 @@ fn groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             return Err(invalid("ECS requires IP targets in the task VPC"));
         }
         let attached = catalog::associations(db, ctx, arn)?;
-        if attached.is_empty() {
+        let alternate = input["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|binding| binding["advancedConfiguration"]["alternateTargetGroupArn"] == arn);
+        if attached.is_empty() && !alternate {
             return Err(invalid("The target group has no associated load balancer"));
         }
         group["LoadBalancerArns"] = json!(attached);
         if result.insert(arn.into(), group).is_some() {
             return Err(invalid("Duplicate target group"));
         }
+    }
+    if let Some(bindings) = input.get("bindings") {
+        catalog::deployments::validate(db, ctx, bindings, required(input, "vpc")?)?;
+        let expected = bindings
+            .as_array()
+            .expect("validated bindings")
+            .iter()
+            .flat_map(|b| {
+                [
+                    b["targetGroupArn"].as_str().expect("validated group"),
+                    b["advancedConfiguration"]["alternateTargetGroupArn"]
+                        .as_str()
+                        .expect("validated group"),
+                ]
+            })
+            .collect::<BTreeSet<_>>();
+        if result.keys().map(String::as_str).collect::<BTreeSet<_>>() != expected {
+            return Err(invalid(
+                "Deployment bindings must match the acquired target groups",
+            ));
+        }
+        catalog::deployments::validate_owner(db, ctx, required(input, "owner")?, bindings)?;
     }
     Ok(json!({"owner":input["owner"],"token":input["token"],"groups":result}))
 }
@@ -118,6 +153,64 @@ pub(crate) fn handle(
 ) -> Result<Value, Error> {
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
+    if action == "ApplyEcsDeploymentTraffic" {
+        let owner = required(input, "owner")?;
+        scoped(ctx, owner, "service")?;
+        let token = required(input, "token")?;
+        let (binding, released) = reference(&tx, ctx, token)?
+            .ok_or_else(|| invalid("ECS target reference does not exist"))?;
+        if released || binding["owner"] != owner {
+            return Err(invalid(
+                "ECS deployment target reference is not active for this service",
+            ));
+        }
+        let sequence = input["sequence"]
+            .as_i64()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| invalid("Invalid deployment traffic sequence"))?;
+        let superseded: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM elbv2_ecs_traffic WHERE account=?1 AND region=?2 AND owner=?3 AND token=?4 AND active=0)",
+            params![ctx.account,ctx.region,owner,token], |row| row.get(0))?;
+        if superseded {
+            return Err(Error::new(
+                "ConflictException",
+                "This deployment traffic owner was superseded",
+            ));
+        }
+        let saved: Option<(String, i64, String)> = tx.query_row(
+            "SELECT token,sequence,request FROM elbv2_ecs_traffic WHERE account=?1 AND region=?2 AND owner=?3 AND active=1",
+            params![ctx.account,ctx.region,owner], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+        if let Some((previous_token, previous_sequence, previous)) = saved {
+            if previous_token == token
+                && sequence == previous_sequence
+                && serde_json::from_str::<Value>(&previous)? == *input
+            {
+                return Ok(json!({}));
+            }
+            let previous_active =
+                reference(&tx, ctx, &previous_token)?.is_some_and(|(_, released)| !released);
+            if (previous_token == token || previous_active) && sequence <= previous_sequence {
+                return Err(Error::new(
+                    "ConflictException",
+                    "A newer deployment traffic update was already accepted",
+                ));
+            }
+        }
+        catalog::deployments::validate_owner(&tx, ctx, owner, &binding["bindings"])?;
+        catalog::deployments::apply(
+            &tx,
+            ctx,
+            &binding["bindings"],
+            required(&binding, "vpc")?,
+            input,
+        )?;
+        tx.execute("UPDATE elbv2_ecs_traffic SET active=0 WHERE account=?1 AND region=?2 AND owner=?3 AND token!=?4",
+            params![ctx.account,ctx.region,owner,token])?;
+        tx.execute("INSERT INTO elbv2_ecs_traffic(account,region,owner,token,sequence,request,active) VALUES(?1,?2,?3,?4,?5,?6,1) ON CONFLICT(account,region,owner,token) DO UPDATE SET sequence=excluded.sequence,request=excluded.request",
+            params![ctx.account,ctx.region,owner,token,sequence,input.to_string()])?;
+        tx.commit()?;
+        return Ok(json!({}));
+    }
     if matches!(
         action,
         "AcquireEcsTargets" | "GetEcsTargets" | "ReleaseEcsTargets"

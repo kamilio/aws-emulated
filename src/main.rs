@@ -2538,7 +2538,7 @@ async fn dispatch(
         #[cfg(feature = "ecs")]
         "AwsEmulatedEcs" if request.action == "ResolveEndpoint" => aws_mock::ecs::endpoints::resolve(&app.store, &context, &request.input),
         #[cfg(feature = "elbv2")]
-        "AwsEmulatedElbv2" if matches!(request.action.as_str(), "AcquireEcsTargets" | "GetEcsTargets" | "ReleaseEcsTargets" | "RegisterEcsTaskTargets" | "GetEcsTaskTargets" | "ReleaseEcsTaskTargets") => elbv2::ecs::handle(&app, &context, &request.action, &request.input),
+        "AwsEmulatedElbv2" if matches!(request.action.as_str(), "AcquireEcsTargets" | "GetEcsTargets" | "ReleaseEcsTargets" | "RegisterEcsTaskTargets" | "GetEcsTaskTargets" | "ReleaseEcsTaskTargets" | "ApplyEcsDeploymentTraffic") => elbv2::ecs::handle(&app, &context, &request.action, &request.input),
         #[cfg(feature = "elbv2")]
         "AwsEmulatedElbv2" if request.action == "GetGatewayListener" => aws_mock::elbv2_catalog::gateway_listener_discovered(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "ec2")]
