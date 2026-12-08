@@ -759,8 +759,8 @@ pub(super) async fn dispatch(
                 if snapshot["Engine"] != required(input, "Engine")? {
                     return Err(invalid("Engine must match the cluster snapshot"));
                 }
-                if !mysql::engine(&snapshot) && !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.") || v.starts_with("17.")) {
-                    return Err(Error::unsupported("Only native PostgreSQL 16 or 17 snapshots can be restored"));
+                if !mysql::engine(&snapshot) && !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.") || v.starts_with("17.") || v.starts_with("18.")) {
+                    return Err(Error::unsupported("Only native PostgreSQL 16, 17 or 18 snapshots can be restored"));
                 }
                 Some(snapshot)
             } else { point_restore.as_ref().map(|(backup,_)|backup.clone()) };

@@ -17,7 +17,14 @@ fn embedded_configuration_preserves_attached_cluster_settings() {
         access_key: String::new(),
     };
     rds::handle(&store, &ctx, "CreateDBClusterParameterGroup", &json!({
-        "DBClusterParameterGroupName":"application", "DBParameterGroupFamily":"aurora-postgresql16", "Description":"Cluster settings"
+        "DBClusterParameterGroupName":"application", "DBParameterGroupFamily":"aurora-postgresql18", "Description":"Cluster settings"
+    })).unwrap();
+    rds::handle(&store, &ctx, "CreateDBParameterGroup", &json!({
+        "DBParameterGroupName":"instance", "DBParameterGroupFamily":"postgres18", "Description":"Instance settings"
+    })).unwrap();
+    rds::handle(&store, &ctx, "ModifyDBParameterGroup", &json!({
+        "DBParameterGroupName":"instance", "Parameters.Parameter.1.ParameterName":"rds.force_ssl",
+        "Parameters.Parameter.1.ParameterValue":"1", "Parameters.Parameter.1.ApplyMethod":"pending-reboot"
     })).unwrap();
     let update = json!({"DBClusterParameterGroupName":"application", "Parameters.Parameter.1.ParameterName":"work_mem",
         "Parameters.Parameter.1.ParameterValue":"8192", "Parameters.Parameter.1.ApplyMethod":"immediate"});

@@ -171,13 +171,13 @@ impl Databases {
                 .into());
         }
         let output = output(self.command("postgres").arg("--version")).await.map_err(|mut error| {
-            error.message.push_str("; install PostgreSQL 16 or 17 with its client tools, then set --postgres-bin or AWS_MOCK_POSTGRES_BIN to the bin directory");
+            error.message.push_str("; install PostgreSQL 16, 17 or 18 with its client tools, then set --postgres-bin or AWS_MOCK_POSTGRES_BIN to the bin directory");
             error
         })?;
         let version = output
             .split_whitespace()
-            .find(|v| v.starts_with("16.") || v.starts_with("17."))
-            .ok_or_else(|| invalid("The configured PostgreSQL runtime must be version 16 or 17"))?;
+            .find(|v| v.starts_with("16.") || v.starts_with("17.") || v.starts_with("18."))
+            .ok_or_else(|| invalid("The configured PostgreSQL runtime must be version 16, 17 or 18"))?;
         Ok(version.into())
     }
     /// Recover running instances before accepting API requests. Saved ports never change.

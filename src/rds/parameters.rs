@@ -2,9 +2,9 @@ use super::*;
 
 pub(super) fn family(value: &str, cluster: bool) -> Result<(), Error> {
     if if cluster {
-        !matches!(value, "aurora-postgresql16" | "aurora-postgresql17" | "aurora-mysql8.0" | "aurora-mysql8.4")
+        !matches!(value, "aurora-postgresql16" | "aurora-postgresql17" | "aurora-postgresql18" | "aurora-mysql8.0" | "aurora-mysql8.4")
     } else {
-        !matches!(value, "postgres16" | "postgres17" | "postgres19" | "mysql8.0" | "mysql8.4")
+        !matches!(value, "postgres16" | "postgres17" | "postgres18" | "postgres19" | "mysql8.0" | "mysql8.4")
     } {
         return Err(invalid(
             "Parameter group family must match a supported database engine",

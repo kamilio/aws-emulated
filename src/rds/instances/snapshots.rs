@@ -862,10 +862,10 @@ pub(super) fn restore_source(
         ));
     }
     if !mysql::engine(&snapshot) && (snapshot["Engine"] != "postgres"
-        || !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.") || v.starts_with("17.")))
+        || !text(&snapshot, "EngineVersion").is_some_and(|v| v.starts_with("16.") || v.starts_with("17.") || v.starts_with("18.")))
     {
         return Err(Error::unsupported(
-            "Only native PostgreSQL 16 or 17 snapshots can be restored",
+            "Only native PostgreSQL 16, 17 or 18 snapshots can be restored",
         ));
     }
     Ok(snapshot)

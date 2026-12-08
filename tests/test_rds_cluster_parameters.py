@@ -211,7 +211,7 @@ def test_parameter_validation_defaults_pagination_and_isolation(services):
     _, endpoint, _ = services('rds')
     api = client(endpoint)
     default = api.describe_db_cluster_parameter_groups()['DBClusterParameterGroups']
-    assert [p['DBClusterParameterGroupName'] for p in default] == ['default.aurora-mysql8.0', 'default.aurora-mysql8.4', 'default.aurora-postgresql16', 'default.aurora-postgresql17']
+    assert [p['DBClusterParameterGroupName'] for p in default] == ['default.aurora-mysql8.0', 'default.aurora-mysql8.4', 'default.aurora-postgresql16', 'default.aurora-postgresql17', 'default.aurora-postgresql18']
     engine = api.describe_engine_default_cluster_parameters(DBParameterGroupFamily='aurora-postgresql16')['EngineDefaults']
     assert engine['DBParameterGroupFamily'] == 'aurora-postgresql16'
     assert engine['Parameters'] == list(parameters(api, 'default.aurora-postgresql16').values())
@@ -226,10 +226,10 @@ def test_parameter_validation_defaults_pagination_and_isolation(services):
     page = api.describe_db_cluster_parameter_groups(MaxRecords=20)
     assert len(page['DBClusterParameterGroups']) == 20
     rest = api.describe_db_cluster_parameter_groups(Marker=page['Marker'])
-    assert len(rest['DBClusterParameterGroups']) == 7 and 'Marker' not in rest
-    assert len({p['DBClusterParameterGroupName'] for p in page['DBClusterParameterGroups'] + rest['DBClusterParameterGroups']}) == 27
+    assert len(rest['DBClusterParameterGroups']) == 8 and 'Marker' not in rest
+    assert len({p['DBClusterParameterGroupName'] for p in page['DBClusterParameterGroups'] + rest['DBClusterParameterGroups']}) == 28
     for other in [client(endpoint, region='eu-west-1'), client(endpoint, account='123456789012')]:
-        assert len(other.describe_db_cluster_parameter_groups()['DBClusterParameterGroups']) == 4
+        assert len(other.describe_db_cluster_parameter_groups()['DBClusterParameterGroups']) == 5
         error('DBParameterGroupNotFound', other.describe_db_cluster_parameter_groups, DBClusterParameterGroupName='group-00')
         error('InvalidParameterValue', other.describe_db_cluster_parameter_groups, Marker=page['Marker'])
     error('InvalidParameterValue', api.describe_db_cluster_parameters, DBClusterParameterGroupName='group-00', Marker=page['Marker'])
