@@ -11,6 +11,12 @@ pub(crate) fn handle(
     network: Option<&Value>,
     balancers: Option<&Value>,
 ) -> Result<Value, Error> {
+    if matches!(action, "CreateService" | "UpdateService")
+        && input["deploymentConfiguration"]["alarms"]["enable"] == true
+        && !cfg!(feature = "cloudwatch") && !discovered
+    {
+        return Err(Error::unsupported("Deployment alarms require CloudWatch or service discovery"));
+    }
     let selected = input
         .get("cluster")
         .map_or(Ok("default"), |_| required(input, "cluster"))?;
@@ -331,18 +337,16 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
             }
         }
         if config.get("strategy").is_some_and(|v| v != "ROLLING")
-            || config.get("alarms").is_some_and(|v| v["enable"] != false)
             || [
                 "lifecycleHooks",
                 "linearConfiguration",
                 "canaryConfiguration",
-                "bakeTimeInMinutes",
             ]
             .iter()
             .any(|field| config.get(*field).is_some())
         {
             return Err(Error::unsupported(
-                "ECS deployment strategies, hooks or alarms",
+                "ECS deployment strategies or hooks",
             ));
         }
         if let Some(breaker) = config.get("deploymentCircuitBreaker") {
@@ -350,7 +354,8 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
                 return Err(invalid("deploymentCircuitBreaker requires enable and rollback booleans"));
             }
         }
-        for field in ["strategy", "alarms", "deploymentCircuitBreaker"] {
+        alarms::validate(config)?;
+        for field in ["strategy", "alarms", "deploymentCircuitBreaker", "bakeTimeInMinutes"] {
             if let Some(value) = config.get(field) {
                 doc["deploymentConfiguration"][field] = value.clone();
             }
@@ -523,6 +528,9 @@ pub(super) async fn reconcile(tasks: &Tasks) -> Result<(), Error> {
     Ok(())
 }
 async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -> Result<(), Error> {
+    if let Err(error) = alarms::observe(tasks, ctx, cluster, arn).await {
+        tracing::warn!(%arn,%error,"ECS deployment alarm monitoring will retry");
+    }
     let pending = {
         let mut db = tasks.store.lock()?;
         let tx = db.transaction()?;
@@ -554,6 +562,7 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
             internal["pending"].clone()
         } else {
             let before = doc.clone();
+            let internal_before = internal.clone();
             let mut stmt=tx.prepare("SELECT document,internal FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(internal,'$.serviceArn')=?4 ORDER BY json_extract(document,'$.createdAt'),arn")?;
             let rows = stmt
                 .query_map(
@@ -648,6 +657,8 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
             let waiting = live.iter().filter(|t| t["lastStatus"] == "PENDING").count();
             doc["runningCount"] = json!(running);
             doc["pendingCount"] = json!(waiting);
+            let ready_for_completion = live.len() == desired && current.len() == desired && healthy == desired;
+            let complete = alarms::complete(&doc, &mut internal, ready_for_completion);
             for deployment in doc["deployments"].as_array_mut().expect("deployments") {
                 let previous = deployment.clone();
                 let assigned = all
@@ -679,14 +690,14 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                     deployment["failedTasks"] = json!(deployment["failedTasks"].as_u64().unwrap_or(0)
                         + internal["launchFailures"].as_u64().unwrap_or(0));
                     deployment["desiredCount"] = json!(desired);
-                    let complete =
-                        live.len() == desired && current.len() == desired && healthy == desired;
                     // A completed rollout stays completed while its service
                     // replaces tasks or scales. Only a new rollout can trip.
                     if deployment["rolloutState"] == "IN_PROGRESS" {
                         deployment["rolloutState"] = json!(if complete { "COMPLETED" } else { "IN_PROGRESS" });
                         deployment["rolloutStateReason"] = json!(if complete {
                             "Service has reached a steady state"
+                        } else if ready_for_completion {
+                            "Waiting for deployment alarm bake time"
                         } else {
                             "Reconciling the desired tasks"
                         });
@@ -697,14 +708,23 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                 }
             }
             let breaker = doc["deploymentConfiguration"]["deploymentCircuitBreaker"].clone();
-            if doc["status"] == "ACTIVE" && desired > 0 && breaker["enable"] == true
-                && doc["deployments"][0]["rolloutState"] == "IN_PROGRESS"
-                && doc["deployments"][0]["failedTasks"].as_u64().unwrap_or(0) >= desired.div_ceil(2).clamp(3, 200) as u64
+            let alarm_failure = if doc["deploymentConfiguration"]["alarms"]["enable"] == true
+                && internal["alarmConfiguration"] == doc["deploymentConfiguration"]["alarms"]
+                && internal["alarmDeployment"] == doc["deployments"][0]["id"] && internal["alarmIgnored"] != true {
+                internal["alarmFailure"].as_str().map(str::to_owned)
+            } else { None };
+            let breaker_failed = desired > 0 && breaker["enable"] == true
+                && doc["deployments"][0]["failedTasks"].as_u64().unwrap_or(0) >= desired.div_ceil(2).clamp(3, 200) as u64;
+            if doc["status"] == "ACTIVE" && doc["deployments"][0]["rolloutState"] == "IN_PROGRESS"
+                && (breaker_failed || alarm_failure.is_some())
             {
                 doc["deployments"][0]["rolloutState"] = json!("FAILED");
-                doc["deployments"][0]["rolloutStateReason"] = json!("Deployment circuit breaker: task failure threshold reached");
-                event(&mut doc, "Deployment circuit breaker stopped the failed deployment");
-                if breaker["rollback"] == true && internal["rollingBack"] != true {
+                let reason = if breaker_failed { "Deployment circuit breaker: task failure threshold reached".to_owned() }
+                    else { format!("Deployment CloudWatch alarm entered ALARM: {}", alarm_failure.as_deref().expect("alarm")) };
+                doc["deployments"][0]["rolloutStateReason"] = json!(reason);
+                event(&mut doc, &reason);
+                let rollback = if breaker_failed { breaker["rollback"] == true } else { doc["deploymentConfiguration"]["alarms"]["rollback"] == true };
+                if rollback && internal["rollingBack"] != true {
                     // Reuse the immutable revision catalog, scoped to this service
                     // lifetime so recreating a service cannot revive old settings.
                     let previous: Option<String> = tx.query_row(
@@ -858,7 +878,7 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                     internal["pending"] = json!({"action":"RunTask","request":input});
                 }
             }
-            if doc != before || internal["pending"].is_object() {
+            if doc != before || internal != internal_before {
                 save(&tx, ctx, &doc, &internal)?;
             }
             let pending = internal["pending"].clone();

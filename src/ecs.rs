@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 mod balancers;
+mod alarms;
 mod capacity;
 mod scaling;
 pub use scaling::handle as scaling_capacity;
