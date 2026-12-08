@@ -132,6 +132,7 @@ pub(super) fn validate(action: &str, input: &Value) -> Result<(), Error> {
         ));
     }
     if matches!(action, "CreateDBInstance" | "ModifyDBInstance") {
+        if clusters::boolean(input,"MultiAZ",false)? { return Err(Error::unsupported("PGlite Multi-AZ requires native PostgreSQL")); }
         if crate::rds::backups::retention(input, 0)? > 0 {
             return Err(Error::unsupported("PGlite automated backups require native PostgreSQL"));
         }

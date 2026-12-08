@@ -1,4 +1,4 @@
-//! A native hot standby enforces Aurora reader semantics without interpreting SQL.
+//! Native hot standbys for Aurora readers and Multi-AZ instances.
 use super::*;
 
 pub(super) fn writer(cluster: &Value, member: &Value) -> bool {
@@ -12,7 +12,7 @@ pub(super) fn writer(cluster: &Value, member: &Value) -> bool {
         })
 }
 
-fn document(cluster: &Value) -> Value {
+pub(super) fn document(cluster: &Value) -> Value {
     json!({"StorageEncrypted":cluster["StorageEncrypted"],"Port":cluster["Local"]["Reader"]["Port"], "ReaderEndpoint":cluster["ReaderEndpoint"],
         "Local":{"Id":cluster["Local"]["Reader"]["Id"],
             "StandbySource":cluster["Local"]["Id"],
@@ -30,14 +30,16 @@ pub(super) async fn start(
         let listener = TcpListener::bind((runtime.bind, 0)).map_err(runtime_error)?;
         cluster["Local"]["Reader"] = json!({"Id":uuid::Uuid::new_v4().to_string(),
             "Port":listener.local_addr().map_err(runtime_error)?.port()});
-        save(
-            &*store.lock()?,
-            ctx,
-            "cluster",
-            required(cluster, "DBClusterIdentifier")?,
-            cluster,
-        )?;
+        save_database(store,ctx,cluster)?;
     }
+    start_native(runtime,live,cluster).await
+}
+
+pub(super) async fn start_native(
+    runtime: &Databases,
+    live: &mut HashMap<String, Child>,
+    cluster: &Value,
+) -> Result<u16, Error> {
     let reader = document(cluster);
     let id = required(&reader["Local"], "Id")?;
     if let Some(child) = live.get_mut(id)
@@ -124,7 +126,7 @@ pub(super) async fn start(
         .as_bytes(),
     )?;
     private_write(&data.join("standby.signal"), b"")?;
-    runtime.start(live, &reader).await?;
+    runtime.start_native(live, &reader).await?;
     if let Err(error) = catch_up(runtime, cluster).await {
         stop(live, cluster).await;
         return Err(error);
@@ -132,8 +134,8 @@ pub(super) async fn start(
     Ok(native_port(&reader)? as u16)
 }
 
-// Readiness and credential publication must wait for replay. Ordinary SQL writes
-// remain asynchronous, so an unavailable reader never blocks primary commits.
+// Readiness and credential publication must wait for replay. Aurora writes remain
+// asynchronous; Multi-AZ instances configure synchronous acknowledgment.
 pub(super) async fn catch_up(runtime: &Databases, cluster: &Value) -> Result<(), Error> {
     if cluster["Local"].get("Reader").is_none() {
         return Ok(());
@@ -168,7 +170,7 @@ pub(super) async fn catch_up(runtime: &Databases, cluster: &Value) -> Result<(),
             break;
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(runtime_error("Aurora reader replay timed out"));
+            return Err(runtime_error("PostgreSQL standby replay timed out"));
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -204,13 +206,13 @@ pub(super) fn running(
 
 pub(super) async fn reload(runtime: &Databases, cluster: &Value) -> Result<(), Error> {
     if cluster["Local"].get("Reader").is_some()
-        && cluster["DBClusterMembers"]
+        && (cluster["MultiAZ"] == true || cluster["DBClusterMembers"]
             .as_array()
             .is_some_and(|members| {
                 members
                     .iter()
                     .any(|member| member["IsClusterWriter"] == false)
-            })
+            }))
     {
         runtime.reload(&document(cluster)).await?;
     }

@@ -27,6 +27,7 @@ mod clusters;
 mod custom_endpoints;
 mod members;
 mod readers;
+mod multi_az;
 mod proxies;
 mod pglite;
 mod snapshots;
@@ -172,6 +173,12 @@ impl Databases {
                 identity: None,
                 access_key: String::new(),
             };
+            if document["Local"].get("Failover").is_some() {
+                multi_az::finish(self,store,&ctx,&mut live,&mut document).await?;
+            }
+            if document["DBInstanceStatus"] == "modifying" && document.get("DBClusterIdentifier").is_none() {
+                multi_az::apply(self,store,&ctx,&mut live,&mut document).await?;
+            }
             if document["Local"]["DisableManagedSecret"] != true {
                 let path = self.directory(&document)?.join("unmanaged-password.sql");
                 match fs::remove_file(path) {
@@ -377,6 +384,7 @@ impl Databases {
                 .collect::<Result<Vec<_>, _>>()?
         };
         let mut live = self.children.lock().await;
+        multi_az::reconcile(self,store,&mut live).await?;
         clusters::delete_pending(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, false).await?;
         backups::cleanup(store, self)?;
@@ -417,6 +425,7 @@ impl Databases {
         if let Some(mut child) = live.remove(required(&document["Local"], "Id")?) {
             stop_child(&mut child).await;
         }
+        readers::stop(live,document).await;
         logging::archive(self, store, ctx, document)?;
         self.remove(document).await?;
         delete_instance(store, ctx, document)
@@ -432,6 +441,17 @@ impl Databases {
         }
     }
     async fn start(
+        &self,
+        live: &mut HashMap<String, Child>,
+        document: &Value,
+    ) -> Result<(), Error> {
+        self.start_native(live,document).await?;
+        if document["MultiAZ"] == true {
+            readers::start_native(self,live,document).await?;
+        }
+        Ok(())
+    }
+    async fn start_native(
         &self,
         live: &mut HashMap<String, Child>,
         document: &Value,
@@ -581,8 +601,12 @@ impl Databases {
                 quote(required(value, "ParameterValue")?)
             ));
         }
-        if document["Engine"] == "aurora-postgresql" || document["Local"].get("StandbySource").is_some() {
-            config.push_str("wal_level = replica\nmax_wal_senders = 10\nmax_replication_slots = 10\nmax_slot_wal_keep_size = '256MB'\nhot_standby = on\n");
+        // Keep startup-only replication settings explicit across Multi-AZ changes.
+        // Removing them on reload after promotion requires a PostgreSQL restart.
+        config.push_str("wal_level = replica\nmax_wal_senders = 10\nmax_replication_slots = 10\nmax_slot_wal_keep_size = '256MB'\nhot_standby = on\n");
+        if document["MultiAZ"] == true {
+            let slot = multi_az::slot(document)?;
+            config.push_str(&format!("synchronous_standby_names = {}\nsynchronous_commit = on\n",quote(&slot)));
         }
         replace_configuration(&data.join("postgresql.conf"), config.as_bytes())?;
         let transport = if settings["rds.force_ssl"]["ParameterValue"] == "0" {
@@ -638,7 +662,7 @@ impl Databases {
                 }
                 match self.reload(&instance).await {
                     Ok(()) => {
-                        if kind == "cluster" { readers::reload(self, &instance).await?; }
+                        if kind == "cluster" || instance["MultiAZ"] == true { readers::reload(self, &instance).await?; }
                         parameters::applied(&mut instance);
                     },
                     Err(error) => {
@@ -675,7 +699,9 @@ impl Databases {
             .current_dir(data)
             .env("PGCONNECT_TIMEOUT", "2")
             .env("PGPORT", port.to_string())
-            .env("PGOPTIONS", "-c statement_timeout=0 -c lock_timeout=5000")
+            // Bootstrap and standby repair must not wait for a standby that is
+            // being started. Keep local WAL durable; credentials also await replay.
+            .env("PGOPTIONS", "-c statement_timeout=0 -c lock_timeout=5000 -c synchronous_commit=local")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -977,6 +1003,12 @@ pub async fn dispatch_discovered(
                     "RotateMasterUserPassword" if value == "true" || value == "false" => {}
                     "AllowMajorVersionUpgrade" if value == "true" || value == "false" => {}
                     "BackupRetentionPeriod" => { document[key] = json!(crate::rds::backups::retention(input,0)?); }
+                    "MultiAZ" => {
+                        clusters::boolean(input,"MultiAZ",false)?;
+                        if document["DBInstanceStatus"] != "available" {
+                            return Err(Error::new("InvalidDBInstanceState","Multi-AZ changes require an available instance"));
+                        }
+                    }
                     "EngineVersion"
                         if *value == document["EngineVersion"]
                             || value.as_str()
@@ -1036,6 +1068,7 @@ pub async fn dispatch_discovered(
                 document["MaxAllocatedStorage"].as_u64().unwrap_or(0),
             )?);
             if modify_credentials(store, databases, ctx, input, &mut document, #[cfg(feature = "discovery")] services).await? {
+                multi_az::modify(databases,store,ctx,&mut live,input,&mut document).await?;
                 return Ok(json!({"DBInstance":public(document)}));
             }
             if input.get("MasterUserPassword").is_some() {
@@ -1064,6 +1097,8 @@ pub async fn dispatch_discovered(
                     )
                     .await?;
             }
+            readers::catch_up(databases,&document).await?;
+            multi_az::modify(databases,store,ctx,&mut live,input,&mut document).await?;
             save_database(store, ctx, &document)?;
             Ok(json!({"DBInstance":public(document)}))
         }
@@ -1086,11 +1121,13 @@ pub async fn dispatch_discovered(
                     return Err(Error::unsupported(&format!("{action} {key}")));
                 }
             }
-            if text(input, "ForceFailover") == Some("true") {
-                return Err(Error::unsupported("RDS failover"));
-            }
             let name = instance_name(ctx, required(input, "DBInstanceIdentifier")?)?;
             let mut document = load(&*store.lock()?, ctx, "db", &name)?;
+            if clusters::boolean(input,"ForceFailover",false)? {
+                if action != "RebootDBInstance" { return Err(invalid("ForceFailover requires RebootDBInstance")); }
+                multi_az::failover(databases,store,ctx,&mut live,&mut document,true).await?;
+                return Ok(json!({"DBInstance":public(document)}));
+            }
             snapshots::guard_source(&*store.lock()?, ctx, &document)?;
             if action == "DeleteDBInstance" {
                 if document["DeletionProtection"] == true {
@@ -1157,6 +1194,7 @@ pub async fn dispatch_discovered(
             if let Some(mut child) = live.remove(&id) {
                 stop_child(&mut child).await;
             }
+            readers::stop(&mut live,&document).await;
             if matches!(action, "StartDBInstance" | "RebootDBInstance") {
                 if let Err(error) = databases.start(&mut live, &document).await {
                     document["DBInstanceStatus"] = json!(if action == "StartDBInstance" {
@@ -1297,8 +1335,8 @@ fn create(
             | "PreferredBackupWindow"
             | "PreferredMaintenanceWindow" => {}
             "StorageEncrypted" => { clusters::boolean(input,"StorageEncrypted",false)?; }
-            "MultiAZ"
-            | "EnableIAMDatabaseAuthentication"
+            "MultiAZ" => { clusters::boolean(input,"MultiAZ",false)?; }
+            "EnableIAMDatabaseAuthentication"
             | "EnablePerformanceInsights"
             | "EnableCustomerOwnedIp"
             | "DedicatedLogVolume"
@@ -1482,6 +1520,11 @@ fn create(
     } else {
         document["AvailabilityZone"] =
             json!(text(input, "AvailabilityZone").unwrap_or(&format!("{}a", ctx.region)));
+    }
+    document["MultiAZ"] = json!(clusters::boolean(input,"MultiAZ",false)?);
+    if document["MultiAZ"] == true {
+        if input.get("AvailabilityZone").is_some() { return Err(invalid("AvailabilityZone cannot be specified for a Multi-AZ instance")); }
+        multi_az::configure(runtime,ctx,&mut document)?;
     }
     let security_groups = members(input, "VpcSecurityGroupIds")?;
     for group in security_groups.into_values() {

@@ -77,7 +77,7 @@ def test_restore_validation_metadata_and_older_snapshots(emulator, postgres):
     error('DBInstanceAlreadyExists', restore, api=api, name='application')
     error('InvalidParameterValue', restore, api=api, name='bad--name')
     error('InvalidParameterValue', restore, api=api, AllocatedStorage=19)
-    error('NotImplemented', restore, api=api, MultiAZ=True)
+    error('InvalidParameterValue', restore, api=api, MultiAZ=True, AvailabilityZone='us-east-1a')
     error('NotImplemented', restore, api=api, Engine='mysql')
     error('DBParameterGroupNotFound', restore, api=api, DBParameterGroupName='missing')
     error('DBSnapshotNotFound', restore, api=client(endpoint, region='eu-west-1'))

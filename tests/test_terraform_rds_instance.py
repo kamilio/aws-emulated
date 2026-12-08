@@ -112,3 +112,58 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, services, postg
         until(lambda:count(state,'rds_roles')==0)
         assert iam.get_role(RoleName='AWSServiceRoleForRDS')['Role']['RoleId']==role['RoleId']
         assert delete(iam,'AWSServiceRoleForRDS')[1]['Status']=='SUCCEEDED'
+
+
+@pytest.mark.parametrize('provider_version',['6.74.0','5.100.0'])
+def test_terraform_postgres17_encrypted_multi_az_managed_database(services, tmp_path, provider_version):
+    import json
+    from test_rds_rotation import credentials
+    terraform = Path(shutil.which('terraform') or '.tools/terraform').resolve()
+    postgres = Path(os.environ.get('AWS_MOCK_POSTGRES17_BIN','.tools/postgres17/bin')).resolve()
+    cryptfs = os.environ.get('AWS_MOCK_CACHE_CRYPTFS')
+    if not terraform.is_file() or not (postgres/'postgres').is_file() or not cryptfs:
+        pytest.skip('Requires Terraform, PostgreSQL 17, gocryptfs and FUSE')
+    for service in ['ec2','iam','sts','kms']: services(service)
+    _, secret_url, _ = services('secretsmanager'); secrets = client(secret_url,'secretsmanager')
+    process, endpoint, state = services('rds','--postgres-bin',str(postgres),'--storage-cryptfs',cryptfs)
+    api = client(endpoint)
+    work = tmp_path/'terraform'; shutil.copytree('tests/terraform/rds-instance',work)
+    config = work/'main.tf'
+    config.write_text(config.read_text().replace('= 6.70.0','= '+provider_version)
+        .replace('"postgres16"','"postgres17"').replace('engine_version          = "16"','engine_version          = "17"')
+        .replace('password                = var.database_password','manage_master_user_password = true')
+        .replace('backup_retention_period = 0','backup_retention_period = 7\n  multi_az = var.multi_az\n  storage_encrypted = true\n  storage_type = "gp3"\n  max_allocated_storage = 100')
+        +'\nvariable "multi_az" { default = true }\n')
+    shutil.copyfile('tests/terraform/provider-compatibility/'+provider_version+'.lock.hcl',work/'.terraform.lock.hcl')
+    variables = dict(endpoint=endpoint,service_endpoints=services.endpoints,multi_az=True)
+    def run(*args):
+        (work/'settings.auto.tfvars.json').write_text(json.dumps(variables))
+        flags = [] if args[0]=='state' else ['-input=false','-no-color']
+        result = subprocess.run([str(terraform),args[0],*flags,*args[1:]],cwd=work,
+            env=dict(os.environ,TMPDIR=str(Path('.work').resolve())),capture_output=True,text=True,timeout=240)
+        assert result.returncode==0,(result.stdout+result.stderr)[-16000:]
+        return result.stdout+result.stderr
+    def instance():return api.describe_db_instances(DBInstanceIdentifier='local-postgres')['DBInstances'][0]
+    run('init','-lockfile=readonly');run('apply','-auto-approve')
+    target=instance();assert target['MultiAZ'] and target['StorageEncrypted']
+    assert target['BackupRetentionPeriod']==7 and target['MaxAllocatedStorage']==100
+    _,password=credentials(secrets,target['MasterUserSecret']['SecretArn'])
+    sql(postgres,target,state,"CREATE TABLE saved(value text); INSERT INTO saved VALUES('terraform-ha')",password=password)
+    api.reboot_db_instance(DBInstanceIdentifier='local-postgres',ForceFailover=True)
+    assert instance()['Endpoint']==target['Endpoint']
+    assert sql(postgres,target,state,'SELECT value FROM saved',password=password)=='terraform-ha'
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    run('state','rm','aws_db_instance.database');run('import','aws_db_instance.database','local-postgres')
+    # AWS does not return the creation-only password-management flag on import.
+    run('apply','-auto-approve')
+    assert 'No changes' in run('plan','-detailed-exitcode')
+    for enabled in [False,True]:
+        variables['multi_az']=enabled;run('apply','-auto-approve')
+        assert instance()['MultiAZ']==enabled
+        assert 'No changes' in run('plan','-detailed-exitcode')
+    process.kill();process.wait(timeout=15);services('rds','--postgres-bin',str(postgres),'--storage-cryptfs',cryptfs)
+    assert instance()['Endpoint']==target['Endpoint']
+    assert sql(postgres,target,state,'SELECT value FROM saved',password=password)=='terraform-ha'
+    run('destroy','-auto-approve')
+    assert not api.describe_db_instances()['DBInstances']
+    until(lambda:not secrets.list_secrets()['SecretList'])
