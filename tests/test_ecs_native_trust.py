@@ -47,10 +47,10 @@ def test_preserves_image_roots_and_is_idempotent(prepare):
     system.parent.mkdir(parents=True)
     system.write_text(pem('PUBLIC'))
     custom = root / 'application.pem'
-    custom.write_text(pem('PRIVATE-ORGANIZATION'))
+    custom.write_text(pem('ORGANIZATION'))
     apply(['/application.pem'])
     first = custom.read_text()
-    assert pem('PRIVATE-ORGANIZATION') in first and pem('LOCAL') in first
+    assert pem('ORGANIZATION') in first and pem('LOCAL') in first
     assert pem('PUBLIC') in system.read_text() and pem('LOCAL') in system.read_text()
     default = (root / 'etc/aws-emulated/ca.pem').read_text()
     assert pem('PUBLIC') in default and pem('LOCAL') in default
@@ -111,3 +111,34 @@ def test_rejects_unsafe_destinations_without_overwriting(prepare, tmp_path, kind
     with pytest.raises(ValueError):
         apply([value])
     assert protected.read_text() == 'do not change'
+
+
+@pytest.mark.parametrize('extra', [
+    '-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----',
+    '-----BEGIN RSA PRIVATE KEY-----\nsecret\n-----END RSA PRIVATE KEY-----',
+    '{"application": "configuration"}',
+    '-----BEGIN CERTIFICATE-----\nincomplete',
+])
+def test_rejects_mixed_certificate_files_without_changing_contents_or_permissions(prepare, extra):
+    root, apply = prepare
+    custom = root / 'application.pem'
+    original = pem('PUBLIC') + '\n' + extra + '\n'
+    custom.write_text(original)
+    custom.chmod(0o600)
+    with pytest.raises(ValueError, match='not a CA bundle'):
+        apply(['/application.pem'])
+    assert custom.read_text() == original
+    assert custom.stat().st_mode & 0o777 == 0o600
+
+
+def test_preserves_certificate_bundle_comments(prepare):
+    root, apply = prepare
+    custom = root / 'application.pem'
+    original = '# Organization root; retain this comment.\n' + pem('PUBLIC') + '\n'
+    custom.write_text(original)
+    apply(['/application.pem'])
+    assert custom.read_text().startswith(original)
+    assert pem('LOCAL') in custom.read_text()
+    first = custom.read_text()
+    apply(['/application.pem'])
+    assert custom.read_text() == first

@@ -40,8 +40,10 @@ try:
                 target = candidate
         return target
 
+    certificate = re.compile(r'-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----')
+
     def certificates(text):
-        return re.findall(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', text, re.S)
+        return certificate.findall(text)
 
     local = certificates(config['bundle'])
     system = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt']
@@ -54,11 +56,20 @@ try:
     for value in sorted(targets):
         target = path(value)
         original = target.read_text() if target.is_file() else ''
-        if original.strip() and not certificates(original):
+        remaining = certificate.sub('', original)
+        remaining = re.sub(r'^\s*#.*$', '', remaining, flags=re.M)
+        if remaining.strip():
             raise ValueError('Refusing to modify a file that is not a CA bundle')
-        combined = certificates(original) + (public if value == config['default'] else []) + local
+        existing = set(certificates(original))
+        added = dict.fromkeys((public if value == config['default'] else []) + local)
+        added = [cert for cert in added if cert not in existing]
+        combined = original
+        if added:
+            if combined and not combined.endswith('\n'):
+                combined += '\n'
+            combined += '\n'.join(added) + '\n'
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text('\n'.join(dict.fromkeys(combined)) + '\n')
+        target.write_text(combined)
         target.chmod(0o644)
 finally:
     subprocess.run(['podman', 'unmount', name], check=True, stdout=subprocess.DEVNULL)
