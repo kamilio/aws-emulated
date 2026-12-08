@@ -71,7 +71,8 @@ def test_native_snapshot_copy_restore_keeps_data_roles_and_scope(services, postg
     replacement = create(api)
     sql(postgres, replacement, state, 'CREATE TABLE replacement(value integer)')
     restored = restore(api, source=copied['DBClusterSnapshotArn'])
-    assert restored['DbClusterResourceId'] != cluster['DbClusterResourceId'] and restored['Port'] != replacement['Port']
+    assert restored['DbClusterResourceId'] != cluster['DbClusterResourceId']
+    assert restored['Endpoint'] != replacement['Endpoint'] and restored['Port'] == replacement['Port'] == 5432
     assert restored['DBClusterMembers'] == []
     assert sql(postgres, restored, state, "SELECT id,encode(value,'hex') FROM saved") == '1|00ff80'
     assert sql(postgres, restored, state, 'INSERT INTO saved(value) VALUES(NULL) RETURNING id') == '2'

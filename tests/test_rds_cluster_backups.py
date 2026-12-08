@@ -56,7 +56,8 @@ def test_retained_backup_restores_real_data_after_source_deletion_and_name_reuse
     assert replacement['DbClusterResourceId'] != resource and replacement['BackupRetentionPeriod'] == 1
     process.kill(); process.wait(timeout=15); services('rds', '--postgres-bin', str(postgres))
     restored = restore(api, SourceDbClusterResourceId=resource, UseLatestRestorableTime=True)
-    assert restored['DbClusterResourceId'] != resource and restored['Port'] != source['Port']
+    assert restored['DbClusterResourceId'] != resource
+    assert restored['Endpoint'] != source['Endpoint'] and restored['Port'] == source['Port'] == 5432
     assert sql(postgres, restored, state, "SELECT octet_length(value) FROM saved; SELECT count(*) FROM pg_database WHERE datname='other'; SELECT count(*) FROM pg_roles WHERE rolname='extra'") == '65536\n1\n1'
     assert api.delete_db_cluster_automated_backup(DbClusterResourceId=resource)['DBClusterAutomatedBackup']['Status'] == 'deleting'
     error('DBClusterAutomatedBackupNotFoundFault', api.describe_db_cluster_automated_backups, DbClusterResourceId=resource)

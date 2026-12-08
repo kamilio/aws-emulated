@@ -31,7 +31,8 @@ def test_member_sql_lifecycle_and_cluster_ownership(services, postgres):
     writer = create(api, Tags=[{'Key': 'role', 'Value': 'writer'}])
     sql(postgres, writer, state, 'CREATE TABLE saved(value integer); INSERT INTO saved VALUES(42)')
     reader = create(api, 'reader', PromotionTier=3)
-    assert writer['Endpoint']['Port'] != reader['Endpoint']['Port'] != cluster['Port']
+    assert writer['Endpoint']['Port'] == reader['Endpoint']['Port'] == cluster['Port'] == 5432
+    assert len({writer['Endpoint']['Address'], reader['Endpoint']['Address'], cluster['Endpoint'], cluster['ReaderEndpoint']}) == 4
     assert writer['DBClusterIdentifier'] == reader['DBClusterIdentifier'] == 'application'
     assert writer['PromotionTier'] == 1 and reader['PromotionTier'] == 3
     assert writer['TagList'] == [{'Key': 'role', 'Value': 'writer'}]
@@ -126,7 +127,7 @@ def test_member_admission_checkpoint_and_occupied_listener_recovery(services, po
     process.kill(); process.wait(timeout=10)
     with socket.socket() as blocker:
         blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        blocker.bind(('127.0.0.1', member['Endpoint']['Port'])); blocker.listen()
+        blocker.bind((member['Endpoint']['Address'], member['Endpoint']['Port'])); blocker.listen()
         services('rds', '--postgres-bin', str(postgres))
         error('InternalError', api.start_db_cluster, DBClusterIdentifier='application')
         failed = api.describe_db_instances(DBInstanceIdentifier='writer')['DBInstances'][0]
@@ -175,6 +176,13 @@ def test_member_data_api_password_rotation_and_default_logs(services, postgres):
     assert sql(postgres, member, state, 'SELECT count(*) FROM saved') == '0'
     data.commit_transaction(resourceArn=member['DBInstanceArn'], secretArn=secret, transactionId=transaction)
     assert data.execute_statement(**dict(request, resourceArn=cluster['DBClusterArn']), sql='SELECT value FROM saved')['records'] == [[{'longValue':42}]]
+    reader = create(api, 'reader')
+    reader_request = dict(request, resourceArn=reader['DBInstanceArn'])
+    assert data.execute_statement(**reader_request, sql='SELECT pg_is_in_recovery()')['records'] == [[{'booleanValue': True}]]
+    error('DatabaseErrorException', data.execute_statement, **reader_request, sql='INSERT INTO saved VALUES(0)')
+    api.failover_db_cluster(DBClusterIdentifier='application', TargetDBInstanceIdentifier='reader')
+    assert data.execute_statement(**reader_request, sql='SELECT pg_is_in_recovery()')['records'] == [[{'booleanValue': False}]]
+    assert data.execute_statement(**request, sql='SELECT pg_is_in_recovery()')['records'] == [[{'booleanValue': True}]]
     sql(postgres, member, state, "DO $$ BEGIN RAISE WARNING 'member-native-output'; END $$")
     until(lambda: any('member-native-output' in e['message'] for e in events(logs, '/aws/rds/cluster/application/postgresql')))
     api.modify_db_cluster(DBClusterIdentifier='application', MasterUserPassword='rotated-member-password', ApplyImmediately=True)
@@ -185,6 +193,7 @@ def test_member_data_api_password_rotation_and_default_logs(services, postgres):
     assert sql(postgres, member, state, 'SELECT value FROM saved', password='rotated-member-password') == '42'
     api.delete_db_instance(DBInstanceIdentifier='writer', SkipFinalSnapshot=True)
     error('BadRequestException', data.execute_statement, **request, sql='SELECT 1')
+    api.delete_db_instance(DBInstanceIdentifier='reader', SkipFinalSnapshot=True)
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
 
 

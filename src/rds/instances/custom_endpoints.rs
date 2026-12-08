@@ -199,7 +199,7 @@ pub(super) async fn reconcile_cluster(
                 if doc["CustomEndpointType"] == "READER" && readers::writer(cluster, instance) {
                     continue;
                 }
-                ports.push(native_port(instance)? as u16);
+                ports.push(members::target_port(cluster, instance)?);
             }
             doc["Status"] = json!(if ports.is_empty() {
                 "inactive"
@@ -299,7 +299,7 @@ pub(super) async fn dispatch(
                     "A cluster can have at most five custom endpoints",
                 ));
             }
-            let port = native_port(&cluster)? as u16;
+            let port = cluster["Port"].as_u64().ok_or_else(|| runtime_error("Missing cluster port"))? as u16;
             let address = (0..256)
                 .find_map(|_| {
                     let bytes = uuid::Uuid::new_v4().into_bytes();

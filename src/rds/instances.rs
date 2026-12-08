@@ -105,8 +105,11 @@ impl Databases {
             if self.bind.is_ipv6() {"::1".to_owned()} else {"127.0.0.1".to_owned()}
         } else {self.bind.to_string()};
         let ca = fs::read_to_string(self.root.join("ca.crt")).map_err(runtime_error)?;
+        let port = if let Some(parent) = &parent {
+            u64::from(members::target_port(parent, &document)?)
+        } else { native_port(&document)? };
         Ok(json!({"ResourceArn":requested,"ResourceId":parent.as_ref().map(|p|&p["DbClusterResourceId"]).unwrap_or(&document[if cluster {"DbClusterResourceId"} else {"DbiResourceId"}]),"Database":document[if cluster {"DatabaseName"} else {"DBName"}],
-            "Address":address,"Port":native_port(&document)?,"ServerName":self.host,"CertificateAuthority":ca}))
+            "Address":address,"Port":port,"ServerName":self.host,"CertificateAuthority":ca}))
     }
     fn directory(&self, document: &Value) -> Result<PathBuf, Error> {
         let id = required(&document["Local"], "Id")?;
@@ -469,8 +472,11 @@ impl Databases {
         // conflict cannot leave an apparently stopped instance running.
         if document["Local"].get("NativePort").is_some() {
             let endpoint = &document["Endpoint"];
-            let relay = json!({"Local":{"Id":format!("{}:endpoint", required(&document["Local"], "Id")?)},"Port":endpoint["Port"]});
-            members::start(self, &relay, required(endpoint, "Address")?.parse().map_err(runtime_error)?,
+            let (address, port) = if let Some(address) = endpoint.as_str() {
+                (address, &document["Port"])
+            } else { (required(endpoint, "Address")?, &endpoint["Port"]) };
+            let relay = json!({"Local":{"Id":format!("{}:endpoint", required(&document["Local"], "Id")?)},"Port":port});
+            members::start(self, &relay, address.parse().map_err(runtime_error)?,
                 vec![native_port(document)? as u16], false)?;
             if let Err(error) = self.start_native(live,document).await {
                 members::stop(self, required(&relay["Local"], "Id")?).await?;
@@ -666,9 +672,9 @@ impl Databases {
     }
     async fn certificate(&self, document: &Value) -> Result<(), Error> {
         let mut hosts = vec![self.host.as_str()];
-        if let Some(address) = document["Endpoint"]["Address"].as_str() { hosts.push(address); }
+        if let Some(address) = document["Endpoint"].as_str().or_else(|| document["Endpoint"]["Address"].as_str()) { hosts.push(address); }
         if let Some(reader) = document["ReaderEndpoint"].as_str() { hosts.push(reader); }
-        for field in ["ProxyHosts", "CustomEndpointHosts"] {
+        for field in ["ProxyHosts", "CustomEndpointHosts", "MemberEndpointHosts"] {
             hosts.extend(document["Local"][field].as_array().into_iter().flatten().filter_map(Value::as_str));
         }
         crate::tls::ensure_certificate_for_hosts(&self.root, &self.directory(document)?, &hosts).await?;

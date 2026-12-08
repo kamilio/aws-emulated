@@ -59,6 +59,19 @@ pub(super) fn handles(
     .get("DBClusterIdentifier")
     .is_some())
 }
+pub(super) fn target_port(cluster: &Value, member: &Value) -> Result<u16, Error> {
+    if readers::writer(cluster, member) {
+        Ok(native_port(cluster)? as u16)
+    } else {
+        readers::selected(cluster, member).and_then(|reader| reader["Port"].as_u64())
+            .map(|port| port as u16).ok_or_else(|| runtime_error("Reader is not available"))
+    }
+}
+fn address(runtime: &Databases, member: &Value) -> Result<IpAddr, Error> {
+    if member["Local"]["PublicEndpoint"] == true {
+        required(&member["Endpoint"], "Address")?.parse().map_err(runtime_error)
+    } else { Ok(runtime.bind) }
+}
 pub(super) fn running(runtime: &Databases, doc: &Value) -> Result<bool, Error> {
     Ok(runtime
         .relays
@@ -217,6 +230,10 @@ fn membership(db: &Connection, ctx: &Context, doc: &Value, deleting: bool) -> Re
             }
         }
     }
+    cluster["Local"]["MemberEndpointHosts"] = json!(cluster["DBClusterMembers"].as_array().unwrap().iter().map(|member| {
+        load(db, ctx, "db", required(member, "DBInstanceIdentifier")?)
+            .map(|doc| doc["Endpoint"]["Address"].clone())
+    }).collect::<Result<Vec<_>, Error>>()?);
     parameters::status(&mut cluster);
     save(
         db,
@@ -340,6 +357,11 @@ fn create(
         "IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"NetworkType":"IPV4","LicenseModel":"postgresql-license","InstanceCreateTime":chrono::Utc::now().to_rfc3339(),
         "PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").map(Value::from).unwrap_or_else(||cluster["PreferredMaintenanceWindow"].clone()),"PreferredBackupWindow":cluster["PreferredBackupWindow"],"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"Tags":tags(input)?,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"ClusterId":cluster["Local"]["Id"]}});
+    if cluster["Local"].get("NativePort").is_some() {
+        doc["Endpoint"]["Port"] = cluster["Port"].clone();
+        doc["Endpoint"]["Address"] = json!(loopback_address(cluster["Port"].as_u64().unwrap() as u16)?);
+        doc["Local"]["PublicEndpoint"] = json!(true);
+    }
     for (key, default) in [
         ("PubliclyAccessible", false),
         ("AutoMinorVersionUpgrade", true),
@@ -412,7 +434,7 @@ pub(super) async fn finish(
                     .is_some_and(|relay| relay.targets.borrow().as_slice() != [port]);
                 if changed {
                     stop(runtime, required(&member["Local"], "Id")?).await?;
-                    if let Err(error) = start(runtime, &member, runtime.bind, vec![port], false) {
+                    if let Err(error) = start(runtime, &member, address(runtime, &member)?, vec![port], false) {
                         member["DBInstanceStatus"] = json!("failed");
                         save_database(store, ctx, &member)?;
                         return Err(error);
@@ -443,6 +465,11 @@ pub(super) async fn finish(
         { stop_child(&mut child).await; }
     }
     runtime.start(live, &cluster).await?;
+    if doc["Local"]["PublicEndpoint"] == true && doc["Local"]["CertificateReady"] != true {
+        runtime.reload(&cluster).await?;
+        readers::reload(runtime, &cluster).await?;
+        doc["Local"]["CertificateReady"] = json!(true);
+    }
     let port = if readers::writer(&cluster, doc) {
         native_port(&cluster)? as u16
     } else {
@@ -457,7 +484,7 @@ pub(super) async fn finish(
     if changed {
         stop(runtime, &id).await?;
     }
-    if let Err(error) = start(runtime, doc, runtime.bind, vec![port], false) {
+    if let Err(error) = start(runtime, doc, address(runtime, doc)?, vec![port], false) {
         doc["DBInstanceStatus"] = json!("failed");
         save_database(store, ctx, doc)?;
         return Err(error);

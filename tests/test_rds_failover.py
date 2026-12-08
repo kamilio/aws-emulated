@@ -129,7 +129,7 @@ def test_failover_rejects_unavailable_cluster_or_reader_without_changing_writer(
     error('InvalidDBClusterStateFault', api.failover_db_cluster, DBClusterIdentifier='application')
     with socket.socket() as blocker:
         blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        blocker.bind(('127.0.0.1', reader['Endpoint']['Port'])); blocker.listen()
+        blocker.bind((reader['Endpoint']['Address'], reader['Endpoint']['Port'])); blocker.listen()
         error('InternalError', api.start_db_cluster, DBClusterIdentifier='application')
         error('InvalidDBInstanceState', api.failover_db_cluster, DBClusterIdentifier='application', TargetDBInstanceIdentifier='reader')
         assert writer(api) == 'writer' and sql(postgres, original, state, 'SELECT value FROM saved') == '42'
@@ -178,7 +178,7 @@ def test_writer_replacement_skips_unavailable_higher_priority_reader(services, p
     api.stop_db_cluster(DBClusterIdentifier='application')
     with socket.socket() as blocker:
         blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        blocker.bind(('127.0.0.1', preferred['Endpoint']['Port'])); blocker.listen()
+        blocker.bind((preferred['Endpoint']['Address'], preferred['Endpoint']['Port'])); blocker.listen()
         error('InternalError', api.start_db_cluster, DBClusterIdentifier='application')
         assert api.describe_db_instances(DBInstanceIdentifier='preferred')['DBInstances'][0]['DBInstanceStatus'] == 'failed'
         if operation == 'failover':

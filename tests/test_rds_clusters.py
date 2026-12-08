@@ -27,6 +27,70 @@ def sql(postgres, cluster, state, statement, **kwargs):
     return instance_sql(postgres, {'Endpoint': {'Address': cluster['Endpoint'], 'Port': cluster['Port']}}, state, statement, **kwargs)
 
 
+@pytest.mark.parametrize('port', [5432, 15432])
+def test_cluster_endpoints_share_configured_port_without_collisions(services, postgres, port):
+    from test_rds_members import create as member
+    process, endpoint, state = services('rds', '--postgres-bin', str(postgres))
+    api = client(endpoint)
+    clusters = [create(api, name, **({} if port == 5432 else {'Port': port})) for name in ['first', 'second']]
+    addresses = set()
+    for cluster in clusters:
+        name = cluster['DBClusterIdentifier']
+        writer = member(api, name + '-writer', cluster=name)
+        sql(postgres, cluster, state, "CREATE TABLE isolated(value text); INSERT INTO isolated VALUES ('" + name + "')")
+        reader = member(api, name + '-reader', cluster=name)
+        custom = api.create_db_cluster_endpoint(DBClusterIdentifier=name,
+            DBClusterEndpointIdentifier=name + '-reads', EndpointType='READER')['Endpoint']
+        hosts = [cluster['Endpoint'], cluster['ReaderEndpoint'], writer['Endpoint']['Address'], reader['Endpoint']['Address'], custom]
+        assert cluster['Port'] == writer['Endpoint']['Port'] == reader['Endpoint']['Port'] == port
+        assert not addresses.intersection(hosts) and len(set(hosts)) == len(hosts)
+        addresses.update(hosts)
+        for host in hosts:
+            until(lambda: sql(postgres, dict(cluster, Endpoint=host), state, 'SELECT value FROM isolated') == name)
+        api.failover_db_cluster(DBClusterIdentifier=name, TargetDBInstanceIdentifier=name + '-reader')
+        assert sql(postgres, cluster, state, 'SELECT value FROM isolated') == name
+    process.terminate(); process.wait(timeout=20)
+    services('rds', '--postgres-bin', str(postgres))
+    for cluster in clusters:
+        name = cluster['DBClusterIdentifier']
+        restored = api.describe_db_clusters(DBClusterIdentifier=name)['DBClusters'][0]
+        assert [restored[k] for k in ['Endpoint', 'ReaderEndpoint', 'Port']] == [cluster[k] for k in ['Endpoint', 'ReaderEndpoint', 'Port']]
+        assert sql(postgres, restored, state, 'SELECT value FROM isolated') == name
+        api.delete_db_cluster_endpoint(DBClusterEndpointIdentifier=name + '-reads')
+        for suffix in ['-reader', '-writer']:
+            api.delete_db_instance(DBInstanceIdentifier=name + suffix)
+        api.delete_db_cluster(DBClusterIdentifier=name, SkipFinalSnapshot=True)
+    for host in addresses:
+        with pytest.raises(OSError): socket.create_connection((host, port), timeout=1)
+
+
+def test_legacy_cluster_and_new_members_keep_saved_endpoints(services, postgres):
+    from test_rds_members import create as member
+    process, endpoint, state = services('rds', '--postgres-bin', str(postgres))
+    api = client(endpoint)
+    cluster = create(api)
+    sql(postgres, cluster, state, 'CREATE TABLE saved(value integer); INSERT INTO saved VALUES(42)')
+    api.stop_db_cluster(DBClusterIdentifier='application')
+    process.terminate(); process.wait(timeout=20)
+    # Older state used the native writer port directly, without a public relay.
+    with sqlite3.connect(state) as db:
+        document = json.loads(db.execute("SELECT document FROM rds_resources WHERE kind='cluster'").fetchone()[0])
+        document['Port'] = document['Local'].pop('NativePort')
+        document['Endpoint'] = '127.0.0.1'
+        document['ReaderEndpoint'] = '127.0.0.2'
+        db.execute("UPDATE rds_resources SET document=? WHERE kind='cluster'", [json.dumps(document)])
+    services('rds', '--postgres-bin', str(postgres))
+    restored = api.start_db_cluster(DBClusterIdentifier='application')['DBCluster']
+    assert restored['Endpoint'] == document['Endpoint'] and restored['Port'] == document['Port']
+    assert sql(postgres, restored, state, 'SELECT value FROM saved') == '42'
+    writer = member(api)
+    reader = member(api, 'reader')
+    assert instance_sql(postgres, writer, state, 'SELECT value FROM saved') == '42'
+    assert instance_sql(postgres, reader, state, 'SELECT value, pg_is_in_recovery() FROM saved') == '42|t'
+    for name in ['reader', 'writer']: api.delete_db_instance(DBInstanceIdentifier=name)
+    api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
+
+
 def test_cluster_native_lifecycle_tags_http_endpoint_and_restart(services, postgres):
     process, endpoint, state = services('rds', '--postgres-bin', str(postgres))
     api = client(endpoint)
@@ -240,7 +304,7 @@ def test_cluster_occupied_port_preserves_sql_and_password_admission_is_atomic(se
     source.kill(); source.wait(timeout=10)
     with socket.socket() as blocker:
         blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        blocker.bind(('127.0.0.1', cluster['Port'])); blocker.listen()
+        blocker.bind((cluster['Endpoint'], cluster['Port'])); blocker.listen()
         services('rds', '--postgres-bin', str(postgres))
         error('InternalError', api.start_db_cluster, DBClusterIdentifier='application')
         failed = api.describe_db_clusters()['DBClusters'][0]

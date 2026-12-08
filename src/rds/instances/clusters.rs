@@ -202,11 +202,14 @@ fn create(
     {
         return Err(invalid("Invalid DatabaseName"));
     }
+    let loopback = readers::endpoint_address(runtime).is_some();
     let port = if let Some(port) = text(input, "Port") {
         port.parse::<u16>()
             .ok()
             .filter(|p| *p >= 1150)
             .ok_or_else(|| invalid("Port must be 1150 to 65535"))?
+    } else if loopback {
+        5432
     } else {
         TcpListener::bind((runtime.bind, 0))
             .map_err(runtime_error)?
@@ -227,6 +230,12 @@ fn create(
         "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
         "AssociatedRoles":[],"EnabledCloudwatchLogsExports":[],"PendingModifiedValues":{},"NetworkType":"IPV4","ClusterCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    if loopback {
+        doc["Endpoint"] = json!(loopback_address(port)?);
+        doc["ReaderEndpoint"] = json!(loopback_address(port)?);
+        doc["Local"]["NativePort"] = json!(TcpListener::bind((runtime.bind, 0))
+            .map_err(runtime_error)?.local_addr().map_err(runtime_error)?.port());
+    }
     let encrypted = snapshot.is_some_and(|source| source["StorageEncrypted"] == true);
     if encrypted && text(input,"StorageEncrypted") == Some("false") { return Err(invalid("An encrypted snapshot cannot be restored without encryption")); }
     doc["StorageEncrypted"] = json!(boolean(input,"StorageEncrypted",encrypted)?);
@@ -386,6 +395,7 @@ async fn finish_failover(
         persist(store, ctx, doc)?;
     }
     // Close every public route to the reader before it becomes writable.
+    members::stop(runtime, &format!("{}:endpoint", required(&doc["Local"], "Id")?)).await?;
     readers::stop_endpoint(runtime, doc).await?;
     custom_endpoints::stop(runtime, doc).await?;
     proxies::stop_target(runtime, doc).await?;
@@ -417,6 +427,7 @@ async fn finish_failover(
     doc["Local"]["Initialized"] = json!(true);
     doc["Status"] = json!("available");
     runtime.reload(doc).await?;
+    runtime.start(live, doc).await?;
     persist(store, ctx, doc)?;
     for entry in doc["DBClusterMembers"].as_array().unwrap() {
         let mut member = load(&*store.lock()?, ctx, "db", required(entry, "DBInstanceIdentifier")?)?;
@@ -453,6 +464,7 @@ pub(super) async fn finish(
         status.as_str(),
         "stopped" | "stopping" | "rebooting" | "deleting"
     ) {
+        members::stop(runtime, &format!("{id}:endpoint")).await?;
         custom_endpoints::stop(runtime, doc).await?;
         readers::stop_endpoint(runtime, doc).await?;
         members::stop_cluster(
@@ -496,7 +508,8 @@ pub(super) async fn finish(
     if status == "stopped" {
         return Ok(());
     }
-    if let Some(address) = readers::endpoint_address(runtime) {
+    if doc["Local"].get("NativePort").is_none()
+        && let Some(address) = readers::endpoint_address(runtime) {
         doc["ReaderEndpoint"] = json!(address.to_string());
     }
     if let Err(error) = runtime.start(live, doc).await {

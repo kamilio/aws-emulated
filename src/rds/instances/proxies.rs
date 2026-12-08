@@ -217,7 +217,7 @@ async fn reconcile_one(
                 {
                     let member = load(&db, ctx, "db", required(member, "DBInstanceIdentifier")?)?;
                     if member["DBInstanceStatus"] == "available" {
-                        reader_ports.push(native_port(&member)? as u16);
+                        reader_ports.push(members::target_port(&selected, &member)?);
                     }
                 }
             }

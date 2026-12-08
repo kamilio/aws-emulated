@@ -20,7 +20,7 @@ fn native(cluster: &Value, reader: &Value) -> Value {
     json!({"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"StorageEncrypted":cluster["StorageEncrypted"],"Port":reader["Port"], "ReaderEndpoint":cluster["ReaderEndpoint"],
         "Local":{"Id":reader["Id"],"SeparateStandby":reader["Separate"],
             "StandbySource":cluster["Local"]["Id"],
-            "Parameters":cluster["Local"]["Parameters"],"ProxyHosts":cluster["Local"]["ProxyHosts"],"CustomEndpointHosts":cluster["Local"]["CustomEndpointHosts"]}})
+            "Parameters":cluster["Local"]["Parameters"],"ProxyHosts":cluster["Local"]["ProxyHosts"],"CustomEndpointHosts":cluster["Local"]["CustomEndpointHosts"],"MemberEndpointHosts":cluster["Local"]["MemberEndpointHosts"]}})
 }
 
 pub(super) fn selected<'a>(cluster: &'a Value, member: &Value) -> Option<&'a Value> {
@@ -384,7 +384,9 @@ pub(super) async fn endpoint(runtime: &Databases, cluster: &Value) -> Result<(),
     if cluster["Status"] != "available" {
         return stop_endpoint(runtime, cluster).await;
     }
-    let Some(address) = endpoint_address(runtime) else {
+    let Some(address) = (if cluster["Local"].get("NativePort").is_some() {
+        Some(required(cluster, "ReaderEndpoint")?.parse().map_err(runtime_error)?)
+    } else { endpoint_address(runtime) }) else {
         return Ok(());
     };
     let has_readers = cluster["DBClusterMembers"]
