@@ -292,6 +292,7 @@ pub(super) async fn dispatch(
     ctx: &Context,
     action: &str,
     input: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     no_filters(input)?;
     let _live = runtime.children.lock().await;
@@ -356,6 +357,11 @@ pub(super) async fn dispatch(
             ));
         }
         let groups = strings(input, "VpcSecurityGroupIds")?;
+        #[cfg(feature = "discovery")]
+        let prepared =
+            network::prepare_proxy(store, ctx, None, &subnets, &groups, services).await?;
+        #[cfg(not(feature = "discovery"))]
+        let prepared: Option<network::Prepared> = None;
         let vpc = {
             let db = store.lock()?;
             let available: bool = db.query_row(
@@ -364,10 +370,10 @@ pub(super) async fn dispatch(
                 |row| row.get(0),
             )?;
             let mut vpc = None;
-            if available {
+            if available || prepared.is_some() {
                 let mut zones = BTreeSet::new();
                 for id in &subnets {
-                    let subnet = network::resource(&db, ctx, "subnet", id, None)?;
+                    let subnet = network::resource(&db, ctx, "subnet", id, prepared.as_ref())?;
                     let selected = required(&subnet, "vpcId")?.to_owned();
                     if vpc.as_ref().is_some_and(|vpc| vpc != &selected) {
                         return Err(invalid("Proxy subnets must belong to one VPC"));
@@ -381,7 +387,7 @@ pub(super) async fn dispatch(
                     ));
                 }
                 for id in &groups {
-                    if network::resource(&db, ctx, "security-group", id, None)?["vpcId"].as_str()
+                    if network::resource(&db, ctx, "security-group", id, prepared.as_ref())?["vpcId"].as_str()
                         != vpc.as_deref()
                     {
                         return Err(invalid("Proxy security groups must belong to its VPC"));
@@ -414,6 +420,7 @@ pub(super) async fn dispatch(
                 "Pool":{"MaxConnectionsPercent":100,"MaxIdleConnectionsPercent":50,"ConnectionBorrowTimeout":120}}});
         if let Some(vpc) = vpc {
             doc["VpcId"] = json!(vpc);
+            doc["Local"]["NetworkSource"] = json!(if prepared.is_some() { "ec2" } else { "local" });
         }
         save_proxy(&*store.lock()?, ctx, &doc)?;
         reconcile_one(store, runtime, ctx, &mut doc).await?;
@@ -494,15 +501,33 @@ pub(super) async fn dispatch(
                 .any(|key| key.starts_with("SecurityGroups."))
             {
                 let groups = strings(input, "SecurityGroups")?;
+                #[cfg(feature = "discovery")]
+                let prepared = network::prepare_proxy(
+                    store,
+                    ctx,
+                    doc["Local"]["NetworkSource"].as_str(),
+                    &[],
+                    &groups,
+                    services,
+                )
+                .await?;
+                #[cfg(not(feature = "discovery"))]
+                let prepared: Option<network::Prepared> = None;
+                if doc["Local"]["NetworkSource"] == "ec2" && prepared.is_none() {
+                    return Err(Error::new(
+                        "ServiceDisabled",
+                        "The proxy requires EC2 discovery",
+                    ));
+                }
                 let db = store.lock()?;
                 let available: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='ec2_resources')",
                     [],
                     |row| row.get(0),
                 )?;
-                if available {
+                if available || prepared.is_some() || doc["Local"]["NetworkSource"] == "local" {
                     for id in &groups {
-                        if network::resource(&db, ctx, "security-group", id, None)?["vpcId"]
+                        if network::resource(&db, ctx, "security-group", id, prepared.as_ref())?["vpcId"]
                             != doc["VpcId"]
                         {
                             return Err(invalid("Proxy security groups must belong to its VPC"));

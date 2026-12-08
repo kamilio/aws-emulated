@@ -161,10 +161,17 @@ def test_proxy_requires_tls_even_when_database_allows_plaintext(services, postgr
     api.delete_db_parameter_group(DBParameterGroupName='plaintext')
 
 
-def test_proxy_validates_colocated_vpc_and_target_placement(emulator, postgres):
+@pytest.mark.parametrize("separate", [False, True])
+def test_proxy_validates_vpc_and_target_placement(emulator, services, postgres, separate, tmp_path):
     from test_rds_discovered_network import network, subnet_group
-    _, endpoint, _ = emulator('--postgres-bin', str(postgres))
-    api, ec2 = client(endpoint), client(endpoint, 'ec2')
+    if separate:
+        services('iam')
+        ec2_process, ec2_endpoint, _ = services('ec2')
+        process, endpoint, state = services('rds', '--postgres-bin', str(postgres))
+    else:
+        process, endpoint, state = emulator('--postgres-bin', str(postgres))
+        ec2_endpoint = endpoint
+    api, ec2 = client(endpoint), client(ec2_endpoint, 'ec2')
     vpc, subnets, security = network(ec2)
     _, foreign_subnets, foreign_security = network(ec2, '10.94')
     subnet_group(api, subnets[:2])
@@ -177,6 +184,10 @@ def test_proxy_validates_colocated_vpc_and_target_placement(emulator, postgres):
     for fields in [dict(VpcSubnetIds=[subnets[0],foreign_subnets[1]]),
                    dict(VpcSubnetIds=[subnets[0],subnets[2]]), dict(VpcSecurityGroupIds=[foreign_security])]:
         error('InvalidParameterValue', api.create_db_proxy, **dict(request, **fields))
+    error('InvalidSubnet', api.create_db_proxy, **dict(request, VpcSubnetIds=[subnets[0], 'subnet-00000000000000000']))
+    error('InvalidParameterValue', api.create_db_proxy, **dict(request, VpcSecurityGroupIds=['sg-00000000000000000']))
+    for scoped in [client(endpoint, region='eu-west-1'), client(endpoint, account='111111111111')]:
+        error('InvalidSubnet', scoped.create_db_proxy, **request)
     assert api.describe_db_proxies()['DBProxies'] == []
     assert api.create_db_proxy(**request)['DBProxy']['VpcId'] == vpc
     error('InvalidParameterValue', api.modify_db_proxy, DBProxyName='placed', SecurityGroups=[foreign_security])
@@ -185,6 +196,26 @@ def test_proxy_validates_colocated_vpc_and_target_placement(emulator, postgres):
     assert api.describe_db_proxy_targets(DBProxyName='placed')['Targets'] == []
     api.register_db_proxy_targets(DBProxyName='placed', DBClusterIdentifiers=['application'])
     assert api.describe_db_proxies()['DBProxies'][0]['VpcId'] == vpc
+    if separate:
+        from test_service_discovery import publish
+        process.kill(); process.wait(timeout=15)
+        services('rds', '--postgres-bin', str(postgres))
+        original = api.describe_db_proxies()['DBProxies'][0]
+        address = {'Endpoint': {'Address': original['Endpoint'], 'Port': 5432}}
+        assert sql(postgres, address, state, 'SELECT 42') == '42'
+        publish(tmp_path, {key: value for key, value in services.endpoints.items() if key != 'ec2'})
+        error('ServiceDisabled', api.modify_db_proxy, DBProxyName='placed', SecurityGroups=[security])
+        assert api.describe_db_proxies()['DBProxies'][0] == original
+        publish(tmp_path, services.endpoints)
+        ec2_process.kill(); ec2_process.wait(timeout=15)
+        error('InternalError', api.modify_db_proxy, DBProxyName='placed', SecurityGroups=[security])
+        error('InternalError', api.create_db_proxy, **dict(request, DBProxyName='unavailable'))
+        assert api.describe_db_proxies()['DBProxies'] == [original]
+        assert sql(postgres, address, state, 'SELECT 43') == '43'
+        services('ec2')
+        ec2.delete_security_group(GroupId=security)
+        error('InvalidParameterValue', api.modify_db_proxy, DBProxyName='placed', SecurityGroups=[security])
+        assert api.describe_db_proxies()['DBProxies'] == [original]
     api.delete_db_proxy(DBProxyName='placed')
     for name in ['application', 'foreign']:
         api.delete_db_cluster(DBClusterIdentifier=name, SkipFinalSnapshot=True)

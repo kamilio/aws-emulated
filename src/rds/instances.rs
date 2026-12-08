@@ -733,7 +733,7 @@ pub async fn dispatch_discovered(
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     if action.contains("DBProx") {
-        return proxies::dispatch(store, databases, ctx, action, input).await;
+        return proxies::dispatch(store, databases, ctx, action, input, #[cfg(feature = "discovery")] services).await;
     }
     if matches!(
         action,

@@ -160,48 +160,121 @@ pub(super) async fn prepare(
             token: Some(token),
         }));
     }
-    let mut fields = vec![
-        ("Action".to_owned(), "DescribeSubnets".to_owned()),
-        ("Version".into(), "2016-11-15".into()),
-    ];
-    for (index, id) in ids.iter().enumerate() {
-        fields.push((format!("SubnetId.{}", index + 1), id.clone()));
-    }
-    let fields: Vec<_> = fields
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let response = services.query(ctx, "ec2", &fields).await.map_err(|error| {
-        if error.code.starts_with("InvalidSubnetID.") {
-            Error::new(
-                "InvalidSubnet",
-                "Subnet does not exist in this account and region",
-            )
-        } else {
-            error
-        }
-    })?;
-    let xml = roxmltree::Document::parse(&response)
-        .map_err(|_| Error::internal("Invalid EC2 subnet response"))?;
-    let mut resources = json!({"subnet":{}});
-    for item in xml
-        .descendants()
-        .filter(|n| n.has_tag_name("subnetSet"))
-        .flat_map(|n| n.children().filter(|n| n.has_tag_name("item")))
-    {
-        let field = |key| {
-            item.children()
-                .find(|n| n.has_tag_name(key))
-                .and_then(|n| n.text())
-        };
-        let id = field("subnetId").ok_or_else(|| Error::internal("Missing EC2 subnet ID"))?;
-        resources["subnet"][id] = json!({"subnetId":id,"vpcId":field("vpcId"),"availabilityZone":field("availabilityZone")});
-    }
+    let resources = describe(ctx, services, &ids, &[]).await?;
     Ok(Some(Prepared {
         group,
         resources,
         token: None,
     }))
+}
+
+#[cfg(feature = "discovery")]
+pub(super) async fn prepare_proxy(
+    store: &Store,
+    ctx: &Context,
+    source: Option<&str>,
+    subnets: &[String],
+    groups: &[String],
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Option<Prepared>, Error> {
+    if source != Some("ec2") {
+        let local: bool = store.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='ec2_resources')",
+            [],
+            |row| row.get(0),
+        )?;
+        if local || source == Some("local") {
+            return Ok(None);
+        }
+        let Some(services) = services else {
+            return Ok(None);
+        };
+        match services.endpoint("ec2") {
+            Ok(_) => {}
+            Err(error) if error.code == "ServiceDisabled" => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    let services = services
+        .ok_or_else(|| Error::new("ServiceDisabled", "The proxy requires EC2 discovery"))?;
+    Ok(Some(Prepared {
+        group: None,
+        resources: describe(ctx, services, subnets, groups).await?,
+        token: None,
+    }))
+}
+
+#[cfg(feature = "discovery")]
+async fn describe(
+    ctx: &Context,
+    services: &crate::discovery::Discovery,
+    subnets: &[String],
+    groups: &[String],
+) -> Result<Value, Error> {
+    let mut resources = json!({"subnet":{},"security-group":{}});
+    for (kind, action, parameter, collection, id_field, ids) in [
+        (
+            "subnet",
+            "DescribeSubnets",
+            "SubnetId",
+            "subnetSet",
+            "subnetId",
+            subnets,
+        ),
+        (
+            "security-group",
+            "DescribeSecurityGroups",
+            "GroupId",
+            "securityGroupInfo",
+            "groupId",
+            groups,
+        ),
+    ] {
+        if ids.is_empty() {
+            continue;
+        }
+        let mut fields = vec![
+            ("Action".to_owned(), action.to_owned()),
+            ("Version".into(), "2016-11-15".into()),
+        ];
+        for (index, id) in ids.iter().enumerate() {
+            fields.push((format!("{parameter}.{}", index + 1), id.clone()));
+        }
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let response = services.query(ctx, "ec2", &fields).await.map_err(|error| {
+            if error.code.starts_with("InvalidSubnetID.") {
+                Error::new(
+                    "InvalidSubnet",
+                    "Subnet does not exist in this account and region",
+                )
+            } else if error.code.starts_with("InvalidGroup.") {
+                invalid("Security group does not exist in this account and region")
+            } else {
+                error
+            }
+        })?;
+        let xml = roxmltree::Document::parse(&response)
+            .map_err(|_| Error::internal("Invalid EC2 network response"))?;
+        for item in xml
+            .descendants()
+            .filter(|n| n.has_tag_name(collection))
+            .flat_map(|n| n.children().filter(|n| n.has_tag_name("item")))
+        {
+            let field = |key| {
+                item.children()
+                    .find(|n| n.has_tag_name(key))
+                    .and_then(|n| n.text())
+            };
+            let id = field(id_field)
+                .ok_or_else(|| Error::internal("Missing EC2 network resource ID"))?;
+            resources[kind][id] =
+                json!({id_field:id,"vpcId":field("vpcId"),"availabilityZone":field("availabilityZone")});
+        }
+    }
+    Ok(resources)
 }
 
 #[cfg(feature = "discovery")]
