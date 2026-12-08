@@ -932,12 +932,18 @@ pub(super) async fn dispatch(
             if !matches!(text(&doc, "Status"), Some("available" | "stopped")) {
                 return Err(state_error("Cluster must be available or stopped"));
             }
+            #[cfg(feature = "discovery")]
+            let prepared = network::prepare_update(store, ctx, input, &doc, services).await?;
+            #[cfg(not(feature = "discovery"))]
+            let prepared: Option<network::Prepared> = None;
+            network::security_groups(&*store.lock()?, ctx, input, &doc, prepared.as_ref())?;
             for (key, value) in input
                 .as_object()
                 .ok_or_else(|| invalid("Expected Query fields"))?
             {
                 match key.as_str() {
                     "Action" | "Version" | "DBClusterIdentifier" | "MasterUserPassword" => {}
+                    key if key == "VpcSecurityGroupIds" || key.starts_with("VpcSecurityGroupIds.") => {}
                     key if key.starts_with("ServerlessV2ScalingConfiguration.") => {}
                     "ApplyImmediately" | "AllowMajorVersionUpgrade" => {
                         boolean(input, key, false)?;
@@ -1008,9 +1014,10 @@ pub(super) async fn dispatch(
                     return Err(error);
                 }
                 password(runtime, store, ctx, &mut doc).await?;
-            } else {
+            } else if !network::changing_groups(input) {
                 persist(store, ctx, &doc)?;
             }
+            network::modify_groups(store, ctx, input, &mut doc, prepared.as_ref())?;
             if input.get("BackupRetentionPeriod").is_some() {
                 if doc["Status"] == "available" {
                     runtime.reload(&doc).await?;
@@ -1093,7 +1100,7 @@ pub(super) async fn dispatch(
         Ok(json!({"DBCluster":public(doc)}))
     }.await;
     #[cfg(feature = "discovery")]
-    if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime" | "DeleteDBCluster")
+    if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime" | "ModifyDBCluster" | "DeleteDBCluster")
         && let Err(error) = network::cleanup(store, services).await
     {
         tracing::warn!(%error,"Cluster network cleanup will retry");

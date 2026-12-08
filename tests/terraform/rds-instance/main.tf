@@ -72,6 +72,11 @@ resource "aws_security_group" "database" {
   name   = "local-postgres"
   vpc_id = aws_vpc.database.id
 }
+variable "replace_security_group" { default = false }
+resource "aws_security_group" "replacement" {
+  name   = "local-postgres-replacement"
+  vpc_id = aws_vpc.database.id
+}
 resource "aws_db_instance" "database" {
   identifier              = "local-postgres"
   engine                  = "postgres"
@@ -83,7 +88,7 @@ resource "aws_db_instance" "database" {
   password                = var.database_password
   db_subnet_group_name    = aws_db_subnet_group.database.name
   parameter_group_name    = aws_db_parameter_group.database.name
-  vpc_security_group_ids  = [aws_security_group.database.id]
+  vpc_security_group_ids  = [var.replace_security_group ? aws_security_group.replacement.id : aws_security_group.database.id]
   backup_retention_period = 0
   skip_final_snapshot     = true
   deletion_protection     = var.database_protected

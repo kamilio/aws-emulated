@@ -10,6 +10,7 @@ variable "service_endpoints" {
   default = {}
 }
 variable "revision" { default = "one" }
+variable "replace_security_group" { default = false }
 variable "password" {
   default   = "terraform-cluster-password"
   sensitive = true
@@ -22,9 +23,28 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
+    ec2            = lookup(var.service_endpoints, "ec2", var.endpoint)
     rds            = lookup(var.service_endpoints, "rds", var.endpoint)
     secretsmanager = lookup(var.service_endpoints, "secretsmanager", var.endpoint)
   }
+}
+resource "aws_vpc" "database" {
+  cidr_block = "10.96.0.0/16"
+}
+resource "aws_subnet" "database" {
+  count             = 2
+  vpc_id            = aws_vpc.database.id
+  cidr_block        = "10.96.${count.index}.0/24"
+  availability_zone = "us-east-1${count.index == 0 ? "a" : "b"}"
+}
+resource "aws_db_subnet_group" "database" {
+  name       = "native-cluster"
+  subnet_ids = aws_subnet.database[*].id
+}
+resource "aws_security_group" "database" {
+  count  = 2
+  name   = "native-cluster-${count.index}"
+  vpc_id = aws_vpc.database.id
 }
 resource "aws_rds_cluster" "database" {
   cluster_identifier      = "native-cluster"
@@ -38,6 +58,8 @@ resource "aws_rds_cluster" "database" {
   apply_immediately       = true
   enable_http_endpoint    = true
   storage_encrypted       = false
+  db_subnet_group_name    = aws_db_subnet_group.database.name
+  vpc_security_group_ids  = [aws_security_group.database[var.replace_security_group ? 1 : 0].id]
   tags                    = { Revision = var.revision }
 }
 resource "aws_secretsmanager_secret" "database" {

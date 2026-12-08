@@ -16,6 +16,7 @@ pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reas
 
 @pytest.mark.parametrize('version', ['6.74.0', '5.100.0'])
 def test_independent_member_terraform_lifecycle(services, postgres, tmp_path, version):
+    services('ec2')
     rds_process, rds_endpoint, rds_state = services('rds', '--postgres-bin', str(postgres))
     secrets_process, secrets_endpoint, _ = services('secretsmanager')
     data_process, endpoint, _ = services('rds-data')
@@ -60,8 +61,11 @@ def test_independent_member_terraform_lifecycle(services, postgres, tmp_path, ve
     # RDS password is write-only; importing needs one apply to restore that provider value.
     run('apply', '-auto-approve')
     assert 'No changes' in run('plan', '-detailed-exitcode')
-    variables += ['-var=revision=two', '-var=password=rotated-terraform-data-api', '-var=instance_class=db.r6g.large']
+    variables += ['-var=replace_security_group=true', '-var=revision=two', '-var=password=rotated-terraform-data-api', '-var=instance_class=db.r6g.large']
     run('apply', '-auto-approve')
+    changed_groups=rds.describe_db_clusters(DBClusterIdentifier='native-cluster')['DBClusters'][0]['VpcSecurityGroups']
+    assert changed_groups and changed_groups!=next(iter(member_endpoints.values()))['VpcSecurityGroups']
+    assert all(member['VpcSecurityGroups']==changed_groups for member in rds.describe_db_instances()['DBInstances'])
     assert execute('SELECT value FROM saved')['records'] == [[{'stringValue': 'persisted'}]]
     assert 'No changes' in run('plan', '-detailed-exitcode')
     # Out-of-band drift in management is repaired without touching SQL data.

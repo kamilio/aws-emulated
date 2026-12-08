@@ -135,31 +135,9 @@ pub(super) async fn prepare(
         let cluster = matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime");
         let owner = arn(ctx, if cluster {"cluster"} else {"db"}, &name(input, if cluster {"DBClusterIdentifier"}
             else if action == "RestoreDBInstanceToPointInTime" {"TargetDBInstanceIdentifier"} else {"DBInstanceIdentifier"})?);
-        let token = uuid::Uuid::new_v4().to_string();
-        // The runtime's operation lock spans this intent through instance commit.
-        // Cleanup can therefore distinguish interrupted creation from active work.
-        store.lock()?.execute(
-            "INSERT INTO rds_networks(token,account,region) VALUES(?1,?2,?3)",
-            params![token, ctx.account, ctx.region],
-        )?;
-        let response = services
-            .json(
-                ctx,
-                "ec2",
-                "AwsEmulatedEc2.AcquireRdsNetwork",
-                &json!({"token":token,"owner":owner,"subnets":ids,"groups":groups}),
-            )
-            .await?;
-        if response["token"] != token || response["owner"] != owner {
-            return Err(Error::internal(
-                "EC2 did not acknowledge RDS network ownership",
-            ));
-        }
-        return Ok(Some(Prepared {
-            group,
-            resources: response["resources"].clone(),
-            token: Some(token),
-        }));
+        let mut prepared = acquire(store, ctx, &owner, &ids, &groups, services).await?;
+        prepared.group = group;
+        return Ok(Some(prepared));
     }
     let resources = describe(ctx, services, &ids, &[]).await?;
     Ok(Some(Prepared {
@@ -167,6 +145,120 @@ pub(super) async fn prepare(
         resources,
         token: None,
     }))
+}
+
+#[cfg(feature = "discovery")]
+async fn acquire(
+    store: &Store,
+    ctx: &Context,
+    owner: &str,
+    subnets: &[String],
+    groups: &[String],
+    services: &crate::discovery::Discovery,
+) -> Result<Prepared, Error> {
+    let token = uuid::Uuid::new_v4().to_string();
+    // The runtime's operation lock spans this intent through database commit.
+    // An interrupted update leaves the old reservation intact; cleanup releases
+    // only reservations that no database or Aurora member references.
+    store.lock()?.execute(
+        "INSERT INTO rds_networks(token,account,region) VALUES(?1,?2,?3)",
+        params![token, ctx.account, ctx.region],
+    )?;
+    let response = services.json(ctx, "ec2", "AwsEmulatedEc2.AcquireRdsNetwork",
+        &json!({"token":token,"owner":owner,"subnets":subnets,"groups":groups})).await?;
+    if response["token"] != token || response["owner"] != owner {
+        return Err(Error::internal("EC2 did not acknowledge RDS network ownership"));
+    }
+    Ok(Prepared { group: None, resources: response["resources"].clone(), token: Some(token) })
+}
+
+pub(super) fn changing_groups(input: &Value) -> bool {
+    input.as_object().is_some_and(|fields| fields.keys().any(|key|
+        key == "VpcSecurityGroupIds" || key.starts_with("VpcSecurityGroupIds.")))
+}
+
+#[cfg(feature = "discovery")]
+pub(super) async fn prepare_update(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    document: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Option<Prepared>, Error> {
+    if !changing_groups(input) || document["Local"].get("NetworkToken").is_none() {
+        return Ok(None);
+    }
+    let cluster = document.get("DBClusterArn").is_some();
+    let group = if cluster { &document["Local"]["SubnetGroup"] } else { &document["DBSubnetGroup"] };
+    // Preserve the database's existing subnets; this request changes only security groups.
+    let subnets = group["Subnets"].as_array().ok_or_else(|| invalid("Invalid database subnet group"))?
+        .iter().map(|s| required(s, "SubnetIdentifier").map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
+    let groups = members(input, "VpcSecurityGroupIds")?.into_values()
+        .map(|g| required(&g, "Value").map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
+    let services = services.ok_or_else(|| Error::new("ServiceDisabled", "The database requires EC2 discovery"))?;
+    Ok(Some(acquire(store, ctx, required(document, if cluster { "DBClusterArn" } else { "DBInstanceArn" })?,
+        &subnets, &groups, services).await?))
+}
+
+pub(super) fn security_groups(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    document: &Value,
+    prepared: Option<&Prepared>,
+) -> Result<Option<Value>, Error> {
+    if !changing_groups(input) { return Ok(None); }
+    if document["Local"].get("NetworkToken").is_some() && prepared.is_none() {
+        return Err(Error::new("ServiceDisabled", "The database requires EC2 discovery"));
+    }
+    let group = if document.get("DBClusterArn").is_some() { &document["Local"]["SubnetGroup"] } else { &document["DBSubnetGroup"] };
+    let vpc = required(group, "VpcId")?;
+    let ids = members(input, "VpcSecurityGroupIds")?;
+    if ids.is_empty() || ids.len() > 20 { return Err(invalid("Supply 1 to 20 VPC security groups")); }
+    let mut groups = Vec::new();
+    for item in ids.into_values() {
+        let id = required(&item, "Value")?;
+        if resource(db, ctx, "security-group", id, prepared)?["vpcId"] != vpc {
+            return Err(invalid("Security group must belong to the database VPC"));
+        }
+        groups.push(json!({"VpcSecurityGroupId":id,"Status":"active"}));
+    }
+    Ok(Some(json!(groups)))
+}
+
+pub(super) fn modify_groups(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    document: &mut Value,
+    prepared: Option<&Prepared>,
+) -> Result<(), Error> {
+    if !changing_groups(input) { return Ok(()); }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    document["VpcSecurityGroups"] = security_groups(&tx, ctx, input, document, prepared)?.unwrap();
+    if let Some(token) = prepared.and_then(|p| p.token.as_ref()) {
+        document["Local"]["NetworkToken"] = json!(token);
+    }
+    let cluster = document.get("DBClusterArn").is_some();
+    if cluster {
+        for entry in document["DBClusterMembers"].as_array().into_iter().flatten() {
+            let name = required(entry, "DBInstanceIdentifier")?;
+            let mut member = load(&tx, ctx, "db", name)?;
+            if member["Local"]["ClusterId"] != document["Local"]["Id"] {
+                return Err(Error::internal("Aurora member belongs to a different cluster"));
+            }
+            member["VpcSecurityGroups"] = document["VpcSecurityGroups"].clone();
+            if let Some(token) = document["Local"].get("NetworkToken") {
+                member["Local"]["NetworkToken"] = token.clone();
+            }
+            save(&tx, ctx, "db", name, &member)?;
+        }
+    }
+    save(&tx, ctx, if cluster { "cluster" } else { "db" },
+        required(document, if cluster { "DBClusterIdentifier" } else { "DBInstanceIdentifier" })?, document)?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(feature = "discovery")]

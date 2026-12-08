@@ -79,8 +79,11 @@ def test_terraform_postgres_sql_restart_update_destroy(emulator, services, postg
     if independent:assert iam.get_role(RoleName='AWSServiceRoleForRDS')['Role']['RoleId']==role['RoleId']
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert sql(postgres, instance, state, 'SELECT name FROM items;', password='terraform-local-password') == 'Terraform SQL'
-    variables += ['-var=max_connections=120', '-var=log_statement=all', '-var=database_password=rotated-terraform-password', '-var=database_protected=true']
+    variables += ['-var=replace_security_group=true', '-var=max_connections=120', '-var=log_statement=all', '-var=database_password=rotated-terraform-password', '-var=database_protected=true']
     run('apply', '-auto-approve', *variables)
+    updated=api.describe_db_instances(DBInstanceIdentifier='local-postgres')['DBInstances'][0]
+    assert updated['VpcSecurityGroups']!=instance['VpcSecurityGroups']
+    assert updated['Endpoint']==instance['Endpoint'] and updated['DbiResourceId']==instance['DbiResourceId']
     assert 'No changes' in run('plan', '-detailed-exitcode', *variables)
     assert sql(postgres, instance, state, 'SELECT name FROM items;', password='rotated-terraform-password') == 'Terraform SQL'
     assert sql(postgres, instance, state, 'SHOW max_connections; SHOW log_statement;', password='rotated-terraform-password') == '100\nall'

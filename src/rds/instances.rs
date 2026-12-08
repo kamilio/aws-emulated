@@ -1017,12 +1017,18 @@ pub async fn dispatch_discovered(
                     "Instance must be available or stopped",
                 ));
             }
+            #[cfg(feature = "discovery")]
+            let prepared = network::prepare_update(store, ctx, input, &document, services).await?;
+            #[cfg(not(feature = "discovery"))]
+            let prepared: Option<network::Prepared> = None;
+            network::security_groups(&*store.lock()?, ctx, input, &document, prepared.as_ref())?;
             for (key, value) in input
                 .as_object()
                 .ok_or_else(|| invalid("Expected Query fields"))?
             {
                 match key.as_str() {
                     "Action" | "Version" | "DBInstanceIdentifier" | "MasterUserPassword" => {}
+                    key if key == "VpcSecurityGroupIds" || key.starts_with("VpcSecurityGroupIds.") => {}
                     "ManageMasterUserPassword" if value == "true" || value == "false" => {}
                     "MasterUserSecretKmsKeyId" => {}
                     "RotateMasterUserPassword" if value == "true" || value == "false" => {}
@@ -1042,9 +1048,10 @@ pub async fn dispatch_discovered(
                                     .and_then(|v| v.split('.').next()) => {}
                     "ApplyImmediately" if value == "true" => {}
                     "ApplyImmediately" if value == "false"
-                        && input.get("MaxAllocatedStorage").is_some()
+                        && (input.get("MaxAllocatedStorage").is_some() || network::changing_groups(input))
                         && input.as_object().unwrap().keys().all(|key| matches!(key.as_str(),
-                            "Action" | "Version" | "DBInstanceIdentifier" | "MaxAllocatedStorage" | "ApplyImmediately")) => {}
+                            "Action" | "Version" | "DBInstanceIdentifier" | "MaxAllocatedStorage" | "ApplyImmediately" | "VpcSecurityGroupIds")
+                            || key.starts_with("VpcSecurityGroupIds.")) => {}
                     "ApplyImmediately" => {
                         return Err(Error::unsupported(
                             "Deferred RDS modifications; set ApplyImmediately=true",
@@ -1121,7 +1128,11 @@ pub async fn dispatch_discovered(
             }
             readers::catch_up(databases,&document).await?;
             multi_az::modify(databases,store,ctx,&mut live,input,&mut document).await?;
-            save_database(store, ctx, &document)?;
+            if network::changing_groups(input) {
+                network::modify_groups(store, ctx, input, &mut document, prepared.as_ref())?;
+            } else {
+                save_database(store, ctx, &document)?;
+            }
             if input.get("BackupRetentionPeriod").is_some() {
                 if document["DBInstanceStatus"] == "available" {
                     databases.reload(&document).await?;
@@ -1260,7 +1271,7 @@ pub async fn dispatch_discovered(
     #[cfg(feature = "discovery")]
     if matches!(
         action,
-        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" | "RestoreDBInstanceToPointInTime" | "DeleteDBInstance"
+        "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" | "RestoreDBInstanceToPointInTime" | "ModifyDBInstance" | "DeleteDBInstance"
     ) && let Err(error) = network::cleanup(store, services).await
     {
         tracing::warn!(%error, "RDS network cleanup will retry");
