@@ -169,6 +169,7 @@ fn complete(
         [required(doc, "executionArn")?],
     )?;
     history(db, required(doc, "executionArn")?, kind, details)?;
+    metrics::emit(db, doc)?;
     events::emit(db, doc)
 }
 pub(super) fn handle(
@@ -259,6 +260,7 @@ pub(super) fn handle(
             "ExecutionStarted",
             json!({"input":raw,"inputDetails":{"truncated":false},"roleArn":snapshot["roleArn"]}),
         )?;
+        metrics::emit(db, &doc)?;
         events::emit(db, &doc)?;
         return Ok(json!({"executionArn":execution_arn,"startDate":clock}));
     }
@@ -818,7 +820,8 @@ pub(super) fn step(
                 || service == "sqs" && cfg!(feature = "sqs")
                 || service == "sns" && cfg!(feature = "sns")
                 || service == "dynamodb" && cfg!(feature = "dynamodb")
-                || service == "lambda" && cfg!(feature = "lambda");
+                || service == "lambda" && cfg!(feature = "lambda")
+                || service == "ecs" && cfg!(any(feature = "ecs", feature = "discovery"));
             if !enabled && cached.is_none() {
                 return Err(Error::new(
                     "ServiceDisabled",
@@ -913,6 +916,12 @@ pub(super) fn step(
                         "UPDATE stepfunctions_callbacks SET timeout_seconds=?2 WHERE task=?1",
                         params![id, timeout as i64],
                     )?;
+                    runtime["task"] = json!(id);
+                    return Ok(deadline);
+                }
+                if service == "ecs" {
+                    let deadline = clock + timeout as f64;
+                    let id = ecs::schedule(db, ctx, required(doc, "executionArn")?, resource, &input, deadline)?;
                     runtime["task"] = json!(id);
                     return Ok(deadline);
                 }

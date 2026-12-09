@@ -391,6 +391,25 @@ fn dead_letter_input(terminal: &Value) -> Value {
     json!({"MessageBody":terminal["Request"].to_string(),"MessageAttributes":attributes})
 }
 
+fn metric(db: &Connection, ctx: &Context, document: &Value, name: &str) -> Result<(), Error> {
+    let group = document["GroupName"].as_str().unwrap_or("default");
+    let sample = |dimensions: Value| json!({"MetricName":name,"Value":1,"Unit":"Count","Timestamp":now(),"Dimensions":dimensions});
+    crate::service_metrics::enqueue(db, ctx, &json!({"Namespace":"AWS/Scheduler","MetricData":[
+        sample(json!([])),sample(json!([{"Name":"ScheduleGroup","Value":group}]))
+    ]}))
+}
+
+fn attempt_metrics(db: &Connection, ctx: &Context, document: &Value, error: Option<&Error>) -> Result<(), Error> {
+    metric(db, ctx, document, "InvocationAttemptCount")?;
+    if let Some(error) = error {
+        metric(db, ctx, document, "TargetErrorCount")?;
+        if error.code.contains("Throttl") || error.code == "TooManyRequestsException" {
+            metric(db, ctx, document, "TargetErrorThrottledCount")?;
+        }
+    }
+    Ok(())
+}
+
 fn dead_letter(_db: &Connection, target: &Value, terminal: &Value) -> Result<(), Error> {
     let Some(_arn) = target["DeadLetterConfig"]["Arn"].as_str() else {
         return Ok(());
@@ -595,6 +614,7 @@ fn deliver_one(
         match result {
             Ok(()) => {
                 tx.execute_batch("RELEASE scheduler_delivery")?;
+                attempt_metrics(&tx, &ctx, &document, None)?;
                 tx.execute("DELETE FROM scheduler_deliveries WHERE id=?1", [&id])?;
                 count += 1;
                 tx.commit()?;
@@ -610,12 +630,14 @@ fn deliver_one(
                     tx.commit()?;
                     return Ok(count);
                 }
+                if !expired { attempt_metrics(&tx, &ctx, &document, Some(&error))?; }
                 if expired
                     || attempts
                         >= target["RetryPolicy"]["MaximumRetryAttempts"]
                             .as_i64()
                             .unwrap_or(185)
                 {
+                    metric(&tx, &ctx, &document, "InvocationDroppedCount")?;
                     terminal = Some(
                         json!({"Request":request,"Attributes":{"ERROR_CODE":error.code,"ERROR_MESSAGE":error.message,"EXECUTION_ID":execution,"EXHAUSTED_RETRY_CONDITION":if expired {"MaximumEventAgeInSeconds"} else {"MaximumRetryAttempts"},"IS_PAYLOAD_TRUNCATED":"false","RETRY_ATTEMPTS":attempts.to_string(),"SCHEDULED_TIME":stamp(scheduled)?,"SCHEDULE_ARN":document["Arn"],"TARGET_ARN":target["Arn"]}}),
                     );
@@ -654,11 +676,13 @@ fn deliver_one(
     match result {
         Ok(()) => {
             tx.execute_batch("RELEASE scheduler_deadletter")?;
+            if target["DeadLetterConfig"]["Arn"].is_string() { metric(&tx, &ctx, &document, "InvocationsSentToDeadLetterCount")?; }
             tx.execute("DELETE FROM scheduler_deliveries WHERE id=?1", [&id])?;
             count += 1;
         }
         Err(error) => {
             tx.execute_batch("ROLLBACK TO scheduler_deadletter; RELEASE scheduler_deadletter")?;
+            if error.code != "ServiceDisabled" { metric(&tx, &ctx, &document, "InvocationsFailedToBeSentToDeadLetterCount")?; }
             tx.execute("UPDATE scheduler_deliveries SET terminal=?2,available=?3,last_error=?4 WHERE id=?1",params![id,terminal.to_string(),clock+1.0,error.to_string()])?;
         }
     }

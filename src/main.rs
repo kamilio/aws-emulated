@@ -689,6 +689,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(any(feature = "stepfunctions", feature = "scheduler"))]
+    let service_metrics = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(200));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::service_metrics::deliver(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error,"Service metric delivery will retry");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "stepfunctions")]
+    aws_mock::stepfunctions::recover_ecs_tasks(&app.store)?;
+    #[cfg(feature = "stepfunctions")]
+    let workflow_ecs_tasks = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    result = tasks.join_next(), if !tasks.is_empty() => {
+                        if let Some(Err(error)) = result { tracing::error!(%error,"Workflow ECS worker failed"); }
+                    }
+                }
+                let Some(app) = app.upgrade() else { break };
+                while tasks.len() < 8 {
+                    match aws_mock::stepfunctions::claim_ecs_task(&app.store, &app.endpoint) {
+                        Ok(Some(task)) => {
+                            let app = app.clone();
+                            tasks.spawn(async move {
+                                if let Err(error) = task.deliver(&app.store,
+                                    #[cfg(feature = "ecs")] &app.tasks,
+                                    app.services.as_ref(),
+                                ).await { tracing::error!(%error,"Workflow ECS delivery failed"); }
+                            });
+                        }
+                        Ok(None) => break,
+                        Err(error) => { tracing::error!(%error,"Unable to claim workflow ECS task"); break; }
+                    }
+                }
+            }
+        })
+    };
     #[cfg(all(feature = "stepfunctions", feature = "lambda"))]
     aws_mock::stepfunctions::recover_tasks(&app.store)?;
     #[cfg(all(feature = "stepfunctions", feature = "lambda"))]
@@ -1643,6 +1693,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         s3_notifications.abort();
         let _ = s3_notifications.await;
     }
+    #[cfg(any(feature = "stepfunctions", feature = "scheduler"))]
+    { service_metrics.abort(); let _ = service_metrics.await; }
+    #[cfg(feature = "stepfunctions")]
+    { workflow_ecs_tasks.abort(); let _ = workflow_ecs_tasks.await; }
     #[cfg(feature = "stepfunctions")]
     workflow_worker.abort();
     #[cfg(feature = "stepfunctions")]

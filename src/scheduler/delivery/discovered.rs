@@ -26,17 +26,26 @@ pub(super) async fn deliver(
         let result = async {
             discovery(services)?.send_queue(arn, &dead_letter_input(&terminal)).await
         }.await;
-        let db = store.lock()?;
-        return match result {
-            Ok(_) => Ok(Some(db.execute(
-                "DELETE FROM scheduler_deliveries WHERE id=?1 AND attempts=?2 AND terminal IS ?3",
-                params![id, attempts, row.7],
-            )?)),
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let ctx = context(account.clone(), region.clone());
+        let result = match result {
+            Ok(_) => {
+                let count = tx.execute(
+                    "DELETE FROM scheduler_deliveries WHERE id=?1 AND attempts=?2 AND terminal IS ?3",
+                    params![id, attempts, row.7],
+                )?;
+                if count > 0 { metric(&tx, &ctx, &document, "InvocationsSentToDeadLetterCount")?; }
+                Ok(Some(count))
+            },
             Err(error) => {
-                db.execute("UPDATE scheduler_deliveries SET available=?4,last_error=?5 WHERE id=?1 AND attempts=?2 AND terminal IS ?3", params![id,attempts,row.7,now()+1.0,error.to_string()])?;
+                if error.code != "ServiceDisabled" { metric(&tx, &ctx, &document, "InvocationsFailedToBeSentToDeadLetterCount")?; }
+                tx.execute("UPDATE scheduler_deliveries SET available=?4,last_error=?5 WHERE id=?1 AND attempts=?2 AND terminal IS ?3", params![id,attempts,row.7,now()+1.0,error.to_string()])?;
                 Ok(Some(0))
             }
         };
+        tx.commit()?;
+        return result;
     }
     if source == "local" {
         return Ok(None);
@@ -90,6 +99,7 @@ pub(super) async fn deliver(
     let mut count = 0;
     match result {
         Ok(()) => {
+            attempt_metrics(&tx, &ctx, &document, None)?;
             count = tx.execute("DELETE FROM scheduler_deliveries WHERE id=?1", [id])?;
         }
         Err(error) if error.code == "ServiceDisabled" => {
@@ -99,12 +109,14 @@ pub(super) async fn deliver(
             )?;
         }
         Err(error) => {
+            if !expired { attempt_metrics(&tx, &ctx, &document, Some(&error))?; }
             if expired
                 || *attempts
                     >= target["RetryPolicy"]["MaximumRetryAttempts"]
                         .as_i64()
                         .unwrap_or(185)
             {
+                metric(&tx, &ctx, &document, "InvocationDroppedCount")?;
                 let terminal = json!({"Request":request,"Attributes":{"ERROR_CODE":error.code,"ERROR_MESSAGE":error.message,"EXECUTION_ID":execution,"EXHAUSTED_RETRY_CONDITION":if expired {"MaximumEventAgeInSeconds"} else {"MaximumRetryAttempts"},"IS_PAYLOAD_TRUNCATED":"false","RETRY_ATTEMPTS":attempts.to_string(),"SCHEDULED_TIME":stamp(*scheduled)?,"SCHEDULE_ARN":document["Arn"],"TARGET_ARN":target["Arn"]}});
                 // Persist terminal state before any dead-letter call. A retry of
                 // that call must never invoke the original target again.

@@ -60,6 +60,8 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
                     | "sendTaskFailure"
                     | "sendTaskHeartbeat"
             )
+            | ("ecs", "runTask" | "runTask.sync")
+            | ("ecs", "describeTasks" | "stopTask")
             | ("sqs", "sendMessage" | "sendMessage.waitForTaskToken")
             | ("sns", "publish" | "publish.waitForTaskToken")
             | (
@@ -70,6 +72,9 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
         return Err(Error::unsupported(&format!(
             "Step Functions {service}:{action}"
         )));
+    }
+    if service == "ecs" && ((!sdk && matches!(action, "describeTasks" | "stopTask")) || (sdk && action.ends_with(".sync"))) {
+        return Err(Error::unsupported("ECS task integration pattern"));
     }
     if sdk && callbacks::is_callback(resource) {
         return Err(Error::unsupported("AWS SDK callback integration"));
@@ -321,6 +326,10 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                     return Err(bad(format!(
                         "Express state machine does not support '.waitForTaskToken' service integration in state {n}"
                     )));
+                }
+                if express && state.get("Resource").and_then(Value::as_str)
+                    .is_some_and(|v| v.ends_with(":ecs:runTask.sync")) {
+                    return Err(bad(format!("Express state machine does not support '.sync' service integration in state {n}")));
                 }
                 task(
                     state

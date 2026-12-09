@@ -1996,6 +1996,13 @@ impl Store {
                 claimed INTEGER NOT NULL DEFAULT 0, version TEXT, outcome TEXT, completed REAL, child TEXT
             );
             CREATE INDEX IF NOT EXISTS stepfunctions_tasks_pending ON stepfunctions_tasks(claimed,deadline);
+            CREATE TABLE IF NOT EXISTS stepfunctions_ecs (
+                id TEXT PRIMARY KEY, execution TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL,
+                resource TEXT NOT NULL, request TEXT NOT NULL, response TEXT, remote INTEGER NOT NULL,
+                dispatched INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,
+                available REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS stepfunctions_ecs_due ON stepfunctions_ecs(claimed,available);
             CREATE TABLE IF NOT EXISTS stepfunctions_callbacks (
                 token TEXT PRIMARY KEY, execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,
                 task TEXT UNIQUE REFERENCES stepfunctions_tasks(id) ON DELETE SET NULL,
@@ -2031,6 +2038,14 @@ impl Store {
                 connection.execute("ALTER TABLE stepfunctions_callbacks ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 31536000", [])?;
             }
         }
+        #[cfg(any(feature = "stepfunctions", feature = "scheduler"))]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS service_metric_owners (
+            account TEXT NOT NULL, region TEXT NOT NULL, namespace TEXT NOT NULL, remote INTEGER NOT NULL,
+            PRIMARY KEY(account,region,namespace)
+        ); CREATE TABLE IF NOT EXISTS service_metric_pending (
+            id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL,
+            remote INTEGER NOT NULL, available REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0
+        ); CREATE INDEX IF NOT EXISTS service_metric_due ON service_metric_pending(available);")?;
         #[cfg(feature = "eks")]
         crate::eks::security::migrate(&connection)?;
         for (enabled, table) in [

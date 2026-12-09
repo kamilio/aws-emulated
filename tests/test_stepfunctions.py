@@ -208,7 +208,7 @@ def test_definition_validation_and_explicit_unsupported_features(emulator):
     for definition in ['{', '{}', json.dumps({'StartAt': 'Missing', 'States': {'Done': {'Type': 'Succeed'}}}), json.dumps({'StartAt': 'Done', 'States': {'Done': {'Type': 'Pass', 'Next': 'missing'}}})]:
         assert api.validate_state_machine_definition(definition=definition)['result'] == 'FAIL'
         with pytest.raises(ClientError, match='InvalidDefinition'): api.create_state_machine(name='invalid', definition=definition, roleArn=ROLE)
-    for state in [{'Type': 'Map', 'ItemProcessor': {'ProcessorConfig': {'Mode': 'DISTRIBUTED'}, 'StartAt': 'Done', 'States': {'Done': {'Type': 'Succeed'}}}, 'End': True}, {'Type': 'Task', 'Resource': 'arn:aws:states:::ecs:runTask', 'End': True}]:
+    for state in [{'Type': 'Map', 'ItemProcessor': {'ProcessorConfig': {'Mode': 'DISTRIBUTED'}, 'StartAt': 'Done', 'States': {'Done': {'Type': 'Succeed'}}}, 'End': True}, {'Type': 'Task', 'Resource': 'arn:aws:states:::batch:submitJob', 'End': True}]:
         with pytest.raises(ClientError, match='NotImplemented'): machine(api, {'Unsupported': state})
     with pytest.raises(ClientError, match='ValidationException'): machine(api, type='INVALID')
     assert api.list_state_machines()['stateMachines'] == []
