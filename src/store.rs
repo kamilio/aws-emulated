@@ -2038,7 +2038,7 @@ impl Store {
                 connection.execute("ALTER TABLE stepfunctions_callbacks ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 31536000", [])?;
             }
         }
-        #[cfg(any(feature = "stepfunctions", feature = "scheduler"))]
+        #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS service_metric_owners (
             account TEXT NOT NULL, region TEXT NOT NULL, namespace TEXT NOT NULL, remote INTEGER NOT NULL,
             PRIMARY KEY(account,region,namespace)

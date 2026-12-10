@@ -730,7 +730,12 @@ pub(super) fn step(
         "Choice" => {
             next = state["Default"].as_str();
             for choice in state["Choices"].as_array().expect("choices") {
-                if definition::choice(choice, &input, &context)? {
+                let matches = if state["QueryLanguage"] == "JSONata" {
+                    jsonata::matches(&choice["Condition"], &input, &context)?
+                } else {
+                    definition::choice(choice, &input, &context)?
+                };
+                if matches {
                     next = choice["Next"].as_str();
                     break;
                 }

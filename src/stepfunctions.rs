@@ -10,6 +10,7 @@ mod branches;
 mod callbacks;
 mod data;
 mod definition;
+mod jsonata;
 mod events;
 mod ecs;
 mod metrics;

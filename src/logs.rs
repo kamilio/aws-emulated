@@ -12,6 +12,7 @@ mod destinations;
 mod discovered;
 mod encryption;
 mod events;
+mod emf;
 mod filter;
 mod insights;
 mod metrics;

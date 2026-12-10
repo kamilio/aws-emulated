@@ -175,6 +175,7 @@ pub(super) fn commit_put(
         metadata["lastIngestionTime"] = json!(now);
     }
     super::metrics::ingest(db, ctx, &group_id, &accepted)?;
+    super::emf::ingest(db, ctx, &accepted)?;
     let sequence = uuid::Uuid::new_v4().simple().to_string();
     metadata["uploadSequenceToken"] = json!(sequence);
     db.execute(

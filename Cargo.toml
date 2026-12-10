@@ -78,7 +78,7 @@ cloudwatch = ["dep:prost", "dep:base64", "dep:chrono", "dep:sha2", "dep:flate2",
 
 eventbridge = ["dep:croner", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision"]
 
-stepfunctions = ["dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde_json_path"]
+stepfunctions = ["dep:seuil", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde_json_path"]
 
 apigateway = ["serde_json/arbitrary_precision", "dep:sha2", "dep:flate2", "dep:quick-xml", "dep:velocity", "dep:java-compat", "dep:serde_json_path", "dep:jsonschema", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:regex", "dep:ring"]
 
@@ -160,6 +160,7 @@ tar = { version = "0.4", optional = true }
 multipart = { version = "0.18.0", default-features = false, features = ["server"], optional = true }
 mime = { version = "0.3", optional = true }
 hcl-rs = { version = "0.20.1", optional = true }
+seuil = { version = "0.1.1", optional = true }
 
 [profile.dev]
 debug = 0

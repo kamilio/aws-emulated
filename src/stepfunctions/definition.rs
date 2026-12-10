@@ -200,8 +200,16 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                 return Err(Error::unsupported(&format!("ASL {kind}.{key}")));
             }
         }
-        if state.get("QueryLanguage").is_some_and(|v| v != "JSONPath") {
-            return Err(Error::unsupported("Step Functions JSONata"));
+        let jsonata = state.get("QueryLanguage").is_some_and(|v| v == "JSONata");
+        if state.get("QueryLanguage").is_some_and(|v| v != "JSONPath")
+            && !(jsonata && kind == "Choice")
+        {
+            return Err(Error::unsupported("JSONata outside Choice states"));
+        }
+        if jsonata
+            && ["InputPath", "OutputPath"].iter().any(|key| state.contains_key(*key))
+        {
+            return Err(bad("JSONata Choice states do not support JSONPath input/output fields"));
         }
         for key in ["InputPath", "OutputPath", "ResultPath"] {
             if let Some(value) = state.get(key)
@@ -449,7 +457,11 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| bad("Choice requires nonempty Choices"))?;
                 for choice in choices {
-                    validate_choice(choice, true)?;
+                    if jsonata {
+                        super::jsonata::validate(choice)?;
+                    } else {
+                        validate_choice(choice, true)?;
+                    }
                     transitions.push(
                         choice["Next"]
                             .as_str()
