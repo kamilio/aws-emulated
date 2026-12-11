@@ -244,6 +244,7 @@ def test_federation_session_identity_reaches_independent_consumers(services):
     credentials=issued['Credentials'];identity=api('sts',endpoint,credentials).get_caller_identity()
     assert identity['Arn']==issued['FederatedUser']['Arn'] and identity['Account']==ACCOUNT
     _,endpoint,_=services('sqs');sqs=api('sqs',endpoint,credentials)
-    assert ACCOUNT in sqs.create_queue(QueueName='federation')['QueueUrl']
+    error('AccessDenied',sqs.create_queue,QueueName='federation')
+    assert not api('sqs',endpoint).list_queues().get('QueueUrls')
     _,endpoint,_=services('iam')
     error('InvalidClientTokenId',api('iam',endpoint,credentials).list_users)

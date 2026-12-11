@@ -108,8 +108,9 @@ fn handle_inner(
     let source: Value = source
         .map(|value| serde_json::from_str(&value))
         .transpose()?
-        .unwrap_or_else(|| json!({}));
-    let temporary = source.get("SessionToken").is_some();
+        // Independent STS owners resolve session metadata without exporting key material.
+        .unwrap_or_else(|| identity.clone());
+    let temporary = source.get("SessionToken").is_some() || source.get("SessionType").is_some();
     let root = identity["Arn"]
         .as_str()
         .is_some_and(|arn| arn.ends_with(":root"));
@@ -118,6 +119,11 @@ fn handle_inner(
         "AssumeRole" => {
             if source["SessionType"] == "Federation" {
                 return Err(denied("Federation credentials cannot assume roles"));
+            }
+            if source["SessionType"] == "Role"
+                && (!source["SessionTags"].is_object() || !source["TransitiveTagKeys"].is_array())
+            {
+                return Err(Error::unsupported("Role chaining without session tag metadata from the credential owner"));
             }
             let role_arn = required(input, "RoleArn")?;
             let role = if let Some(role) = discovered_role {
@@ -635,7 +641,8 @@ fn conditions_match(
                     ),
                     "aws:userid" => string(identity, "UserId").map(str::to_owned),
                     "aws:multifactorauthpresent" => {
-                        source.get("SessionToken").map(|_| "false".into())
+                        (source.get("SessionToken").is_some() || source.get("SessionType").is_some())
+                            .then(|| "false".into())
                     }
                     "sts:externalid" => string(input, "ExternalId").map(str::to_owned),
                     "sts:rolesessionname" => string(input, "RoleSessionName").map(str::to_owned),

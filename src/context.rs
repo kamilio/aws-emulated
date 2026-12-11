@@ -175,7 +175,7 @@ impl Context {
         self.identity = Some(
             json!({"Account":self.account,"Arn":credential["Arn"],"UserId":credential["UserId"]}),
         );
-        for field in ["RoleArn", "SessionType", "PrincipalTags", "SourceIdentity", "IssuerId", "Expiration"] {
+        for field in ["RoleArn", "SessionType", "PrincipalTags", "SessionTags", "TransitiveTagKeys", "SourceIdentity", "IssuerId", "Expiration"] {
             if let Some(value) = credential.get(field) {
                 self.identity.as_mut().expect("resolved identity")[field] = value.clone();
             }

@@ -74,7 +74,11 @@ def test_assumed_role_selects_target_account_and_presigned_tokens(emulator):
     iam = client("iam", endpoint, account="111222333444")
     policy = trust("arn:aws:iam::000000000000:root", {"StringEquals": {"sts:ExternalId": "local-external-id"}})
     role = iam.create_role(RoleName="application", Path="/local/", AssumeRolePolicyDocument=json.dumps(policy))["Role"]
-    iam.put_role_policy(RoleName='application',PolicyName='queue-test',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'sqs:CreateQueue','Resource':'arn:aws:sqs:us-east-1:111222333444:role-owned'}]}))
+    iam.put_role_policy(RoleName='application',PolicyName='resources',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[
+        {'Effect':'Allow','Action':'sqs:CreateQueue','Resource':'arn:aws:sqs:us-east-1:111222333444:role-owned'},
+        {'Effect':'Allow','Action':['kms:CreateKey','kms:PutKeyPolicy'],'Resource':'*'},
+        {'Effect':'Allow','Action':'secretsmanager:CreateSecret','Resource':'arn:aws:secretsmanager:us-east-1:111222333444:secret:role-owned-*'},
+    ]}))
     assumed = client("sts", endpoint).assume_role(RoleArn=role["Arn"], RoleSessionName="developer", ExternalId="local-external-id")
     credentials = assumed["Credentials"]
     identity = client("sts", endpoint, credentials).get_caller_identity()
