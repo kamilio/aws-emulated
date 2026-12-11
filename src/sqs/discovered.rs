@@ -52,7 +52,7 @@ async fn prepare_send(
             return Ok(None);
         }
     }
-    encrypt_message(ctx, queue, &message.body, services)
+    encrypt_message(store, ctx, queue, &message.body, services)
         .await
         .map(Some)
 }
@@ -90,50 +90,56 @@ impl PreparedDelivery {
 }
 
 pub(super) async fn encrypt_message(
+    store: &Store,
     ctx: &Context,
     queue: &Queue,
     body: &str,
     services: Option<&Discovery>,
 ) -> Result<encryption::PreparedSend, Error> {
-    let caller = encryption::caller(ctx);
-    let owner = Context { account: queue.account.clone(), identity:None,access_key:String::new(), ..ctx.clone() };
-    let ctx = &owner;
-    let key = queue
-        .attributes
-        .get("KmsMasterKeyId")
-        .ok_or_else(|| Error::internal("Missing SQS KMS key"))?;
+    let key = queue.attributes.get("KmsMasterKeyId").ok_or_else(|| Error::internal("Missing SQS KMS key"))?;
+    let slot = format!("send:{key}");
+    let cached = data_keys::get(&*store.lock()?,ctx,&queue.identity,&slot)?;
+    let fresh = cached.as_ref().is_some_and(|c|c.fresh(data_keys::period(queue)));
+    let (material,metadata) = if fresh {
+        let cached = cached.unwrap();
+        (cached.material,cached.metadata)
+    } else {
+        let (key_id,material) = data_keys::generate();
+        let arn = queue_arn(ctx,&queue.account,&queue.name);
+        let owner = Context { account:queue.account.clone(),identity:None,access_key:String::new(),..ctx.clone() };
+        let result = async {
+            let response = services.ok_or_else(unavailable)?.json(&owner,"kms","AwsEmulatedKms.EncryptSqsMessages",
+                &json!({"Caller":encryption::caller(ctx),"Records":[{"KeyId":key,"Plaintext":STANDARD.encode(&material),"EncryptionContext":{"aws:sqs:arn":arn,"MessageId":key_id}}]})).await.map_err(encryption::kms_error)?;
+            let records = response["Records"].as_array().filter(|v|v.len()==1).ok_or_else(||Error::internal("Invalid KMS SQS batch"))?;
+            let record = &records[0];
+            let resolved = required(record,"KeyId")?;
+            let prefix = format!("arn:{}:kms:{}:",ctx.partition(),ctx.region);
+            if !resolved.strip_prefix(&prefix).and_then(|v|v.split_once(":key/")).is_some_and(|(account,id)|account.len()==12 && account.bytes().all(|b|b.is_ascii_digit()) && !id.is_empty() && !id.contains('/')) {
+                return Err(Error::internal("Invalid KMS key scope"));
+            }
+            let wrapped = required(record,"CiphertextBlob")?;
+            STANDARD.decode(wrapped).map_err(|_|Error::internal("Invalid KMS ciphertext"))?;
+            Ok(data_keys::metadata(&arn,resolved,&key_id,wrapped,true))
+        }.await;
+        match result {
+            Ok(metadata) => {
+                data_keys::put(&*store.lock()?,ctx,&queue.identity,&slot,&material,&metadata)?;
+                (material,metadata)
+            }
+            Err(error) if data_keys::unavailable(&error) && cached.is_some() => {
+                let cached = cached.unwrap();
+                (cached.material,cached.metadata)
+            }
+            Err(error) => {
+                data_keys::discard(&*store.lock()?,ctx,&queue.identity,&slot)?;
+                return Err(error);
+            },
+        }
+    };
     let id = uuid::Uuid::new_v4().to_string();
-    let arn = queue_arn(ctx, &queue.account, &queue.name);
-    let response=services.ok_or_else(unavailable)?.json(ctx,"kms","AwsEmulatedKms.EncryptSqsMessages",
-        &json!({"Caller":caller,"Records":[{"KeyId":key,"Plaintext":STANDARD.encode(body),"EncryptionContext":{"aws:sqs:arn":arn,"MessageId":id}}]})).await.map_err(encryption::kms_error)?;
-    let records = response["Records"]
-        .as_array()
-        .filter(|v| v.len() == 1)
-        .ok_or_else(|| Error::internal("Invalid KMS SQS batch"))?;
-    let record = &records[0];
-    let resolved = required(record, "KeyId")?;
-    let prefix = format!(
-        "arn:{}:kms:{}:",
-        ctx.partition(),
-        ctx.region
-    );
-    if !resolved
-        .strip_prefix(&prefix)
-        .and_then(|v|v.split_once(":key/")).is_some_and(|(account,id)| account.len()==12 && account.bytes().all(|b|b.is_ascii_digit()) && !id.is_empty() && !id.contains('/'))
-    {
-        return Err(Error::internal("Invalid KMS key scope"));
-    }
-    let ciphertext = required(record, "CiphertextBlob")?;
-    STANDARD
-        .decode(ciphertext)
-        .map_err(|_| Error::internal("Invalid KMS ciphertext"))?;
     Ok(encryption::PreparedSend {
-        id,
-        ciphertext: ciphertext.to_owned(),
-        encryption: json!({"KmsKeyId":resolved,"QueueArn":arn,"Remote":true}),
-        identity: queue.identity.clone(),
-        attributes: queue.attributes.clone(),
-        body: body.to_owned(),
+        ciphertext:data_keys::seal(&material,&metadata,&id,body)?, id,
+        encryption:metadata, identity:queue.identity.clone(),attributes:queue.attributes.clone(),body:body.to_owned(),
     })
 }
 
@@ -217,6 +223,7 @@ pub async fn handle(
 }
 
 pub(super) async fn decrypt_records(
+    store: &Store,
     ctx: &Context,
     records: Vec<(String, String, Value)>,
     services: Option<&Discovery>,
@@ -224,8 +231,15 @@ pub(super) async fn decrypt_records(
     let mut prepared = encryption::Decryption {
         records: BTreeMap::new(),
     };
+    let mut legacy = Vec::new();
+    for (id,body,metadata) in records {
+        if metadata.get("DataKey").is_some() {
+            let value = decrypt_envelope(store,ctx,&id,&body,&metadata,services).await;
+            prepared.records.insert(id,(body,metadata,value));
+        } else { legacy.push((id,body,metadata)); }
+    }
     let caller = encryption::caller(ctx);
-    for chunk in records.chunks(5) {
+    for chunk in legacy.chunks(5) {
         let owner = Context { account: chunk[0].2["QueueArn"].as_str().and_then(|v| v.split(':').nth(4)).unwrap_or(&ctx.account).into(), identity:None,access_key:String::new(), ..ctx.clone() };
         let ctx = &owner;
         let request=chunk.iter().map(|(id,body,metadata)|json!({"KeyId":metadata["KmsKeyId"],"CiphertextBlob":body,"EncryptionContext":{"aws:sqs:arn":metadata["QueueArn"],"MessageId":id}})).collect::<Vec<_>>();
@@ -291,6 +305,42 @@ pub(super) async fn decrypt_records(
     Ok(prepared)
 }
 
+async fn decrypt_envelope(store: &Store, ctx: &Context, id: &str, body: &str, metadata: &Value, services: Option<&Discovery>) -> Result<String,Error> {
+    let (scope,period,cached) = {
+        let db = store.lock()?;
+        let (scope,period) = data_keys::consumer(&db,id)?;
+        let cached = data_keys::get(&db,ctx,&scope,&data_keys::receive_slot(metadata))?;
+        (scope,period,cached)
+    };
+    let fresh = cached.as_ref().is_some_and(|c|c.fresh(period));
+    let material = if fresh { cached.unwrap().material } else {
+        let owner = Context {account:metadata["QueueArn"].as_str().and_then(|a|a.split(':').nth(4)).unwrap_or(&ctx.account).into(),identity:None,access_key:String::new(),..ctx.clone()};
+        let result = async {
+            let response = services.ok_or_else(unavailable)?.json(&owner,"kms","AwsEmulatedKms.DecryptSqsMessages",
+                &json!({"Caller":encryption::caller(ctx),"Records":[{"KeyId":metadata["KmsKeyId"],"CiphertextBlob":metadata["DataKey"]["CiphertextBlob"],"EncryptionContext":data_keys::context(metadata)}]})).await.map_err(encryption::kms_error)?;
+            let record = response["Records"].as_array().filter(|v|v.len()==1).and_then(|v|v.first()).ok_or_else(||Error::internal("Invalid KMS SQS batch"))?;
+            if record["Error"].is_object() {
+                return Err(encryption::kms_error(Error::new(required(&record["Error"],"Code")?,required(&record["Error"],"Message")?)));
+            }
+            if record["KeyId"] != metadata["KmsKeyId"] { return Err(Error::internal("Invalid KMS key identity")); }
+            STANDARD.decode(required(record,"Plaintext")?).map_err(|_|Error::internal("Invalid KMS plaintext"))
+        }.await;
+        match result {
+            Ok(material) => {
+                data_keys::put(&*store.lock()?,ctx,&scope,&data_keys::receive_slot(metadata),&material,metadata)?;
+                material
+            }
+            Err(error) if data_keys::unavailable(&error) && cached.is_some() => cached.unwrap().material,
+            Err(error) => {
+                data_keys::discard(&*store.lock()?,ctx,&scope,&data_keys::receive_slot(metadata))?;
+                return Err(error);
+            },
+        }
+    };
+    let ciphertext = STANDARD.decode(body).map_err(|_|Error::new("KmsInvalidState","Invalid SQS ciphertext"))?;
+    String::from_utf8(data_keys::open(&material,metadata,id,&ciphertext)?).map_err(|_|Error::internal("Invalid SQS plaintext"))
+}
+
 pub(super) async fn prepare_receive(
     store: &Store,
     ctx: &Context,
@@ -349,7 +399,7 @@ pub(super) async fn prepare_receive(
         }
         records
     };
-    decrypt_records(ctx, records, services).await
+    decrypt_records(store, ctx, records, services).await
 }
 
 async fn receive(

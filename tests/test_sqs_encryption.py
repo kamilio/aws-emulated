@@ -54,6 +54,7 @@ def test_old_plaintext_database_upgrade(emulator):
     process.kill()
     process.wait(timeout=10)
     with sqlite3.connect(database) as db:
+        db.execute("DROP INDEX IF EXISTS messages_data_key")
         db.execute("ALTER TABLE messages DROP COLUMN encryption")
         db.execute("DROP TABLE sqs_keys")
         attrs = json.loads(db.execute("SELECT attributes FROM queues").fetchone()[0])
@@ -137,6 +138,10 @@ def test_kms_keys_alias_changes_failures_and_restart(emulator):
     bodies = ["original " + "x" * 5000, "rotated", "managed"]
     sqs.send_message(QueueUrl=queue, MessageBody=bodies[0])
     kms.update_alias(AliasName="alias/queue", TargetKeyId=second)
+    # A warm SQS data key still belongs to the old alias target. A restart
+    # forces the next send to resolve the alias and obtain a new envelope.
+    process.kill(); process.wait(timeout=10)
+    process, _, _ = emulator()
     sqs.send_message(QueueUrl=queue, MessageBody=bodies[1])
     kms.disable_key(KeyId=first)
     with pytest.raises(ClientError) as error:

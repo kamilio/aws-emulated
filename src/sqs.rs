@@ -1,6 +1,8 @@
 #[cfg(feature = "discovery")]
 mod discovered;
 mod encryption;
+#[cfg(any(feature = "kms", feature = "discovery"))]
+pub(crate) mod data_keys;
 #[cfg(feature = "discovery")]
 pub use discovered::handle as handle_discovered;
 #[cfg(all(feature = "discovery", any(feature = "sns", feature = "eventbridge", feature = "scheduler")))]
@@ -308,6 +310,8 @@ pub async fn handle(
             let queue = find_queue(&tx, ctx, required(&input, "QueueUrl")?)?;
             match action {
                 "DeleteQueue" => {
+                    #[cfg(any(feature = "kms", feature = "discovery"))]
+                    tx.execute("DELETE FROM sqs_cache.data_keys WHERE scope=?1",[&queue.identity])?;
                     redrive::deleting(&tx, queue.id)?;
                     tx.execute("DELETE FROM queues WHERE id=?1", [queue.id])?;
                     Ok(json!({}))

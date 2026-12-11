@@ -224,7 +224,7 @@ def test_attempt_and_visibility_checkpoint_failures_roll_back(emulator):
     assert receive(api, url, **options) == first
 
 
-def test_retry_respects_kms_key_state_without_plaintext_cache(emulator):
+def test_retry_rechecks_kms_after_cache_restart(emulator):
     process, endpoint, database = start(emulator)
     if 'kms' not in requests.get(endpoint + '/health', timeout=5).json()['services']:
         pytest.skip('KMS feature is required')
@@ -238,6 +238,8 @@ def test_retry_respects_kms_key_state_without_plaintext_cache(emulator):
         before = db.execute('SELECT available,receipt,receives FROM messages').fetchall()
         assert 'secret retry payload' not in str(db.execute('SELECT * FROM sqs_receive_attempts').fetchall())
     kms.disable_key(KeyId=key)
+    process.kill(); process.wait(timeout=10)
+    process, _, _ = start(emulator)  # retained attempt, cold consumer data key
     failure = error('KMS.DisabledException', api.receive_message, QueueUrl=url, ReceiveRequestAttemptId='kms')
     assert failure['Error']['QueryErrorCode'] == 'KmsDisabled'
     with sqlite3.connect(database) as db:

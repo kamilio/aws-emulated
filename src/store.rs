@@ -1287,6 +1287,8 @@ impl Store {
         )?;
         #[cfg(feature = "sqs")]
         {
+            #[cfg(any(feature = "kms", feature = "discovery"))]
+            crate::sqs::data_keys::init(&connection)?;
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('queues') WHERE name='identity')",[],|r|r.get::<_,bool>(0))? {
                 connection.execute_batch("BEGIN;
                     ALTER TABLE queues ADD COLUMN identity TEXT NOT NULL DEFAULT '';
@@ -1323,6 +1325,7 @@ impl Store {
             if !has_encryption {
                 connection.execute("ALTER TABLE messages ADD COLUMN encryption TEXT", [])?;
             }
+            connection.execute("CREATE INDEX IF NOT EXISTS messages_data_key ON messages(json_extract(encryption,'$.DataKey.Id')) WHERE encryption IS NOT NULL",[])?;
             let has_scope: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deduplication') WHERE name='scope')",
                 [], |row| row.get(0),

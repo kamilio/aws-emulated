@@ -184,7 +184,7 @@ pub async fn handle_discovered(
                 }
                 records
             };
-            discovered::decrypt_records(ctx, records, services).await?
+            discovered::decrypt_records(store, ctx, records, services).await?
         };
         match handle_prepared(store, ctx, action, input, Some(&prepared)) {
             Err(error) if error.code == "RequestThrottled" => continue,

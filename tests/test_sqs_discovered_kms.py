@@ -32,14 +32,16 @@ def test_alias_rotation_large_messages_restart_and_independent_state(services):
     url=sqs.create_queue(QueueName='encrypted',Attributes={'KmsMasterKeyId':'alias/queue'})['QueueUrl']
     bodies=['界'*300000,'rotated','managed']
     for index,body in enumerate(bodies):
-        if index==1: kms.update_alias(AliasName='alias/queue',TargetKeyId=second)
+        if index==1:
+            kms.update_alias(AliasName='alias/queue',TargetKeyId=second)
+            stop(sp);sp,_,_=services('sqs')  # cold producer resolves the changed alias
         if index==2: sqs.set_queue_attributes(QueueUrl=url,Attributes={'KmsMasterKeyId':'alias/aws/sqs'})
         assert sqs.send_message(QueueUrl=url,MessageBody=body)['MD5OfMessageBody']==hashlib.md5(body.encode()).hexdigest()
     with sqlite3.connect(sd) as db:
         rows=db.execute('SELECT body,encryption FROM messages ORDER BY sequence').fetchall()
         assert all(json.loads(row[1])['Remote'] for row in rows)
         assert [json.loads(row[1])['KmsKeyId'] for row in rows[:2]]==[first,second]
-        assert all(base64.b64decode(row[0]).startswith(b'AMK2') for row in rows)
+        assert all(base64.b64decode(json.loads(row[1])['DataKey']['CiphertextBlob']).startswith(b'AMK2') for row in rows)
         assert not db.execute("SELECT name FROM sqlite_master WHERE name='kms_keys'").fetchall()
         assert db.execute('SELECT count(*) FROM sqs_keys').fetchone()==(0,)
     stop(sp);stop(kp);services('kms');services('sqs')
@@ -48,10 +50,11 @@ def test_alias_rotation_large_messages_restart_and_independent_state(services):
 
 
 def test_disabled_keys_and_outages_do_not_change_receipts_or_write_messages(services,tmp_path):
-    _,kp,sqs,kms,sd,_=stack(services);key=kms.create_key()['KeyMetadata']['Arn']
+    sp,kp,sqs,kms,sd,_=stack(services);key=kms.create_key()['KeyMetadata']['Arn']
     url=sqs.create_queue(QueueName='encrypted',Attributes={'KmsMasterKeyId':key})['QueueUrl']
     sqs.send_message_batch(QueueUrl=url,Entries=[{'Id':str(i),'MessageBody':str(i)} for i in range(3)])
     kms.disable_key(KeyId=key)
+    stop(sp);services('sqs')  # cold caches must reject disabled keys
     with pytest.raises(ClientError,match='KmsDisabled|KMS.DisabledException'): receive(sqs,url)
     response=sqs.send_message_batch(QueueUrl=url,Entries=[{'Id':'bad','MessageBody':'never stored'}])
     assert response['Failed'][0]['Code']=='KmsDisabled' and response['Successful']==[]
@@ -257,10 +260,11 @@ def test_cancel_and_failed_checkpoint_cannot_partially_move_encrypted_message(se
     from types import SimpleNamespace
     from test_autoscaling_discovered_tracking import cw_delay
     from test_sqs_redrive import arn,wait_task
-    _,_,sqs,kms,sd,_=stack(services);key=kms.create_key()['KeyMetadata']['Arn']
+    sp,_,sqs,kms,sd,_=stack(services);key=kms.create_key()['KeyMetadata']['Arn']
     dead=sqs.create_queue(QueueName='dead')['QueueUrl'];dead_arn=arn(sqs,dead)
     source=sqs.create_queue(QueueName='source',Attributes={'KmsMasterKeyId':key,'VisibilityTimeout':'0','RedrivePolicy':json.dumps({'deadLetterTargetArn':dead_arn,'maxReceiveCount':1})})['QueueUrl']
     original=sqs.send_message(QueueUrl=source,MessageBody='retained')['MessageId'];receive(sqs,source);assert receive(sqs,source)==[]
+    stop(sp);services('sqs')  # force the redrive to refresh its producer data key
     with cw_delay(SimpleNamespace(root=tmp_path),services,'EncryptSqsMessages',service='kms',first_only=True) as (entered,release,_):
         handle=sqs.start_message_move_task(SourceArn=dead_arn)['TaskHandle'];assert entered.wait(5)
         sqs.cancel_message_move_task(TaskHandle=handle);release.set()
@@ -289,6 +293,7 @@ def test_native_lambda_reloads_encrypted_pending_messages_after_key_outage(lambd
     message=send(s,'native encrypted message');until(lambda:pending(s))
     assert 'Body' not in pending(s)[0]
     kms.disable_key(KeyId=key)
+    stop(s.qp);s.qp,_,_=services('sqs')  # discard the warm consumer cache
     s.api.update_event_source_mapping(UUID=mapping['UUID'],BatchSize=1,MaximumBatchingWindowInSeconds=0)
     assert not s.sqs.receive_message(QueueUrl=s.audit,WaitTimeSeconds=1).get('Messages')
     kms.enable_key(KeyId=key)
@@ -314,7 +319,7 @@ def test_colocated_lambda_uses_original_remote_key_after_module_change(services)
     output = sqs.create_queue(QueueName='audit')['QueueUrl']
     message = sqs.send_message(QueueUrl=queue, MessageBody='remote key with local Lambda')['MessageId']
     stop(sp)
-    _, endpoint, _ = services('sqs', binary=full)
+    sp, endpoint, _ = services('sqs', binary=full)
     api = client(endpoint, 'lambda')
     native_create(api, 'worker', SOURCE, Environment={'Variables':{
         'AUDIT': output, 'AWS_ENDPOINT_URL_SQS': endpoint}})
@@ -328,6 +333,7 @@ def test_colocated_lambda_uses_original_remote_key_after_module_change(services)
     until(buffered)
     assert 'Body' not in buffered()[0]
     kms.disable_key(KeyId=key)
+    stop(sp);services('sqs',binary=full)  # pending receipts survive a cold-cache restart
     api.update_event_source_mapping(UUID=mapping['UUID'], BatchSize=1, MaximumBatchingWindowInSeconds=0)
     assert not sqs.receive_message(QueueUrl=output, WaitTimeSeconds=1).get('Messages')
     kms.enable_key(KeyId=key)

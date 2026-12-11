@@ -128,7 +128,8 @@ def test_redrive_custom_destination_preserves_attributes_and_reencrypts(emulator
         body,enc,retention=db.execute('SELECT body,encryption,expires-sent FROM messages').fetchone()
     assert body!='message-0' and json.loads(enc)['KmsKeyId']==key and retention==600000
     kms.disable_key(KeyId=key)
-    with pytest.raises(ClientError):receive(api,destination,VisibilityTimeout=0)
+    # The existing consumer data key remains usable during its reuse period.
+    assert receive(api,destination,VisibilityTimeout=0)[0]['Body']=='message-0'
 
 
 @pytest.mark.parametrize('failure',['insert','delete','checkpoint'])

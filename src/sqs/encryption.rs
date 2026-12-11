@@ -83,11 +83,7 @@ pub(super) fn encrypt(
         }
         #[cfg(feature = "kms")]
         {
-            let (key,ciphertext) = crate::kms::encrypt_queue_message(db,ctx,key,body.as_bytes(),&context).map_err(kms_error)?;
-            return Ok((
-                STANDARD.encode(ciphertext),
-                Some(json!({"KmsKeyId":key,"QueueArn":context["aws:sqs:arn"]})),
-            ));
+            return super::data_keys::encrypt(db, ctx, queue, id, body, key);
         }
         #[cfg(not(feature = "kms"))]
         {
@@ -122,25 +118,30 @@ pub(super) fn encrypt(
         )?;
         (key, material)
     };
-    let cipher = Aes256Gcm::new_from_slice(&material)
+    Ok((seal(&material, body.as_bytes(), &context)?,
+        Some(json!({"SqsKeyId":key,"QueueArn":context["aws:sqs:arn"]}))))
+}
+
+pub(super) fn seal(material: &[u8], body: &[u8], context: &Value) -> Result<String, Error> {
+    let cipher = Aes256Gcm::new_from_slice(material)
         .map_err(|_| Error::internal("Invalid SQS key material"))?;
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-    let aad = serde_json::to_vec(&context)?;
-    let ciphertext = cipher
-        .encrypt(
-            &nonce,
-            Payload {
-                msg: body.as_bytes(),
-                aad: &aad,
-            },
-        )
+    let aad = serde_json::to_vec(context)?;
+    let ciphertext = cipher.encrypt(&nonce, Payload {msg: body, aad: &aad})
         .map_err(|_| Error::internal("SQS encryption failed"))?;
     let mut stored = nonce.to_vec();
     stored.extend(ciphertext);
-    Ok((
-        STANDARD.encode(stored),
-        Some(json!({"SqsKeyId":key,"QueueArn":context["aws:sqs:arn"]})),
-    ))
+    Ok(STANDARD.encode(stored))
+}
+
+pub(super) fn open(material: &[u8], ciphertext: &[u8], context: &Value) -> Result<Vec<u8>, Error> {
+    if ciphertext.len() < 28 { return Err(Error::new("KmsInvalidState", "Invalid SQS ciphertext")); }
+    let cipher = Aes256Gcm::new_from_slice(material)
+        .map_err(|_| Error::internal("Invalid SQS key material"))?;
+    let aad = serde_json::to_vec(context)?;
+    cipher.decrypt(aes_gcm::Nonce::from_slice(&ciphertext[..12]),
+        Payload {msg: &ciphertext[12..], aad: &aad})
+        .map_err(|_| Error::new("KmsInvalidState", "SQS ciphertext authentication failed"))
 }
 
 #[cfg(feature = "discovery")]
@@ -193,7 +194,11 @@ pub(super) fn decrypt_prepared(
     let plaintext = if let Some(key) = encryption["KmsKeyId"].as_str() {
         #[cfg(feature = "kms")]
         {
-            crate::kms::decrypt_queue_message(db, ctx, key, &ciphertext, &context).map_err(kms_error)?.1
+            if encryption.get("DataKey").is_some() {
+                super::data_keys::decrypt(db, ctx, id, &ciphertext, encryption)?
+            } else {
+                crate::kms::decrypt_queue_message(db, ctx, key, &ciphertext, &context).map_err(kms_error)?.1
+            }
         }
         #[cfg(not(feature = "kms"))]
         {
@@ -210,21 +215,7 @@ pub(super) fn decrypt_prepared(
             db.query_row("SELECT material FROM sqs_keys WHERE id=?1", [key], |row| {
                 row.get(0)
             })?;
-        if ciphertext.len() < 28 {
-            return Err(Error::internal("Invalid SQS ciphertext"));
-        }
-        let cipher = Aes256Gcm::new_from_slice(&material)
-            .map_err(|_| Error::internal("Invalid SQS key material"))?;
-        let aad = serde_json::to_vec(&context)?;
-        cipher
-            .decrypt(
-                aes_gcm::Nonce::from_slice(&ciphertext[..12]),
-                Payload {
-                    msg: &ciphertext[12..],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| Error::internal("SQS ciphertext authentication failed"))?
+        open(&material, &ciphertext, &context)?
     };
     String::from_utf8(plaintext).map_err(|_| Error::internal("Invalid SQS plaintext"))
 }

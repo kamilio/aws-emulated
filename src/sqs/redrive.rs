@@ -458,7 +458,7 @@ async fn prepare_move(
         } else {
             vec![]
         };
-        let decrypted = super::discovered::decrypt_records(&ctx, records, services).await?;
+        let decrypted = super::discovered::decrypt_records(store, &ctx, records, services).await?;
         let plaintext = if let Some(local) = local {
             local?
         } else {
@@ -475,7 +475,7 @@ async fn prepare_move(
         let encrypted = if target.kms_remote == Some(true)
             && target.attributes.contains_key("KmsMasterKeyId")
         {
-            Some(super::discovered::encrypt_message(&ctx, &target, &plaintext, services).await?)
+            Some(super::discovered::encrypt_message(store, &ctx, &target, &plaintext, services).await?)
         } else {
             None
         };
