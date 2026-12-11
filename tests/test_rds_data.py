@@ -228,7 +228,8 @@ def test_statement_timeout_cancels_native_query(database, postgres):
     api = boto3.client('rds-data', endpoint_url=database['api'].meta.endpoint_url, aws_access_key_id='test',
                        aws_secret_access_key='test', region_name='us-east-1', config=Config(read_timeout=65, retries={'max_attempts': 0}))
     started = time.monotonic()
-    failure('StatementTimeoutException', api.execute_statement, **database['request'], sql='SELECT pg_sleep(60)::text')
+    response = failure('StatementTimeoutException', api.execute_statement, **database['request'], sql='SELECT pg_sleep(60)::text')
+    assert response['dbConnectionId'] > 0
     assert 44 < time.monotonic() - started < 55
     assert sql(postgres, database['instance'], database['rds_state'], "SELECT count(*) FROM pg_stat_activity WHERE application_name='aws-emulated-rds-data' AND wait_event='PgSleep'") == '0'
     assert execute(database, 'SELECT 42')['records'] == [[{'longValue': 42}]]

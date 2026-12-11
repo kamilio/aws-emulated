@@ -1,9 +1,10 @@
 #![cfg(feature = "rdsdata")]
-use aws_mock::{Context, discovery::Discovery, rdsdata};
+use aws_mock::{Context, Store, discovery::Discovery, rdsdata};
 use serde_json::{Value, json};
 use std::{
     path::Path,
     process::{Child, Command, Stdio},
+    sync::Arc,
     time::Duration,
 };
 
@@ -183,6 +184,106 @@ async fn embedded_router_uses_native_sql_and_independent_catalogs() {
             server.abort();
             let _ = server.await;
         }
+        // Advance only the API clock: native connections and rollback remain real.
+        // Keep touching the transaction, proving its absolute lifetime is independent
+        // of the three-minute idle limit.
+        let api = Arc::new(rdsdata::DataApi::default());
+        let store = Store::open(&root.join("direct.sqlite")).unwrap();
+        let request = json!({"resourceArn":resource,"secretArn":secret["ARN"],"database":"app"});
+        let begun = api.dispatch(&store, &ctx, "BeginTransaction", &request, Some(&discovery),
+            #[cfg(feature = "rds")] None,
+        ).await.unwrap();
+        let mut query = request.clone();
+        query["transactionId"] = begun["transactionId"].clone();
+        query["sql"] = json!("INSERT INTO saved VALUES ('must roll back')");
+        api.dispatch(&store, &ctx, "ExecuteStatement", &query, Some(&discovery),
+            #[cfg(feature = "rds")] None,
+        ).await.unwrap();
+        query["sql"] = json!("SELECT 1");
+        for _ in 0..21 {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(170)).await;
+            tokio::time::resume();
+            api.dispatch(&store, &ctx, "ExecuteStatement", &query, Some(&discovery),
+                #[cfg(feature = "rds")] None,
+            ).await.unwrap();
+        }
+        let active = if target == "cluster" {
+            let api = api.clone();
+            let discovery = discovery.clone();
+            let ctx = ctx.clone();
+            let mut query = query.clone();
+            query["sql"] = json!("INSERT INTO saved SELECT 'expired query' FROM pg_sleep(60)");
+            query["continueAfterTimeout"] = json!(true);
+            // The task owns a separate catalog handle only for the admission phase.
+            let active_store = Store::open(&root.join("active.sqlite")).unwrap();
+            Some(tokio::spawn(async move {
+                api.dispatch(&active_store, &ctx, "ExecuteStatement", &query, Some(&discovery),
+                    #[cfg(feature = "rds")] None,
+                ).await
+            }))
+        } else { None };
+        if active.is_some() { tokio::time::sleep(Duration::from_millis(200)).await; }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        if let Some(active) = active {
+            assert_eq!(active.await.unwrap().unwrap_err().code, "TransactionNotFoundException");
+        }
+        api.cleanup();
+        let error = api.dispatch(&store, &ctx, "ExecuteStatement", &query, Some(&discovery),
+            #[cfg(feature = "rds")] None,
+        ).await.unwrap_err();
+        assert_eq!(error.code, "TransactionNotFoundException");
+        query.as_object_mut().unwrap().remove("transactionId");
+        query["sql"] = json!("SELECT count(*) FROM saved");
+        assert_eq!(api.dispatch(&store, &ctx, "ExecuteStatement", &query, Some(&discovery),
+            #[cfg(feature = "rds")] None,
+        ).await.unwrap()["records"], json!([[{"longValue":1}]]));
+
+        // A continued task must not retain its service owner forever. Drop the owner
+        // after its timeout response and verify native cancellation and rollback.
+        let begun = api.dispatch(&store, &ctx, "BeginTransaction", &request, Some(&discovery),
+            #[cfg(feature = "rds")] None,
+        ).await.unwrap();
+        query["transactionId"] = begun["transactionId"].clone();
+        query["sql"] = json!("INSERT INTO saved SELECT 'stopped owner' FROM pg_sleep(60)");
+        query["continueAfterTimeout"] = json!(true);
+        let pending = {
+            let api = api.clone();
+            let discovery = discovery.clone();
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                api.dispatch(&store, &ctx, "ExecuteStatement", &query, Some(&discovery),
+                    #[cfg(feature = "rds")] None,
+                ).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(46)).await;
+        tokio::time::resume();
+        assert_eq!(pending.await.unwrap().unwrap_err().code, "StatementTimeoutException");
+        let weak = Arc::downgrade(&api);
+        drop(api);
+        assert!(weak.upgrade().is_none(), "Continued work retained its service owner");
+        let router = rdsdata::router(root.join("after-drop.sqlite"), Some(discovery.clone())).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut check = request.clone();
+        check["sql"] = json!("SELECT count(*) FROM pg_stat_activity WHERE application_name='aws-emulated-rds-data' AND wait_event='PgSleep'");
+        for attempt in 0..100 {
+            let value: Value = client.post(format!("{endpoint}/Execute")).json(&check).send().await.unwrap().json().await.unwrap();
+            if value["records"] == json!([[{"longValue":0}]]) { break; }
+            assert!(attempt < 99, "Dropped owner left SQL running: {value}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        check["sql"] = json!("SELECT count(*) FROM saved");
+        let value: Value = client.post(format!("{endpoint}/Execute")).json(&check).send().await.unwrap().json().await.unwrap();
+        assert_eq!(value["records"], json!([[{"longValue":1}]]));
+        server.abort();
+        let _ = server.await;
         if target == "member" {
             discovery
                 .query(

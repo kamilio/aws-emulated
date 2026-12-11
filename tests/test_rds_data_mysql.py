@@ -180,8 +180,9 @@ def test_real_timeout_cancels_write_and_rolls_back(database, mysql):
     database['secrets'].put_secret_value(SecretId=database['request']['secretArn'],
         SecretString=json.dumps({'username': 'developer', 'password': 'rotated-password'}))
     started = time.monotonic()
-    failure('StatementTimeoutException', api.execute_statement, **database['request'], transactionId=transaction,
+    response = failure('StatementTimeoutException', api.execute_statement, **database['request'], transactionId=transaction,
         sql='INSERT INTO items SELECT 2 WHERE SLEEP(60)=0')
+    assert response['dbConnectionId'] > 0
     assert 44 < time.monotonic() - started < 55
     failure('TransactionNotFoundException', api.execute_statement, **database['request'], transactionId=transaction, sql='SELECT 1')
     assert execute(database, 'SELECT count(*) FROM items')['records'] == [[{'longValue': 0}]]

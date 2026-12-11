@@ -106,6 +106,9 @@ impl Connection {
     }
     pub async fn statement(&mut self, action: &str, input: &Value) -> Result<Value, Error> {
         let client = self.client.as_mut().ok_or_else(missing)?;
+        client.query_drop(if continued(action, input) {
+            "SET SESSION max_execution_time=0"
+        } else { "SET SESSION max_execution_time=45000" }).await.map_err(database_error)?;
         let mode: Option<String> = client
             .query_first("SELECT @@SESSION.sql_mode")
             .await

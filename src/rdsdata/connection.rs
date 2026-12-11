@@ -15,6 +15,7 @@ use tokio_rustls::{
 pub(super) struct Postgres {
     pub client: Client,
     target: Value,
+    id: u64,
     driver: tokio::task::JoinHandle<()>,
 }
 impl Drop for Postgres {
@@ -69,7 +70,8 @@ impl Postgres {
             config.user(required(credentials,"username")?).password(required(credentials,"password")?).dbname(database).application_name("aws-emulated-rds-data").ssl_mode(SslMode::Disable);
             let (client,driver)=config.connect_raw(stream,NoTls).await.map_err(database_error)?;
             let driver=tokio::spawn(async move{let _=driver.await;});
-            let connection=Self {client,target,driver};
+            let mut connection=Self {client,target,driver,id:0};
+            connection.id=connection.client.query_one("SELECT pg_backend_pid()", &[]).await.map_err(database_error)?.get::<_,i32>(0) as u64;
             connection.client.batch_execute("SET statement_timeout='45s'; SET idle_in_transaction_session_timeout='180s'; SET standard_conforming_strings=on; SET timezone='UTC';").await.map_err(database_error)?;
             Ok(connection)
         }).await.map_err(|_|unavailable("Timed out connecting to the native database"))?
@@ -115,6 +117,12 @@ impl Connection {
             Postgres::open(target, credentials, database)
                 .await
                 .map(Self::Postgres)
+        }
+    }
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Postgres(connection) => connection.id,
+            Self::Mysql(connection) => connection.client.as_ref().map_or(0, |client| client.id() as u64),
         }
     }
     pub fn is_closed(&self) -> bool {

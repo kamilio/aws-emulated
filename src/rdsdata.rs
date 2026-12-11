@@ -18,8 +18,10 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use tokio::time::Instant;
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("BadRequestException", message)
@@ -219,7 +221,7 @@ impl Transaction {
     fn expired(&self) -> bool {
         !self.active
             || self.touched.elapsed() >= Duration::from_secs(180)
-            || self.started.elapsed() >= Duration::from_secs(8 * 3600)
+            || self.started.elapsed() >= Duration::from_secs(3600)
             || self.connection.is_closed()
     }
 }
@@ -228,6 +230,8 @@ impl Transaction {
 pub struct DataApi {
     // An embedded router owns only the Data API even if its application enables other modules.
     discover_owners: bool,
+    // Closing the owner wakes admitted work, including detached continuation tasks.
+    shutdown: tokio::sync::watch::Sender<()>,
     #[allow(clippy::type_complexity)]
     transactions: Mutex<HashMap<(String, String, String), Arc<tokio::sync::Mutex<Transaction>>>>,
 }
@@ -322,26 +326,48 @@ impl DataApi {
                 ctx.region.clone(),
                 required(input, "transactionId")?.to_owned(),
             );
-            let api = self.clone();
+            let api = Arc::downgrade(self);
+            let mut shutdown = self.shutdown.subscribe();
+            let (reply, response) = tokio::sync::oneshot::channel();
             let input = input.clone();
             let action = action.to_owned();
-            return tokio::spawn(async move {
-                let result=if matches!(action.as_str(),"CommitTransaction"|"RollbackTransaction"){
+            tokio::spawn(async move {
+                let mut reply = Some(reply);
+                let result = if matches!(action.as_str(),"CommitTransaction"|"RollbackTransaction"){
                     let sql=if action=="CommitTransaction"{"COMMIT"}else{"ROLLBACK"};
-                    let result = tokio::time::timeout(Duration::from_secs(45), async {
-                        // PostgreSQL treats COMMIT in an aborted transaction as ROLLBACK.
-                        // Detect that state instead of reporting that its writes committed.
-                        if action == "CommitTransaction" {
-                            session.connection.command("SELECT 1").await?;
+                    let expires = session.started + Duration::from_secs(3600);
+                    let deadline = (Instant::now() + Duration::from_secs(45)).min(expires);
+                    let result = tokio::select! {
+                        result = tokio::time::timeout_at(deadline, async {
+                            // PostgreSQL treats COMMIT in an aborted transaction as ROLLBACK.
+                            // Detect that state instead of reporting that its writes committed.
+                            if action == "CommitTransaction" {
+                                session.connection.command("SELECT 1").await?;
+                            }
+                            session.connection.command(sql).await
+                        }) => result.unwrap_or_else(|_| Err(if Instant::now() >= expires { missing() } else { timeout(session.connection.id()) })),
+                        _ = shutdown.changed() => Err(Error { status: StatusCode::SERVICE_UNAVAILABLE, ..Error::new("ServiceUnavailableError", "Data API stopped") }),
+                    };
+                    let result = result.map_err(|mut error| {
+                        if error.code == "StatementTimeoutException" {
+                            error.details.insert("dbConnectionId".into(), json!(session.connection.id()));
                         }
-                        session.connection.command(sql).await
-                    }).await.unwrap_or_else(|_| Err(Error::new("StatementTimeoutException", "Transaction completion exceeded 45 seconds")));
+                        error
+                    });
+                    if result.is_err() { session.connection.cancel().await; }
                     session.active=false;
-                    if let Ok(mut sessions)=api.transactions.lock(){sessions.remove(&key);}
+                    if let Some(api) = api.upgrade() && let Ok(mut sessions)=api.transactions.lock(){sessions.remove(&key);}
                     result.map(|_|json!({"transactionStatus":if action=="CommitTransaction"{"Transaction Committed"}else{"Rollback Complete"}}))
-                }else{run(&mut session.connection,&action,&input).await};
-                session.touched=Instant::now();result
-            }).await.map_err(|_|Error::internal("Database operation task failed"))?;
+                } else {
+                    let expires = session.started + Duration::from_secs(3600);
+                    run(&mut session.connection, &action, &input, &mut reply, shutdown, Some(expires)).await
+                };
+                session.touched=Instant::now();
+                // Successful responses must release the lease before the caller can reuse it.
+                drop(session);
+                if let Some(reply) = reply { let _ = reply.send(result); }
+            });
+            return response.await.map_err(|_|Error::internal("Database operation task failed"))?;
         }
         if matches!(action, "CommitTransaction" | "RollbackTransaction") {
             return Err(invalid("transactionId is required"));
@@ -400,9 +426,14 @@ impl DataApi {
         }
         let action = action.to_owned();
         let input = input.clone();
-        tokio::spawn(async move { run(&mut connection, &action, &input).await })
-            .await
-            .map_err(|_| Error::internal("Database operation task failed"))?
+        let shutdown = self.shutdown.subscribe();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut reply = Some(reply);
+            let result = run(&mut connection, &action, &input, &mut reply, shutdown, None).await;
+            if let Some(reply) = reply { let _ = reply.send(result); }
+        });
+        response.await.map_err(|_| Error::internal("Database operation task failed"))?
     }
     #[allow(clippy::too_many_arguments)]
     pub async fn http(
@@ -493,8 +524,8 @@ fn validate(action: &str, input: &Value) -> Result<(), Error> {
     }
     if action == "ExecuteStatement" {
         output::Options::read(input)?;
-        if input["continueAfterTimeout"] == true {
-            return Err(invalid("continueAfterTimeout is not supported"));
+        if let Some(continuation) = input.get("continueAfterTimeout") && !continuation.is_boolean() {
+            return Err(invalid("continueAfterTimeout must be boolean"));
         }
         if let Some(metadata) = input.get("includeResultMetadata")
             && !metadata.is_boolean()
@@ -504,37 +535,66 @@ fn validate(action: &str, input: &Value) -> Result<(), Error> {
     }
     Ok(())
 }
-async fn run(connection: &mut Connection, action: &str, input: &Value) -> Result<Value, Error> {
-    let result = tokio::time::timeout(
-        Duration::from_secs(45),
-        statement(connection, action, input),
-    )
-    .await;
-    match result {
-        Ok(result) => {
-            let result = result.and_then(|value| {
-                if value.get("formattedRecords").is_none() && serde_json::to_vec(&value)?.len() > 1024 * 1024 {
-                    Err(Error::new("UnsupportedResultException", "Database response exceeded size limit"))
-                } else { Ok(value) }
-            });
-            match result {
-                Err(mut error) if matches!(error.code.as_str(), "UnsupportedResultException" | "JsonResultError") => {
-                    connection.cancel().await;
-                    // Result formatting errors also interrupt native result reads,
-                    // but AWS exposes JSON limits/duplicate labels as BadRequestException.
-                    if error.code == "JsonResultError" { error.code = "BadRequestException".into(); }
-                    Err(error)
+fn continued(action: &str, input: &Value) -> bool {
+    action == "ExecuteStatement" && input["continueAfterTimeout"] == true
+}
+fn timeout(connection_id: u64) -> Error {
+    let mut error = Error::new("StatementTimeoutException", "Statement exceeded 45 seconds");
+    error.details.insert("dbConnectionId".into(), json!(connection_id));
+    error
+}
+async fn run(
+    connection: &mut Connection,
+    action: &str,
+    input: &Value,
+    reply: &mut Option<tokio::sync::oneshot::Sender<Result<Value, Error>>>,
+    mut shutdown: tokio::sync::watch::Receiver<()>,
+    expires: Option<Instant>,
+) -> Result<Value, Error> {
+    let connection_id = connection.id();
+    let result = {
+        let operation = async {
+            let statement = statement(connection, action, input);
+            tokio::pin!(statement);
+            tokio::select! {
+                result = &mut statement => result,
+                _ = tokio::time::sleep(Duration::from_secs(45)) => {
+                    if continued(action, input) {
+                        // Only the response ends here. Keep polling the same SQL future
+                        // and retain the session lock until execution actually finishes.
+                        let _ = reply.take().unwrap().send(Err(timeout(connection_id)));
+                        statement.await
+                    } else { Err(timeout(connection_id)) }
                 }
-                result => result,
             }
+        };
+        tokio::select! {
+            result = operation => result,
+            _ = shutdown.changed() => Err(Error { status: StatusCode::SERVICE_UNAVAILABLE, ..Error::new("ServiceUnavailableError", "Data API stopped") }),
+            _ = async {
+                if let Some(expires) = expires {
+                    tokio::time::sleep_until(expires).await;
+                } else { std::future::pending::<()>().await; }
+            } => Err(missing()),
         }
-        Err(_) => {
-            connection.cancel().await;
-            Err(Error::new(
-                "StatementTimeoutException",
-                "Statement exceeded 45 seconds",
-            ))
+    };
+    let result = result.and_then(|value| {
+        if value.get("formattedRecords").is_none() && serde_json::to_vec(&value)?.len() > 1024 * 1024 {
+            Err(Error::new("UnsupportedResultException", "Database response exceeded size limit"))
+        } else { Ok(value) }
+    });
+    match result {
+        Err(mut error) => {
+            if matches!(error.code.as_str(), "StatementTimeoutException" | "UnsupportedResultException" | "JsonResultError" | "ServiceUnavailableError" | "TransactionNotFoundException") {
+                connection.cancel().await;
+            }
+            if error.code == "JsonResultError" { error.code = "BadRequestException".into(); }
+            if error.code == "StatementTimeoutException" {
+                error.details.insert("dbConnectionId".into(), json!(connection_id));
+            }
+            Err(error)
         }
+        result => result,
     }
 }
 async fn statement(connection: &mut Connection, action: &str, input: &Value) -> Result<Value, Error> {
@@ -545,7 +605,9 @@ async fn statement(connection: &mut Connection, action: &str, input: &Value) -> 
     let client = &connection.client;
     let sql = required(input, "sql")?;
     client
-        .batch_execute("SET statement_timeout='45s'; SET standard_conforming_strings=on;")
+        .batch_execute(if continued(action, input) {
+            "SET statement_timeout=0; SET standard_conforming_strings=on;"
+        } else { "SET statement_timeout='45s'; SET standard_conforming_strings=on;" })
         .await
         .map_err(database_error)?;
     if action == "BatchExecuteStatement" {
