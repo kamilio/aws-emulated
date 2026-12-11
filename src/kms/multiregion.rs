@@ -139,6 +139,7 @@ pub(super) fn replicate(db: &Connection, ctx: &Context, input: &Value) -> Result
                 .remove(field);
         }
     }
+    super::authorization::policy_lockout(db, &replica_ctx, &replica, input)?;
     db.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![replica.id,ctx.account,region,replica.metadata.to_string(),replica.material,replica.policy,serde_json::to_string(&replica.tags)?,replica.rotation.to_string()])?;
     if primary.metadata["Origin"] == "EXTERNAL" {
         db.execute("INSERT INTO kms_imported_material(key_id,material_id) SELECT ?2,material_id FROM kms_imported_material WHERE key_id=?1",params![primary.id,replica.id])?;

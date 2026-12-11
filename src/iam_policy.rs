@@ -257,7 +257,35 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
             let key = key.to_lowercase();
             if !matches!(
                 key.as_str(),
-                "logs:destinationarn"
+                "kms:calleraccount"
+                    | "kms:viaservice"
+                    | "kms:encryptioncontextkeys"
+                    | "kms:requestalias"
+                    | "kms:resourcealiases"
+                    | "kms:keyspec"
+                    | "kms:keyusage"
+                    | "kms:keyorigin"
+                    | "kms:multiregion"
+                    | "kms:multiregionkeytype"
+                    | "kms:encryptionalgorithm"
+                    | "kms:signingalgorithm"
+                    | "kms:macalgorithm"
+                    | "kms:messagetype"
+                    | "kms:rotationperiodindays"
+                    | "kms:schedulekeydeletionpendingwindowindays"
+                    | "kms:primaryregion"
+                    | "kms:replicaregion"
+                    | "kms:bypasspolicylockoutsafetycheck"
+                    | "kms:grantoperations"
+                    | "kms:grantconstrainttype"
+                    | "kms:grantconstraintsourcearn"
+                    | "kms:granteeprincipal"
+                    | "kms:retiringprincipal"
+                    | "kms:granteeserviceprincipal"
+                    | "kms:retiringserviceprincipal"
+                    | "kms:grantisforawsresource"
+                    | "kms:reencryptonsamekey"
+                    | "logs:destinationarn"
                     | "logs:loggeneratingresourcearns"
                     | "logs:deliverydestinationresourcearn"
                     | "lambda:functionurlauthtype"
@@ -302,6 +330,7 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
                 && !key.starts_with("aws:resourcetag/")
                 && !key.starts_with("aws:requesttag/")
                 && !key.starts_with("secretsmanager:resourcetag/")
+                && !key.starts_with("kms:encryptioncontext:")
             {
                 return Err(Error::unsupported(&format!("IAM condition key {key}")));
             }
@@ -586,7 +615,8 @@ mod tests {
     feature = "aps",
     feature = "elasticache",
     feature = "rdsdata",
-    feature = "secretsmanager"
+    feature = "secretsmanager",
+    feature = "kms"
 ))]
 pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, Value> {
     use serde_json::json;
@@ -652,9 +682,9 @@ pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, 
     context
 }
 
-#[cfg(any(feature = "rdsdata", feature = "secretsmanager"))]
+#[cfg(any(feature = "rdsdata", feature = "secretsmanager", feature = "kms"))]
 pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resource: &str,
-    conditions: &BTreeMap<String, Value>, policy: &Value) -> Result<bool, Error> {
+    conditions: &BTreeMap<String, Value>, policy: &Value, require_resource_policy: bool) -> Result<bool, Error> {
     let identity = ctx.identity.as_ref().expect("resolved caller");
     let mut allowed = false;
     for policy in snapshot["Policies"]
@@ -682,7 +712,8 @@ pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resou
         }
         allow
     };
-    allowed &= boundary;
+    let identity_allowed = allowed && boundary;
+    let mut resource_allowed = false;
     if !policy.is_null() {
         for statement in statements(policy)? {
             if !applies(statement, action, resource, conditions)? {
@@ -692,7 +723,7 @@ pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resou
                 match (statement.get("Principal"), statement.get("NotPrincipal")) {
                     (Some(value), None) => (value, false),
                     (None, Some(value)) => (value, true),
-                    _ => return Err(Error::unsupported("Invalid secret policy principal")),
+                    _ => return Err(Error::unsupported("Invalid resource policy principal")),
                 };
             let principal = if principal.is_object() {
                 let Some(aws) = principal.get("AWS") else {
@@ -711,7 +742,7 @@ pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resou
                 let entity = snapshot["Entity"]["Arn"] == principal;
                 matched |= account || direct || entity;
                 grant |= if account {
-                    allowed
+                    identity_allowed
                 } else if direct {
                     true
                 } else {
@@ -725,9 +756,9 @@ pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resou
                 return Ok(false);
             }
             if statement["Effect"] == "Allow" && if inverted { !matched } else { grant } {
-                allowed = true;
+                resource_allowed = true;
             }
         }
     }
-    Ok(allowed)
+    Ok(resource_allowed || (!require_resource_policy && identity_allowed))
 }

@@ -20,6 +20,7 @@ pub(super) fn derive(store: &Store, ctx: &Context, input: &Value) -> Result<Valu
         let tx = db.transaction()?;
         remove_expired(&tx)?;
         let key = load(&tx, ctx, required(input, "KeyId")?)?;
+        super::authorization::check_key(&tx, ctx, "DeriveSharedSecret", input, &key)?;
         usable(&key)?;
         tx.commit()?;
         key

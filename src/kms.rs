@@ -1,5 +1,6 @@
 //! Persistent KMS keys and local AWS-compatible cryptographic operations.
 mod agreement;
+mod authorization;
 mod data_key_pair;
 mod encryption;
 mod grants;
@@ -133,14 +134,28 @@ pub fn router(
                 response
             },
         )
+        .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024))
         .with_state(store))
+}
+
+/// Resolve current independent IAM policies before entering cryptographic workers.
+#[cfg(feature = "discovery")]
+pub async fn dispatch_discovered(
+    store: std::sync::Arc<Store>,
+    ctx: Context,
+    action: String,
+    input: Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    let ctx = authorization::resolve(&store, &ctx, services).await?;
+    dispatch(store, ctx, action, input).await
 }
 
 /// Keep asymmetric cryptography off async workers, including single-thread embeddings.
 pub async fn dispatch(
     store: std::sync::Arc<Store>,
-    ctx: Context,
+    mut ctx: Context,
     action: String,
     input: Value,
 ) -> Result<Value, Error> {
@@ -153,6 +168,7 @@ pub async fn dispatch(
     if action == "AwsEmulatedKms.EncryptSecretValue" {
         return encrypt_secret_value(&store, &ctx, &input);
     }
+    authorization::request_context(&mut ctx);
     if matches!(
         action.as_str(),
         "CreateKey"
@@ -216,6 +232,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    authorization::check(&tx, ctx, action, input)?;
     remove_expired(&tx)?;
     let result = match action {
         "ReplicateKey" => multiregion::replicate(&tx, ctx, input)?,
@@ -334,6 +351,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     let policy = required(input, "Policy")?;
                     validate_policy(policy)?;
                     key.policy = policy.into();
+                    authorization::policy_lockout(&tx, ctx, &key, input)?;
                     save(&tx, &key)?;
                     json!({})
                 }
@@ -795,6 +813,7 @@ fn now() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.
 }
 fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    authorization::check(&*store.lock()?, ctx, "CreateKey", input)?;
     let spec = input["KeySpec"]
         .as_str()
         .or(input["CustomerMasterKeySpec"].as_str())
@@ -906,6 +925,16 @@ fn create_key(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Erro
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     remove_expired(&tx)?;
+    authorization::check(&tx, ctx, "CreateKey", input)?;
+    let created = Key {
+        id: multiregion::stored_id(ctx, &id),
+        metadata: metadata.clone(),
+        material: Vec::new(),
+        policy: policy.clone(),
+        tags: tags.clone(),
+        rotation: Value::Null,
+    };
+    authorization::policy_lockout(&tx, ctx, &created, input)?;
     tx.execute("INSERT INTO kms_keys(id,account,region,metadata,material,policy,tags,rotation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![multiregion::stored_id(ctx,&id),ctx.account,ctx.region,metadata.to_string(),material,policy,serde_json::to_string(&tags)?,json!({"KeyRotationEnabled":false,"RotationPeriodInDays":365}).to_string()])?;
     tx.commit()?;
     Ok(json!({"KeyMetadata":metadata}))

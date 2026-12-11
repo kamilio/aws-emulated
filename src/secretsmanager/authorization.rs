@@ -181,6 +181,7 @@ pub(super) fn check_secret(
             arn,
             &context,
             &resource_policy,
+            false,
         )? {
             return Err(denied(ctx, action, arn));
         }

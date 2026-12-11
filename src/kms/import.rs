@@ -131,6 +131,7 @@ fn get_parameters(store: &Store, ctx: &Context, input: &Value) -> Result<Value, 
     {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
+        super::authorization::check(&tx, ctx, "GetParametersForImport", input)?;
         remove_expired(&tx)?;
         parameters_allowed(&load(&tx, ctx, id)?, algorithm, spec)?;
         tx.commit()?;
@@ -146,6 +147,7 @@ fn get_parameters(store: &Store, ctx: &Context, input: &Value) -> Result<Value, 
     let expires = now() + 86400.;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    super::authorization::check(&tx, ctx, "GetParametersForImport", input)?;
     remove_expired(&tx)?;
     let key = load(&tx, ctx, id)?;
     parameters_allowed(&key, algorithm, spec)?;
@@ -295,6 +297,7 @@ pub(super) fn handle(
     if action == "DeleteImportedKeyMaterial" {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
+        super::authorization::check(&tx, ctx, action, input)?;
         remove_expired(&tx)?;
         let mut key = load(&tx, ctx, id)?;
         external(&key)?;
@@ -337,6 +340,7 @@ pub(super) fn handle(
     let (key, (private, algorithm)) = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
+        super::authorization::check(&tx, ctx, action, input)?;
         remove_expired(&tx)?;
         let key = load(&tx, ctx, id)?;
         external(&key)?;
@@ -356,6 +360,7 @@ pub(super) fn handle(
     let fingerprint = format!("{:x}", hash.finalize());
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    super::authorization::check(&tx, ctx, action, input)?;
     remove_expired(&tx)?;
     let mut key = load(&tx, ctx, id)?;
     external(&key)?;

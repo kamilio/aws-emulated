@@ -26,6 +26,7 @@ pub(super) fn handle(
             let tx = db.transaction()?;
             remove_expired(&tx)?;
             let key = load(&tx, ctx, required(input, "KeyId")?)?;
+            super::authorization::check_key(&tx, ctx, action, input, &key)?;
             tx.commit()?;
             key
         };
@@ -49,7 +50,7 @@ pub(super) fn handle(
     if blob.is_empty() || blob.len() > 6144 {
         return Err(validation("CiphertextBlob must contain 1 to 6144 bytes"));
     }
-    let source = {
+    let (source, target) = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         remove_expired(&tx)?;
@@ -65,8 +66,27 @@ pub(super) fn handle(
             .as_str(),
             source_algorithm,
         )?;
+        let target = if action == "ReEncrypt" {
+            Some(load(&tx, ctx, required(input, "DestinationKeyId")?)?)
+        } else {
+            None
+        };
+        if let Some(target) = &target {
+            let mut request = input.clone();
+            request["EncryptionContext"] = input["SourceEncryptionContext"].clone();
+            request["KeyId"] = input["SourceKeyId"].clone();
+            request["EncryptionAlgorithm"] = input["SourceEncryptionAlgorithm"].clone();
+            request["ReEncryptOnSameKey"] = json!(key.id == target.id);
+            super::authorization::check_key(&tx, ctx, "ReEncryptFrom", &request, &key)?;
+            request["EncryptionContext"] = input["DestinationEncryptionContext"].clone();
+            request["KeyId"] = input["DestinationKeyId"].clone();
+            request["EncryptionAlgorithm"] = input["DestinationEncryptionAlgorithm"].clone();
+            super::authorization::check_key(&tx, ctx, "ReEncryptTo", &request, target)?;
+        } else {
+            super::authorization::check_key(&tx, ctx, action, input, &key)?;
+        }
         tx.commit()?;
-        key
+        (key, target)
     };
     let plaintext = super::decrypt_payload(
         &source,
@@ -84,10 +104,7 @@ pub(super) fn handle(
         );
     }
     let destination_algorithm = algorithm(input, "DestinationEncryptionAlgorithm")?;
-    let target = {
-        let db = store.lock()?;
-        load(&db, ctx, required(input, "DestinationKeyId")?)?
-    };
+    let target = target.expect("re-encryption target");
     let ciphertext = super::encrypt(
         &target,
         &plaintext,

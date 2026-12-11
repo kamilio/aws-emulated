@@ -2491,11 +2491,12 @@ async fn dispatch(
         "ecr" => aws_mock::ecr::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "kms")]
         "kms" => {
-            kms::dispatch(
+            kms::dispatch_discovered(
                 app.store.clone(),
                 context.clone(),
                 request.action.clone(),
                 request.input.clone(),
+                app.services.as_ref(),
             )
             .await
         }

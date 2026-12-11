@@ -31,7 +31,7 @@ pub(super) fn check(
         }
     }
     conditions.insert("aws:tagkeys".into(), json!(keys));
-    if iam_policy::grants(snapshot, ctx, action, resource, &conditions, policy)? {
+    if iam_policy::grants(snapshot, ctx, action, resource, &conditions, policy, false)? {
         Ok(())
     } else {
         Err(denied(ctx, action, resource))

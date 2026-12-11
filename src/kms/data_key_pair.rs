@@ -32,6 +32,7 @@ pub(super) fn generate(
         let tx = db.transaction()?;
         remove_expired(&tx)?;
         let key = load(&tx, ctx, required(input, "KeyId")?)?;
+        super::authorization::check_key(&tx, ctx, action, input, &key)?;
         usable(&key)?;
         symmetric(&key)?;
         tx.commit()?;
@@ -41,9 +42,12 @@ pub(super) fn generate(
     // request start, then recheck that key's state before wrapping the material.
     let private = signing::generate(spec)?;
     let public = signing::public_bytes(spec, &private)?;
-    let db = store.lock()?;
-    let key = load(&db, ctx, &key_id)?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let key = load(&tx, ctx, &key_id)?;
+    super::authorization::check_key(&tx, ctx, action, input, &key)?;
     let wrapped = encrypt(&key, &private, context, "SYMMETRIC_DEFAULT")?;
+    tx.commit()?;
     let mut result = json!({"KeyId":key.metadata["Arn"],"KeyPairSpec":spec,
         "PrivateKeyCiphertextBlob":STANDARD.encode(wrapped),"PublicKey":STANDARD.encode(public)});
     if action == "GenerateDataKeyPair" {
