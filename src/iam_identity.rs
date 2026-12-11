@@ -157,7 +157,8 @@ pub(crate) async fn policies_discovered(
         feature = "lambda",
         feature = "logs",
         feature = "aps",
-        feature = "elasticache"
+        feature = "elasticache",
+        feature = "rdsdata"
     ),
     feature = "discovery"
 ))]
@@ -203,7 +204,8 @@ pub(crate) async fn remote(
         feature = "lambda",
         feature = "logs",
         feature = "aps",
-        feature = "elasticache"
+        feature = "elasticache",
+        feature = "rdsdata"
     ),
     feature = "discovery"
 ))]

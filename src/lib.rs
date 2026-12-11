@@ -39,11 +39,11 @@ pub mod dns;
     all(feature = "eks", any(feature = "logs", feature = "discovery"))
 ))]
 mod docker;
-#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache"))]
+#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata"))]
 mod iam_catalog;
-#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache"))]
+#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata"))]
 mod iam_identity;
-#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache"))]
+#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata"))]
 mod iam_policy;
 #[cfg(any(feature = "pipes", feature = "sqs", all(feature = "lambda", feature = "discovery")))]
 mod sqs_event;

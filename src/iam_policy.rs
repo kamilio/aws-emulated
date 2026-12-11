@@ -571,7 +571,8 @@ mod tests {
     feature = "iam",
     feature = "logs",
     feature = "aps",
-    feature = "elasticache"
+    feature = "elasticache",
+    feature = "rdsdata"
 ))]
 pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, Value> {
     use serde_json::json;

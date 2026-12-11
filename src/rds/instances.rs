@@ -118,6 +118,9 @@ impl Databases {
         let member = !cluster && document.get("DBClusterIdentifier").is_some();
         let parent = if member { Some(members::parent(&*store.lock()?, ctx, &document)?) } else { None };
         let arn_field = if cluster {"DBClusterArn"} else {"DBInstanceArn"};
+        if input["TagsOnly"] == true {
+            return Ok(json!({"ResourceArn":document[arn_field],"ResourceId":parent.as_ref().map(|p|&p["DbClusterResourceId"]).unwrap_or(&document[if cluster {"DbClusterResourceId"} else {"DbiResourceId"}]),"Tags":parent.as_ref().unwrap_or(&document)["Tags"]}));
+        }
         if document[arn_field] != requested || !matches!(document["Engine"].as_str(), Some("postgres" | "aurora-postgresql" | "aurora-mysql")) {
             return Err(Error::new("BadRequestException", "Unsupported Data API database"));
         }

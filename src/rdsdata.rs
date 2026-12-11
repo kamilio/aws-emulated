@@ -1,4 +1,5 @@
 //! RDS Data API backed by native PostgreSQL and MySQL connections and independently owned catalogs.
+mod authorization;
 mod connection;
 mod mysql;
 mod output;
@@ -104,13 +105,14 @@ async fn target(
     services: Option<&Discovery>,
     arn: &str,
     discover: bool,
+    tags_only: bool,
     #[cfg(feature = "rds")] databases: Option<&crate::rds::Databases>,
 ) -> Result<Value, Error> {
     if scoped(ctx, arn, "rds", "db").is_err() {
         scoped(ctx, arn, "rds", "cluster")?;
     }
     let local = owner(store, ctx, "rds", arn, discover)?;
-    let request = json!({"ResourceArn":arn});
+    let request = json!({"ResourceArn":arn,"TagsOnly":tags_only});
     let result = if local {
         #[cfg(feature = "rds")]
         {
@@ -146,12 +148,13 @@ async fn target(
     bind(store, ctx, "rds", arn, local)?;
     Ok(result)
 }
-async fn credentials(
+async fn secret_response(
     store: &Store,
     ctx: &Context,
     services: Option<&Discovery>,
     arn: &str,
     discover: bool,
+    action: &str,
 ) -> Result<Value, Error> {
     scoped(ctx, arn, "secretsmanager", "secret")?;
     let local = owner(store, ctx, "secretsmanager", arn, discover)?;
@@ -162,7 +165,7 @@ async fn credentials(
             crate::secretsmanager::handle_discovered(
                 store,
                 ctx,
-                "GetSecretValue",
+                action,
                 &request,
                 services,
             )
@@ -178,17 +181,22 @@ async fn credentials(
             .json(
                 ctx,
                 "secretsmanager",
-                "secretsmanager.GetSecretValue",
+                &format!("secretsmanager.{action}"),
                 &request,
             )
             .await
     };
-    let result = result.map_err(|_| {
-        Error::new(
-            "SecretsErrorException",
-            "The database secret could not be read",
-        )
+    let result = result.map_err(|error| {
+        if matches!(error.code.as_str(), "AccessDenied" | "AccessDeniedException") {
+            authorization::denied(ctx,"secretsmanager:GetSecretValue",arn)
+        } else { Error::new("SecretsErrorException", "The database secret could not be read") }
     })?;
+    bind(store, ctx, "secretsmanager", arn, local)?;
+    Ok(result)
+}
+async fn credentials(store: &Store, ctx: &Context, services: Option<&Discovery>, arn: &str, discover: bool) -> Result<Value, Error> {
+    let result = secret_response(store,ctx,services,arn,discover,"GetSecretValue").await?;
+
     let result = result["SecretString"]
         .as_str()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -208,7 +216,6 @@ async fn credentials(
                 "The secret must contain JSON username and password strings",
             )
         })?;
-    bind(store, ctx, "secretsmanager", arn, local)?;
     Ok(result)
 }
 struct Transaction {
@@ -307,13 +314,31 @@ impl DataApi {
         validate(action, input)?;
         let arn = required(input, "resourceArn")?;
         let secret = required(input, "secretArn")?;
+        if let Some(snapshot) = authorization::snapshot(store,ctx,services).await? {
+            // Read tags without requiring an available SQL endpoint. Denials take precedence
+            // over resource errors, and no secret value or SQL connection is acquired here.
+            let metadata = target(store,ctx,services,arn,self.discover_owners,true,
+                #[cfg(feature = "rds")] databases,
+            ).await;
+            authorization::check(&snapshot,ctx,&format!("rds-data:{action}"),arn,
+                metadata.as_ref().map(|v|&v["Tags"]).unwrap_or(&Value::Null),&Value::Null)?;
+            metadata?;
+            let metadata = secret_response(store,ctx,services,secret,self.discover_owners,"DescribeSecret").await;
+            let policy = if metadata.is_ok() {
+                let result = secret_response(store,ctx,services,secret,self.discover_owners,"GetResourcePolicy").await?;
+                result["ResourcePolicy"].as_str().map(serde_json::from_str::<Value>).transpose()?.unwrap_or(Value::Null)
+            } else { Value::Null };
+            authorization::check(&snapshot,ctx,"secretsmanager:GetSecretValue",secret,
+                metadata.as_ref().map(|v|&v["Tags"]).unwrap_or(&Value::Null),&policy)?;
+            metadata?;
+        }
         // Resolve a session's identity before reading another account's secret.
         if input["transactionId"]
             .as_str()
             .is_some_and(|id| !id.is_empty())
         {
             let mut session = self.lease(ctx, input)?;
-            target(store, ctx, services, arn, self.discover_owners,
+            target(store, ctx, services, arn, self.discover_owners, false,
                 #[cfg(feature = "rds")] databases,
             ).await?;
             let login = credentials(store, ctx, services, secret, self.discover_owners).await?;
@@ -380,6 +405,7 @@ impl DataApi {
             services,
             arn,
             self.discover_owners,
+            false,
             #[cfg(feature = "rds")]
             databases,
         )
@@ -401,6 +427,7 @@ impl DataApi {
             services,
             arn,
             self.discover_owners,
+            false,
             #[cfg(feature = "rds")]
             databases,
         )
