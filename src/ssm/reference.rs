@@ -18,21 +18,8 @@ pub(super) fn read(
     ));
     #[cfg(feature = "secretsmanager")]
     {
-        let mut input = json!({"SecretId":name});
-        if let Some(selector) = selector {
-            input["VersionId"] = json!(selector);
-        }
-        let mut resolved = crate::secretsmanager::get_secret_value(db, ctx, &input);
-        // IDs win over identically named stages, including stages shaped like UUIDs.
-        if selector.is_some()
-            && resolved
-                .as_ref()
-                .is_err_and(|e| e.code == "ResourceNotFoundException")
-        {
-            input.as_object_mut().expect("input").remove("VersionId");
-            input["VersionStage"] = json!(selector);
-            resolved = crate::secretsmanager::get_secret_value(db, ctx, &input);
-        }
+        let resolved = crate::secretsmanager::reference_request(db,ctx,&json!({"SecretId":name,"Selector":selector}))
+            .and_then(|input|crate::secretsmanager::get_secret_value(db,ctx,&input));
         format(
             reference,
             resolved.map_err(|error| map_error(reference, selector, error))?,

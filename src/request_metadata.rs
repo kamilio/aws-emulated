@@ -1,15 +1,17 @@
 //! HTTP request metadata shared by AWS responses and audit records.
-#[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+#[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager"))]
 use axum::extract::ConnectInfo;
 use axum::{extract::Request, middleware::Next, response::Response};
-#[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+#[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager"))]
 use std::net::SocketAddr;
 
 struct Metadata {
     id: String,
-    #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+    #[cfg(all(feature = "discovery", any(feature = "rdsdata", all(feature = "ssm", not(feature = "secretsmanager")))))]
+    caller_headers: axum::http::HeaderMap,
+    #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager"))]
     peer: Option<SocketAddr>,
-    #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+    #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager"))]
     user_agent: Option<String>,
 }
 
@@ -23,12 +25,15 @@ tokio::task_local! {
 pub async fn capture(request: Request, next: Next) -> Response {
     let metadata = Metadata {
         id: uuid::Uuid::new_v4().to_string(),
-        #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+        #[cfg(all(feature = "discovery", any(feature = "rdsdata", all(feature = "ssm", not(feature = "secretsmanager")))))]
+        caller_headers: ["authorization", "x-amz-security-token", "x-amz-date", "user-agent"]
+            .into_iter().filter_map(|name|request.headers().get(name).map(|value|(axum::http::HeaderName::from_static(name),value.clone()))).collect(),
+        #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager"))]
         peer: request
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .map(|peer| peer.0),
-        #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache"))]
+        #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager"))]
         user_agent: request
             .headers()
             .get("user-agent")
@@ -57,7 +62,7 @@ pub(crate) fn audit(event: &mut serde_json::Value) {
     });
 }
 
-#[cfg(any(feature = "sqs", feature = "iam", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata"))]
+#[cfg(any(feature = "sqs", feature = "iam", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager"))]
 pub(crate) fn policy_context(context: &mut std::collections::BTreeMap<String, serde_json::Value>) {
     let _ = REQUEST.try_with(|metadata| {
         if let Some(peer) = metadata.peer {
@@ -70,4 +75,10 @@ pub(crate) fn policy_context(context: &mut std::collections::BTreeMap<String, se
             context.insert("aws:useragent".into(), serde_json::json!(agent));
         }
     });
+}
+
+// Caller credentials live only for this HTTP request; background service work uses its own identity.
+#[cfg(all(feature = "discovery", any(feature = "rdsdata", all(feature = "ssm", not(feature = "secretsmanager")))))]
+pub(crate) fn caller_headers() -> axum::http::HeaderMap {
+    REQUEST.try_with(|metadata|metadata.caller_headers.clone()).unwrap_or_default()
 }

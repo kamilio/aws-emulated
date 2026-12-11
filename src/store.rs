@@ -1546,6 +1546,8 @@ impl Store {
                 CREATE TABLE IF NOT EXISTS cognito_email_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,delivery_id TEXT NOT NULL UNIQUE,account TEXT NOT NULL,region TEXT NOT NULL,pool_id TEXT NOT NULL,user_id TEXT NOT NULL,purpose TEXT NOT NULL,guard TEXT NOT NULL,document TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt REAL NOT NULL DEFAULT 0);")?;
         }
         #[cfg(feature = "secretsmanager")]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS secretsmanager_iam_sources(account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,identity_id));")?;
+        #[cfg(feature = "secretsmanager")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS secrets (
                 arn TEXT PRIMARY KEY,

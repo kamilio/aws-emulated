@@ -158,7 +158,8 @@ pub(crate) async fn policies_discovered(
         feature = "logs",
         feature = "aps",
         feature = "elasticache",
-        feature = "rdsdata"
+        feature = "rdsdata",
+        feature = "secretsmanager"
     ),
     feature = "discovery"
 ))]
@@ -205,7 +206,8 @@ pub(crate) async fn remote(
         feature = "logs",
         feature = "aps",
         feature = "elasticache",
-        feature = "rdsdata"
+        feature = "rdsdata",
+        feature = "secretsmanager"
     ),
     feature = "discovery"
 ))]
@@ -268,4 +270,112 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
     }
+}
+
+#[cfg(any(feature = "secretsmanager", feature = "rdsdata"))]
+pub(crate) fn access_denied(ctx: &Context, action: &str, resource: &str) -> Error {
+    Error {
+        status: axum::http::StatusCode::FORBIDDEN,
+        ..Error::new(
+            "AccessDeniedException",
+            format!(
+                "User: {} is not authorized to perform: {action} on resource: {resource}",
+                ctx.identity
+                    .as_ref()
+                    .and_then(|v| v["Arn"].as_str())
+                    .unwrap_or("unknown")
+            ),
+        )
+    }
+}
+
+#[cfg(all(feature = "discovery", any(feature = "secretsmanager", feature = "rdsdata")))]
+pub(crate) async fn resolve(
+    store: &crate::Store,
+    ctx: &Context,
+    services: Option<&crate::discovery::Discovery>,
+    table: &'static str,
+) -> Result<Option<Value>, Error> {
+    let Some(id) = identity_id(ctx)? else { return Ok(None); };
+    let source = {
+        let db = store.lock()?;
+        let saved: Option<String> = db.query_row(&format!("SELECT source FROM {table} WHERE account=?1 AND partition=?2 AND identity_id=?3"),params![ctx.account,ctx.partition(),id],|r|r.get(0)).optional()?;
+        if let Some(source) = saved {
+            source
+        } else {
+            let local = snapshot(&db, ctx, id)?["Entity"].is_object();
+            let credentials: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='local_credentials')",
+                [],
+                |r| r.get(0),
+            )?;
+            let own_key = credentials
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM local_credentials WHERE id=?1)",
+                    [&ctx.access_key],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            // Colocated STS can issue sessions for an independently owned IAM role.
+            let source = if local || (own_key && ctx.access_key.starts_with("AKIA")) {
+                "local"
+            } else {
+                "iam"
+            };
+            db.execute(&format!("INSERT INTO {table}(account,partition,identity_id,source) VALUES(?1,?2,?3,?4)"),params![ctx.account,ctx.partition(),id,source])?;
+            source.to_owned()
+        }
+    };
+    let snapshot = if source == "local" {
+        snapshot(&*store.lock()?, ctx, id)?
+    } else {
+        remote(services, ctx, id)
+            .await
+            .map_err(|_| access_denied(ctx, "IAM policy lookup", "*"))?
+    };
+    if !snapshot["Entity"].is_object() {
+        return Err(access_denied(ctx, "IAM policy lookup", "*"));
+    }
+    Ok(Some(snapshot))
+}
+
+
+#[cfg(any(feature = "secretsmanager", feature = "rdsdata"))]
+pub(crate) fn identity_id(ctx: &Context) -> Result<Option<&str>, Error> {
+    let Some(identity) = &ctx.identity else {
+        if ctx.access_key.starts_with("AKIA") || ctx.access_key.starts_with("ASIA") {
+            return Err(Error {
+                status: axum::http::StatusCode::FORBIDDEN,
+                ..Error::new(
+                    "InvalidClientTokenId",
+                    "The security token included in the request is invalid",
+                )
+            });
+        }
+        // Preserve the emulator's fake bootstrap credentials.
+        return Ok(None);
+    };
+    if identity["Expiration"]
+        .as_f64()
+        .is_some_and(|v| v <= chrono::Utc::now().timestamp_millis() as f64 / 1000.0)
+    {
+        return Err(Error {
+            status: axum::http::StatusCode::FORBIDDEN,
+            ..Error::new("ExpiredToken", "The local session has expired")
+        });
+    }
+    if identity["Arn"]
+        .as_str()
+        .is_some_and(|v| v.ends_with(":root"))
+    {
+        return Ok(None);
+    }
+    let id = if identity["SessionType"] == "Federation" {
+        identity["IssuerId"].as_str()
+    } else {
+        identity["UserId"]
+            .as_str()
+            .and_then(|v| v.split(':').next())
+    }
+    .ok_or_else(|| access_denied(ctx, "IAM policy lookup", "*"))?;
+    Ok(Some(id))
 }

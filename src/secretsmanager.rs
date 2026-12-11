@@ -1,4 +1,5 @@
 //! Persistent local Secrets Manager values, versions, and staging labels.
+mod authorization;
 mod batch;
 #[cfg(feature = "discovery")]
 mod webhook;
@@ -16,6 +17,8 @@ pub use rds::handle as handle_rds;
 mod discovered;
 #[cfg(feature = "discovery")]
 pub use discovered::handle as handle_discovered;
+#[cfg(feature = "discovery")]
+pub use discovered::reference as handle_reference;
 #[cfg(feature = "discovery")]
 pub use discovered::replication::deliver as deliver_replication;
 mod password;
@@ -72,6 +75,7 @@ pub fn router(
                 response
             },
         )
+        .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .with_state(store))
 }
 
@@ -88,10 +92,12 @@ fn handle_inner(
     deferred: bool,
 ) -> Result<Value, Error> {
     if action == "GetRandomPassword" {
+        authorization::check(&*store.lock()?,ctx,action,input)?;
         return password::generate(input);
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    authorization::check(&tx,ctx,action,input)?;
     tx.execute(
         "DELETE FROM secrets INDEXED BY secrets_deletion_date WHERE json_extract(document,'$.DeletedDate')<=?1",
         [now()],
@@ -108,6 +114,7 @@ fn handle_inner(
                 |row| row.get::<_, bool>(0),
             )? {
                 let mut secret = load(&tx, ctx, name)?;
+                authorization::check_secret(&tx,ctx,action,input,&secret)?;
                 active(&secret)?;
                 if let Some(token) = input["ClientRequestToken"].as_str()
                     && load_version(&tx, required(&secret, "ARN")?, token)?.is_some()
@@ -120,6 +127,7 @@ fn handle_inner(
                 ));
             }
             let mut secret = new_secret(ctx, input)?;
+            authorization::check_secret(&tx,ctx,action,input,&secret)?;
             let arn = required(&secret, "ARN")?.to_owned();
             if let Some(id) = input.get("KmsKeyId") {
                 secret["KmsKeyId"] = json!(resolve_key(
@@ -483,6 +491,7 @@ fn handle_inner(
                             .map(|(key, value)| json!({"Key":key,"Value":value}))
                             .collect::<Vec<_>>()
                     );
+                    authorization::check_secret(&tx,ctx,action,input,&secret)?;
                     save(&tx, &secret)?;
                     json!({})
                 }
@@ -544,6 +553,7 @@ pub(crate) fn get_secret_value(
     ctx: &Context,
     input: &Value,
 ) -> Result<Value, Error> {
+    authorization::check(db,ctx,"GetSecretValue",input)?;
     let (mut secret, id, version) = select_value(db, ctx, input)?;
     let value = read_value(db, ctx, required(&secret, "ARN")?, &id, &version)?;
     finish_read(db, &mut secret, &id, &version, &value)
@@ -1363,4 +1373,17 @@ fn encrypt_value(
     Err(Error::unsupported(
         "Writing this secret requires the kms feature",
     ))
+}
+
+// SSM resolves IDs before stage names and pins the secret identity at its owner.
+#[cfg(any(feature = "ssm", feature = "discovery"))]
+pub(crate) fn reference_request(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let secret = load(db,ctx,required(input,"SecretId")?)?;
+    let arn = required(&secret,"ARN")?;
+    let mut request = json!({"SecretId":arn});
+    if let Some(selector) = input["Selector"].as_str() {
+        let field = if load_version(db,arn,selector)?.is_some() { "VersionId" } else { "VersionStage" };
+        request[field] = json!(selector);
+    }
+    Ok(request)
 }

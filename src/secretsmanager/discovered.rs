@@ -12,6 +12,8 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    let ctx = &authorization::resolve(store,ctx,services).await?;
+    authorization::check(&*store.lock()?,ctx,action,input)?;
     // Service-owned bindings keep their KMS owner when modules are added or removed.
     let remote_owned = {
         let db = store.lock()?;
@@ -114,6 +116,7 @@ async fn get(
     for _ in 0..3 {
         let (secret, id, version, local) = {
             let db = store.lock()?;
+            authorization::check(&db,ctx,"GetSecretValue",input)?;
             let (secret, id, version) = select_value(&db, ctx, input)?;
             let source = managed_key_source(&db, ctx, required(&secret, "ARN")?)?;
             let local = source == Some(false) || (source.is_none() && cfg!(feature = "kms"));
@@ -132,6 +135,7 @@ async fn get(
         };
         let mut db = store.lock()?;
         let tx = db.transaction()?;
+        authorization::check(&tx,ctx,"GetSecretValue",input)?;
         let (mut current, selected_id, selected) = select_value(&tx, ctx, input)?;
         // A delayed decryption must not return a deleted secret, an old AWSCURRENT
         // version or bytes replaced by a concurrent key change. Metadata-only
@@ -315,6 +319,7 @@ async fn write(
                 Err(error) => return Err(error),
             };
             if let Some(secret) = &secret {
+                authorization::check_secret(&db,ctx,action,input,secret)?;
                 write_allowed(secret, action)?;
                 if managed_key_source(&db, ctx, required(secret, "ARN")?)? == Some(false) {
                     drop(db);
@@ -359,6 +364,7 @@ async fn write(
             Some(secret) => secret.clone(),
             None => new_secret(ctx, input)?,
         };
+        authorization::check_secret(&*store.lock()?,ctx,action,input,&prepared)?;
         let arn = required(&prepared, "ARN")?.to_owned();
         if (fresh || update)
             && let Some(key) = input.get("KmsKeyId")
@@ -418,12 +424,14 @@ async fn write(
             )? {
                 continue;
             }
+            authorization::check_secret(&tx,ctx,action,input,&prepared)?;
             tx.execute(
                 "INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5)",
                 params![arn, ctx.account, ctx.region, name, prepared.to_string()],
             )?;
             prepared.clone()
         };
+        authorization::check_secret(&tx,ctx,action,input,&secret)?;
         if let Some((id, _)) = &value {
             let current = load_version(&tx, &arn, id)?;
             match (&existing, &current) {
@@ -498,4 +506,10 @@ async fn write(
         "InvalidRequestException",
         "The secret changed repeatedly during encryption; retry the write",
     ))
+}
+
+/// Resolve an SSM name/version reference at the secret owner without requiring DescribeSecret.
+pub async fn reference(store: &Store, ctx: &Context, input: &Value, services: Option<&Discovery>) -> Result<Value, Error> {
+    let request = reference_request(&*store.lock()?,ctx,input)?;
+    handle(store,ctx,"GetSecretValue",&request,services).await
 }

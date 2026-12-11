@@ -22,7 +22,7 @@ def owners(request, services, emulator, tmp_path):
     request.getfixturevalue(engine)
     if independent:
         rp, re, _ = services('rds')
-        _, se, _ = services('secretsmanager')
+        _, se, sdb = services('secretsmanager')
         ip, ie, idb = services('iam')
         sp, ste, _ = services('sts')
         dp, de, ddb = emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_RDS_DATA_BINARY'])
@@ -30,7 +30,7 @@ def owners(request, services, emulator, tmp_path):
         binary = os.environ.get('AWS_MOCK_RDS_DATA_IAM_BINARY')
         if not binary: pytest.skip('Set AWS_MOCK_RDS_DATA_IAM_BINARY to cli,rdsdata,rds,secretsmanager,iam,sts')
         dp, de, ddb = emulator(executable=binary)
-        rp = ip = sp = dp; re = se = ie = ste = de; idb = ddb
+        rp = ip = sp = dp; re = se = ie = ste = de; idb = sdb = ddb
     rds, secrets, iam, sts = api('rds', re), api('secretsmanager', se), api('iam', ie), api('sts', ste)
     native = 'aurora-postgresql' if engine == 'postgres' else 'aurora-mysql'
     cluster = rds.create_db_cluster(DBClusterIdentifier='permissions', Engine=native,
@@ -44,7 +44,7 @@ def owners(request, services, emulator, tmp_path):
     fields = dict(resourceArn=cluster['DBClusterArn'], secretArn=secret, database='app')
     root.execute_statement(**fields, sql='CREATE TABLE protected_rows(id INTEGER PRIMARY KEY)')
     return dict(root=root, caller=caller, fields=fields, iam=iam, sts=sts, rds=rds, secrets=secrets,
-        user=user, key=key, ip=ip, sp=sp, dp=dp, idb=idb, ddb=ddb, endpoint=de, independent=independent, engine=engine)
+        user=user, key=key, ip=ip, sp=sp, dp=dp, idb=idb, ddb=ddb, sdb=sdb, endpoint=de, independent=independent, engine=engine)
 
 
 def permission(o, *statements):
@@ -268,11 +268,16 @@ def test_denied_calls_never_read_secret_values(owners, services, tmp_path):
     from test_rds_discovered_credentials import intercepted
     o = owners
     if not o['independent']: pytest.skip('Observes independent owner traffic')
+    with sqlite3.connect(o['sdb']) as db:
+        before = db.execute('SELECT document FROM secret_versions ORDER BY arn,id').fetchall()
     with intercepted(services,tmp_path,'GetSecretValue',mode='observe') as (read, _):
         denied(o['caller'].execute_statement,**o['fields'],sql='SELECT 1')
+        assert not read.is_set()
         permission(o,grant('rds-data:*',o['fields']['resourceArn']))
         denied(o['caller'].execute_statement,**o['fields'],sql='SELECT 1')
-        assert not read.is_set()
+        # Secret admission now happens at its owner; a rejected request must not read a value.
+        with sqlite3.connect(o['sdb']) as db:
+            assert db.execute('SELECT document FROM secret_versions ORDER BY arn,id').fetchall() == before
         permission(o,*access(o))
         o['caller'].execute_statement(**o['fields'],sql='SELECT 1')
         assert read.is_set()

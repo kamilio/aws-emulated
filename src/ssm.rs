@@ -55,6 +55,7 @@ pub fn router(
                 response
             },
         )
+        .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .with_state(store))
 }
 

@@ -10,13 +10,7 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
-    if services.is_none()
-        || cfg!(all(
-            feature = "kms",
-            feature = "secretsmanager",
-            feature = "ec2"
-        ))
-    {
+    if services.is_none() {
         return super::handle(store, ctx, action, input);
     }
     let services = services.expect("discovery checked");
@@ -77,74 +71,22 @@ pub async fn handle(
 }
 
 async fn secret(
-    store: &Store,
+    _store: &Store,
     ctx: &Context,
     name: &str,
     decrypt: bool,
     services: &Discovery,
 ) -> Result<Value, Error> {
     let (id, selector) = reference::parse(name, decrypt)?;
-    // Pin the source identity before selector fallback. Deleting and recreating
-    // a same-named secret must not redirect the second request to its replacement.
-    let metadata = secret_request(
-        store,
-        ctx,
-        "DescribeSecret",
-        &json!({"SecretId":id}),
-        services,
-    )
-    .await
-    .map_err(|error| reference::map_error(name, selector, error))?;
-    let mut input = json!({"SecretId":required(&metadata,"ARN")?});
-    if let Some(selector) = selector {
-        input["VersionId"] = json!(selector);
-    }
-    let mut result = secret_request(store, ctx, "GetSecretValue", &input, services).await;
-    if selector.is_some()
-        && result
-            .as_ref()
-            .is_err_and(|error| error.code == "ResourceNotFoundException")
-    {
-        input.as_object_mut().expect("input").remove("VersionId");
-        input["VersionStage"] = json!(selector);
-        result = secret_request(store, ctx, "GetSecretValue", &input, services).await;
-    }
-    reference::format(
-        name,
-        result.map_err(|error| reference::map_error(name, selector, error))?,
-    )
-}
-
-#[cfg_attr(not(feature = "secretsmanager"), allow(unused_variables))]
-async fn secret_request(
-    store: &Store,
-    ctx: &Context,
-    action: &str,
-    input: &Value,
-    services: &Discovery,
-) -> Result<Value, Error> {
+    let input = json!({"SecretId":id,"Selector":selector});
     #[cfg(feature = "secretsmanager")]
-    return crate::secretsmanager::handle_discovered(store, ctx, action, input, Some(services))
-        .await;
+    let result = crate::secretsmanager::handle_reference(_store,ctx,&input,Some(services)).await;
     #[cfg(not(feature = "secretsmanager"))]
-    services
-        .json(
-            ctx,
-            "secretsmanager",
-            &format!("secretsmanager.{action}"),
-            input,
-        )
-        .await
-        .map_err(|error| {
-            if matches!(
-                error.code.as_str(),
-                "ServiceDisabled" | "InternalError" | "InternalServiceError"
-            ) {
-                invalid(reference::DEPENDENCY_FAILURE)
-            } else {
-                error
-            }
-        })
+    let result = services.json_with_headers(ctx,"secretsmanager","AwsEmulatedSecretsManager.GetSecretReference",&input,Some(&crate::request_metadata::caller_headers())).await;
+    reference::format(name,result.map_err(|error| {
+        if matches!(error.code.as_str(),"ServiceDisabled"|"InternalError"|"InternalServiceError") { invalid(reference::DEPENDENCY_FAILURE) }
+        else { reference::map_error(name,selector,error) }
+    })?)
 }
 
 async fn read_parameters(

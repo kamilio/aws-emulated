@@ -281,6 +281,18 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
                     | "aws:sourceaccount"
                     | "aws:principalorgid"
                     | "aws:tagkeys"
+                    | "secretsmanager:secretid"
+                    | "secretsmanager:secretprimaryregion"
+                    | "secretsmanager:name"
+                    | "secretsmanager:description"
+                    | "secretsmanager:kmskeyid"
+                    | "secretsmanager:versionid"
+                    | "secretsmanager:versionstage"
+                    | "secretsmanager:blockpublicpolicy"
+                    | "secretsmanager:forcedeletewithoutrecovery"
+                    | "secretsmanager:recoverywindowindays"
+                    | "secretsmanager:forceoverwritereplicasecret"
+                    | "secretsmanager:addreplicaregions"
                     | "iam:permissionsboundary"
                     | "iam:policyarn"
                     | "iam:awsservicename"
@@ -289,6 +301,7 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
             ) && !key.starts_with("aws:principaltag/")
                 && !key.starts_with("aws:resourcetag/")
                 && !key.starts_with("aws:requesttag/")
+                && !key.starts_with("secretsmanager:resourcetag/")
             {
                 return Err(Error::unsupported(&format!("IAM condition key {key}")));
             }
@@ -572,7 +585,8 @@ mod tests {
     feature = "logs",
     feature = "aps",
     feature = "elasticache",
-    feature = "rdsdata"
+    feature = "rdsdata",
+    feature = "secretsmanager"
 ))]
 pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, Value> {
     use serde_json::json;
@@ -636,4 +650,84 @@ pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, 
     }
     crate::request_metadata::policy_context(&mut context);
     context
+}
+
+#[cfg(any(feature = "rdsdata", feature = "secretsmanager"))]
+pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resource: &str,
+    conditions: &BTreeMap<String, Value>, policy: &Value) -> Result<bool, Error> {
+    let identity = ctx.identity.as_ref().expect("resolved caller");
+    let mut allowed = false;
+    for policy in snapshot["Policies"]
+        .as_array()
+        .ok_or_else(|| Error::internal("Invalid IAM policy snapshot"))?
+    {
+        let (allow, deny) = evaluate(policy, action, resource, conditions)?;
+        if deny {
+            return Ok(false);
+        }
+        allowed |= allow;
+    }
+    let federation = identity["SessionType"] == "Federation";
+    // STS currently rejects session policies for federation; only direct resource grants apply.
+    if federation {
+        allowed = false;
+    }
+    let boundary = if snapshot["Boundary"].is_null() {
+        true
+    } else {
+        let (allow, deny) =
+            evaluate(&snapshot["Boundary"], action, resource, conditions)?;
+        if deny {
+            return Ok(false);
+        }
+        allow
+    };
+    allowed &= boundary;
+    if !policy.is_null() {
+        for statement in statements(policy)? {
+            if !applies(statement, action, resource, conditions)? {
+                continue;
+            }
+            let (principal, inverted) =
+                match (statement.get("Principal"), statement.get("NotPrincipal")) {
+                    (Some(value), None) => (value, false),
+                    (None, Some(value)) => (value, true),
+                    _ => return Err(Error::unsupported("Invalid secret policy principal")),
+                };
+            let principal = if principal.is_object() {
+                let Some(aws) = principal.get("AWS") else {
+                    continue;
+                };
+                aws
+            } else {
+                principal
+            };
+            let mut matched = false;
+            let mut grant = false;
+            for principal in strings(principal)? {
+                let account = principal == ctx.account
+                    || principal == format!("arn:{}:iam::{}:root", ctx.partition(), ctx.account);
+                let direct = principal == "*" || identity["Arn"] == principal;
+                let entity = snapshot["Entity"]["Arn"] == principal;
+                matched |= account || direct || entity;
+                grant |= if account {
+                    allowed
+                } else if direct {
+                    true
+                } else {
+                    entity && boundary && !federation
+                };
+            }
+            // AWS NotPrincipal denies apply to IAM principals with boundaries even if excluded.
+            if statement["Effect"] == "Deny"
+                && ((matched != inverted) || (inverted && !snapshot["Boundary"].is_null()))
+            {
+                return Ok(false);
+            }
+            if statement["Effect"] == "Allow" && if inverted { !matched } else { grant } {
+                allowed = true;
+            }
+        }
+    }
+    Ok(allowed)
 }
