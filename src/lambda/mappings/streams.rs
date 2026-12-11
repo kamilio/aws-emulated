@@ -411,7 +411,7 @@ pub(super) async fn run(job: &mut Mapping, store: &Store, runtimes: &Runtimes) -
         config
     };
     let access = if source.contains(":dynamodb:") {
-        Some(runtimes.poller_access(&job.ctx, &function).await?)
+        Some(runtimes.poller_access(&job.ctx, &function, "dynamodb").await?)
     } else { None };
     if let Some(access) = &access { job.ctx = access.ctx.clone(); }
     #[cfg(feature = "discovery")]

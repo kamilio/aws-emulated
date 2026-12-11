@@ -4,7 +4,8 @@ use std::time::Instant;
 
 pub(super) struct Credentials {
     revision: String,
-    headers: HeaderMap,
+    key: String,
+    token: axum::http::HeaderValue,
     lease: credentials::Lease,
 }
 
@@ -20,6 +21,7 @@ impl Runtimes {
         &self,
         ctx: &Context,
         config: &Value,
+        service: &str,
     ) -> Result<Access, Error> {
         let mut ctx = ctx.clone();
         ctx.identity = None;
@@ -57,18 +59,12 @@ impl Runtimes {
                 .execution_credentials(&ctx, config, &token, &mut env)
                 .await?
             {
-                let mut headers = HeaderMap::new();
-                // The emulator authenticates issued keys and session tokens; it does not validate SigV4 signatures.
-                headers.insert("authorization", format!("AWS4-HMAC-SHA256 Credential={}/19700101/{}/dynamodb/aws4_request, SignedHeaders=host, Signature=local", env["AWS_ACCESS_KEY_ID"], ctx.region).parse().map_err(|_| Error::internal("Invalid execution credential"))?);
-                headers.insert(
-                    "x-amz-security-token",
-                    env["AWS_SESSION_TOKEN"]
-                        .parse()
-                        .map_err(|_| Error::internal("Invalid execution token"))?,
-                );
                 let value = Arc::new(Credentials {
                     revision: revision.into(),
-                    headers,
+                    key: env["AWS_ACCESS_KEY_ID"].clone(),
+                    token: env["AWS_SESSION_TOKEN"]
+                        .parse()
+                        .map_err(|_| Error::internal("Invalid execution token"))?,
                     lease,
                 });
                 let mut pollers = self.pollers.lock().expect("poller credentials");
@@ -90,11 +86,11 @@ impl Runtimes {
                 None
             }
         };
-        let headers = credentials
-            .as_ref()
-            .map(|v| v.headers.clone())
-            .unwrap_or_default();
-        if credentials.is_some() {
+        let mut headers = HeaderMap::new();
+        if let Some(credentials) = &credentials {
+            // The emulator authenticates issued keys and tokens, without validating SigV4 signatures.
+            headers.insert("authorization", format!("AWS4-HMAC-SHA256 Credential={}/19700101/{}/{service}/aws4_request, SignedHeaders=host, Signature=local", credentials.key, ctx.region).parse().map_err(|_| Error::internal("Invalid execution credential"))?);
+            headers.insert("x-amz-security-token", credentials.token.clone());
             ctx = Context::from_request(&headers, &Uri::from_static("/"), &ctx.endpoint);
             #[cfg(feature = "discovery")]
             ctx.resolve_credentials_discovered(
@@ -114,9 +110,13 @@ impl Runtimes {
             }
         }
         #[cfg(all(feature = "discovery", feature = "dynamodb"))]
-        let ctx =
+        let ctx = if service == "dynamodb" {
             crate::dynamodb::authorization::resolve(&self.store, &ctx, self.services.as_ref())
-                .await?;
+                .await?
+        } else {
+            ctx
+        };
+        let _ = service;
         credentials::current(&*self.store.lock()?, &ctx, config)?;
         Ok(Access {
             ctx,

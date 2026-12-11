@@ -1445,7 +1445,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
-                if let Err(error) = lambda::deliver_settlements(&app.store, app.services.as_ref()).await {
+                if let Err(error) = lambda::deliver_settlements(&app.store, &app.endpoint, app.services.as_ref()).await {
                     tracing::error!(%error,"Lambda queue acknowledgement failed");
                 }
             }

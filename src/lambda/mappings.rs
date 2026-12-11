@@ -11,7 +11,7 @@ use std::{
 mod filters;
 mod kafka;
 mod queue;
-#[cfg(feature = "discovery")]
+#[cfg(any(feature = "sqs", feature = "discovery"))]
 pub use queue::deliver_settlements;
 
 pub(super) struct Observation {
@@ -85,7 +85,7 @@ fn handle_bound(
             {
                 tx.execute(
                     "INSERT INTO lambda_sqs_sources(mapping,remote) VALUES(?1,?2)",
-                    params![id, observed.is_some()],
+                    params![id, observed.is_some_and(|v| v.document["Remote"] == true)],
                 )?;
             }
             if document["EventSourceArn"]
@@ -189,13 +189,13 @@ pub(super) async fn handle(
         let source = previous.as_ref().unwrap_or(input)["EventSourceArn"]
             .as_str()
             .unwrap_or_default();
-        if source.contains(":dynamodb:") {
+        if source.contains(":dynamodb:") || source.contains(":sqs:") {
             let target = input["FunctionName"]
                 .as_str()
                 .or_else(|| previous.as_ref().and_then(|v| v["FunctionArn"].as_str()))
                 .ok_or_else(|| invalid("FunctionName is required"))?;
             let (name, version) = resolve(ctx, target, None)?;
-            Some(load(&db, ctx, &name, &version, false)?.0)
+            Some((load(&db, ctx, &name, &version, false)?.0, if source.contains(":sqs:") {"sqs"} else {"dynamodb"}))
         } else {
             None
         }
@@ -203,8 +203,8 @@ pub(super) async fn handle(
         None
     };
     let result = async {
-        let access = if let Some(function) = &function {
-            Some(runtimes.poller_access(ctx, function).await?)
+        let access = if let Some((function, service)) = &function {
+            Some(runtimes.poller_access(ctx, function, service).await?)
         } else {
             None
         };
@@ -218,7 +218,7 @@ pub(super) async fn handle(
             let observed = match observed {
                 Some(value) => Some(value),
                 None => {
-                    queue::discovered::observation(store, ctx, method, id, input, services).await?
+                    queue::delivery::observation(store, ctx, method, id, input, services).await?
                 }
             };
             match observed {
@@ -240,7 +240,7 @@ pub(super) async fn handle(
         #[cfg(not(feature = "discovery"))]
         let observed = None;
         let mut db = store.lock()?;
-        if let Some(function) = &function {
+        if let Some((function, _)) = &function {
             runtime::credentials::current(&db, ctx, function)?;
             // The target can be an alias, which may have moved during credential lookup.
             let previous = id.map(|id| get(&db, ctx, id)).transpose()?;
@@ -270,11 +270,11 @@ pub(super) async fn handle(
         if function.is_some()
             && matches!(
                 error.code.as_str(),
-                "AccessDeniedException" | "InvalidClientTokenId" | "ExpiredToken"
+                "AccessDenied" | "AccessDeniedException" | "InvalidClientTokenId" | "ExpiredToken"
             )
         {
             invalid(&format!(
-                "Cannot access stream using the function execution role: {}",
+                "Cannot access event source using the function execution role: {}",
                 error.message
             ))
         } else {
@@ -436,16 +436,8 @@ fn queue_configuration(
     let (name, version) = resolve(ctx, target, None)?;
     let (function, _, _) = load(db, ctx, &name, &version, false)?;
     let arn = required(&document, "EventSourceArn")?;
-    let prefix = format!(
-        "arn:{}:sqs:{}:{}:",
-        ctx.partition(),
-        ctx.region,
-        ctx.account
-    );
-    let queue = arn.strip_prefix(&prefix).ok_or_else(|| {
-        Error::unsupported("Only SQS sources in the function account and region are supported")
-    })?;
-    let attributes = queue::attributes(db, ctx, queue, observed)?;
+    let queue = arn.rsplit(':').next().ok_or_else(|| invalid("Invalid queue ARN"))?;
+    let attributes = queue::attributes(db, ctx, arn, observed)?;
     let visibility = attributes["VisibilityTimeout"]
         .as_str()
         .and_then(|v| v.parse::<u64>().ok())
@@ -545,42 +537,7 @@ fn release_pending(_db: &Connection, _id: &str, document: &Value) -> Result<(), 
     }) {
         return Ok(());
     }
-    if queue::remote(_db, _id)? {
-        return queue::release(_db, _id, document);
-    }
-    #[cfg(feature = "sqs")]
-    return release_queue_pending(_db, _id, document);
-    #[cfg(not(feature = "sqs"))]
-    Err(Error::unsupported(
-        "SQS receipt release requires the sqs feature",
-    ))
-}
-#[cfg(feature = "sqs")]
-fn release_queue_pending(db: &Connection, id: &str, document: &Value) -> Result<(), Error> {
-    // Claimed work owns its current batch and settles it after execution.
-    let (pending, claimed): (String, bool) = db.query_row(
-        "SELECT pending,claimed FROM lambda_mappings WHERE id=?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if claimed {
-        return Ok(());
-    }
-    let pending: Vec<Value> = serde_json::from_str(&pending)?;
-    if pending.is_empty() {
-        return Ok(());
-    }
-    match crate::sqs::settle_lambda_batch(
-        db,
-        required(document, "EventSourceArn")?,
-        &pending,
-        &ids(&pending),
-        Some(0),
-    ) {
-        Ok(()) => Ok(()),
-        Err(error) if error.code == "QueueDoesNotExist" => Ok(()),
-        Err(error) => Err(error),
-    }
+    queue::release(_db, _id, document)
 }
 
 pub fn recover_mappings(store: &Store) -> Result<(), Error> {
@@ -622,7 +579,7 @@ pub fn claim_mapping(store: &Store, endpoint: &str) -> Result<Option<Mapping>, E
             account,
             region,
             endpoint: endpoint.into(),
-            identity: None,
+            identity: tx.query_row("SELECT principal FROM lambda_sqs_sources WHERE mapping=?1", [&id], |r| r.get::<_,Option<String>>(0)).optional()?.flatten().map(|v| serde_json::from_str(&v)).transpose()?,
             access_key: String::new(),
         },
         id,
@@ -646,22 +603,12 @@ impl Mapping {
     pub async fn deliver(mut self, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
         let result = self.run(store, runtimes).await;
         if let Err(error) = &result {
-            if self.queue_remote {
+            if self.document["EventSourceArn"].as_str().is_some_and(|v| v.contains(":sqs:")) {
                 queue::retry(store, &self, error)?;
                 return result;
             }
             let mut db = store.lock()?;
             let tx = db.transaction()?;
-            #[cfg(feature = "sqs")]
-            if !self.pending.is_empty() {
-                let _ = crate::sqs::settle_lambda_batch(
-                    &tx,
-                    required(&self.document, "EventSourceArn")?,
-                    &self.pending,
-                    &ids(&self.pending),
-                    None,
-                );
-            }
             tx.execute("UPDATE lambda_mappings SET claimed=0,pending='[]',window_started=NULL,next_poll=?1,document=json_set(document,'$.LastProcessingResult',?2) WHERE id=?3",params![now()+1.0,format!("PROBLEM: {}",error.message),self.id])?;
             tx.commit()?;
         }
@@ -680,230 +627,10 @@ impl Mapping {
         {
             return streams::run(self, store, runtimes).await;
         }
-        if self.queue_remote {
-            #[cfg(feature = "discovery")]
-            return queue::discovered::run(self, store, runtimes).await;
-            #[cfg(not(feature = "discovery"))]
-            return Err(Error::unsupported(
-                "Independent SQS source requires discovery",
-            ));
-        }
-        #[cfg(feature = "sqs")]
-        return self.run_queue(store, runtimes).await;
-        #[cfg(not(feature = "sqs"))]
+        #[cfg(any(feature = "sqs", feature = "discovery"))]
+        return queue::delivery::run(self, store, runtimes).await;
+        #[cfg(not(any(feature = "sqs", feature = "discovery")))]
         Err(Error::unsupported("Source service is disabled"))
-    }
-    #[cfg(feature = "sqs")]
-    async fn run_queue(&mut self, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
-        let timeout = aliases::timeout(&*store.lock()?, &self.ctx, &self.name, &self.version)?;
-        let patterns = filters::parse(&self.document)?;
-        let previous_receipts = self
-            .pending
-            .iter()
-            .map(|message| message["ReceiptHandle"].clone())
-            .collect::<Vec<_>>();
-        let source = required(&self.document, "EventSourceArn")?.to_owned();
-        let batch = self.document["BatchSize"].as_u64().expect("batch size") as usize;
-        let window = self.document["MaximumBatchingWindowInSeconds"]
-            .as_f64()
-            .expect("window");
-        let input = json!({"SourceARN":source,"Messages":self.pending});
-        #[cfg(feature = "discovery")]
-        let result = crate::sqs::lambda::handle_discovered(
-            store,
-            &self.ctx,
-            "ReadLambdaMessages",
-            &input,
-            runtimes.services.as_ref(),
-        )
-        .await?;
-        #[cfg(not(feature = "discovery"))]
-        let result = crate::sqs::lambda::handle(store, &self.ctx, "ReadLambdaMessages", &input)?;
-        self.pending = result["Messages"]
-            .as_array()
-            .cloned()
-            .ok_or_else(|| Error::internal("Invalid SQS receipt response"))?;
-        if self.pending.is_empty() {
-            self.window_started = None;
-        }
-        let mut size = 14usize
-            + self
-                .pending
-                .iter()
-                .map(|m| {
-                    serde_json::to_vec(&record(m, &source, &self.ctx.region))
-                        .expect("record JSON")
-                        .len()
-                        + 1
-                })
-                .sum::<usize>();
-        let mut full = false;
-        while self.pending.len() < batch && !full {
-            let input = json!({"SourceARN":source,"Bytes":(6*1024*1024usize).saturating_sub(size),"MaxNumberOfMessages":(batch-self.pending.len()).min(10),"VisibilityTimeout":timeout+window as i64+30});
-            #[cfg(feature = "discovery")]
-            let result = crate::sqs::lambda::handle_discovered(
-                store,
-                &self.ctx,
-                "ReceiveLambdaMessages",
-                &input,
-                runtimes.services.as_ref(),
-            )
-            .await?;
-            #[cfg(not(feature = "discovery"))]
-            let result =
-                crate::sqs::lambda::handle(store, &self.ctx, "ReceiveLambdaMessages", &input)?;
-            full = result["Full"] == true;
-            let messages = result["Messages"].as_array().cloned().unwrap_or_default();
-            if messages.is_empty() {
-                break;
-            }
-            size += messages
-                .iter()
-                .map(|message| {
-                    serde_json::to_vec(&record(message, &source, &self.ctx.region))
-                        .expect("record JSON")
-                        .len()
-                        + 1
-                })
-                .sum::<usize>();
-            if self.window_started.is_none() {
-                self.window_started = Some(now());
-            }
-            self.pending.extend(messages);
-        }
-        let ready = {
-            let mut db = store.lock()?;
-            let tx = db.transaction()?;
-            let current: Option<i64> = tx
-                .query_row(
-                    "SELECT revision FROM lambda_mappings WHERE id=?1",
-                    [&self.id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if current != Some(self.revision) {
-                crate::sqs::settle_lambda_batch(
-                    &tx,
-                    &source,
-                    &self.pending,
-                    &ids(&self.pending),
-                    Some(0),
-                )?;
-                tx.execute(
-                    "UPDATE lambda_mappings SET claimed=0 WHERE id=?1",
-                    [&self.id],
-                )?;
-                tx.commit()?;
-                return Ok(());
-            }
-            let admitted: HashSet<_> = previous_receipts.iter().filter_map(Value::as_str).collect();
-            let discarded: Vec<Value> = if patterns.is_empty() {
-                Vec::new()
-            } else {
-                self.pending
-                    .iter()
-                    .filter(|message| {
-                        !admitted.contains(message["ReceiptHandle"].as_str().unwrap_or_default())
-                            && !filters::sqs(&patterns, record(message, &source, &self.ctx.region))
-                    })
-                    .cloned()
-                    .collect()
-            };
-            if !discarded.is_empty() {
-                // Rejected records no longer occupy the invocation payload budget.
-                full = false;
-                crate::sqs::settle_lambda_batch(&tx, &source, &discarded, &HashSet::new(), None)?;
-                let discarded = ids(&discarded);
-                self.pending.retain(|message| {
-                    !discarded.contains(message["MessageId"].as_str().expect("message ID"))
-                });
-            }
-            if self.pending.is_empty() {
-                self.window_started = None;
-            }
-            let ready = !self.pending.is_empty()
-                && (full
-                    || self.pending.len() >= batch
-                    || window == 0.0
-                    || self
-                        .window_started
-                        .is_some_and(|started| now() - started >= window));
-            if self
-                .pending
-                .iter()
-                .map(|message| &message["ReceiptHandle"])
-                .ne(previous_receipts.iter())
-            {
-                // Keep encrypted SQS bodies in their original storage; only receipts
-                // and event metadata belong in the durable batching buffer.
-                let pending = self
-                    .pending
-                    .iter()
-                    .map(|message| {
-                        let mut message = message.clone();
-                        message.as_object_mut().expect("SQS message").remove("Body");
-                        message
-                    })
-                    .collect::<Vec<_>>();
-                tx.execute("UPDATE lambda_mappings SET pending=?1,window_started=?2,claimed=?3,next_poll=?4 WHERE id=?5",params![serde_json::to_string(&pending)?,self.window_started,ready,now()+0.2,self.id])?;
-            } else {
-                tx.execute(
-                    "UPDATE lambda_mappings SET claimed=?1,next_poll=?2 WHERE id=?3",
-                    params![ready, now() + 0.2, self.id],
-                )?;
-            }
-            tx.commit()?;
-            ready
-        };
-        if !ready {
-            return Ok(());
-        }
-        let (function, code, _) =
-            load(&*store.lock()?, &self.ctx, &self.name, &self.version, true)?;
-        let timeout = function["Timeout"].as_u64().expect("timeout");
-        let payload = serde_json::to_vec(
-            &json!({"Records":self.pending.iter().map(|m|record(m,&source,&self.ctx.region)).collect::<Vec<_>>()}),
-        )?;
-        let request_id = uuid::Uuid::new_v4().to_string();
-        let invocation = runtimes.invoke(
-            &self.ctx,
-            &function,
-            &code,
-            payload.into(),
-            None,
-            false,
-            &request_id,
-            || Ok(()),
-        );
-        tokio::pin!(invocation);
-        let output = loop {
-            tokio::select! {
-                output=&mut invocation=>break output?,
-                _=tokio::time::sleep(Duration::from_secs(5))=>{
-                    let mut db=store.lock()?;
-                    let tx=db.transaction()?;
-                    crate::sqs::settle_lambda_batch(&tx,&source,&self.pending,&ids(&self.pending),Some(timeout as i64+30))?;
-                    tx.commit()?;
-                }
-            }
-        };
-        let failed = if output.failed {
-            ids(&self.pending)
-        } else if self.document["FunctionResponseTypes"]
-            .as_array()
-            .expect("response types")
-            .is_empty()
-        {
-            HashSet::new()
-        } else {
-            partial_failures(&self.pending, &output.body)
-        };
-        let mut db = store.lock()?;
-        let tx = db.transaction()?;
-        crate::sqs::settle_lambda_batch(&tx, &source, &self.pending, &failed, None)?;
-        tx.execute("UPDATE lambda_mappings SET claimed=0,pending='[]',window_started=NULL,next_poll=?1,document=json_set(document,'$.LastProcessingResult',?2) WHERE id=?3",params![now()+0.1,if failed.is_empty() { "OK" } else { "PROBLEM: Function call failed" },self.id])?;
-        tx.commit()?;
-        Ok(())
     }
 }
 

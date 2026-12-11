@@ -2,7 +2,9 @@
 use super::*;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
-    handle_prepared(store, ctx, action, input, None)
+    authorization::internal(ctx)?;
+    let ctx = delegated(ctx, input)?;
+    handle_prepared(store, &ctx, action, input, None)
 }
 
 fn handle_prepared(
@@ -12,33 +14,22 @@ fn handle_prepared(
     input: &Value,
     prepared: Option<&encryption::Decryption>,
 ) -> Result<Value, Error> {
-    authorization::internal(ctx)?;
     let identity = input
         .get("SourceIdentity")
         .map(|_| required(input, "SourceIdentity"))
         .transpose()?;
     let arn = required(input, "SourceARN")?;
-    let prefix = format!(
-        "arn:{}:sqs:{}:{}:",
-        ctx.partition(),
-        ctx.region,
-        ctx.account
-    );
-    let name = arn
-        .strip_prefix(&prefix)
-        .filter(|s| !s.is_empty() && !s.contains(':'))
-        .ok_or_else(|| {
-            Error::new(
-                "InvalidParameterValue",
-                "SQS source must belong to the function account and region",
-            )
-        })?;
     if action == "ReceiveLambdaMessages" {
+        let (owner, name) = {
+            let db = store.lock()?;
+            let (owner, queue) = source(&db, ctx, arn, action, input)?;
+            (owner, queue.name)
+        };
         let budget = integer(input, "Bytes", 6 * 1024 * 1024, 0, 6 * 1024 * 1024)? as usize;
         let mut size = 0;
         let mut full = false;
         let mut receive = input.clone();
-        receive["QueueUrl"] = json!(format!("/{}/{name}", ctx.account));
+        receive["QueueUrl"] = json!(format!("/{}/{name}", owner.account));
         receive["MessageSystemAttributeNames"] = json!(["All"]);
         receive["MessageAttributeNames"] = json!(["All"]);
         let mut result = receive_matching_prepared(
@@ -66,12 +57,10 @@ fn handle_prepared(
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    if identity.is_some() {
-        check_identity(&queue_by_name(&tx, ctx, name)?, identity)?;
-    }
+    let (_, queue) = source(&tx, ctx, arn, action, input)?;
+    check_identity(&queue, identity)?;
     let result = match action {
         "GetLambdaSource" => {
-            let queue = queue_by_name(&tx, ctx, name)?;
             json!({"SourceARN":arn,"SourceIdentity":queue.identity,"Attributes":queue.attributes})
         }
         "ReadLambdaMessages" => {
@@ -162,29 +151,26 @@ pub async fn handle_discovered(
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     authorization::internal(ctx)?;
+    let ctx = delegated(ctx, input)?;
+    let ctx = authorization::resolve(store, services, &ctx).await?;
+    let ctx = &ctx;
     if !matches!(action, "ReceiveLambdaMessages" | "ReadLambdaMessages") {
-        return handle(store, ctx, action, input);
+        return handle_prepared(store, ctx, action, input, None);
     }
     let arn = required(input, "SourceARN")?;
     let (owner, name) = {
-        let (owner, queue) = queue_from_arn(&*store.lock()?, arn)?;
+        let (owner, queue) = source(&*store.lock()?, ctx, arn, action, input)?;
         (owner, queue.name)
     };
-    if owner.account != ctx.account || owner.region != ctx.region {
-        return Err(Error::new(
-            "InvalidParameterValue",
-            "SQS source must belong to the function account and region",
-        ));
-    }
     for _ in 0..3 {
         let prepared = if action == "ReceiveLambdaMessages" {
             let mut receive = input.clone();
-            receive["QueueUrl"] = json!(format!("/{}/{name}", ctx.account));
+            receive["QueueUrl"] = json!(format!("/{}/{name}", owner.account));
             discovered::prepare_receive(store, ctx, &receive, services).await?
         } else {
             let records = {
                 let db = store.lock()?;
-                let (_, queue) = queue_from_arn(&db, arn)?;
+                let (_, queue) = source(&db, ctx, arn, action, input)?;
                 let mut records = Vec::new();
                 for message in messages(input)? {
                     let id = required(message, "MessageId")?;
@@ -218,4 +204,80 @@ pub(super) fn check_identity(queue: &Queue, expected: Option<&str>) -> Result<()
         ));
     }
     Ok(())
+}
+
+// The private RPC is restricted to the service/bootstrap caller. Persisted retries
+// carry only the original role identity; permissions are read again on every call.
+fn delegated(ctx: &Context, input: &Value) -> Result<Context, Error> {
+    let mut caller = ctx.clone();
+    if let Some(principal) = input.get("ExecutionPrincipal") {
+        let arn = required(principal, "Arn")?;
+        let id = required(principal, "UserId")?;
+        let prefix = format!("arn:{}:sts::{}:assumed-role/", ctx.partition(), ctx.account);
+        if !arn.strip_prefix(&prefix).is_some_and(|s| {
+            s.split_once('/')
+                .is_some_and(|(role, session)| !role.is_empty() && !session.is_empty())
+        }) || !id
+            .split_once(':')
+            .is_some_and(|(role, session)| role.starts_with("AROA") && !session.is_empty())
+        {
+            return Err(Error::new(
+                "AccessDenied",
+                "Invalid Lambda execution principal",
+            ));
+        }
+        caller.identity = Some(json!({"Arn":arn,"UserId":id,"SessionType":"Role"}));
+        caller.access_key.clear();
+    }
+    Ok(caller)
+}
+
+fn source(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    action: &str,
+    input: &Value,
+) -> Result<(Context, Queue), Error> {
+    let (owner, queue) = queue_from_arn(db, arn)?;
+    if owner.region != ctx.region {
+        return Err(Error::new(
+            "InvalidParameterValue",
+            "SQS source must belong to the function region",
+        ));
+    }
+    let request = json!({"QueueUrl":format!("/{}/{}",owner.account,queue.name)});
+    let mut actions = Vec::new();
+    match action {
+        "GetLambdaSource" => {
+            actions.extend(["GetQueueAttributes", "ReceiveMessage", "DeleteMessage"])
+        }
+        "ReceiveLambdaMessages" | "ReadLambdaMessages" => actions.push("ReceiveMessage"),
+        "SettleLambdaMessages" => {
+            let retained = array_strings(input, "Retained")?;
+            let records = messages(input)?;
+            if records
+                .iter()
+                .any(|v| !retained.iter().any(|id| v["MessageId"] == *id))
+            {
+                actions.push("DeleteMessage");
+            }
+            // Lambda's managed SQS policy grants ReceiveMessage for owning/renewing
+            // the receive lease, without requiring public ChangeMessageVisibility.
+            if !retained.is_empty() {
+                actions.push("ReceiveMessage");
+            }
+        }
+        _ => return Err(Error::unsupported("SQS Lambda source operation")),
+    }
+    for action in actions {
+        authorization::check(db, ctx, action, &request)?;
+    }
+    Ok((owner, queue))
+}
+
+#[cfg(feature = "lambda")]
+pub(crate) fn source_attributes(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    let (_, queue) = source(db, ctx, arn, "GetLambdaSource", &json!({}))?;
+    Ok(json!(queue.attributes))
 }

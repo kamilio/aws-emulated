@@ -313,7 +313,7 @@ def test_lambda_sqs_buffer_does_not_persist_decrypted_body(emulator, name):
         if path.exists():
             assert secret.encode() not in path.read_bytes()
     api.delete_event_source_mapping(UUID=mapping['UUID'])
-    assert sqs.receive_message(QueueUrl=queue)['Messages'][0]['Body'] == secret
+    assert sqs.receive_message(QueueUrl=queue, WaitTimeSeconds=1)['Messages'][0]['Body'] == secret
     api.delete_function(FunctionName=name)
 
 

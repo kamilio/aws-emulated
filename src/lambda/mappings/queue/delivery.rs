@@ -1,5 +1,8 @@
 use super::*;
+#[cfg(feature = "discovery")]
 use crate::discovery::Discovery;
+
+#[cfg(feature = "discovery")]
 
 pub(in crate::lambda::mappings) async fn observation(
     store: &Store,
@@ -42,24 +45,16 @@ pub(in crate::lambda::mappings) async fn observation(
             (arn, None, !local && services.is_some())
         }
     };
-    if !remote {
-        return Ok(None);
-    }
-    let prefix = format!(
-        "arn:{}:sqs:{}:{}:",
-        ctx.partition(),
-        ctx.region,
-        ctx.account
-    );
-    if arn
-        .strip_prefix(&prefix)
-        .is_none_or(|v| v.is_empty() || v.contains(':'))
-    {
-        return Err(invalid(
-            "SQS source must belong to the function account and region",
-        ));
-    }
-    let source = call(services, ctx, "GetLambdaSource", &json!({"SourceARN":arn})).await?;
+    let mut source = call(
+        store,
+        ctx,
+        remote,
+        "GetLambdaSource",
+        &json!({"SourceARN":arn}),
+        services,
+    )
+    .await?;
+    source["Remote"] = json!(remote);
     if source["SourceARN"] != arn || !source["Attributes"].is_object() {
         return Err(invalid("Invalid SQS source observation"));
     }
@@ -69,21 +64,50 @@ pub(in crate::lambda::mappings) async fn observation(
     }))
 }
 
-async fn call(
-    services: Option<&Discovery>,
+pub(super) async fn call(
+    store: &Store,
     ctx: &Context,
+    remote: bool,
     action: &str,
     input: &Value,
+    #[cfg(feature = "discovery")] services: Option<&Discovery>,
 ) -> Result<Value, Error> {
-    services
-        .ok_or_else(|| {
-            Error::new(
-                "ServiceUnavailableException",
-                "Independent SQS source requires discovery",
-            )
-        })?
-        .json(ctx, "sqs", &format!("AwsEmulatedSqs.{action}"), input)
-        .await
+    let mut input = input.clone();
+    if let Some(principal) = principal(ctx) {
+        input["ExecutionPrincipal"] = principal;
+    }
+    let service = Context {
+        identity: None,
+        access_key: String::new(),
+        ..ctx.clone()
+    };
+    if remote {
+        #[cfg(feature = "discovery")]
+        return services
+            .ok_or_else(|| {
+                Error::new(
+                    "ServiceUnavailableException",
+                    "Independent SQS source requires discovery",
+                )
+            })?
+            .json(&service, "sqs", &format!("AwsEmulatedSqs.{action}"), &input)
+            .await;
+        #[cfg(not(feature = "discovery"))]
+        return Err(Error::unsupported(
+            "Independent SQS source requires discovery",
+        ));
+    }
+    #[cfg(all(feature = "sqs", feature = "discovery"))]
+    return crate::sqs::lambda::handle_discovered(store, &service, action, &input, services).await;
+    #[cfg(all(feature = "sqs", not(feature = "discovery")))]
+    return crate::sqs::lambda::handle(store, &service, action, &input);
+    #[cfg(not(feature = "sqs"))]
+    {
+        let _ = store;
+        Err(Error::unsupported(
+            "Locally bound SQS source requires the SQS module",
+        ))
+    }
 }
 
 // Persist only receipt metadata; the queue remains the owner of encrypted bodies.
@@ -96,6 +120,7 @@ fn save(store: &Store, job: &Mapping, discarded: &[Value], claimed: bool) -> Res
             &tx,
             &job.ctx,
             &job.id,
+            job.queue_remote,
             required(&job.document, "EventSourceArn")?,
             discarded,
             &ids(discarded),
@@ -108,6 +133,7 @@ fn save(store: &Store, job: &Mapping, discarded: &[Value], claimed: bool) -> Res
         &tx,
         &job.ctx,
         &job.id,
+        job.queue_remote,
         required(&job.document, "EventSourceArn")?,
         discarded,
         &HashSet::new(),
@@ -122,6 +148,10 @@ fn save(store: &Store, job: &Mapping, discarded: &[Value], claimed: bool) -> Res
             m
         })
         .collect::<Vec<_>>();
+    tx.execute(
+        "INSERT INTO lambda_sqs_sources(mapping,remote,principal) VALUES(?1,?2,?3) ON CONFLICT(mapping) DO UPDATE SET principal=excluded.principal",
+        params![job.id,job.queue_remote,principal(&job.ctx).map(|v| v.to_string())],
+    )?;
     tx.execute("UPDATE lambda_mappings SET pending=?1,window_started=?2,claimed=?3,next_poll=?4 WHERE id=?5",params![serde_json::to_string(&pending)?,job.window_started,claimed,now()+0.2,job.id])?;
     tx.commit()?;
     Ok(true)
@@ -132,7 +162,16 @@ pub(in crate::lambda::mappings) async fn run(
     store: &Store,
     runtimes: &Runtimes,
 ) -> Result<(), Error> {
+    #[cfg(feature = "discovery")]
     let services = runtimes.services.as_ref();
+    let function = {
+        let db = store.lock()?;
+        let version = aliases::version(&db, &job.ctx, &job.name, &job.version, true)?;
+        let raw: String = db.query_row("SELECT configuration FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![job.ctx.account,job.ctx.region,job.name,version],|r|r.get(0)).optional()?.ok_or_else(||not_found("Function not found"))?;
+        serde_json::from_str::<Value>(&raw)?
+    };
+    let access = runtimes.poller_access(&job.ctx, &function, "sqs").await?;
+    job.ctx = access.ctx.clone();
     let source = required(&job.document, "EventSourceArn")?.to_owned();
     let timeout = aliases::timeout(&*store.lock()?, &job.ctx, &job.name, &job.version)?;
     let batch = job.document["BatchSize"].as_u64().expect("batch size") as usize;
@@ -142,10 +181,13 @@ pub(in crate::lambda::mappings) async fn run(
     let patterns = filters::parse(&job.document)?;
     if !job.pending.is_empty() {
         let result = call(
-            services,
+            store,
             &job.ctx,
+            job.queue_remote,
             "ReadLambdaMessages",
             &json!({"SourceARN":source,"Messages":job.pending}),
+            #[cfg(feature = "discovery")]
+            services,
         )
         .await?;
         job.pending = result["Messages"]
@@ -178,7 +220,7 @@ pub(in crate::lambda::mappings) async fn run(
                         + 1
                 })
                 .sum::<usize>();
-        let result=call(services,&job.ctx,"ReceiveLambdaMessages",&json!({"SourceARN":source,"Bytes":(6*1024*1024usize).saturating_sub(size),"MaxNumberOfMessages":(batch-job.pending.len()).min(10),"VisibilityTimeout":timeout+window as i64+30})).await?;
+        let result=call(store,&job.ctx,job.queue_remote,"ReceiveLambdaMessages",&json!({"SourceARN":source,"Bytes":(6*1024*1024usize).saturating_sub(size),"MaxNumberOfMessages":(batch-job.pending.len()).min(10),"VisibilityTimeout":timeout+window as i64+30}),#[cfg(feature = "discovery")] services).await?;
         full = result["Full"] == true;
         let messages = result["Messages"].as_array().cloned().unwrap_or_default();
         let empty = messages.is_empty();
@@ -219,7 +261,15 @@ pub(in crate::lambda::mappings) async fn run(
             tx.commit()?;
             return Ok(());
         }
-        let function = load(&tx, &job.ctx, &job.name, &job.version, true)?;
+        runtime::credentials::current(&tx, &job.ctx, &function)?;
+        let mut function = load(
+            &tx,
+            &job.ctx,
+            &job.name,
+            required(&function, "Version")?,
+            false,
+        )?;
+        function.0["FunctionArn"] = job.document["FunctionArn"].clone();
         tx.commit()?;
         function
     };
@@ -244,7 +294,7 @@ pub(in crate::lambda::mappings) async fn run(
             output=&mut invocation=>break output?,
             _=tokio::time::sleep(Duration::from_secs(5))=>{
                 let receipts=job.pending.iter().map(|m|json!({"MessageId":m["MessageId"],"ReceiptHandle":m["ReceiptHandle"]})).collect::<Vec<_>>();
-                if let Err(error)=call(services,&job.ctx,"SettleLambdaMessages",&json!({"SourceARN":source,"Messages":receipts,"Retained":ids(&job.pending),"VisibilityTimeout":timeout+30})).await {
+                if let Err(error)=call(store,&job.ctx,job.queue_remote,"SettleLambdaMessages",&json!({"SourceARN":source,"Messages":receipts,"Retained":ids(&job.pending),"VisibilityTimeout":timeout+30}),#[cfg(feature = "discovery")] services).await {
                     // A queue outage must not discard the result of an invocation already running.
                     tracing::debug!(%error,"Independent SQS visibility heartbeat will retry");
                 }
@@ -264,7 +314,16 @@ pub(in crate::lambda::mappings) async fn run(
     };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    enqueue(&tx, &job.ctx, &job.id, &source, &job.pending, &failed, None)?;
+    enqueue(
+        &tx,
+        &job.ctx,
+        &job.id,
+        job.queue_remote,
+        &source,
+        &job.pending,
+        &failed,
+        None,
+    )?;
     if current(&tx, job)? {
         tx.execute("UPDATE lambda_mappings SET claimed=0,pending='[]',window_started=NULL,next_poll=?1,document=json_set(document,'$.LastProcessingResult',?2) WHERE id=?3",params![now()+0.1,if failed.is_empty(){"OK"}else{"PROBLEM: Function call failed"},job.id])?;
     } else {

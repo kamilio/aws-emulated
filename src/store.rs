@@ -1075,6 +1075,15 @@ impl Store {
             CREATE TABLE IF NOT EXISTS lambda_sqs_settlements(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,mapping TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,input TEXT NOT NULL,next_poll REAL NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS lambda_sqs_settlement_mapping ON lambda_sqs_settlements(mapping);")?;
         #[cfg(feature = "lambda")]
+        {
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_sqs_sources') WHERE name='principal')",[],|r|r.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE lambda_sqs_sources ADD COLUMN principal TEXT",[])?;
+            }
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_sqs_settlements') WHERE name='remote')",[],|r|r.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE lambda_sqs_settlements ADD COLUMN remote INTEGER NOT NULL DEFAULT 1",[])?;
+            }
+        }
+        #[cfg(feature = "lambda")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS lambda_stream_sources (mapping TEXT PRIMARY KEY REFERENCES lambda_mappings(id) ON DELETE CASCADE,stream INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS lambda_stream_shards (mapping TEXT NOT NULL REFERENCES lambda_stream_sources(mapping) ON DELETE CASCADE,shard TEXT NOT NULL,checkpoint INTEGER NOT NULL DEFAULT 0,window_started REAL,batch_end INTEGER,next_poll REAL NOT NULL DEFAULT 0,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(mapping,shard));")?;
         #[cfg(feature = "lambda")]
