@@ -23,7 +23,7 @@ fn key(db: &Connection, ctx: &Context, identifier: &str) -> Result<Key, Error> {
             "Grant operations require a key ID or key ARN",
         ));
     }
-    load(db, ctx, identifier)
+    load_public(db, ctx, identifier)
 }
 
 fn text<'a>(input: &'a Value, name: &str, max: usize) -> Result<Option<&'a str>, Error> {
@@ -267,7 +267,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     grant["GrantId"] = json!(id);
     grant["CreationDate"] = json!(now());
     db.execute("INSERT INTO kms_grants(id,key_id,account,region,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",
-        params![id,key.id,ctx.account,ctx.region,grant.to_string()])?;
+        params![id,key.id,key.metadata["AWSAccountId"].as_str(),ctx.region,grant.to_string()])?;
     let token = STANDARD.encode(random(48)?);
     db.execute(
         "INSERT INTO kms_grant_tokens(token,grant_id) VALUES(?1,?2)",
@@ -283,6 +283,7 @@ fn list(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
         vec![ctx.account.clone().into(), ctx.region.clone().into()];
     if action == "ListGrants" {
         let key = key(db, ctx, required(input, "KeyId")?)?;
+        values[0] = required(&key.metadata,"AWSAccountId")?.to_owned().into();
         sql.push_str(" AND key_id=?");
         values.push(key.id.into());
         if input.get("GranteePrincipal").is_some() && input.get("GranteeServicePrincipal").is_some()
@@ -381,8 +382,8 @@ fn remove(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result
     let supplied_id = text(input, "GrantId", 128)?;
     let token = text(input, "GrantToken", 8192)?;
     let (id, key_id) = if action == "RetireGrant" && token.is_some() {
-        db.query_row("SELECT g.id,g.key_id FROM kms_grant_tokens t JOIN kms_grants g ON g.id=t.grant_id WHERE t.token=?1 AND g.account=?2 AND g.region=?3",
-            params![token,ctx.account,ctx.region],|row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
+        db.query_row("SELECT g.id,g.key_id FROM kms_grant_tokens t JOIN kms_grants g ON g.id=t.grant_id WHERE t.token=?1 AND g.region=?2",
+            params![token,ctx.region],|row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
             .optional()?.ok_or_else(|| Error::new("InvalidGrantTokenException","The grant token is not valid"))?
     } else {
         let key = supplied_key
@@ -400,9 +401,10 @@ fn remove(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result
             "The grant does not belong to the supplied key or grant ID",
         ));
     }
+    let owner: String = db.query_row("SELECT account FROM kms_keys WHERE id=?1 AND region=?2",params![key_id,ctx.region],|r|r.get(0))?;
     let removed = db.execute(
         "DELETE FROM kms_grants WHERE id=?1 AND key_id=?2 AND account=?3 AND region=?4",
-        params![id, key_id, ctx.account, ctx.region],
+        params![id, key_id, owner, ctx.region],
     )?;
     if removed == 0 {
         return Err(Error::new("NotFoundException", "The grant does not exist"));

@@ -63,7 +63,7 @@ def test_data_key_pairs_independent_crypto_context_no_storage_and_restart(emulat
     process.kill(); process.wait(timeout=10); emulator(executable=binary)
     assert api.decrypt(CiphertextBlob=blob, EncryptionContext=context)['Plaintext'] == private_bytes
     for other in [client(endpoint, account='999999999999'), client(endpoint, region='eu-west-1')]:
-        with pytest.raises(ClientError, match='NotFoundException'):
+        with pytest.raises(ClientError, match='AccessDeniedException' if other.meta.region_name=='us-east-1' else 'NotFoundException'):
             other.generate_data_key_pair(KeyId=metadata['Arn'], KeyPairSpec=spec)
     api.disable_key(KeyId=metadata['KeyId'])
     for method in [api.generate_data_key_pair, api.generate_data_key_pair_without_plaintext]:

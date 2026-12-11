@@ -1,5 +1,5 @@
 use super::{
-    Context, Error, STANDARD, Store, Value, encrypt, encryption_context, json, load,
+    Context, Error, STANDARD, Store, Value, encrypt, encryption_context, json, load_public,
     remove_expired, required, signing, symmetric, usable, validation,
 };
 use base64::Engine;
@@ -31,12 +31,12 @@ pub(super) fn generate(
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         remove_expired(&tx)?;
-        let key = load(&tx, ctx, required(input, "KeyId")?)?;
+        let key = load_public(&tx, ctx, required(input, "KeyId")?)?;
         super::authorization::check_key(&tx, ctx, action, input, &key)?;
         usable(&key)?;
         symmetric(&key)?;
         tx.commit()?;
-        key.id
+        required(&key.metadata,"Arn")?.to_owned()
     };
     // Generate outside the database lock. Pin an alias to the key resolved at
     // request start, then recheck that key's state before wrapping the material.
@@ -44,7 +44,7 @@ pub(super) fn generate(
     let public = signing::public_bytes(spec, &private)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let key = load(&tx, ctx, &key_id)?;
+    let key = load_public(&tx, ctx, &key_id)?;
     super::authorization::check_key(&tx, ctx, action, input, &key)?;
     let wrapped = encrypt(&key, &private, context, "SYMMETRIC_DEFAULT")?;
     tx.commit()?;

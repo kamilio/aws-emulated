@@ -1,5 +1,5 @@
 use super::{
-    Context, Error, Key, STANDARD, Store, Value, algorithm, decode, json, load, remove_expired,
+    Context, Error, Key, STANDARD, Store, Value, algorithm, decode, json, load_public, remove_expired,
     required, usable, validation,
 };
 use base64::Engine;
@@ -25,7 +25,7 @@ pub(super) fn handle(
             let mut db = store.lock()?;
             let tx = db.transaction()?;
             remove_expired(&tx)?;
-            let key = load(&tx, ctx, required(input, "KeyId")?)?;
+            let key = load_public(&tx, ctx, required(input, "KeyId")?)?;
             super::authorization::check_key(&tx, ctx, action, input, &key)?;
             tx.commit()?;
             key
@@ -54,7 +54,7 @@ pub(super) fn handle(
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         remove_expired(&tx)?;
-        let key = super::decryption_key(
+        let key = super::public_decryption_key(
             &tx,
             ctx,
             &blob,
@@ -67,7 +67,7 @@ pub(super) fn handle(
             source_algorithm,
         )?;
         let target = if action == "ReEncrypt" {
-            Some(load(&tx, ctx, required(input, "DestinationKeyId")?)?)
+            Some(load_public(&tx, ctx, required(input, "DestinationKeyId")?)?)
         } else {
             None
         };

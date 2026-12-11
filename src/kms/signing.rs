@@ -19,7 +19,7 @@ pub(super) fn handle(
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         super::remove_expired(&tx)?;
-        let key = super::load(&tx, ctx, required(input, "KeyId")?)?;
+        let key = super::load_public(&tx, ctx, required(input, "KeyId")?)?;
         super::authorization::check_key(&tx, ctx, action, input, &key)?;
         tx.commit()?;
         key

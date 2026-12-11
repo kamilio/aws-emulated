@@ -49,7 +49,7 @@ def test_ecdh_independent_exchange_aliases_grants_states_and_restart(emulator, s
     api.revoke_grant(KeyId=key['KeyId'], GrantId=grant['GrantId'])
     for other in [client(endpoint, account='999999999999'), client(endpoint, region='eu-west-1')]:
         for identifier in [key['KeyId'], key['Arn'], alias_arn]:
-            with pytest.raises(ClientError, match='NotFoundException'):
+            with pytest.raises(ClientError, match='AccessDeniedException' if other.meta.region_name=='us-east-1' and identifier.startswith('arn:') else 'NotFoundException'):
                 other.derive_shared_secret(KeyId=identifier, **request)
     process.kill(); process.wait(timeout=10); emulator(executable=binary)
     assert api.get_public_key(KeyId=alias_arn)['PublicKey'] == exported['PublicKey']

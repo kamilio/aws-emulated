@@ -263,6 +263,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     remove_expired(&tx)?;
+    if action == "GetKeyRotationStatus" && input["KeyId"].as_str().is_some_and(|v|v.starts_with("alias/") || v.contains(":alias/")) {
+        return Err(Error::new("InvalidArnException","Rotation status requires a key ID or key ARN"));
+    }
     let result = match action {
         "ReplicateKey" => multiregion::replicate(&tx, ctx, input)?,
         "RotateKeyOnDemand" | "ListKeyRotations" => rotation::handle(&tx, ctx, action, input)?,
@@ -326,7 +329,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             json!({})
         }
         _ => {
-            let mut key = load(&tx, ctx, required(input, "KeyId")?)?;
+            let mut key = load_public(&tx, ctx, required(input, "KeyId")?)?;
             if matches!(
                 action,
                 "PutKeyPolicy"
@@ -574,6 +577,37 @@ fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Key, Error> {
     Ok(key)
 }
 
+// Public KMS accepts explicit foreign ARNs; internal service lookups remain scoped.
+fn load_public(db: &Connection, ctx: &Context, id: &str) -> Result<Key, Error> {
+    let Some(rest) = id.strip_prefix(&format!("arn:{}:kms:{}:",ctx.partition(),ctx.region)) else {
+        return load(db,ctx,id);
+    };
+    let (account,resource) = rest.split_once(':').ok_or_else(||not_found(id))?;
+    if account.len()!=12 || !account.bytes().all(|b|b.is_ascii_digit()) || !(resource.starts_with("key/") || resource.starts_with("alias/")) {
+        return Err(not_found(id));
+    }
+    if account == ctx.account { return load(db,ctx,id); }
+    // Looking up a foreign AWS-managed alias must never provision a key there.
+    if resource.starts_with("alias/") && !db.query_row("SELECT EXISTS(SELECT 1 FROM kms_aliases WHERE account=?1 AND region=?2 AND name=?3)",params![account,ctx.region,resource],|r|r.get::<_,bool>(0))? {
+        return Err(not_found(id));
+    }
+    load(db,&Context {account:account.into(),..ctx.clone()},id)
+}
+
+fn public_decryption_key(db: &Connection, ctx: &Context, blob: &[u8], hint: Option<&str>, algorithm: &str) -> Result<Key, Error> {
+    let key = if let Some(hint) = hint { load_public(db,ctx,hint)? } else {
+        if algorithm != "SYMMETRIC_DEFAULT" { return Err(validation("KeyId is required for asymmetric decryption")); }
+        let id = ciphertext_key_id(blob)?;
+        let arn: Option<String> = db.query_row("SELECT json_extract(metadata,'$.Arn') FROM kms_keys WHERE region=?1 AND json_extract(metadata,'$.KeyId')=?2",params![ctx.region,id],|r|r.get(0)).optional()?;
+        load_public(db,ctx,&arn.ok_or_else(||not_found(&id))?)?
+    };
+    if algorithm == "SYMMETRIC_DEFAULT" && key.metadata["KeyId"] != ciphertext_key_id(blob)? {
+        return Err(Error::new("IncorrectKeyException","The ciphertext was encrypted with another key"));
+    }
+    let owner = Context {account:required(&key.metadata,"AWSAccountId")?.into(),..ctx.clone()};
+    decryption_key(db,&owner,blob,hint,algorithm)
+}
+
 fn save(db: &Connection, key: &Key) -> Result<(), Error> {
     db.execute(
         "UPDATE kms_keys SET metadata=?2,policy=?3,tags=?4,rotation=?5 WHERE id=?1",
@@ -702,23 +736,7 @@ fn decryption_key(
                 .ok_or_else(|| validation("KeyId is required for asymmetric decryption"))?,
         );
     }
-    let invalid = || {
-        Error::new(
-            "InvalidCiphertextException",
-            "Ciphertext or encryption context is invalid",
-        )
-    };
-    if !((blob.starts_with(b"AMK1") && blob.len() >= 48)
-        || ((blob.starts_with(b"AMK2") || blob.starts_with(b"AMK3")) && blob.len() >= 80))
-    {
-        return Err(invalid());
-    }
-    let uuid = uuid::Uuid::from_slice(&blob[4..20]).map_err(|_| invalid())?;
-    let id = if blob.starts_with(b"AMK3") {
-        format!("mrk-{}", uuid.simple())
-    } else {
-        uuid.to_string()
-    };
+    let id = ciphertext_key_id(blob)?;
     let mut key = load(db, ctx, &id)?;
     if let Some(hint) = hint
         && load(db, ctx, hint)?.id != key.id
@@ -731,6 +749,26 @@ fn decryption_key(
     usable(&key)?;
     rotation::select_material(db, &mut key, blob)?;
     Ok(key)
+}
+
+fn ciphertext_key_id(blob: &[u8]) -> Result<String, Error> {
+    let invalid = || {
+        Error::new(
+            "InvalidCiphertextException",
+            "Ciphertext or encryption context is invalid",
+        )
+    };
+    if !((blob.starts_with(b"AMK1") && blob.len() >= 48)
+        || ((blob.starts_with(b"AMK2") || blob.starts_with(b"AMK3")) && blob.len() >= 80))
+    {
+        return Err(invalid());
+    }
+    let uuid = uuid::Uuid::from_slice(&blob[4..20]).map_err(|_| invalid())?;
+    Ok(if blob.starts_with(b"AMK3") {
+        format!("mrk-{}", uuid.simple())
+    } else {
+        uuid.to_string()
+    })
 }
 
 fn decrypt_payload(

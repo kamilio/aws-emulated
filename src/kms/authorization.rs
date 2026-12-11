@@ -61,10 +61,23 @@ pub(super) fn check(
     action: &str,
     input: &Value,
 ) -> Result<(), Error> {
-    let Some(id) = iam_identity::identity_id(ctx)? else {
-        return Ok(());
-    };
-    let snapshot = snapshot(db, ctx, id)?;
+    let id = iam_identity::identity_id(ctx)?;
+    if id.is_none() {
+        let key = if action == "RetireGrant" {
+            match retiring_grant(db,ctx,input) {
+                Ok((key,_)) => Some(load_public(db,ctx,&key)?),
+                Err(_) => None, // the handler retains validation and missing-grant errors
+            }
+        } else {
+            let own = format!("arn:{}:kms:{}:{}:",ctx.partition(),ctx.region,ctx.account);
+            input["KeyId"].as_str().filter(|id|id.starts_with("arn:") && !id.starts_with(&own)).map(|id|load_public(db,ctx,id)).transpose()?
+        };
+        if key.as_ref().is_none_or(|key|key.metadata["AWSAccountId"]==ctx.account) { return Ok(()); }
+    }
+    let mut caller = ctx.clone();
+    if caller.identity.is_none() { caller.identity=Some(json!({"Arn":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account),"UserId":ctx.account})); }
+    let ctx = &caller;
+    let snapshot = match id { Some(id) => snapshot(db,ctx,id)?, None => json!({"Entity":ctx.identity,"Policies":[],"Boundary":null}) };
     match action {
         "CreateKey" | "ListKeys" | "ListAliases" | "ListRetirableGrants" | "GenerateRandom" => {
             require(db, ctx, &snapshot, action, input, None, "*")?;
@@ -92,9 +105,9 @@ pub(super) fn check(
         }
         "RetireGrant" => {
             let (key_id, grant) = retiring_grant(db, ctx, input)?;
-            let key = load(db, ctx, &key_id)?;
-            // IAM delegates the owning account's retirement permission. Key policies do not.
-            let mut policy = json!({"Statement":[{"Effect":"Allow","Principal":{"AWS":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account)},"Action":"kms:RetireGrant","Resource":"*"}]});
+            let key = load_public(db, ctx, &key_id)?;
+            // Owning and issuing accounts can delegate retirement; key policies cannot.
+            let mut policy = json!({"Statement":[{"Effect":"Allow","Principal":{"AWS":[format!("arn:{}:iam::{}:root",ctx.partition(),key.metadata["AWSAccountId"].as_str().expect("key owner")),grant["IssuingAccount"]]},"Action":"kms:RetireGrant","Resource":"*"}]});
             if let Some(principal) = grant.get("RetiringPrincipal") {
                 policy["Statement"]
                     .as_array_mut()
@@ -125,7 +138,7 @@ pub(super) fn check(
             }
         }
         _ => {
-            let key = load(db, ctx, required(input, "KeyId")?)?;
+            let key = load_public(db, ctx, required(input, "KeyId")?)?;
             require(db, ctx, &snapshot, action, input, Some(&key), "")?;
             if action == "ReplicateKey" {
                 let mut replica = ctx.clone();
@@ -151,18 +164,12 @@ pub(super) fn check_key(
     input: &Value,
     key: &Key,
 ) -> Result<(), Error> {
-    let Some(id) = iam_identity::identity_id(ctx)? else {
-        return Ok(());
-    };
-    require(
-        db,
-        ctx,
-        &snapshot(db, ctx, id)?,
-        action,
-        input,
-        Some(key),
-        "",
-    )
+    let id = iam_identity::identity_id(ctx)?;
+    if id.is_none() && key.metadata["AWSAccountId"] == ctx.account { return Ok(()); }
+    let mut caller = ctx.clone();
+    if caller.identity.is_none() { caller.identity=Some(json!({"Arn":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account),"UserId":ctx.account})); }
+    let snapshot = match id { Some(id) => snapshot(db,&caller,id)?, None => json!({"Entity":caller.identity,"Policies":[],"Boundary":null}) };
+    require(db,&caller,&snapshot,action,input,Some(key),"")
 }
 
 // Service calls retain the verified SQS IAM snapshot when KMS is colocated.
@@ -189,11 +196,18 @@ fn require(
     } else {
         resource
     };
+    if key.is_some_and(|k|k.metadata["AWSAccountId"]!=ctx.account) && !matches!(action,
+        "Encrypt"|"Decrypt"|"ReEncryptFrom"|"ReEncryptTo"|"GenerateDataKey"|"GenerateDataKeyWithoutPlaintext"|
+        "GenerateDataKeyPair"|"GenerateDataKeyPairWithoutPlaintext"|"Sign"|"Verify"|"GenerateMac"|"VerifyMac"|
+        "DeriveSharedSecret"|"GetPublicKey"|"DescribeKey"|"GetKeyRotationStatus"|"CreateGrant"|"ListGrants"|"RevokeGrant") {
+        return Err(denied(ctx,action,resource));
+    }
     let context = conditions(db, ctx, snapshot, action, input, key)?;
     let mut policy = key
         .map(|k| serde_json::from_str::<Value>(&k.policy))
         .transpose()?
         .unwrap_or(Value::Null);
+    let mut trusted_grants = Vec::new();
     if let Some(key) = key {
         let mut statements = iam_policy::statements(&policy)?
             .into_iter()
@@ -218,13 +232,18 @@ fn require(
         for row in rows {
             let grant: Value = serde_json::from_str(&row?)?;
             if grant_allows(&grant, action, input) {
-                statements.push(grant_statement(&grant["GranteePrincipal"], action));
+                let statement = grant_statement(&grant["GranteePrincipal"], action);
+                // A grant created by the caller's account also establishes key trust.
+                if grant["IssuingAccount"] == format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account) {
+                    trusted_grants.push(statement.clone());
+                }
+                statements.push(statement);
             }
         }
         policy["Statement"] = json!(statements);
     }
     let cross_account = key.is_some_and(|k| k.metadata["AWSAccountId"] != ctx.account);
-    if cross_account && !iam_policy::grants(snapshot,ctx,&format!("kms:{action}"),resource,&context,&Value::Null,false)? {
+    if cross_account && !iam_policy::grants(snapshot,ctx,&format!("kms:{action}"),resource,&context,&json!({"Statement":trusted_grants}),false)? {
         return Err(denied(ctx,action,resource));
     }
     if !iam_policy::grants(
@@ -307,10 +326,10 @@ fn grant_allows(grant: &Value, action: &str, input: &Value) -> bool {
 
 fn retiring_grant(db: &Connection, ctx: &Context, input: &Value) -> Result<(String, Value), Error> {
     let row: Option<String> = if let Some(token) = input["GrantToken"].as_str() {
-        db.query_row("SELECT g.document FROM kms_grant_tokens t JOIN kms_grants g ON g.id=t.grant_id WHERE t.token=?1 AND g.account=?2 AND g.region=?3",params![token,ctx.account,ctx.region],|r|r.get(0)).optional()?
+        db.query_row("SELECT g.document FROM kms_grant_tokens t JOIN kms_grants g ON g.id=t.grant_id WHERE t.token=?1 AND g.region=?2",params![token,ctx.region],|r|r.get(0)).optional()?
     } else {
-        let key = load(db, ctx, required(input, "KeyId")?)?;
-        db.query_row("SELECT document FROM kms_grants WHERE id=?1 AND key_id=?2 AND account=?3 AND region=?4",params![required(input,"GrantId")?,key.id,ctx.account,ctx.region],|r|r.get(0)).optional()?
+        let key = load_public(db, ctx, required(input, "KeyId")?)?;
+        db.query_row("SELECT document FROM kms_grants WHERE id=?1 AND key_id=?2 AND account=?3 AND region=?4",params![required(input,"GrantId")?,key.id,key.metadata["AWSAccountId"].as_str(),ctx.region],|r|r.get(0)).optional()?
     };
     let document = row.ok_or_else(|| denied(ctx, "RetireGrant", "*"))?;
     let grant: Value = serde_json::from_str(&document)?;

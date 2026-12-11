@@ -82,9 +82,9 @@ def test_grants_cannot_be_removed_via_another_key_account_or_region(emulator):
         other_key = other.create_key()['KeyMetadata']['KeyId']
         assert other.list_retirable_grants(RetiringPrincipal=RETIRING)['Grants'] == []
         for identifier in [first['KeyId'], first['Arn'], other_key]:
-            with pytest.raises(ClientError, match='NotFoundException'):
+            with pytest.raises(ClientError, match='AccessDeniedException' if other.meta.region_name=='us-east-1' and identifier.startswith('arn:') else 'NotFoundException'):
                 other.revoke_grant(KeyId=identifier, GrantId=grant['GrantId'])
-        with pytest.raises(ClientError, match='InvalidGrantTokenException'):
+        with pytest.raises(ClientError, match='AccessDeniedException' if other.meta.region_name=='us-east-1' else 'InvalidGrantTokenException'):
             other.retire_grant(GrantToken=grant['GrantToken'])
     assert api.list_grants(KeyId=first['KeyId'])['Grants'][0]['GrantId'] == grant['GrantId']
     api.disable_key(KeyId=first['KeyId'])

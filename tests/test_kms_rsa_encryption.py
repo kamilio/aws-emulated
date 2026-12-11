@@ -53,7 +53,7 @@ def test_rsa_oaep_independent_encryption_decryption_limits_and_restart(emulator,
     assert api.get_public_key(KeyId=arn)['PublicKey'] == exported['PublicKey']
     assert api.decrypt(KeyId='alias/rsa-encryption', CiphertextBlob=external, EncryptionAlgorithm=algorithm)['Plaintext'] == message
     for other in [client(endpoint, account='999999999999'), client(endpoint, region='eu-west-1')]:
-        with pytest.raises(ClientError, match='NotFoundException'):
+        with pytest.raises(ClientError, match='AccessDeniedException' if other.meta.region_name=='us-east-1' else 'NotFoundException'):
             other.decrypt(KeyId=arn, CiphertextBlob=external, EncryptionAlgorithm=algorithm)
     operations = [
         lambda: api.encrypt(KeyId=key, Plaintext=message, EncryptionAlgorithm=algorithm),

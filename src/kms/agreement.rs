@@ -1,6 +1,6 @@
 //! Elliptic-curve Diffie-Hellman with standard SPKI peer public keys.
 use super::{
-    Context, Error, STANDARD, Store, Value, decode, json, load, remove_expired, required, usable,
+    Context, Error, STANDARD, Store, Value, decode, json, load_public, remove_expired, required, usable,
     validation,
 };
 use base64::Engine;
@@ -19,7 +19,7 @@ pub(super) fn derive(store: &Store, ctx: &Context, input: &Value) -> Result<Valu
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         remove_expired(&tx)?;
-        let key = load(&tx, ctx, required(input, "KeyId")?)?;
+        let key = load_public(&tx, ctx, required(input, "KeyId")?)?;
         super::authorization::check_key(&tx, ctx, "DeriveSharedSecret", input, &key)?;
         usable(&key)?;
         tx.commit()?;

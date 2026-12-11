@@ -1497,6 +1497,7 @@ impl Store {
                 rotation TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS kms_keys_by_scope ON kms_keys(account,region,id);
+            CREATE INDEX IF NOT EXISTS kms_keys_ciphertext ON kms_keys(region,json_extract(metadata,'$.KeyId'));
             CREATE INDEX IF NOT EXISTS kms_keys_multi_region ON kms_keys(account,json_extract(metadata,'$.KeyId'),region) WHERE json_extract(metadata,'$.MultiRegion')=1;
             CREATE INDEX IF NOT EXISTS kms_keys_waiting_replicas ON kms_keys(id) WHERE json_extract(metadata,'$.KeyState')='PendingReplicaDeletion';
             CREATE INDEX IF NOT EXISTS kms_keys_expiring ON kms_keys(json_extract(metadata,'$.DeletionDate')) WHERE json_extract(metadata,'$.KeyState')='PendingDeletion';

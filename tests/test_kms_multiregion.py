@@ -34,7 +34,7 @@ def test_replicas_share_crypto_but_keep_regional_configuration_and_restart(emula
     assert primary.decrypt(CiphertextBlob=after)['Plaintext'] == b'from replica'
     replica.enable_key(KeyId=identifier)
     for other in [client(endpoint,region='ap-southeast-1'),client(endpoint,account='111111111111')]:
-        with pytest.raises(ClientError,match='NotFoundException'):other.decrypt(CiphertextBlob=after)
+        with pytest.raises(ClientError,match='AccessDeniedException' if other.meta.region_name=='us-east-1' else 'NotFoundException'):other.decrypt(CiphertextBlob=after)
     with pytest.raises(ClientError,match='NotFoundException'):replica.describe_key(KeyId=key['Arn'])
     for api in [primary,replica]:
         metadata=api.describe_key(KeyId=identifier)['KeyMetadata']
