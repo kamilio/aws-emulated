@@ -104,6 +104,25 @@ def test_setup_failure_prevents_application(launch, tmp_path):
     assert not (tmp_path / 'state/aws/endpoint.json').exists()
 
 
+@pytest.mark.parametrize('kind', ['application', 'dependency'])
+def test_shutdown_failure_is_reported_after_services_stop(launch, tmp_path, kind):
+    app = python('''
+import signal,sys,time
+from pathlib import Path
+def stop(*args): raise SystemExit(7)
+signal.signal(signal.SIGTERM,stop)
+Path(sys.argv[1]).touch()
+while True: time.sleep(.05)
+''', tmp_path / 'started')
+    process = launch('--' + kind, app)
+    wait_for(lambda: (tmp_path / 'started').exists(), process, tmp_path)
+    process.terminate()
+    assert process.wait(timeout=15) != 0
+    assert 'failed during shutdown' in (tmp_path / 'stack.log').read_text()
+    assert not (tmp_path / 'state/endpoints.json').exists()
+    assert not (tmp_path / 'state/aws/endpoint.json').exists()
+
+
 def running(pid):
     # Orphans can remain zombies until the host's PID 1 reaps them.
     try:

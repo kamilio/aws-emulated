@@ -39,7 +39,8 @@ enum Command {
         /// Drain the entire dedicated cluster, including standalone bootstrap tasks.
         #[arg(long, conflicts_with = "services")]
         all: bool,
-        #[arg(long, default_value_t = 150)]
+        // Allow target deregistration, container stop grace and runtime reconciliation.
+        #[arg(long, default_value_t = 600)]
         timeout: u64,
     },
 }

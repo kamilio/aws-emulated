@@ -125,11 +125,11 @@ pub(crate) async fn run(mut args: Args, mut bind: SocketAddr, tls: bool, runtime
         _ = crate::shutdown() => Ok(()),
     };
     // Draining applications still need their dependencies and AWS services.
-    stop_applications(&mut applications, 180).await;
-    stop_applications(&mut dependencies, 15).await;
+    let applications_stopped = stop_applications(&mut applications, 630).await;
+    let dependencies_stopped = stop_applications(&mut dependencies, 15).await;
     stop(&mut children, 15).await;
     publication.clear();
-    result
+    result.and(applications_stopped).and(dependencies_stopped)
 }
 
 async fn serve(
@@ -316,7 +316,7 @@ async fn serve(
                 .child
                 .try_wait()?
             {
-                stop_applications(applications, 5).await;
+                let _ = stop_applications(applications, 5).await;
                 applications.pop();
                 if !status.success() {
                     return Err(format!("Setup command {} exited: {status}", command[0]).into());
@@ -434,7 +434,7 @@ fn parent_death(command: &mut Command) {
     }
 }
 
-async fn stop_applications(applications: &mut [Application], seconds: u64) {
+async fn stop_applications(applications: &mut [Application], seconds: u64) -> Result<()> {
     for app in applications.iter_mut() {
         #[cfg(unix)]
         let _ = nix::sys::signal::kill(
@@ -445,17 +445,19 @@ async fn stop_applications(applications: &mut [Application], seconds: u64) {
         let _ = app.child.start_kill();
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    let mut result = Ok(());
     for app in applications {
-        if tokio::time::timeout_at(deadline, app.child.wait())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                pid = app.pid,
-                seconds,
-                "Application exceeded the shutdown deadline"
-            );
-            let _ = app.child.kill().await;
+        match tokio::time::timeout_at(deadline, app.child.wait()).await {
+            Ok(Ok(status)) if status.code().is_some_and(|code| code != 0) => {
+                result = Err(format!("Application {} failed during shutdown: {status}", app.pid).into());
+            }
+            Ok(Err(error)) => result = Err(error.into()),
+            Err(_) => {
+                tracing::warn!(pid = app.pid, seconds, "Application exceeded the shutdown deadline");
+                result = Err(format!("Application {} exceeded the shutdown deadline", app.pid).into());
+                let _ = app.child.kill().await;
+            }
+            Ok(Ok(_)) => {}
         }
         // Retain the original group id even after try_wait reaped the leader.
         // A launcher that exits first must not leave background descendants.
@@ -465,6 +467,7 @@ async fn stop_applications(applications: &mut [Application], seconds: u64) {
             nix::sys::signal::Signal::SIGKILL,
         );
     }
+    result
 }
 
 async fn stop(children: &mut [Child], seconds: u64) {
