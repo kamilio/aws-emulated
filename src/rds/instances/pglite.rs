@@ -67,8 +67,13 @@ impl Databases {
         if document["Local"]["Initialized"] == true && !data.join("PG_VERSION").exists() {
             return Err(runtime_error("Existing PGlite data is missing"));
         }
-        private_directory(&directory).map_err(runtime_error)?;
         let socket = directory.join("socket");
+        std::os::unix::net::SocketAddr::from_pathname(&socket).map_err(|error| {
+            runtime_error(format!(
+                "Invalid PGlite socket path: {error}; use a shorter --data path"
+            ))
+        })?;
+        private_directory(&directory).map_err(runtime_error)?;
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -173,7 +178,7 @@ mod tests {
     struct Directory(PathBuf);
     impl Directory {
         fn new() -> Self {
-            let path = std::env::current_dir().unwrap().join(".work").join(format!(
+            let path = PathBuf::from(".work").join(format!(
                 "pg-{}",
                 &uuid::Uuid::new_v4().simple().to_string()[..8]
             ));
@@ -181,13 +186,16 @@ mod tests {
             Self(path)
         }
         fn databases(&self) -> Databases {
-            Databases::new(
+            let mut databases = Databases::new(
                 PathBuf::new(),
                 &self.0.join("state.sqlite"),
                 "127.0.0.1".parse().unwrap(),
                 "127.0.0.1".into(),
             )
-            .unwrap()
+            .unwrap();
+            // Keep socket fixtures independent of the checkout's path length.
+            databases.root = self.0.join("state.rds");
+            databases
         }
     }
     impl Drop for Directory {
@@ -217,6 +225,23 @@ mod tests {
             .expect("an oversized unterminated line must fail promptly")
             .unwrap_err();
         assert!(error.message.contains("Invalid PGlite response"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn oversized_socket_path_is_rejected_before_starting_the_server() {
+        let directory = Directory::new();
+        let mut databases = directory.databases();
+        databases.root = directory.0.join("d".repeat(120));
+        let document = json!({"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Backend":"pglite"}});
+        let data = databases.directory(&document).unwrap();
+        let mut children = HashMap::new();
+        let error = databases
+            .start_pglite(&mut children, &document)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("use a shorter --data path"), "{error}");
+        assert!(children.is_empty());
+        assert!(!data.exists());
     }
 
     #[tokio::test]
