@@ -51,7 +51,7 @@ fn identity(ctx: &Context) -> Result<Option<&str>, Error> {
             .and_then(|v| v.split(':').next())
     }
     .ok_or_else(|| denied(ctx, "sqs:*", "*"))?;
-    Ok((id != ctx.account).then_some(id))
+    Ok(Some(id))
 }
 
 #[cfg(feature = "discovery")]
@@ -199,23 +199,7 @@ pub(super) fn check(
             }
         }
         let operation = format!("sqs:{action}");
-        let mut granted = false;
-        for policy in snapshot["Policies"]
-            .as_array()
-            .ok_or_else(|| Error::internal("Invalid IAM snapshot"))?
-        {
-            let (allow, deny) = iam_policy::evaluate(policy, &operation, &resource, &context)?;
-            if deny {
-                return Err(denied(ctx, &operation, &resource));
-            }
-            granted |= allow;
-        }
-        if !snapshot["Boundary"].is_null() {
-            let (allow, deny) =
-                iam_policy::evaluate(&snapshot["Boundary"], &operation, &resource, &context)?;
-            granted &= allow && !deny;
-        }
-        if !granted {
+        if !iam_policy::grants(&snapshot, ctx, &operation, &resource, &context, &Value::Null, false)? {
             return Err(denied(ctx, &operation, &resource));
         }
         // Identity grants alone do not enable access to another account's queue.

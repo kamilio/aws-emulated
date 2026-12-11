@@ -15,6 +15,7 @@ from test_elasticache_rbac import active
 from test_elasticache_optional_auth import frame, reply
 from test_sns import client
 from test_discovered_logs import services
+from test_discovered_credentials import api as identity_api
 
 
 def token(host, user='application', serverless=False, key='test', secret='test', session=None, region='us-east-1', age=0):
@@ -93,12 +94,19 @@ def test_iam_signatures_policies_acl_revocation_and_restart(emulator,engine,serv
     def auth():
         with connect(writer,ca) as conn: return command(conn,'AUTH','application',signed)
     assert auth().startswith(b'-WRONGPASS')
-    policy={'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'elasticache:Connect','Resource':[cache['ARN']]}]}
+    policy={'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'elasticache:Connect','Resource':[cache['ARN']]},
+        {'Effect':'Allow','Action':'sts:GetFederationToken','Resource':'*'}]}
     iam.put_user_policy(UserName='cache-client',PolicyName='connect',PolicyDocument=json.dumps(policy))
     assert auth().startswith(b'-WRONGPASS')
     policy['Statement'][0]['Resource'].append(user['ARN'])
     iam.put_user_policy(UserName='cache-client',PolicyName='connect',PolicyDocument=json.dumps(policy))
     assert auth()==b'+OK'
+    for sts in [client(endpoint,'sts'), identity_api('sts',endpoint,credentials)]:
+        federation=sts.get_federation_token(Name='no-session-policy')['Credentials']
+        restricted=token(host,serverless=serverless,key=federation['AccessKeyId'],
+                         secret=federation['SecretAccessKey'],session=federation['SessionToken'])
+        with connect(writer,ca) as conn:
+            assert command(conn,'AUTH','application',restricted).startswith(b'-WRONGPASS')
     policy['Statement'].append({'Effect':'Deny','Action':'elasticache:Connect','Resource':user['ARN']})
     iam.put_user_policy(UserName='cache-client',PolicyName='connect',PolicyDocument=json.dumps(policy))
     assert auth().startswith(b'-WRONGPASS')
@@ -127,6 +135,7 @@ def test_iam_signatures_policies_acl_revocation_and_restart(emulator,engine,serv
 def test_independent_iam_owner_is_checked_on_each_authentication(services):
     _,endpoint,_=services('iam')
     iam=client(endpoint,'iam')
+    _,sts_endpoint,_=services('sts')
     _,endpoint,database=services('elasticache','--redis-server',str(runtime()))
     api=client(endpoint,'elasticache')
     api.create_user(UserId='disabled',UserName='default',Engine='redis',AccessString='off -@all',NoPasswordRequired=True)
@@ -137,13 +146,18 @@ def test_independent_iam_owner_is_checked_on_each_authentication(services):
     writer=group['NodeGroups'][0]['PrimaryEndpoint']
     iam.create_user(UserName='client')
     credentials=iam.create_access_key(UserName='client')['AccessKey']
-    policy={'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'elasticache:Connect','Resource':[group['ARN'],user['ARN']]}]}
+    policy={'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'elasticache:Connect','Resource':[group['ARN'],user['ARN']]},
+        {'Effect':'Allow','Action':'sts:GetFederationToken','Resource':'*'}]}
     iam.put_user_policy(UserName='client',PolicyName='cache',PolicyDocument=json.dumps(policy))
     signed=token('replicated',key=credentials['AccessKeyId'],secret=credentials['SecretAccessKey'])
     ca=database.with_suffix('.elasticache')/'tls'/'ca.crt'
     def authenticate():
         with connect(writer,ca) as conn: return command(conn,'AUTH','application',signed)
     assert authenticate()==b'+OK'
+    federation=identity_api('sts',sts_endpoint,credentials).get_federation_token(Name='no-session-policy')['Credentials']
+    restricted=token('replicated',key=federation['AccessKeyId'],secret=federation['SecretAccessKey'],session=federation['SessionToken'])
+    with connect(writer,ca) as conn:
+        assert command(conn,'AUTH','application',restricted).startswith(b'-WRONGPASS')
     iam.delete_user_policy(UserName='client',PolicyName='cache')
     assert authenticate().startswith(b'-WRONGPASS')
     iam.put_user_policy(UserName='client',PolicyName='cache',PolicyDocument=json.dumps(policy))

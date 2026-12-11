@@ -1,7 +1,6 @@
 //! Current AMP identity grants, including independently owned IAM policies.
 use super::*;
 use crate::{iam_identity, iam_policy};
-use std::collections::BTreeMap;
 
 fn denied(ctx: &Context, action: &str, resource: &str) -> Error {
     let mut error = Error::new(
@@ -51,7 +50,7 @@ fn identity(ctx: &Context) -> Result<Option<&str>, Error> {
             .and_then(|v| v.split(':').next())
     }
     .ok_or_else(|| denied(ctx, "aps:*", "*"))?;
-    Ok((id != ctx.account).then_some(id))
+    Ok(Some(id))
 }
 
 pub(super) async fn resolve(
@@ -195,38 +194,15 @@ pub(super) fn check(
         }
     }
     let operation = format!("aps:{action}");
-    if !allowed(&snapshot, &operation, &resource, &context)? {
+    if !iam_policy::grants(&snapshot, ctx, &operation, &resource, &context, &Value::Null, false)? {
         return Err(denied(ctx, &operation, &resource));
     }
     if matches!(action, "CreateWorkspace" | "CreateRuleGroupsNamespace")
         && input["tags"].as_object().is_some_and(|v| !v.is_empty())
     {
-        if !allowed(&snapshot, "aps:TagResource", &resource, &context)? {
+        if !iam_policy::grants(&snapshot, ctx, "aps:TagResource", &resource, &context, &Value::Null, false)? {
             return Err(denied(ctx, "aps:TagResource", &resource));
         }
     }
     Ok(())
-}
-fn allowed(
-    snapshot: &Value,
-    action: &str,
-    resource: &str,
-    context: &BTreeMap<String, Value>,
-) -> Result<bool, Error> {
-    let mut granted = false;
-    for policy in snapshot["Policies"]
-        .as_array()
-        .ok_or_else(|| Error::internal("Invalid IAM snapshot"))?
-    {
-        let (allow, deny) = iam_policy::evaluate(policy, action, resource, context)?;
-        if deny {
-            return Ok(false);
-        }
-        granted |= allow;
-    }
-    if !snapshot["Boundary"].is_null() {
-        let (allow, deny) = iam_policy::evaluate(&snapshot["Boundary"], action, resource, context)?;
-        granted &= allow && !deny;
-    }
-    Ok(granted)
 }

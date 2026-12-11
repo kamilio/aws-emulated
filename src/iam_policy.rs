@@ -687,7 +687,7 @@ pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, 
     context
 }
 
-#[cfg(any(feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm"))]
+#[cfg(any(feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sqs", feature = "logs", feature = "aps", feature = "elasticache"))]
 pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resource: &str,
     conditions: &BTreeMap<String, Value>, policy: &Value, require_resource_policy: bool) -> Result<bool, Error> {
     let identity = ctx.identity.as_ref().expect("resolved caller");

@@ -51,7 +51,7 @@ fn identity(ctx: &Context) -> Result<Option<&str>, Error> {
             .and_then(|v| v.split(':').next())
     }
     .ok_or_else(|| denied(ctx, "logs:*", "*"))?;
-    Ok((id != ctx.account).then_some(id))
+    Ok(Some(id))
 }
 
 #[cfg(feature = "discovery")]
@@ -191,7 +191,7 @@ pub(super) fn check(
             }
         }
         let operation = format!("logs:{action}");
-        if !allowed(&snapshot, &operation, &resource, &context)? {
+        if !iam_policy::grants(&snapshot, ctx, &operation, &resource, &context, &Value::Null, false)? {
             return Err(denied(ctx, &operation, &resource));
         }
         // Account policy administration also requires the corresponding per-type permission.
@@ -211,7 +211,7 @@ pub(super) fn check(
             _ => None,
         };
         if let Some(dependency) = dependency {
-            if !allowed(&snapshot, dependency, "*", &context)? {
+            if !iam_policy::grants(&snapshot, ctx, dependency, "*", &context, &Value::Null, false)? {
                 return Err(denied(ctx, dependency, "*"));
             }
         }
@@ -223,14 +223,14 @@ pub(super) fn check(
             for (key, value) in destinations::tags(db, ctx, destination)?.as_object().expect("tags") {
                 destination_context.insert(format!("aws:resourcetag/{}", key.to_lowercase()), value.clone());
             }
-            if !allowed(&snapshot, "logs:PutSubscriptionFilter", destination, &destination_context)? {
+            if !iam_policy::grants(&snapshot, ctx, "logs:PutSubscriptionFilter", destination, &destination_context, &Value::Null, false)? {
                 return Err(denied(ctx, "logs:PutSubscriptionFilter", destination));
             }
         }
         if action == "CreateLogGroup" && input["tags"].as_object().is_some_and(|v| !v.is_empty()) {
             let bare = resource.strip_suffix(":*").unwrap_or(&resource);
-            if !allowed(&snapshot, "logs:TagResource", bare, &context)?
-                && !allowed(&snapshot, "logs:TagLogGroup", &resource, &context)?
+            if !iam_policy::grants(&snapshot, ctx, "logs:TagResource", bare, &context, &Value::Null, false)?
+                && !iam_policy::grants(&snapshot, ctx, "logs:TagLogGroup", &resource, &context, &Value::Null, false)?
             {
                 return Err(denied(ctx, "logs:TagResource", bare));
             }
@@ -238,7 +238,7 @@ pub(super) fn check(
         if matches!(action, "PutDeliverySource" | "PutDeliveryDestination" | "CreateDelivery" | "PutDestination")
             && input["tags"].as_object().is_some_and(|v| !v.is_empty())
             && (action != "CreateDelivery" || resource == delivery::arn(ctx, "delivery", "*"))
-            && !allowed(&snapshot, "logs:TagResource", &resource, &context)?
+            && !iam_policy::grants(&snapshot, ctx, "logs:TagResource", &resource, &context, &Value::Null, false)?
         {
             return Err(denied(ctx, "logs:TagResource", &resource));
         }
@@ -247,7 +247,7 @@ pub(super) fn check(
                 .as_ref()
                 .map(|name| format!("{}:*", arn(ctx, name)))
                 .unwrap_or_else(|| resource.clone());
-            if !allowed(&snapshot, "logs:Unmask", &group_resource, &context)? {
+            if !iam_policy::grants(&snapshot, ctx, "logs:Unmask", &group_resource, &context, &Value::Null, false)? {
                 return Err(denied(ctx, "logs:Unmask", &group_resource));
             }
         }
@@ -267,7 +267,7 @@ pub(super) fn check(
                     )),
                 );
                 context.insert("iam:associatedresourcearn".into(), json!(resource));
-                if !allowed(&snapshot, "iam:PassRole", role, &context)? {
+                if !iam_policy::grants(&snapshot, ctx, "iam:PassRole", role, &context, &Value::Null, false)? {
                     return Err(denied(ctx, "iam:PassRole", role));
                 }
             }
@@ -275,30 +275,6 @@ pub(super) fn check(
     }
     Ok(())
 }
-fn allowed(
-    snapshot: &Value,
-    action: &str,
-    resource: &str,
-    context: &BTreeMap<String, Value>,
-) -> Result<bool, Error> {
-    let mut granted = false;
-    for policy in snapshot["Policies"]
-        .as_array()
-        .ok_or_else(|| Error::internal("Invalid IAM snapshot"))?
-    {
-        let (allow, deny) = iam_policy::evaluate(policy, action, resource, context)?;
-        if deny {
-            return Ok(false);
-        }
-        granted |= allow;
-    }
-    if !snapshot["Boundary"].is_null() {
-        let (allow, deny) = iam_policy::evaluate(&snapshot["Boundary"], action, resource, context)?;
-        granted &= allow && !deny;
-    }
-    Ok(granted)
-}
-
 fn targets(
     db: &Connection,
     ctx: &Context,

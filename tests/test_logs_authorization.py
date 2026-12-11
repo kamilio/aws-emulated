@@ -135,15 +135,16 @@ def test_query_results_and_record_pointers_require_each_source_group(owners):
     denied(logs.get_query_results,queryId=query)
 
 
-def test_user_sessions_and_federation_use_issuer_policies(owners):
+def test_user_sessions_inherit_policies_but_unscoped_federation_does_not(owners):
     logs,key=caller(owners);setup(owners['logs']);sts=api('sts',owners['sts'].meta.endpoint_url,key)
     credentials=[sts.get_session_token(DurationSeconds=900)['Credentials'],sts.get_federation_token(Name='session',DurationSeconds=900)['Credentials']]
     for key in credentials:denied(api('logs',logs.meta.endpoint_url,key).describe_log_streams,logGroupName='application')
     permission(owners,grant('logs:DescribeLogStreams',arn('application')+':*'))
-    for key in credentials:assert api('logs',logs.meta.endpoint_url,key).describe_log_streams(logGroupName='application')['logStreams']
+    assert api('logs',logs.meta.endpoint_url,credentials[0]).describe_log_streams(logGroupName='application')['logStreams']
+    denied(api('logs',logs.meta.endpoint_url,credentials[1]).describe_log_streams,logGroupName='application')
     permission(owners,grant('logs:DescribeLogStreams',arn('application')+':*',{'StringEquals':{'aws:PrincipalType':'FederatedUser','aws:PrincipalArn':f'arn:aws:sts::{ACCOUNT}:federated-user/session'},'Null':{'aws:username':'true'}}))
     denied(api('logs',logs.meta.endpoint_url,credentials[0]).describe_log_streams,logGroupName='application')
-    assert api('logs',logs.meta.endpoint_url,credentials[1]).describe_log_streams(logGroupName='application')['logStreams']
+    denied(api('logs',logs.meta.endpoint_url,credentials[1]).describe_log_streams,logGroupName='application')
     permission(owners,grant('logs:DescribeLogStreams',arn('application')+':*',effect='Deny'))
     for key in credentials:denied(api('logs',logs.meta.endpoint_url,key).describe_log_streams,logGroupName='application')
 

@@ -145,28 +145,8 @@ impl Cache {
                 }
             }
             let arn = required(resource, "ARN")?;
-            let mut allowed = false;
-            for policy in snapshot["Policies"].as_array().ok_or_else(denied)? {
-                let (allow, deny) =
-                    crate::iam_policy::evaluate(policy, "elasticache:Connect", arn, &conditions)?;
-                if deny {
-                    return Err(denied());
-                }
-                allowed |= allow;
-            }
-            if !allowed {
+            if !crate::iam_policy::grants(&snapshot, &caller, "elasticache:Connect", arn, &conditions, &Value::Null, false)? {
                 return Err(denied());
-            }
-            if !snapshot["Boundary"].is_null() {
-                let (allow, deny) = crate::iam_policy::evaluate(
-                    &snapshot["Boundary"],
-                    "elasticache:Connect",
-                    arn,
-                    &conditions,
-                )?;
-                if !allow || deny {
-                    return Err(denied());
-                }
             }
         }
         Ok(())
