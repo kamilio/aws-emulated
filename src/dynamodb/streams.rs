@@ -206,6 +206,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     expire(store)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    authorization::check(&tx, ctx, action, input)?;
     prune(&tx)?;
     let result = match action {
         "ListStreams" => {

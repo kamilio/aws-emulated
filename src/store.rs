@@ -1113,7 +1113,8 @@ impl Store {
         }
         #[cfg(feature = "dynamodb")]
         connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS dynamodb_tables (
+            "CREATE TABLE IF NOT EXISTS dynamodb_iam_sources(account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,identity_id));
+            CREATE TABLE IF NOT EXISTS dynamodb_tables (
                 id INTEGER PRIMARY KEY,
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

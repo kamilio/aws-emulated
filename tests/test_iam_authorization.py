@@ -210,7 +210,20 @@ def test_global_identity_uses_partition_account_and_requested_region(owners,regi
 
 def test_unsupported_conditions_refuse_mutation(owners):
     iam,_,_,_,_,_,_=owners;caller,_,_=user(iam)
-    iam.put_user_policy(UserName='caller',PolicyName='unknown',PolicyDocument=policy(grant('iam:CreateUser','*',{'BinaryEquals':{'aws:PrincipalTag/Token':'AQ=='}})))
+    iam.put_user_policy(UserName='caller',PolicyName='unknown',PolicyDocument=policy(grant('iam:CreateUser','*',{'ForAnyValue:StringEquals':{'aws:CalledVia':'cloudformation.amazonaws.com'}})))
     with pytest.raises(ClientError) as caught:caller.create_user(UserName='not-created')
     assert caught.value.response['Error']['Code']=='NotImplemented'
     assert [u['UserName'] for u in iam.list_users()['Users']]==['caller']
+
+
+def test_binary_conditions_require_matching_current_values(owners):
+    iam,_,_,_,_,_,_=owners;caller,_,_=user(iam)
+    iam.put_user_policy(UserName='caller',PolicyName='binary',PolicyDocument=policy(grant('iam:CreateUser','*',{'BinaryEquals':{'aws:PrincipalTag/Token':'AQ=='}})))
+    denied(caller.create_user,UserName='missing-token')
+    iam.tag_user(UserName='caller',Tags=[{'Key':'Token','Value':'Ag=='}])
+    denied(caller.create_user,UserName='wrong-token')
+    iam.tag_user(UserName='caller',Tags=[{'Key':'Token','Value':'AQ=='}])
+    assert caller.create_user(UserName='matching-token')['User']['UserName']=='matching-token'
+    iam.untag_user(UserName='caller',TagKeys=['Token'])
+    denied(caller.create_user,UserName='removed-token')
+    assert sorted(u['UserName'] for u in iam.list_users()['Users'])==['caller','matching-token']

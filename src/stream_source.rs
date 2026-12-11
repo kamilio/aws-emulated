@@ -156,6 +156,10 @@ pub(crate) fn handle_prepared(
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    #[cfg(feature = "dynamodb")]
+    if service == "dynamodb" {
+        crate::dynamodb::authorization::check(&tx, ctx, action, input)?;
+    }
     let pin = matches!(action, "GetPipeSource" | "ReleasePipeSource");
     if pin
         && ((service == "kinesis" && !cfg!(feature = "kinesis"))

@@ -1,4 +1,5 @@
 //! Persistent DynamoDB tables and typed items, selectable independently of other services.
+pub(crate) mod authorization;
 mod expressions;
 mod indexes;
 mod legacy;
@@ -14,6 +15,21 @@ use crate::{Context, Error, Store};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+
+#[cfg(feature = "discovery")]
+pub async fn handle_discovered(store: &Store, ctx: &Context, service: &str, action: &str,
+    input: &Value, services: Option<&crate::discovery::Discovery>) -> Result<Value, Error> {
+    let mut ctx = ctx.clone();
+    if let Some(snapshot) = crate::iam_identity::resolve(store, &ctx, services, "dynamodb_iam_sources").await? {
+        ctx.identity.as_mut().expect("caller")["_DynamoDbPolicySnapshot"] = snapshot;
+    }
+    match service {
+        "dynamodb" => handle(store, &ctx, action, input),
+        "dynamodbstreams" => streams::handle(store, &ctx, action, input),
+        "AwsEmulatedDynamoDb" => crate::stream_source::handle(store, &ctx, "dynamodb", action, input),
+        _ => Err(invalid("Invalid DynamoDB service")),
+    }
+}
 
 /// Open the DynamoDB JSON endpoint without the standalone CLI or other services.
 pub fn router(
@@ -63,6 +79,7 @@ pub fn router(
                 respond(result)
             },
         )
+        .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .layer(axum::extract::DefaultBodyLimit::max(20 * 1024 * 1024))
         .with_state(store))
 }
@@ -116,6 +133,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     expire(store)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    authorization::check(&tx, ctx, action, input)?;
     let result = match action {
         "CreateTable" => create(&tx, ctx, input)?,
         "RestoreTableToPointInTime" => pitr::restore(&tx, ctx, input)?,
@@ -358,7 +376,7 @@ fn describe(db: &Connection, table: &Table) -> Result<Value, Error> {
     Ok(value)
 }
 fn reject_features(input: &Value) -> Result<(), Error> {
-    for field in ["SSESpecification", "OnDemandThroughput", "WarmThroughput"] {
+    for field in ["SSESpecification", "OnDemandThroughput", "WarmThroughput", "ResourcePolicy"] {
         let Some(value) = input.get(field) else {
             continue;
         };

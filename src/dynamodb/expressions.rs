@@ -199,6 +199,10 @@ impl<'a> Parser<'a> {
             self.expect(")")?;
             return Ok(node);
         }
+        self.predicate()
+    }
+    // Keep predicate temporaries out of recursive parenthesis/NOT frames.
+    fn predicate(&mut self) -> Result<Condition, Error> {
         if self.peek().is_some_and(|name| {
             matches!(
                 name,

@@ -2430,11 +2430,7 @@ async fn dispatch(
         #[cfg(feature = "ecs")]
         "ecs" => app.tasks.handle_discovered(&context, &request.action, &request.input).await,
         #[cfg(feature = "dynamodb")]
-        "dynamodb" => dynamodb::handle(&app.store, &context, &request.action, &request.input),
-        #[cfg(feature = "dynamodb")]
-        "dynamodbstreams" => {
-            dynamodb::streams::handle(&app.store, &context, &request.action, &request.input)
-        }
+        "dynamodb" | "dynamodbstreams" | "AwsEmulatedDynamoDb" => dynamodb::handle_discovered(&app.store, &context, &request.service, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "sns")]
         "sns" => sns::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "ssm")]
@@ -2598,8 +2594,6 @@ async fn dispatch(
         "AwsEmulatedRoute53" if request.action == "ApplyCloudMap" => aws_mock::route53::apply_cloudmap(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "kinesis")]
         "AwsEmulatedKinesis" if matches!(request.action.as_str(), "GetLambdaSource" | "ReadLambdaSource" | "GetPipeSource" | "ReleasePipeSource") => aws_mock::stream_source::handle_discovered(&app.store, &context, "kinesis", &request.action, &request.input, app.services.as_ref()).await,
-        #[cfg(feature = "dynamodb")]
-        "AwsEmulatedDynamoDb" => aws_mock::stream_source::handle(&app.store, &context, "dynamodb", &request.action, &request.input),
         #[cfg(feature = "kinesis")]
         "AwsEmulatedKinesis" => aws_mock::kinesis::service_source_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "eventbridgev2")]

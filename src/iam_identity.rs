@@ -161,7 +161,7 @@ pub(crate) async fn policies_discovered(
         feature = "rdsdata",
         feature = "secretsmanager",
         feature = "ssm",
-        feature = "sts",
+        feature = "sts", feature = "dynamodb",
         feature = "kms"
     ),
     feature = "discovery"
@@ -212,7 +212,7 @@ pub(crate) async fn remote(
         feature = "rdsdata",
         feature = "secretsmanager",
         feature = "ssm",
-        feature = "sts",
+        feature = "sts", feature = "dynamodb",
         feature = "kms"
     ),
     feature = "discovery"
@@ -278,7 +278,7 @@ mod tests {
     }
 }
 
-#[cfg(any(feature = "secretsmanager", feature = "kms", feature = "rdsdata", feature = "ssm", feature = "sts"))]
+#[cfg(any(feature = "secretsmanager", feature = "kms", feature = "rdsdata", feature = "ssm", feature = "sts", feature = "dynamodb"))]
 pub(crate) fn access_denied(ctx: &Context, action: &str, resource: &str) -> Error {
     Error {
         status: axum::http::StatusCode::FORBIDDEN,
@@ -295,7 +295,7 @@ pub(crate) fn access_denied(ctx: &Context, action: &str, resource: &str) -> Erro
     }
 }
 
-#[cfg(all(feature = "discovery", any(feature = "secretsmanager", feature = "kms", feature = "rdsdata", feature = "ssm", feature = "sts")))]
+#[cfg(all(feature = "discovery", any(feature = "secretsmanager", feature = "kms", feature = "rdsdata", feature = "ssm", feature = "sts", feature = "dynamodb")))]
 pub(crate) async fn resolve(
     store: &crate::Store,
     ctx: &Context,
@@ -345,7 +345,7 @@ pub(crate) async fn resolve(
 }
 
 
-#[cfg(any(feature = "secretsmanager", feature = "kms", feature = "rdsdata", feature = "ssm", feature = "sts"))]
+#[cfg(any(feature = "secretsmanager", feature = "kms", feature = "rdsdata", feature = "ssm", feature = "sts", feature = "dynamodb"))]
 pub(crate) fn identity_id(ctx: &Context) -> Result<Option<&str>, Error> {
     let Some(identity) = &ctx.identity else {
         if ctx.access_key.starts_with("AKIA") || ctx.access_key.starts_with("ASIA") {

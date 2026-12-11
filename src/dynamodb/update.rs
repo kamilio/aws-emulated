@@ -275,6 +275,25 @@ pub(super) fn validate(input: &Value) -> Result<(), Error> {
     )
 }
 
+pub(super) fn attributes(input: &Value, names: &mut BTreeSet<String>) -> Result<(), Error> {
+    fn path(path: &Path, names: &mut BTreeSet<String>) {
+        if let Some(Part::Name(name)) = path.first() { names.insert(name.clone()); }
+    }
+    fn value(operand: &ValueExpression, names: &mut BTreeSet<String>) {
+        match operand {
+            ValueExpression::Path(p) => path(p, names),
+            ValueExpression::IfNotExists(p, fallback) => { path(p, names); value(fallback, names); }
+            ValueExpression::ListAppend(a,b) | ValueExpression::Arithmetic(a,_,b) => { value(a,names); value(b,names); }
+            ValueExpression::Literal(_) => {}
+        }
+    }
+    for (p, _, operand) in expression(input)? {
+        path(&p, names);
+        if let Some(operand) = operand { value(&operand, names); }
+    }
+    Ok(())
+}
+
 fn expression(input: &Value) -> Result<Vec<(Path, String, Option<ValueExpression>)>, Error> {
     let source = input["UpdateExpression"]
         .as_str()

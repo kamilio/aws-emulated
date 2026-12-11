@@ -209,6 +209,7 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
         if !matches!(
             operator,
             "Null"
+                | "BinaryEquals"
                 | "Bool"
                 | "StringEquals"
                 | "StringNotEquals"
@@ -315,6 +316,13 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
                     | "sts:rolesessionname"
                     | "sts:sourceidentity"
                     | "sts:transitivetagkeys"
+                    | "dynamodb:leadingkeys"
+                    | "dynamodb:firstpartitionkeyvalues"
+                    | "dynamodb:attributes"
+                    | "dynamodb:enclosingoperation"
+                    | "dynamodb:returnvalues"
+                    | "dynamodb:returnconsumedcapacity"
+                    | "dynamodb:select"
                     | "ssm:overwrite"
                     | "ssm:recursive"
                     | "ssm:policies"
@@ -386,7 +394,10 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
             let all = quantifier.unwrap_or(negative);
             let mut matched = all;
             for actual in actual {
-                let actual = scalar(actual)?;
+                let actual = if let Some(binary) = actual.get("B").and_then(Value::as_str) {
+                    if operator != "BinaryEquals" { return Err(Error::unsupported("Binary IAM context requires BinaryEquals")); }
+                    binary.to_owned()
+                } else { scalar(actual)? };
                 let mut any = false;
                 for expected in expected.iter().flatten() {
                     any |= compare(operator, &actual, expected)?;
@@ -409,6 +420,11 @@ fn compare(operator: &str, actual: &str, expanded: &Expanded) -> Result<bool, Er
     let expected = expanded.text.as_str();
     Ok(match operator {
         "StringEquals" | "StringNotEquals" | "Bool" => actual == expected,
+        "BinaryEquals" => {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            STANDARD.decode(actual).map_err(|_| Error::unsupported("Invalid binary IAM context"))?
+                == STANDARD.decode(expected).map_err(|_| Error::unsupported("Invalid binary IAM condition"))?
+        },
         "StringEqualsIgnoreCase" | "StringNotEqualsIgnoreCase" => {
             actual.eq_ignore_ascii_case(&expected)
         }
@@ -628,7 +644,7 @@ mod tests {
     feature = "rdsdata",
     feature = "secretsmanager",
     feature = "ssm",
-    feature = "sts",
+    feature = "sts", feature = "dynamodb",
     feature = "kms"
 ))]
 pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, Value> {
@@ -697,7 +713,7 @@ pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, 
     context
 }
 
-#[cfg(any(feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "sqs", feature = "logs", feature = "aps", feature = "elasticache"))]
+#[cfg(any(feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb", feature = "sqs", feature = "logs", feature = "aps", feature = "elasticache"))]
 pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resource: &str,
     conditions: &BTreeMap<String, Value>, policy: &Value, require_resource_policy: bool) -> Result<bool, Error> {
     let identity = ctx.identity.as_ref().expect("resolved caller");

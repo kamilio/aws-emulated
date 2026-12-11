@@ -317,7 +317,7 @@ pub(super) fn attributes(condition: &Condition, names: &mut BTreeSet<String>) {
     }
 }
 
-fn condition(input: &Value) -> Result<Condition, Error> {
+pub(super) fn condition(input: &Value) -> Result<Condition, Error> {
     if input.get("KeyConditionExpression").is_some() {
         if input.get("KeyConditions").is_some() {
             return Err(invalid(
