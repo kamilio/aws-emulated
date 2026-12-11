@@ -184,12 +184,7 @@ fn copy(
             )
         };
         let payload = plaintext.as_ref().or(old).expect("replica payload");
-        for field in ["SecretString", "SecretBinary", "KmsCiphertext", "KmsKeyId"] {
-            version.as_object_mut().expect("version").remove(field);
-            if let Some(value) = payload.get(field) {
-                version[field] = value.clone();
-            }
-        }
+        encryption::replace(version, payload);
         version
             .as_object_mut()
             .expect("version")

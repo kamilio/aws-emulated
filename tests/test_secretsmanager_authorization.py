@@ -230,12 +230,15 @@ def test_encrypted_values_check_permissions_before_crypto_and_after_policy_chang
     if not o['independent']:
         o['sp'].terminate();o['sp'].wait(timeout=10)
         emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_SECRETSMANAGER_IAM_BINARY'])
+        from test_service_discovery import publish
+        services.endpoints['iam']=o['iam'].meta.endpoint_url
+        publish(tmp_path,services.endpoints)
     key=kms.create_key()['KeyMetadata']['Arn']
     arn=root.create_secret(Name='encrypted',SecretString='private-authorization-value',KmsKeyId=key,Tags=[{'Key':'Team','Value':'app'}])['ARN']
     with intercepted(services,tmp_path,'Decrypt',mode='observe',service='kms') as (decrypted,_):
         denied(user.get_secret_value,SecretId=arn)
         assert not decrypted.is_set()
-        permission(o,grant(['secretsmanager:GetSecretValue','secretsmanager:PutSecretValue'],arn,{'StringEquals':{'aws:ResourceTag/Team':'app'}}))
+        permission(o,grant(['secretsmanager:GetSecretValue','secretsmanager:PutSecretValue'],arn,{'StringEquals':{'aws:ResourceTag/Team':'app'}}),grant(['kms:Decrypt','kms:GenerateDataKey'],key))
         assert user.get_secret_value(SecretId=arn)['SecretString']=='private-authorization-value'
         assert decrypted.is_set()
     with sqlite3.connect(o['sdb']) as db:before=db.execute('SELECT id,document FROM secret_versions WHERE arn=? ORDER BY id',[arn]).fetchall()

@@ -306,22 +306,19 @@ async fn embedded_secret_decryption_preserves_existing_large_ciphertext() {
         &json!({"Name":"large","KmsKeyId":key,"SecretString":payload}),
     )
     .unwrap();
-    let db = rusqlite::Connection::open(&database).unwrap();
-    let document: String = db
-        .query_row(
-            "SELECT document FROM secret_versions WHERE arn=?1",
-            [secret["ARN"].as_str().unwrap()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let version: Value = serde_json::from_str(&document).unwrap();
-    drop(db);
+    // New secrets use envelope encryption. Explicitly create the older direct
+    // ciphertext to keep this regression exercising upgrade compatibility.
+    let legacy = aws_mock::kms::encrypt_secret_value(
+        &store,
+        &ctx,
+        &json!({"KeyId":key,"Plaintext":STANDARD.encode(serde_json::to_vec(&json!({"SecretString":payload})).unwrap()),"EncryptionContext":{"SecretARN":secret["ARN"],"SecretVersionId":secret["VersionId"]}}),
+    ).unwrap();
     drop(store);
     let router = aws_mock::kms::router(&database).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let result = request(address, "AwsEmulatedKms.DecryptSecretValue", json!({"KeyId":key,"CiphertextBlob":version["KmsCiphertext"],"EncryptionContext":{"SecretARN":secret["ARN"],"SecretVersionId":secret["VersionId"]}})).await;
+    let result = request(address, "AwsEmulatedKms.DecryptSecretValue", json!({"KeyId":key,"CiphertextBlob":legacy["CiphertextBlob"],"EncryptionContext":{"SecretARN":secret["ARN"],"SecretVersionId":secret["VersionId"]}})).await;
     let value: Value = serde_json::from_slice(
         &STANDARD
             .decode(result["Plaintext"].as_str().unwrap())

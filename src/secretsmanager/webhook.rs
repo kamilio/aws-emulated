@@ -468,12 +468,7 @@ pub async fn handle(
                     let payload =
                         encrypt(store, ctx, &encryption, id, &value, remote, discovery).await?;
                     let item = changed.get_mut(id).unwrap();
-                    for field in ["SecretString", "SecretBinary", "KmsCiphertext", "KmsKeyId"] {
-                        item.as_object_mut().unwrap().remove(field);
-                    }
-                    for (field, value) in payload.as_object().unwrap() {
-                        item[field] = value.clone();
-                    }
+                    encryption::replace(item,&payload);
                 }
                 prepared["KmsKeyId"] = metadata_key;
                 prepared["LastChangedDate"] = json!(now());

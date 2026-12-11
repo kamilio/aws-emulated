@@ -9,7 +9,7 @@ fn denied(ctx: &Context, action: &str, resource: &str) -> Error {
 }
 
 #[cfg(feature = "discovery")]
-pub(super) async fn resolve(
+pub(crate) async fn resolve(
     store: &Store,
     ctx: &Context,
     services: Option<&crate::discovery::Discovery>,

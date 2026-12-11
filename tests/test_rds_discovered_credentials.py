@@ -146,7 +146,8 @@ def intercepted(services,path,action,mode='wrong',service='secretsmanager'):
         def do_POST(self):
             body=self.rfile.read(int(self.headers['content-length']))
             headers={k:v for k,v in self.headers.items() if k.lower() not in ['host','content-length']}
-            selected=self.headers.get('x-amz-target','').endswith('.'+action)
+            target=self.headers.get('x-amz-target','').rsplit('.',1)[-1]
+            selected=(target.removeprefix('SecretsManager') if service=='kms' else target)==action
             if selected and mode=='before':
                 accepted.set();release.wait(20)
             response=requests.post(services.endpoints[service],data=body,headers=headers,timeout=15)
@@ -191,7 +192,7 @@ def test_wrong_acknowledgements_replay_one_version_or_release(services,postgres,
 @pytest.mark.parametrize('phase',['acquired','encrypting'])
 def test_crashed_acquisition_is_released_and_fences_late_creation(services,postgres,tmp_path,phase):
     (rp,api,rd),(_,secrets,sd),_=owners(services,postgres)
-    action='AcquireRdsSecret' if phase=='acquired' else 'Encrypt'
+    action='AcquireRdsSecret' if phase=='acquired' else 'GenerateDataKey'
     service='secretsmanager' if phase=='acquired' else 'kms'
     mode='delay' if phase=='acquired' else 'before'
     with intercepted(services,tmp_path,action,mode,service) as (accepted,release),ThreadPoolExecutor() as pool:

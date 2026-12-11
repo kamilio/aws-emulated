@@ -40,7 +40,11 @@ def delayed_kms(services, tmp_path, endpoint, action='Encrypt', service='kms'):
                 http.trust_env = False
                 response = http.post(endpoint, data=body, headers={k:v for k,v in self.headers.items() if k.lower()!='host'}, timeout=5)
             query_action = parse_qs(body.decode()).get('Action', [None])[0] if self.headers.get('content-type', '').startswith('application/x-www-form-urlencoded') else None
-            if (self.headers.get('x-amz-target','').endswith('.'+action) or query_action == action) and not accepted.is_set():
+            target = self.headers.get('x-amz-target','').rsplit('.',1)[-1]
+            target = target.removeprefix('SecretsManager') if service == 'kms' else target
+            matches = target == action or (service == 'kms' and action == 'Encrypt' and target == 'GenerateDataKey') or query_action == action
+            validation = service == 'kms' and json.loads(body).get('EncryptionContext',{}).get('SecretVersionId') == 'RequestToValidateKeyAccess' if query_action is None else False
+            if matches and not validation and not accepted.is_set():
                 accepted.set(); release.wait(10)
             try:
                 self.send_response(response.status_code)

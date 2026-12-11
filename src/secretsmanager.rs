@@ -1,6 +1,7 @@
 //! Persistent local Secrets Manager values, versions, and staging labels.
 mod authorization;
 mod batch;
+mod encryption;
 #[cfg(feature = "discovery")]
 mod webhook;
 #[cfg(feature = "discovery")]
@@ -137,6 +138,8 @@ fn handle_inner(
                         .ok_or_else(|| invalid("KmsKeyId must be a string"))?
                 )?);
             }
+            #[cfg(feature="kms")]
+            encryption::validate(&tx,ctx,&secret)?;
             tx.execute(
                 "INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5)",
                 params![arn, ctx.account, ctx.region, name, secret.to_string()],
@@ -285,6 +288,8 @@ fn handle_inner(
                         if secret["KmsKeyId"].as_str() != Some(&key) {
                             let mut values = labeled_versions(&tx, &arn)?;
                             secret["KmsKeyId"] = json!(key);
+                            #[cfg(feature="kms")]
+                            encryption::validate(&tx,ctx,&secret)?;
                             for (id, version) in &mut values {
                                 if stages(version).iter().any(|stage| {
                                     matches!(
@@ -292,18 +297,12 @@ fn handle_inner(
                                         "AWSCURRENT" | "AWSPREVIOUS" | "AWSPENDING"
                                     )
                                 }) {
-                                    let value = read_value(&tx, ctx, &arn, id, version)?;
-                                    version
-                                        .as_object_mut()
-                                        .expect("version")
-                                        .remove("KmsCiphertext");
-                                    version.as_object_mut().expect("version").remove("KmsKeyId");
-                                    for field in ["SecretString", "SecretBinary"] {
-                                        if let Some(value) = value.get(field) {
-                                            version[field] = value.clone();
-                                        }
+                                    #[cfg(feature="kms")]
+                                    if let Some(payload)=encryption::rekey(&tx,ctx,&secret,id,version)? {
+                                        encryption::replace(version,&payload);
                                     }
-                                    encrypt_value(&tx, ctx, &secret, id, version)?;
+                                    #[cfg(not(feature="kms"))]
+                                    return Err(Error::unsupported("Changing this secret key requires KMS"));
                                 }
                             }
                             save_versions(&tx, &arn, &values)?;
@@ -1303,26 +1302,24 @@ fn read_value(
     id: &str,
     version: &Value,
 ) -> Result<Value, Error> {
-    if let Some(ciphertext) = version["KmsCiphertext"].as_str() {
+    if version.get("KmsCiphertext").is_some() {
         #[cfg(feature = "discovery")]
         if managed_key_source(db, ctx, arn)? == Some(true) {
             return Err(Error::new("ServiceDisabled", "Managed secret requires its independent KMS owner"));
         }
         #[cfg(feature = "kms")]
         {
-            let bytes = STANDARD
-                .decode(ciphertext)
-                .map_err(|_| Error::internal("Invalid stored secret ciphertext"))?;
-            let context = json!({"SecretARN":arn,"SecretVersionId":id});
-            let plaintext =
-                crate::kms::decrypt_data(db, ctx, required(version, "KmsKeyId")?, &bytes, &context)
-                    .map_err(|error| Error::new("DecryptionFailure", error.message))?;
-            return serde_json::from_slice(&plaintext).map_err(Into::into);
+            let mut first_error = None;
+            for candidate in encryption::candidates(version) {
+                match crate::kms::secret_key_operation(db, ctx, "Decrypt", &encryption::decrypt_input(candidate,arn,id)?) {
+                    Ok(result) => return encryption::open(version,candidate,&result,arn,id),
+                    Err(error) => {first_error.get_or_insert(error);}
+                }
+            }
+            return Err(encryption::error(first_error.expect("ciphertext candidate"),false));
         }
         #[cfg(not(feature = "kms"))]
-        return Err(Error::unsupported(
-            "Reading this secret requires the kms feature",
-        ));
+        return Err(Error::unsupported("Reading this secret requires the kms feature"));
     }
     let mut value = json!({});
     for field in ["SecretString", "SecretBinary"] {
@@ -1352,21 +1349,10 @@ fn encrypt_value(
             return Err(Error::new("ServiceDisabled", "Managed secret requires its independent KMS owner"));
         }
         let value = read_value(db, ctx, arn, id, version)?;
-        let context = json!({"SecretARN":arn,"SecretVersionId":id});
-        let key = resolve_key(db, ctx, key)?;
-        let ciphertext =
-            crate::kms::encrypt_data(db, ctx, &key, &serde_json::to_vec(&value)?, &context)
-                .map_err(|error| Error::new("EncryptionFailure", error.message))?;
-        version
-            .as_object_mut()
-            .expect("version")
-            .remove("SecretString");
-        version
-            .as_object_mut()
-            .expect("version")
-            .remove("SecretBinary");
-        version["KmsCiphertext"] = json!(STANDARD.encode(ciphertext));
-        version["KmsKeyId"] = json!(key);
+        let generated = crate::kms::secret_key_operation(db, ctx, "GenerateDataKey", &json!({"KeyId":key,"EncryptionContext":encryption::context(arn,id)}))
+            .map_err(|error| encryption::error(error,true))?;
+        let payload=encryption::seal(arn,id,&value,&generated)?;
+        encryption::replace(version,&payload);
         Ok(())
     }
     #[cfg(not(feature = "kms"))]

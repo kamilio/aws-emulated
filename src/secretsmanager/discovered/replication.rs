@@ -138,12 +138,7 @@ async fn prepare(
             };
             encrypted_value(&target_ctx, &replica, id, &value, services).await?
         };
-        for field in ["SecretString", "SecretBinary", "KmsKeyId", "KmsCiphertext"] {
-            version.as_object_mut().expect("version").remove(field);
-            if let Some(value) = payload.get(field) {
-                version[field] = value.clone();
-            }
-        }
+        encryption::replace(version, &payload);
         preserve_access(version, old);
     }
     Ok((replica, values))

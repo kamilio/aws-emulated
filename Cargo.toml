@@ -62,7 +62,7 @@ acm = ["dep:pkcs8", "dep:base64", "dep:x509-parser", "dep:tokio-rustls", "dep:rc
 msk = ["dep:flate2", "dep:lz4", "dep:snap", "dep:zstd", "dep:ring", "dep:hmac", "dep:tokio-rustls", "dep:nix", "dep:chrono", "dep:base64", "tokio/process", "dep:bytes", "dep:kafka-protocol", "dep:reqwest", "dep:sha2", "dep:serde", "dep:percent-encoding", "kafka-protocol?/gzip", "kafka-protocol?/snappy", "kafka-protocol?/lz4", "kafka-protocol?/zstd"]
 sts = ["dep:quick-xml", "dep:percent-encoding", "dep:hmac", "dep:sha2", "dep:chrono", "dep:base64", "dep:reqwest", "dep:ring", "dep:p521"]
 kms = ["dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision", "dep:aes-kw", "dep:sm2", "dep:ml-dsa", "dep:sha1", "dep:hmac", "dep:aes-gcm", "dep:base64", "dep:chrono", "dep:rsa", "dep:rand", "dep:sha2", "sha2/oid", "dep:p256", "dep:p384", "dep:p521", "dep:k256", "dep:ed25519-dalek"]
-secretsmanager = ["dep:ipnet", "dep:bigdecimal", "dep:chrono", "serde_json/arbitrary_precision", "dep:base64", "dep:rand", "dep:sha2"]
+secretsmanager = ["dep:aes-gcm", "dep:zeroize", "dep:ipnet", "dep:bigdecimal", "dep:chrono", "serde_json/arbitrary_precision", "dep:base64", "dep:rand", "dep:sha2"]
 iam = ["serde_json/arbitrary_precision", "dep:bigdecimal", "dep:ipnet", "dep:base64", "dep:hmac", "dep:tokio-rustls", "dep:x509-parser", "dep:chrono", "dep:percent-encoding", "dep:sha2"]
 ssm = ["dep:base64", "dep:regex", "dep:chrono"]
 sns = ["dep:reqwest", "dep:futures-util", "dep:base64", "dep:chrono", "dep:sha2", "sha2/oid", "dep:sha1", "sha1/oid", "dep:rsa", "dep:rand", "dep:rcgen", "dep:ipnet"]
@@ -153,6 +153,7 @@ crc = { version = "3", optional = true }
 subtle = { version = "2.6", optional = true }
 sha1 = { version = "0.10", optional = true }
 aes-kw = { version = "0.2", features = ["alloc"], optional = true }
+zeroize = { version = "1", optional = true }
 aes-gcm = { version = "0.10", optional = true }
 
 zip = { version = "9.8", default-features = false, features = ["deflate"], optional = true }

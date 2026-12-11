@@ -421,18 +421,13 @@ async fn remote_key_ownership_controls_public_single_and_batch_reads() {
             let target = target.clone();
             async move {
                 let ctx = Context::from_request(&headers, &uri, "");
-                let action = headers["x-amz-target"]
-                    .to_str()
-                    .unwrap()
-                    .rsplit('.')
-                    .next()
-                    .unwrap();
-                match aws_mock::kms::handle(
-                    &target,
-                    &ctx,
-                    action,
-                    &serde_json::from_slice(&body).unwrap(),
-                ) {
+                let action = headers["x-amz-target"].to_str().unwrap();
+                match aws_mock::kms::dispatch(
+                    target,
+                    ctx,
+                    action.strip_prefix("TrentService.").unwrap_or(action).to_owned(),
+                    serde_json::from_slice(&body).unwrap(),
+                ).await {
                     Ok(v) => axum::Json(v).into_response(),
                     Err(e) => e.json_response(),
                 }
@@ -636,19 +631,14 @@ async fn delayed_rotation_cannot_publish_after_release_or_public_version_creatio
             let proceed = proceed.clone();
             async move {
                 let context = Context::from_request(&headers, &uri, "");
-                let action = headers["x-amz-target"]
-                    .to_str()
-                    .unwrap()
-                    .rsplit('.')
-                    .next()
-                    .unwrap();
-                let result = aws_mock::kms::handle(
-                    &target,
-                    &context,
-                    action,
-                    &serde_json::from_slice(&body).unwrap(),
-                );
-                if action == "Encrypt" {
+                let action = headers["x-amz-target"].to_str().unwrap();
+                let result = aws_mock::kms::dispatch(
+                    target,
+                    context,
+                    action.strip_prefix("TrentService.").unwrap_or(action).to_owned(),
+                    serde_json::from_slice(&body).unwrap(),
+                ).await;
+                if action == "AwsEmulatedKms.SecretsManagerGenerateDataKey" {
                     waiting.notify_one();
                     proceed.notified().await;
                 }

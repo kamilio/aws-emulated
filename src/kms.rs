@@ -3,6 +3,10 @@ mod agreement;
 mod authorization;
 mod data_key_pair;
 mod encryption;
+mod secrets;
+pub use secrets::handle as secret_key_operation;
+#[cfg(all(feature = "discovery", feature = "secretsmanager"))]
+pub(crate) use authorization::resolve as resolve_secret_caller;
 mod grants;
 mod import;
 mod listing;
@@ -61,7 +65,8 @@ fn secret_context<'a>(ctx: &Context, input: &'a Value) -> Result<&'a Value, Erro
         .strip_prefix(&prefix)
         .is_none_or(|suffix| suffix.is_empty())
         || context.as_object().is_none_or(|fields| fields.len() != 2)
-        || !(32..=64).contains(&required(context, "SecretVersionId")?.len())
+        || (!(32..=64).contains(&required(context, "SecretVersionId")?.len())
+            && context["SecretVersionId"] != "RequestToValidateKeyAccess")
     {
         return Err(validation(
             "Secret encryption context must match the caller account, region and partition",
@@ -111,7 +116,7 @@ pub fn router(
                         .get("x-amz-target")
                         .and_then(|h| h.to_str().ok())
                         .and_then(|target| target.strip_prefix("TrentService.").or_else(|| {
-                            matches!(target, "AwsEmulatedKms.DecryptSecretValue" | "AwsEmulatedKms.EncryptSecretValue" | "AwsEmulatedKms.EncryptKinesisRecords" | "AwsEmulatedKms.DecryptKinesisRecords" | "AwsEmulatedKms.EncryptLogEvents" | "AwsEmulatedKms.DecryptLogEvents" | "AwsEmulatedKms.EncryptSqsMessages" | "AwsEmulatedKms.DecryptSqsMessages").then_some(target)
+                            matches!(target, "AwsEmulatedKms.SecretsManagerGenerateDataKey" | "AwsEmulatedKms.SecretsManagerDecrypt" | "AwsEmulatedKms.SecretsManagerEncrypt" | "AwsEmulatedKms.DecryptSecretValue" | "AwsEmulatedKms.EncryptSecretValue" | "AwsEmulatedKms.EncryptKinesisRecords" | "AwsEmulatedKms.DecryptKinesisRecords" | "AwsEmulatedKms.EncryptLogEvents" | "AwsEmulatedKms.DecryptLogEvents" | "AwsEmulatedKms.EncryptSqsMessages" | "AwsEmulatedKms.DecryptSqsMessages").then_some(target)
                         }))
                         .ok_or_else(|| Error::new("InvalidAction", "Missing KMS action"))?;
                     let input: Value = serde_json::from_slice(&body)?;
@@ -161,6 +166,13 @@ pub async fn dispatch(
 ) -> Result<Value, Error> {
     if let Some(action)=action.strip_prefix("AwsEmulatedKms.").filter(|v|matches!(*v,"EncryptKinesisRecords"|"DecryptKinesisRecords"|"EncryptLogEvents"|"DecryptLogEvents"|"EncryptSqsMessages"|"DecryptSqsMessages")) {
         return stream_records(&store,&ctx,action,&input);
+    }
+    if let Some(action) = action.strip_prefix("AwsEmulatedKms.SecretsManager") {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let result = secret_key_operation(&tx, &ctx, action, &input)?;
+        tx.commit()?;
+        return Ok(result);
     }
     if action == "AwsEmulatedKms.DecryptSecretValue" {
         return decrypt_secret_value(&store, &ctx, &input);
@@ -1021,7 +1033,6 @@ pub(crate) fn key_arn(db: &Connection, ctx: &Context, id: &str) -> Result<String
 
 #[cfg(any(
     feature = "s3",
-    feature = "secretsmanager",
     feature = "ssm",
     feature = "sqs",
     feature = "kinesis",
@@ -1044,7 +1055,6 @@ pub(crate) fn encrypt_data(
 
 #[cfg(any(
     feature = "s3",
-    feature = "secretsmanager",
     feature = "ssm",
     feature = "sqs",
     feature = "kinesis",

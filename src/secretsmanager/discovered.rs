@@ -12,6 +12,8 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    #[cfg(feature="kms")]
+    let ctx = &crate::kms::resolve_secret_caller(store,ctx,services).await?;
     let ctx = &authorization::resolve(store,ctx,services).await?;
     authorization::check(&*store.lock()?,ctx,action,input)?;
     // Service-owned bindings keep their KMS owner when modules are added or removed.
@@ -163,49 +165,41 @@ pub(super) async fn read_value(
     version: &Value,
     services: &Discovery,
 ) -> Result<Value, Error> {
-    if let Some(ciphertext) = version["KmsCiphertext"].as_str() {
-        let bytes = STANDARD
-            .decode(ciphertext)
-            .map_err(|_| Error::internal("Invalid stored secret ciphertext"))?;
-        let context = json!({"SecretARN":arn,"SecretVersionId":id});
-        // Service ciphertext can exceed the public KMS API's 6 KiB limit.
-        // The scoped internal operation preserves the stored value format.
-        let target = if bytes.len() > 6144 {
-            "AwsEmulatedKms.DecryptSecretValue"
-        } else {
-            "TrentService.Decrypt"
-        };
-        let result = services
-            .json(
-                ctx,
-                "kms",
-                target,
-                &json!({
-                    "KeyId":required(&version,"KmsKeyId")?,
-                    "CiphertextBlob":ciphertext,
-                    "EncryptionContext":context,
-                }),
-            )
-            .await
-            .map_err(|error| Error::new("DecryptionFailure", error.message))?;
-        let plaintext = STANDARD
-            .decode(required(&result, "Plaintext")?)
-            .map_err(|_| Error::internal("Invalid KMS plaintext encoding"))?;
-        serde_json::from_slice(&plaintext).map_err(Into::into)
-    } else {
-        let mut value = json!({});
-        for field in ["SecretString", "SecretBinary"] {
-            if let Some(data) = version.get(field) {
-                value[field] = data.clone();
+    if version.get("KmsCiphertext").is_some() {
+        let mut first_error=None;
+        for candidate in encryption::candidates(version) {
+            match key_operation(ctx,"Decrypt",&encryption::decrypt_input(candidate,arn,id)?,services).await {
+                Ok(result)=>return encryption::open(version,candidate,&result,arn,id),
+                Err(error)=>{first_error.get_or_insert(error);}
             }
+        }
+        Err(encryption::error(first_error.expect("ciphertext candidate"),false))
+    } else {
+        let mut value=json!({});
+        for field in ["SecretString","SecretBinary"] {
+            if let Some(data)=version.get(field) {value[field]=data.clone();}
         }
         Ok(value)
     }
 }
 
+async fn key_operation(ctx: &Context, action: &str, input: &Value, services: &Discovery) -> Result<Value,Error> {
+    let headers=crate::request_metadata::caller_headers();
+    services.json_with_headers(ctx,"kms",&format!("AwsEmulatedKms.SecretsManager{action}"),input,Some(&headers)).await
+}
+
+async fn validate_key(ctx: &Context, secret: &Value, services: &Discovery) -> Result<(),Error> {
+    let Some(key)=secret["KmsKeyId"].as_str() else {return Ok(());};
+    let context=encryption::context(required(secret,"ARN")?,"RequestToValidateKeyAccess");
+    let generated=key_operation(ctx,"GenerateDataKey",&json!({"KeyId":key,"EncryptionContext":context}),services).await
+        .map_err(|e|encryption::error(e,true))?;
+    key_operation(ctx,"Decrypt",&json!({"KeyId":generated["KeyId"],"CiphertextBlob":generated["CiphertextBlob"],"EncryptionContext":context}),services).await
+        .map_err(|e|encryption::error(e,true))?;
+    Ok(())
+}
+
 fn same_payload(left: &Value, right: &Value) -> bool {
-    ["KmsKeyId", "KmsCiphertext", "SecretString", "SecretBinary"]
-        .iter()
+    encryption::FIELDS.iter()
         .all(|field| left[field] == right[field])
 }
 
@@ -265,17 +259,42 @@ pub(super) async fn encrypted_value(
     let Some(key) = secret["KmsKeyId"].as_str() else {
         return Ok(value.clone());
     };
-    let bytes = serde_json::to_vec(value)?;
-    let target = if bytes.len() > 4096 {
-        "AwsEmulatedKms.EncryptSecretValue"
+    let arn=required(secret,"ARN")?;
+    let generated=key_operation(ctx,"GenerateDataKey",&json!({"KeyId":key,"EncryptionContext":encryption::context(arn,id)}),services).await
+        .map_err(|e|encryption::error(e,true))?;
+    encryption::seal(arn,id,value,&generated)
+}
+
+async fn rekey_value(ctx:&Context,secret:&Value,id:&str,version:&Value,services:&Discovery)->Result<Option<Value>,Error> {
+    let arn=required(secret,"ARN")?;
+    let key=required(secret,"KmsKeyId")?;
+    let mut payload=if version.get("KmsCiphertext").is_none() {
+        let value=read_value(ctx,arn,id,version,services).await?;
+        encrypted_value(ctx,secret,id,&value,services).await?
     } else {
-        "TrentService.Encrypt"
+        let mut decrypted=None;
+        let mut first_error=None;
+        for candidate in encryption::candidates(version) {
+            match key_operation(ctx,"Decrypt",&encryption::decrypt_input(candidate,arn,id)?,services).await {
+                Ok(result)=>{decrypted=Some((candidate,result));break;}
+                Err(error)=>{first_error.get_or_insert(error);}
+            }
+        }
+        let Some((candidate,result))=decrypted else {
+            let failure=first_error.expect("ciphertext candidate");
+            if failure.code=="AccessDeniedException" {return Ok(None);}
+            return Err(encryption::error(failure,false));
+        };
+        if candidate.get("KmsDataKey").is_some() {
+            let wrapped=key_operation(ctx,"Encrypt",&json!({"KeyId":key,"Plaintext":result["Plaintext"],"EncryptionContext":encryption::context(arn,id)}),services).await.map_err(|e|encryption::error(e,true))?;
+            encryption::rewrapped(version,candidate,&wrapped)
+        } else {
+            let value=encryption::open(version,candidate,&result,arn,id)?;
+            encrypted_value(ctx,secret,id,&value,services).await?
+        }
     };
-    let result = services.json(ctx, "kms", target, &json!({"KeyId":key,"Plaintext":STANDARD.encode(bytes),"EncryptionContext":{"SecretARN":secret["ARN"],"SecretVersionId":id}}))
-        .await.map_err(|error| Error::new("EncryptionFailure", error.message))?;
-    Ok(
-        json!({"KmsKeyId":required(&result,"KeyId")?,"KmsCiphertext":required(&result,"CiphertextBlob")?}),
-    )
+    encryption::retain_previous(version,&mut payload);
+    Ok(Some(payload))
 }
 
 async fn write(
@@ -370,7 +389,9 @@ async fn write(
             && let Some(key) = input.get("KmsKeyId")
         {
             prepared["KmsKeyId"] = json!(resolve_key(ctx, key, services).await?);
-        }
+            if fresh || prepared["KmsKeyId"]!=before.as_ref().expect("update target")["KmsKeyId"] {
+                validate_key(ctx,&prepared,services).await?;
+            }        }
         let rekey =
             update && prepared["KmsKeyId"] != before.as_ref().expect("update target")["KmsKeyId"];
         let mut replacements = BTreeMap::new();
@@ -379,11 +400,9 @@ async fn write(
                 if stages(version).iter().any(|stage| {
                     matches!(stage.as_str(), "AWSCURRENT" | "AWSPREVIOUS" | "AWSPENDING")
                 }) {
-                    let value = read_value(ctx, &arn, id, version, services).await?;
-                    replacements.insert(
-                        id.clone(),
-                        encrypted_value(ctx, &prepared, id, &value, services).await?,
-                    );
+                    if let Some(payload)=rekey_value(ctx,&prepared,id,version,services).await? {
+                        replacements.insert(id.clone(),payload);
+                    }
                 }
             }
         }
@@ -455,12 +474,7 @@ async fn write(
             }
             for (id, payload) in replacements {
                 let version = current.get_mut(&id).expect("checked version");
-                for field in ["SecretString", "SecretBinary", "KmsKeyId", "KmsCiphertext"] {
-                    version.as_object_mut().expect("version").remove(field);
-                }
-                for (field, value) in payload.as_object().expect("payload") {
-                    version[field] = value.clone();
-                }
+                encryption::replace(version,&payload);
             }
             save_versions(&tx, &arn, &current)?;
             secret["KmsKeyId"] = prepared["KmsKeyId"].clone();

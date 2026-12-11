@@ -319,6 +319,7 @@ dependencies = [
  "velocity-rs",
  "webpki-roots",
  "x509-parser",
+ "zeroize",
  "zip",
  "zstd",
 ]

@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 
 struct Metadata {
     id: String,
-    #[cfg(all(feature = "discovery", any(feature = "rdsdata", all(feature = "ssm", not(feature = "secretsmanager")))))]
+    #[cfg(all(feature = "discovery", any(feature = "rdsdata", feature = "secretsmanager", feature = "ssm")))]
     caller_headers: axum::http::HeaderMap,
     #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms"))]
     peer: Option<SocketAddr>,
@@ -25,7 +25,7 @@ tokio::task_local! {
 pub async fn capture(request: Request, next: Next) -> Response {
     let metadata = Metadata {
         id: uuid::Uuid::new_v4().to_string(),
-        #[cfg(all(feature = "discovery", any(feature = "rdsdata", all(feature = "ssm", not(feature = "secretsmanager")))))]
+        #[cfg(all(feature = "discovery", any(feature = "rdsdata", feature = "secretsmanager", feature = "ssm")))]
         caller_headers: ["authorization", "x-amz-security-token", "x-amz-date", "user-agent"]
             .into_iter().filter_map(|name|request.headers().get(name).map(|value|(axum::http::HeaderName::from_static(name),value.clone()))).collect(),
         #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms"))]
@@ -78,7 +78,7 @@ pub(crate) fn policy_context(context: &mut std::collections::BTreeMap<String, se
 }
 
 // Caller credentials live only for this HTTP request; background service work uses its own identity.
-#[cfg(all(feature = "discovery", any(feature = "rdsdata", all(feature = "ssm", not(feature = "secretsmanager")))))]
+#[cfg(all(feature = "discovery", any(feature = "rdsdata", feature = "secretsmanager", feature = "ssm")))]
 pub(crate) fn caller_headers() -> axum::http::HeaderMap {
     REQUEST.try_with(|metadata|metadata.caller_headers.clone()).unwrap_or_default()
 }

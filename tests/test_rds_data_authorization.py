@@ -281,3 +281,31 @@ def test_denied_calls_never_read_secret_values(owners, services, tmp_path):
         permission(o,*access(o))
         o['caller'].execute_statement(**o['fields'],sql='SELECT 1')
         assert read.is_set()
+
+
+def test_encrypted_credentials_require_current_kms_permission_even_in_transaction(owners, services):
+    o = owners
+    if o['independent']:
+        _, endpoint, _ = services('kms')
+    else:
+        endpoint = o['endpoint']
+    kms = api('kms', endpoint)
+    key = kms.create_key()['KeyMetadata']['Arn']
+    o['secrets'].update_secret(SecretId=o['fields']['secretArn'], KmsKeyId=key)
+    permission(o, *access(o))
+    denied(o['caller'].execute_statement, **o['fields'], sql='SELECT 1')
+    decrypt = grant('kms:Decrypt', key, {'StringEquals': {
+        'kms:ViaService': 'secretsmanager.us-east-1.amazonaws.com',
+        'kms:EncryptionContext:SecretARN': o['fields']['secretArn'],
+    }})
+    permission(o, *access(o), decrypt)
+    transaction = o['caller'].begin_transaction(**o['fields'])['transactionId']
+    o['caller'].execute_statement(**o['fields'], transactionId=transaction,
+                                  sql='INSERT INTO protected_rows VALUES(1)')
+    permission(o, *access(o))
+    denied(o['caller'].execute_statement, **o['fields'], transactionId=transaction, sql='SELECT 1')
+    denied(o['caller'].commit_transaction, **finish(o), transactionId=transaction)
+    assert count(o) == 0
+    permission(o, *access(o), decrypt)
+    o['caller'].commit_transaction(**finish(o), transactionId=transaction)
+    assert count(o) == 1
