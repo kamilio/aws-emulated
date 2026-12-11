@@ -162,6 +162,55 @@ while true; do body=$(cat /data/value); printf 'HTTP/1.0 200 OK\r\nContent-Lengt
     until(down, 90)
 
 
+def test_native_api_survives_idle_and_upgrades_existing_guest(emulator):
+    process, endpoint, database = emulator('--ecs-native', '--docker', '/nonexistent/native-ecs-docker',
+        '--qemu', os.environ['AWS_MOCK_QEMU'], '--qemu-img', os.environ['AWS_MOCK_QEMU_IMG'],
+        '--ecs-image', os.environ['AWS_MOCK_ECS_IMAGE'])
+    root = database.with_name(database.name + '.ecs')
+    api = client(endpoint, 'ecs')
+
+    def guest(script):
+        port = json.loads((root / 'runtime.json').read_text())['ssh']
+        return subprocess.check_output(['ssh', '-T', '-i', 'key', '-p', str(port),
+            '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes',
+            '-o', 'UserKnownHostsFile=known_hosts', 'root@127.0.0.1', script],
+            cwd=root, text=True, stderr=subprocess.STDOUT, timeout=45)
+
+    def idle():
+        # No owner polling or API requests may keep the service alive during this interval.
+        before, after = guest('systemctl show -p MainPID --value podman.service; sleep 8; '
+            'systemctl show -p MainPID --value podman.service').split()
+        assert before == after and int(after) > 0, (before, after)
+
+    try:
+        api.create_cluster(clusterName='idle')
+        api.register_task_definition(family='idle', networkMode='bridge',
+            containerDefinitions=[{'name':'worker', 'image':'docker.io/library/alpine:3.21',
+                'entryPoint':['sh','-c'], 'command':['sleep 3600'], 'stopTimeout':2}])
+        arn = api.run_task(cluster='idle', taskDefinition='idle')['tasks'][0]['taskArn']
+        def state(expected):
+            task = api.describe_tasks(cluster='idle', tasks=[arn])['tasks'][0]
+            return task if task['lastStatus'] == expected else None
+        original = until(lambda: state('RUNNING'), 900)['containers'][0]['runtimeId']
+        process.kill(); process.wait(timeout=15)
+        idle()
+        # A persisted pre-upgrade VM has the ready marker but the default idle timeout.
+        guest('rm /etc/systemd/system/podman.service.d/aws-emulated.conf; '
+            'systemctl daemon-reload; systemctl restart podman.service')
+        process, _, _ = emulator()
+        until(lambda: ' --time=0 ' in guest('systemctl show -p ExecStart --value podman.service'), 90)
+        assert state('RUNNING')['containers'][0]['runtimeId'] == original
+        process.kill(); process.wait(timeout=15)
+        idle()
+        process, _, _ = emulator()
+        api.stop_task(cluster='idle', task=arn)
+        until(lambda: state('STOPPED'))
+    finally:
+        emulator.stop()
+        try: qmp(root, 'quit')
+        except (OSError, ValueError): pass
+
+
 def test_native_resource_budgets_allow_tasks_to_exceed_declared_memory(native):
     _, endpoint, _, root, _ = native
     api = client(endpoint, 'ecs')
