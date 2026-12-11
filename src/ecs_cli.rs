@@ -234,16 +234,18 @@ pub(crate) async fn run(args: Args) -> Result<()> {
                 )
                 .await?;
             }
-            let stopping: Vec<_> = stopping.into_iter().collect();
             let wait = async {
                 loop {
-                    if describe_tasks(&client, &services.cluster, &stopping)
-                        .await?
-                        .iter()
-                        .all(|t| t["lastStatus"] == "STOPPED")
-                    {
+                    // A workflow retry can launch another task while the original
+                    // tasks drain. Keep the selected scope empty, not just the snapshot.
+                    let active = tasks(&client, &services, all).await?;
+                    if active.is_empty() {
                         return Ok(());
                     }
+                    for task in active.difference(&stopping) {
+                        call(&client, "StopTask", json!({"cluster":services.cluster,"task":task,"reason":"Local stack shutdown"})).await?;
+                    }
+                    stopping.extend(active);
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             };

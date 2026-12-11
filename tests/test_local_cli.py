@@ -55,6 +55,7 @@ def ecs_api():
                 if len(selected) > 100 and not body.get('nextToken'): result['nextToken'] = 'page2'
             elif action == 'StopTask':
                 stopped.append(body['task']); tasks[body['task']] = 'STOPPED'; result = {}
+                if state.pop('launch_during_stop', False): tasks['late-job'] = 'RUNNING'
             elif action == 'DescribeTasks':
                 batches.append(len(body['tasks']))
                 result = {'tasks': [{'taskArn': arn, 'lastStatus': tasks[arn]} for arn in body['tasks']]}
@@ -84,7 +85,7 @@ def test_ecs_stop_drains_protected_tasks_with_pagination_and_service_scope(cli, 
     assert updates == [{'cluster': 'test', 'service': 'job', 'desiredCount': 0}]
     assert len(stopped) == 105 and len(set(stopped)) == 105
     assert tasks['unrelated'] == 'RUNNING'
-    assert pages.count('page2') == 2
+    assert pages.count('page2') >= 2
     assert max(batches) == 100 and 5 in batches
 
 
@@ -159,3 +160,12 @@ def test_stop_waits_for_already_draining_tasks_but_skips_finished_history(cli, e
     assert result.returncode == 0, result.stderr
     assert 'job-0' in stopped and 'job-1' not in stopped
     assert tasks['unrelated'] == 'RUNNING'
+
+
+def test_stop_also_drains_tasks_launched_during_shutdown(cli, ecs_api):
+    endpoint, state, tasks, _, stopped, *_ = ecs_api
+    state['launch_during_stop'] = True
+    result = cli('ecs', '--endpoint', endpoint, 'stop', '--cluster', 'test', '--all')
+    assert result.returncode == 0, result.stderr
+    assert 'late-job' in stopped
+    assert all(status == 'STOPPED' for status in tasks.values())
