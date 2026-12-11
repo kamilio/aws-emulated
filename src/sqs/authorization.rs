@@ -109,22 +109,23 @@ pub(super) fn check(
     action: &str,
     input: &Value,
 ) -> Result<(), Error> {
-    let Some(id) = identity(ctx)? else {
-        return Ok(());
-    };
-    let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqs_iam_sources WHERE account=?1 AND partition=?2 AND identity_id=?3 AND source='iam')",params![ctx.account,ctx.partition(),id],|r|r.get(0))?;
-    let snapshot = if remote {
-        ctx.identity
-            .as_ref()
-            .and_then(|v| v.get("_SqsPolicySnapshot"))
-            .cloned()
-            .ok_or_else(|| denied(ctx, &format!("sqs:{action}"), "*"))?
+    let mut caller = ctx.clone();
+    let snapshot = if let Some(id) = identity(ctx)? {
+        let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqs_iam_sources WHERE account=?1 AND partition=?2 AND identity_id=?3 AND source='iam')",params![ctx.account,ctx.partition(),id],|r|r.get(0))?;
+        let snapshot = if remote {
+            ctx.identity.as_ref().and_then(|v| v.get("_SqsPolicySnapshot")).cloned()
+                .ok_or_else(|| denied(ctx, &format!("sqs:{action}"), "*"))?
+        } else { iam_identity::snapshot(db, ctx, id)? };
+        if !snapshot["Entity"].is_object() { return Err(denied(ctx, &format!("sqs:{action}"), "*")); }
+        snapshot
     } else {
-        iam_identity::snapshot(db, ctx, id)?
+        // Fake development credentials have root privileges, including resource-policy denies.
+        if caller.identity.is_none() {
+            caller.identity = Some(json!({"Arn":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account),"UserId":ctx.account}));
+        }
+        json!({"Entity":caller.identity,"Policies":[],"Boundary":null})
     };
-    if !snapshot["Entity"].is_object() {
-        return Err(denied(ctx, &format!("sqs:{action}"), "*"));
-    }
+    let ctx = &caller;
     let mut context = iam_policy::context(ctx, &snapshot["Entity"]);
     let mut keys = Vec::new();
     if let Some(tags) = input
@@ -199,13 +200,28 @@ pub(super) fn check(
             }
         }
         let operation = format!("sqs:{action}");
-        if !iam_policy::grants(&snapshot, ctx, &operation, &resource, &context, &Value::Null, false)? {
+        let cross_account = scoped(ctx, &resource).is_some_and(|(account, _)| account != ctx.account);
+        // These administrative operations cannot be delegated through a queue policy.
+        if cross_account && !matches!(action, "SendMessage" | "ReceiveMessage" | "DeleteMessage"
+            | "ChangeMessageVisibility" | "GetQueueUrl" | "GetQueueAttributes" | "ListDeadLetterSourceQueues" | "PurgeQueue") {
             return Err(denied(ctx, &operation, &resource));
         }
-        // Identity grants alone do not enable access to another account's queue.
-        if scoped(ctx, &resource).is_some_and(|(account, _)| account != ctx.account) {
+        let policy = if action == "CreateQueue" { Value::Null } else if let Some((account, name)) = scoped(ctx, &resource) {
+            let raw: Option<String> = db.query_row("SELECT json_extract(attributes,'$.Policy') FROM queues WHERE account=?1 AND region=?2 AND name=?3", params![account,ctx.region,name], |r|r.get(0)).optional()?.flatten();
+            match raw.filter(|v| !v.is_empty()) {
+                // Older releases accepted malformed policies. Only the owning root can repair them.
+                Some(raw) if action == "SetQueueAttributes" && input["Attributes"].get("Policy").is_some()
+                    && !cross_account && ctx.identity.as_ref().and_then(|v| v["Arn"].as_str()).is_some_and(|v| v.ends_with(":root"))
+                    && permissions::validate(&raw).is_err() => Value::Null,
+                Some(raw) => serde_json::from_str(&raw)?,
+                None => Value::Null,
+            }
+        } else { Value::Null };
+        if (cross_account && !iam_policy::grants(&snapshot, ctx, &operation, &resource, &context, &Value::Null, false)?)
+            || !iam_policy::grants(&snapshot, ctx, &operation, &resource, &context, &policy, cross_account)? {
             return Err(denied(ctx, &operation, &resource));
         }
+
     }
     Ok(())
 }

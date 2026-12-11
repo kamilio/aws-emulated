@@ -196,6 +196,7 @@ fn router_inner(
 type Attributes = BTreeMap<String, String>;
 
 struct Queue {
+    account: String,
     id: i64,
     name: String,
     attributes: Attributes,
@@ -316,7 +317,9 @@ pub async fn handle(
                     permissions::update(&tx, ctx, &queue, action, &input)
                 }
                 "ListDeadLetterSourceQueues" => {
-                    let arn = queue_arn(ctx, &queue.name);
+                    let owner = Context { account: queue.account.clone(), ..ctx.clone() };
+                    let ctx = &owner;
+                    let arn = queue_arn(ctx, &queue.account, &queue.name);
                     let last = page_after(ctx, action, &arn, &input)?;
                     let max = integer(&input, "MaxResults", 1000, 1, 1000)?;
                     let mut statement = tx.prepare("SELECT name FROM queues WHERE account=?1 AND region=?2 AND name>?3 AND json_extract(NULLIF(json_extract(attributes,'$.RedrivePolicy'),''),'$.deadLetterTargetArn')=?4 ORDER BY name LIMIT ?5")?;
@@ -488,12 +491,12 @@ fn array_strings(input: &Value, name: &str) -> Result<Vec<String>, Error> {
 fn queue_url(ctx: &Context, name: &str) -> String {
     format!("{}/{}/{}", ctx.endpoint, ctx.account, name)
 }
-fn queue_arn(ctx: &Context, name: &str) -> String {
+fn queue_arn(ctx: &Context, account: &str, name: &str) -> String {
     format!(
         "arn:{}:sqs:{}:{}:{}",
         ctx.partition(),
         ctx.region,
-        ctx.account,
+        account,
         name
     )
 }
@@ -549,6 +552,7 @@ fn queue_by_name(db: &Connection, ctx: &Context, name: &str) -> Result<Queue, Er
     let mut attributes = serde_json::from_str(&row.2)?;
     encryption::configure(&mut attributes, &Attributes::new())?;
     Ok(Queue {
+        account: ctx.account.clone(),
         id: row.0,
         name: row.1,
         attributes,
@@ -570,13 +574,13 @@ fn find_queue(db: &Connection, ctx: &Context, url: &str) -> Result<Queue, Error>
             .to_owned()
     };
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
-    if parts.len() != 2 || parts[0] != ctx.account {
+    if parts.len() != 2 || parts[0].len() != 12 || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
         return Err(Error::new(
             "QueueDoesNotExist",
             "The specified queue does not exist",
         ));
     }
-    queue_by_name(db, ctx, parts[1])
+    queue_by_name(db, &Context { account: parts[0].into(), ..ctx.clone() }, parts[1])
 }
 
 fn create_queue(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
@@ -796,9 +800,7 @@ fn validate_attributes(
                 None
             }
             "Policy" => {
-                if !value.is_empty() {
-                    let _: Value = serde_json::from_str(value)?;
-                }
+                if !value.is_empty() { permissions::validate(value)?; }
                 None
             }
             "RedrivePolicy" => {
@@ -825,7 +827,7 @@ fn validate_attributes(
                     let target = queue_by_name(db, ctx, target_name).map_err(|_| {
                         Error::new("InvalidParameterValue", "Dead letter queue does not exist")
                     })?;
-                    if queue_arn(ctx, target_name) != arn
+                    if queue_arn(ctx, &ctx.account, target_name) != arn
                         || target_name == name
                         || fifo(&target) != name.ends_with(".fifo")
                     {
@@ -834,7 +836,7 @@ fn validate_attributes(
                             "Invalid dead letter queue",
                         ));
                     }
-                    if !redrive_allowed(&target, &queue_arn(ctx, name))? {
+                    if !redrive_allowed(&target, &queue_arn(ctx, &ctx.account, name))? {
                         return Err(Error::new(
                             "InvalidParameterValue",
                             format!(
@@ -893,7 +895,7 @@ fn get_attributes(
         ) || !value.is_empty()
     });
     attrs.extend([
-        ("QueueArn".into(), queue_arn(ctx, &queue.name)),
+        ("QueueArn".into(), queue_arn(ctx, &queue.account, &queue.name)),
         ("CreatedTimestamp".into(), queue.created.to_string()),
         ("LastModifiedTimestamp".into(), queue.modified.to_string()),
         ("ApproximateNumberOfMessages".into(), visible.to_string()),
@@ -1179,7 +1181,8 @@ fn send_prepared(
     } else {
         encryption::encrypt(db, ctx, queue, &id, &body)?
     };
-    db.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,group_id,dedup_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,queue.id,stored_body,encryption.map(|value|value.to_string()),attributes.to_string(),time,time+delay*1000,time+attr_int(queue,"MessageRetentionPeriod")*1000,group,dedup])?;
+    let sender = ctx.identity.as_ref().and_then(|v| v["UserId"].as_str()).unwrap_or(&ctx.account);
+    db.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,group_id,dedup_id,sender) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![id,queue.id,stored_body,encryption.map(|value|value.to_string()),attributes.to_string(),time,time+delay*1000,time+attr_int(queue,"MessageRetentionPeriod")*1000,group,dedup,sender])?;
     let sequence = db.last_insert_rowid().to_string();
     result["MessageId"] = json!(id);
     if fifo(queue) {
@@ -1415,6 +1418,8 @@ fn dead_letter(
     queue: &Queue,
     receives: i64,
 ) -> Result<Option<Queue>, Error> {
+    let owner = Context { account: queue.account.clone(), ..ctx.clone() };
+    let ctx = &owner;
     let Some(policy) = queue
         .attributes
         .get("RedrivePolicy")
@@ -1439,7 +1444,7 @@ fn dead_letter(
         Err(error) if error.code == "QueueDoesNotExist" => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(redrive_allowed(&dlq, &queue_arn(ctx, &queue.name))?.then_some(dlq))
+    Ok(redrive_allowed(&dlq, &queue_arn(ctx, &queue.account, &queue.name))?.then_some(dlq))
 }
 
 pub(crate) fn receive_matching(
@@ -1506,8 +1511,8 @@ fn receive_matching_prepared(
                 continue;
             }
         }
-        let (id, body, attributes, sent, receives, first_received, dedup, encryption, dead_letter_source, queue_receives) = tx.query_row(
-            "SELECT id,body,attributes,sent,receives,first_received,dedup_id,encryption,dead_letter_source,queue_receives FROM messages WHERE sequence=?1",
+        let (id, body, attributes, sent, receives, first_received, dedup, encryption, dead_letter_source, queue_receives, sender) = tx.query_row(
+            "SELECT id,body,attributes,sent,receives,first_received,dedup_id,encryption,dead_letter_source,queue_receives,sender FROM messages WHERE sequence=?1",
             [sequence], |r| Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1519,6 +1524,7 @@ fn receive_matching_prepared(
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, i64>(9)?,
+                r.get::<_, Option<String>>(10)?,
             )),
         )?;
         if replay.is_none() {
@@ -1529,7 +1535,7 @@ fn receive_matching_prepared(
                 tx.execute("DELETE FROM messages WHERE sequence=?1", [sequence])?;
                 // Reinsertion gives the arrival a new FIFO ordering position while keeping
                 // its message ID and original encrypted payload/key context intact.
-                tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.name)])?;
+                tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source,sender) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.account,&queue.name),sender])?;
                 continue;
             }
         }
@@ -1545,7 +1551,7 @@ fn receive_matching_prepared(
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         let mut message = json!({"MessageId":id,"ReceiptHandle":receipt,"Body":body,"MD5OfBody":format!("{:x}",Md5::digest(body.as_bytes()))});
-        let mut system = json!({"SenderId":ctx.account,"SentTimestamp":sent.to_string(),"ApproximateReceiveCount":(receives+i64::from(replay.is_none())).to_string(),"ApproximateFirstReceiveTimestamp":first_received.unwrap_or(time).to_string()});
+        let mut system = json!({"SenderId":sender.as_deref().unwrap_or(&queue.account),"SentTimestamp":sent.to_string(),"ApproximateReceiveCount":(receives+i64::from(replay.is_none())).to_string(),"ApproximateFirstReceiveTimestamp":first_received.unwrap_or(time).to_string()});
         system["SqsManagedSseEnabled"] = json!(
             encryption
                 .as_ref()

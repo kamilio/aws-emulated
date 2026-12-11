@@ -3,6 +3,23 @@ use crate::Error;
 use serde_json::Value;
 use std::{collections::BTreeMap, net::IpAddr};
 
+pub(crate) fn aws_principal(value: &str) -> bool {
+    let account = |value: &str| value.len() == 12 && value.bytes().all(|b| b.is_ascii_digit());
+    if value == "*" || account(value) { return true; }
+    let parts: Vec<_> = value.splitn(6, ':').collect();
+    if parts.len() != 6 || parts[0] != "arn" || !matches!(parts[1], "aws" | "aws-cn" | "aws-us-gov")
+        || !parts[3].is_empty() || !account(parts[4]) || value.contains(['*', '?']) { return false; }
+    let resource = parts[5];
+    match parts[2] {
+        "iam" => resource == "root" || ["user/", "role/"].iter().any(|prefix|
+            resource.strip_prefix(prefix).is_some_and(|path| !path.is_empty() && !path.ends_with('/'))),
+        "sts" => resource.strip_prefix("assumed-role/").is_some_and(|path|
+            path.split_once('/').is_some_and(|(role, session)| !role.is_empty() && !session.is_empty()))
+            || resource.strip_prefix("federated-user/").is_some_and(|name| !name.is_empty()),
+        _ => false,
+    }
+}
+
 pub(crate) fn statements(policy: &Value) -> Result<Vec<&Value>, Error> {
     match &policy["Statement"] {
         Value::Array(values) => Ok(values.iter().collect()),

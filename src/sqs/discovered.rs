@@ -95,12 +95,14 @@ pub(super) async fn encrypt_message(
     body: &str,
     services: Option<&Discovery>,
 ) -> Result<encryption::PreparedSend, Error> {
+    let owner = Context { account: queue.account.clone(), ..ctx.clone() };
+    let ctx = &owner;
     let key = queue
         .attributes
         .get("KmsMasterKeyId")
         .ok_or_else(|| Error::internal("Missing SQS KMS key"))?;
     let id = uuid::Uuid::new_v4().to_string();
-    let arn = queue_arn(ctx, &queue.name);
+    let arn = queue_arn(ctx, &queue.account, &queue.name);
     let response=services.ok_or_else(unavailable)?.json(ctx,"kms","AwsEmulatedKms.EncryptSqsMessages",
         &json!({"Records":[{"KeyId":key,"Plaintext":STANDARD.encode(body),"EncryptionContext":{"aws:sqs:arn":arn,"MessageId":id}}]})).await.map_err(encryption::kms_error)?;
     let records = response["Records"]
@@ -223,6 +225,8 @@ pub(super) async fn decrypt_records(
         records: BTreeMap::new(),
     };
     for chunk in records.chunks(5) {
+        let owner = Context { account: chunk[0].2["QueueArn"].as_str().and_then(|v| v.split(':').nth(4)).unwrap_or(&ctx.account).into(), ..ctx.clone() };
+        let ctx = &owner;
         let request=chunk.iter().map(|(id,body,metadata)|json!({"KeyId":metadata["KmsKeyId"],"CiphertextBlob":body,"EncryptionContext":{"aws:sqs:arn":metadata["QueueArn"],"MessageId":id}})).collect::<Vec<_>>();
         let result = match services {
             Some(services) => services

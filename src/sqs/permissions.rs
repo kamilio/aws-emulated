@@ -33,7 +33,7 @@ pub(super) fn update(
     let mut policy: Value = match queue.attributes.get("Policy").filter(|p| !p.is_empty()) {
         Some(raw) => serde_json::from_str(raw).map_err(|_| bad_policy())?,
         None => {
-            json!({"Version":"2012-10-17","Id":format!("{}/SQSDefaultPolicy",queue_arn(ctx,&queue.name)),"Statement":[]})
+            json!({"Version":"2012-10-17","Id":format!("{}/SQSDefaultPolicy",queue_arn(ctx,&queue.account,&queue.name)),"Statement":[]})
         }
     };
     if !policy.is_object() {
@@ -109,7 +109,7 @@ pub(super) fn update(
             .iter()
             .map(|action| json!(format!("SQS:{action}")))
             .collect();
-        statements.push(json!({"Sid":label,"Effect":"Allow","Principal":{"AWS":if principals.len()==1{principals[0].clone()}else{json!(principals)}},"Action":if actions.len()==1{actions[0].clone()}else{json!(actions)},"Resource":queue_arn(ctx,&queue.name)}));
+        statements.push(json!({"Sid":label,"Effect":"Allow","Principal":{"AWS":if principals.len()==1{principals[0].clone()}else{json!(principals)}},"Action":if actions.len()==1{actions[0].clone()}else{json!(actions)},"Resource":queue_arn(ctx,&queue.account,&queue.name)}));
         let principals: usize = statements
             .iter()
             .flat_map(|s| [s.get("Principal"), s.get("NotPrincipal")])
@@ -147,4 +147,64 @@ pub(super) fn update(
         params![serde_json::to_string(&attributes)?, now() / 1000, queue.id],
     )?;
     Ok(json!({}))
+}
+
+pub(super) fn validate(document: &str) -> Result<(), Error> {
+    use crate::iam_policy;
+    let invalid = || Error::new("InvalidAttributeValue", "Policy must be a valid SQS resource policy within the policy quotas");
+    if document.len() > 8192 { return Err(invalid()); }
+    let policy: Value = serde_json::from_str(document).map_err(|_| invalid())?;
+    let object = policy.as_object().ok_or_else(invalid)?;
+    if object.keys().any(|k| !matches!(k.as_str(), "Version" | "Id" | "Statement"))
+        || policy.get("Version").is_some_and(|v| !matches!(v.as_str(), Some("2012-10-17" | "2008-10-17")))
+        || policy.get("Id").is_some_and(|v| !v.is_string()) { return Err(invalid()); }
+    let statements = iam_policy::statements(&policy).map_err(|_| invalid())?;
+    if statements.len() > 20 { return Err(invalid()); }
+    let mut principals = 0;
+    let mut labels = HashSet::new();
+    for statement in statements {
+        let object = statement.as_object().ok_or_else(invalid)?;
+        if object.keys().any(|k| !matches!(k.as_str(), "Sid" | "Effect" | "Principal" | "NotPrincipal" | "Action" | "NotAction" | "Resource" | "NotResource" | "Condition"))
+            || !matches!(statement["Effect"].as_str(), Some("Allow" | "Deny")) { return Err(invalid()); }
+        if let Some(sid) = statement.get("Sid") {
+            if !labels.insert(sid.as_str().ok_or_else(invalid)?) { return Err(invalid()); }
+        }
+        for (yes, no) in [("Action", "NotAction"), ("Resource", "NotResource"), ("Principal", "NotPrincipal")] {
+            let value = match (statement.get(yes), statement.get(no)) {
+                (Some(v), None) | (None, Some(v)) => v,
+                _ => return Err(invalid()),
+            };
+            let values = if yes == "Principal" && value.is_object() {
+                let entries = value.as_object().expect("principal");
+                if entries.is_empty() || entries.keys().any(|k| !matches!(k.as_str(), "AWS" | "Service")) { return Err(invalid()); }
+                for (kind, values) in entries {
+                    let values = iam_policy::strings(values).map_err(|_| invalid())?;
+                    if values.iter().any(|v| if kind == "AWS" { !iam_policy::aws_principal(v) } else {
+                        !(v.ends_with(".amazonaws.com") || v.ends_with(".amazonaws.com.cn")) || !v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                    }) { return Err(invalid()); }
+                }
+                entries.values().collect::<Vec<_>>()
+            } else {
+                if yes == "Principal" && value != "*" { return Err(invalid()); }
+                vec![value]
+            };
+            for value in values {
+                let strings = iam_policy::strings(value).map_err(|_| invalid())?;
+                if strings.is_empty() || strings.iter().any(|s| s.is_empty()) { return Err(invalid()); }
+                if yes == "Action" && (strings.len() > 7 || strings.iter().any(|s| *s != "*" && s.to_ascii_lowercase().strip_prefix("sqs:").is_none_or(str::is_empty))) { return Err(invalid()); }
+                if yes == "Principal" { principals += strings.len(); }
+            }
+        }
+        if let Some(condition) = statement.get("Condition") {
+            for operands in condition.as_object().ok_or_else(invalid)?.values() {
+                let operands = operands.as_object().ok_or_else(invalid)?;
+                if operands.is_empty() || operands.values().any(|v| {
+                    let scalar = |v: &Value| v.is_string() || v.is_number() || v.is_boolean();
+                    !(scalar(v) || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(scalar)))
+                }) { return Err(invalid()); }
+            }
+        }
+    }
+    if principals > 50 { return Err(invalid()); }
+    Ok(())
 }

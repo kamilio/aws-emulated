@@ -131,7 +131,7 @@ fn resolve(db: &Connection, ctx: &Context, arn: &str) -> Result<Queue, Error> {
 
 fn authorized_destination(ctx: &Context, task: &Value, target: &Queue) -> Result<(), Error> {
     if let Some(allowed) = task["_AuthorizedDestinations"].as_array() {
-        let target_arn = queue_arn(ctx, &target.name);
+        let target_arn = queue_arn(ctx, &target.account, &target.name);
         if !allowed.iter().any(|arn| arn.as_str()==Some(&target_arn)) {
             return Err(Error::new("AccessDenied", "Message destination was not authorized when the move task started"));
         }
@@ -283,8 +283,8 @@ fn move_one(
         "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
         params![source.id, time],
     )?;
-    let message=db.query_row("SELECT id,body,encryption,attributes,group_id,dedup_id,dead_letter_source FROM messages m WHERE queue=?1 AND available<=?2 AND (?3=0 OR NOT EXISTS(SELECT 1 FROM messages prior WHERE prior.queue=m.queue AND prior.group_id=m.group_id AND prior.sequence<m.sequence)) ORDER BY sequence LIMIT 1",params![source.id,time,fifo(&source)],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<String>>(6)?))).optional()?;
-    let Some((old_id, body, encryption, attributes, group, dedup, origin)) = message else {
+    let message=db.query_row("SELECT id,body,encryption,attributes,group_id,dedup_id,dead_letter_source,sender FROM messages m WHERE queue=?1 AND available<=?2 AND (?3=0 OR NOT EXISTS(SELECT 1 FROM messages prior WHERE prior.queue=m.queue AND prior.group_id=m.group_id AND prior.sequence<m.sequence)) ORDER BY sequence LIMIT 1",params![source.id,time,fifo(&source)],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?))).optional()?;
+    let Some((old_id, body, encryption, attributes, group, dedup, origin, sender)) = message else {
         let pending: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE queue=?1)",
             [source.id],
@@ -355,7 +355,7 @@ fn move_one(
         encryption::encrypt(db, ctx, &target, &id, &body)?
     };
     // Redrive creates a fresh message without producer deduplication suppressing it.
-    db.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,group_id,dedup_id,dead_letter_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![id,target.id,body,encryption.map(|v|v.to_string()),attributes,time,time+attr_int(&target,"DelaySeconds")*1000,time+attr_int(&target,"MessageRetentionPeriod")*1000,group,dedup,origin])?;
+    db.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,group_id,dedup_id,dead_letter_source,sender) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![id,target.id,body,encryption.map(|v|v.to_string()),attributes,time,time+attr_int(&target,"DelaySeconds")*1000,time+attr_int(&target,"MessageRetentionPeriod")*1000,group,dedup,origin,sender])?;
     db.execute("DELETE FROM messages WHERE id=?1", [old_id])?;
     Ok(Some(true))
 }

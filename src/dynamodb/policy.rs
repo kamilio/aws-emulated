@@ -13,22 +13,6 @@ pub(super) fn load(db: &Connection, resource: &str) -> Result<Value, Error> {
     Ok(document.map(|v| serde_json::from_str(&v)).transpose()?.unwrap_or(Value::Null))
 }
 
-fn principal(value: &str) -> bool {
-    let account = |value: &str| value.len() == 12 && value.bytes().all(|b| b.is_ascii_digit());
-    if value == "*" || account(value) { return true; }
-    let parts: Vec<_> = value.splitn(6, ':').collect();
-    if parts.len() != 6 || parts[0] != "arn" || !matches!(parts[1], "aws" | "aws-cn" | "aws-us-gov")
-        || !parts[3].is_empty() || !account(parts[4]) || value.contains(['*', '?']) { return false; }
-    let resource = parts[5];
-    match parts[2] {
-        "iam" => resource == "root" || ["user/", "role/"].iter().any(|prefix|
-            resource.strip_prefix(prefix).is_some_and(|path| !path.is_empty() && !path.ends_with('/'))),
-        "sts" => resource.strip_prefix("assumed-role/").is_some_and(|path|
-            path.split_once('/').is_some_and(|(role, session)| !role.is_empty() && !session.is_empty()))
-            || resource.strip_prefix("federated-user/").is_some_and(|name| !name.is_empty()),
-        _ => false,
-    }
-}
 
 fn parse(document: &str) -> Result<Value, Error> {
     if document.is_empty() || document.len() > 20 * 1024 {
@@ -67,7 +51,7 @@ fn parse(document: &str) -> Result<Value, Error> {
             };
             let values = iam_policy::strings(value).map_err(|_| malformed())?;
             if values.is_empty() || values.iter().any(|v| v.is_empty()) { return Err(malformed()); }
-            if positive == "Principal" && values.iter().any(|v| !principal(v)) { return Err(malformed()); }
+            if positive == "Principal" && values.iter().any(|v| !iam_policy::aws_principal(v)) { return Err(malformed()); }
         }
         if let Some(conditions) = statement.get("Condition") {
             let entries = conditions.as_object().ok_or_else(malformed)?;

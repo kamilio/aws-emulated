@@ -91,13 +91,11 @@ def test_invalid_grants_policy_limits_and_scope_do_not_change_state(emulator):
     error('OverLimit',api.add_permission,**base)
     assert policy(api,url) == saved
     other = client(endpoint,'sqs',account='222222222222')
-    error('AWS.SimpleQueueService.NonExistentQueue',other.add_permission,**base)
+    error('AccessDenied',other.add_permission,**base)
     error('AWS.SimpleQueueService.NonExistentQueue',client(endpoint,'sqs',region='eu-west-1').remove_permission,QueueUrl=url,Label='permission-0')
-    for document, expected in [({'Id':'x'*8192,'Statement':[]},'OverLimit'), ([], 'InvalidAttributeValue'), ({'Statement':'bad'},'InvalidAttributeValue')]:
-        raw=json.dumps(document)
-        api.set_queue_attributes(QueueUrl=url,Attributes={'Policy':raw})
-        error(expected,api.add_permission,**base)
-        assert api.get_queue_attributes(QueueUrl=url,AttributeNames=['Policy'])['Attributes']['Policy'] == raw
+    for document in [{'Id':'x'*8192,'Statement':[]}, [], {'Statement':'bad'}]:
+        error('InvalidAttributeValue',api.set_queue_attributes,QueueUrl=url,Attributes={'Policy':json.dumps(document)})
+        assert policy(api,url) == saved
     api.set_queue_attributes(QueueUrl=url,Attributes={'Policy':''})
     api.add_permission(**dict(base,AWSAccountIds=['111111111111']*30))
     saved=policy(api,url)

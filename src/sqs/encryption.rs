@@ -69,7 +69,9 @@ pub(super) fn encrypt(
     id: &str,
     body: &str,
 ) -> Result<(String, Option<Value>), Error> {
-    let context = json!({"aws:sqs:arn":queue_arn(ctx,&queue.name),"MessageId":id});
+    let owner = Context { account: queue.account.clone(), ..ctx.clone() };
+    let ctx = &owner;
+    let context = json!({"aws:sqs:arn":queue_arn(ctx,&queue.account,&queue.name),"MessageId":id});
     if let Some(key) = queue
         .attributes
         .get("KmsMasterKeyId")
@@ -199,6 +201,8 @@ pub(super) fn decrypt_prepared(
             copy
         });
     }
+    let owner = Context { account: encryption["QueueArn"].as_str().and_then(|v| v.split(':').nth(4)).unwrap_or(&ctx.account).into(), ..ctx.clone() };
+    let ctx = &owner;
     let context = json!({"aws:sqs:arn":encryption["QueueArn"],"MessageId":id});
     let ciphertext = STANDARD
         .decode(body)
