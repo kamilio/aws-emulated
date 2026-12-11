@@ -8,21 +8,18 @@ use mysql_async::{
 pub(super) struct Connection {
     pub client: Option<Conn>,
     options: Opts,
+    pub aborted: bool,
 }
 fn database_error(error: mysql_async::Error) -> Error {
     match error {
-        mysql_async::Error::Server(error) => Error::new(
-            match error.code {
-                1205 | 1317 | 3024 => "StatementTimeoutException",
-                1040 | 1053 => "DatabaseUnavailableException",
-                _ => "DatabaseErrorException",
-            },
-            format!("{}; SQLSTATE: {}", error.message, error.state),
-        ),
-        _ => Error::new(
-            "DatabaseUnavailableException",
-            "The native MySQL connection failed",
-        ),
+        mysql_async::Error::Server(error) => {
+            let message = format!("{}; SQLSTATE: {}", error.message, error.state);
+            if error.state.starts_with("08") || matches!(error.code, 1040 | 1053) {
+                return unavailable(message);
+            }
+            Error::new(if matches!(error.code, 1205 | 1317 | 3024) { "StatementTimeoutException" } else { "DatabaseErrorException" }, message)
+        }
+        _ => unavailable("The native MySQL connection failed"),
     }
 }
 fn unsupported(message: &str) -> Error {
@@ -61,16 +58,12 @@ impl Connection {
             .into();
         let client = tokio::time::timeout(Duration::from_secs(5), Conn::new(options.clone()))
             .await
-            .map_err(|_| {
-                Error::new(
-                    "DatabaseUnavailableException",
-                    "Timed out connecting to MySQL",
-                )
-            })?
+            .map_err(|_| unavailable("Timed out connecting to MySQL"))?
             .map_err(database_error)?;
         Ok(Self {
             client: Some(client),
             options,
+            aborted: false,
         })
     }
     pub async fn command(&mut self, sql: &str) -> Result<(), Error> {
@@ -105,14 +98,21 @@ impl Connection {
         }
     }
     pub async fn statement(&mut self, action: &str, input: &Value) -> Result<Value, Error> {
+        let aborted = &mut self.aborted;
+        let mut database_error = |error| {
+            // InnoDB rolls back the entire transaction on a deadlock. Keeping its
+            // API ID alive would let the next write silently run in autocommit mode.
+            *aborted |= matches!(&error, mysql_async::Error::Server(error) if error.code == 1213);
+            database_error(error)
+        };
         let client = self.client.as_mut().ok_or_else(missing)?;
         client.query_drop(if continued(action, input) {
             "SET SESSION max_execution_time=0"
-        } else { "SET SESSION max_execution_time=45000" }).await.map_err(database_error)?;
+        } else { "SET SESSION max_execution_time=45000" }).await.map_err(&mut database_error)?;
         let mode: Option<String> = client
             .query_first("SELECT @@SESSION.sql_mode")
             .await
-            .map_err(database_error)?;
+            .map_err(&mut database_error)?;
         let sql = required(input, "sql")?;
         if action == "BatchExecuteStatement" {
             let empty = Vec::new();
@@ -131,7 +131,7 @@ impl Connection {
                     .into_iter()
                     .map(parameter)
                     .collect::<Result<Vec<_>, _>>()?;
-                let statement = client.prep(sql).await.map_err(database_error)?;
+                let statement = client.prep(sql).await.map_err(&mut database_error)?;
                 if !modifying || !statement.columns().is_empty() {
                     return Err(invalid(
                         "BatchExecuteStatement requires DML without returned rows",
@@ -141,7 +141,7 @@ impl Connection {
             }
             let local = input["transactionId"].as_str().is_none_or(str::is_empty);
             if !prepared.is_empty() && local {
-                client.query_drop("BEGIN").await.map_err(database_error)?;
+                client.query_drop("BEGIN").await.map_err(&mut database_error)?;
             }
             let mut results = Vec::with_capacity(prepared.len());
             for (statement, values) in prepared {
@@ -154,7 +154,7 @@ impl Connection {
                 results.push(json!({"generatedFields":generated(client.last_insert_id())?}));
             }
             if !results.is_empty() && local {
-                client.query_drop("COMMIT").await.map_err(database_error)?;
+                client.query_drop("COMMIT").await.map_err(&mut database_error)?;
             }
             return Ok(json!({"updateResults":results}));
         }
@@ -171,11 +171,11 @@ impl Connection {
         let mut result = client
             .exec_iter(sql, values)
             .await
-            .map_err(database_error)?;
+            .map_err(&mut database_error)?;
         let columns = result.columns().unwrap_or_default();
         let mut rows =
             output::Records::new(options, columns.iter().map(|c| c.name_str().into_owned()))?;
-        while let Some(row) = result.next().await.map_err(database_error)? {
+        while let Some(row) = result.next().await.map_err(&mut database_error)? {
             rows.push(record(row, &columns, options)?)?;
         }
         let mut response = if columns.is_empty() {
@@ -183,7 +183,7 @@ impl Connection {
         } else {
             rows.finish()
         };
-        result.drop_result().await.map_err(database_error)?;
+        result.drop_result().await.map_err(&mut database_error)?;
         if !options.json && !columns.is_empty() && input["includeResultMetadata"] == true {
             response["columnMetadata"] = json!(columns.iter().map(metadata).collect::<Vec<_>>());
         }

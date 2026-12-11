@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use connection::{Connection, database_error};
+use connection::{Connection, database_error, unavailable};
 use futures_util::TryStreamExt;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -33,10 +33,10 @@ fn required<'a>(input: &'a Value, name: &str) -> Result<&'a str, Error> {
         .ok_or_else(|| invalid(format!("{name} is required")))
 }
 fn disabled() -> Error {
-    Error::new(
-        "ServiceDisabled",
-        "The database or secret retains an unavailable service owner",
-    )
+    Error {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        ..Error::new("ServiceUnavailableError", "The database or secret retains an unavailable service owner")
+    }
 }
 fn missing() -> Error {
     let mut e = Error::new(
@@ -133,10 +133,12 @@ async fn target(
             e.code.as_str(),
             "DBInstanceNotFound" | "DBInstanceNotFoundFault" | "DBClusterNotFoundFault"
         ) {
-            invalid("resourceArn does not resolve to a local RDS resource")
-        } else {
-            e
-        }
+            Error::new("HttpEndpointNotEnabledException", format!("HttpEndpoint is not enabled for resource {arn}."))
+        } else if e.code == "DatabaseUnavailableException" {
+            unavailable(e.message)
+        } else if matches!(e.code.as_str(), "ServiceDisabled" | "InternalError") {
+            disabled()
+        } else { e }
     })?;
     if result["ResourceArn"] != arn || result["ResourceId"].as_str().is_none_or(str::is_empty) {
         return Err(disabled());
@@ -222,7 +224,7 @@ impl Transaction {
         !self.active
             || self.touched.elapsed() >= Duration::from_secs(180)
             || self.started.elapsed() >= Duration::from_secs(3600)
-            || self.connection.is_closed()
+            || self.connection.unusable()
     }
 }
 /// Owns open database transactions. Dropping the service closes uncommitted sessions.
@@ -404,10 +406,7 @@ impl DataApi {
         )
         .await?;
         if current["ResourceId"] != selected["ResourceId"] {
-            return Err(Error::new(
-                "DatabaseUnavailableException",
-                "The database was replaced during connection",
-            ));
+            return Err(unavailable("The database was replaced during connection"));
         }
         if action == "BeginTransaction" {
             connection.command("BEGIN").await?;
@@ -482,7 +481,10 @@ impl DataApi {
         .await;
         let mut response = match result {
             Ok(v) => axum::Json(v).into_response(),
-            Err(e) => e.json_response(),
+            Err(mut error) => {
+                if error.code == "InternalError" { error.code = "InternalServerErrorException".into(); }
+                error.json_response()
+            },
         };
         response.headers_mut().insert(
             "x-amzn-requestid",
@@ -512,15 +514,13 @@ fn validate(action: &str, input: &Value) -> Result<(), Error> {
             "database must be a string of at most 64 characters",
         ));
     }
-    if let Some(schema) = input.get("schema")
-        && schema.as_str() != Some("")
-    {
-        return Err(invalid("schema is not supported"));
+    if matches!(action, "ExecuteStatement" | "BatchExecuteStatement" | "BeginTransaction") && input.get("schema").is_some() {
+        return Err(Error::new("ValidationException", "The schema parameter isn't supported."));
     }
-    if matches!(action, "ExecuteStatement" | "BatchExecuteStatement")
-        && required(input, "sql")?.chars().count() > 65536
-    {
-        return Err(invalid("SQL exceeds 65536 characters"));
+    if matches!(action, "ExecuteStatement" | "BatchExecuteStatement") {
+        let sql = input["sql"].as_str().ok_or_else(|| invalid("sql is required"))?;
+        if sql.trim().is_empty() { return Err(Error::new("ValidationException", "SQL is empty")); }
+        if sql.chars().count() > 65536 { return Err(invalid("SQL exceeds 65536 characters")); }
     }
     if action == "ExecuteStatement" {
         output::Options::read(input)?;

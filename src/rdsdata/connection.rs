@@ -23,9 +23,9 @@ impl Drop for Postgres {
         self.driver.abort();
     }
 }
-fn unavailable(message: impl ToString) -> Error {
+pub(super) fn unavailable(message: impl ToString) -> Error {
     let mut e = Error::new("DatabaseUnavailableException", message.to_string());
-    e.status = StatusCode::SERVICE_UNAVAILABLE;
+    e.status = StatusCode::GATEWAY_TIMEOUT;
     e
 }
 async fn transport(target: &Value) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Error> {
@@ -90,15 +90,11 @@ impl Postgres {
 }
 pub(super) fn database_error(error: tokio_postgres::Error) -> Error {
     if let Some(db) = error.as_db_error() {
-        let code = match db.code().code() {
-            "57014" => "StatementTimeoutException",
-            "53300" | "57P01" | "57P03" => "DatabaseUnavailableException",
-            _ => "DatabaseErrorException",
-        };
-        return Error::new(
-            code,
-            format!("{}; SQLSTATE: {}", db.message(), db.code().code()),
-        );
+        let message = format!("{}; SQLSTATE: {}", db.message(), db.code().code());
+        if db.code().code().starts_with("08") || matches!(db.code().code(), "53300" | "57P01" | "57P02" | "57P03" | "57P04") {
+            return unavailable(message);
+        }
+        return Error::new(if db.code().code() == "57014" { "StatementTimeoutException" } else { "DatabaseErrorException" }, message);
     }
     unavailable("The native database connection failed")
 }
@@ -125,10 +121,10 @@ impl Connection {
             Self::Mysql(connection) => connection.client.as_ref().map_or(0, |client| client.id() as u64),
         }
     }
-    pub fn is_closed(&self) -> bool {
+    pub fn unusable(&self) -> bool {
         match self {
             Self::Postgres(connection) => connection.client.is_closed(),
-            Self::Mysql(connection) => connection
+            Self::Mysql(connection) => connection.aborted || connection
                 .client
                 .as_ref()
                 .is_none_or(mysql_async::Conn::is_disconnected),

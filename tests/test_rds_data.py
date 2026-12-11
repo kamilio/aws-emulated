@@ -295,7 +295,7 @@ def test_colocated_native_owner_and_removing_modules(emulator, postgres, monkeyp
     api.execute_statement(**request, sql='INSERT INTO saved VALUES (42)')
     process.kill(); process.wait(timeout=10)
     process, _, _ = emulator(executable=os.environ['AWS_MOCK_RDS_DATA_BINARY'])
-    failure('ServiceDisabled', api.execute_statement, **request, sql='SELECT value FROM saved')
+    failure('ServiceUnavailableError', api.execute_statement, **request, sql='SELECT value FROM saved')
     process.kill(); process.wait(timeout=10)
     emulator(*arguments, executable=combined)
     assert api.execute_statement(**request, sql='SELECT value FROM saved')['records'] == [[{'longValue': 42}]]
@@ -354,13 +354,14 @@ def test_array_bound_is_logical_values_and_timestamp_precision(database):
     failure('UnsupportedResultException', database['api'].execute_statement, **database['request'], sql='SELECT array_agg(n::bigint) FROM generate_series(1,20000) AS n')
     assert execute(database, "SELECT '2026-12-03 01:02:03.120000'::timestamp, '2026-12-03 03:02:03.120000+02'::timestamptz")['records'] == [[
         {'stringValue': '2026-12-03 01:02:03.12'}, {'stringValue': '2026-12-03 01:02:03.12'}]]
-    failure('BadRequestException', database['api'].execute_statement, **database['request'], sql='   ')
+    failure('ValidationException', database['api'].execute_statement, **database['request'], sql='   ')
 
 
 def test_failed_owner_binding_never_executes_sql(database, postgres):
     with sqlite3.connect(database['state']) as state:
         state.execute("CREATE TRIGGER fail_binding BEFORE INSERT ON rdsdata_owners WHEN NEW.service='secretsmanager' BEGIN SELECT RAISE(FAIL,'binding failed'); END")
-    failure('InternalError', database['api'].execute_statement, **database['request'], sql='CREATE TABLE guarded(value integer)')
+    response = failure('InternalServerErrorException', database['api'].execute_statement, **database['request'], sql='CREATE TABLE guarded(value integer)')
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 500
     assert sql(postgres, database['instance'], database['rds_state'], "SELECT count(*) FROM pg_tables WHERE tablename='guarded'") == '0'
     with sqlite3.connect(database['state']) as state:
         state.execute('DROP TRIGGER fail_binding')
@@ -386,7 +387,8 @@ def test_native_database_rejects_untrusted_certificate(database):
     original = ca.read_bytes()
     try:
         ca.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
-        failure('DatabaseUnavailableException', database['api'].execute_statement, **database['request'], sql='SELECT 1')
+        response = failure('DatabaseUnavailableException', database['api'].execute_statement, **database['request'], sql='SELECT 1')
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 504
     finally:
         ca.write_bytes(original)
     assert execute(database, 'SELECT 42')['records'] == [[{'longValue': 42}]]
