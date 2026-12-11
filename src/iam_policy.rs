@@ -309,6 +309,12 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
                     | "aws:sourceaccount"
                     | "aws:principalorgid"
                     | "aws:tagkeys"
+                    | "aws:principalisawsservice"
+                    | "aws:principalservicename"
+                    | "sts:externalid"
+                    | "sts:rolesessionname"
+                    | "sts:sourceidentity"
+                    | "sts:transitivetagkeys"
                     | "ssm:overwrite"
                     | "ssm:recursive"
                     | "ssm:policies"
@@ -332,6 +338,7 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
             ) && !key.starts_with("aws:principaltag/")
                 && !key.starts_with("aws:resourcetag/")
                 && !key.starts_with("aws:requesttag/")
+                && !key.starts_with("iam:resourcetag/")
                 && !key.starts_with("secretsmanager:resourcetag/")
                 && !key.starts_with("ssm:resourcetag/")
                 && !key.starts_with("kms:encryptioncontext:")
@@ -621,6 +628,7 @@ mod tests {
     feature = "rdsdata",
     feature = "secretsmanager",
     feature = "ssm",
+    feature = "sts",
     feature = "kms"
 ))]
 pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, Value> {
@@ -642,6 +650,8 @@ pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, 
             "aws:principaltype".into(),
             json!(if identity["SessionType"] == "Federation" {
                 "FederatedUser"
+            } else if identity["Arn"].as_str().is_some_and(|arn| arn.ends_with(":root")) {
+                "Account"
             } else if entity.get("RoleId").is_some() {
                 "AssumedRole"
             } else {
@@ -687,11 +697,11 @@ pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, 
     context
 }
 
-#[cfg(any(feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sqs", feature = "logs", feature = "aps", feature = "elasticache"))]
+#[cfg(any(feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "sqs", feature = "logs", feature = "aps", feature = "elasticache"))]
 pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resource: &str,
     conditions: &BTreeMap<String, Value>, policy: &Value, require_resource_policy: bool) -> Result<bool, Error> {
     let identity = ctx.identity.as_ref().expect("resolved caller");
-    let mut allowed = false;
+    let mut allowed = identity["Arn"].as_str().is_some_and(|arn| arn.ends_with(":root"));
     for policy in snapshot["Policies"]
         .as_array()
         .ok_or_else(|| Error::internal("Invalid IAM policy snapshot"))?

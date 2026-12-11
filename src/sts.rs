@@ -1,5 +1,7 @@
 //! Persistent local STS role, session, and federation credentials.
 #[cfg(feature = "sts")]
+mod authorization;
+#[cfg(feature = "sts")]
 mod web_identity;
 #[cfg(all(feature = "sts", feature = "discovery"))]
 mod discovered;
@@ -17,12 +19,16 @@ pub use ec2::handle as ec2_credentials;
 mod lambda;
 #[cfg(feature = "sts")]
 pub use lambda::handle as lambda_credentials;
-use crate::{Context, Error, Store};
+use crate::{Context, Error};
+#[cfg(feature = "sts")]
+use crate::Store;
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "sts")]
+use std::collections::BTreeSet;
 #[cfg(feature = "sts")]
 pub use web_identity::assume_role_with_web_identity;
 #[cfg(all(feature = "sts", feature = "discovery"))]
@@ -62,10 +68,12 @@ pub fn respond(action: &str, query: bool, headers: &axum::http::HeaderMap, resul
 }
 
 /// Handle an STS Query action using locally resolved caller credentials.
+#[cfg(feature = "sts")]
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     handle_inner(store, ctx, action, input, None)
 }
 
+#[cfg(feature = "sts")]
 fn handle_inner(
     store: &Store,
     ctx: &Context,
@@ -73,7 +81,13 @@ fn handle_inner(
     input: &Value,
     discovered_role: Option<&Value>,
 ) -> Result<Value, Error> {
-    let identity=ctx.identity.clone().unwrap_or_else(||json!({"Account":ctx.account,"Arn":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account),"UserId":ctx.account}));
+    crate::iam_identity::identity_id(ctx)?;
+    let root = ctx.identity.is_none().then(|| Context {
+        identity: Some(json!({"Account":ctx.account,"Arn":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account),"UserId":ctx.account})),
+        ..ctx.clone()
+    });
+    let ctx = root.as_ref().unwrap_or(ctx);
+    let identity = ctx.identity.as_ref().expect("resolved caller");
     if action == "GetCallerIdentity" {
         return Ok(json!({"Account":identity["Account"],"Arn":identity["Arn"],"UserId":identity["UserId"]}));
     }
@@ -105,11 +119,11 @@ fn handle_inner(
             |row| row.get(0),
         )
         .optional()?;
-    let source: Value = source
+    let source: Option<Value> = source
         .map(|value| serde_json::from_str(&value))
-        .transpose()?
-        // Independent STS owners resolve session metadata without exporting key material.
-        .unwrap_or_else(|| identity.clone());
+        .transpose()?;
+    // Independent STS owners resolve session metadata without exporting key material.
+    let source = source.as_ref().unwrap_or(identity);
     let temporary = source.get("SessionToken").is_some() || source.get("SessionType").is_some();
     let root = identity["Arn"]
         .as_str()
@@ -158,13 +172,13 @@ fn handle_inner(
                 return Err(invalid("Invalid ExternalId"));
             }
             let source_identity =
-                string(input, "SourceIdentity").or_else(|| string(&source, "SourceIdentity"));
+                string(input, "SourceIdentity").or_else(|| string(source, "SourceIdentity"));
             if let Some(source_identity) = source_identity {
                 valid_name(source_identity, 64)?;
                 if source_identity.starts_with("aws:") {
                     return Err(invalid("SourceIdentity cannot start with aws:"));
                 }
-                if string(&source, "SourceIdentity")
+                if string(source, "SourceIdentity")
                     .is_some_and(|existing| existing != source_identity)
                 {
                     return Err(invalid(
@@ -212,37 +226,14 @@ fn handle_inner(
                     transitive.insert(key.clone());
                 }
             }
-            trust(
-                &role,
-                ctx,
-                &identity,
-                &source,
-                input,
-                "sts:AssumeRole",
-                source_identity,
-            )?;
+            let mut actions = vec!["sts:AssumeRole"];
             if !tags.is_empty() {
-                trust(
-                    &role,
-                    ctx,
-                    &identity,
-                    &source,
-                    input,
-                    "sts:TagSession",
-                    source_identity,
-                )?;
+                actions.push("sts:TagSession");
             }
             if source_identity.is_some() {
-                trust(
-                    &role,
-                    ctx,
-                    &identity,
-                    &source,
-                    input,
-                    "sts:SetSourceIdentity",
-                    source_identity,
-                )?;
+                actions.push("sts:SetSourceIdentity");
             }
+            authorization::check(&tx, ctx, &actions, role_arn, input, Some(&role), source_identity)?;
             let account = role_arn.split(':').nth(4).expect("validated role ARN");
             let role_name = role["RoleName"]
                 .as_str()
@@ -305,12 +296,19 @@ fn handle_inner(
                     ctx.account
                 );
                 let id = format!("{}:{name}", ctx.account);
+                let tags = session_tags(input)?;
+                let mut actions = vec!["sts:GetFederationToken"];
+                if !tags.is_empty() {
+                    actions.push("sts:TagSession");
+                }
+                authorization::check(&tx, ctx, &actions, &arn, input, None, None)?;
                 session["Arn"] = json!(arn);
                 session["UserId"] = json!(id);
                 session["SessionType"] = json!("Federation");
                 session["IssuerArn"] = identity["Arn"].clone();
                 session["IssuerId"] = identity["UserId"].clone();
-                session["SessionTags"] = json!(session_tags(input)?);
+                session["SessionTags"] = json!(tags);
+                session["PrincipalTags"] = session["SessionTags"].clone();
                 (
                     if root { duration.min(3600) } else { duration },
                     json!({"FederatedUser":{"Arn":arn,"FederatedUserId":id}}),
@@ -817,6 +815,7 @@ fn wildcard(pattern: &str, value: &str) -> bool {
     }
     p == pattern.len()
 }
+#[cfg(feature = "sts")]
 fn duration(input: &Value, default: i64, max: i64) -> Result<i64, Error> {
     let value = string(input, "DurationSeconds")
         .map(|value| {
@@ -831,6 +830,7 @@ fn duration(input: &Value, default: i64, max: i64) -> Result<i64, Error> {
     }
     Ok(value)
 }
+#[cfg(feature = "sts")]
 fn valid_name(value: &str, max: usize) -> Result<(), Error> {
     if !(2..=max).contains(&value.len())
         || !value

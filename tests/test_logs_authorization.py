@@ -137,6 +137,7 @@ def test_query_results_and_record_pointers_require_each_source_group(owners):
 
 def test_user_sessions_inherit_policies_but_unscoped_federation_does_not(owners):
     logs,key=caller(owners);setup(owners['logs']);sts=api('sts',owners['sts'].meta.endpoint_url,key)
+    owners['iam'].put_user_policy(UserName='writer',PolicyName='federation',PolicyDocument=policy(grant('sts:GetFederationToken',f'arn:aws:sts::{ACCOUNT}:federated-user/session')))
     credentials=[sts.get_session_token(DurationSeconds=900)['Credentials'],sts.get_federation_token(Name='session',DurationSeconds=900)['Credentials']]
     for key in credentials:denied(api('logs',logs.meta.endpoint_url,key).describe_log_streams,logGroupName='application')
     permission(owners,grant('logs:DescribeLogStreams',arn('application')+':*'))

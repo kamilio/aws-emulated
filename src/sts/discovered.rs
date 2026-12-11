@@ -11,18 +11,26 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
-    let Some(services) = services.filter(|_| action == "AssumeRole") else {
-        return super::handle(store, ctx, action, input);
-    };
-    let arn = required(input, "RoleArn")?;
-    role_name(ctx.partition(), arn)?;
-    let remote = uses_remote_catalog(&*store.lock()?, arn)?;
-    if !remote {
+    if action == "AssumeRole"
+        && ctx.identity.as_ref().is_some_and(|identity| identity["SessionType"] == "Federation")
+    {
         return super::handle(store, ctx, action, input);
     }
-    let role = role(services, ctx, arn).await?;
+    let role = if let Some(services) = services.filter(|_| action == "AssumeRole") {
+        let arn = required(input, "RoleArn")?;
+        role_name(ctx.partition(), arn)?;
+        let remote = uses_remote_catalog(&*store.lock()?, arn)?;
+        if remote {
+            Some(role(services, ctx, arn).await?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ctx = authorization::resolve(store, ctx, action, services).await?;
     // This is a fresh IAM snapshot for this request, not a distributed transaction.
-    handle_inner(store, ctx, action, input, Some(&role))
+    handle_inner(store, &ctx, action, input, role.as_ref())
 }
 
 pub(super) fn uses_remote_catalog(db: &Connection, arn: &str) -> Result<bool, Error> {

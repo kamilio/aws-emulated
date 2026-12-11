@@ -39,11 +39,11 @@ pub mod dns;
     all(feature = "eks", any(feature = "logs", feature = "discovery"))
 ))]
 mod docker;
-#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm"))]
+#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts"))]
 mod iam_catalog;
-#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm"))]
+#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts"))]
 mod iam_identity;
-#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm"))]
+#[cfg(any(feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts"))]
 mod iam_policy;
 #[cfg(any(feature = "pipes", feature = "sqs", all(feature = "lambda", feature = "discovery")))]
 mod sqs_event;

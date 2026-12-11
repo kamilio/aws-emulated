@@ -202,6 +202,7 @@ def test_private_url_federation_direct_grants_and_issuer_denies(emulator,name,ru
     url=api.create_function_url_config(FunctionName=name,AuthType='AWS_IAM')['FunctionUrl']
     identity,keys=user(iam,name)
     iam.put_user_policy(UserName=name,PolicyName='allow',PolicyDocument=policy())
+    iam.put_user_policy(UserName=name,PolicyName='federation',PolicyDocument=policy(actions='sts:GetFederationToken',resource='*'))
     result=service(endpoint,'sts',credentials=keys).get_federation_token(Name='developer')
     credentials=result['Credentials']
     assert request(url,credentials).status_code == 403  # No session policy was passed to STS.

@@ -157,6 +157,9 @@ def test_user_sessions_preserve_identity_and_reject_unsupported_credentials(emul
     assert identity["Arn"] == user["Arn"]
     assert identity["UserId"] == user["UserId"]
     assert 129595 <= (credentials["Expiration"] - datetime.datetime.now(datetime.timezone.utc)).total_seconds() <= 129600
+    iam.put_user_policy(UserName='session-user', PolicyName='federation', PolicyDocument=json.dumps({
+        'Version':'2012-10-17', 'Statement':[{'Effect':'Allow','Action':'sts:GetFederationToken',
+        'Resource':'arn:aws:sts::111222333444:federated-user/local-user'}]}))
     federation = sts.get_federation_token(Name="local-user")["Credentials"]
     for temporary in (credentials, federation):
         with pytest.raises(ClientError) as error:

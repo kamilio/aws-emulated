@@ -1665,6 +1665,10 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS discovered_credentials(id TEXT PRIMARY KEY);")?;
         #[cfg(feature = "sts")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS sts_remote_roles(arn TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS sts_iam_sources(
+                account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,
+                PRIMARY KEY(account,partition,identity_id)
+            );
             CREATE TABLE IF NOT EXISTS sts_issuer_sources(issuer TEXT PRIMARY KEY,service TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sts_ec2_credentials(
                 token TEXT PRIMARY KEY,instance TEXT NOT NULL,request TEXT,key TEXT,released INTEGER NOT NULL DEFAULT 0
