@@ -13,13 +13,13 @@ from test_iam_authorization import policy, grant
 @pytest.fixture(params=[False,True],ids=['combined','independent'])
 def owners(request,emulator,services,tmp_path):
     if request.param:
-        ip,ie,idb=services('iam'); _,ste,_=services('sts')
+        ip,ie,idb=services('iam'); _,ste,_=services('sts'); services('kms')
         sp,se,sdb=emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_SECRETSMANAGER_BINARY'])
         from test_service_discovery import publish
         services.endpoints['secretsmanager']=se;publish(tmp_path,services.endpoints)
     else:
         binary=os.environ.get('AWS_MOCK_SECRETSMANAGER_IAM_BINARY')
-        if not binary:pytest.skip('Set AWS_MOCK_SECRETSMANAGER_IAM_BINARY to cli,secretsmanager,iam,sts,ssm')
+        if not binary:pytest.skip('Set AWS_MOCK_SECRETSMANAGER_IAM_BINARY to cli,secretsmanager,kms,iam,sts,ssm')
         sp,se,sdb=emulator(executable=binary);ip=sp;ie=ste=se;idb=sdb
     iam=api('iam',ie);user=iam.create_user(UserName='caller',Tags=[{'Key':'Team','Value':'app'}])['User']
     key=iam.create_access_key(UserName='caller')['AccessKey']
@@ -148,7 +148,7 @@ def test_owner_outage_and_restart(owners,services,emulator):
     permission(o,grant('secretsmanager:GetSecretValue',arn))
     assert user.get_secret_value(SecretId=arn)['SecretString']=='first-value'
     o['sp'].terminate();o['sp'].wait(timeout=10)
-    binary=os.environ['AWS_MOCK_SECRETSMANAGER_IAM_BINARY' if o['independent'] else 'AWS_MOCK_SECRETSMANAGER_BINARY']
+    binary=os.environ['AWS_MOCK_SECRETSMANAGER_IAM_BINARY' if o['independent'] else 'AWS_MOCK_SECRETS_KMS_BINARY']
     process,_,_=emulator(executable=binary)
     assert user.get_secret_value(SecretId=arn)['SecretString']=='first-value'
     if not o['independent']:
@@ -226,10 +226,12 @@ def test_encrypted_values_check_permissions_before_crypto_and_after_policy_chang
     from test_rds_discovered_credentials import intercepted
     from test_secretsmanager_discovered_writes import delayed_kms
     o=owners;root=o['root'];user=o['caller']
-    _,ke,_=services('kms');kms=api('kms',ke)
+    if o['independent']: ke=services.endpoints['kms']
+    else: _,ke,_=services('kms')
+    kms=api('kms',ke)
     if not o['independent']:
         o['sp'].terminate();o['sp'].wait(timeout=10)
-        emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_SECRETSMANAGER_IAM_BINARY'])
+        emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_SECRETSMANAGER_REMOTE_KMS_BINARY'])
         from test_service_discovery import publish
         services.endpoints['iam']=o['iam'].meta.endpoint_url
         publish(tmp_path,services.endpoints)
@@ -249,7 +251,7 @@ def test_encrypted_values_check_permissions_before_crypto_and_after_policy_chang
         release.set();pending.result(timeout=5)
     with sqlite3.connect(o['sdb']) as db:assert db.execute('SELECT id,document FROM secret_versions WHERE arn=? ORDER BY id',[arn]).fetchall()==before
     root.tag_resource(SecretId=arn,Tags=[{'Key':'Team','Value':'app'}])
-    with delayed_kms(services,tmp_path,ke,action='Encrypt') as (accepted,release),ThreadPoolExecutor() as pool:
+    with delayed_kms(services,tmp_path,ke,action='GenerateDataKey') as (accepted,release),ThreadPoolExecutor() as pool:
         pending=pool.submit(denied,user.put_secret_value,SecretId=arn,SecretString='never-committed')
         assert accepted.wait(5)
         root.put_resource_policy(SecretId=arn,ResourcePolicy=policy(dict(Effect='Deny',Principal={'AWS':o['user']['Arn']},Action='secretsmanager:PutSecretValue',Resource=arn)))

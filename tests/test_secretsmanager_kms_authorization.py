@@ -114,9 +114,6 @@ def test_rekey_preserves_previous_key_access_without_reencrypting_payload(owners
     o=owners; arn=o['secret']['ARN']; second=o['kms'].create_key()['KeyMetadata']['Arn']
     with sqlite3.connect(o['database']) as db:
         before=json.loads(db.execute('SELECT document FROM secret_versions WHERE arn=? AND id=?',(arn,o['secret']['VersionId'])).fetchone()[0])
-    permission(o,via(o,'kms:Decrypt'),via(o,['kms:GenerateDataKey','kms:Decrypt'],second))
-    denied(o['caller'].update_secret,SecretId=arn,KmsKeyId=second)
-    assert o['root'].describe_secret(SecretId=arn)['KmsKeyId']==o['key']
     permission(o,via(o,'kms:Decrypt'),via(o,['kms:GenerateDataKey','kms:Decrypt','kms:Encrypt'],second))
     o['caller'].update_secret(SecretId=arn,KmsKeyId=second)
     with sqlite3.connect(o['database']) as db:
@@ -142,6 +139,22 @@ def test_rekey_without_old_decrypt_leaves_existing_versions_on_old_key(owners):
     assert o['root'].get_secret_value(SecretId=arn)['SecretString']=='original'
     o['caller'].put_secret_value(SecretId=arn,SecretString='new value')
     assert o['caller'].get_secret_value(SecretId=arn)['SecretString']=='new value'
+
+
+def test_rekey_without_new_encrypt_keeps_existing_versions_and_encrypts_new_values(owners):
+    o=owners; arn=o['secret']['ARN']; second=o['kms'].create_key()['KeyMetadata']['Arn']
+    with sqlite3.connect(o['database']) as db:
+        before=db.execute('SELECT id,document FROM secret_versions WHERE arn=?',(arn,)).fetchall()
+    permission(o,via(o,'kms:Decrypt'),via(o,['kms:GenerateDataKey','kms:Decrypt'],second))
+    o['caller'].update_secret(SecretId=arn,KmsKeyId=second)
+    assert o['root'].describe_secret(SecretId=arn)['KmsKeyId']==second
+    with sqlite3.connect(o['database']) as db:
+        assert db.execute('SELECT id,document FROM secret_versions WHERE arn=?',(arn,)).fetchall()==before
+    permission(o,via(o,['kms:GenerateDataKey','kms:Decrypt'],second))
+    denied(o['caller'].get_secret_value,SecretId=arn)
+    o['caller'].put_secret_value(SecretId=arn,SecretString='new value')
+    assert o['caller'].get_secret_value(SecretId=arn)['SecretString']=='new value'
+    denied(o['caller'].get_secret_value,SecretId=arn,VersionStage='AWSPREVIOUS')
 
 
 def test_legacy_ciphertext_survives_upgrade_and_rekey(emulator):

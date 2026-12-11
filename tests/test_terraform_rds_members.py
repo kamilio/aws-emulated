@@ -18,6 +18,7 @@ pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reas
 def test_independent_member_terraform_lifecycle(services, postgres, tmp_path, version):
     services('ec2')
     rds_process, rds_endpoint, rds_state = services('rds', '--postgres-bin', str(postgres))
+    services('kms')
     secrets_process, secrets_endpoint, _ = services('secretsmanager')
     data_process, endpoint, _ = services('rds-data')
     work = tmp_path / 'terraform'

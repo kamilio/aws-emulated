@@ -21,6 +21,7 @@ def owners(request, services, emulator, tmp_path):
     if os.environ.get(flag) != '1': pytest.skip('Set ' + flag + '=1')
     request.getfixturevalue(engine)
     if independent:
+        services('kms')
         rp, re, _ = services('rds')
         _, se, sdb = services('secretsmanager')
         ip, ie, idb = services('iam')
@@ -28,7 +29,7 @@ def owners(request, services, emulator, tmp_path):
         dp, de, ddb = emulator('--service-endpoints',str(tmp_path/'endpoints.json'),executable=os.environ['AWS_MOCK_RDS_DATA_BINARY'])
     else:
         binary = os.environ.get('AWS_MOCK_RDS_DATA_IAM_BINARY')
-        if not binary: pytest.skip('Set AWS_MOCK_RDS_DATA_IAM_BINARY to cli,rdsdata,rds,secretsmanager,iam,sts')
+        if not binary: pytest.skip('Set AWS_MOCK_RDS_DATA_IAM_BINARY to cli,rdsdata,rds,secretsmanager,kms,iam,sts')
         dp, de, ddb = emulator(executable=binary)
         rp = ip = sp = dp; re = se = ie = ste = de; idb = sdb = ddb
     rds, secrets, iam, sts = api('rds', re), api('secretsmanager', se), api('iam', ie), api('sts', ste)
@@ -286,12 +287,14 @@ def test_denied_calls_never_read_secret_values(owners, services, tmp_path):
 def test_encrypted_credentials_require_current_kms_permission_even_in_transaction(owners, services):
     o = owners
     if o['independent']:
-        _, endpoint, _ = services('kms')
+        endpoint = services.endpoints['kms']
     else:
         endpoint = o['endpoint']
     kms = api('kms', endpoint)
     key = kms.create_key()['KeyMetadata']['Arn']
-    o['secrets'].update_secret(SecretId=o['fields']['secretArn'], KmsKeyId=key)
+    # AWS retains previous wrapping keys on rekey; only a new version requires the new key.
+    value = o['secrets'].get_secret_value(SecretId=o['fields']['secretArn'])['SecretString']
+    o['secrets'].update_secret(SecretId=o['fields']['secretArn'], KmsKeyId=key, SecretString=value)
     permission(o, *access(o))
     denied(o['caller'].execute_statement, **o['fields'], sql='SELECT 1')
     decrypt = grant('kms:Decrypt', key, {'StringEquals': {

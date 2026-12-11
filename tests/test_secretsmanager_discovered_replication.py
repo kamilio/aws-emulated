@@ -36,7 +36,8 @@ def test_encrypted_replicas_values_metadata_history_and_key_retirement(independe
         AddReplicaRegions=[{'Region':'eu-west-1','KmsKeyId':regional_key}, {'Region':'ap-southeast-1'}])
     arn = first['ARN']
     assert all(row['Status']=='InSync' for row in first['ReplicationStatus'])
-    assert other_kms.describe_key(KeyId=other.describe_secret(SecretId='replicated')['KmsKeyId'])['KeyMetadata']['KeyManager']=='AWS'
+    assert 'KmsKeyId' not in other.describe_secret(SecretId='replicated')
+    assert other_kms.describe_key(KeyId='alias/aws/secretsmanager')['KeyMetadata']['KeyManager']=='AWS'
     for value in ['previous', 'current']:
         api.put_secret_value(SecretId=arn, SecretString=value)
     kms.disable_key(KeyId=key)
@@ -296,24 +297,26 @@ def test_overwriting_promoted_primary_cancels_its_inflight_copies(independent,se
         api.replicate_secret_to_regions(SecretId=arn,AddReplicaRegions=[{'Region':'eu-west-1','KmsKeyId':regional_key}],ForceOverwriteReplicaSecret=True)
         release.set();future.result(timeout=10)
     assert replica.describe_secret(SecretId='promoted-primary')['PrimaryRegion']=='us-east-1'
-    assert other.describe_secret(SecretId='promoted-primary')['KmsKeyId']!=replacement
+    assert other.describe_secret(SecretId='promoted-primary').get('KmsKeyId')!=replacement
     with sqlite3.connect(database) as db:assert not db.execute('SELECT 1 FROM secret_replication_jobs').fetchone()
 
 
-def test_missing_kms_cannot_starve_plaintext_recovery(independent,services,tmp_path):
+def test_unavailable_key_cannot_starve_default_key_recovery(independent,services,tmp_path):
     api,kms,_,_,database=independent
     key=kms.create_key()['KeyMetadata']['Arn']
     sources=[api.create_secret(Name=f'pending-{i}',SecretString='encrypted',KmsKeyId=key)['ARN'] for i in range(33)]
     publish(tmp_path,{'secretsmanager':services.endpoints['secretsmanager']})
     for arn in sources:
         api.replicate_secret_to_regions(SecretId=arn,AddReplicaRegions=[{'Region':'eu-west-1'}])
-    # A failed acknowledgement leaves a plaintext copy behind the unavailable
-    # encrypted work. It must recover without waiting for KMS to return.
+    kms.disable_key(KeyId=key)
+    publish(tmp_path,services.endpoints)
+    # A failed acknowledgement behind a full batch of unavailable-key work must
+    # recover independently using the regional default key.
     with sqlite3.connect(database) as db:
-        db.execute("CREATE TRIGGER reject_plain_ack BEFORE UPDATE ON secrets WHEN NEW.name='plain' AND NEW.region='us-east-1' AND json_extract(NEW.document,'$.ReplicationStatus[0].Status')='InSync' BEGIN SELECT RAISE(ABORT,'injected'); END")
-    error('InternalError',api.create_secret,Name='plain',SecretString='recoverable',AddReplicaRegions=[{'Region':'eu-west-1'}])
-    with sqlite3.connect(database) as db:db.execute('DROP TRIGGER reject_plain_ack')
-    until(lambda:status(api,'plain')=={'eu-west-1':'InSync'})
+        db.execute("CREATE TRIGGER reject_default_ack BEFORE UPDATE ON secrets WHEN NEW.name='default-key' AND NEW.region='us-east-1' AND json_extract(NEW.document,'$.ReplicationStatus[0].Status')='InSync' BEGIN SELECT RAISE(ABORT,'injected'); END")
+    error('InternalError',api.create_secret,Name='default-key',SecretString='recoverable',AddReplicaRegions=[{'Region':'eu-west-1'}])
+    with sqlite3.connect(database) as db:db.execute('DROP TRIGGER reject_default_ack')
+    until(lambda:status(api,'default-key')=={'eu-west-1':'InSync'})
     replica,_=regional(services)
-    assert replica.get_secret_value(SecretId='plain')['SecretString']=='recoverable'
-    assert all(status(api,arn)=={'eu-west-1':'InProgress'} for arn in sources)
+    assert replica.get_secret_value(SecretId='default-key')['SecretString']=='recoverable'
+    assert all(status(api,arn)['eu-west-1'] in ['InProgress','Failed'] for arn in sources)

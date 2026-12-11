@@ -162,6 +162,7 @@ def test_cluster_data_api_transactions_and_default_logs(services, postgres):
     _, endpoint, state = services('rds', '--postgres-bin', str(postgres))
     api = client(endpoint)
     cluster = create(api, EnableHttpEndpoint=True)
+    services('kms')
     _, secret_endpoint, _ = services('secretsmanager')
     secret = client(secret_endpoint, 'secretsmanager').create_secret(Name='cluster', SecretString=json.dumps({'username': 'developer', 'password': "local'pass\\word1"}))['ARN']
     source, data_endpoint, _ = services('rds-data')
@@ -184,7 +185,7 @@ def test_cluster_data_api_transactions_and_default_logs(services, postgres):
     assert data.execute_statement(**request, sql='SELECT value FROM saved')['records'] == [[{'longValue': 42}]]
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
     until(lambda: any('database system is shut down' in event['message'] for event in events(logs, group)))
-    error('BadRequestException', data.execute_statement, **request, sql='SELECT 1')
+    error('HttpEndpointNotEnabledException', data.execute_statement, **request, sql='SELECT 1')
 
 
 def test_cluster_network_and_role_are_owned_independently(services, postgres):

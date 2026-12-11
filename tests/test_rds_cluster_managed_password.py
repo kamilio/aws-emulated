@@ -26,7 +26,8 @@ def test_managed_credentials_encrypt_real_sql_preserve_ownership_restart_and_del
     assert secret['SecretStatus'] == 'active'
     description = secrets.describe_secret(SecretId=arn)
     assert description['OwningService'] == 'rds' and description['Name'].startswith('rds!cluster-')
-    assert description['KmsKeyId'] == secret['KmsKeyId']
+    if custom_key: assert description['KmsKeyId'] == secret['KmsKeyId']
+    else: assert 'KmsKeyId' not in description
     metadata = kms.describe_key(KeyId=secret['KmsKeyId'])['KeyMetadata']
     assert metadata['KeyManager'] == ('CUSTOMER' if custom_key else 'AWS')
     if custom_key: assert metadata['Arn'] == key

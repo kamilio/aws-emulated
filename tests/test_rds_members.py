@@ -164,8 +164,9 @@ def test_member_data_api_password_rotation_and_default_logs(services, postgres):
     from test_discovered_logs import events
     _, endpoint, _ = services('logs'); logs = client(endpoint, 'logs')
     source, endpoint, state = services('rds', '--postgres-bin', str(postgres)); api = client(endpoint)
-    cluster = create_cluster(api)
+    cluster = create_cluster(api, EnableHttpEndpoint=True)
     member = create(api)
+    services('kms')
     _, endpoint, _ = services('secretsmanager'); secrets = client(endpoint, 'secretsmanager')
     secret = secrets.create_secret(Name='member', SecretString=json.dumps({'username':'developer', 'password':"local'pass\\word1"}))['ARN']
     data_source, endpoint, _ = services('rds-data'); data = client(endpoint, 'rds-data')
@@ -192,7 +193,7 @@ def test_member_data_api_password_rotation_and_default_logs(services, postgres):
     assert data.execute_statement(**request, sql='SELECT value FROM saved')['records'] == [[{'longValue':42}]]
     assert sql(postgres, member, state, 'SELECT value FROM saved', password='rotated-member-password') == '42'
     api.delete_db_instance(DBInstanceIdentifier='writer', SkipFinalSnapshot=True)
-    error('BadRequestException', data.execute_statement, **request, sql='SELECT 1')
+    error('HttpEndpointNotEnabledException', data.execute_statement, **request, sql='SELECT 1')
     api.delete_db_instance(DBInstanceIdentifier='reader', SkipFinalSnapshot=True)
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
 

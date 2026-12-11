@@ -1025,10 +1025,15 @@ fn add_tags(tags: &mut BTreeMap<String, String>, input: Option<&Value>) -> Resul
     feature = "logs"
 ))]
 pub(crate) fn key_arn(db: &Connection, ctx: &Context, id: &str) -> Result<String, Error> {
+    Ok(key_metadata(db, ctx, id)?["Arn"].as_str().expect("key ARN").to_owned())
+}
+
+#[cfg(any(feature = "secretsmanager", feature = "s3", feature = "ssm", feature = "sqs", feature = "kinesis", feature = "logs"))]
+pub(crate) fn key_metadata(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     let key = load(db, ctx, id)?;
     usable(&key)?;
     symmetric(&key)?;
-    Ok(key.metadata["Arn"].as_str().expect("key ARN").to_owned())
+    Ok(key.metadata)
 }
 
 #[cfg(any(

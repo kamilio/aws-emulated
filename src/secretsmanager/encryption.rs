@@ -2,7 +2,7 @@
 use super::*;
 use aes_gcm::{
     Aes256Gcm, KeyInit,
-    aead::{Aead, AeadCore, OsRng, Payload},
+    aead::{Aead, AeadCore, OsRng, Payload, rand_core::RngCore},
 };
 use zeroize::Zeroizing;
 
@@ -17,6 +17,11 @@ pub(super) const FIELDS: [&str; 6] = [
 
 pub(super) fn context(arn: &str, id: &str) -> Value {
     json!({"SecretARN":arn,"SecretVersionId":id})
+}
+
+pub(super) fn set_key(secret: &mut Value, metadata: &Value) {
+    secret["KmsKeyId"] = metadata["Arn"].clone();
+    secret["KmsKeyManager"] = metadata["KeyManager"].clone();
 }
 
 pub(super) fn error(error: Error, encrypt: bool) -> Error {
@@ -178,6 +183,13 @@ pub(super) fn rewrapped(version: &Value, candidate: &Value, wrapped: &Value) -> 
         "KmsCiphertext":candidate.get("KmsCiphertext").unwrap_or(&version["KmsCiphertext"])})
 }
 
+// Older state encrypted whole secret payloads, so upgrading it needs a fresh data key.
+pub(super) fn new_data_key() -> String {
+    let mut key = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *key);
+    STANDARD.encode(&*key)
+}
+
 #[cfg(feature = "kms")]
 pub(super) fn rekey(
     db: &Connection,
@@ -188,12 +200,8 @@ pub(super) fn rekey(
 ) -> Result<Option<Value>, Error> {
     let arn = required(secret, "ARN")?;
     let key = required(secret, "KmsKeyId")?;
-    let mut payload = if version.get("KmsCiphertext").is_none() {
-        let mut payload = version.clone();
-        encrypt_value(db, ctx, secret, id, &mut payload)?;
-        payload
-    } else {
-        let mut decrypted = None;
+    let mut decrypted = None;
+    if version.get("KmsCiphertext").is_some() {
         let mut first_error = None;
         for candidate in candidates(version) {
             match crate::kms::secret_key_operation(
@@ -211,27 +219,42 @@ pub(super) fn rekey(
                 }
             }
         }
-        let Some((candidate, result)) = decrypted else {
+        if decrypted.is_none() {
             let failure = first_error.expect("ciphertext candidate");
-            if failure.code == "AccessDeniedException" {
-                return Ok(None);
-            }
-            return Err(error(failure, false));
-        };
-        if candidate.get("KmsDataKey").is_some() {
-            let wrapped=crate::kms::secret_key_operation(db,ctx,"Encrypt",&json!({"KeyId":key,"Plaintext":result["Plaintext"],"EncryptionContext":context(arn,id)})).map_err(|e|error(e,true))?;
-            rewrapped(version, candidate, &wrapped)
-        } else {
-            let value = open(version, candidate, &result, arn, id)?;
-            let generated = crate::kms::secret_key_operation(
-                db,
-                ctx,
-                "GenerateDataKey",
-                &json!({"KeyId":key,"EncryptionContext":context(arn,id)}),
-            )
-            .map_err(|e| error(e, true))?;
-            seal(arn, id, &value, &generated)?
+            return if failure.code == "AccessDeniedException" {
+                Ok(None)
+            } else {
+                Err(error(failure, false))
+            };
         }
+    }
+    let value = match &decrypted {
+        Some((candidate, result)) if candidate.get("KmsDataKey").is_none() => {
+            Some(open(version, candidate, result, arn, id)?)
+        }
+        Some(_) => None,
+        None => Some(read_value(db, ctx, arn, id, version)?),
+    };
+    let plaintext = if value.is_some() {
+        new_data_key()
+    } else {
+        required(&decrypted.as_ref().expect("data key").1, "Plaintext")?.to_owned()
+    };
+    let mut wrapped = match crate::kms::secret_key_operation(
+        db,
+        ctx,
+        "Encrypt",
+        &json!({"KeyId":key,"Plaintext":plaintext,"EncryptionContext":context(arn,id)}),
+    ) {
+        Ok(wrapped) => wrapped,
+        Err(failure) if failure.code == "AccessDeniedException" => return Ok(None),
+        Err(failure) => return Err(error(failure, true)),
+    };
+    let mut payload = if let Some(value) = value {
+        wrapped["Plaintext"] = json!(plaintext);
+        seal(arn, id, &value, &wrapped)?
+    } else {
+        rewrapped(version, decrypted.as_ref().expect("data key").0, &wrapped)
     };
     retain_previous(version, &mut payload);
     Ok(Some(payload))

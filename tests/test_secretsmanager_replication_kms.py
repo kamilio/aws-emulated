@@ -17,7 +17,8 @@ def test_replica_encryption_uses_regional_keys_preserves_old_values_on_failure_a
     secret=api.create_secret(Name='encrypted-replica',SecretString='sensitive-original-payload',KmsKeyId=key,AddReplicaRegions=[{'Region':'eu-west-1','KmsKeyId':regional_key},{'Region':'ap-southeast-1'}])
     assert all(status['Status']=='InSync' for status in secret['ReplicationStatus'])
     assert replica.describe_secret(SecretId='encrypted-replica')['KmsKeyId']==regional_key
-    default=other.describe_secret(SecretId='encrypted-replica')['KmsKeyId']
+    assert 'KmsKeyId' not in other.describe_secret(SecretId='encrypted-replica')
+    default=client(endpoint,'kms',region='ap-southeast-1').describe_key(KeyId='alias/aws/secretsmanager')['KeyMetadata']['Arn']
     assert default.startswith('arn:aws:kms:ap-southeast-1:')
     assert client(endpoint,'kms',region='ap-southeast-1').describe_key(KeyId=default)['KeyMetadata']['KeyManager']=='AWS'
     with sqlite3.connect(database) as db:

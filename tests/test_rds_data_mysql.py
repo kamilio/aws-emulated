@@ -19,6 +19,7 @@ def database(services, mysql):
     cluster = rds.create_db_cluster(DBClusterIdentifier='data-api', Engine='aurora-mysql',
         MasterUsername='developer', MasterUserPassword=PASSWORD, DatabaseName='app',
         EnableHttpEndpoint=True, BackupRetentionPeriod=1)['DBCluster']
+    services('kms')
     _, endpoint, _ = services('secretsmanager')
     secrets = client(endpoint, 'secretsmanager')
     secret = secrets.create_secret(Name='database', SecretString=json.dumps({'username': 'developer', 'password': PASSWORD}))['ARN']

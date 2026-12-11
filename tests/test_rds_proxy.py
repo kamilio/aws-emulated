@@ -19,6 +19,7 @@ pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reas
 def test_proxy_native_sql_tls_targets_and_restart(services, postgres, kind):
     process, endpoint, state = services('rds', '--postgres-bin', str(postgres))
     api = client(endpoint)
+    services('kms')
     _, secret_endpoint, _ = services('secretsmanager')
     secrets = client(secret_endpoint, 'secretsmanager')
     secret = secrets.create_secret(Name='proxy-login', SecretString=json.dumps({

@@ -28,6 +28,7 @@ def test_transactional_outbox_worker_crash_and_database_restore(streams, service
                        ServerlessV2ScalingConfiguration=dict(MinCapacity=.5, MaxCapacity=4))
     if recovery=='history': rds.modify_db_cluster(DBClusterIdentifier='application',BackupRetentionPeriod=1,ApplyImmediately=True)
     member(rds, DBInstanceClass='db.serverless')
+    services('kms')
     _, endpoint, _ = services('secretsmanager')
     secrets = client(endpoint, 'secretsmanager')
     secret = secrets.create_secret(Name='agent-worker', SecretString=json.dumps({

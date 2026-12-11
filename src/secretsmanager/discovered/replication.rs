@@ -113,9 +113,8 @@ async fn prepare(
     let arn = local_replication::regional_arn(source, &target_ctx.region)?;
     let same = local_replication::check_target(ctx, &arn, old, overwrite)?;
     let mut replica = local_replication::replica_metadata(ctx, source, &arn, old);
-    if let Some(key) = local_replication::replica_key(source, target) {
-        replica["KmsKeyId"] = json!(resolve_key(&target_ctx, &json!(key), services).await?);
-    }
+    encryption::set_key(&mut replica, &resolve_key(&target_ctx, &json!(key_input(target)?), services).await?);
+    replica["KmsRemote"] = json!(true);
     for (id, version) in &mut values {
         let old = previous.get(id).filter(|_| same);
         let payload = if let Some(old) = old.filter(|old| old["KmsKeyId"] == replica["KmsKeyId"]) {
@@ -164,7 +163,7 @@ async fn copy(
                 .and_then(|rows| rows.iter().find(|row| row["Region"] == region))
                 .cloned()
                 .ok_or_else(|| Error::internal("Missing replication status"))?;
-            if cfg!(feature = "kms") {
+            if cfg!(feature = "kms") && managed_key_source(&db, ctx, arn)? != Some(true) {
                 // State created by standalone services also recovers in combined builds.
                 let tx = db.transaction()?;
                 let status = local_replication::copy_status(&tx, ctx, &source, &target, overwrite)?;

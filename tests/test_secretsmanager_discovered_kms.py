@@ -64,8 +64,8 @@ def test_existing_ciphertext_full_sizes_scope_and_independent_restarts(encrypted
     target.kill(); target.wait(timeout=10)
     services('secretsmanager')
     error('DecryptionFailure', api.get_secret_value, SecretId='encrypted')
-    api.create_secret(Name='plaintext', SecretString='still-available')
-    assert api.get_secret_value(SecretId='plaintext')['SecretString'] == 'still-available'
+    error('EncryptionFailure', api.create_secret, Name='unavailable', SecretString='must not persist')
+    assert 'unavailable' not in [s['Name'] for s in api.list_secrets()['SecretList']]
     services('kms')
     assert api.get_secret_value(SecretId='large')['SecretString'] == 'z'*65536
     with sqlite3.connect(database) as db:

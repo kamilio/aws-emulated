@@ -334,6 +334,7 @@ pub async fn handle(
             &token.replace('-', "")[..6]
         );
         let mut secret = json!({"ARN":arn,"Name":name,"OwningService":"events-webhook","CreatedDate":now(),"LastChangedDate":now(),"KmsKeyId":key,"Tags":[{"Key":"aws:secretsmanager:owningService","Value":"events-webhook"}]});
+        secret["KmsKeyManager"] = json!(if key_input.as_deref().is_none_or(str::is_empty) { "AWS" } else { "CUSTOMER" });
         let mut version = encrypt(
             store,
             ctx,
@@ -459,6 +460,7 @@ pub async fn handle(
             let resolved = key(store, ctx, requested.as_deref(), remote, discovery).await?;
             let mut encryption = before.clone();
             encryption["KmsKeyId"] = json!(resolved);
+            prepared["KmsKeyManager"] = json!(if requested.as_deref().is_none_or(str::is_empty) { "AWS" } else { "CUSTOMER" });
             let metadata_key = requested
                 .map(Value::String)
                 .unwrap_or(encryption["KmsKeyId"].clone());
@@ -498,7 +500,7 @@ pub async fn handle(
             ));
         }
         // Merge only fields this operation owns; concurrent tags and access times survive.
-        for field in ["KmsKeyId", "LastChangedDate", "LastRotatedDate"] {
+        for field in ["KmsKeyId", "KmsKeyManager", "LastChangedDate", "LastRotatedDate"] {
             if let Some(value) = prepared.get(field) {
                 secret[field] = value.clone();
             }

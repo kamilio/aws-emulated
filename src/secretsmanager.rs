@@ -8,7 +8,14 @@ mod webhook;
 pub use webhook::handle as handle_webhook;
 #[cfg(feature = "discovery")]
 fn managed_key_source(db: &Connection, ctx: &Context, arn: &str) -> Result<Option<bool>, Error> {
-    Ok(rds::key_source(db, ctx, arn)?.or(webhook::key_source(db, ctx, arn)?))
+    let owned = rds::key_source(db, ctx, arn)?.or(webhook::key_source(db, ctx, arn)?);
+    if owned.is_some() {
+        return Ok(owned);
+    }
+    Ok(db.query_row(
+        "SELECT json_extract(document,'$.KmsRemote') FROM secrets WHERE arn=?1 AND account=?2 AND region=?3",
+        params![arn,ctx.account,ctx.region], |row| row.get::<_,Option<bool>>(0),
+    ).optional()?.flatten())
 }
 #[cfg(feature = "discovery")]
 mod rds;
@@ -103,7 +110,7 @@ fn handle_inner(
         "DELETE FROM secrets INDEXED BY secrets_deletion_date WHERE json_extract(document,'$.DeletedDate')<=?1",
         [now()],
     )?;
-    let result = match action {
+    let mut result = match action {
         "GetSecretValue" => get_secret_value(&tx, ctx, input)?,
         "BatchGetSecretValue" => batch::get(&tx, ctx, input)?,
         "CreateSecret" => {
@@ -130,14 +137,8 @@ fn handle_inner(
             let mut secret = new_secret(ctx, input)?;
             authorization::check_secret(&tx,ctx,action,input,&secret)?;
             let arn = required(&secret, "ARN")?.to_owned();
-            if let Some(id) = input.get("KmsKeyId") {
-                secret["KmsKeyId"] = json!(resolve_key(
-                    &tx,
-                    ctx,
-                    id.as_str()
-                        .ok_or_else(|| invalid("KmsKeyId must be a string"))?
-                )?);
-            }
+            let key = resolve_key(&tx, ctx, key_input(input)?)?;
+            encryption::set_key(&mut secret, &key);
             #[cfg(feature="kms")]
             encryption::validate(&tx,ctx,&secret)?;
             tx.execute(
@@ -278,16 +279,11 @@ fn handle_inner(
                 }
                 "UpdateSecret" => {
                     active(&secret)?;
-                    if let Some(id) = input.get("KmsKeyId") {
-                        let key = resolve_key(
-                            &tx,
-                            ctx,
-                            id.as_str()
-                                .ok_or_else(|| invalid("KmsKeyId must be a string"))?,
-                        )?;
-                        if secret["KmsKeyId"].as_str() != Some(&key) {
+                    if input.get("KmsKeyId").is_some() {
+                        let key = resolve_key(&tx, ctx, key_input(input)?)?;
+                        if secret["KmsKeyId"] != key["Arn"] {
                             let mut values = labeled_versions(&tx, &arn)?;
-                            secret["KmsKeyId"] = json!(key);
+                            encryption::set_key(&mut secret, &key);
                             #[cfg(feature="kms")]
                             encryption::validate(&tx,ctx,&secret)?;
                             for (id, version) in &mut values {
@@ -307,6 +303,7 @@ fn handle_inner(
                             }
                             save_versions(&tx, &arn, &values)?;
                         }
+                        encryption::set_key(&mut secret, &key);
                     }
                     if let Some(description) = input.get("Description") {
                         validate_description(description)?;
@@ -543,6 +540,10 @@ fn handle_inner(
         }
     };
     tx.commit()?;
+    if let Some(fields) = result.as_object_mut() {
+        fields.remove("KmsKeyManager");
+        fields.remove("KmsRemote");
+    }
     Ok(result)
 }
 
@@ -641,10 +642,8 @@ pub(crate) fn create_rds_secret(
     instance: &Value,
     key_id: Option<&str>,
 ) -> Result<(Value, String), Error> {
-    let key = match key_id {
-        Some(id) => resolve_key(db, ctx, id)?,
-        None => crate::kms::default_service_key(db, ctx, "secretsmanager")?,
-    };
+    let metadata = resolve_key(db, ctx, key_id.unwrap_or("alias/aws/secretsmanager"))?;
+    let key = required(&metadata, "Arn")?;
     let cluster = instance.get("DBClusterArn").is_some();
     let name = format!("rds!{}", required(instance, if cluster { "DbClusterResourceId" } else { "DbiResourceId" })?);
     let arn = format!(
@@ -655,7 +654,7 @@ pub(crate) fn create_rds_secret(
         name,
         &uuid::Uuid::new_v4().simple().to_string()[..6]
     );
-    let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"Description":format!("Managed RDS master user secret for {}",required(instance,if cluster {"DBClusterIdentifier"} else {"DBInstanceIdentifier"})?),"Tags":[{"Key":if cluster {"aws:rds:primaryDBClusterArn"} else {"aws:rds:primaryDBInstanceArn"},"Value":instance[if cluster {"DBClusterArn"} else {"DBInstanceArn"}]},{"Key":"aws:secretsmanager:owningService","Value":"rds"}]});
+    let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"KmsKeyManager":metadata["KeyManager"],"Description":format!("Managed RDS master user secret for {}",required(instance,if cluster {"DBClusterIdentifier"} else {"DBInstanceIdentifier"})?),"Tags":[{"Key":if cluster {"aws:rds:primaryDBClusterArn"} else {"aws:rds:primaryDBInstanceArn"},"Value":instance[if cluster {"DBClusterArn"} else {"DBInstanceArn"}]},{"Key":"aws:secretsmanager:owningService","Value":"rds"}]});
     db.execute(
         "INSERT INTO secrets(arn,account,region,name,document) VALUES(?1,?2,?3,?4,?5)",
         params![arn, ctx.account, ctx.region, name, secret.to_string()],
@@ -1057,6 +1056,11 @@ fn put_version(
     Ok(result)
 }
 fn describe(db: &Connection, secret: &mut Value) -> Result<(), Error> {
+    if secret["KmsKeyManager"] == "AWS" {
+        secret.as_object_mut().expect("secret").remove("KmsKeyId");
+    }
+    secret.as_object_mut().expect("secret").remove("KmsKeyManager");
+    secret.as_object_mut().expect("secret").remove("KmsRemote");
     if secret["ReplicationStatus"]
         .as_array()
         .is_some_and(|statuses| !statuses.is_empty())
@@ -1282,16 +1286,25 @@ fn now() -> f64 {
 }
 
 #[cfg_attr(not(feature = "kms"), allow(unused_variables))]
-fn resolve_key(db: &Connection, ctx: &Context, id: &str) -> Result<String, Error> {
+fn resolve_key(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     #[cfg(feature = "kms")]
     {
-        crate::kms::key_arn(db, ctx, id)
+        crate::kms::key_metadata(db, ctx, id)
             .map_err(|error| Error::new("EncryptionFailure", error.message))
     }
     #[cfg(not(feature = "kms"))]
     Err(Error::unsupported(
-        "Secrets Manager custom keys require the kms feature",
+        "Secret encryption requires KMS; enable the kms feature or configure a kms service endpoint",
     ))
+}
+
+fn key_input(input: &Value) -> Result<&str, Error> {
+    match input.get("KmsKeyId") {
+        None => Ok("alias/aws/secretsmanager"),
+        Some(Value::String(id)) if id.is_empty() => Ok("alias/aws/secretsmanager"),
+        Some(Value::String(id)) => Ok(id),
+        _ => Err(invalid("KmsKeyId must be a string")),
+    }
 }
 
 #[cfg_attr(not(feature = "kms"), allow(unused_variables))]
@@ -1338,9 +1351,7 @@ fn encrypt_value(
     id: &str,
     version: &mut Value,
 ) -> Result<(), Error> {
-    let Some(key) = secret["KmsKeyId"].as_str() else {
-        return Ok(());
-    };
+    let key = secret["KmsKeyId"].as_str().unwrap_or("alias/aws/secretsmanager");
     #[cfg(feature = "kms")]
     {
         let arn = required(secret, "ARN")?;

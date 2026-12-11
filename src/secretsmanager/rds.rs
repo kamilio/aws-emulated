@@ -214,7 +214,7 @@ pub async fn handle(
                 return read(store, ctx, token, id, discovery).await;
             }
             let remote = !cfg!(feature = "kms");
-            let key = if remote {
+            let metadata = if remote {
                 discovered::resolve_key(
                     ctx,
                     &json!(
@@ -229,10 +229,7 @@ pub async fn handle(
                 #[cfg(feature = "kms")]
                 {
                     let db = store.lock()?;
-                    match input["KmsKeyId"].as_str() {
-                        Some(key) => resolve_key(&db, ctx, key)?,
-                        None => crate::kms::default_service_key(&db, ctx, "secretsmanager")?,
-                    }
+                    resolve_key(&db, ctx, input["KmsKeyId"].as_str().unwrap_or("alias/aws/secretsmanager"))?
                 }
                 #[cfg(not(feature = "kms"))]
                 unreachable!()
@@ -246,7 +243,8 @@ pub async fn handle(
                 name,
                 &token.replace('-', "")[..6]
             );
-            let secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","KmsKeyId":key,"Description":format!("Managed RDS master user secret for {}",owner.strip_prefix(&prefix).expect("validated owner")),"Tags":[{"Key":if cluster {"aws:rds:primaryDBClusterArn"} else {"aws:rds:primaryDBInstanceArn"},"Value":owner},{"Key":"aws:secretsmanager:owningService","Value":"rds"}]});
+            let mut secret = json!({"ARN":arn,"Name":name,"CreatedDate":now(),"LastChangedDate":now(),"RotationEnabled":true,"RotationRules":{"AutomaticallyAfterDays":7},"NextRotationDate":now()+604800.0,"OwningService":"rds","Description":format!("Managed RDS master user secret for {}",owner.strip_prefix(&prefix).expect("validated owner")),"Tags":[{"Key":if cluster {"aws:rds:primaryDBClusterArn"} else {"aws:rds:primaryDBInstanceArn"},"Value":owner},{"Key":"aws:secretsmanager:owningService","Value":"rds"}]});
+            encryption::set_key(&mut secret, &metadata);
             let version = encrypt(
                 store,
                 ctx,

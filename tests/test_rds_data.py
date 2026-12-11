@@ -20,6 +20,7 @@ def database(services, postgres):
     rds_process, endpoint, state = services('rds', '--postgres-bin', str(postgres))
     rds = client(endpoint, 'rds')
     instance = create(rds)
+    key_process, _, _ = services('kms')
     secret_process, endpoint, secret_state = services('secretsmanager')
     secrets = client(endpoint, 'secretsmanager')
     secret = secrets.create_secret(Name='database', SecretString=json.dumps({'username': 'developer', 'password': "local'pass\\word1"}))['ARN']
@@ -27,7 +28,7 @@ def database(services, postgres):
     api = client(endpoint, 'rds-data')
     request = dict(resourceArn=instance['DBInstanceArn'], secretArn=secret, database='app')
     yield dict(api=api, request=request, process=process, state=api_state, rds=rds, instance=instance,
-               rds_process=rds_process, rds_state=state, secrets=secrets, secret_process=secret_process)
+               rds_process=rds_process, rds_state=state, secrets=secrets, secret_process=secret_process, key_process=key_process)
     # Fixture teardown closes any live sessions before the database is removed.
 
 
@@ -332,8 +333,8 @@ def test_client_disconnect_does_not_release_running_transaction(database, postgr
 
 
 def test_independent_encrypted_secret_and_kms_outage(database, services):
-    key_process, endpoint, _ = services('kms')
-    kms = client(endpoint, 'kms')
+    key_process = database['key_process']
+    kms = client(services.endpoints['kms'], 'kms')
     key = kms.create_key()['KeyMetadata']['Arn']
     secret = database['secrets'].create_secret(Name='encrypted-database', KmsKeyId=key,
         SecretString=json.dumps({'username': 'developer', 'password': "local'pass\\word1"}))['ARN']

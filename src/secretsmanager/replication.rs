@@ -152,9 +152,7 @@ fn copy(
     };
     let same_replica = check_target(ctx, &arn, existing.as_ref(), overwrite)?;
     let mut replica = replica_metadata(ctx, source, &arn, existing.as_ref());
-    if let Some(key) = replica_key(source, target) {
-        replica["KmsKeyId"] = json!(resolve_key(db, &target_ctx, key)?);
-    }
+    encryption::set_key(&mut replica, &resolve_key(db, &target_ctx, key_input(target)?)?);
     let mut values = versions(db, required(source, "ARN")?)?;
     let previous = versions(db, &arn)?;
     for (id, version) in &mut values {
@@ -238,6 +236,8 @@ pub(super) fn replica_metadata(
     for field in [
         "ReplicationStatus",
         "KmsKeyId",
+        "KmsKeyManager",
+        "KmsRemote",
         "LastAccessedDate",
         "VersionIdsToStages",
     ] {
@@ -249,12 +249,6 @@ pub(super) fn replica_metadata(
         replica["LastAccessedDate"] = accessed.clone();
     }
     replica
-}
-
-pub(super) fn replica_key<'a>(source: &Value, target: &'a Value) -> Option<&'a str> {
-    target["KmsKeyId"]
-        .as_str()
-        .or_else(|| source.get("KmsKeyId").map(|_| "alias/aws/secretsmanager"))
 }
 
 pub(super) fn store_replica(

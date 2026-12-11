@@ -59,8 +59,9 @@ def test_failover_respects_member_priority_and_scope(services, postgres, region)
 
 def test_failover_aborts_member_transactions_and_preserves_endpoints_and_reboot_ownership(services, postgres):
     process, endpoint, state = services('rds', '--postgres-bin', str(postgres)); api = client(endpoint)
-    cluster = create_cluster(api)
+    cluster = create_cluster(api, EnableHttpEndpoint=True)
     original = create(api); promoted = create(api, 'reader')
+    services('kms')
     _, endpoint, _ = services('secretsmanager'); secrets = client(endpoint, 'secretsmanager')
     secret = secrets.create_secret(Name='failover', SecretString=json.dumps({'username': 'developer', 'password': "local'pass\\word1"}))['ARN']
     _, endpoint, _ = services('rds-data'); data = client(endpoint, 'rds-data')

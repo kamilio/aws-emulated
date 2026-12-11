@@ -16,20 +16,32 @@ pub async fn handle(
     let ctx = &crate::kms::resolve_secret_caller(store,ctx,services).await?;
     let ctx = &authorization::resolve(store,ctx,services).await?;
     authorization::check(&*store.lock()?,ctx,action,input)?;
-    // Service-owned bindings keep their KMS owner when modules are added or removed.
+    // Existing secrets keep their KMS owner when modules are added or removed.
     let remote_owned = {
         let db = store.lock()?;
-        if matches!(action, "GetSecretValue" | "PutSecretValue") {
-            let secret = load(&db, ctx, required(input, "SecretId")?)?;
+        if let Some(id) = input["SecretId"].as_str() {
+            let secret = load(&db, ctx, id)?;
             managed_key_source(&db, ctx, required(&secret, "ARN")?)? == Some(true)
+        } else if action == "CreateSecret" {
+            match load(&db, ctx, required(input, "Name")?) {
+                Ok(secret) => managed_key_source(&db, ctx, required(&secret, "ARN")?)? == Some(true),
+                Err(error) if error.code == "ResourceNotFoundException" => false,
+                Err(error) => return Err(error),
+            }
         } else if action == "BatchGetSecretValue" {
-            db.query_row("SELECT EXISTS(SELECT 1 FROM secret_rds_owners WHERE account=?1 AND region=?2 AND released=0 AND remote_kms=1) OR EXISTS(SELECT 1 FROM secret_webhook_owners WHERE account=?1 AND region=?2 AND remote_kms=1)",params![ctx.account,ctx.region],|r|r.get::<_,bool>(0))?
+            db.query_row("SELECT EXISTS(SELECT 1 FROM secret_rds_owners WHERE account=?1 AND region=?2 AND released=0 AND remote_kms=1) OR EXISTS(SELECT 1 FROM secret_webhook_owners WHERE account=?1 AND region=?2 AND remote_kms=1) OR EXISTS(SELECT 1 FROM secrets WHERE account=?1 AND region=?2 AND json_extract(document,'$.KmsRemote')=1)",params![ctx.account,ctx.region],|r|r.get::<_,bool>(0))?
         } else {
             false
         }
     };
     if !remote_owned && (cfg!(feature = "kms") || services.is_none()) {
         return super::handle(store, ctx, action, input);
+    }
+    if services.is_none()
+        && !matches!(action, "CreateSecret" | "PutSecretValue" | "GetSecretValue" | "BatchGetSecretValue")
+        && (action != "UpdateSecret" || ["KmsKeyId", "SecretString", "SecretBinary"].iter().all(|field| input.get(*field).is_none()))
+    {
+        return super::handle_inner(store, ctx, action, input, true);
     }
     let services = services
         .ok_or_else(|| Error::new("ServiceDisabled", "Managed secret requires KMS discovery"))?;
@@ -222,7 +234,7 @@ pub(super) async fn resolve_key(
     ctx: &Context,
     id: &Value,
     services: &Discovery,
-) -> Result<String, Error> {
+) -> Result<Value, Error> {
     let id = id
         .as_str()
         .ok_or_else(|| invalid("KmsKeyId must be a string"))?;
@@ -246,7 +258,8 @@ pub(super) async fn resolve_key(
             "An enabled symmetric encryption key is required",
         ));
     }
-    Ok(required(key, "Arn")?.to_owned())
+    required(key, "Arn")?;
+    Ok(key.clone())
 }
 
 pub(super) async fn encrypted_value(
@@ -256,9 +269,7 @@ pub(super) async fn encrypted_value(
     value: &Value,
     services: &Discovery,
 ) -> Result<Value, Error> {
-    let Some(key) = secret["KmsKeyId"].as_str() else {
-        return Ok(value.clone());
-    };
+    let key = secret["KmsKeyId"].as_str().unwrap_or("alias/aws/secretsmanager");
     let arn=required(secret,"ARN")?;
     let generated=key_operation(ctx,"GenerateDataKey",&json!({"KeyId":key,"EncryptionContext":encryption::context(arn,id)}),services).await
         .map_err(|e|encryption::error(e,true))?;
@@ -268,11 +279,8 @@ pub(super) async fn encrypted_value(
 async fn rekey_value(ctx:&Context,secret:&Value,id:&str,version:&Value,services:&Discovery)->Result<Option<Value>,Error> {
     let arn=required(secret,"ARN")?;
     let key=required(secret,"KmsKeyId")?;
-    let mut payload=if version.get("KmsCiphertext").is_none() {
-        let value=read_value(ctx,arn,id,version,services).await?;
-        encrypted_value(ctx,secret,id,&value,services).await?
-    } else {
-        let mut decrypted=None;
+    let mut decrypted=None;
+    if version.get("KmsCiphertext").is_some() {
         let mut first_error=None;
         for candidate in encryption::candidates(version) {
             match key_operation(ctx,"Decrypt",&encryption::decrypt_input(candidate,arn,id)?,services).await {
@@ -280,19 +288,26 @@ async fn rekey_value(ctx:&Context,secret:&Value,id:&str,version:&Value,services:
                 Err(error)=>{first_error.get_or_insert(error);}
             }
         }
-        let Some((candidate,result))=decrypted else {
+        if decrypted.is_none() {
             let failure=first_error.expect("ciphertext candidate");
-            if failure.code=="AccessDeniedException" {return Ok(None);}
-            return Err(encryption::error(failure,false));
-        };
-        if candidate.get("KmsDataKey").is_some() {
-            let wrapped=key_operation(ctx,"Encrypt",&json!({"KeyId":key,"Plaintext":result["Plaintext"],"EncryptionContext":encryption::context(arn,id)}),services).await.map_err(|e|encryption::error(e,true))?;
-            encryption::rewrapped(version,candidate,&wrapped)
-        } else {
-            let value=encryption::open(version,candidate,&result,arn,id)?;
-            encrypted_value(ctx,secret,id,&value,services).await?
+            return if failure.code=="AccessDeniedException" {Ok(None)} else {Err(encryption::error(failure,false))};
         }
+    }
+    let value=match &decrypted {
+        Some((candidate,result)) if candidate.get("KmsDataKey").is_none()=>Some(encryption::open(version,candidate,result,arn,id)?),
+        Some(_)=>None,
+        None=>Some(read_value(ctx,arn,id,version,services).await?),
     };
+    let plaintext=if value.is_some() {encryption::new_data_key()} else {required(&decrypted.as_ref().expect("data key").1,"Plaintext")?.to_owned()};
+    let mut wrapped=match key_operation(ctx,"Encrypt",&json!({"KeyId":key,"Plaintext":plaintext,"EncryptionContext":encryption::context(arn,id)}),services).await {
+        Ok(wrapped)=>wrapped,
+        Err(error) if error.code=="AccessDeniedException"=>return Ok(None),
+        Err(error)=>return Err(encryption::error(error,true)),
+    };
+    let mut payload=if let Some(value)=value {
+        wrapped["Plaintext"]=json!(plaintext);
+        encryption::seal(arn,id,&value,&wrapped)?
+    } else {encryption::rewrapped(version,decrypted.as_ref().expect("data key").0,&wrapped)};
     encryption::retain_previous(version,&mut payload);
     Ok(Some(payload))
 }
@@ -385,10 +400,10 @@ async fn write(
         };
         authorization::check_secret(&*store.lock()?,ctx,action,input,&prepared)?;
         let arn = required(&prepared, "ARN")?.to_owned();
-        if (fresh || update)
-            && let Some(key) = input.get("KmsKeyId")
-        {
-            prepared["KmsKeyId"] = json!(resolve_key(ctx, key, services).await?);
+        if fresh || (update && input.get("KmsKeyId").is_some()) {
+            let key = resolve_key(ctx, &json!(key_input(input)?), services).await?;
+            encryption::set_key(&mut prepared, &key);
+            prepared["KmsRemote"] = json!(true);
             if fresh || prepared["KmsKeyId"]!=before.as_ref().expect("update target")["KmsKeyId"] {
                 validate_key(ctx,&prepared,services).await?;
             }        }
@@ -477,9 +492,13 @@ async fn write(
                 encryption::replace(version,&payload);
             }
             save_versions(&tx, &arn, &current)?;
-            secret["KmsKeyId"] = prepared["KmsKeyId"].clone();
         }
         if update {
+            if input.get("KmsKeyId").is_some() {
+                secret["KmsKeyId"] = prepared["KmsKeyId"].clone();
+                secret["KmsKeyManager"] = prepared["KmsKeyManager"].clone();
+                secret["KmsRemote"] = prepared["KmsRemote"].clone();
+            }
             if let Some(description) = input.get("Description") {
                 secret["Description"] = description.clone();
             }
