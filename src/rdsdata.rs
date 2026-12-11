@@ -1,5 +1,6 @@
-//! RDS Data API backed by native PostgreSQL connections and independently owned catalogs.
+//! RDS Data API backed by native PostgreSQL and MySQL connections and independently owned catalogs.
 mod connection;
+mod mysql;
 mod parameters;
 mod records;
 use crate::{Context, Error, Store, discovery::Discovery};
@@ -218,7 +219,7 @@ impl Transaction {
         !self.active
             || self.touched.elapsed() >= Duration::from_secs(180)
             || self.started.elapsed() >= Duration::from_secs(8 * 3600)
-            || self.connection.client.is_closed()
+            || self.connection.is_closed()
     }
 }
 /// Owns open database transactions. Dropping the service closes uncommitted sessions.
@@ -305,7 +306,13 @@ impl DataApi {
             .is_some_and(|id| !id.is_empty())
         {
             let mut session = self.lease(ctx, input)?;
-            credentials(store, ctx, services, secret, self.discover_owners).await?;
+            target(store, ctx, services, arn, self.discover_owners,
+                #[cfg(feature = "rds")] databases,
+            ).await?;
+            let login = credentials(store, ctx, services, secret, self.discover_owners).await?;
+            if let Connection::Mysql(connection) = &mut session.connection {
+                connection.refresh_credentials(&login);
+            }
             if session.expired() {
                 return Err(missing());
             }
@@ -324,14 +331,14 @@ impl DataApi {
                         // PostgreSQL treats COMMIT in an aborted transaction as ROLLBACK.
                         // Detect that state instead of reporting that its writes committed.
                         if action == "CommitTransaction" {
-                            session.connection.client.simple_query("SELECT 1").await.map_err(database_error)?;
+                            session.connection.command("SELECT 1").await?;
                         }
-                        session.connection.client.batch_execute(sql).await.map_err(database_error)
+                        session.connection.command(sql).await
                     }).await.unwrap_or_else(|_| Err(Error::new("StatementTimeoutException", "Transaction completion exceeded 45 seconds")));
                     session.active=false;
                     if let Ok(mut sessions)=api.transactions.lock(){sessions.remove(&key);}
                     result.map(|_|json!({"transactionStatus":if action=="CommitTransaction"{"Transaction Committed"}else{"Rollback Complete"}}))
-                }else{run(&session.connection,&action,&input).await};
+                }else{run(&mut session.connection,&action,&input).await};
                 session.touched=Instant::now();result
             }).await.map_err(|_|Error::internal("Database operation task failed"))?;
         }
@@ -357,7 +364,7 @@ impl DataApi {
         if database.is_empty() {
             return Err(invalid("database is required"));
         }
-        let connection = Connection::open(selected.clone(), &credentials, &database).await?;
+        let mut connection = Connection::open(selected.clone(), &credentials, &database).await?;
         // A resource replaced during connection/secret acquisition is never queried.
         let current = target(
             store,
@@ -376,11 +383,7 @@ impl DataApi {
             ));
         }
         if action == "BeginTransaction" {
-            connection
-                .client
-                .batch_execute("BEGIN")
-                .await
-                .map_err(database_error)?;
+            connection.command("BEGIN").await?;
             let id = self.insert(
                 ctx,
                 Transaction {
@@ -396,7 +399,7 @@ impl DataApi {
         }
         let action = action.to_owned();
         let input = input.clone();
-        tokio::spawn(async move { run(&connection, &action, &input).await })
+        tokio::spawn(async move { run(&mut connection, &action, &input).await })
             .await
             .map_err(|_| Error::internal("Database operation task failed"))?
     }
@@ -508,7 +511,7 @@ fn validate(action: &str, input: &Value) -> Result<(), Error> {
     }
     Ok(())
 }
-async fn run(connection: &Connection, action: &str, input: &Value) -> Result<Value, Error> {
+async fn run(connection: &mut Connection, action: &str, input: &Value) -> Result<Value, Error> {
     let result = tokio::time::timeout(
         Duration::from_secs(45),
         statement(connection, action, input),
@@ -516,6 +519,11 @@ async fn run(connection: &Connection, action: &str, input: &Value) -> Result<Val
     .await;
     match result {
         Ok(result) => {
+            let result = result.and_then(|value| {
+                if serde_json::to_vec(&value)?.len() > 1024 * 1024 {
+                    Err(Error::new("UnsupportedResultException", "Database response exceeded size limit"))
+                } else { Ok(value) }
+            });
             if result
                 .as_ref()
                 .is_err_and(|e| e.code == "UnsupportedResultException")
@@ -533,7 +541,11 @@ async fn run(connection: &Connection, action: &str, input: &Value) -> Result<Val
         }
     }
 }
-async fn statement(connection: &Connection, action: &str, input: &Value) -> Result<Value, Error> {
+async fn statement(connection: &mut Connection, action: &str, input: &Value) -> Result<Value, Error> {
+    let connection = match connection {
+        Connection::Mysql(connection) => return connection.statement(action, input).await,
+        Connection::Postgres(connection) => connection,
+    };
     let client = &connection.client;
     let sql = required(input, "sql")?;
     client

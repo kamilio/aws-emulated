@@ -117,9 +117,6 @@ fn create(
             "Native clusters require aurora-postgresql or aurora-mysql",
         ));
     }
-    if engine == "aurora-mysql" && boolean(input,"EnableHttpEndpoint",false)? {
-        return Err(Error::unsupported("Aurora MySQL Data API"));
-    }
     if text(input, "EngineVersion")
         .is_some_and(|v| if engine == "aurora-mysql" { !mysql::compatible_version(v,version,true) } else { v != version && Some(v) != version.split('.').next() })
     {
@@ -912,7 +909,6 @@ pub(super) async fn dispatch(
             e
         })?;
         if http {
-            if mysql::engine(&doc) && action == "EnableHttpEndpoint" { return Err(Error::unsupported("Aurora MySQL Data API")); }
             if doc["Status"] != "available" {
                 return Err(Error::new(
                     "InvalidResourceStateFault",
@@ -998,7 +994,6 @@ pub(super) async fn dispatch(
                         doc[key] = json!(boolean(input, key, false)?)
                     }
                     "EnableHttpEndpoint" => {
-                        if mysql::engine(&doc) && boolean(input,key,false)? { return Err(Error::unsupported("Aurora MySQL Data API")); }
                         doc["HttpEndpointEnabled"] = json!(boolean(input, key, false)?)
                     }
                     "PreferredBackupWindow" | "PreferredMaintenanceWindow" => {

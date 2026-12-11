@@ -178,8 +178,9 @@ def test_cluster_data_api_transactions_and_default_logs(services, postgres):
     until(lambda: any('native-cluster-data-api' in event['message'] for event in events(logs, group)))
     source.kill(); source.wait(timeout=10); services('rds-data')
     assert data.execute_statement(**request, sql='SELECT value FROM saved')['records'] == [[{'longValue': 42}]]
-    # Match Floci: the control flag is stored, but does not gate local SQL execution.
     api.disable_http_endpoint(ResourceArn=cluster['DBClusterArn'])
+    error('HttpEndpointNotEnabledException', data.execute_statement, **request, sql='SELECT value FROM saved')
+    api.enable_http_endpoint(ResourceArn=cluster['DBClusterArn'])
     assert data.execute_statement(**request, sql='SELECT value FROM saved')['records'] == [[{'longValue': 42}]]
     api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
     until(lambda: any('database system is shut down' in event['message'] for event in events(logs, group)))

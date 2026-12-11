@@ -275,8 +275,10 @@ def test_mysql_catalog_default_database_custom_port_and_dependencies(emulator, m
     assert sql(mysql,state,db['Endpoint'],'SELECT DATABASE()',database=None) == 'NULL'
     assert sql(mysql,state,db['Endpoint'],"SHOW DATABASES LIKE 'postgres'",database=None) == ''
     api.delete_db_instance(DBInstanceIdentifier='application',SkipFinalSnapshot=True)
-    error('NotImplemented',api.create_db_cluster,DBClusterIdentifier='unsupported',Engine='aurora-mysql',
-        MasterUsername='developer',MasterUserPassword=PASSWORD,EnableHttpEndpoint=True)
+    cluster = api.create_db_cluster(DBClusterIdentifier='data-api',Engine='aurora-mysql',
+        MasterUsername='developer',MasterUserPassword=PASSWORD,EnableHttpEndpoint=True,BackupRetentionPeriod=0)['DBCluster']
+    assert cluster['HttpEndpointEnabled'] is True
+    api.delete_db_cluster(DBClusterIdentifier='data-api',SkipFinalSnapshot=True)
 
 
 def test_mysql_snapshot_corruption_and_missing_data_fail_closed(emulator, mysql):

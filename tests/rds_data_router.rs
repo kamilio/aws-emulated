@@ -23,7 +23,7 @@ async fn owner(root: &Path, service: &str, binary: &str) -> (Owner, Value) {
         .arg(&endpoint)
         .env(
             "AWS_MOCK_POSTGRES_BIN",
-            std::env::current_dir().unwrap().join(".tools/postgres/bin"),
+            std::env::var_os("AWS_MOCK_POSTGRES_BIN").unwrap_or_else(|| std::env::current_dir().unwrap().join(".tools/postgres/bin").into_os_string()),
         )
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -107,6 +107,7 @@ async fn embedded_router_uses_native_sql_and_independent_catalogs() {
             (if cluster { "DatabaseName" } else { "DBName" }, "app"),
             ("BackupRetentionPeriod", "0"),
         ];
+        if cluster { fields.push(("EnableHttpEndpoint", "true")); }
         if !cluster {
             fields.extend([
                 ("DBInstanceClass", "db.t3.micro"),

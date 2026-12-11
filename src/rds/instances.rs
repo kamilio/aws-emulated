@@ -118,13 +118,16 @@ impl Databases {
         let member = !cluster && document.get("DBClusterIdentifier").is_some();
         let parent = if member { Some(members::parent(&*store.lock()?, ctx, &document)?) } else { None };
         let arn_field = if cluster {"DBClusterArn"} else {"DBInstanceArn"};
-        if document[arn_field] != requested || document["Engine"] != if cluster || member {"aurora-postgresql"} else {"postgres"} {
+        if document[arn_field] != requested || !matches!(document["Engine"].as_str(), Some("postgres" | "aurora-postgresql" | "aurora-mysql")) {
             return Err(Error::new("BadRequestException", "Unsupported Data API database"));
         }
         if document[if cluster {"Status"} else {"DBInstanceStatus"}] != "available" {
             return Err(Error::new("DatabaseUnavailableException", "The database is not available"));
         }
-        if self.pglite.is_some() {
+        if (cluster || member) && parent.as_ref().unwrap_or(&document)["HttpEndpointEnabled"] != true {
+            return Err(Error::new("HttpEndpointNotEnabledException", "The HTTP endpoint is not enabled for this cluster"));
+        }
+        if self.pglite.is_some() && !mysql::engine(&document) {
             return Err(Error::new("BadRequestException", "The Data API requires native PostgreSQL"));
         }
         let address = if self.bind.is_unspecified() {
@@ -134,7 +137,7 @@ impl Databases {
         let port = if let Some(parent) = &parent {
             u64::from(members::target_port(parent, &document)?)
         } else { native_port(&document)? };
-        Ok(json!({"ResourceArn":requested,"ResourceId":parent.as_ref().map(|p|&p["DbClusterResourceId"]).unwrap_or(&document[if cluster {"DbClusterResourceId"} else {"DbiResourceId"}]),"Database":document[if cluster {"DatabaseName"} else {"DBName"}],
+        Ok(json!({"Engine":document["Engine"],"ResourceArn":requested,"ResourceId":parent.as_ref().map(|p|&p["DbClusterResourceId"]).unwrap_or(&document[if cluster {"DbClusterResourceId"} else {"DbiResourceId"}]),"Database":document[if cluster {"DatabaseName"} else {"DBName"}],
             "Address":address,"Port":port,"ServerName":self.host,"CertificateAuthority":ca}))
     }
     fn directory(&self, document: &Value) -> Result<PathBuf, Error> {

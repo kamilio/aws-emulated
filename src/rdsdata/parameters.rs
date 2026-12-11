@@ -87,6 +87,25 @@ fn value(parameter: &Value) -> Result<Parameter, Error> {
     Ok(Parameter { kind, value })
 }
 pub(super) fn bind(sql: &str, input: &Value) -> Result<(String, Vec<Parameter>, bool), Error> {
+    let (sql, parameters, modifying) = scan(sql, input, None)?;
+    Ok((
+        sql,
+        parameters
+            .into_iter()
+            .map(value)
+            .collect::<Result<_, _>>()?,
+        modifying,
+    ))
+}
+pub(super) fn scan<'a>(
+    sql: &str,
+    input: &'a Value,
+    mysql_mode: Option<&str>,
+) -> Result<(String, Vec<&'a Value>, bool), Error> {
+    let mysql = mysql_mode.is_some();
+    let no_backslash =
+        mysql_mode.is_some_and(|m| m.split(',').any(|m| m == "NO_BACKSLASH_ESCAPES"));
+    let ansi_quotes = mysql_mode.is_some_and(|m| m.split(',').any(|m| m == "ANSI_QUOTES"));
     let mut supplied = BTreeMap::new();
     if !input.is_null() {
         for parameter in input
@@ -110,18 +129,24 @@ pub(super) fn bind(sql: &str, input: &Value) -> Result<(String, Vec<Parameter>, 
             i += 1;
             continue;
         }
-        if bytes[i..].starts_with(b"--") {
-            i += 2;
+        if (bytes[i..].starts_with(b"--")
+            && (!mysql || bytes.get(i + 2).is_none_or(u8::is_ascii_whitespace)))
+            || (mysql && bytes[i] == b'#')
+        {
+            i += 1;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
         if bytes[i..].starts_with(b"/*") {
+            if mysql && bytes.get(i + 2) == Some(&b'!') {
+                return Err(invalid("Executable MySQL comments are not supported"));
+            }
             i += 2;
             let mut depth = 1;
             while i < bytes.len() && depth > 0 {
-                if bytes[i..].starts_with(b"/*") {
+                if !mysql && bytes[i..].starts_with(b"/*") {
                     depth += 1;
                     i += 2;
                 } else if bytes[i..].starts_with(b"*/") {
@@ -164,12 +189,16 @@ pub(super) fn bind(sql: &str, input: &Value) -> Result<(String, Vec<Parameter>, 
                 ));
             }
         }
-        if matches!(bytes[i], b'\'' | b'"') {
+        if matches!(bytes[i], b'\'' | b'"') || (mysql && bytes[i] == b'`') {
             let quote = bytes[i];
-            let escape = quote == b'\''
-                && i > 0
-                && matches!(bytes[i - 1], b'e' | b'E')
-                && (i < 2 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+            let escape =
+                (mysql && !no_backslash && quote != b'`' && !(ansi_quotes && quote == b'"'))
+                    || (!mysql
+                        && quote == b'\''
+                        && i > 0
+                        && matches!(bytes[i - 1], b'e' | b'E')
+                        && (i < 2
+                            || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_')));
             i += 1;
             while i < bytes.len() {
                 if escape && bytes[i] == b'\\' {
@@ -187,7 +216,7 @@ pub(super) fn bind(sql: &str, input: &Value) -> Result<(String, Vec<Parameter>, 
             }
             continue;
         }
-        if bytes[i] == b'$' {
+        if !mysql && bytes[i] == b'$' {
             let start = i;
             let mut end = i + 1;
             while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
@@ -223,9 +252,13 @@ pub(super) fn bind(sql: &str, input: &Value) -> Result<(String, Vec<Parameter>, 
             let parameter = supplied
                 .get(name)
                 .ok_or_else(|| invalid(format!("Missing SQL parameter :{name}")))?;
-            parameters.push(value(parameter)?);
+            parameters.push(*parameter);
             output.push_str(&sql[copied..start]);
-            output.push_str(&format!("${}", parameters.len()));
+            if mysql {
+                output.push_str(&super::mysql::placeholder(parameter)?);
+            } else {
+                output.push_str(&format!("${}", parameters.len()));
+            }
             copied = i;
             continue;
         }

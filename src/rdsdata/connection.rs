@@ -12,12 +12,12 @@ use tokio_rustls::{
     },
 };
 
-pub(super) struct Connection {
+pub(super) struct Postgres {
     pub client: Client,
     target: Value,
     driver: tokio::task::JoinHandle<()>,
 }
-impl Drop for Connection {
+impl Drop for Postgres {
     fn drop(&mut self) {
         self.driver.abort();
     }
@@ -61,7 +61,7 @@ async fn transport(target: &Value) -> Result<tokio_rustls::client::TlsStream<Tcp
         .await
         .map_err(unavailable)
 }
-impl Connection {
+impl Postgres {
     pub async fn open(target: Value, credentials: &Value, database: &str) -> Result<Self, Error> {
         tokio::time::timeout(Duration::from_secs(5),async {
             let stream=transport(&target).await?;
@@ -99,4 +99,47 @@ pub(super) fn database_error(error: tokio_postgres::Error) -> Error {
         );
     }
     unavailable("The native database connection failed")
+}
+
+pub(super) enum Connection {
+    Postgres(Postgres),
+    Mysql(super::mysql::Connection),
+}
+impl Connection {
+    pub async fn open(target: Value, credentials: &Value, database: &str) -> Result<Self, Error> {
+        if target["Engine"] == "aurora-mysql" {
+            super::mysql::Connection::open(target, credentials, database)
+                .await
+                .map(Self::Mysql)
+        } else {
+            Postgres::open(target, credentials, database)
+                .await
+                .map(Self::Postgres)
+        }
+    }
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Self::Postgres(connection) => connection.client.is_closed(),
+            Self::Mysql(connection) => connection
+                .client
+                .as_ref()
+                .is_none_or(mysql_async::Conn::is_disconnected),
+        }
+    }
+    pub async fn command(&mut self, sql: &str) -> Result<(), Error> {
+        match self {
+            Self::Postgres(connection) => connection
+                .client
+                .batch_execute(sql)
+                .await
+                .map_err(database_error),
+            Self::Mysql(connection) => connection.command(sql).await,
+        }
+    }
+    pub async fn cancel(&mut self) {
+        match self {
+            Self::Postgres(connection) => connection.cancel().await,
+            Self::Mysql(connection) => connection.cancel().await,
+        }
+    }
 }
