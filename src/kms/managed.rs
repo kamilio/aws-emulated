@@ -1,4 +1,4 @@
-use super::{Context, Error, arn, json, now, params, random};
+use super::{Context, Error, Value, arn, json, now, params, random};
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 
@@ -105,17 +105,20 @@ const KEYS: &[(&str, &str)] = &[
     ),
 ];
 
-pub(super) fn ensure_catalog(db: &Connection, ctx: &Context) -> Result<(), Error> {
+pub(super) fn unbound_aliases(
+    db: &Connection,
+    ctx: &Context,
+    after: &str,
+) -> Result<Vec<(String, Value)>, Error> {
     let mut statement = db.prepare("SELECT name FROM kms_aliases WHERE account=?1 AND region=?2 AND name>='alias/aws/' AND name<'alias/aws0'")?;
     let existing = statement
         .query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))?
         .collect::<Result<BTreeSet<_>, _>>()?;
-    for (alias, _) in KEYS {
-        if !existing.contains(*alias) {
-            create(db, ctx, alias)?;
-        }
-    }
-    Ok(())
+    // AWS exposes predefined aliases before they acquire key material. Listing
+    // them must not create keys or change already materialized managed aliases.
+    Ok(KEYS.iter().filter(|(alias, _)| *alias > after && !existing.contains(*alias))
+        .map(|(alias, _)| (alias.to_string(), json!({"AliasName":alias,"AliasArn":arn(ctx,"alias",alias.trim_start_matches("alias/"))})))
+        .collect())
 }
 
 pub(super) fn create(db: &Connection, ctx: &Context, alias: &str) -> Result<Option<String>, Error> {

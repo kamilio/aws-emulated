@@ -9,7 +9,11 @@ pub(super) fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    let limit = number(input, "Limit", 100, 1, 1000)?;
+    let limit = if action == "ListAliases" {
+        number(input, "Limit", 50, 1, 100)?
+    } else {
+        number(input, "Limit", 100, 1, 1000)?
+    };
     let key = if action == "ListAliases" {
         input
             .get("KeyId")
@@ -18,6 +22,9 @@ pub(super) fn handle(
                     .as_str()
                     .filter(|id| !id.is_empty() && id.len() <= 2048)
                     .ok_or_else(|| validation("KeyId must contain 1 to 2048 characters"))?;
+                if id.starts_with("alias/") || id.contains(":alias/") {
+                    return Err(validation("KeyId must be a key ID or key ARN"));
+                }
                 Ok::<_, Error>(load(db, ctx, id)?.id)
             })
             .transpose()?
@@ -26,10 +33,7 @@ pub(super) fn handle(
     };
     let scope = json!([action, ctx.account, ctx.region, key]);
     let after = marker(input, &scope)?;
-    if key.is_none() {
-        super::managed::ensure_catalog(db, ctx)?;
-    }
-    let rows = if action == "ListKeys" {
+    let mut rows = if action == "ListKeys" {
         let mut statement = db.prepare("SELECT id,json_extract(metadata,'$.Arn'),json_extract(metadata,'$.KeyId') FROM kms_keys WHERE account=?1 AND region=?2 AND id>?3 ORDER BY id LIMIT ?4")?;
         statement
             .query_map(params![ctx.account, ctx.region, after, limit + 1], |r| {
@@ -54,6 +58,10 @@ pub(super) fn handle(
             Ok((name,alias))
         })?.collect::<Result<Vec<_>,_>>()?
     };
+    if action == "ListAliases" && key.is_none() {
+        rows.extend(super::managed::unbound_aliases(db, ctx, &after)?);
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+    }
     Ok(page(
         if action == "ListKeys" {
             "Keys"

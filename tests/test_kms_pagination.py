@@ -64,7 +64,7 @@ def test_listing_large_pages_and_alias_updates_keep_correct_resource_metadata(em
     pages=list(api.get_paginator('list_aliases').paginate(KeyId=keys[0]['Arn'],PaginationConfig={'PageSize':17}))
     aliases=[row for page in pages for row in page['Aliases']]
     assert len(aliases)==110 and len({row['AliasName'] for row in aliases})==110
-    assert len(api.list_aliases(Limit=1000)['Aliases'])==110+len(managed)
+    assert sum(len(page['Aliases']) for page in api.get_paginator('list_aliases').paginate())==110+len(managed)
     assert all(row['AliasArn'].endswith(':'+row['AliasName']) and row['TargetKeyId']==keys[0]['KeyId'] for row in aliases)
     first=api.list_aliases(KeyId=keys[0]['KeyId'],Limit=2)
     api.update_alias(AliasName='alias/catalog-000',TargetKeyId=keys[1]['KeyId'])
@@ -72,7 +72,7 @@ def test_listing_large_pages_and_alias_updates_keep_correct_resource_metadata(em
     assert after['Aliases'][0]['AliasName']=='alias/catalog-002'
     updated=api.list_aliases(KeyId=keys[1]['KeyId'])['Aliases']
     assert len(updated)==1 and updated[0]['LastUpdatedDate']>=updated[0]['CreationDate']
-    for operation,limit in [(api.list_keys,0),(api.list_keys,1001),(api.list_aliases,0),(api.list_aliases,1001)]:
+    for operation,limit in [(api.list_keys,0),(api.list_keys,1001),(api.list_aliases,0),(api.list_aliases,101)]:
         with pytest.raises(ClientError,match='ValidationException'):operation(Limit=limit)
 
 
