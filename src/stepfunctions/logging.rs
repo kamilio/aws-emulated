@@ -154,6 +154,8 @@ pub(super) fn record(
                 "output",
                 "outputDetails",
                 "parameters",
+                "assignedVariables",
+                "assignedVariablesDetails",
             ] {
                 fields.remove(name);
             }
@@ -169,37 +171,34 @@ pub(super) fn record(
 }
 
 fn truncate(message: &mut Value) {
-    let payload_bytes: usize = ["input", "output", "parameters"]
-        .iter()
-        .filter_map(|k| message["details"][k].as_str())
-        .map(|v| json!(v).to_string().len() - 2)
-        .sum();
+    let mut fields = vec![("input", None), ("output", None), ("parameters", None)];
+    if let Some(values) = message["details"]["assignedVariables"].as_object() {
+        fields.extend(values.keys().map(|key| ("assignedVariables", Some(key.clone()))));
+    }
+    let payload_bytes: usize = fields.iter().filter_map(|(field, key)| {
+        let value = &message["details"][field];
+        key.as_ref().map_or(value, |key| &value[key]).as_str()
+    }).map(|v| json!(v).to_string().len() - 2).sum();
     let overhead = message.to_string().len() - payload_bytes;
-    let mut remaining = (256_usize * 1024)
-        .saturating_sub(overhead + 1024)
-        .min(248 * 1024);
-    for field in ["input", "output", "parameters"] {
-        let Some(value) = message["details"][field].as_str() else {
-            continue;
-        };
+    let mut remaining = (256_usize * 1024).saturating_sub(overhead + 1024).min(248 * 1024);
+    for (field, key) in fields {
+        let Some(value) = message.get_mut("details").and_then(|details| details.get_mut(field)) else { continue; };
+        let value = if let Some(key) = &key { &mut value[key] } else { value };
+        let Some(text) = value.as_str() else { continue; };
         let mut end = 0;
-        for (offset, c) in value.char_indices() {
+        for (offset, c) in text.char_indices() {
             let bytes = match c {
                 '"' | '\\' | '\n' | '\r' | '\t' | '\u{0008}' | '\u{000c}' => 2,
                 c if c < '\u{0020}' => 6,
                 c => c.len_utf8(),
             };
-            if bytes > remaining {
-                break;
-            }
+            if bytes > remaining { break; }
             remaining -= bytes;
             end = offset + c.len_utf8();
         }
-        if end < value.len() {
-            message["details"][field] = json!(&value[..end]);
-            if field != "parameters" {
-                message["details"][format!("{field}Details")] = json!({"truncated":true});
-            }
+        if end < text.len() {
+            *value = json!(&text[..end]);
+            if field != "parameters" { message["details"][format!("{field}Details")] = json!({"truncated":true}); }
         }
     }
 }

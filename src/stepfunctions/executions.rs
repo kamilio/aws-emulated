@@ -407,7 +407,7 @@ pub(super) fn handle(
                         .values_mut()
                         .filter_map(Value::as_object_mut)
                     {
-                        for field in ["input", "output"] {
+                        for field in ["input", "output", "assignedVariables"] {
                             details.remove(field);
                         }
                     }
@@ -478,16 +478,21 @@ pub(super) fn advance(
     state: &Value,
     output: Value,
     next: Option<&str>,
+    assigned: &Value,
 ) -> Result<(), Error> {
     size(&output)?;
-    history(
-        db,
-        required(doc, "executionArn")?,
-        &format!("{}StateExited", required(state, "Type")?),
-        json!({"name":runtime["state"],"output":output.to_string(),"outputDetails":{"truncated":false}}),
-    )?;
+    let mut details = json!({"name":runtime["state"],"output":output.to_string(),"outputDetails":{"truncated":false}});
+    if let Some(values) = assigned.as_object() {
+        details["assignedVariables"] = Value::Object(values.iter().map(|(k, v)| (k.clone(), json!(v.to_string()))).collect());
+        details["assignedVariablesDetails"] = json!({"truncated":false});
+    }
+    history(db, required(doc, "executionArn")?, &format!("{}StateExited", required(state, "Type")?), details)?;
     if let Some(next) = next {
+        let variables = runtime.as_object_mut().expect("runtime").remove("variables");
+        let outer = runtime.as_object_mut().expect("runtime").remove("outerVariables");
         *runtime = json!({"state":next,"data":output,"entered":false,"attempts":{},"retryCount":0,"queryLanguage":runtime["queryLanguage"]});
+        if let Some(values) = variables { runtime["variables"] = values; }
+        if let Some(values) = outer { runtime["outerVariables"] = values; }
     } else {
         runtime["outcome"] = json!({"output":output});
     }
@@ -516,6 +521,7 @@ pub(super) fn task_failure(
     error: &Error,
     clock: f64,
     context: &Value,
+    budget: &mut Budget,
 ) -> Result<f64, Error> {
     runtime.as_object_mut().expect("runtime").remove("token");
     if let Some(retries) = state["Retry"].as_array() {
@@ -545,18 +551,27 @@ pub(super) fn task_failure(
         for handler in handlers {
             if catches(&handler["ErrorEquals"], &error.code) {
                 let result = json!({"Error":error.code,"Cause":error.message});
-                let output = if state["QueryLanguage"] == "JSONata" {
-                    if let Some(output) = handler.get("Output") {
-                        match jsonata::evaluate(output, &json!({"input":runtime["data"],"context":context,"errorOutput":result})) {
-                            Ok(output) => output,
-                            Err(error) => {
-                                // A failed catcher must not re-enter the original task's handlers.
-                                runtime["outcome"] = json!({"error":{"code":error.code,"message":error.message}});
-                                return Ok(clock);
-                            }
-                        }
-                    } else { result }
-                } else { data::merge(handler.get("ResultPath"), &runtime["data"], result)? };
+                let variables = variables::visible(runtime);
+                let jsonata = state["QueryLanguage"] == "JSONata";
+                let states = json!({"input":runtime["data"],"context":context,"errorOutput":result});
+                let caught = (|| {
+                    let assigned = variables::evaluate(handler.get("Assign"), jsonata, &result, &states, context, &variables)?;
+                    let output = if jsonata {
+                        if let Some(output) = handler.get("Output") { jsonata::evaluate(output, &states, &variables)? }
+                        else { result }
+                    } else { data::merge(handler.get("ResultPath"), &runtime["data"], result)? };
+                    size(&output)?;
+                    variables::commit(runtime, &assigned, budget)?;
+                    Ok::<_, Error>((output, assigned))
+                })();
+                let (output, assigned) = match caught {
+                    Ok(values) => values,
+                    Err(error) => {
+                        // A failed catcher must not re-enter the original task's handlers.
+                        runtime["outcome"] = json!({"error":{"code":error.code,"message":error.message}});
+                        return Ok(clock);
+                    }
+                };
                 advance(
                     db,
                     doc,
@@ -564,6 +579,7 @@ pub(super) fn task_failure(
                     state,
                     output,
                     Some(required(handler, "Next")?),
+                    &assigned,
                 )?;
                 return Ok(clock);
             }
@@ -640,6 +656,11 @@ fn task(
         }
     })
 }
+pub(super) struct Budget {
+    pub steps: usize,
+    pub variable_bytes: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step(
     db: &Connection,
@@ -649,7 +670,7 @@ pub(super) fn step(
     definition: &Value,
     runtime: &mut Value,
     clock: f64,
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> Result<f64, Error> {
     if runtime.get("queryLanguage").is_none() {
         runtime["queryLanguage"] = definition.get("QueryLanguage").cloned().unwrap_or(json!("JSONPath"));
@@ -663,12 +684,13 @@ pub(super) fn step(
     } else { state };
     let result = run(db, ctx, doc, snapshot, runtime, state, clock, budget);
     match result {
-        Err(error) if error.code == "States.QueryEvaluationError" && matches!(state["Type"].as_str(), Some("Task" | "Map" | "Parallel")) => {
+        Err(error) if matches!(error.code.as_str(), "States.QueryEvaluationError" | "States.DataLimitExceeded") && matches!(state["Type"].as_str(), Some("Task" | "Map" | "Parallel")) => {
             branches::cancel(db, required(doc, "executionArn")?, runtime)?;
+            budget.variable_bytes -= variables::children_bytes(runtime);
             runtime.as_object_mut().expect("runtime").remove("group");
             runtime.as_object_mut().expect("runtime").remove("task");
             let context = context(doc, snapshot, runtime)?;
-            task_failure(db, doc, runtime, state, &error, clock, &context)
+            task_failure(db, doc, runtime, state, &error, clock, &context, budget)
         }
         result => result,
     }
@@ -676,9 +698,9 @@ pub(super) fn step(
 
 #[allow(clippy::too_many_arguments)]
 fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &mut Value,
-    state: &Value, clock: f64, budget: &mut usize) -> Result<f64, Error> {
-    if *budget == 0 { return Ok(clock); }
-    *budget -= 1;
+    state: &Value, clock: f64, budget: &mut Budget) -> Result<f64, Error> {
+    if budget.steps == 0 { return Ok(clock); }
+    budget.steps -= 1;
     let kind = required(state, "Type")?;
     if runtime["entered"] != true {
         history(
@@ -719,43 +741,47 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
         context["Task"] = json!({"Token":runtime["token"]});
     }
     let original = runtime["data"].clone();
+    let variables = variables::visible(runtime);
     let jsonata = state["QueryLanguage"] == "JSONata";
     let bindings = if jsonata { json!({"input":original,"context":context}) } else { Value::Null };
     let mut evaluated;
     let state = if jsonata {
         evaluated = state.clone();
         for key in ["Seconds", "Timestamp", "TimeoutSeconds", "HeartbeatSeconds", "Error", "Cause", "Items", "MaxConcurrency"] {
-            if let Some(value) = state.get(key) { evaluated[key] = jsonata::evaluate(value, &bindings)?; }
+            if let Some(value) = state.get(key) { evaluated[key] = jsonata::evaluate(value, &bindings, &variables)?; }
         }
         &evaluated
     } else { state };
-    let filtered = data::filter(state.get("InputPath"), &original, &context)?;
+    let filtered = data::filter(state.get("InputPath"), &original, &context, &variables)?;
     size(&filtered)?;
     let input = if let Some(task) = runtime["task"].as_str() {
         tasks::input(db, task)?
     } else if jsonata && state.get("Arguments").is_some() {
-        jsonata::evaluate(&state["Arguments"], &bindings)?
+        jsonata::evaluate(&state["Arguments"], &bindings, &variables)?
     } else if kind != "Map"
         && let Some(parameters) = state.get("Parameters")
     {
-        data::template(parameters, &filtered, &context)?
+        data::template(parameters, &filtered, &context, &variables)?
     } else {
         filtered.clone()
     };
     size(&input)?;
     let mut next = state["Next"].as_str();
+    let mut assign = state.get("Assign");
+    let mut output_field = state.get("Output");
+    let mut assignment_result = None;
     let output = match kind {
-        "Pass" => data::merge(
-            state.get("ResultPath"),
-            &original,
-            state.get("Result").cloned().unwrap_or(input),
-        )?,
+        "Pass" => {
+            let result = state.get("Result").cloned().unwrap_or(input);
+            if assign.is_some() { assignment_result = Some(result.clone()); }
+            data::merge(state.get("ResultPath"), &original, result)?
+        },
         "Succeed" => input,
         "Fail" => {
             let mut parts = Vec::new();
             for key in ["Error", "Cause"] {
                 let value = if let Some(path) = state.get(format!("{key}Path")) {
-                    data::select(required(&json!({"path":path}), "path")?, &input, &context)?
+                    data::select(required(&json!({"path":path}), "path")?, &input, &context, &variables)?
                 } else {
                     state.get(key).cloned().unwrap_or(json!(if key == "Error" {
                         "States.Failed"
@@ -779,12 +805,14 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
             next = state["Default"].as_str();
             for choice in state["Choices"].as_array().expect("choices") {
                 let matches = if state["QueryLanguage"] == "JSONata" {
-                    jsonata::matches(&choice["Condition"], &input, &context)?
+                    jsonata::matches(&choice["Condition"], &input, &context, &variables)?
                 } else {
-                    definition::choice(choice, &input, &context)?
+                    definition::choice(choice, &input, &context, &variables)?
                 };
                 if matches {
                     next = choice["Next"].as_str();
+                    assign = choice.get("Assign");
+                    output_field = choice.get("Output");
                     break;
                 }
             }
@@ -801,7 +829,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                 let until = if state.get("Seconds").is_some() || state.get("SecondsPath").is_some()
                 {
                     let seconds = if let Some(path) = state.get("SecondsPath") {
-                        data::select(path.as_str().expect("path"), &input, &context)?
+                        data::select(path.as_str().expect("path"), &input, &context, &variables)?
                     } else {
                         state["Seconds"].clone()
                     };
@@ -811,7 +839,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                         })? as f64
                 } else {
                     let timestamp = if let Some(path) = state.get("TimestampPath") {
-                        data::select(path.as_str().expect("path"), &input, &context)?
+                        data::select(path.as_str().expect("path"), &input, &context, &variables)?
                     } else {
                         state["Timestamp"].clone()
                     };
@@ -836,8 +864,9 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
             else {
                 return Ok(runtime["available"].as_f64().unwrap_or(clock));
             };
+            if assign.is_some() { assignment_result = Some(result.clone()); }
             let result = if let Some(selector) = state.get("ResultSelector") {
-                data::template(selector, &result, &context)?
+                data::template(selector, &result, &context, &variables)?
             } else {
                 result
             };
@@ -879,7 +908,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                 ));
             }
             let timeout = if let Some(path) = state.get("TimeoutSecondsPath") {
-                data::select(path.as_str().expect("path"), &filtered, &context)?
+                data::select(path.as_str().expect("path"), &filtered, &context, &variables)?
                     .as_u64()
                     .filter(|v| *v > 0 && *v <= 99999999)
                     .ok_or_else(|| {
@@ -891,7 +920,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
             };
             let heartbeat = if let Some(path) = state.get("HeartbeatSecondsPath") {
                 Some(
-                    data::select(path.as_str().expect("path"), &filtered, &context)?
+                    data::select(path.as_str().expect("path"), &filtered, &context, &variables)?
                         .as_u64()
                         .filter(|v| *v > 0 && *v <= 99999999)
                         .ok_or_else(|| {
@@ -931,7 +960,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                         json!({"error":error.code,"cause":error.message}),
                         ctx,
                     )?;
-                    return task_failure(db, doc, runtime, state, &error, clock, &context);
+                    return task_failure(db, doc, runtime, state, &error, clock, &context, budget);
                 }
                 let mut scheduled =
                     json!({"parameters":input.to_string(),"timeoutInSeconds":timeout});
@@ -1078,8 +1107,9 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                         json!({"output":result.to_string(),"outputDetails":{"truncated":false}}),
                         ctx,
                     )?;
+                    if assign.is_some() { assignment_result = Some(result.clone()); }
                     let result = if let Some(selector) = state.get("ResultSelector") {
-                        data::template(selector, &result, &context)?
+                        data::template(selector, &result, &context, &variables)?
                     } else {
                         result
                     };
@@ -1105,20 +1135,22 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                         json!({"error":error.code,"cause":error.message}),
                         ctx,
                     )?;
-                    return task_failure(db, doc, runtime, state, &error, clock, &context);
+                    return task_failure(db, doc, runtime, state, &error, clock, &context, budget);
                 }
             }
         }
         _ => return Err(Error::unsupported(kind)),
     };
+    let mut bindings = bindings;
+    if jsonata && matches!(kind, "Task" | "Map" | "Parallel") { bindings["result"] = output.clone(); }
+    let assigned = variables::evaluate(assign, jsonata, assignment_result.as_ref().unwrap_or(&output), &bindings, &context, &variables)?;
     let output = if jsonata {
-        if let Some(value) = state.get("Output") {
-            let mut bindings = bindings;
-            if matches!(kind, "Task" | "Map" | "Parallel") { bindings["result"] = output; }
-            jsonata::evaluate(value, &bindings)?
-        } else { output }
-    } else { data::filter(state.get("OutputPath"), &output, &context)? };
-    advance(db, doc, runtime, state, output, next)?;
+        if let Some(value) = output_field { jsonata::evaluate(value, &bindings, &variables)? }
+        else { output }
+    } else { data::filter(state.get("OutputPath"), &output, &context, &variables)? };
+    size(&output)?;
+    variables::commit(runtime, &assigned, budget)?;
+    advance(db, doc, runtime, state, output, next, &assigned)?;
     Ok(clock)
 }
 /// Advance due workflows; task effects and their checkpoints share a transaction.
@@ -1171,6 +1203,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
                 .as_f64()
                 .unwrap_or(31536000.0)
                 .min(if express { 300.0 } else { 31536000.0 });
+        let mut budget = Budget { steps: 200, variable_bytes: variables::bytes(&runtime) };
         let outcome = if clock >= deadline {
             branches::cancel(&tx, &arn, &runtime)?;
             complete(
@@ -1198,7 +1231,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
                 &definition,
                 &mut runtime,
                 clock,
-                &mut 200,
+                &mut budget,
             )
         };
         let available = match outcome {

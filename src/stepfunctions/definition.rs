@@ -87,10 +87,10 @@ pub(super) fn validate(raw: &str, express: bool) -> Result<Value, Error> {
     }
     let definition: Value =
         serde_json::from_str(raw).map_err(|e| bad(format!("Invalid definition JSON: {e}")))?;
-    graph(&definition, 0, express, definition["QueryLanguage"] == "JSONata")?;
+    graph(&definition, 0, express, definition["QueryLanguage"] == "JSONata", &std::collections::BTreeSet::new())?;
     Ok(definition)
 }
-fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) -> Result<(), Error> {
+fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, outer: &std::collections::BTreeSet<String>) -> Result<(), Error> {
     if depth > 32 {
         return Err(bad("Nested workflows exceed the local depth limit of 32"));
     }
@@ -137,6 +137,29 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) ->
         .as_str()
         .filter(|v| states.contains_key(*v))
         .ok_or_else(|| bad("StartAt must name a state"))?;
+    // Determine the whole scope first: a later outer assignment also forbids shadowing.
+    let mut scope = outer.clone();
+    for state in states.values() {
+        let jsonata = state.get("QueryLanguage").map_or(root_jsonata, |v| v == "JSONata");
+        let result = matches!(state["Type"].as_str(), Some("Task" | "Map" | "Parallel"));
+        let mut fields = vec![(state.get("Assign"), result, false)];
+        for (key, error) in [("Choices", false), ("Catch", true)] {
+            for entry in state[key].as_array().into_iter().flatten() {
+                fields.push((entry.get("Assign"), false, error));
+                if key == "Choices" && jsonata && let Some(output) = entry.get("Output") {
+                    super::jsonata::validate(output, false, false)?;
+                }
+            }
+        }
+        for (assign, result, error) in fields {
+            if let Some(assign) = assign {
+                for name in variables::validate(assign, jsonata, result, error)? {
+                    if outer.contains(&name) { return Err(bad(format!("Variable {name} is assigned in an outer scope"))); }
+                    scope.insert(name);
+                }
+            }
+        }
+    }
     let mut terminal = false;
     let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (n, state) in states {
@@ -201,7 +224,7 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) ->
                 || kind == "Choice" && matches!(key.as_str(), "Choices" | "Default")
                 || kind == "Fail"
                     && matches!(key.as_str(), "Error" | "Cause" | "ErrorPath" | "CausePath");
-            let allowed = allowed || jsonata && (
+            let allowed = allowed || !matches!(kind, "Succeed" | "Fail") && key == "Assign" || jsonata && (
                 kind != "Fail" && key == "Output"
                 || matches!(kind, "Task" | "Parallel") && key == "Arguments"
                 || kind == "Map" && key == "Items"
@@ -294,9 +317,6 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) ->
                             return Err(bad("States.ALL must stand alone in the last handler"));
                         }
                         if key == "Catch" {
-                            if entry.get("Assign").is_some() {
-                                return Err(Error::unsupported("ASL Catch.Assign"));
-                            }
                             if jsonata {
                                 if entry.get("ResultPath").is_some() { return Err(bad("JSONata Catch does not support ResultPath")); }
                                 if let Some(value) = entry.get("Output") { super::jsonata::validate(value, false, true)?; }
@@ -395,7 +415,7 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) ->
                         return Err(bad("HeartbeatSeconds must be less than TimeoutSeconds"));
                     }
                     if let Some(path) = state.get("HeartbeatSecondsPath") {
-                        data::reference(
+                        data::validate_reference(
                             path.as_str().ok_or_else(|| bad("Invalid heartbeat path"))?,
                         )
                         .map_err(|e| bad(e.message))?;
@@ -412,7 +432,7 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) ->
                     return Err(bad("Only one task timeout may be supplied"));
                 }
                 if let Some(path) = state.get("TimeoutSecondsPath") {
-                    data::reference(path.as_str().ok_or_else(|| bad("Invalid timeout path"))?)
+                    data::validate_reference(path.as_str().ok_or_else(|| bad("Invalid timeout path"))?)
                         .map_err(|e| bad(e.message))?;
                 }
             }
@@ -423,7 +443,7 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) ->
                     .filter(|branches| !branches.is_empty())
                     .ok_or_else(|| bad("Parallel requires nonempty Branches"))?;
                 for branch in branches {
-                    graph(branch, depth + 1, express, root_jsonata)?;
+                    graph(branch, depth + 1, express, root_jsonata, &scope)?;
                 }
             }
             "Map" => {
@@ -447,7 +467,7 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) ->
                 }
                 for key in ["ItemsPath", "MaxConcurrencyPath"] {
                     if let Some(path) = state.get(key) {
-                        data::reference(
+                        data::validate_reference(
                             path.as_str().ok_or_else(|| bad(format!("Invalid {key}")))?,
                         )
                         .map_err(|e| bad(e.message))?;
@@ -471,7 +491,7 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) ->
                         return Err(Error::unsupported("Distributed Map processing"));
                     }
                 }
-                graph(&Value::Object(processor), depth + 1, express, root_jsonata)?;
+                graph(&Value::Object(processor), depth + 1, express, root_jsonata, &scope)?;
             }
             "Choice" => {
                 let choices = state
@@ -523,7 +543,7 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) ->
                 }
                 for key in ["SecondsPath", "TimestampPath"] {
                     if let Some(path) = state.get(key) {
-                        data::reference(path.as_str().ok_or_else(|| bad("Invalid Wait path"))?)
+                        data::validate_reference(path.as_str().ok_or_else(|| bad("Invalid Wait path"))?)
                             .map_err(|e| bad(e.message))?;
                     }
                 }
@@ -538,7 +558,7 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) ->
                         return Err(bad(format!("{key} must be a string")));
                     }
                     if let Some(path) = state.get(&path) {
-                        data::reference(path.as_str().ok_or_else(|| bad("Invalid failure path"))?)
+                        data::validate_reference(path.as_str().ok_or_else(|| bad("Invalid failure path"))?)
                             .map_err(|e| bad(e.message))?;
                     }
                 }
@@ -608,7 +628,7 @@ fn validate_choice(choice: &Value, top: bool) -> Result<(), Error> {
         if logical.len() != 1
             || map
                 .keys()
-                .any(|k| k != logical[0] && !(top && k == "Next") && k != "Comment")
+                .any(|k| k != logical[0] && !(top && matches!(k.as_str(), "Next" | "Assign")) && k != "Comment")
         {
             return Err(bad("Invalid logical choice"));
         }
@@ -625,7 +645,7 @@ fn validate_choice(choice: &Value, top: bool) -> Result<(), Error> {
         }
         return Ok(());
     }
-    data::reference(
+    data::validate_reference(
         choice["Variable"]
             .as_str()
             .ok_or_else(|| bad("Choice Variable is required"))?
@@ -636,7 +656,7 @@ fn validate_choice(choice: &Value, top: bool) -> Result<(), Error> {
     .map_err(|e| bad(e.message))?;
     let comparisons = map
         .keys()
-        .filter(|k| !matches!(k.as_str(), "Next" | "Variable" | "Comment"))
+        .filter(|k| !matches!(k.as_str(), "Next" | "Variable" | "Comment") && !(top && k.as_str() == "Assign"))
         .collect::<Vec<_>>();
     if comparisons.len() != 1 {
         return Err(bad("A choice comparison needs exactly one operator"));
@@ -651,7 +671,7 @@ fn validate_choice(choice: &Value, top: bool) -> Result<(), Error> {
         if op.starts_with("Is") || op == "StringMatches" {
             return Err(bad("Invalid path comparator"));
         }
-        data::reference(
+        data::validate_reference(
             expected
                 .as_str()
                 .ok_or_else(|| bad("Invalid comparator path"))?,
@@ -665,11 +685,11 @@ fn validate_choice(choice: &Value, top: bool) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(super) fn choice(choice: &Value, input: &Value, context: &Value) -> Result<bool, Error> {
+pub(super) fn choice(choice: &Value, input: &Value, context: &Value, variables: &Value) -> Result<bool, Error> {
     for key in ["And", "Or"] {
         if let Some(rules) = choice[key].as_array() {
             for rule in rules {
-                let result = self::choice(rule, input, context)?;
+                let result = self::choice(rule, input, context, variables)?;
                 if key == "And" && !result {
                     return Ok(false);
                 }
@@ -681,21 +701,21 @@ pub(super) fn choice(choice: &Value, input: &Value, context: &Value) -> Result<b
         }
     }
     if let Some(rule) = choice.get("Not") {
-        return self::choice(rule, input, context).map(|v| !v);
+        return self::choice(rule, input, context, variables).map(|v| !v);
     }
-    let value = data::select(required(choice, "Variable")?, input, context);
+    let value = data::select(required(choice, "Variable")?, input, context, variables);
     let (operator, expected) = choice
         .as_object()
         .expect("choice")
         .iter()
-        .find(|(k, _)| !matches!(k.as_str(), "Next" | "Variable" | "Comment"))
+        .find(|(k, _)| !matches!(k.as_str(), "Next" | "Variable" | "Comment" | "Assign"))
         .expect("comparison");
     if operator == "IsPresent" {
         return Ok(value.is_ok() == expected.as_bool().expect("boolean"));
     }
     let value = value?;
     let expected = if operator.ends_with("Path") {
-        data::select(expected.as_str().expect("path"), input, context)?
+        data::select(expected.as_str().expect("path"), input, context, variables)?
     } else {
         expected.clone()
     };

@@ -173,13 +173,13 @@ pub(super) fn validate_choice(choice: &Value) -> Result<(), Error> {
     let fields = choice
         .as_object()
         .ok_or_else(|| definition::bad("Choice rule must be an object"))?;
-    if fields
-        .keys()
-        .any(|key| !matches!(key.as_str(), "Condition" | "Next" | "Comment"))
-    {
-        return Err(definition::bad(
-            "JSONata Choice rules accept Condition, Next and Comment",
-        ));
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "Condition" | "Next" | "Comment" | "Assign" | "Output"
+        )
+    }) {
+        return Err(definition::bad("Unsupported JSONata Choice rule field"));
     }
     if !choice["Condition"].is_boolean() {
         references(&compile(&choice["Condition"])?, true, false, false)?;
@@ -230,7 +230,7 @@ fn json(value: &JsonataValue<'_>) -> Result<Value, Error> {
     })
 }
 
-pub(super) fn evaluate(value: &Value, states: &Value) -> Result<Value, Error> {
+pub(super) fn evaluate(value: &Value, states: &Value, variables: &Value) -> Result<Value, Error> {
     match value {
         Value::String(_) if expression(value) => {
             let ast = compile(value)?;
@@ -238,6 +238,11 @@ pub(super) fn evaluate(value: &Value, states: &Value) -> Result<Value, Error> {
             let environment = seuil::clock::RealEnvironment::default();
             let evaluator = Evaluator::new(&arena, &environment, None, 128, Some(100));
             evaluator.bind_natives();
+            if let Some(variables) = variables.as_object() {
+                for (name, value) in variables {
+                    evaluator.bind(name, JsonataValue::from_json(&arena, value));
+                }
+            }
             evaluator.bind("states", JsonataValue::from_json(&arena, states));
             let result = evaluator
                 .evaluate(&ast, JsonataValue::undefined(&arena))
@@ -247,21 +252,30 @@ pub(super) fn evaluate(value: &Value, states: &Value) -> Result<Value, Error> {
         Value::Array(values) => Ok(Value::Array(
             values
                 .iter()
-                .map(|v| evaluate(v, states))
+                .map(|v| evaluate(v, states, variables))
                 .collect::<Result<_, _>>()?,
         )),
         Value::Object(values) => Ok(Value::Object(
             values
                 .iter()
-                .map(|(k, v)| Ok((k.clone(), evaluate(v, states)?)))
+                .map(|(k, v)| Ok((k.clone(), evaluate(v, states, variables)?)))
                 .collect::<Result<_, Error>>()?,
         )),
         _ => Ok(value.clone()),
     }
 }
 
-pub(super) fn matches(condition: &Value, input: &Value, context: &Value) -> Result<bool, Error> {
-    evaluate(condition, &json!({"input":input,"context":context}))?
-        .as_bool()
-        .ok_or_else(|| error("JSONata Choice Condition must evaluate to a boolean"))
+pub(super) fn matches(
+    condition: &Value,
+    input: &Value,
+    context: &Value,
+    variables: &Value,
+) -> Result<bool, Error> {
+    evaluate(
+        condition,
+        &json!({"input":input,"context":context}),
+        variables,
+    )?
+    .as_bool()
+    .ok_or_else(|| error("JSONata Choice Condition must evaluate to a boolean"))
 }

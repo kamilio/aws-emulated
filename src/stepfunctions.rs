@@ -24,6 +24,7 @@ pub use logging::deliver as deliver_logs;
 pub use logging::deliver_discovered as deliver_logs_discovered;
 mod tasks;
 mod versions;
+mod variables;
 pub use events::deliver;
 #[cfg(feature = "discovery")]
 pub use events::deliver_discovered;

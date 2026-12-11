@@ -72,7 +72,24 @@ pub(super) fn reference(path: &str) -> Result<Vec<Part>, Error> {
     }
     Ok(parts)
 }
+fn variable(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix('$')?;
+    if rest.is_empty() || rest.starts_with(['$', '.', '[']) { return None; }
+    let end = rest.find(['.', '[']).unwrap_or(rest.len());
+    Some((&rest[..end], &rest[end..]))
+}
+pub(super) fn validate_reference(path: &str) -> Result<(), Error> {
+    if let Some((name, rest)) = variable(path) {
+        if !variables::name(name) { return Err(runtime("Invalid variable name")); }
+        return reference(&format!("${rest}")).map(|_| ());
+    }
+    reference(path.strip_prefix('$').filter(|v| v.starts_with('$')).unwrap_or(path)).map(|_| ())
+}
 pub(super) fn validate_path(path: &str) -> Result<(), Error> {
+    if let Some((name, rest)) = variable(path) {
+        if !variables::name(name) { return Err(runtime("Invalid variable name")); }
+        return validate_path(&format!("${rest}"));
+    }
     JsonPath::parse(if path.starts_with("$$") {
         &path[1..]
     } else {
@@ -81,7 +98,11 @@ pub(super) fn validate_path(path: &str) -> Result<(), Error> {
     .map(|_| ())
     .map_err(|e| runtime(format!("Invalid JSONPath: {e}")))
 }
-pub(super) fn select(path: &str, input: &Value, context: &Value) -> Result<Value, Error> {
+pub(super) fn select(path: &str, input: &Value, context: &Value, variables: &Value) -> Result<Value, Error> {
+    if let Some((name, rest)) = variable(path) {
+        let value = variables.get(name).ok_or_else(|| runtime(format!("Variable ${name} has no value")))?;
+        return select(&format!("${rest}"), value, context, variables);
+    }
     let (path, input) = if path.starts_with("$$") {
         (&path[1..], context)
     } else {
@@ -105,6 +126,7 @@ pub(super) fn filter(
     value: Option<&Value>,
     input: &Value,
     context: &Value,
+    variables: &Value,
 ) -> Result<Value, Error> {
     match value {
         None => Ok(input.clone()),
@@ -114,6 +136,7 @@ pub(super) fn filter(
                 .ok_or_else(|| runtime("Path must be a string or null"))?,
             input,
             context,
+            variables,
         ),
     }
 }
@@ -270,14 +293,14 @@ fn expression(source: &str, depth: usize) -> Result<Expr, Error> {
         .map(Expr::Literal)
         .map_err(|_| runtime("Invalid intrinsic argument"))
 }
-fn evaluate(expr: Expr, input: &Value, context: &Value) -> Result<Value, Error> {
+fn evaluate(expr: Expr, input: &Value, context: &Value, variables: &Value) -> Result<Value, Error> {
     match expr {
         Expr::Literal(v) => Ok(v),
-        Expr::Path(path) => select(&path, input, context),
+        Expr::Path(path) => select(&path, input, context, variables),
         Expr::Call(name, args) => {
             let args = args
                 .into_iter()
-                .map(|v| evaluate(v, input, context))
+                .map(|v| evaluate(v, input, context, variables))
                 .collect::<Result<Vec<_>, _>>()?;
             let bad = || runtime(format!("Invalid States.{name} arguments"));
             Ok(match name.as_str() {
@@ -384,7 +407,7 @@ pub(super) fn validate_template(value: &Value) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(super) fn template(value: &Value, input: &Value, context: &Value) -> Result<Value, Error> {
+pub(super) fn template(value: &Value, input: &Value, context: &Value, variables: &Value) -> Result<Value, Error> {
     match value {
         Value::Object(map) => {
             let mut result = serde_json::Map::new();
@@ -399,10 +422,11 @@ pub(super) fn template(value: &Value, input: &Value, context: &Value) -> Result<
                             )?,
                             input,
                             context,
+                            variables,
                         )?,
                     );
                 } else {
-                    result.insert(key.clone(), template(value, input, context)?);
+                    result.insert(key.clone(), template(value, input, context, variables)?);
                 }
             }
             Ok(Value::Object(result))
@@ -410,7 +434,7 @@ pub(super) fn template(value: &Value, input: &Value, context: &Value) -> Result<
         Value::Array(values) => Ok(Value::Array(
             values
                 .iter()
-                .map(|v| template(v, input, context))
+                .map(|v| template(v, input, context, variables))
                 .collect::<Result<_, _>>()?,
         )),
         _ => Ok(value.clone()),

@@ -68,8 +68,8 @@ def test_jsonata_outputs_and_state_input(kind, emulator):
     arn = jsonata_machine(api, {
         'Shape': {'Type': 'Pass', 'Output': {'total': '{% $sum($states.input.prices) %}',
             'nested': [None, '{% $states.context.Execution.Input.customer %}'], 'literal': 'prefix {% not evaluated %}'}, 'Next': 'Check'},
-        'Check': {'Type': 'Choice', 'Choices': [{'Condition': '{% $states.input.total = 12 %}', 'Next': 'Done'}],
-            'Default': 'Wrong', 'Output': '{% $states.input.nested %}'},
+        'Check': {'Type': 'Choice', 'Choices': [{'Condition': '{% $states.input.total = 12 %}', 'Output': '{% $states.input.nested %}', 'Next': 'Done'}],
+            'Default': 'Wrong'},
         'Done': {'Type': 'Succeed', 'Output': {'value': '{% $states.input %}'}},
         'Wrong': {'Type': 'Fail', 'Error': 'WrongTotal'},
     }, type=kind)
@@ -197,16 +197,6 @@ def test_jsonata_invalid_definitions_fail_before_execution(emulator, state):
     _, endpoint, _ = emulator()
     with pytest.raises(ClientError, match='InvalidDefinition'):
         jsonata_machine(client(endpoint), {'State': state})
-
-
-def test_jsonata_unsupported_catch_assign_is_not_silently_ignored(emulator):
-    _, endpoint, _ = emulator()
-    with pytest.raises(ClientError, match='NotImplemented'):
-        jsonata_machine(client(endpoint), {
-            'Work': {'Type': 'Task', 'Resource': 'arn:aws:states:::sqs:sendMessage',
-                'Catch': [{'ErrorEquals': ['States.ALL'], 'Assign': {'failure': True}, 'Next': 'Done'}], 'End': True},
-            'Done': {'Type': 'Succeed'},
-        })
 
 
 @pytest.mark.parametrize('expression', ['$', '$$', '$.name', 'name', '$states.result', '$states.errorOutput', '$sum([1, $.name])'])

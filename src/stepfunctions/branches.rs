@@ -78,16 +78,17 @@ pub(super) fn run(
     input: &Value,
     context: &Value,
     clock: f64,
-    budget: &mut usize,
+    budget: &mut executions::Budget,
 ) -> Result<Option<Value>, Error> {
     let execution = required(doc, "executionArn")?;
     let map = state["Type"] == "Map";
     let jsonata = state["QueryLanguage"] == "JSONata";
+    let variables = variables::visible(runtime);
     let kind = required(state, "Type")?;
     if runtime.get("group").is_none() {
         let items = if map {
             (if jsonata { state.get("Items").cloned().unwrap_or_else(|| input.clone()) }
-             else { data::select(state["ItemsPath"].as_str().unwrap_or("$"), input, context)? })
+             else { data::select(state["ItemsPath"].as_str().unwrap_or("$"), input, context, &variables)? })
                 .as_array()
                 .ok_or_else(|| Error::new(if jsonata { "States.QueryEvaluationError" } else { "States.Runtime" }, "Map items must be an array"))?
                 .clone()
@@ -101,7 +102,7 @@ pub(super) fn run(
         };
         let limit = if map {
             let value = if let Some(path) = state["MaxConcurrencyPath"].as_str() {
-                data::select(path, input, context)?
+                data::select(path, input, context, &variables)?
             } else {
                 state.get("MaxConcurrency").cloned().unwrap_or(json!(0))
             };
@@ -140,8 +141,8 @@ pub(super) fn run(
             {
                 let mut item_context = context.clone();
                 item_context["Map"] = json!({"Item":{"Index":cursor,"Value":item}});
-                if jsonata { jsonata::evaluate(selector, &json!({"input":group["input"],"context":item_context}))? }
-                else { data::template(selector, &group["input"], &item_context)? }
+                if jsonata { jsonata::evaluate(selector, &json!({"input":group["input"],"context":item_context}), &variables)? }
+                else { data::template(selector, &group["input"], &item_context, &variables)? }
             } else {
                 item.clone()
             }
@@ -151,6 +152,9 @@ pub(super) fn run(
         executions::size(&child_input)?;
         let definition = processor(state, cursor);
         group["active"].as_array_mut().expect("active").push(json!({"index":cursor,"available":clock,"runtime":{"state":definition["StartAt"],"data":child_input,"entered":false,"attempts":{},"retryCount":0,"queryLanguage":runtime["queryLanguage"]}}));
+        if !variables.is_null() {
+            group["active"].as_array_mut().expect("active").last_mut().expect("new child")["runtime"]["outerVariables"] = variables.clone();
+        }
         if map {
             iteration(db, execution, &runtime["state"], cursor, "Started")?;
         }
@@ -160,7 +164,7 @@ pub(super) fn run(
     let mut failure = None;
     let mut active = std::mem::take(group["active"].as_array_mut().expect("active"));
     for child in &mut active {
-        if *budget == 0 {
+        if budget.steps == 0 {
             break;
         }
         if !ready(db, child, clock)? {
@@ -208,11 +212,16 @@ pub(super) fn run(
             if map {
                 iteration(db, execution, &runtime["state"], index, "Succeeded")?;
             }
+            // A completed branch's variables are already out of scope while siblings run.
+            budget.variable_bytes -= variables::bytes(&child["runtime"]);
+            child["runtime"].as_object_mut().expect("runtime").remove("variables");
+            child["runtime"].as_object_mut().expect("runtime").remove("outerVariables");
         }
     }
     if let Some(error) = failure {
         for child in &active {
             cancel(db, execution, &child["runtime"])?;
+            budget.variable_bytes -= variables::bytes(&child["runtime"]);
             if child["runtime"].get("outcome").is_none() && map {
                 iteration(
                     db,
@@ -225,7 +234,7 @@ pub(super) fn run(
         }
         runtime.as_object_mut().expect("runtime").remove("group");
         executions::history(db, execution, &format!("{kind}StateFailed"), Value::Null)?;
-        let available = executions::task_failure(db, doc, runtime, state, &error, clock, context)?;
+        let available = executions::task_failure(db, doc, runtime, state, &error, clock, context, budget)?;
         runtime["available"] = json!(available);
         return Ok(None);
     }
@@ -237,7 +246,7 @@ pub(super) fn run(
         executions::history(db, execution, &format!("{kind}StateSucceeded"), Value::Null)?;
         return Ok(Some(results));
     }
-    let available = if cursor < count && active.len() < limit || *budget == 0 {
+    let available = if cursor < count && active.len() < limit || budget.steps == 0 {
         clock
     } else {
         active
