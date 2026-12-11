@@ -83,7 +83,7 @@ pub(super) fn validate(kind: &Type) -> Result<(), Error> {
     match kind.kind() {
         Kind::Domain(base) => return validate(base),
         Kind::Array(base) => {
-            array_key(base)?;
+            array_key(base, output::Options::default())?;
             return validate(base);
         }
         Kind::Enum(_) => return Ok(()),
@@ -132,22 +132,22 @@ fn timestamp(value: chrono::NaiveDateTime) -> String {
         value
     }
 }
-fn field(kind: &Type, bytes: &[u8]) -> Result<Value, Error> {
+fn field(kind: &Type, bytes: &[u8], options: output::Options) -> Result<Value, Error> {
     if let Kind::Domain(base) = kind.kind() {
-        return field(base, bytes);
+        return field(base, bytes, options);
     }
     if let Kind::Array(base) = kind.kind() {
-        return array(base, bytes);
+        return array(base, bytes, options);
     }
     if bytes.len() > 65536 {
         return Err(unsupported("Packet for query is too large"));
     }
     Ok(match *kind {
         Type::BOOL => json!({"booleanValue":bytes==[1]}),
-        Type::INT2 => json!({"longValue":i16::from_be_bytes(number(bytes)?)}),
-        Type::INT4 => json!({"longValue":i32::from_be_bytes(number(bytes)?)}),
-        Type::INT8 => json!({"longValue":i64::from_be_bytes(number(bytes)?)}),
-        Type::OID => json!({"longValue":u32::from_be_bytes(number(bytes)?)}),
+        Type::INT2 => options.long(i64::from(i16::from_be_bytes(number(bytes)?))),
+        Type::INT4 => options.long(i64::from(i32::from_be_bytes(number(bytes)?))),
+        Type::INT8 => options.long(i64::from_be_bytes(number(bytes)?)),
+        Type::OID => options.long(i64::from(u32::from_be_bytes(number(bytes)?))),
         Type::FLOAT4 | Type::FLOAT8 => {
             let n = if *kind == Type::FLOAT4 {
                 f32::from_be_bytes(number(bytes)?) as f64
@@ -162,7 +162,9 @@ fn field(kind: &Type, bytes: &[u8]) -> Result<Value, Error> {
             json!({"doubleValue":n})
         }
         Type::BYTEA => json!({"blobValue":STANDARD.encode(bytes)}),
-        Type::NUMERIC => json!({"stringValue":decimal(bytes)?}),
+        Type::NUMERIC => {
+            options.decimal(decimal(bytes)?, u16::from_be_bytes(number(&bytes[6..8])?))?
+        }
         Type::UUID => {
             json!({"stringValue":uuid::Uuid::from_slice(bytes).map_err(|_|malformed())?.to_string()})
         }
@@ -210,13 +212,13 @@ fn field(kind: &Type, bytes: &[u8]) -> Result<Value, Error> {
         }
     })
 }
-fn array(kind: &Type, bytes: &[u8]) -> Result<Value, Error> {
+fn array(kind: &Type, bytes: &[u8], options: output::Options) -> Result<Value, Error> {
     if bytes.len() < 12 {
         return Err(malformed());
     }
     let dimensions = i32::from_be_bytes(number(&bytes[..4])?);
     if dimensions == 0 {
-        return Ok(json!({"arrayValue":{array_key(kind)?:[]}}));
+        return Ok(json!({"arrayValue":{array_key(kind, options)?:[]}}));
     }
     if dimensions != 1 || bytes.len() < 20 {
         return Err(unsupported("Multidimensional arrays are not supported"));
@@ -225,7 +227,7 @@ fn array(kind: &Type, bytes: &[u8]) -> Result<Value, Error> {
     if count < 0 || count as usize > bytes.len() / 4 {
         return Err(malformed());
     }
-    let key = array_key(kind)?;
+    let key = array_key(kind, options)?;
     let mut output = Vec::new();
     let mut size = 2;
     let mut offset = 20;
@@ -242,13 +244,17 @@ fn array(kind: &Type, bytes: &[u8]) -> Result<Value, Error> {
             .checked_add(length as usize)
             .filter(|end| *end <= bytes.len())
             .ok_or_else(malformed)?;
-        let value = field(kind, &bytes[offset..end])?;
+        let value = field(kind, &bytes[offset..end], options)?;
         let value = value.as_object().unwrap().values().next().unwrap();
         size += value.to_string().len() + usize::from(!output.is_empty());
         if size > 65536 {
             return Err(unsupported("Packet for query is too large"));
         }
-        output.push(value.clone());
+        output.push(if key == "doubleValues" && value.is_i64() {
+            json!(value.as_i64().unwrap() as f64)
+        } else {
+            value.clone()
+        });
         offset = end;
     }
     if offset != bytes.len() {
@@ -256,9 +262,14 @@ fn array(kind: &Type, bytes: &[u8]) -> Result<Value, Error> {
     }
     Ok(json!({"arrayValue":{key:output}}))
 }
-fn array_key(kind: &Type) -> Result<&'static str, Error> {
+fn array_key(kind: &Type, options: output::Options) -> Result<&'static str, Error> {
+    if let Kind::Domain(base) = kind.kind() {
+        return array_key(base, options);
+    }
     Ok(match *kind {
+        Type::INT2 | Type::INT4 | Type::INT8 | Type::OID if options.long_string => "stringValues",
         Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => "longValues",
+        Type::NUMERIC if options.decimal_number => "doubleValues",
         Type::FLOAT4 | Type::FLOAT8 => "doubleValues",
         Type::BOOL => "booleanValues",
         Type::BYTEA | Type::BIT | Type::VARBIT => {
@@ -269,7 +280,7 @@ fn array_key(kind: &Type) -> Result<&'static str, Error> {
         _ => "stringValues",
     })
 }
-pub(super) fn row(row: &tokio_postgres::Row) -> Result<Value, Error> {
+pub(super) fn row(row: &tokio_postgres::Row, options: output::Options) -> Result<Value, Error> {
     let mut fields = Vec::new();
     let mut length = 0;
     for (index, column) in row.columns().iter().enumerate() {
@@ -277,7 +288,7 @@ pub(super) fn row(row: &tokio_postgres::Row) -> Result<Value, Error> {
             .try_get::<_, Option<Raw>>(index)
             .map_err(connection::database_error)?;
         if let Some(raw) = raw {
-            let field = field(column.type_(), raw.0)?;
+            let field = field(column.type_(), raw.0, options)?;
             length += if *column.type_() == Type::BYTEA {
                 raw.0.len()
             } else if let Some(array) = field["arrayValue"].as_object() {

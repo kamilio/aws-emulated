@@ -1,6 +1,7 @@
 //! RDS Data API backed by native PostgreSQL and MySQL connections and independently owned catalogs.
 mod connection;
 mod mysql;
+mod output;
 mod parameters;
 mod records;
 use crate::{Context, Error, Store, discovery::Discovery};
@@ -491,15 +492,7 @@ fn validate(action: &str, input: &Value) -> Result<(), Error> {
         return Err(invalid("SQL exceeds 65536 characters"));
     }
     if action == "ExecuteStatement" {
-        if input.get("formatRecordsAs").is_some_and(|v| v != "NONE") {
-            return Err(invalid("formattedRecords is not supported"));
-        }
-        if input
-            .get("resultSetOptions")
-            .is_some_and(|v| v.as_object().is_none_or(|v| !v.is_empty()))
-        {
-            return Err(invalid("resultSetOptions is not supported"));
-        }
+        output::Options::read(input)?;
         if input["continueAfterTimeout"] == true {
             return Err(invalid("continueAfterTimeout is not supported"));
         }
@@ -520,17 +513,20 @@ async fn run(connection: &mut Connection, action: &str, input: &Value) -> Result
     match result {
         Ok(result) => {
             let result = result.and_then(|value| {
-                if serde_json::to_vec(&value)?.len() > 1024 * 1024 {
+                if value.get("formattedRecords").is_none() && serde_json::to_vec(&value)?.len() > 1024 * 1024 {
                     Err(Error::new("UnsupportedResultException", "Database response exceeded size limit"))
                 } else { Ok(value) }
             });
-            if result
-                .as_ref()
-                .is_err_and(|e| e.code == "UnsupportedResultException")
-            {
-                connection.cancel().await;
+            match result {
+                Err(mut error) if matches!(error.code.as_str(), "UnsupportedResultException" | "JsonResultError") => {
+                    connection.cancel().await;
+                    // Result formatting errors also interrupt native result reads,
+                    // but AWS exposes JSON limits/duplicate labels as BadRequestException.
+                    if error.code == "JsonResultError" { error.code = "BadRequestException".into(); }
+                    Err(error)
+                }
+                result => result,
             }
-            result
         }
         Err(_) => {
             connection.cancel().await;
@@ -619,6 +615,7 @@ async fn statement(connection: &mut Connection, action: &str, input: &Value) -> 
         }
         return Ok(json!({"updateResults":results}));
     }
+    let options = output::Options::read(input)?;
     let (sql, parameters, _) = parameters::bind(sql, &input["parameters"])?;
     let kinds = parameters
         .iter()
@@ -631,20 +628,19 @@ async fn statement(connection: &mut Connection, action: &str, input: &Value) -> 
     for column in prepared.columns() {
         records::validate(column.type_())?;
     }
-    let mut metadata = if input["includeResultMetadata"] == true && !prepared.columns().is_empty() {
+    let mut metadata = if !options.json && input["includeResultMetadata"] == true && !prepared.columns().is_empty() {
         Some(records::metadata(client, prepared.columns()).await?)
     } else {
         None
     };
+    let mut rows = output::Records::new(options, prepared.columns().iter().map(|c| c.name().to_owned()))?;
     let stream = client
         .query_raw(&prepared, parameters.iter())
         .await
         .map_err(database_error)?;
     tokio::pin!(stream);
-    let mut rows = Vec::new();
-    let mut size = 2;
     while let Some(row) = stream.try_next().await.map_err(database_error)? {
-        let row = records::row(&row)?;
+        let row = records::row(&row, options)?;
         if let Some(metadata) = metadata.as_mut() {
             for (index, field) in row.as_array().unwrap().iter().enumerate() {
                 if field.get("arrayValue").is_some()
@@ -655,21 +651,14 @@ async fn statement(connection: &mut Connection, action: &str, input: &Value) -> 
                 }
             }
         }
-        size += serde_json::to_vec(&row)?.len() + usize::from(!rows.is_empty());
-        if size > 1024 * 1024 {
-            return Err(Error::new(
-                "UnsupportedResultException",
-                "Database response exceeded size limit",
-            ));
-        }
-        rows.push(row);
+        rows.push(row)?;
     }
     if prepared.columns().is_empty() {
         return Ok(
             json!({"numberOfRecordsUpdated":stream.rows_affected().unwrap_or(0),"generatedFields":[]}),
         );
     }
-    let mut response = json!({"records":rows,"numberOfRecordsUpdated":0});
+    let mut response = rows.finish();
     if let Some(metadata) = metadata {
         response["columnMetadata"] = metadata;
     }

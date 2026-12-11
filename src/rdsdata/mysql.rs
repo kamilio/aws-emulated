@@ -155,6 +155,7 @@ impl Connection {
             }
             return Ok(json!({"updateResults":results}));
         }
+        let options = output::Options::read(input)?;
         let (sql, values, _) = parameters::scan(
             sql,
             &input["parameters"],
@@ -169,23 +170,18 @@ impl Connection {
             .await
             .map_err(database_error)?;
         let columns = result.columns().unwrap_or_default();
-        let mut rows = Vec::new();
-        let mut size = 2;
+        let mut rows =
+            output::Records::new(options, columns.iter().map(|c| c.name_str().into_owned()))?;
         while let Some(row) = result.next().await.map_err(database_error)? {
-            let row = record(row, &columns)?;
-            size += serde_json::to_vec(&row)?.len() + usize::from(!rows.is_empty());
-            if size > 1024 * 1024 {
-                return Err(unsupported("Database response exceeded size limit"));
-            }
-            rows.push(row);
+            rows.push(record(row, &columns, options)?)?;
         }
         let mut response = if columns.is_empty() {
             json!({"numberOfRecordsUpdated":result.affected_rows(), "generatedFields":generated(result.last_insert_id())?})
         } else {
-            json!({"records":rows,"numberOfRecordsUpdated":0})
+            rows.finish()
         };
         result.drop_result().await.map_err(database_error)?;
-        if !columns.is_empty() && input["includeResultMetadata"] == true {
+        if !options.json && !columns.is_empty() && input["includeResultMetadata"] == true {
             response["columnMetadata"] = json!(columns.iter().map(metadata).collect::<Vec<_>>());
         }
         Ok(response)
@@ -268,7 +264,11 @@ fn parameter(parameter: &Value) -> Result<SqlValue, Error> {
         ));
     })
 }
-fn record(row: mysql_async::Row, columns: &[Column]) -> Result<Value, Error> {
+fn record(
+    row: mysql_async::Row,
+    columns: &[Column],
+    options: output::Options,
+) -> Result<Value, Error> {
     use ColumnType::*;
     let mut fields = Vec::with_capacity(columns.len());
     let mut length = 0;
@@ -280,7 +280,8 @@ fn record(row: mysql_async::Row, columns: &[Column]) -> Result<Value, Error> {
             {
                 json!({"booleanValue":v != 0})
             }
-            SqlValue::Int(v) => json!({"longValue":v}),
+            SqlValue::Int(v) => options.long(v),
+            SqlValue::UInt(v) if options.long_string => json!({"stringValue":v.to_string()}),
             SqlValue::UInt(v) => {
                 json!({"longValue":i64::try_from(v).map_err(|_| unsupported("Unsigned integer exceeds signed 64-bit range"))?})
             }
@@ -322,6 +323,17 @@ fn record(row: mysql_async::Row, columns: &[Column]) -> Result<Value, Error> {
                     return Err(unsupported("Packet for query is too large"));
                 }
                 continue;
+            }
+            SqlValue::Bytes(v)
+                if matches!(
+                    column.column_type(),
+                    MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL
+                ) =>
+            {
+                options.decimal(
+                    String::from_utf8(v).map_err(|_| unsupported("Result is not valid UTF-8"))?,
+                    u16::from(column.decimals()),
+                )?
             }
             SqlValue::Bytes(v) => {
                 json!({"stringValue":String::from_utf8(v).map_err(|_| unsupported("Result is not valid UTF-8"))?})
