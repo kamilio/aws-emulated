@@ -270,7 +270,8 @@ def test_workflow_only_build_creates_only_its_own_tables(emulator):
     import requests
     assert requests.get(endpoint + '/health', timeout=5).json()['services'] == {'states': 'running'}
     with sqlite3.connect(state_file) as db:
-        assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {'stepfunctions_machines', 'stepfunctions_versions', 'stepfunctions_aliases', 'stepfunctions_executions', 'stepfunctions_history', 'stepfunctions_tasks', 'stepfunctions_callbacks', 'stepfunctions_activities', 'stepfunctions_events', 'stepfunctions_execution_logs', 'stepfunctions_log_events', 'sqlite_sequence', 'discovered_credentials'}
+        # Workflow task and metric outboxes do not require destination service tables.
+        assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {'stepfunctions_machines', 'stepfunctions_versions', 'stepfunctions_aliases', 'stepfunctions_executions', 'stepfunctions_history', 'stepfunctions_tasks', 'stepfunctions_callbacks', 'stepfunctions_activities', 'stepfunctions_events', 'stepfunctions_execution_logs', 'stepfunctions_log_events', 'stepfunctions_ecs', 'service_metric_owners', 'service_metric_pending', 'sqlite_sequence', 'discovered_credentials'}
 
 
 def test_alias_pins_running_version_and_machine_deletion_keeps_execution(emulator):

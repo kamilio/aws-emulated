@@ -87,10 +87,10 @@ pub(super) fn validate(raw: &str, express: bool) -> Result<Value, Error> {
     }
     let definition: Value =
         serde_json::from_str(raw).map_err(|e| bad(format!("Invalid definition JSON: {e}")))?;
-    graph(&definition, 0, express)?;
+    graph(&definition, 0, express, definition["QueryLanguage"] == "JSONata")?;
     Ok(definition)
 }
-fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
+fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool) -> Result<(), Error> {
     if depth > 32 {
         return Err(bad("Nested workflows exceed the local depth limit of 32"));
     }
@@ -98,7 +98,7 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
         .as_object()
         .ok_or_else(|| bad("Definition must be an object"))?;
     for key in root.keys() {
-        if depth > 0 && matches!(key.as_str(), "Version" | "TimeoutSeconds") {
+        if depth > 0 && matches!(key.as_str(), "Version" | "TimeoutSeconds" | "QueryLanguage") {
             return Err(bad(format!("Nested workflow does not support {key}")));
         }
         if ![
@@ -116,9 +116,9 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
     }
     if definition
         .get("QueryLanguage")
-        .is_some_and(|v| v != "JSONPath")
+        .is_some_and(|v| v != "JSONPath" && v != "JSONata")
     {
-        return Err(Error::unsupported("Step Functions JSONata"));
+        return Err(bad("QueryLanguage must be JSONPath or JSONata"));
     }
     if definition.get("Version").is_some_and(|v| v != "1.0") {
         return Err(bad("Version must be 1.0"));
@@ -155,6 +155,11 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
             "Pass" | "Task" | "Choice" | "Wait" | "Succeed" | "Fail" | "Map" | "Parallel"
         ) {
             return Err(Error::unsupported(&format!("ASL {kind} state")));
+        }
+        let jsonata = state.get("QueryLanguage").map_or(root_jsonata, |v| v == "JSONata");
+        if state.get("QueryLanguage").is_some_and(|v| v != "JSONPath" && v != "JSONata")
+            || root_jsonata && !jsonata {
+            return Err(bad("A JSONata workflow cannot switch states to JSONPath"));
         }
         let mut transitions = Vec::new();
         for key in state.keys() {
@@ -196,20 +201,28 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                 || kind == "Choice" && matches!(key.as_str(), "Choices" | "Default")
                 || kind == "Fail"
                     && matches!(key.as_str(), "Error" | "Cause" | "ErrorPath" | "CausePath");
+            let allowed = allowed || jsonata && (
+                kind != "Fail" && key == "Output"
+                || matches!(kind, "Task" | "Parallel") && key == "Arguments"
+                || kind == "Map" && key == "Items"
+            );
             if !allowed {
                 return Err(Error::unsupported(&format!("ASL {kind}.{key}")));
             }
         }
-        let jsonata = state.get("QueryLanguage").is_some_and(|v| v == "JSONata");
-        if state.get("QueryLanguage").is_some_and(|v| v != "JSONPath")
-            && !(jsonata && kind == "Choice")
-        {
-            return Err(Error::unsupported("JSONata outside Choice states"));
-        }
-        if jsonata
-            && ["InputPath", "OutputPath"].iter().any(|key| state.contains_key(*key))
-        {
-            return Err(bad("JSONata Choice states do not support JSONPath input/output fields"));
+        if jsonata {
+            if ["InputPath", "OutputPath", "Parameters", "ResultSelector", "ResultPath", "Result",
+                "ItemsPath", "MaxConcurrencyPath", "TimeoutSecondsPath", "HeartbeatSecondsPath",
+                "SecondsPath", "TimestampPath", "ErrorPath", "CausePath"]
+                .iter().any(|key| state.contains_key(*key)) {
+                return Err(bad("JSONata states do not support JSONPath data fields"));
+            }
+            for key in ["Arguments", "Output", "Items", "ItemSelector", "MaxConcurrency",
+                "Seconds", "Timestamp", "TimeoutSeconds", "HeartbeatSeconds", "Error", "Cause"] {
+                if let Some(value) = state.get(key) {
+                    super::jsonata::validate(value, key == "Output" && matches!(kind, "Task" | "Map" | "Parallel"), false)?;
+                }
+            }
         }
         for key in ["InputPath", "OutputPath", "ResultPath"] {
             if let Some(value) = state.get(key)
@@ -227,6 +240,7 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
         }
         for key in ["Parameters", "ResultSelector", "ItemSelector"] {
             if let Some(value) = state.get(key) {
+                if jsonata { continue; }
                 if !value.is_object() {
                     return Err(bad(format!("{key} must be an object")));
                 }
@@ -280,6 +294,15 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                             return Err(bad("States.ALL must stand alone in the last handler"));
                         }
                         if key == "Catch" {
+                            if entry.get("Assign").is_some() {
+                                return Err(Error::unsupported("ASL Catch.Assign"));
+                            }
+                            if jsonata {
+                                if entry.get("ResultPath").is_some() { return Err(bad("JSONata Catch does not support ResultPath")); }
+                                if let Some(value) = entry.get("Output") { super::jsonata::validate(value, false, true)?; }
+                            } else if entry.get("Output").is_some() {
+                                return Err(bad("JSONPath Catch does not support Output"));
+                            }
                             transitions.push(
                                 entry["Next"]
                                     .as_str()
@@ -360,7 +383,7 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                     }
                     if state
                         .get("HeartbeatSeconds")
-                        .is_some_and(|v| !positive(v, 99999999))
+                        .is_some_and(|v| !(positive(v, 99999999) || jsonata && super::jsonata::expression(v)))
                     {
                         return Err(bad("Invalid task HeartbeatSeconds"));
                     }
@@ -380,7 +403,7 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                 }
                 if state
                     .get("TimeoutSeconds")
-                    .is_some_and(|v| !positive(v, 99999999))
+                    .is_some_and(|v| !(positive(v, 99999999) || jsonata && super::jsonata::expression(v)))
                 {
                     return Err(bad("Invalid task TimeoutSeconds"));
                 }
@@ -400,7 +423,7 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                     .filter(|branches| !branches.is_empty())
                     .ok_or_else(|| bad("Parallel requires nonempty Branches"))?;
                 for branch in branches {
-                    graph(branch, depth + 1, express)?;
+                    graph(branch, depth + 1, express, root_jsonata)?;
                 }
             }
             "Map" => {
@@ -418,7 +441,7 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                 }
                 if state
                     .get("MaxConcurrency")
-                    .is_some_and(|v| v.as_u64().is_none_or(|v| v > 40))
+                    .is_some_and(|v| !(v.as_u64().is_some_and(|v| v <= 40) || jsonata && super::jsonata::expression(v)))
                 {
                     return Err(bad("Inline Map MaxConcurrency must be between 0 and 40"));
                 }
@@ -448,7 +471,7 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                         return Err(Error::unsupported("Distributed Map processing"));
                     }
                 }
-                graph(&Value::Object(processor), depth + 1, express)?;
+                graph(&Value::Object(processor), depth + 1, express, root_jsonata)?;
             }
             "Choice" => {
                 let choices = state
@@ -458,7 +481,7 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                     .ok_or_else(|| bad("Choice requires nonempty Choices"))?;
                 for choice in choices {
                     if jsonata {
-                        super::jsonata::validate(choice)?;
+                        super::jsonata::validate_choice(choice)?;
                     } else {
                         validate_choice(choice, true)?;
                     }
@@ -486,11 +509,12 @@ fn graph(definition: &Value, depth: usize, express: bool) -> Result<(), Error> {
                 }
                 if state
                     .get("Seconds")
-                    .is_some_and(|v| !v.as_u64().is_some_and(|v| v <= 99999999))
+                    .is_some_and(|v| !(v.as_u64().is_some_and(|v| v <= 99999999) || jsonata && super::jsonata::expression(v)))
                 {
                     return Err(bad("Invalid Wait Seconds"));
                 }
                 if let Some(v) = state.get("Timestamp")
+                    && !(jsonata && super::jsonata::expression(v))
                     && !v
                         .as_str()
                         .is_some_and(|v| chrono::DateTime::parse_from_rfc3339(v).is_ok())

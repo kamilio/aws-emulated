@@ -487,7 +487,7 @@ pub(super) fn advance(
         json!({"name":runtime["state"],"output":output.to_string(),"outputDetails":{"truncated":false}}),
     )?;
     if let Some(next) = next {
-        *runtime = json!({"state":next,"data":output,"entered":false,"attempts":{},"retryCount":0});
+        *runtime = json!({"state":next,"data":output,"entered":false,"attempts":{},"retryCount":0,"queryLanguage":runtime["queryLanguage"]});
     } else {
         runtime["outcome"] = json!({"output":output});
     }
@@ -507,6 +507,7 @@ fn catches(errors: &Value, code: &str) -> bool {
                 )
     })
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn task_failure(
     db: &Connection,
     doc: &Value,
@@ -514,6 +515,7 @@ pub(super) fn task_failure(
     state: &Value,
     error: &Error,
     clock: f64,
+    context: &Value,
 ) -> Result<f64, Error> {
     runtime.as_object_mut().expect("runtime").remove("token");
     if let Some(retries) = state["Retry"].as_array() {
@@ -543,7 +545,18 @@ pub(super) fn task_failure(
         for handler in handlers {
             if catches(&handler["ErrorEquals"], &error.code) {
                 let result = json!({"Error":error.code,"Cause":error.message});
-                let output = data::merge(handler.get("ResultPath"), &runtime["data"], result)?;
+                let output = if state["QueryLanguage"] == "JSONata" {
+                    if let Some(output) = handler.get("Output") {
+                        match jsonata::evaluate(output, &json!({"input":runtime["data"],"context":context,"errorOutput":result})) {
+                            Ok(output) => output,
+                            Err(error) => {
+                                // A failed catcher must not re-enter the original task's handlers.
+                                runtime["outcome"] = json!({"error":{"code":error.code,"message":error.message}});
+                                return Ok(clock);
+                            }
+                        }
+                    } else { result }
+                } else { data::merge(handler.get("ResultPath"), &runtime["data"], result)? };
                 advance(
                     db,
                     doc,
@@ -638,11 +651,34 @@ pub(super) fn step(
     clock: f64,
     budget: &mut usize,
 ) -> Result<f64, Error> {
-    if *budget == 0 {
-        return Ok(clock);
+    if runtime.get("queryLanguage").is_none() {
+        runtime["queryLanguage"] = definition.get("QueryLanguage").cloned().unwrap_or(json!("JSONPath"));
     }
-    *budget -= 1;
     let state = &definition["States"][required(runtime, "state")?];
+    let mut inherited;
+    let state = if state.get("QueryLanguage").is_none() && runtime["queryLanguage"] == "JSONata" {
+        inherited = state.clone();
+        inherited["QueryLanguage"] = json!("JSONata");
+        &inherited
+    } else { state };
+    let result = run(db, ctx, doc, snapshot, runtime, state, clock, budget);
+    match result {
+        Err(error) if error.code == "States.QueryEvaluationError" && matches!(state["Type"].as_str(), Some("Task" | "Map" | "Parallel")) => {
+            branches::cancel(db, required(doc, "executionArn")?, runtime)?;
+            runtime.as_object_mut().expect("runtime").remove("group");
+            runtime.as_object_mut().expect("runtime").remove("task");
+            let context = context(doc, snapshot, runtime)?;
+            task_failure(db, doc, runtime, state, &error, clock, &context)
+        }
+        result => result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &mut Value,
+    state: &Value, clock: f64, budget: &mut usize) -> Result<f64, Error> {
+    if *budget == 0 { return Ok(clock); }
+    *budget -= 1;
     let kind = required(state, "Type")?;
     if runtime["entered"] != true {
         history(
@@ -683,10 +719,22 @@ pub(super) fn step(
         context["Task"] = json!({"Token":runtime["token"]});
     }
     let original = runtime["data"].clone();
+    let jsonata = state["QueryLanguage"] == "JSONata";
+    let bindings = if jsonata { json!({"input":original,"context":context}) } else { Value::Null };
+    let mut evaluated;
+    let state = if jsonata {
+        evaluated = state.clone();
+        for key in ["Seconds", "Timestamp", "TimeoutSeconds", "HeartbeatSeconds", "Error", "Cause", "Items", "MaxConcurrency"] {
+            if let Some(value) = state.get(key) { evaluated[key] = jsonata::evaluate(value, &bindings)?; }
+        }
+        &evaluated
+    } else { state };
     let filtered = data::filter(state.get("InputPath"), &original, &context)?;
     size(&filtered)?;
     let input = if let Some(task) = runtime["task"].as_str() {
         tasks::input(db, task)?
+    } else if jsonata && state.get("Arguments").is_some() {
+        jsonata::evaluate(&state["Arguments"], &bindings)?
     } else if kind != "Map"
         && let Some(parameters) = state.get("Parameters")
     {
@@ -719,7 +767,7 @@ pub(super) fn step(
                     value
                         .as_str()
                         .ok_or_else(|| {
-                            Error::new("States.Runtime", "Failure paths must select strings")
+                            Error::new(if jsonata { "States.QueryEvaluationError" } else { "States.Runtime" }, "Failure values must be strings")
                         })?
                         .to_owned(),
                 );
@@ -759,10 +807,7 @@ pub(super) fn step(
                     };
                     clock
                         + seconds.as_u64().filter(|v| *v <= 99999999).ok_or_else(|| {
-                            Error::new(
-                                "States.Runtime",
-                                "Wait seconds must be a nonnegative integer",
-                            )
+                            Error::new(if jsonata { "States.QueryEvaluationError" } else { "States.Runtime" }, "Wait seconds must be a nonnegative integer")
                         })? as f64
                 } else {
                     let timestamp = if let Some(path) = state.get("TimestampPath") {
@@ -771,9 +816,9 @@ pub(super) fn step(
                         state["Timestamp"].clone()
                     };
                     chrono::DateTime::parse_from_rfc3339(timestamp.as_str().ok_or_else(|| {
-                        Error::new("States.Runtime", "Wait timestamp must be a string")
+                        Error::new(if jsonata { "States.QueryEvaluationError" } else { "States.Runtime" }, "Wait timestamp must be a string")
                     })?)
-                    .map_err(|_| Error::new("States.Runtime", "Invalid wait timestamp"))?
+                    .map_err(|_| Error::new(if jsonata { "States.QueryEvaluationError" } else { "States.Runtime" }, "Invalid wait timestamp"))?
                     .timestamp() as f64
                 };
                 runtime["waitUntil"] = json!(until);
@@ -841,7 +886,8 @@ pub(super) fn step(
                         Error::new("States.Runtime", "Task timeout must be a positive integer")
                     })?
             } else {
-                state["TimeoutSeconds"].as_u64().unwrap_or(31536000)
+                state.get("TimeoutSeconds").map(|value| value.as_u64().filter(|v| *v > 0 && *v <= 99999999)
+                    .ok_or_else(|| jsonata::error("Task timeout must be a positive integer"))).transpose()?.unwrap_or(31536000)
             };
             let heartbeat = if let Some(path) = state.get("HeartbeatSecondsPath") {
                 Some(
@@ -856,11 +902,12 @@ pub(super) fn step(
                         })?,
                 )
             } else {
-                state["HeartbeatSeconds"].as_u64()
+                state.get("HeartbeatSeconds").map(|value| value.as_u64().filter(|v| *v > 0 && *v <= 99999999)
+                    .ok_or_else(|| jsonata::error("Heartbeat interval must be a positive integer"))).transpose()?
             };
             if heartbeat.is_some_and(|value| value >= timeout) {
                 return Err(Error::new(
-                    "States.Runtime",
+                    if jsonata { "States.QueryEvaluationError" } else { "States.Runtime" },
                     "Heartbeat interval must be less than task timeout",
                 ));
             }
@@ -884,7 +931,7 @@ pub(super) fn step(
                         json!({"error":error.code,"cause":error.message}),
                         ctx,
                     )?;
-                    return task_failure(db, doc, runtime, state, &error, clock);
+                    return task_failure(db, doc, runtime, state, &error, clock, &context);
                 }
                 let mut scheduled =
                     json!({"parameters":input.to_string(),"timeoutInSeconds":timeout});
@@ -1058,13 +1105,19 @@ pub(super) fn step(
                         json!({"error":error.code,"cause":error.message}),
                         ctx,
                     )?;
-                    return task_failure(db, doc, runtime, state, &error, clock);
+                    return task_failure(db, doc, runtime, state, &error, clock, &context);
                 }
             }
         }
         _ => return Err(Error::unsupported(kind)),
     };
-    let output = data::filter(state.get("OutputPath"), &output, &context)?;
+    let output = if jsonata {
+        if let Some(value) = state.get("Output") {
+            let mut bindings = bindings;
+            if matches!(kind, "Task" | "Map" | "Parallel") { bindings["result"] = output; }
+            jsonata::evaluate(value, &bindings)?
+        } else { output }
+    } else { data::filter(state.get("OutputPath"), &output, &context)? };
     advance(db, doc, runtime, state, output, next)?;
     Ok(clock)
 }

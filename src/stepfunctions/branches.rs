@@ -82,12 +82,14 @@ pub(super) fn run(
 ) -> Result<Option<Value>, Error> {
     let execution = required(doc, "executionArn")?;
     let map = state["Type"] == "Map";
+    let jsonata = state["QueryLanguage"] == "JSONata";
     let kind = required(state, "Type")?;
     if runtime.get("group").is_none() {
         let items = if map {
-            data::select(state["ItemsPath"].as_str().unwrap_or("$"), input, context)?
+            (if jsonata { state.get("Items").cloned().unwrap_or_else(|| input.clone()) }
+             else { data::select(state["ItemsPath"].as_str().unwrap_or("$"), input, context)? })
                 .as_array()
-                .ok_or_else(|| Error::new("States.Runtime", "Map ItemsPath must select an array"))?
+                .ok_or_else(|| Error::new(if jsonata { "States.QueryEvaluationError" } else { "States.Runtime" }, "Map items must be an array"))?
                 .clone()
         } else {
             Vec::new()
@@ -105,7 +107,7 @@ pub(super) fn run(
             };
             let limit = value.as_u64().filter(|v| *v <= 40).ok_or_else(|| {
                 Error::new(
-                    "States.Runtime",
+                    if jsonata { "States.QueryEvaluationError" } else { "States.Runtime" },
                     "Inline Map concurrency must be an integer between 0 and 40",
                 )
             })? as usize;
@@ -138,7 +140,8 @@ pub(super) fn run(
             {
                 let mut item_context = context.clone();
                 item_context["Map"] = json!({"Item":{"Index":cursor,"Value":item}});
-                data::template(selector, &group["input"], &item_context)?
+                if jsonata { jsonata::evaluate(selector, &json!({"input":group["input"],"context":item_context}))? }
+                else { data::template(selector, &group["input"], &item_context)? }
             } else {
                 item.clone()
             }
@@ -147,7 +150,7 @@ pub(super) fn run(
         };
         executions::size(&child_input)?;
         let definition = processor(state, cursor);
-        group["active"].as_array_mut().expect("active").push(json!({"index":cursor,"available":clock,"runtime":{"state":definition["StartAt"],"data":child_input,"entered":false,"attempts":{},"retryCount":0}}));
+        group["active"].as_array_mut().expect("active").push(json!({"index":cursor,"available":clock,"runtime":{"state":definition["StartAt"],"data":child_input,"entered":false,"attempts":{},"retryCount":0,"queryLanguage":runtime["queryLanguage"]}}));
         if map {
             iteration(db, execution, &runtime["state"], cursor, "Started")?;
         }
@@ -222,7 +225,7 @@ pub(super) fn run(
         }
         runtime.as_object_mut().expect("runtime").remove("group");
         executions::history(db, execution, &format!("{kind}StateFailed"), Value::Null)?;
-        let available = executions::task_failure(db, doc, runtime, state, &error, clock)?;
+        let available = executions::task_failure(db, doc, runtime, state, &error, clock, context)?;
         runtime["available"] = json!(available);
         return Ok(None);
     }
