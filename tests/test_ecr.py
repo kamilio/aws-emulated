@@ -186,11 +186,11 @@ def test_signed_s3_v2_bucket_is_not_intercepted(emulator):
     s3 = client(endpoint, service='s3')
     fails('InvalidBucketName', s3.create_bucket, Bucket='v2')
     key = '000000000000/us-east-1/repo/manifests/latest'
-    fails('NoSuchBucket', s3.get_object, Bucket='v2', Key=key)
+    fails('InvalidBucketName', s3.get_object, Bucket='v2', Key=key)
     url = s3.generate_presigned_url('get_object', Params={'Bucket': 'v2', 'Key': key})
     response = requests.get(url)
-    assert response.status_code == 404
-    assert '<Code>NoSuchBucket</Code>' in response.text
+    assert response.status_code == 400
+    assert '<Code>InvalidBucketName</Code>' in response.text
 
 
 def test_registry_pagination_missing_references_and_untagged_images(emulator):

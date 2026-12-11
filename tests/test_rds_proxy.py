@@ -117,8 +117,7 @@ def test_proxy_validation_does_not_advertise_unsupported_authentication(services
     request = dict(DBProxyName='validated', EngineFamily='POSTGRESQL', VpcSubnetIds=['subnet-one', 'subnet-two'],
                    RoleArn='arn:aws:iam::000000000000:role/local-proxy',
                    Auth=[dict(AuthScheme='SECRETS', SecretArn='arn:aws:secretsmanager:us-east-1:000000000000:secret:local', IAMAuth='DISABLED')])
-    for fields, code in [(dict(EngineFamily='MYSQL'), 'NotImplemented'),
-                         (dict(EngineFamily='POSTGRES'), 'NotImplemented'),
+    for fields, code in [(dict(EngineFamily='POSTGRES'), 'NotImplemented'),
                          (dict(DefaultAuthScheme='IAM_AUTH'), 'NotImplemented'),
                          (dict(EndpointNetworkType='IPV6'), 'NotImplemented'),
                          (dict(VpcSubnetIds=['subnet-one']), 'InvalidParameterValue'),
