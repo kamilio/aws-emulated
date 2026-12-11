@@ -62,10 +62,13 @@ impl Engine {
 #[cfg(feature = "ecs")]
 pub(crate) fn ssh(root: &Path, port: u16) -> Command {
     let mut command = Command::new("ssh");
+    // Reuse the VM connection for status polling. Keep the control socket
+    // relative to its runtime directory so deep checkouts fit Unix path limits.
     command
+        .current_dir(root)
         .arg("-T")
         .arg("-i")
-        .arg(root.join("key"))
+        .arg("key")
         .args([
             "-p",
             &port.to_string(),
@@ -85,12 +88,15 @@ pub(crate) fn ssh(root: &Path, port: u16) -> Command {
             "ServerAliveInterval=5",
             "-o",
             "ServerAliveCountMax=2",
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            "ControlPersist=10",
+            "-o",
+            "ControlPath=./control",
+            "-o",
+            "UserKnownHostsFile=known_hosts",
         ])
-        .arg("-o")
-        .arg(format!(
-            "UserKnownHostsFile={}",
-            root.join("known_hosts").display()
-        ))
         .arg("root@127.0.0.1");
     command
 }
