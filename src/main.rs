@@ -2653,7 +2653,7 @@ async fn dispatch(
         #[cfg(feature = "kms")]
         "AwsEmulatedKms" if request.action.starts_with("SecretsManager") || request.action.starts_with("ParameterStore") => aws_mock::kms::dispatch_discovered(app.store.clone(),context.clone(),format!("AwsEmulatedKms.{}",request.action),request.input.clone(),app.services.as_ref()).await,
         #[cfg(feature = "kms")]
-        "AwsEmulatedKms" if matches!(request.action.as_str(),"EncryptKinesisRecords"|"DecryptKinesisRecords"|"EncryptLogEvents"|"DecryptLogEvents"|"EncryptSqsMessages"|"DecryptSqsMessages") => aws_mock::kms::stream_records(&app.store,&context,&request.action,&request.input),
+        "AwsEmulatedKms" if matches!(request.action.as_str(),"EncryptKinesisRecords"|"DecryptKinesisRecords"|"EncryptLogEvents"|"DecryptLogEvents"|"EncryptSqsMessages"|"DecryptSqsMessages") => aws_mock::kms::stream_records_discovered(&app.store,&context,&request.action,&request.input,app.services.as_ref()).await,
         #[cfg(feature = "kms")]
         "AwsEmulatedKms" if request.action == "DecryptSecretValue" => aws_mock::kms::decrypt_secret_value(&app.store, &context, &request.input),
         #[cfg(feature = "kms")]

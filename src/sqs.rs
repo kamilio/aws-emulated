@@ -1663,11 +1663,12 @@ fn queue_from_arn(db: &Connection, arn: &str) -> Result<(Context, Queue), Error>
 
 fn live_lambda_receipts_prepared(
     db: &Connection,
+    ctx: &Context,
     arn: &str,
     messages: &[Value],
     prepared: Option<&encryption::Decryption>,
 ) -> Result<Vec<Value>, Error> {
-    let (ctx, queue) = queue_from_arn(db, arn)?;
+    let (_, queue) = queue_from_arn(db, arn)?;
     let mut statement=db.prepare("SELECT body,encryption FROM messages WHERE queue=?1 AND id=?2 AND receipt=?3 AND available>?4 AND expires>?4")?;
     let time = now();
     let mut live = Vec::new();
@@ -1684,7 +1685,7 @@ fn live_lambda_receipts_prepared(
                 .map(|value| serde_json::from_str(&value))
                 .transpose()?;
             let body =
-                encryption::decrypt_prepared(db, &ctx, id, &body, encryption.as_ref(), prepared)?;
+                encryption::decrypt_prepared(db, ctx, id, &body, encryption.as_ref(), prepared)?;
             let mut message = message.clone();
             message["Body"] = json!(body);
             live.push(message);

@@ -2,6 +2,18 @@
 use super::*;
 
 pub fn records(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let caller = if matches!(action,"EncryptSqsMessages"|"DecryptSqsMessages") { super::sqs::caller(ctx,input)? } else {ctx.clone()};
+    records_prepared(store,ctx,&caller,action,input)
+}
+
+#[cfg(feature = "discovery")]
+pub async fn records_discovered(store: &Store, ctx: &Context, action: &str, input: &Value, services: Option<&crate::discovery::Discovery>) -> Result<Value, Error> {
+    let caller = if matches!(action,"EncryptSqsMessages"|"DecryptSqsMessages") { super::sqs::caller(ctx,input)? } else {ctx.clone()};
+    let caller = authorization::resolve(store,&caller,services).await?;
+    records_prepared(store,ctx,&caller,action,input)
+}
+
+fn records_prepared(store: &Store, ctx: &Context, caller: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let entries = input["Records"]
         .as_array()
         .filter(|v| !v.is_empty() && v.len() <= 10001)
@@ -129,6 +141,14 @@ pub fn records(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
             ));
         }
         let result = (|| {
+            if sqs {
+                let (arn, data) = if decrypt {
+                    super::sqs::decrypt_message(&db,caller,required(entry,"KeyId")?,&bytes,context)?
+                } else {
+                    super::sqs::encrypt_message(&db,caller,required(entry,"KeyId")?,&bytes,context)?
+                };
+                return Ok(if decrypt {json!({"KeyId":arn,"Plaintext":STANDARD.encode(data)})} else {json!({"KeyId":arn,"CiphertextBlob":STANDARD.encode(data)})});
+            }
             let key = if decrypt {
                 decryption_key(
                     &db,

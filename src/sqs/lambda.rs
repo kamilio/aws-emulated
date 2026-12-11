@@ -64,7 +64,7 @@ fn handle_prepared(
             json!({"SourceARN":arn,"SourceIdentity":queue.identity,"Attributes":queue.attributes})
         }
         "ReadLambdaMessages" => {
-            json!({"Messages":live_lambda_receipts_prepared(&tx, arn, messages(input)?,prepared)?})
+            json!({"Messages":live_lambda_receipts_prepared(&tx, ctx, arn, messages(input)?,prepared)?})
         }
         "SettleLambdaMessages" => {
             let records = messages(input)?;

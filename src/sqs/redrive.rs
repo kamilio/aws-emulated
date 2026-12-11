@@ -48,6 +48,7 @@ pub(super) fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
     )?;
     let handle = uuid::Uuid::new_v4().to_string();
     let mut task = json!({"TaskHandle":handle,"Status":"RUNNING","SourceArn":arn,"ApproximateNumberOfMessagesMoved":0,"ApproximateNumberOfMessagesToMove":count,"StartedTimestamp":time});
+    task["_Caller"] = encryption::caller(ctx);
     if let Some(arn) = destination {
         task["DestinationArn"] = json!(arn);
     }
@@ -73,6 +74,7 @@ pub(super) fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
     for document in documents {
         let mut task: Value = serde_json::from_str(&document)?;
         task.as_object_mut().unwrap().remove("_AuthorizedDestinations");
+        task.as_object_mut().unwrap().remove("_Caller");
         if task["Status"] != "RUNNING" {
             task.as_object_mut().unwrap().remove("TaskHandle");
         }
@@ -193,9 +195,10 @@ fn advance(
         account,
         region,
         endpoint: String::new(),
-        identity: None,
+        identity: task["_Caller"].get("Identity").filter(|v| v.is_object()).cloned(),
         access_key: String::new(),
     };
+    let ctx = prepared.map(|p| &p.caller).unwrap_or(&ctx);
     let mut next = next.max(time - 100);
     let rate = task["MaxNumberOfMessagesPerSecond"].as_i64().unwrap_or(500);
     let interval = (1000 + rate - 1) / rate;
@@ -292,6 +295,11 @@ fn move_one(
         )?;
         return Ok(if pending { None } else { Some(false) });
     };
+    #[cfg(feature = "discovery")]
+    if prepared.is_none() && let Some(id) = authorization::identity(ctx)? {
+        let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqs_iam_sources WHERE account=?1 AND partition=?2 AND identity_id=?3 AND source='iam')",params![ctx.account,ctx.partition(),id],|r|r.get(0))?;
+        if remote { return Err(Error::new("ServiceDisabled","Message move requires current independent IAM permissions")); }
+    }
     let explicit = task.get("DestinationArn").and_then(Value::as_str);
     let target = resolve(
         db,
@@ -361,6 +369,7 @@ fn move_one(
 }
 
 struct PreparedMove {
+    caller: Context,
     old_id: String,
     body: String,
     encryption: Option<Value>,
@@ -397,7 +406,7 @@ async fn prepare_move(
             account,
             region,
             endpoint: String::new(),
-            identity: None,
+            identity: task["_Caller"].get("Identity").filter(|v|v.is_object()).cloned(),
             access_key: String::new(),
         };
         let source = resolve(&db, &ctx, required(&task, "SourceArn")?)?;
@@ -426,26 +435,19 @@ async fn prepare_move(
         compatible(&source, &target)?;
         let metadata: Option<Value> = metadata.map(|s| serde_json::from_str(&s)).transpose()?;
         let remote = metadata.as_ref().is_some_and(|v| v["Remote"] == true);
-        if !remote
+        if ctx.identity.is_none() && !remote
             && !(target.kms_remote == Some(true)
                 && target.attributes.contains_key("KmsMasterKeyId"))
         {
             return Ok(None);
         }
-        let local = if remote {
-            None
-        } else {
-            Some(encryption::decrypt(
-                &db,
-                &ctx,
-                &old_id,
-                &body,
-                metadata.as_ref(),
-            ))
-        };
-        (ctx, source, target, old_id, body, metadata, local)
+        (ctx, source, target, old_id, body, metadata, remote)
     };
-    let (ctx, source, target, old_id, body, metadata, local) = candidate;
+    let (ctx, source, target, old_id, body, metadata, remote) = candidate;
+    let ctx = authorization::resolve(store,services,&ctx).await?;
+    let local = if remote { None } else {
+        Some(encryption::decrypt(&*store.lock()?,&ctx,&old_id,&body,metadata.as_ref()))
+    };
     let result = async {
         let records = if local.is_none() {
             vec![(
@@ -481,6 +483,7 @@ async fn prepare_move(
     }
     .await;
     Ok(Some(PreparedMove {
+        caller: ctx,
         old_id,
         body,
         encryption: metadata,

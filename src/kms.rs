@@ -12,8 +12,13 @@ pub(crate) use authorization::resolve as resolve_service_caller;
 mod grants;
 mod import;
 mod listing;
+mod sqs;
+#[cfg(feature = "sqs")]
+pub(crate) use sqs::{encrypt_message as encrypt_queue_message, decrypt_message as decrypt_queue_message};
 mod kinesis;
 pub use kinesis::records as stream_records;
+#[cfg(feature = "discovery")]
+pub use kinesis::records_discovered as stream_records_discovered;
 mod mac;
 mod managed;
 mod mldsa;
@@ -155,6 +160,9 @@ pub async fn dispatch_discovered(
     input: Value,
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    if let Some(operation) = action.strip_prefix("AwsEmulatedKms.").filter(|v|matches!(*v,"EncryptSqsMessages"|"DecryptSqsMessages")) {
+        return stream_records_discovered(&store,&ctx,operation,&input,services).await;
+    }
     let ctx = authorization::resolve(&store, &ctx, services).await?;
     dispatch(store, ctx, action, input).await
 }

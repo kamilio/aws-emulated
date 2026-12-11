@@ -165,6 +165,16 @@ pub(super) fn check_key(
     )
 }
 
+// Service calls retain the verified SQS IAM snapshot when KMS is colocated.
+// Independent KMS resolves the delegated identity against its own IAM owner.
+pub(super) fn check_service_key(db: &Connection, ctx: &Context, action: &str, input: &Value, key: &Key) -> Result<(), Error> {
+    let snapshot = if let Some(id) = iam_identity::identity_id(ctx)? {
+        ctx.identity.as_ref().and_then(|v|v.get("_SqsPolicySnapshot")).cloned()
+            .map(Ok).unwrap_or_else(||snapshot(db,ctx,id))?
+    } else { json!({"Entity":ctx.identity,"Policies":[],"Boundary":null}) };
+    require(db,ctx,&snapshot,action,input,Some(key),"")
+}
+
 fn require(
     db: &Connection,
     ctx: &Context,
@@ -196,7 +206,7 @@ fn require(
         let rows = query.query_map(
             params![
                 key.id,
-                ctx.account,
+                key.metadata["AWSAccountId"].as_str(),
                 ctx.region,
                 identity["Arn"].as_str(),
                 snapshot["Entity"]["Arn"].as_str(),
@@ -212,6 +222,10 @@ fn require(
             }
         }
         policy["Statement"] = json!(statements);
+    }
+    let cross_account = key.is_some_and(|k| k.metadata["AWSAccountId"] != ctx.account);
+    if cross_account && !iam_policy::grants(snapshot,ctx,&format!("kms:{action}"),resource,&context,&Value::Null,false)? {
+        return Err(denied(ctx,action,resource));
     }
     if !iam_policy::grants(
         snapshot,
@@ -319,7 +333,7 @@ fn conditions(
     {
         context.extend(saved.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    context.insert("aws:resourceaccount".into(), json!(ctx.account));
+    context.insert("aws:resourceaccount".into(), key.map(|k|k.metadata["AWSAccountId"].clone()).unwrap_or_else(||json!(ctx.account)));
     context.insert("kms:calleraccount".into(), json!(ctx.account));
     context.insert("kms:grantisforawsresource".into(), json!(false));
     context.insert(
@@ -347,7 +361,7 @@ fn conditions(
         let mut query = db
             .prepare("SELECT name FROM kms_aliases WHERE key_id=?1 AND account=?2 AND region=?3")?;
         let aliases = query
-            .query_map(params![key.id, ctx.account, ctx.region], |r| {
+            .query_map(params![key.id, key.metadata["AWSAccountId"].as_str(), ctx.region], |r| {
                 r.get::<_, String>(0)
             })?
             .collect::<Result<Vec<_>, _>>()?;

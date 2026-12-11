@@ -173,13 +173,13 @@ def test_cross_account_receive_preserves_owner_encryption_and_dead_letter_routin
 
 
 def test_cross_account_kms_storage_uses_queue_owner_and_preserves_receipts_on_failure(queues,services):
-    # Storage scoping only: KMS caller-policy enforcement is not implemented by SQS yet.
     from botocore.exceptions import ClientError
     q=queues
     endpoint=q['endpoint'] if q['mode']=='combined' else services('kms')[1]
     kms=api('kms',endpoint)
     key=kms.create_key()['KeyMetadata']['Arn']
     q['root'].set_queue_attributes(QueueUrl=q['url'],Attributes={'KmsMasterKeyId':key})
+    kms.put_key_policy(KeyId=key,PolicyName='default',Policy=document(grant('kms:*',Principal={'AWS':[ACCOUNT,'444455556666']})),BypassPolicyLockoutSafetyCheck=True)
     other=api('sqs',q['endpoint'],account='444455556666')
     policy(q,grant(['sqs:SendMessage','sqs:ReceiveMessage','sqs:DeleteMessage'],q['arn'],Principal={'AWS':'444455556666'}))
     other.send_message(QueueUrl=q['url'],MessageBody='encrypted across accounts')

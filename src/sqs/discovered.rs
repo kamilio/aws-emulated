@@ -95,7 +95,8 @@ pub(super) async fn encrypt_message(
     body: &str,
     services: Option<&Discovery>,
 ) -> Result<encryption::PreparedSend, Error> {
-    let owner = Context { account: queue.account.clone(), ..ctx.clone() };
+    let caller = encryption::caller(ctx);
+    let owner = Context { account: queue.account.clone(), identity:None,access_key:String::new(), ..ctx.clone() };
     let ctx = &owner;
     let key = queue
         .attributes
@@ -104,7 +105,7 @@ pub(super) async fn encrypt_message(
     let id = uuid::Uuid::new_v4().to_string();
     let arn = queue_arn(ctx, &queue.account, &queue.name);
     let response=services.ok_or_else(unavailable)?.json(ctx,"kms","AwsEmulatedKms.EncryptSqsMessages",
-        &json!({"Records":[{"KeyId":key,"Plaintext":STANDARD.encode(body),"EncryptionContext":{"aws:sqs:arn":arn,"MessageId":id}}]})).await.map_err(encryption::kms_error)?;
+        &json!({"Caller":caller,"Records":[{"KeyId":key,"Plaintext":STANDARD.encode(body),"EncryptionContext":{"aws:sqs:arn":arn,"MessageId":id}}]})).await.map_err(encryption::kms_error)?;
     let records = response["Records"]
         .as_array()
         .filter(|v| v.len() == 1)
@@ -112,14 +113,13 @@ pub(super) async fn encrypt_message(
     let record = &records[0];
     let resolved = required(record, "KeyId")?;
     let prefix = format!(
-        "arn:{}:kms:{}:{}:key/",
+        "arn:{}:kms:{}:",
         ctx.partition(),
-        ctx.region,
-        ctx.account
+        ctx.region
     );
     if !resolved
         .strip_prefix(&prefix)
-        .is_some_and(|v| !v.is_empty() && !v.contains('/'))
+        .and_then(|v|v.split_once(":key/")).is_some_and(|(account,id)| account.len()==12 && account.bytes().all(|b|b.is_ascii_digit()) && !id.is_empty() && !id.contains('/'))
     {
         return Err(Error::internal("Invalid KMS key scope"));
     }
@@ -224,8 +224,9 @@ pub(super) async fn decrypt_records(
     let mut prepared = encryption::Decryption {
         records: BTreeMap::new(),
     };
+    let caller = encryption::caller(ctx);
     for chunk in records.chunks(5) {
-        let owner = Context { account: chunk[0].2["QueueArn"].as_str().and_then(|v| v.split(':').nth(4)).unwrap_or(&ctx.account).into(), ..ctx.clone() };
+        let owner = Context { account: chunk[0].2["QueueArn"].as_str().and_then(|v| v.split(':').nth(4)).unwrap_or(&ctx.account).into(), identity:None,access_key:String::new(), ..ctx.clone() };
         let ctx = &owner;
         let request=chunk.iter().map(|(id,body,metadata)|json!({"KeyId":metadata["KmsKeyId"],"CiphertextBlob":body,"EncryptionContext":{"aws:sqs:arn":metadata["QueueArn"],"MessageId":id}})).collect::<Vec<_>>();
         let result = match services {
@@ -234,7 +235,7 @@ pub(super) async fn decrypt_records(
                     ctx,
                     "kms",
                     "AwsEmulatedKms.DecryptSqsMessages",
-                    &json!({"Records":request}),
+                    &json!({"Caller":caller,"Records":request}),
                 )
                 .await
                 .map_err(encryption::kms_error),

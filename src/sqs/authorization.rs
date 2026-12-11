@@ -17,7 +17,7 @@ fn denied(ctx: &Context, action: &str, resource: &str) -> Error {
     error.status = axum::http::StatusCode::FORBIDDEN;
     error
 }
-fn identity(ctx: &Context) -> Result<Option<&str>, Error> {
+pub(super) fn identity(ctx: &Context) -> Result<Option<&str>, Error> {
     let Some(identity) = &ctx.identity else {
         if ctx.access_key.starts_with("AKIA") || ctx.access_key.starts_with("ASIA") {
             let mut error = Error::new(

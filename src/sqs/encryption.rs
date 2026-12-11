@@ -69,8 +69,6 @@ pub(super) fn encrypt(
     id: &str,
     body: &str,
 ) -> Result<(String, Option<Value>), Error> {
-    let owner = Context { account: queue.account.clone(), ..ctx.clone() };
-    let ctx = &owner;
     let context = json!({"aws:sqs:arn":queue_arn(ctx,&queue.account,&queue.name),"MessageId":id});
     if let Some(key) = queue
         .attributes
@@ -85,20 +83,7 @@ pub(super) fn encrypt(
         }
         #[cfg(feature = "kms")]
         {
-            let alias_arn = format!(
-                "arn:{}:kms:{}:{}:alias/aws/sqs",
-                ctx.partition(),
-                ctx.region,
-                ctx.account
-            );
-            let key = if key == "alias/aws/sqs" || key == &alias_arn {
-                crate::kms::default_service_key(db, ctx, "sqs")
-            } else {
-                crate::kms::key_arn(db, ctx, key)
-            }
-            .map_err(kms_error)?;
-            let ciphertext = crate::kms::encrypt_data(db, ctx, &key, body.as_bytes(), &context)
-                .map_err(kms_error)?;
+            let (key,ciphertext) = crate::kms::encrypt_queue_message(db,ctx,key,body.as_bytes(),&context).map_err(kms_error)?;
             return Ok((
                 STANDARD.encode(ciphertext),
                 Some(json!({"KmsKeyId":key,"QueueArn":context["aws:sqs:arn"]})),
@@ -201,8 +186,6 @@ pub(super) fn decrypt_prepared(
             copy
         });
     }
-    let owner = Context { account: encryption["QueueArn"].as_str().and_then(|v| v.split(':').nth(4)).unwrap_or(&ctx.account).into(), ..ctx.clone() };
-    let ctx = &owner;
     let context = json!({"aws:sqs:arn":encryption["QueueArn"],"MessageId":id});
     let ciphertext = STANDARD
         .decode(body)
@@ -210,7 +193,7 @@ pub(super) fn decrypt_prepared(
     let plaintext = if let Some(key) = encryption["KmsKeyId"].as_str() {
         #[cfg(feature = "kms")]
         {
-            crate::kms::decrypt_data(db, ctx, key, &ciphertext, &context).map_err(kms_error)?
+            crate::kms::decrypt_queue_message(db, ctx, key, &ciphertext, &context).map_err(kms_error)?.1
         }
         #[cfg(not(feature = "kms"))]
         {
@@ -289,4 +272,16 @@ impl PreparedSend {
         }
         Ok(())
     }
+}
+
+// Private service RPCs carry identity metadata, never user credentials or policy snapshots.
+pub(super) fn caller(ctx: &Context) -> Value {
+    let mut identity = Value::Null;
+    if let Some(source) = &ctx.identity {
+        identity = json!({});
+        for field in ["Arn","UserId","RoleArn","SessionType","IssuerId","PrincipalTags","SessionTags","SourceIdentity"] {
+            if let Some(value) = source.get(field) { identity[field] = value.clone(); }
+        }
+    }
+    json!({"Account":ctx.account,"Identity":identity})
 }
