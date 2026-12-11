@@ -3,6 +3,7 @@ use super::*;
 impl Runtimes {
     /// Expire and bound idle on-demand runtimes without interrupting active calls.
     pub async fn prune_idle(self: &Arc<Self>) {
+        self.pollers.lock().expect("poller credentials").retain(|_, (used, _)| used.elapsed() < Duration::from_secs(300));
         let mut retired = Vec::new();
         {
             let mut functions = self.functions.lock().await;

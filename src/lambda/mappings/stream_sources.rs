@@ -29,6 +29,10 @@ impl Source {
                 observed["Description"].clone(),
             ));
         }
+        #[cfg(feature = "dynamodb")]
+        if arn.contains(":dynamodb:") {
+            crate::dynamodb::authorization::check(db, ctx, "GetLambdaSource", &json!({"SourceARN":arn}))?;
+        }
         let (source, description) = Local::load(db, ctx, arn)?;
         Ok((Self::Local(source), description))
     }

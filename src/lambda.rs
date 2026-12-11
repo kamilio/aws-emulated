@@ -226,7 +226,6 @@ pub async fn handle(
             return concurrency::provisioned(store, runtimes, &ctx, method, uri, &parts, &body)
                 .await;
         }
-        #[cfg(feature = "discovery")]
         if parts.first().is_some_and(|p| p == "2015-03-31")
             && parts.get(1).is_some_and(|p| p == "event-source-mappings")
         {
@@ -243,14 +242,14 @@ pub async fn handle(
                     Error::new("InvalidRequestContentException", "Invalid JSON request")
                 })?
             };
-            return mappings::handle_discovered(
+            return mappings::handle(
                 store,
                 &ctx,
                 method,
                 parts.get(2).map(String::as_str),
                 &query,
                 &input,
-                runtimes.services.as_ref(),
+                runtimes,
             )
             .await;
         }
@@ -359,23 +358,6 @@ async fn dispatch(
             &query,
             &input,
             prepared.map(|(code, _)| code),
-        );
-    }
-    if parts.first().is_some_and(|part| part == "2015-03-31")
-        && parts
-            .get(1)
-            .is_some_and(|part| part == "event-source-mappings")
-    {
-        if parts.len() > 3 {
-            return Err(Error::unsupported("Lambda event-source mapping path"));
-        }
-        return mappings::handle(
-            &mut db,
-            ctx,
-            method,
-            parts.get(2).map(String::as_str),
-            &query,
-            &input,
         );
     }
     if parts.len() == 2 && parts[0] == "2015-03-31" && parts[1] == "functions" {

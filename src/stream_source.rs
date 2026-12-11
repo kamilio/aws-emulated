@@ -39,11 +39,14 @@ impl Source {
         if (dynamodb && !cfg!(feature = "dynamodb")) || (!dynamodb && !cfg!(feature = "kinesis")) {
             return Err(Error::unsupported("Source service is disabled"));
         }
+        let account = ctx.account.as_str();
+        #[cfg(feature = "dynamodb")]
+        let account = if dynamodb { crate::dynamodb::resource_account(ctx, arn)? } else { account };
         let prefix = format!(
             "arn:{}:{service}:{}:{}:",
             ctx.partition(),
             ctx.region,
-            ctx.account
+            account
         );
         let resource = arn.strip_prefix(&prefix).ok_or_else(|| {
             invalid("Stream source must belong to the function account and region")
@@ -52,7 +55,7 @@ impl Source {
             if !resource.starts_with("table/") || !resource.contains("/stream/") {
                 return Err(invalid("DynamoDB source must be a stream ARN"));
             }
-            db.query_row("SELECT id,document FROM dynamodb_streams WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|Ok((r.get(0)?,r.get(1)?))).optional()?
+            db.query_row("SELECT id,document FROM dynamodb_streams WHERE account=?1 AND region=?2 AND arn=?3",params![account,ctx.region,arn],|r|Ok((r.get(0)?,r.get(1)?))).optional()?
         } else {
             let name = resource
                 .strip_prefix("stream/")

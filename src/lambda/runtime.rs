@@ -16,9 +16,10 @@ use tokio::{
     task::JoinHandle,
 };
 
-mod credentials;
+pub(super) mod credentials;
 mod idle;
 mod native;
+mod poller;
 mod provisioned;
 #[cfg(all(target_os = "linux", any(feature = "ecr", feature = "discovery")))]
 mod vm;
@@ -35,6 +36,7 @@ pub struct Runtimes {
     provisioned: Mutex<BTreeMap<String, Arc<provisioned::Pool>>>,
     active: concurrency::Active,
     credential_leases: Arc<StdMutex<std::collections::BTreeSet<String>>>,
+    pollers: StdMutex<BTreeMap<String, (std::time::Instant, Arc<poller::Credentials>)>>,
     native_root: PathBuf,
     native_recovered: tokio::sync::OnceCell<()>,
     store: Arc<Store>,
@@ -106,6 +108,7 @@ impl Runtimes {
             provisioned: Mutex::new(BTreeMap::new()),
             active: Arc::new(StdMutex::new(BTreeMap::new())),
             credential_leases: Arc::new(StdMutex::new(std::collections::BTreeSet::new())),
+            pollers: StdMutex::new(BTreeMap::new()),
             native_root: native::prepare(&path)?,
             native_recovered: tokio::sync::OnceCell::new(),
             store,
@@ -989,6 +992,9 @@ impl Runtimes {
     pub(super) async fn invalidate(&self, ctx: &Context, name: &str, version: Option<&str>) {
         self.invalidate_provisioned(ctx, name, version).await;
         let prefix = format!("{}:{}:{name}:", ctx.account, ctx.region);
+        self.pollers.lock().expect("poller credentials").retain(|key, _| {
+            !(key.starts_with(&prefix) && version.is_none_or(|v| key[prefix.len()..] == *v))
+        });
         let slots = self
             .functions
             .lock()
@@ -1009,6 +1015,7 @@ impl Runtimes {
     }
     pub async fn stop_all(&self) {
         self.stopping.send_replace(true);
+        self.pollers.lock().expect("poller credentials").clear();
         self.stop_provisioned().await;
         let slots = self
             .functions

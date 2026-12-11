@@ -20,10 +20,7 @@ use std::collections::BTreeSet;
 #[cfg(feature = "discovery")]
 pub async fn handle_discovered(store: &Store, ctx: &Context, service: &str, action: &str,
     input: &Value, services: Option<&crate::discovery::Discovery>) -> Result<Value, Error> {
-    let mut ctx = ctx.clone();
-    if let Some(snapshot) = crate::iam_identity::resolve(store, &ctx, services, "dynamodb_iam_sources").await? {
-        ctx.identity.as_mut().expect("caller")["_DynamoDbPolicySnapshot"] = snapshot;
-    }
+    let ctx = authorization::resolve(store, ctx, services).await?;
     match service {
         "dynamodb" => handle(store, &ctx, action, input),
         "dynamodbstreams" => streams::handle(store, &ctx, action, input),
@@ -497,7 +494,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     Ok(json!({"TableDescription":describe(db,&table)?}))
 }
 
-fn resource_account<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
+pub(crate) fn resource_account<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
     let prefix = format!("arn:{}:dynamodb:{}:", ctx.partition(), ctx.region);
     resource.strip_prefix(&prefix).and_then(|rest| rest.split_once(':'))
         .map(|(account, _)| account)

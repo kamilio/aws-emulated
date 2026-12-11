@@ -3,6 +3,15 @@ use super::*;
 use crate::{iam_identity, iam_policy};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "discovery")]
+pub(crate) async fn resolve(store: &Store, ctx: &Context, services: Option<&crate::discovery::Discovery>) -> Result<Context, Error> {
+    let mut ctx = ctx.clone();
+    if let Some(snapshot) = iam_identity::resolve(store, &ctx, services, "dynamodb_iam_sources").await? {
+        ctx.identity.as_mut().expect("caller")["_DynamoDbPolicySnapshot"] = snapshot;
+    }
+    Ok(ctx)
+}
+
 fn caller(db: &Connection, ctx: &Context) -> Result<(Context, Value), Error> {
     let Some(id) = iam_identity::identity_id(ctx)? else {
         let mut ctx = ctx.clone();
@@ -70,6 +79,7 @@ pub(crate) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value)
             else {
                 authorize("DescribeStream", arn, input, None)?;
                 authorize("GetShardIterator", arn, input, None)?;
+                if action == "GetLambdaSource" { authorize("GetRecords", arn, input, None)?; }
             }
         }
         "RestoreTableToPointInTime" => {

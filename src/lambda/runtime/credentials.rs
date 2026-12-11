@@ -32,7 +32,7 @@ fn table(db: &Connection, name: &str) -> Result<bool, Error> {
         |r| r.get(0),
     )?)
 }
-fn current(db: &Connection, ctx: &Context, config: &Value) -> Result<(), Error> {
+pub(in crate::lambda) fn current(db: &Connection, ctx: &Context, config: &Value) -> Result<(), Error> {
     let found: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4 AND json_extract(configuration,'$.RevisionId')=?5)", params![ctx.account,ctx.region,config["FunctionName"].as_str(),config["Version"].as_str(),config["RevisionId"].as_str()], |r|r.get(0))?;
     if !found {
         return Err(conflict(

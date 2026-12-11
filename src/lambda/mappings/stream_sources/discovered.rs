@@ -6,6 +6,7 @@ async fn call(
     ctx: &Context,
     action: &str,
     input: &Value,
+    headers: Option<&HeaderMap>,
 ) -> Result<Value, Error> {
     let arn = required(input, "SourceARN")?;
     let (service, prefix) = if arn.contains(":dynamodb:") {
@@ -20,7 +21,7 @@ async fn call(
                 "Independent stream source requires discovery",
             )
         })?
-        .json(ctx, service, &format!("{prefix}.{action}"), input)
+        .json_with_headers(ctx, service, &format!("{prefix}.{action}"), input, headers)
         .await
 }
 
@@ -31,6 +32,7 @@ pub(in crate::lambda::mappings) async fn observation(
     id: Option<&str>,
     input: &Value,
     services: Option<&Discovery>,
+    headers: Option<&HeaderMap>,
 ) -> Result<Option<Observation>, Error> {
     if !matches!(method.as_str(), "POST" | "PUT") {
         return Ok(None);
@@ -88,7 +90,7 @@ pub(in crate::lambda::mappings) async fn observation(
                 }
             }
         }
-        call(services, ctx, "GetLambdaSource", &request).await?
+        call(services, ctx, "GetLambdaSource", &request, headers).await?
     } else {
         json!({})
     };
@@ -115,6 +117,7 @@ pub(in crate::lambda::mappings) async fn read(
     job: &Mapping,
     store: &Store,
     services: Option<&Discovery>,
+    headers: Option<&HeaderMap>,
 ) -> Result<Option<Value>, Error> {
     let identity = {
         let db = store.lock()?;
@@ -140,6 +143,7 @@ pub(in crate::lambda::mappings) async fn read(
         &job.ctx,
         "GetLambdaSource",
         &json!({"SourceARN":arn,"Source":identity}),
+        headers,
     )
     .await?;
     if observed["Source"] != identity {
@@ -169,7 +173,7 @@ pub(in crate::lambda::mappings) async fn read(
         request
     };
     if let Some(request) = selected {
-        let batch = match call(services, &job.ctx, "ReadLambdaSource", &request).await {
+        let batch = match call(services, &job.ctx, "ReadLambdaSource", &request, headers).await {
             Ok(value) => value,
             Err(error) => {
                 if error.code == "ResourceInUseException" {

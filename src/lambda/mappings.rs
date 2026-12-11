@@ -29,17 +29,6 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
-pub(super) fn handle(
-    db: &mut Connection,
-    ctx: &Context,
-    method: &Method,
-    id: Option<&str>,
-    query: &BTreeMap<String, String>,
-    input: &Value,
-) -> Result<Response, Error> {
-    handle_bound(db, ctx, method, id, query, input, None, false)
-}
-
 fn handle_bound(
     db: &mut Connection,
     ctx: &Context,
@@ -185,37 +174,113 @@ fn handle_bound(
     Ok(response)
 }
 
-#[cfg(feature = "discovery")]
-pub(super) async fn handle_discovered(
+pub(super) async fn handle(
     store: &Store,
     ctx: &Context,
     method: &Method,
     id: Option<&str>,
     query: &BTreeMap<String, String>,
     input: &Value,
-    services: Option<&crate::discovery::Discovery>,
+    runtimes: &Runtimes,
 ) -> Result<Response, Error> {
-    let observed = kafka::discovered::observation(store, ctx, method, id, input, services).await?;
-    let observed = match observed {
-        Some(value) => Some(value),
-        None => queue::discovered::observation(store, ctx, method, id, input, services).await?,
-    };
-    let observed = match observed {
-        Some(value) => Some(value),
-        None => {
-            stream_sources::discovered::observation(store, ctx, method, id, input, services).await?
+    let function = if matches!(method.as_str(), "POST" | "PUT") {
+        let db = store.lock()?;
+        let previous = id.map(|id| get(&db, ctx, id)).transpose()?;
+        let source = previous.as_ref().unwrap_or(input)["EventSourceArn"]
+            .as_str()
+            .unwrap_or_default();
+        if source.contains(":dynamodb:") {
+            let target = input["FunctionName"]
+                .as_str()
+                .or_else(|| previous.as_ref().and_then(|v| v["FunctionArn"].as_str()))
+                .ok_or_else(|| invalid("FunctionName is required"))?;
+            let (name, version) = resolve(ctx, target, None)?;
+            Some(load(&db, ctx, &name, &version, false)?.0)
+        } else {
+            None
         }
+    } else {
+        None
     };
-    handle_bound(
-        &mut *store.lock()?,
-        ctx,
-        method,
-        id,
-        query,
-        input,
-        observed.as_ref(),
-        services.is_some(),
-    )
+    let result = async {
+        let access = if let Some(function) = &function {
+            Some(runtimes.poller_access(ctx, function).await?)
+        } else {
+            None
+        };
+        let ctx = access.as_ref().map_or(ctx, |access| &access.ctx);
+        #[cfg(feature = "discovery")]
+        let services = runtimes.services.as_ref();
+        #[cfg(feature = "discovery")]
+        let observed = {
+            let observed =
+                kafka::discovered::observation(store, ctx, method, id, input, services).await?;
+            let observed = match observed {
+                Some(value) => Some(value),
+                None => {
+                    queue::discovered::observation(store, ctx, method, id, input, services).await?
+                }
+            };
+            match observed {
+                Some(value) => Some(value),
+                None => {
+                    stream_sources::discovered::observation(
+                        store,
+                        ctx,
+                        method,
+                        id,
+                        input,
+                        services,
+                        access.as_ref().map(|v| &v.headers),
+                    )
+                    .await?
+                }
+            }
+        };
+        #[cfg(not(feature = "discovery"))]
+        let observed = None;
+        let mut db = store.lock()?;
+        if let Some(function) = &function {
+            runtime::credentials::current(&db, ctx, function)?;
+            // The target can be an alias, which may have moved during credential lookup.
+            let previous = id.map(|id| get(&db, ctx, id)).transpose()?;
+            let target = input["FunctionName"]
+                .as_str()
+                .or_else(|| previous.as_ref().and_then(|v| v["FunctionArn"].as_str()))
+                .ok_or_else(|| invalid("FunctionName is required"))?;
+            let (name, version) = resolve(ctx, target, None)?;
+            let current = load(&db, ctx, &name, &version, false)?.0;
+            if current["RevisionId"] != function["RevisionId"] {
+                return Err(conflict("Function changed during source lookup"));
+            }
+        }
+        handle_bound(&mut db, ctx, method, id, query, input, observed.as_ref(), {
+            #[cfg(feature = "discovery")]
+            {
+                services.is_some()
+            }
+            #[cfg(not(feature = "discovery"))]
+            {
+                false
+            }
+        })
+    }
+    .await;
+    result.map_err(|error| {
+        if function.is_some()
+            && matches!(
+                error.code.as_str(),
+                "AccessDeniedException" | "InvalidClientTokenId" | "ExpiredToken"
+            )
+        {
+            invalid(&format!(
+                "Cannot access stream using the function execution role: {}",
+                error.message
+            ))
+        } else {
+            error
+        }
+    })
 }
 
 fn get(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {

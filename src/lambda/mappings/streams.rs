@@ -384,15 +384,39 @@ pub(super) fn select_shard(
     Ok(None)
 }
 
-pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
+pub(super) async fn run(job: &mut Mapping, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
     let source = required(&job.document, "EventSourceArn")?;
+    // Finish already-persisted failure deliveries even if the function or source was deleted.
     #[cfg(feature = "discovery")]
     if destinations::discovered::finish(store, job, runtimes.services.as_ref()).await? {
         return Ok(());
     }
+    let function = {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        if !queue::current(&tx, job)? {
+            tx.execute("UPDATE lambda_mappings SET claimed=0 WHERE id=?1", [&job.id])?;
+            tx.commit()?;
+            return Ok(());
+        }
+        if destinations::finish(&tx, job)? {
+            tx.commit()?;
+            return Ok(());
+        }
+        let version = aliases::version(&tx, &job.ctx, &job.name, &job.version, true)?;
+        let raw: String = tx.query_row("SELECT configuration FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4", params![job.ctx.account,job.ctx.region,job.name,version], |r| r.get(0)).optional()?.ok_or_else(|| not_found("Function not found"))?;
+        let mut config: Value = serde_json::from_str(&raw)?;
+        if version != job.version { config["FunctionArn"] = json!(function_arn(&job.ctx, &job.name, &job.version)); }
+        tx.commit()?;
+        config
+    };
+    let access = if source.contains(":dynamodb:") {
+        Some(runtimes.poller_access(&job.ctx, &function).await?)
+    } else { None };
+    if let Some(access) = &access { job.ctx = access.ctx.clone(); }
     #[cfg(feature = "discovery")]
     let observed =
-        super::stream_sources::discovered::read(job, store, runtimes.services.as_ref()).await?;
+        super::stream_sources::discovered::read(job, store, runtimes.services.as_ref(), access.as_ref().map(|v| &v.headers)).await?;
     #[cfg(not(feature = "discovery"))]
     let observed: Option<Value> = None;
     #[cfg(all(feature = "discovery", feature = "kinesis"))]
@@ -405,14 +429,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
     let (shard, checkpoint, failures, mut pending, records, function, code) = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
-        let revision: Option<i64> = tx
-            .query_row(
-                "SELECT revision FROM lambda_mappings WHERE id=?1",
-                [&job.id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if revision != Some(job.revision) {
+        if !queue::current(&tx, job)? {
             tx.execute(
                 "UPDATE lambda_mappings SET claimed=0 WHERE id=?1",
                 [&job.id],
@@ -420,10 +437,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             tx.commit()?;
             return Ok(());
         }
-        if destinations::finish(&tx, job)? {
-            tx.commit()?;
-            return Ok(());
-        }
+        runtime::credentials::current(&tx, &job.ctx, &function)?;
         let stream: i64 = tx.query_row(
             "SELECT stream FROM lambda_stream_sources WHERE mapping=?1",
             [&job.id],
@@ -545,12 +559,6 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
                 return Ok(());
             }
         }
-        let version = aliases::version(&tx, &job.ctx, &job.name, &job.version, true)?;
-        let config:String=tx.query_row("SELECT configuration FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![job.ctx.account,job.ctx.region,job.name,version],|r|r.get(0)).optional()?.ok_or_else(||not_found("Function not found"))?;
-        let mut function: Value = serde_json::from_str(&config)?;
-        if version != job.version {
-            function["FunctionArn"] = json!(function_arn(&job.ctx, &job.name, &job.version));
-        }
         let mut records = Vec::new();
         let mut size = 14;
         let mut full = false;
@@ -608,7 +616,7 @@ pub(super) async fn run(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Re
             tx.commit()?;
             return Ok(());
         }
-        let code:Vec<u8>=tx.query_row("SELECT code FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![job.ctx.account,job.ctx.region,job.name,version],|r|r.get(0))?;
+        let code: Vec<u8> = tx.query_row("SELECT code FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4", params![job.ctx.account,job.ctx.region,job.name,function["Version"].as_str()], |r| r.get(0))?;
         tx.commit()?;
         (
             shard, checkpoint, failures, pending, records, function, code,
