@@ -4,9 +4,11 @@ mod authorization;
 mod data_key_pair;
 mod encryption;
 mod secrets;
+mod parameters;
+pub use parameters::handle as parameter_key_operation;
 pub use secrets::handle as secret_key_operation;
-#[cfg(all(feature = "discovery", feature = "secretsmanager"))]
-pub(crate) use authorization::resolve as resolve_secret_caller;
+#[cfg(all(feature = "discovery", any(feature = "secretsmanager", feature = "ssm")))]
+pub(crate) use authorization::resolve as resolve_service_caller;
 mod grants;
 mod import;
 mod listing;
@@ -116,7 +118,7 @@ pub fn router(
                         .get("x-amz-target")
                         .and_then(|h| h.to_str().ok())
                         .and_then(|target| target.strip_prefix("TrentService.").or_else(|| {
-                            matches!(target, "AwsEmulatedKms.SecretsManagerGenerateDataKey" | "AwsEmulatedKms.SecretsManagerDecrypt" | "AwsEmulatedKms.SecretsManagerEncrypt" | "AwsEmulatedKms.DecryptSecretValue" | "AwsEmulatedKms.EncryptSecretValue" | "AwsEmulatedKms.EncryptKinesisRecords" | "AwsEmulatedKms.DecryptKinesisRecords" | "AwsEmulatedKms.EncryptLogEvents" | "AwsEmulatedKms.DecryptLogEvents" | "AwsEmulatedKms.EncryptSqsMessages" | "AwsEmulatedKms.DecryptSqsMessages").then_some(target)
+                            matches!(target, "AwsEmulatedKms.ParameterStoreEncrypt" | "AwsEmulatedKms.ParameterStoreDecrypt" | "AwsEmulatedKms.SecretsManagerGenerateDataKey" | "AwsEmulatedKms.SecretsManagerDecrypt" | "AwsEmulatedKms.SecretsManagerEncrypt" | "AwsEmulatedKms.DecryptSecretValue" | "AwsEmulatedKms.EncryptSecretValue" | "AwsEmulatedKms.EncryptKinesisRecords" | "AwsEmulatedKms.DecryptKinesisRecords" | "AwsEmulatedKms.EncryptLogEvents" | "AwsEmulatedKms.DecryptLogEvents" | "AwsEmulatedKms.EncryptSqsMessages" | "AwsEmulatedKms.DecryptSqsMessages").then_some(target)
                         }))
                         .ok_or_else(|| Error::new("InvalidAction", "Missing KMS action"))?;
                     let input: Value = serde_json::from_slice(&body)?;
@@ -166,6 +168,13 @@ pub async fn dispatch(
 ) -> Result<Value, Error> {
     if let Some(action)=action.strip_prefix("AwsEmulatedKms.").filter(|v|matches!(*v,"EncryptKinesisRecords"|"DecryptKinesisRecords"|"EncryptLogEvents"|"DecryptLogEvents"|"EncryptSqsMessages"|"DecryptSqsMessages")) {
         return stream_records(&store,&ctx,action,&input);
+    }
+    if let Some(action) = action.strip_prefix("AwsEmulatedKms.ParameterStore") {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let result = parameter_key_operation(&tx, &ctx, action, &input)?;
+        tx.commit()?;
+        return Ok(result);
     }
     if let Some(action) = action.strip_prefix("AwsEmulatedKms.SecretsManager") {
         let mut db = store.lock()?;

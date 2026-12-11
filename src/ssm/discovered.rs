@@ -10,6 +10,10 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    let ctx = &authorization::resolve(store, ctx, action, input, services).await?;
+    authorization::check(&*store.lock()?, ctx, action, input)?;
+    #[cfg(feature = "kms")]
+    let ctx = &crate::kms::resolve_service_caller(store, ctx, services).await?;
     if services.is_none() {
         return super::handle(store, ctx, action, input);
     }
@@ -48,12 +52,15 @@ pub async fn handle(
                     read_parameters(
                         store,
                         ctx,
-                        "GetParameter",
-                        &json!({"Name":name,"WithDecryption":input["WithDecryption"]==true}),
+                        "GetParameters",
+                        &json!({"Names":[name],"WithDecryption":input["WithDecryption"]==true}),
                         services,
                     )
                     .await
-                    .map(|mut result| result["Parameter"].take())
+                    .and_then(|mut result| {
+                        result["Parameters"].as_array_mut().and_then(|values| values.pop())
+                            .ok_or_else(|| Error::new("ParameterNotFound", "Parameter does not exist"))
+                    })
                 };
                 match result {
                     Ok(parameter) => parameters.push(parameter),
@@ -112,7 +119,8 @@ async fn read_parameters(
                 decrypt_parameter(ctx, parameter, services).await?;
             }
         }
-        if super::handle_inner(store, ctx, action, input, true)? == snapshot {
+        let current = authorization::resolve(store, ctx, action, input, Some(services)).await?;
+        if super::handle_inner(store, &current, action, input, true)? == snapshot {
             return Ok(result);
         }
     }
@@ -139,14 +147,15 @@ async fn decrypt_parameter(
         required(parameter, "Name")?.trim_start_matches('/')
     );
     let response = services
-        .json(
+        .json_with_headers(
             ctx,
             "kms",
-            "TrentService.Decrypt",
+            "AwsEmulatedKms.ParameterStoreDecrypt",
             &json!({"CiphertextBlob":parameter["Value"],"EncryptionContext":{"PARAMETER_ARN":arn}}),
+            Some(&crate::request_metadata::caller_headers()),
         )
         .await
-        .map_err(|error| Error::new("InvalidKeyId", error.message))?;
+        .map_err(key_error)?;
     let bytes = STANDARD
         .decode(required(&response, "Plaintext")?)
         .map_err(|_| Error::internal("Invalid KMS plaintext encoding"))?;
@@ -165,6 +174,7 @@ async fn put(
     for _ in 0..3 {
         let (before, mut parameter, value) = {
             let db = store.lock()?;
+            authorization::check(&db, ctx, "PutParameter", input)?;
             prepare_put(&db, ctx, input, !cfg!(feature = "ec2"))?
         };
         let stored = if parameter["DataType"] == "aws:ec2:image" && !cfg!(feature = "ec2") {
@@ -175,15 +185,17 @@ async fn put(
                 .as_str()
                 .unwrap_or("alias/aws/ssm")
                 .to_owned();
-            let result = services.json(ctx,"kms","TrentService.Encrypt",&json!({"KeyId":requested,"Plaintext":STANDARD.encode(value.as_bytes()),"EncryptionAlgorithm":"SYMMETRIC_DEFAULT","EncryptionContext":{"PARAMETER_ARN":parameter["ARN"]}})).await.map_err(|error| Error::new("InvalidKeyId",error.message))?;
+            let result = services.json_with_headers(ctx,"kms","AwsEmulatedKms.ParameterStoreEncrypt",&json!({"KeyId":requested,"Plaintext":STANDARD.encode(value.as_bytes()),"EncryptionAlgorithm":"SYMMETRIC_DEFAULT","EncryptionContext":{"PARAMETER_ARN":parameter["ARN"]}}),Some(&crate::request_metadata::caller_headers())).await.map_err(key_error)?;
             parameter["KeyId"] = json!(requested);
             parameter["ResolvedKeyId"] = json!(required(&result, "KeyId")?);
             required(&result, "CiphertextBlob")?.to_owned()
         } else {
             return super::handle(store, ctx, "PutParameter", input);
         };
+        let current_ctx = authorization::resolve(store, ctx, "PutParameter", input, Some(services)).await?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;
+        authorization::check(&tx, &current_ctx, "PutParameter", input)?;
         let current = match load(&tx, ctx, required(&parameter, "Name")?) {
             Ok(value) => Some(value),
             Err(error) if error.code == "ParameterNotFound" && before.is_none() => None,

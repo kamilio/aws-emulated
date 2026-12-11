@@ -1635,7 +1635,8 @@ impl Store {
         )?;
         #[cfg(feature = "ssm")]
         connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS ssm_parameters (
+            "CREATE TABLE IF NOT EXISTS ssm_iam_sources(account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,identity_id));
+            CREATE TABLE IF NOT EXISTS ssm_parameters (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,
                 name TEXT NOT NULL,

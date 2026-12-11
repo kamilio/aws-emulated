@@ -2657,7 +2657,7 @@ async fn dispatch(
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" => ec2::msk_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "kms")]
-        "AwsEmulatedKms" if request.action.starts_with("SecretsManager") => aws_mock::kms::dispatch_discovered(app.store.clone(),context.clone(),format!("AwsEmulatedKms.{}",request.action),request.input.clone(),app.services.as_ref()).await,
+        "AwsEmulatedKms" if request.action.starts_with("SecretsManager") || request.action.starts_with("ParameterStore") => aws_mock::kms::dispatch_discovered(app.store.clone(),context.clone(),format!("AwsEmulatedKms.{}",request.action),request.input.clone(),app.services.as_ref()).await,
         #[cfg(feature = "kms")]
         "AwsEmulatedKms" if matches!(request.action.as_str(),"EncryptKinesisRecords"|"DecryptKinesisRecords"|"EncryptLogEvents"|"DecryptLogEvents"|"EncryptSqsMessages"|"DecryptSqsMessages") => aws_mock::kms::stream_records(&app.store,&context,&request.action,&request.input),
         #[cfg(feature = "kms")]

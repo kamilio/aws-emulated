@@ -13,7 +13,7 @@ pub async fn handle(
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
     #[cfg(feature="kms")]
-    let ctx = &crate::kms::resolve_secret_caller(store,ctx,services).await?;
+    let ctx = &crate::kms::resolve_service_caller(store,ctx,services).await?;
     let ctx = &authorization::resolve(store,ctx,services).await?;
     authorization::check(&*store.lock()?,ctx,action,input)?;
     // Existing secrets keep their KMS owner when modules are added or removed.

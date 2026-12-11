@@ -309,6 +309,9 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
                     | "aws:sourceaccount"
                     | "aws:principalorgid"
                     | "aws:tagkeys"
+                    | "ssm:overwrite"
+                    | "ssm:recursive"
+                    | "ssm:policies"
                     | "secretsmanager:secretid"
                     | "secretsmanager:secretprimaryregion"
                     | "secretsmanager:name"
@@ -330,6 +333,7 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
                 && !key.starts_with("aws:resourcetag/")
                 && !key.starts_with("aws:requesttag/")
                 && !key.starts_with("secretsmanager:resourcetag/")
+                && !key.starts_with("ssm:resourcetag/")
                 && !key.starts_with("kms:encryptioncontext:")
             {
                 return Err(Error::unsupported(&format!("IAM condition key {key}")));
@@ -616,6 +620,7 @@ mod tests {
     feature = "elasticache",
     feature = "rdsdata",
     feature = "secretsmanager",
+    feature = "ssm",
     feature = "kms"
 ))]
 pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, Value> {
@@ -682,7 +687,7 @@ pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, 
     context
 }
 
-#[cfg(any(feature = "rdsdata", feature = "secretsmanager", feature = "kms"))]
+#[cfg(any(feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm"))]
 pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resource: &str,
     conditions: &BTreeMap<String, Value>, policy: &Value, require_resource_policy: bool) -> Result<bool, Error> {
     let identity = ctx.identity.as_ref().expect("resolved caller");

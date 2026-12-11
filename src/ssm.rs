@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 pub mod events;
 mod public;
+mod authorization;
 mod reference;
 #[cfg(feature = "discovery")]
 mod discovered;
@@ -74,6 +75,7 @@ fn handle_inner(
     let decrypt = input["WithDecryption"] == true && !defer_decryption;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    authorization::check(&tx, ctx, action, input)?;
     let result = match action {
         "PutParameter" => put(&tx, ctx, input)?,
         "GetParameter" => {
@@ -767,24 +769,13 @@ fn encrypt(
             .as_str()
             .unwrap_or("alias/aws/ssm")
             .to_owned();
-        let alias_arn = format!(
-            "arn:{}:kms:{}:{}:alias/aws/ssm",
-            ctx.partition(),
-            ctx.region,
-            ctx.account
-        );
-        let key = if requested == "alias/aws/ssm" || requested == alias_arn {
-            crate::kms::default_service_key(db, ctx, "ssm")
-        } else {
-            crate::kms::key_arn(db, ctx, &requested)
-        }
-        .map_err(|error| Error::new("InvalidKeyId", error.message))?;
+        let result = crate::kms::parameter_key_operation(db, ctx, "Encrypt", &json!({
+            "KeyId":requested,"Plaintext":STANDARD.encode(value.as_bytes()),
+            "EncryptionContext":{"PARAMETER_ARN":parameter["ARN"]}
+        })).map_err(key_error)?;
         parameter["KeyId"] = json!(requested);
-        let context = json!({"PARAMETER_ARN":parameter["ARN"]});
-        let ciphertext = crate::kms::encrypt_data(db, ctx, &key, value.as_bytes(), &context)
-            .map_err(|error| Error::new("InvalidKeyId", error.message))?;
-        parameter["ResolvedKeyId"] = json!(key);
-        Ok(STANDARD.encode(ciphertext))
+        parameter["ResolvedKeyId"] = result["KeyId"].clone();
+        Ok(required(&result, "CiphertextBlob")?.to_owned())
     }
     #[cfg(not(feature = "kms"))]
     Err(Error::unsupported("SecureString requires the kms feature"))
@@ -793,24 +784,26 @@ fn encrypt(
 fn decrypt_value(db: &Connection, ctx: &Context, version: &Value) -> Result<String, Error> {
     #[cfg(feature = "kms")]
     {
-        let ciphertext = STANDARD
-            .decode(required(version, "Value")?)
-            .map_err(|_| Error::internal("Invalid stored parameter ciphertext"))?;
-        let context = json!({"PARAMETER_ARN":version["ARN"]});
-        let plaintext = crate::kms::decrypt_data(
-            db,
-            ctx,
-            required(version, "ResolvedKeyId")?,
-            &ciphertext,
-            &context,
-        )
-        .map_err(|error| Error::new("InvalidKeyId", error.message))?;
+        let result = crate::kms::parameter_key_operation(db, ctx, "Decrypt", &json!({
+            "KeyId":required(version, "ResolvedKeyId")?,"CiphertextBlob":required(version, "Value")?,
+            "EncryptionContext":{"PARAMETER_ARN":version["ARN"]}
+        })).map_err(key_error)?;
+        let plaintext = STANDARD.decode(required(&result, "Plaintext")?)
+            .map_err(|_| Error::internal("Invalid KMS plaintext encoding"))?;
         String::from_utf8(plaintext).map_err(|_| Error::internal("Invalid parameter plaintext"))
     }
     #[cfg(not(feature = "kms"))]
     Err(Error::unsupported(
         "Decrypting this SecureString requires the kms feature",
     ))
+}
+#[cfg(any(feature = "kms", feature = "discovery"))]
+fn key_error(error: Error) -> Error {
+    if matches!(error.code.as_str(), "AccessDeniedException" | "InvalidClientTokenId" | "ExpiredToken") {
+        error
+    } else {
+        Error::new("InvalidKeyId", error.message)
+    }
 }
 fn matches_filter(parameter: &Value, filter: &Value, by_path: bool) -> Result<bool, Error> {
     let key = required(filter, "Key")?;

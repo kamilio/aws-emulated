@@ -215,8 +215,8 @@ def test_default_secure_string_key_is_persistent_shared_and_protected(emulator):
     alias = kms.list_aliases(KeyId=key["KeyId"])["Aliases"][0]
     for index, identifier in enumerate((alias["AliasName"], alias["AliasArn"])):
         ssm.put_parameter(Name=f"/explicit-default-{index}", Type="SecureString", KeyId=identifier, Value="same-key")
-    assert {key["KeyId"] for key in kms.list_keys()["Keys"]} == catalog
-    assert key["KeyId"] in catalog
+    assert {key["KeyId"] for key in kms.list_keys()["Keys"]} == catalog | {key["KeyId"]}
+    assert key["KeyId"] not in catalog
     assert ssm.get_parameter_history(Name="/default-secret")["Parameters"][0]["KeyId"] == "alias/aws/ssm"
     with sqlite3.connect(database) as db:
         assert all("managed-key-secret" not in row[0] for row in db.execute("SELECT document FROM ssm_versions"))
