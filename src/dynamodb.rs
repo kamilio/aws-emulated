@@ -4,6 +4,7 @@ mod expressions;
 mod indexes;
 mod legacy;
 mod pitr;
+mod policy;
 mod query;
 pub mod streams;
 mod transactions;
@@ -136,6 +137,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
         "CreateTable" => create(&tx, ctx, input)?,
+        "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => policy::handle(&tx, ctx, action, input)?,
         "RestoreTableToPointInTime" => pitr::restore(&tx, ctx, input)?,
         "TransactGetItems" | "TransactWriteItems" => transactions::handle(&tx, ctx, action, input)?,
         "ListTables" => {
@@ -312,19 +314,20 @@ fn arn(ctx: &Context, name: &str) -> String {
     )
 }
 fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Table, Error> {
-    let name = if name.starts_with("arn:") {
+    let (account, name) = if name.starts_with("arn:") {
         let short = name.rsplit('/').next().unwrap_or_default();
-        if arn(ctx, short) != name {
+        let account = resource_account(ctx, name)?;
+        if format!("arn:{}:dynamodb:{}:{account}:table/{short}", ctx.partition(), ctx.region) != name {
             return Err(Error::new(
                 "ResourceNotFoundException",
                 "Table does not exist in this account and region",
             ));
         }
-        short
+        (account, short)
     } else {
-        name
+        (ctx.account.as_str(), name)
     };
-    let row = db.query_row("SELECT id,description,tags FROM dynamodb_tables WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))).optional()?.ok_or_else(||Error::new("ResourceNotFoundException","Requested resource not found"))?;
+    let row = db.query_row("SELECT id,description,tags FROM dynamodb_tables WHERE account=?1 AND region=?2 AND name=?3",params![account,ctx.region,name],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))).optional()?.ok_or_else(||Error::new("ResourceNotFoundException","Requested resource not found"))?;
     Ok(Table {
         id: row.0,
         description: serde_json::from_str(&row.1)?,
@@ -376,7 +379,7 @@ fn describe(db: &Connection, table: &Table) -> Result<Value, Error> {
     Ok(value)
 }
 fn reject_features(input: &Value) -> Result<(), Error> {
-    for field in ["SSESpecification", "OnDemandThroughput", "WarmThroughput", "ResourcePolicy"] {
+    for field in ["SSESpecification", "OnDemandThroughput", "WarmThroughput"] {
         let Some(value) = input.get(field) else {
             continue;
         };
@@ -488,7 +491,18 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     let mut table = load(db, ctx, name)?;
     streams::configure(db, ctx, &mut table, input)?;
     save(db, &table)?;
+    if let Some(document) = input.get("ResourcePolicy") {
+        policy::handle(db, ctx, "PutResourcePolicy", &json!({"ResourceArn":table.description["TableArn"],"Policy":document}))?;
+    }
     Ok(json!({"TableDescription":describe(db,&table)?}))
+}
+
+fn resource_account<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, Error> {
+    let prefix = format!("arn:{}:dynamodb:{}:", ctx.partition(), ctx.region);
+    resource.strip_prefix(&prefix).and_then(|rest| rest.split_once(':'))
+        .map(|(account, _)| account)
+        .filter(|account| account.len() == 12 && account.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| Error::new("ResourceNotFoundException", "Resource does not exist in this partition and region"))
 }
 
 fn key(table: &Table, item: &Value, exact: bool) -> Result<String, Error> {
@@ -800,6 +814,7 @@ pub(crate) fn workflow_task(
     input: &Value,
 ) -> Result<Value, Error> {
     legacy::validate_generation(input)?;
+    authorization::check(db, ctx, action, input)?;
     let table = load(db, ctx, required(input, "TableName")?)?;
     let result = match action {
         "PutItem" | "GetItem" | "DeleteItem" => item_action(db, &table, action, input),

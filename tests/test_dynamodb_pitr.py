@@ -79,8 +79,9 @@ def test_recovery_configuration_validation_reset_and_account_region_isolation(em
         response = requests.post(endpoint, headers={'X-Amz-Target': 'DynamoDB_20120810.UpdateContinuousBackups'}, json={'TableName': 'records', 'PointInTimeRecoverySpecification': {'PointInTimeRecoveryEnabled': True, 'RecoveryPeriodInDays': days}}, timeout=10)
         assert response.status_code == 400 and response.json()['__type'] == 'ValidationException'
     assert recovery(ddb)['RecoveryPeriodInDays'] == 7
-    for other in [client(endpoint, account='111222333444'), client(endpoint, region='eu-west-1')]:
-        with pytest.raises(ClientError, match='ResourceNotFoundException'):
+    for other, expected in [(client(endpoint, account='111222333444'), 'AccessDeniedException'),
+                            (client(endpoint, region='eu-west-1'), 'ResourceNotFoundException')]:
+        with pytest.raises(ClientError, match=expected):
             other.restore_table_to_point_in_time(SourceTableArn=source['TableArn'], TargetTableName='isolated', UseLatestRestorableTime=True)
     for at in [initial['EarliestRestorableDateTime'] - dt.timedelta(seconds=1), dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)]:
         with pytest.raises(ClientError, match='InvalidRestoreTimeException'): restore(ddb, 'invalid-time', at)

@@ -327,10 +327,10 @@ def test_nested_conditions_preserve_depth_limit_for_signed_callers(owners):
         ConditionExpression='('*128+'attribute_not_exists(pk)'+')'*128)
 
 
-def test_unsupported_resource_policy_is_not_silently_discarded(owners):
+def test_create_policy_cannot_silently_lock_out_its_author(owners):
     o=owners
-    response=error('NotImplemented',o['root'].create_table,TableName='PolicyTable',KeySchema=[{'AttributeName':'pk','KeyType':'HASH'}],
+    response=error('ValidationException',o['root'].create_table,TableName='PolicyTable',KeySchema=[{'AttributeName':'pk','KeyType':'HASH'}],
         AttributeDefinitions=[{'AttributeName':'pk','AttributeType':'S'}],BillingMode='PAY_PER_REQUEST',
         ResourcePolicy=policy({'Effect':'Deny','Principal':'*','Action':'dynamodb:*','Resource':'*'}))
-    assert 'ResourcePolicy' in response['Error']['Message']
+    assert 'update the resource policy' in response['Error']['Message']
     error('ResourceNotFoundException',o['root'].describe_table,TableName='PolicyTable')

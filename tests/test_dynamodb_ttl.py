@@ -59,7 +59,8 @@ def test_dynamodb_ttl_rejects_invalid_settings_and_isolates_accounts_and_regions
     ttl(ddb,name,attribute='x'*255)
     for region,account in [('us-west-2','test'),('us-east-1','111111111111')]:
         other=service(endpoint,'dynamodb',region=region,account=account)
-        with pytest.raises(ClientError,match='ResourceNotFoundException'):description(other,arn)
+        expected='ResourceNotFoundException' if region!='us-east-1' else 'AccessDeniedException'
+        with pytest.raises(ClientError,match=expected):description(other,arn)
         with pytest.raises(ClientError,match='ResourceNotFoundException'):ttl(other,name)
         table(other,name)
         assert description(other,name)=={'TimeToLiveStatus':'DISABLED'}

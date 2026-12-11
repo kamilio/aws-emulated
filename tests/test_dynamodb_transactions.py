@@ -296,10 +296,11 @@ def test_transaction_cross_account_arn_and_missing_table_cannot_partially_write(
     _, endpoint, _ = emulator()
     ddb = client(endpoint)
     table(ddb)
-    for other_table in ["missing-table", "arn:aws:dynamodb:us-east-1:111222333444:table/records"]:
+    for other_table, expected in [("missing-table", "ResourceNotFoundException"),
+                                  ("arn:aws:dynamodb:us-east-1:111222333444:table/records", "AccessDeniedException")]:
         with pytest.raises(ClientError) as error:
             ddb.transact_write_items(TransactItems=[put("records", {"pk": {"S": "new"}}), put(other_table, {"pk": {"S": "other"}})])
-        assert error.value.response["Error"]["Code"] == "ResourceNotFoundException"
+        assert error.value.response["Error"]["Code"] == expected
         assert ddb.scan(TableName="records")["Count"] == 0
 
 

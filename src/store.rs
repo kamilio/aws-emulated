@@ -1175,6 +1175,13 @@ impl Store {
                 trimmed INTEGER NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS dynamodb_streams_table ON dynamodb_streams(table_id,closed);
+            CREATE TABLE IF NOT EXISTS dynamodb_resource_policies (
+                arn TEXT PRIMARY KEY,
+                table_id INTEGER REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
+                stream_id INTEGER REFERENCES dynamodb_streams(id) ON DELETE CASCADE,
+                policy TEXT, revision TEXT, updated REAL NOT NULL,
+                CHECK ((table_id IS NULL) != (stream_id IS NULL))
+            );
             CREATE TABLE IF NOT EXISTS dynamodb_stream_records (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 stream INTEGER NOT NULL REFERENCES dynamodb_streams(id) ON DELETE CASCADE,

@@ -76,7 +76,7 @@ pub(super) fn configure(
     let shard = format!("shardId-{millis:020}-{}", uuid::Uuid::new_v4().simple());
     let first:i64=db.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='dynamodb_stream_records'),0)+1",[],|r|r.get(0))?;
     let doc = json!({"StreamArn":arn,"StreamLabel":label,"StreamStatus":"ENABLED","StreamViewType":view,"CreationRequestDateTime":millis as f64/1000.0,"TableName":table.description["TableName"],"KeySchema":table.description["KeySchema"],"Shards":[{"ShardId":shard,"SequenceNumberRange":{"StartingSequenceNumber":sequence(first)}}]});
-    db.execute("INSERT INTO dynamodb_streams(table_id,account,region,name,arn,document) VALUES(?1,?2,?3,?4,?5,?6)",params![table.id,ctx.account,ctx.region,table.description["TableName"].as_str(),arn,doc.to_string()])?;
+    db.execute("INSERT INTO dynamodb_streams(table_id,account,region,name,arn,document) VALUES(?1,?2,?3,?4,?5,?6)",params![table.id,resource_account(ctx,&arn)?,ctx.region,table.description["TableName"].as_str(),arn,doc.to_string()])?;
     table.description["StreamSpecification"] = spec.clone();
     table.description["LatestStreamArn"] = json!(arn);
     table.description["LatestStreamLabel"] = json!(label);
@@ -192,8 +192,8 @@ pub(super) fn emit(
     )?;
     Ok(())
 }
-fn load(db: &Connection, ctx: &Context, arn: &str) -> Result<(i64, Value, i64), Error> {
-    let (id,doc,trimmed):(i64,String,i64)=db.query_row("SELECT id,document,trimmed FROM dynamodb_streams WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(missing)?;
+pub(super) fn load(db: &Connection, ctx: &Context, arn: &str) -> Result<(i64, Value, i64), Error> {
+    let (id,doc,trimmed):(i64,String,i64)=db.query_row("SELECT id,document,trimmed FROM dynamodb_streams WHERE account=?1 AND region=?2 AND arn=?3",params![resource_account(ctx,arn)?,ctx.region,arn],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(missing)?;
     Ok((id, serde_json::from_str(&doc)?, trimmed))
 }
 fn token(db: &Connection, ctx: &Context, stream: i64, position: i64) -> Result<String, Error> {

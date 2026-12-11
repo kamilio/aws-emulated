@@ -46,6 +46,7 @@ pub(super) fn handle(
     };
     let mut actions = Vec::new();
     let mut payload_size = 0;
+    let mut table_account = None;
     // Validate the envelope and typed values before any operation can write.
     for item in items {
         let object = item
@@ -81,17 +82,15 @@ pub(super) fn handle(
         }
         let name = required(&args, "TableName")?;
         let table_arn = if name.starts_with("arn:") {
-            let short = name.rsplit('/').next().unwrap_or_default();
-            if arn(ctx, short) != name {
-                return Err(Error::new(
-                    "ResourceNotFoundException",
-                    "Table does not exist in this account and region",
-                ));
-            }
             name.to_owned()
         } else {
             arn(ctx, name)
         };
+        let account = super::resource_account(ctx, &table_arn)?;
+        if table_account.as_deref().is_some_and(|previous| previous != account) {
+            return Err(invalid("Transaction tables must belong to the same AWS account"));
+        }
+        table_account = Some(account.to_owned());
         args["TableName"] = json!(table_arn);
         payload_size += values::item(&mut args[if operation == "Put" { "Item" } else { "Key" }])?;
         if let Some(values) = args.get_mut("ExpressionAttributeValues") {

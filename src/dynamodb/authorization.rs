@@ -3,20 +3,33 @@ use super::*;
 use crate::{iam_identity, iam_policy};
 use std::collections::BTreeMap;
 
-pub(crate) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<(), Error> {
-    let Some(id) = iam_identity::identity_id(ctx)? else { return Ok(()); };
+fn caller(db: &Connection, ctx: &Context) -> Result<(Context, Value), Error> {
+    let Some(id) = iam_identity::identity_id(ctx)? else {
+        let mut ctx = ctx.clone();
+        if ctx.identity.is_none() {
+            ctx.identity = Some(json!({"Arn":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account),"UserId":ctx.account}));
+        }
+        let snapshot = json!({"Entity":ctx.identity,"Policies":[],"Boundary":null});
+        return Ok((ctx, snapshot));
+    };
     let remote: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM dynamodb_iam_sources WHERE account=?1 AND partition=?2 AND identity_id=?3 AND source='iam')",
         params![ctx.account, ctx.partition(), id], |r| r.get(0))?;
     let snapshot = if remote {
         ctx.identity.as_ref().and_then(|v| v.get("_DynamoDbPolicySnapshot")).cloned()
-            .ok_or_else(|| iam_identity::access_denied(ctx, &format!("dynamodb:{action}"), "*"))?
+            .ok_or_else(|| iam_identity::access_denied(ctx, "DynamoDB policy lookup", "*"))?
     } else { iam_identity::snapshot(db, ctx, id)? };
     if !snapshot["Entity"].is_object() {
-        return Err(iam_identity::access_denied(ctx, &format!("dynamodb:{action}"), "*"));
+        return Err(iam_identity::access_denied(ctx, "DynamoDB policy lookup", "*"));
     }
+    Ok((ctx.clone(), snapshot))
+}
+
+pub(crate) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<(), Error> {
+    let (ctx, snapshot) = caller(db, ctx)?;
+    let ctx = &ctx;
     let authorize = |action: &str, name: &str, input: &Value, enclosing: Option<&str>| {
-        request(db, ctx, &snapshot, action, name, input, enclosing)
+        request(db, ctx, &snapshot, action, name, input, enclosing, None)
     };
     match action {
         "BatchGetItem" | "BatchWriteItem" => {
@@ -63,21 +76,46 @@ pub(crate) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value)
             authorize(action, input["SourceTableArn"].as_str().or_else(|| input["SourceTableName"].as_str()).unwrap_or("*"), input, None)?;
             authorize(action, required(input,"TargetTableName")?, input, None)?;
         }
-        "TagResource" | "UntagResource" | "ListTagsOfResource" => authorize(action, required(input,"ResourceArn")?, input, None)?,
+        "TagResource" | "UntagResource" | "ListTagsOfResource" | "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => authorize(action, required(input,"ResourceArn")?, input, None)?,
         _ => {
             let name = input["TableName"].as_str().unwrap_or("*");
             authorize(action, name, input, None)?;
             if action == "CreateTable" && input["Tags"].as_array().is_some_and(|v| !v.is_empty()) {
                 authorize("TagResource", name, input, None)?;
             }
+            if action == "CreateTable" && input.get("ResourcePolicy").is_some() {
+                authorize("PutResourcePolicy", name, input, None)?;
+            }
         }
     }
     Ok(())
 }
 
+pub(super) fn retains_access(db: &Connection, ctx: &Context, resource: &str, policy: &Value) -> Result<bool, Error> {
+    let (ctx, snapshot) = caller(db, ctx)?;
+    match request(db, &ctx, &snapshot, "PutResourcePolicy", resource, &json!({}), None, Some(policy)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.code == "AccessDeniedException" => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn request(db: &Connection, ctx: &Context, snapshot: &Value, action: &str, name: &str,
-    input: &Value, enclosing: Option<&str>) -> Result<(), Error> {
+    input: &Value, enclosing: Option<&str>, replacement: Option<&Value>) -> Result<(), Error> {
     let resource = if name == "*" || name.starts_with("arn:") { name.to_owned() } else { arn(ctx, name) };
+    let cross_account = resource != "*" && resource_account(ctx, &resource)? != ctx.account;
+    if cross_account && !matches!(action, "GetItem" | "PutItem" | "UpdateItem" | "DeleteItem" | "ConditionCheckItem"
+        | "BatchGetItem" | "BatchWriteItem" | "Query" | "Scan" | "DescribeTable" | "UpdateTable" | "DeleteTable"
+        | "TagResource" | "UntagResource" | "ListTagsOfResource" | "DescribeStream" | "GetShardIterator" | "GetRecords") {
+        return Err(iam_identity::access_denied(ctx, &format!("dynamodb:{action}"), &resource));
+    }
+    // The owning root can remove a policy even when it explicitly denies that principal.
+    if action == "DeleteResourcePolicy" && !cross_account
+        && ctx.identity.as_ref().and_then(|v|v["Arn"].as_str()).is_some_and(|arn|arn.ends_with(":root")) {
+        return Ok(());
+    }
+    let saved = if action == "CreateTable" { Value::Null } else { policy::load(db, &resource)? };
+    let policy = replacement.unwrap_or(&saved);
     let table_name = name.split("/stream/").next().expect("name");
     let table = match load(db, ctx, table_name) {
         Ok(table) => Some(table),
@@ -105,7 +143,13 @@ fn request(db: &Connection, ctx: &Context, snapshot: &Value, action: &str, name:
         resources.push(format!("{resource}/index/{index}"));
     }
     for resource in resources {
-        if !iam_policy::grants(snapshot, ctx, &action, &resource, &conditions, &Value::Null, false)? {
+        let allowed = |conditions: &BTreeMap<String, Value>| -> Result<bool, Error> {
+            if cross_account && !iam_policy::grants(snapshot, ctx, &action, &resource, conditions, &Value::Null, false)? {
+                return Ok(false);
+            }
+            iam_policy::grants(snapshot, ctx, &action, &resource, conditions, policy, cross_account)
+        };
+        if !allowed(&conditions)? {
             return Err(iam_identity::access_denied(ctx, &action, &resource));
         }
         if conditions.contains_key("dynamodb:returnvalues")
@@ -114,7 +158,7 @@ fn request(db: &Connection, ctx: &Context, snapshot: &Value, action: &str, name:
             // Failure images can disclose the old item even when successful writes return NONE.
             let mut failure_context = conditions.clone();
             failure_context.insert("dynamodb:returnvalues".into(), failure.clone());
-            if !iam_policy::grants(snapshot, ctx, &action, &resource, &failure_context, &Value::Null, false)? {
+            if !allowed(&failure_context)? {
                 return Err(iam_identity::access_denied(ctx, &action, &resource));
             }
         }
