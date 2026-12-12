@@ -68,6 +68,17 @@ def test_default_deny_prevents_mutations_and_publish_batch_uses_publish_grant(ow
     denied(c.set_topic_attributes,TopicArn=arn,AttributeName='DisplayName',AttributeValue='forbidden')
 
 
+def test_legacy_receive_action_allows_restoring_terraform_default_policy(owners):
+    o=owners;arn=o['topics'][0]
+    default=json.loads(o['root'].get_topic_attributes(TopicArn=arn)['Attributes']['Policy'])
+    # Terraform restores this AWS legacy action when deleting aws_sns_topic_policy.
+    default['Statement'][0]['Action'].append('SNS:Receive')
+    topic_policy(o,arn,resource('*','sns:Publish',arn))
+    o['root'].set_topic_attributes(TopicArn=arn,AttributeName='Policy',AttributeValue=json.dumps(default))
+    assert json.loads(o['root'].get_topic_attributes(TopicArn=arn)['Attributes']['Policy'])==default
+    o['root'].delete_topic(TopicArn=arn)
+
+
 def test_topic_grants_and_explicit_denies_apply_to_users_and_root(owners):
     o=owners;arn=o['topics'][0]
     topic_policy(o,arn,resource(o['user']['Arn'],'sns:Publish',arn))

@@ -30,7 +30,7 @@ pub(super) fn validate(document: &str, arn: &str) -> Result<(), Error> {
         if actions.is_empty() || actions.iter().any(|a| !matches!(a.to_ascii_lowercase().as_str(),
             "*" | "sns:*" | "sns:addpermission" | "sns:deletetopic" | "sns:getdataprotectionpolicy"
             | "sns:gettopicattributes" | "sns:listsubscriptionsbytopic" | "sns:listtagsforresource"
-            | "sns:publish" | "sns:putdataprotectionpolicy" | "sns:removepermission" | "sns:settopicattributes" | "sns:subscribe")) {
+            | "sns:publish" | "sns:putdataprotectionpolicy" | "sns:receive" | "sns:removepermission" | "sns:settopicattributes" | "sns:subscribe")) {
             return Err(invalid());
         }
         let principal = match (statement.get("Principal"),statement.get("NotPrincipal")) {
