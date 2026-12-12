@@ -89,6 +89,39 @@ fn aws(endpoint: &str, service: &str, operation: &str, input: Value) -> Value {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 }
+async fn roles(root: &Path) -> Process {
+    let (process, endpoints) =
+        start(root, "roles", &std::env::var("AWS_MOCK_BINARY").unwrap()).await;
+    aws(
+        endpoints["iam"].as_str().unwrap(),
+        "iam",
+        "create-role",
+        json!({
+            "RoleName":"scheduler", "AssumeRolePolicyDocument":json!({"Version":"2012-10-17", "Statement":[{
+                "Effect":"Allow", "Action":"sts:AssumeRole", "Principal":{"Service":"scheduler.amazonaws.com"}
+            }]}).to_string()
+        }),
+    );
+    aws(
+        endpoints["iam"].as_str().unwrap(),
+        "iam",
+        "put-role-policy",
+        json!({
+            "RoleName":"scheduler", "PolicyName":"targets", "PolicyDocument":json!({"Version":"2012-10-17", "Statement":[{
+                "Effect":"Allow", "Action":["sqs:SendMessage","sns:Publish","lambda:InvokeFunction","kinesis:PutRecord","events:PutEvents","states:StartExecution","kms:GenerateDataKey","kms:Decrypt"], "Resource":"*"
+            }]}).to_string()
+        }),
+    );
+    process
+}
+fn role_endpoints(root: &Path, mut endpoints: Value) -> Value {
+    let roles: Value =
+        serde_json::from_slice(&std::fs::read(root.join("roles/endpoint.json")).unwrap()).unwrap();
+    for service in ["iam", "sts"] {
+        endpoints[service] = roles["services"][service].clone();
+    }
+    endpoints
+}
 fn db(root: &Path, name: &str) -> rusqlite::Connection {
     rusqlite::Connection::open(root.join(name).join("state.sqlite")).unwrap()
 }
@@ -120,6 +153,7 @@ async fn scheduled_local_queue_uses_independent_kms() {
             .join(format!("scheduler-kms-{}", uuid::Uuid::new_v4())),
     );
     std::fs::create_dir_all(&root.0).unwrap();
+    let _roles = roles(&root.0).await;
     let (_key, keys) = start(&root.0, "kms", &kms).await;
     let ke = keys["kms"].as_str().unwrap();
     let key = aws(ke, "kms", "create-key", json!({}))["KeyMetadata"]["Arn"]
@@ -128,7 +162,7 @@ async fn scheduled_local_queue_uses_independent_kms() {
         .to_owned();
     std::fs::write(
         root.0.join("discovery.json"),
-        json!({"services":keys}).to_string(),
+        json!({"services":role_endpoints(&root.0,keys.clone())}).to_string(),
     )
     .unwrap();
     let (_process, endpoints) = start(&root.0, "scheduler", &source).await;
@@ -183,7 +217,7 @@ async fn scheduled_local_queue_uses_independent_kms() {
 fn discover(root: &Path, endpoints: Value) {
     std::fs::write(
         root.join("discovery.new"),
-        json!({"services":endpoints}).to_string(),
+        json!({"services":role_endpoints(root,endpoints)}).to_string(),
     )
     .unwrap();
     std::fs::rename(root.join("discovery.new"), root.join("discovery.json")).unwrap();
@@ -241,6 +275,7 @@ async fn retained_owners_and_terminal_requests_survive_restarts_and_module_chang
             .join(format!("scheduler-kms-native-{}", uuid::Uuid::new_v4())),
     );
     std::fs::create_dir_all(&root.0).unwrap();
+    let _roles = roles(&root.0).await;
     let (key_process, keys) = start(&root.0, "kms", &kms).await;
     let ke = keys["kms"].as_str().unwrap();
     discover(&root.0, keys.clone());
@@ -381,12 +416,13 @@ async fn terraform_encrypted_lifecycle(version: &str) {
             .join(format!("sktf-{}", uuid::Uuid::new_v4())),
     );
     std::fs::create_dir_all(root.0.join("s")).unwrap();
+    let _roles = roles(&root.0).await;
     let (key_process, keys) = start(&root.0, "kms", &kms).await;
     let ke = keys["kms"].as_str().unwrap();
     discover(&root.0, keys.clone());
     let (process, found) = start(&root.0, "scheduler", &source).await;
     let se = found["scheduler"].as_str().unwrap();
-    let endpoints = json!({"scheduler":se,"sqs":se,"kms":ke});
+    let endpoints = role_endpoints(&root.0, json!({"scheduler":se,"sqs":se,"kms":ke}));
     let work = root.0.join("terraform");
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(
@@ -452,6 +488,11 @@ async fn terraform_encrypted_lifecycle(version: &str) {
     }
     eprintln!("Terraform AWS {version}: snapshots through updates and independent restarts");
     discover(&root.0, json!({}));
+    // SQS can keep using cached data keys during KMS outages. Restart to test
+    // an uncached producer without changing the queue's configured reuse period.
+    drop(process);
+    let (process, current) = start(&root.0, "scheduler", &source).await;
+    assert_eq!(current, found);
     db(&root.0, "scheduler")
         .execute("UPDATE scheduler_schedules SET due=0", [])
         .unwrap();
@@ -476,6 +517,9 @@ async fn terraform_encrypted_lifecycle(version: &str) {
     terraform(&work, &["plan", "-detailed-exitcode"], &vars);
     eprintln!("Terraform AWS {version}: terminal encryption recovery");
     aws(ke, "kms", "disable-key", json!({"KeyId":key}));
+    drop(_process);
+    let (_process, current) = start(&root.0, "scheduler", &source).await;
+    assert_eq!(current, found);
     db(&root.0, "scheduler")
         .execute("UPDATE scheduler_schedules SET due=0", [])
         .unwrap();

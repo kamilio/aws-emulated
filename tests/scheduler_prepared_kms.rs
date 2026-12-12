@@ -2,6 +2,8 @@
     feature = "scheduler",
     feature = "sqs",
     feature = "kms",
+    feature = "iam",
+    feature = "sts",
     feature = "discovery"
 ))]
 use aws_mock::{Context, Store, discovery::Discovery, scheduler, sqs};
@@ -111,6 +113,14 @@ impl Fixture {
             "http://127.0.0.1:4566",
         );
         let store = Arc::new(Store::open(&root.join("source.sqlite")).unwrap());
+        aws_mock::iam::handle(&store, &ctx, "CreateRole", &json!({
+            "RoleName":"scheduler",
+            "AssumeRolePolicyDocument":json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Principal":{"Service":"scheduler.amazonaws.com"}}]}).to_string()
+        })).unwrap();
+        aws_mock::iam::handle(&store, &ctx, "PutRolePolicy", &json!({
+            "RoleName":"scheduler", "PolicyName":"queue",
+            "PolicyDocument":json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:SendMessage","kms:GenerateDataKey","kms:Decrypt"],"Resource":"*"}]}).to_string()
+        })).unwrap();
         #[cfg(feature = "ecs")]
         let tasks = aws_mock::ecs::Tasks::new(
             store.clone(),
@@ -565,6 +575,65 @@ async fn expiry_during_encryption_never_sends_prepared_target_as_dead_letter() {
         payload["execution"],
         message["MessageAttributes"]["EXECUTION_ID"]["StringValue"]
     );
+}
+
+#[tokio::test]
+async fn synchronous_delivery_rechecks_execution_role_trust() {
+    let f = Fixture::new().await;
+    let url = f.sqs("CreateQueue", json!({"QueueName":"plain"})).await["QueueUrl"].clone();
+    let arn = f
+        .sqs(
+            "GetQueueAttributes",
+            json!({"QueueUrl":url,"AttributeNames":["QueueArn"]}),
+        )
+        .await["Attributes"]["QueueArn"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.schedule("sync", &arn, json!({"Input":"authorized"}))
+        .await;
+    for (principal, expected) in [("events.amazonaws.com", 0), ("scheduler.amazonaws.com", 1)] {
+        aws_mock::iam::handle(
+            &f.store,
+            &f.ctx,
+            "UpdateAssumeRolePolicy",
+            &json!({
+                "RoleName":"scheduler",
+                "PolicyDocument":json!({"Version":"2012-10-17","Statement":[{
+                    "Effect":"Allow","Action":"sts:AssumeRole","Principal":{"Service":principal}
+                }]}).to_string()
+            }),
+        )
+        .unwrap();
+        f.store
+            .lock()
+            .unwrap()
+            .execute("UPDATE scheduler_deliveries SET available=0", [])
+            .unwrap();
+        assert_eq!(
+            scheduler::tick(
+                &f.store,
+                &f.ctx.endpoint,
+                #[cfg(feature = "ecs")]
+                &f.tasks,
+            )
+            .unwrap(),
+            expected
+        );
+        assert_eq!(f.count("messages"), expected as i64);
+        if expected == 0 {
+            let error: String = f
+                .store
+                .lock()
+                .unwrap()
+                .query_row("SELECT last_error FROM scheduler_deliveries", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(error.contains("AccessDenied"), "{error}");
+        }
+    }
+    assert_eq!(f.count("scheduler_deliveries"), 0);
 }
 
 #[tokio::test]

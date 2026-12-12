@@ -5,6 +5,7 @@ import time
 from datetime import datetime, timezone
 
 import pytest
+import requests
 from botocore.exceptions import ClientError
 
 from test_sns import client, messages, queue
@@ -14,7 +15,22 @@ QUEUE = 'arn:aws:sqs:us-east-1:000000000000:scheduled'
 
 
 def boot(emulator):
-    return emulator(executable=os.environ.get('AWS_MOCK_SCHEDULER_BINARY'))
+    result = emulator(executable=os.environ.get('AWS_MOCK_SCHEDULER_BINARY'))
+    if 'iam' in requests.get(result[1] + '/health', timeout=5).json()['services']:
+        execution_role(result[1])
+    return result
+
+
+def execution_role(endpoint, account='test', region='us-east-1'):
+    iam = client(endpoint, 'iam', account=account, region=region)
+    try:
+        return iam.get_role(RoleName='scheduler')['Role']['Arn']
+    except iam.exceptions.NoSuchEntityException:
+        pass
+    principal = 'scheduler.amazonaws.com.cn' if region.startswith('cn-') else 'scheduler.amazonaws.com'
+    role = iam.create_role(RoleName='scheduler', AssumeRolePolicyDocument=json.dumps({'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow', 'Principal': {'Service': principal}, 'Action': 'sts:AssumeRole'}]}))['Role']['Arn']
+    iam.put_role_policy(RoleName='scheduler', PolicyName='targets', PolicyDocument=json.dumps({'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow', 'Action': ['sqs:SendMessage', 'sns:Publish', 'lambda:InvokeFunction', 'states:StartExecution', 'kinesis:PutRecord', 'events:PutEvents', 'ecs:RunTask', 'ecs:TagResource', 'iam:PassRole'], 'Resource': '*'}]}))
+    return role
 
 
 def config(name='job', target=QUEUE, **kwargs):

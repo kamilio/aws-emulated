@@ -11,7 +11,7 @@ from test_autoscaling_discovered_tracking import cw_delay
 from test_discovered_logs import services, until
 from test_ecs import definition
 from test_ecs_discovered_credentials import independent
-from test_scheduler import config, execute, records
+from test_scheduler import config, execute, records, execution_role
 from test_service_discovery import publish
 from test_sns import client, messages, queue
 
@@ -19,6 +19,8 @@ from test_sns import client, messages, queue
 @pytest.fixture
 def scheduled(services, emulator, monkeypatch, tmp_path):
     monkeypatch.setenv('DOCKER_HOST', 'unix:///unavailable/scheduler-independent.sock')
+    _, iam_endpoint, _ = services('iam')
+    services('sts')
     peer, endpoint, database = services('ecs')
     binary = os.environ.get('AWS_MOCK_SCHEDULER_BINARY')
     if not binary: pytest.skip('Set AWS_MOCK_SCHEDULER_BINARY to a Scheduler-only build')
@@ -26,7 +28,7 @@ def scheduled(services, emulator, monkeypatch, tmp_path):
     process, source, state = emulator(*args, executable=binary)
     assert set(requests.get(source+'/health', timeout=5).json()['services']) == {'scheduler'}
     s = SimpleNamespace(root=tmp_path, process=process, endpoint=source, database=state, peer=peer,
-        destination=endpoint, target_database=database, api=client(source,'scheduler'), ecs=client(endpoint,'ecs'))
+        destination=endpoint, target_database=database, api=client(source,'scheduler'), ecs=client(endpoint,'ecs'), iam_endpoint=iam_endpoint)
     def restart(executable=None, discovery=True):
         if s.process.poll() is None: s.process.kill();s.process.wait(timeout=10)
         # A harmless explicit option clears the fixture's remembered arguments.
@@ -40,8 +42,7 @@ def target(s, name='job', *, account='test', region='us-east-1'):
     cluster = ecs.create_cluster(clusterName='jobs')['cluster']['clusterArn']
     task = definition(ecs, family=name, networkMode='bridge', tags=[{'key':'source','value':'definition'}])
     request = config(name, target=cluster)
-    parts = cluster.split(':')
-    request['Target']['RoleArn'] = f'arn:{parts[1]}:iam::{parts[4]}:role/scheduler'
+    request['Target']['RoleArn'] = execution_role(s.iam_endpoint, account, region)
     request['Target']['EcsParameters'] = {'TaskDefinitionArn':task['taskDefinitionArn'], 'TaskCount':2,
         'Group':'scheduled', 'PropagateTags':'TASK_DEFINITION', 'Tags':[{'key':'source','value':'schedule'}]}
     request['Target']['Input'] = json.dumps({'containerOverrides':[{'name':'web','environment':[
@@ -212,12 +213,14 @@ def test_legacy_pending_work_stays_local_after_module_removal(services,emulator,
     full=os.environ.get('AWS_MOCK_SCHEDULER_FULL_BINARY')
     source=os.environ.get('AWS_MOCK_SCHEDULER_BINARY')
     if not old or not full or not source:pytest.skip('Set legacy, full and Scheduler-only builds')
+    _, iam_endpoint, _ = services('iam')
+    services('sts')
     monkeypatch.setenv('DOCKER_HOST','unix:///unavailable/scheduler-legacy.sock')
     _,destination,remote=services('ecs')
     args=['--service-endpoints',str(tmp_path/'endpoints.json')]
     process,endpoint,database=emulator(*args,executable=old)
     local=client(endpoint,'ecs');local.create_cluster(clusterName='jobs');definition(local,family='job',networkMode='bridge')
-    s=SimpleNamespace(destination=destination)
+    s=SimpleNamespace(destination=destination, iam_endpoint=iam_endpoint)
     request=target(s);api=client(endpoint,'scheduler')
     execute(database,"CREATE TRIGGER fail_local BEFORE INSERT ON ecs_tasks BEGIN SELECT RAISE(FAIL,'local admission blocked'); END")
     api.create_schedule(**request)
@@ -243,6 +246,7 @@ def test_independent_scheduler_runs_role_backed_tasks_with_sdk_traffic_and_logs(
     process,endpoint,database=services('scheduler');api=client(endpoint,'scheduler')
     task=app(s)
     request=config('native',target='arn:aws:ecs:us-east-1:000000000000:cluster/app')
+    request['Target']['RoleArn']=execution_role(services.endpoints['iam'])
     request['Target']['EcsParameters']={'TaskDefinitionArn':task['taskDefinitionArn'],'TaskCount':2}
     request['Target']['Input']='{"containerOverrides":[{"name":"app","environment":[{"name":"SCHEDULE","value":"<aws.scheduler.schedule-arn>"}]}]}'
     schedule=api.create_schedule(**request)['ScheduleArn']

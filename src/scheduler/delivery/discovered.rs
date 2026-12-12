@@ -7,6 +7,7 @@ pub(super) async fn deliver(
     store: &Store,
     row: &PendingDelivery,
     services: Option<&Discovery>,
+    assumed: &Result<Value, Error>,
 ) -> Result<Option<usize>, Error> {
     let (id, account, region, raw, scheduled, created, attempts, terminal) = row;
     let sources: Option<(String, String)> = store.lock()?.query_row(
@@ -24,6 +25,8 @@ pub(super) async fn deliver(
         let document: Value = serde_json::from_str(raw)?;
         let arn = required(&document["Target"]["DeadLetterConfig"], "Arn")?;
         let result = async {
+            let ctx = context(account.clone(), region.clone());
+            authorization::check(&*store.lock()?, &ctx, &document, Some(assumed))?;
             discovery(services)?.send_queue(arn, &dead_letter_input(&terminal)).await
         }.await;
         let mut db = store.lock()?;
@@ -90,6 +93,7 @@ pub(super) async fn deliver(
         ))
     } else {
         async {
+            authorization::check(&*store.lock()?, &ctx, &document, Some(assumed))?;
             send(discovery(services)?, &ctx, &source, target, &request).await
         }.await
     };

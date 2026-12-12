@@ -1,4 +1,5 @@
 //! Optional EventBridge Scheduler API with persistent schedules and local delivery.
+mod authorization;
 mod control;
 mod delivery;
 mod ecs;

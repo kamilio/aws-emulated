@@ -89,6 +89,39 @@ fn aws(endpoint: &str, service: &str, operation: &str, input: Value) -> Value {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 }
+async fn roles(root: &Path) -> Process {
+    let (process, endpoints) =
+        start(root, "roles", &std::env::var("AWS_MOCK_BINARY").unwrap()).await;
+    aws(
+        endpoints["iam"].as_str().unwrap(),
+        "iam",
+        "create-role",
+        json!({
+            "RoleName":"scheduler", "AssumeRolePolicyDocument":json!({"Version":"2012-10-17", "Statement":[{
+                "Effect":"Allow", "Action":"sts:AssumeRole", "Principal":{"Service":"scheduler.amazonaws.com"}
+            }]}).to_string()
+        }),
+    );
+    aws(
+        endpoints["iam"].as_str().unwrap(),
+        "iam",
+        "put-role-policy",
+        json!({
+            "RoleName":"scheduler", "PolicyName":"targets", "PolicyDocument":json!({"Version":"2012-10-17", "Statement":[{
+                "Effect":"Allow", "Action":["sqs:SendMessage","sns:Publish","lambda:InvokeFunction","kinesis:PutRecord","events:PutEvents","states:StartExecution","kms:GenerateDataKey","kms:Decrypt"], "Resource":"*"
+            }]}).to_string()
+        }),
+    );
+    process
+}
+fn role_endpoints(root: &Path, mut endpoints: Value) -> Value {
+    let roles: Value =
+        serde_json::from_slice(&std::fs::read(root.join("roles/endpoint.json")).unwrap()).unwrap();
+    for service in ["iam", "sts"] {
+        endpoints[service] = roles["services"][service].clone();
+    }
+    endpoints
+}
 fn db(root: &Path, name: &str) -> rusqlite::Connection {
     rusqlite::Connection::open(root.join(name).join("state.sqlite")).unwrap()
 }
@@ -120,6 +153,7 @@ async fn scheduled_fifo_keeps_request_across_discovery_loss_restart_and_ack_fail
             .join(format!("scheduler-sqs-{}", uuid::Uuid::new_v4())),
     );
     std::fs::create_dir_all(&root.0).unwrap();
+    let _roles = roles(&root.0).await;
     let (_queue, endpoints) = start(&root.0, "sqs", &queues).await;
     let qe = endpoints["sqs"].as_str().unwrap();
     let url = aws(qe,"sqs","create-queue",json!({"QueueName":"scheduled.fifo","Attributes":{"FifoQueue":"true","ContentBasedDeduplication":"true"}}))["QueueUrl"].as_str().unwrap().to_owned();
@@ -134,7 +168,7 @@ async fn scheduled_fifo_keeps_request_across_discovery_loss_restart_and_ack_fail
         .to_owned();
     std::fs::write(
         root.0.join("discovery.json"),
-        json!({"services":{}}).to_string(),
+        json!({"services":role_endpoints(&root.0,json!({}))}).to_string(),
     )
     .unwrap();
     let (process, endpoints) = start(&root.0, "scheduler", &source).await;
@@ -167,7 +201,7 @@ async fn scheduled_fifo_keeps_request_across_discovery_loss_restart_and_ack_fail
     db(&root.0,"scheduler").execute_batch("CREATE TRIGGER fail_ack BEFORE DELETE ON scheduler_deliveries BEGIN SELECT RAISE(FAIL,'source acknowledgement failed'); END;").unwrap();
     std::fs::write(
         root.0.join("discovery.json"),
-        json!({"services":{"sqs":qe}}).to_string(),
+        json!({"services":role_endpoints(&root.0,json!({"sqs":qe}))}).to_string(),
     )
     .unwrap();
     wait(|| count(&root.0, "sqs", "messages") == 1).await;
@@ -276,6 +310,7 @@ async fn every_templated_target_delivers_real_data_between_independent_processes
             .join(format!("scheduler-targets-{}", uuid::Uuid::new_v4())),
     );
     std::fs::create_dir_all(&root.0).unwrap();
+    let _roles = roles(&root.0).await;
     let mut processes = Vec::new();
     let mut endpoints = serde_json::Map::new();
     for (name, variable) in [
@@ -295,7 +330,7 @@ async fn every_templated_target_delivers_real_data_between_independent_processes
     }
     std::fs::write(
         root.0.join("discovery.json"),
-        json!({"services":endpoints}).to_string(),
+        json!({"services":role_endpoints(&root.0,json!(endpoints))}).to_string(),
     )
     .unwrap();
     let endpoint = |name: &str| endpoints[name].as_str().unwrap();
@@ -391,6 +426,16 @@ def handler(event, context):
     );
     let code = base64::engine::general_purpose::STANDARD
         .encode(std::fs::read(root.0.join("function.zip")).unwrap());
+    aws(
+        role_endpoints(&root.0, json!({}))["iam"].as_str().unwrap(),
+        "iam",
+        "create-role",
+        json!({
+            "RoleName":"lambda", "AssumeRolePolicyDocument":json!({"Version":"2012-10-17","Statement":[{
+                "Effect":"Allow","Action":"sts:AssumeRole","Principal":{"Service":"lambda.amazonaws.com"}
+            }]}).to_string()
+        }),
+    );
     let function = aws(
         endpoint("lambda"),
         "lambda",
@@ -538,11 +583,12 @@ async fn terraform_independent_schedules_import_update_restart_and_destroy() {
                 .join(format!("scheduler-tf-{}", uuid::Uuid::new_v4())),
         );
         std::fs::create_dir_all(root.0.join("s")).unwrap();
+        let _roles = roles(&root.0).await;
         let (mut queue_process, queues) = start(&root.0, "sqs", &destination).await;
         let (mut source_process, scheduler) = start(&root.0, "scheduler", &source).await;
         let qe = queues["sqs"].as_str().unwrap();
         let se = scheduler["scheduler"].as_str().unwrap();
-        let endpoints = json!({"sqs":qe,"scheduler":se});
+        let endpoints = role_endpoints(&root.0, json!({"sqs":qe,"scheduler":se}));
         std::fs::write(
             root.0.join("discovery.json"),
             json!({"services":endpoints}).to_string(),
@@ -666,6 +712,7 @@ async fn remote_terminal_snapshot_survives_update_outage_and_restart() {
             .join(format!("scheduler-terminal-{}", uuid::Uuid::new_v4())),
     );
     std::fs::create_dir_all(&root.0).unwrap();
+    let _roles = roles(&root.0).await;
     let (_topics, topic_endpoints) = start(&root.0, "sns", &topics).await;
     let (_queues, queue_endpoints) = start(&root.0, "sqs", &queues).await;
     let te = topic_endpoints["sns"].as_str().unwrap();
@@ -700,7 +747,7 @@ async fn remote_terminal_snapshot_survives_update_outage_and_restart() {
     );
     std::fs::write(
         root.0.join("discovery.json"),
-        json!({"services":{"sns":te}}).to_string(),
+        json!({"services":role_endpoints(&root.0,json!({"sns":te}))}).to_string(),
     )
     .unwrap();
     let (process, endpoints) = start(&root.0, "scheduler", &source).await;
@@ -736,7 +783,7 @@ async fn remote_terminal_snapshot_survives_update_outage_and_restart() {
     assert_eq!(current, endpoints);
     std::fs::write(
         root.0.join("discovery.json"),
-        json!({"services":{"sns":te,"sqs":qe}}).to_string(),
+        json!({"services":role_endpoints(&root.0,json!({"sns":te,"sqs":qe}))}).to_string(),
     )
     .unwrap();
     wait(|| count(&root.0, "scheduler", "scheduler_deliveries") == 0).await;

@@ -517,6 +517,7 @@ fn deliver_one(
     store: &Store,
     row: PendingDelivery,
     endpoint: &str,
+    assumed: Option<&Result<Value, Error>>,
     #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
     #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs"), feature = "discovery"))]
     mut prepared: Option<(String, Result<Option<PreparedDelivery>, Error>)>,
@@ -579,9 +580,10 @@ fn deliver_one(
                     tasks,
                 )
             };
+            let authorized = authorization::check(&tx, &ctx, &document, assumed);
             #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs"), feature = "discovery"))]
             {
-                match prepared.take() {
+                authorized.and_then(|_| match prepared.take() {
                     Some((_, prepared)) => prepared.and_then(|p| {
                         if let Some(p) = p {
                             match p {
@@ -606,10 +608,10 @@ fn deliver_one(
                         }
                     }),
                     None => local(),
-                }
+                })
             }
             #[cfg(not(all(any(feature = "kinesis", feature = "ecs", feature = "sqs"), feature = "discovery")))]
-            local()
+            authorized.and_then(|_| local())
         };
         match result {
             Ok(()) => {
@@ -655,18 +657,21 @@ fn deliver_one(
     let terminal = terminal.expect("exhausted delivery");
     tx.execute_batch("SAVEPOINT scheduler_deadletter")?;
     let result = if dead_letter_source == "local" {
+        let authorized = if target["DeadLetterConfig"]["Arn"].is_string() {
+            authorization::check(&tx, &ctx, &document, assumed)
+        } else { Ok(()) };
         #[cfg(all(feature = "sqs", feature = "discovery"))]
         {
-            match prepared.take() {
+            authorized.and_then(|_| match prepared.take() {
                 Some((_, result)) => result.and_then(|p| match p {
                     Some(PreparedDelivery::Sqs(p)) => p.send(&tx, required(&target["DeadLetterConfig"], "Arn")?, &dead_letter_input(&terminal)).map(|_| ()),
                     _ => dead_letter(&tx, target, &terminal),
                 }),
                 None => dead_letter(&tx, target, &terminal),
-            }
+            })
         }
         #[cfg(not(all(feature = "sqs", feature = "discovery")))]
-        dead_letter(&tx, target, &terminal)
+        authorized.and_then(|_| dead_letter(&tx, target, &terminal))
     } else {
         Err(Error::new(
             "ServiceDisabled",
@@ -701,6 +706,7 @@ pub fn tick(
             store,
             row,
             endpoint,
+            None,
             #[cfg(feature = "ecs")]
             tasks,
             #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs"), feature = "discovery"))]
@@ -720,19 +726,21 @@ pub async fn tick_discovered(
 ) -> Result<usize, Error> {
     let mut count = 0;
     for row in accept_due(store)? {
-        if let Some(delivered) = discovered::deliver(store, &row, services).await? {
+        let mut ctx = context(row.1.clone(), row.2.clone());
+        ctx.endpoint = endpoint.to_owned();
+        let document: Value = serde_json::from_str(&row.3)?;
+        let assumed = authorization::prepare(store, &ctx, &document, services).await;
+        if let Some(delivered) = discovered::deliver(store, &row, services, &assumed).await? {
             count += delivered;
             continue;
         }
         #[cfg(any(feature = "kinesis", feature = "ecs", feature = "sqs"))]
         let prepared = {
-            let mut ctx = context(row.1.clone(), row.2.clone());
-            ctx.endpoint = endpoint.to_owned();
-            let document: Value = serde_json::from_str(&row.3)?;
             let target = &document["Target"];
             let prepared = if row.7.is_none() {
                 let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
                 let prepared = async {
+                    authorization::check(&*store.lock()?, &ctx, &document, Some(&assumed))?;
                     let payload = payload(&ctx, &document, &row.0, row.4, row.6 + 1, &execution)?;
                     let request = request(&ctx, target, &payload)?;
                     match service(&ctx, required(target, "Arn")?)? {
@@ -767,8 +775,11 @@ pub async fn tick_discovered(
                 {
                     if let (Some(services), Some(arn)) = (services, target["DeadLetterConfig"]["Arn"].as_str()) {
                         let terminal: Value = serde_json::from_str(row.7.as_ref().expect("terminal"))?;
-                        let prepared = crate::sqs::prepare_delivery(store, arn, &dead_letter_input(&terminal), services)
-                            .await.map(|p| Some(PreparedDelivery::Sqs(p)));
+                        let prepared = async {
+                            authorization::check(&*store.lock()?, &ctx, &document, Some(&assumed))?;
+                            crate::sqs::prepare_delivery(store, arn, &dead_letter_input(&terminal), services)
+                                .await.map(|p| Some(PreparedDelivery::Sqs(p)))
+                        }.await;
                         Some((String::new(), prepared))
                     } else { None }
                 }
@@ -781,6 +792,7 @@ pub async fn tick_discovered(
             store,
             row,
             endpoint,
+            Some(&assumed),
             #[cfg(feature = "ecs")]
             tasks,
             #[cfg(any(feature = "kinesis", feature = "ecs", feature = "sqs"))]

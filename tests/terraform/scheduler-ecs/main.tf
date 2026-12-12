@@ -22,6 +22,7 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
+    iam       = lookup(var.service_endpoints, "iam", var.endpoint)
     scheduler = lookup(var.service_endpoints, "scheduler", var.endpoint)
     ecs       = lookup(var.service_endpoints, "ecs", var.endpoint)
     sts       = lookup(var.service_endpoints, "sts", var.endpoint)
@@ -42,6 +43,7 @@ resource "aws_ecs_task_definition" "job" {
   tags = { Component = "scheduled-job" }
 }
 resource "aws_scheduler_schedule" "job" {
+  depends_on          = [aws_iam_role_policy.scheduler]
   name                = "ecs-job"
   schedule_expression = "rate(1 hour)"
   start_date          = var.start_date
@@ -49,7 +51,7 @@ resource "aws_scheduler_schedule" "job" {
   flexible_time_window { mode = "OFF" }
   target {
     arn      = aws_ecs_cluster.jobs.arn
-    role_arn = "arn:aws:iam::000000000000:role/scheduler"
+    role_arn = aws_iam_role.scheduler.arn
     ecs_parameters {
       task_definition_arn = aws_ecs_task_definition.job.arn
       task_count          = 2
@@ -60,6 +62,21 @@ resource "aws_scheduler_schedule" "job" {
     }
     input = jsonencode({ containerOverrides = [{ name = "web", environment = [{ name = "ENVIRONMENT", value = var.environment }] }] })
   }
+}
+resource "aws_iam_role" "scheduler" {
+  name = "scheduled-ecs-execution"
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "scheduler.amazonaws.com" }
+  }] })
+}
+resource "aws_iam_role_policy" "scheduler" {
+  role = aws_iam_role.scheduler.id
+  policy = jsonencode({ Version = "2012-10-17", Statement = [
+    { Effect = "Allow", Action = "ecs:RunTask", Resource = aws_ecs_task_definition.job.arn,
+      Condition = { ArnEquals = { "ecs:cluster" = aws_ecs_cluster.jobs.arn } } },
+    { Effect = "Allow", Action = "ecs:TagResource", Resource = "*",
+      Condition = { StringEquals = { "ecs:CreateAction" = "RunTask" } } }
+  ] })
 }
 output "schedule" { value = aws_scheduler_schedule.job.arn }
 output "cluster" { value = aws_ecs_cluster.jobs.arn }

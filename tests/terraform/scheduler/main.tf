@@ -26,6 +26,7 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
   endpoints {
+    iam       = lookup(var.service_endpoints, "iam", var.endpoint)
     scheduler = lookup(var.service_endpoints, "scheduler", var.endpoint)
     sqs       = lookup(var.service_endpoints, "sqs", var.endpoint)
     kms       = lookup(var.service_endpoints, "kms", var.endpoint)
@@ -44,7 +45,21 @@ resource "aws_sqs_queue" "dead" {
   name              = "scheduled-dead"
   kms_master_key_id = var.encrypt_queues ? aws_kms_key.queues[0].arn : null
 }
+resource "aws_iam_role" "scheduler" {
+  name = "scheduled-work-execution"
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "scheduler.amazonaws.com" }
+    Condition = { ArnEquals = { "aws:SourceArn" = aws_scheduler_schedule_group.jobs.arn } }
+  }] })
+}
+resource "aws_iam_role_policy" "scheduler" {
+  role = aws_iam_role.scheduler.id
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect = "Allow", Action = "sqs:SendMessage", Resource = [aws_sqs_queue.work.arn, aws_sqs_queue.dead.arn]
+  }] })
+}
 resource "aws_scheduler_schedule" "work" {
+  depends_on                   = [aws_iam_role_policy.scheduler]
   name                         = "hourly-work"
   group_name                   = aws_scheduler_schedule_group.jobs.name
   description                  = "Local scheduled application job"
@@ -55,7 +70,7 @@ resource "aws_scheduler_schedule" "work" {
   flexible_time_window { mode = "OFF" }
   target {
     arn      = aws_sqs_queue.work.arn
-    role_arn = "arn:aws:iam::000000000000:role/scheduler"
+    role_arn = aws_iam_role.scheduler.arn
     input = jsonencode({
       environment = var.environment
       schedule    = "<aws.scheduler.schedule-arn>"
