@@ -26,6 +26,14 @@ resource "aws_s3_bucket" "app" {
 }
 resource "aws_sqs_queue" "events" { name = "standalone-fanout" }
 resource "aws_sns_topic" "events" { name = "standalone-fanout" }
+resource "aws_sns_topic_policy" "events" {
+  arn = aws_sns_topic.events.arn
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect = "Allow", Principal = { Service = "s3.amazonaws.com" },
+    Action = "sns:Publish", Resource = aws_sns_topic.events.arn,
+    Condition = { ArnEquals = { "aws:SourceArn" = aws_s3_bucket.app.arn } }
+  }] })
+}
 resource "aws_sns_topic_subscription" "events" {
   topic_arn = aws_sns_topic.events.arn
   protocol  = "sqs"
@@ -39,7 +47,7 @@ resource "aws_s3_bucket_notification" "events" {
     events        = ["s3:ObjectCreated:*"]
     filter_prefix = "${var.environment}/"
   }
-  depends_on = [aws_sns_topic_subscription.events]
+  depends_on = [aws_sns_topic_subscription.events, aws_sns_topic_policy.events]
 }
 resource "aws_s3_object" "event" {
   bucket     = aws_s3_bucket.app.id

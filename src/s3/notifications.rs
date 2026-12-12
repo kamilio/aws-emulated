@@ -50,7 +50,8 @@ pub(super) fn parse(ctx: &Context, body: &[u8]) -> Result<(Vec<Target>, bool), E
             || parts[1] != ctx.partition()
             || parts[2] != service
             || parts[3] != ctx.region
-            || parts[4] != ctx.account
+            || parts[4].len()!=12 || !parts[4].bytes().all(|b|b.is_ascii_digit())
+            || (service != "sns" && parts[4] != ctx.account)
             || (service == "lambda"
                 && !(matches!(parts.len(), 7 | 8)
                     && parts[5] == "function"
@@ -59,7 +60,7 @@ pub(super) fn parse(ctx: &Context, body: &[u8]) -> Result<(Vec<Target>, bool), E
                 && (parts.len() != 6 || parts[5].is_empty() || parts[5].ends_with(".fifo")))
         {
             return Err(invalid(
-                "Notifications require same-account, same-region standard SQS/SNS or Lambda ARNs",
+                "Notifications require same-region standard SQS/SNS or Lambda ARNs; SQS and Lambda must belong to the bucket account",
             ));
         }
         let id = child_text(node, "Id")
@@ -412,6 +413,17 @@ pub(super) fn emit(
     }
     Ok(())
 }
+#[cfg(any(feature = "sns", feature = "discovery"))]
+pub(super) fn sns_input(ctx: &Context, arn: &str, document: &str) -> Result<Value, Error> {
+    let event: Value = serde_json::from_str(document)?;
+    let source = if event["Event"]=="s3:TestEvent" {
+        format!("arn:{}:s3:::{}",ctx.partition(),event["Bucket"].as_str().ok_or_else(||invalid("Missing notification bucket"))?)
+    } else {
+        event["Records"][0]["s3"]["bucket"]["arn"].as_str().ok_or_else(||invalid("Missing notification source"))?.to_owned()
+    };
+    Ok(json!({"TopicArn":arn,"Message":document,"Service":"s3","SourceArn":source,"ChainDepth":0}))
+}
+
 fn send(_db: &Connection, _ctx: &Context, arn: &str, _payload: &str) -> Result<(), Error> {
     match arn.split(':').nth(2) {
         #[cfg(feature = "eventbridge")]
@@ -430,7 +442,7 @@ fn send(_db: &Connection, _ctx: &Context, arn: &str, _payload: &str) -> Result<(
         }
         #[cfg(feature = "sns")]
         Some("sns") => {
-            crate::sns::publish(_db, _ctx, &json!({"TopicArn":arn,"Message":_payload}), 0)?;
+            crate::sns::publish_service(_db, _ctx, &sns_input(_ctx,arn,_payload)?, 0)?;
             Ok(())
         }
         #[cfg(feature = "lambda")]

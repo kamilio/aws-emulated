@@ -213,10 +213,9 @@ pub(in crate::cloudwatch) fn put(
         alarm["AlarmDescription"] = description.clone();
     }
     let prefix = format!(
-        "arn:{}:sns:{}:{}:",
+        "arn:{}:sns:{}:",
         ctx.partition(),
-        ctx.region,
-        ctx.account
+        ctx.region
     );
     for field in ["AlarmActions", "OKActions", "InsufficientDataActions"] {
         let actions = input.get(field).cloned().unwrap_or(json!([]));
@@ -227,10 +226,11 @@ pub(in crate::cloudwatch) fn put(
         {
             if !action
                 .as_str()
-                .is_some_and(|a| a.starts_with(&prefix) && a.len() > prefix.len())
+                .and_then(|a|a.strip_prefix(&prefix)).and_then(|v|v.split_once(':'))
+                .is_some_and(|(account,name)|account.len()==12 && account.bytes().all(|b|b.is_ascii_digit()) && !name.is_empty() && !name.contains(':'))
             {
                 return Err(Error::unsupported(
-                    "Composite alarms support SNS actions in their account and region",
+                    "Composite alarms support SNS actions in their region",
                 ));
             }
         }

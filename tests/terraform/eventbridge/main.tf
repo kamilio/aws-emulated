@@ -84,7 +84,15 @@ resource "aws_cloudwatch_event_target" "queue" {
   dead_letter_config { arn = aws_sqs_queue.dead.arn }
 }
 resource "aws_sns_topic" "orders" { name = "event-orders" }
+resource "aws_sns_topic_policy" "orders" {
+  arn = aws_sns_topic.orders.arn
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect = "Allow", Principal = { Service = "events.amazonaws.com" },
+    Action = "sns:Publish", Resource = aws_sns_topic.orders.arn
+  }] })
+}
 resource "aws_cloudwatch_event_target" "topic" {
+  depends_on     = [aws_sns_topic_policy.orders]
   target_id      = "orders-topic"
   rule           = aws_cloudwatch_event_rule.orders.name
   event_bus_name = aws_cloudwatch_event_bus.app.name

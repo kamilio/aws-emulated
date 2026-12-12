@@ -208,10 +208,9 @@ pub(super) fn put_bound(
         }
     }
     let prefix = format!(
-        "arn:{}:sns:{}:{}:",
+        "arn:{}:sns:{}:",
         ctx.partition(),
-        ctx.region,
-        ctx.account
+        ctx.region
     );
     for field in ["AlarmActions", "OKActions", "InsufficientDataActions"] {
         let actions = input.get(field).cloned().unwrap_or(json!([]));
@@ -230,9 +229,11 @@ pub(super) fn put_bound(
                 ctx.account
             );
             let scaling = arn.starts_with(&scaling_prefix) && scaling_policy::resource(arn).is_some();
-            if !(arn.starts_with(&prefix) && arn.len() > prefix.len()) && !scaling {
+            let sns = arn.strip_prefix(&prefix).and_then(|v|v.split_once(':'))
+                .is_some_and(|(account,name)|account.len()==12 && account.bytes().all(|b|b.is_ascii_digit()) && !name.is_empty() && !name.contains(':'));
+            if !sns && !scaling {
                 return Err(Error::unsupported(
-                    "Only SNS, EC2 Auto Scaling and ECS/MSK Application Auto Scaling actions in the alarm's account and region are supported",
+                    "Only same-region SNS topics and scaling actions in the alarm's account and region are supported",
                 ));
             }
         }
@@ -1027,7 +1028,7 @@ fn deliver(db: &Connection) -> Result<(), Error> {
                     &ctx, &name, &target, &message, &subject,
                     if _event_id.is_empty() { format!("cloudwatch-alarm-{id}") } else { _event_id },
                 );
-                crate::sns::publish(db, &ctx, &input, 0).map(|_| ())
+                crate::sns::publish_service(db, &ctx, &input, 0).map(|_| ())
             }
             #[cfg(not(feature = "sns"))]
             {
@@ -1080,7 +1081,8 @@ fn notification(
     event: String,
 ) -> Value {
     use sha2::{Digest, Sha256};
-    let mut input = json!({"TopicArn":target,"Message":message,"Subject":subject});
+    let mut input = json!({"TopicArn":target,"Message":message,"Subject":subject,"Service":"cloudwatch",
+        "SourceArn":format!("arn:{}:cloudwatch:{}:{}:alarm:{name}",ctx.partition(),ctx.region,ctx.account)});
     if target.ends_with(".fifo") {
         input["MessageGroupId"] = json!(format!(
             "{:x}",

@@ -37,7 +37,7 @@ async fn send(services: &Discovery, delivery: &Delivery, payload: &str) -> Resul
                     ctx,
                     "sns",
                     "AwsEmulatedSns.PublishServiceEvent",
-                    &json!({"TopicArn":arn,"Message":payload,"ChainDepth":delivery.chain_depth}),
+                    &json!({"TopicArn":arn,"Message":payload,"ChainDepth":delivery.chain_depth,"Service":"events","SourceArn":delivery.rule["Arn"]}),
                 )
                 .await?;
         }
@@ -210,6 +210,7 @@ async fn send_local(
     targets::send(
         &tx,
         &delivery.ctx,
+        &delivery.rule,
         &delivery.target,
         payload,
         &delivery.event,

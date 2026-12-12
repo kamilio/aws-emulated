@@ -28,6 +28,42 @@ pub(super) fn account<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error>
     Ok(account)
 }
 
+pub(super) fn service(db: &Connection, ctx: &Context, input: &Value) -> Result<(), Error> {
+    let service = required(input, "Service")?;
+    let source = required(input, "SourceArn")?;
+    let parts: Vec<_> = source.splitn(6, ':').collect();
+    if parts.len()!=6 || parts[0]!="arn" || parts[1]!=ctx.partition() || parts[2]!=service
+        || match service {
+            "s3" => !parts[3].is_empty() || !parts[4].is_empty() || parts[5].is_empty() || parts[5].contains('/'),
+            "cloudwatch" | "events" => parts[3]!=ctx.region || parts[4]!=ctx.account
+                || !parts[5].strip_prefix(if service=="events" {"rule/"} else {"alarm:"}).is_some_and(|v|!v.is_empty()),
+            _ => true,
+        } { return Err(invalid("Invalid SNS service source")); }
+    let arn = required(input,"TopicArn")?;
+    let topic = load_topic(db,ctx,arn)?;
+    let principal = format!("{service}.amazonaws.com{}",if ctx.partition()=="aws-cn" {".cn"} else {""});
+    let now = chrono::Utc::now();
+    let mut conditions = BTreeMap::from([
+        ("aws:sourcearn".into(),json!(source)),
+        ("aws:sourceaccount".into(),json!(ctx.account)),
+        ("aws:principalisawsservice".into(),json!(true)),
+        ("aws:principalservicename".into(),json!(principal)),
+        ("aws:requestedregion".into(),json!(ctx.region)),
+        ("aws:resourceaccount".into(),topic["Owner"].clone()),
+        ("aws:securetransport".into(),json!(true)),
+        ("aws:currenttime".into(),json!(now.to_rfc3339())),
+        ("aws:epochtime".into(),json!(now.timestamp())),
+    ]);
+    // CloudWatch also supports SNS's legacy SourceOwner key; S3 and EventBridge do not.
+    if service=="cloudwatch" { conditions.insert("aws:sourceowner".into(),json!(ctx.account)); }
+    for (key,value) in topic["Tags"].as_object().into_iter().flatten() {
+        conditions.insert(format!("aws:resourcetag/{}",key.to_lowercase()),value.clone());
+    }
+    let policy = topic["Attributes"]["Policy"].as_str().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null);
+    if !iam_policy::service_grants(&policy,&principal,"sns:Publish",arn,&conditions)? { return Err(denied()); }
+    Ok(())
+}
+
 pub(super) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<(), Error> {
     let id = iam_identity::identity_id(ctx)?;
     // Confirmation tokens authenticate the endpoint independently of IAM credentials.

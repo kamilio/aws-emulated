@@ -28,6 +28,14 @@ resource "aws_s3_bucket" "events" {
 resource "aws_sqs_queue" "direct" { name = "direct-object-events" }
 resource "aws_sqs_queue" "fanout" { name = "topic-object-events" }
 resource "aws_sns_topic" "objects" { name = "object-events" }
+resource "aws_sns_topic_policy" "objects" {
+  arn = aws_sns_topic.objects.arn
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect = "Allow", Principal = { Service = "s3.amazonaws.com" },
+    Action = "sns:Publish", Resource = aws_sns_topic.objects.arn,
+    Condition = { ArnEquals = { "aws:SourceArn" = aws_s3_bucket.events.arn } }
+  }] })
+}
 resource "aws_sns_topic_subscription" "objects" {
   topic_arn = aws_sns_topic.objects.arn
   protocol  = "sqs"
@@ -49,7 +57,7 @@ resource "aws_s3_bucket_notification" "events" {
     events        = ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"]
     filter_prefix = "${var.environment}/topic/"
   }
-  depends_on = [aws_sns_topic_subscription.objects]
+  depends_on = [aws_sns_topic_subscription.objects, aws_sns_topic_policy.objects]
 }
 output "bucket" { value = aws_s3_bucket.events.id }
 output "queue" { value = aws_sqs_queue.direct.url }

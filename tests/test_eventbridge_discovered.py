@@ -117,6 +117,7 @@ def test_sns_fanout_and_lambda_native_execution_preserve_recursion(services):
     _, endpoint, sns_db = services('sns'); sns = service(endpoint, 'sns')
     _, endpoint, _ = services('sqs'); sqs = service(endpoint, 'sqs'); url, qarn = queue(sqs, 'fanout')
     topic = sns.create_topic(Name='events')['TopicArn']
+    sns.set_topic_attributes(TopicArn=topic,AttributeName='Policy',AttributeValue=json.dumps({'Statement':[{'Effect':'Allow','Principal':{'Service':'events.amazonaws.com'},'Action':'sns:Publish','Resource':topic}]}))
     sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=qarn, Attributes={'RawMessageDelivery': 'true'})
     attach(api, topic)
     eid = event(api)

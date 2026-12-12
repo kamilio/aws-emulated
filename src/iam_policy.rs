@@ -131,6 +131,31 @@ pub(crate) fn applies(
     }
     Ok(true)
 }
+
+// A service principal has no identity-policy grant. Its resource policy must allow
+// the service (or everyone), and an applicable explicit deny always wins.
+#[cfg(feature = "sns")]
+pub(crate) fn service_grants(policy: &Value, service: &str, action: &str, resource: &str,
+    context: &BTreeMap<String, Value>) -> Result<bool, Error> {
+    if policy.is_null() { return Ok(false); }
+    let mut allowed = false;
+    for statement in statements(policy)? {
+        if !applies(statement, action, resource, context)? { continue; }
+        let (principal, inverted) = match (statement.get("Principal"),statement.get("NotPrincipal")) {
+            (Some(value),None) => (value,false),
+            (None,Some(value)) => (value,true),
+            _ => return Err(Error::unsupported("Invalid resource policy principal")),
+        };
+        let mut matched = principal == "*";
+        if let Some(aws) = principal.get("AWS") { matched |= strings(aws)?.contains(&"*"); }
+        if let Some(services) = principal.get("Service") { matched |= strings(services)?.contains(&service); }
+        if matched != inverted {
+            if statement["Effect"] == "Deny" { return Ok(false); }
+            allowed |= statement["Effect"] == "Allow";
+        }
+    }
+    Ok(allowed)
+}
 fn scalar(value: &Value) -> Result<String, Error> {
     match value {
         Value::String(value) => Ok(value.clone()),
@@ -814,16 +839,13 @@ pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resou
                     _ => return Err(Error::unsupported("Invalid resource policy principal")),
                 };
             let principal = if principal.is_object() {
-                let Some(aws) = principal.get("AWS") else {
-                    continue;
-                };
-                aws
+                principal.get("AWS").unwrap_or(&Value::Null)
             } else {
                 principal
             };
             let mut matched = false;
             let mut grant = false;
-            for principal in strings(principal)? {
+            for principal in if principal.is_null() { Vec::new() } else { strings(principal)? } {
                 let account = principal == ctx.account
                     || principal == format!("arn:{}:iam::{}:root", ctx.partition(), ctx.account);
                 let direct = principal == "*" || identity["Arn"] == principal;

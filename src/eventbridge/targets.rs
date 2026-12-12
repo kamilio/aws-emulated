@@ -358,6 +358,7 @@ pub(super) fn partition_key(target: &Value, event: &Value) -> Result<String, Err
 pub(super) fn send(
     _db: &Connection,
     ctx: &Context,
+    _rule: &Value,
     target: &Value,
     _payload: &str,
     _event: &Value,
@@ -432,10 +433,10 @@ pub(super) fn send(
         }
         #[cfg(feature = "sns")]
         "sns" => {
-            crate::sns::publish(
+            crate::sns::publish_service(
                 _db,
                 ctx,
-                &json!({"TopicArn":target["Arn"],"Message":_payload}),
+                &json!({"TopicArn":target["Arn"],"Message":_payload,"Service":"events","SourceArn":_rule["Arn"]}),
                 chain_depth,
             )?;
             Ok(())
@@ -477,7 +478,7 @@ pub(super) fn dead_letter_input(
                 )
             {
                 "NO_RESOURCE"
-            } else if error.code.contains("AccessDenied") {
+            } else if error.code.contains("AccessDenied") || error.code == "AuthorizationError" {
                 "NO_PERMISSIONS"
             } else if error.code.contains("Throttl") || error.code == "TooManyRequestsException" {
                 "THROTTLING"
@@ -718,6 +719,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
             send(
                 &tx,
                 &delivery.ctx,
+                &delivery.rule,
                 &delivery.target,
                 &payload,
                 &delivery.event,

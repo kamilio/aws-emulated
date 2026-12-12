@@ -170,6 +170,7 @@ def test_real_sqs_delivery_event_shape_target_changes_and_fifo(emulator,fifo):
 def test_sns_delivery_input_transformer_and_partial_target_failures(emulator):
     _,endpoint,_=emulator();api,sns,sqs=client(endpoint),service(endpoint,'sns'),service(endpoint,'sqs')
     rule_arn=rule(api);topic=sns.create_topic(Name='events')['TopicArn'];url,qarn=queue(sqs,'events')
+    sns.set_topic_attributes(TopicArn=topic,AttributeName='Policy',AttributeValue=json.dumps({'Statement':[{'Effect':'Allow','Principal':{'Service':'events.amazonaws.com'},'Action':'sns:Publish','Resource':topic}]}))
     sns.subscribe(TopicArn=topic,Protocol='sqs',Endpoint=qarn)
     transform={'InputPathsMap':{'id':'$.detail.order','details':'$.detail','source':'$.source'},
         'InputTemplate':'{"order":<id>,"details":<details>,"text":"from <source>","rule":<aws.events.rule-arn>}'}

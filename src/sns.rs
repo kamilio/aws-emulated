@@ -40,9 +40,16 @@ pub fn publish_service_event(store: &Store, ctx: &Context, input: &Value) -> Res
         .ok_or_else(|| invalid("Invalid service event chain depth"))?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let result = publish(&tx, ctx, input, depth)?;
+    let result = if input.get("Service").is_some() || input.get("SourceArn").is_some() {
+        publish_service(&tx, ctx, input, depth)?
+    } else { publish(&tx, ctx, input, depth)? };
     tx.commit()?;
     Ok(result)
+}
+
+pub(crate) fn publish_service(db: &Connection, ctx: &Context, input: &Value, depth: u32) -> Result<Value, Error> {
+    authorization::service(db,ctx,input)?;
+    publish(db,ctx,input,depth)
 }
 
 /// Handle SNS Query parameters. Pending fan-out is drained by `deliver`.

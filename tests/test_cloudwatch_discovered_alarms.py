@@ -114,7 +114,7 @@ def test_missing_topic_retries_without_blocking_healthy_target_and_validates_sco
     _,_,cw,sns,sqs,db,_,arn,url=stack(services)
     missing=arn.rsplit(':',1)[0]+':later'
     cw.put_metric_alarm(**request(TreatMissingData='ignore',AlarmActions=[missing,arn]))
-    for bad in [arn.replace('000000000000','111122223333'),arn.replace('us-east-1','eu-west-1'),arn.replace('arn:aws:', 'arn:aws-cn:')]:
+    for bad in [arn.replace('000000000000','invalid-account'),arn.replace('us-east-1','eu-west-1'),arn.replace('arn:aws:', 'arn:aws-cn:')]:
         with pytest.raises(ClientError):cw.put_metric_alarm(**request(AlarmActions=[bad]))
     transition(cw);decoded(sqs,url)
     until(lambda:len(pending(db))==1 and pending(db)[0][2]>0)

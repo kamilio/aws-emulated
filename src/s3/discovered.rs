@@ -199,7 +199,8 @@ fn destination<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
         || parts[0] != "arn"
         || parts[1] != ctx.partition()
         || parts[3] != ctx.region
-        || parts[4] != ctx.account
+        || parts[4].len()!=12 || !parts[4].bytes().all(|b|b.is_ascii_digit())
+        || (parts[2]!="sns" && parts[4]!=ctx.account)
     {
         return Err(invalid("Invalid notification destination scope"));
     }
@@ -223,9 +224,10 @@ async fn validate(
             services.queue(arn).await?;
         }
         "sns" => {
+            let owner = Context { account:arn.split(':').nth(4).expect("validated SNS ARN").into(),..ctx.clone() };
             services
                 .query(
-                    ctx,
+                    &owner,
                     "sns",
                     &[
                         ("Action", "GetTopicAttributes"),
@@ -270,16 +272,7 @@ async fn send(
         }
         "sns" => {
             services
-                .query(
-                    ctx,
-                    "sns",
-                    &[
-                        ("Action", "Publish"),
-                        ("Version", "2010-03-31"),
-                        ("TopicArn", arn),
-                        ("Message", document),
-                    ],
-                )
+                .json(ctx,"sns","AwsEmulatedSns.PublishServiceEvent",&notifications::sns_input(ctx,arn,document)?)
                 .await?;
         }
         _ => unreachable!(),

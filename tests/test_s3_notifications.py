@@ -102,6 +102,7 @@ def test_sns_notification_and_percent_encoded_filters(emulator, name):
     _, endpoint, _ = emulator(); s3, sqs, sns = [client(endpoint, kind) for kind in ['s3', 'sqs', 'sns']]
     s3.create_bucket(Bucket=name); url, qarn = queue(sqs, 'sns-notification')
     topic = sns.create_topic(Name='objects')['TopicArn']; sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=qarn)
+    sns.set_topic_attributes(TopicArn=topic,AttributeName='Policy',AttributeValue=json.dumps({'Statement':[{'Effect':'Allow','Principal':{'Service':'s3.amazonaws.com'},'Action':'sns:Publish','Resource':topic,'Condition':{'ArnEquals':{'aws:SourceArn':f'arn:aws:s3:::{name}'}}}]}))
     entry = configuration(topic, prefix='with+space/%2B', suffix='.json'); entry['TopicArn'] = entry.pop('QueueArn')
     s3.put_bucket_notification_configuration(Bucket=name, NotificationConfiguration={'TopicConfigurations': [entry]})
     assert s3.get_bucket_notification_configuration(Bucket=name)['TopicConfigurations'] == [entry]

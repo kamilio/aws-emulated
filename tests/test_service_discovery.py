@@ -246,6 +246,7 @@ def test_three_independent_services_deliver_signed_s3_topic_notifications(stack)
     wrapped = json.loads(messages(sqs, wrapped_url)[0]['Body']); verify(wrapped)
     assert wrapped['MessageId'] == message['MessageId']
     s3.create_bucket(Bucket='topic-events')
+    sns.set_topic_attributes(TopicArn=topic,AttributeName='Policy',AttributeValue=json.dumps({'Statement':[{'Effect':'Allow','Principal':{'Service':'s3.amazonaws.com'},'Action':'sns:Publish','Resource':topic,'Condition':{'ArnEquals':{'aws:SourceArn':'arn:aws:s3:::topic-events'}}}]}))
     entry = {'Id': 'fanout', 'TopicArn': topic, 'Events': ['s3:ObjectCreated:*']}
     s3.put_bucket_notification_configuration(Bucket='topic-events', NotificationConfiguration={'TopicConfigurations': [entry]})
     assert json.loads(messages(sqs, raw_url)[0]['Body'])['Event'] == 's3:TestEvent'

@@ -365,6 +365,7 @@ def test_s3_topic_notification_reaches_native_lambda_and_independent_logs(indepe
     _,sns,database,_,_,_,logs,topic,_=independent_lambda
     _,endpoint,_=services('s3');s3=client(endpoint,'s3')
     s3.create_bucket(Bucket='native-topic-notifications')
+    sns.set_topic_attributes(TopicArn=topic,AttributeName='Policy',AttributeValue=json.dumps({'Statement':[{'Effect':'Allow','Principal':{'Service':'s3.amazonaws.com'},'Action':'sns:Publish','Resource':topic,'Condition':{'ArnEquals':{'aws:SourceArn':'arn:aws:s3:::native-topic-notifications'}}}]}))
     s3.put_bucket_notification_configuration(Bucket='native-topic-notifications',NotificationConfiguration={
         'TopicConfigurations':[{'Id':'native-consumer','TopicArn':topic,'Events':['s3:ObjectCreated:*']}]})
     s3.put_object(Bucket='native-topic-notifications',Key='actual-object',Body=b'notification bytes')
