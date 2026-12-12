@@ -37,7 +37,7 @@ async fn send(services: &Discovery, delivery: &Delivery, payload: &str) -> Resul
                     ctx,
                     "sns",
                     "AwsEmulatedSns.PublishServiceEvent",
-                    &json!({"TopicArn":arn,"Message":payload,"ChainDepth":delivery.chain_depth,"Service":"events","SourceArn":delivery.rule["Arn"]}),
+                    &targets::sns_input(&delivery.rule, target, payload, delivery.chain_depth),
                 )
                 .await?;
         }
@@ -197,6 +197,13 @@ async fn send_local(
     };
     #[cfg(not(feature = "kinesis"))]
     let _ = services;
+    #[cfg(feature = "sns")]
+    let context = if targets::service(&delivery.ctx, arn)? == "sns" {
+        crate::sns::service_context(store, &delivery.ctx,
+            &targets::sns_input(&delivery.rule, &delivery.target, payload, delivery.chain_depth), Some(services)).await?
+    } else { delivery.ctx.clone() };
+    #[cfg(not(feature = "sns"))]
+    let context = delivery.ctx.clone();
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     if !delivery.pending(&tx)? { return Ok(0); }
@@ -209,7 +216,7 @@ async fn send_local(
     }
     targets::send(
         &tx,
-        &delivery.ctx,
+        &context,
         &delivery.rule,
         &delivery.target,
         payload,

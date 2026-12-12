@@ -8,6 +8,11 @@ pub(super) fn denied() -> Error {
     error
 }
 
+pub(super) fn assume_error(mut error: Error) -> Error {
+    if error.code == "AccessDenied" { error.code = "FailedToAssumeRole".into(); }
+    error
+}
+
 #[cfg(feature = "discovery")]
 pub(super) async fn resolve(store: &Store, ctx: &Context, services: Option<&crate::discovery::Discovery>) -> Result<Context, Error> {
     let mut ctx = ctx.clone();
@@ -29,16 +34,9 @@ pub(super) fn account<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error>
 }
 
 pub(super) fn service(db: &Connection, ctx: &Context, input: &Value) -> Result<(), Error> {
+    service_source(ctx, input)?;
     let service = required(input, "Service")?;
     let source = required(input, "SourceArn")?;
-    let parts: Vec<_> = source.splitn(6, ':').collect();
-    if parts.len()!=6 || parts[0]!="arn" || parts[1]!=ctx.partition() || parts[2]!=service
-        || match service {
-            "s3" => !parts[3].is_empty() || !parts[4].is_empty() || parts[5].is_empty() || parts[5].contains('/'),
-            "cloudwatch" | "events" => parts[3]!=ctx.region || parts[4]!=ctx.account
-                || !parts[5].strip_prefix(if service=="events" {"rule/"} else {"alarm:"}).is_some_and(|v|!v.is_empty()),
-            _ => true,
-        } { return Err(invalid("Invalid SNS service source")); }
     let arn = required(input,"TopicArn")?;
     let topic = load_topic(db,ctx,arn)?;
     let principal = format!("{service}.amazonaws.com{}",if ctx.partition()=="aws-cn" {".cn"} else {""});
@@ -61,6 +59,21 @@ pub(super) fn service(db: &Connection, ctx: &Context, input: &Value) -> Result<(
     }
     let policy = topic["Attributes"]["Policy"].as_str().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null);
     if !iam_policy::service_grants(&policy,&principal,"sns:Publish",arn,&conditions)? { return Err(denied()); }
+    Ok(())
+}
+
+pub(super) fn service_source(ctx: &Context, input: &Value) -> Result<(), Error> {
+    let service = required(input, "Service")?;
+    let source = required(input, "SourceArn")?;
+    let parts: Vec<_> = source.splitn(6, ':').collect();
+    if parts.len()!=6 || parts[0]!="arn" || parts[1]!=ctx.partition() || parts[2]!=service
+        || match service {
+            "s3" => !parts[3].is_empty() || !parts[4].is_empty() || parts[5].is_empty() || parts[5].contains('/'),
+            "cloudwatch" | "events" => parts[3]!=ctx.region || parts[4]!=ctx.account
+                || !parts[5].strip_prefix(if service=="events" {"rule/"} else {"alarm:"}).is_some_and(|v|!v.is_empty()),
+            _ => true,
+        } || (input.get("RoleArn").is_some() && service != "events")
+    { return Err(invalid("Invalid SNS service source")); }
     Ok(())
 }
 

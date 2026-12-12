@@ -1,5 +1,12 @@
 use super::*;
 
+#[cfg(any(feature = "sns", feature = "discovery"))]
+pub(super) fn sns_input(rule: &Value, target: &Value, payload: &str, depth: u32) -> Value {
+    let mut input = json!({"TopicArn":target["Arn"],"Message":payload,"ChainDepth":depth,"Service":"events","SourceArn":rule["Arn"]});
+    if let Some(role) = target.get("RoleArn") { input["RoleArn"] = role.clone(); }
+    input
+}
+
 pub(super) fn role(ctx: &Context, value: &Value) -> Result<(), Error> {
     let prefix = format!("arn:{}:iam::{}:role/", ctx.partition(), ctx.account);
     if !value
@@ -436,7 +443,7 @@ pub(super) fn send(
             crate::sns::publish_service(
                 _db,
                 ctx,
-                &json!({"TopicArn":target["Arn"],"Message":_payload,"Service":"events","SourceArn":_rule["Arn"]}),
+                &sns_input(_rule, target, _payload, chain_depth),
                 chain_depth,
             )?;
             Ok(())
@@ -478,6 +485,8 @@ pub(super) fn dead_letter_input(
                 )
             {
                 "NO_RESOURCE"
+            } else if error.code == "FailedToAssumeRole" {
+                "FAILED_TO_ASSUME_ROLE"
             } else if error.code.contains("AccessDenied") || error.code == "AuthorizationError" {
                 "NO_PERMISSIONS"
             } else if error.code.contains("Throttl") || error.code == "TooManyRequestsException" {

@@ -31,16 +31,43 @@ pub async fn handle_discovered(
 /// Local service handoff preserving Lambda recursion depth across processes.
 #[doc(hidden)]
 pub fn publish_service_event(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    if crate::iam_identity::identity_id(ctx)?.is_some() {
+    if crate::iam_identity::identity_id(ctx)?.is_some() || ctx.identity.is_some() {
         return Err(authorization::denied());
     }
+    publish_service_event_inner(store, ctx, input)
+}
+
+#[cfg(feature = "discovery")]
+pub async fn publish_service_event_discovered(store: &Store, ctx: &Context, input: &Value, services: Option<&crate::discovery::Discovery>) -> Result<Value, Error> {
+    if crate::iam_identity::identity_id(ctx)?.is_some() || ctx.identity.is_some() {
+        return Err(authorization::denied());
+    }
+    let ctx = service_context(store, ctx, input, services).await?;
+    publish_service_event_inner(store, &ctx, input)
+}
+
+#[cfg(feature = "discovery")]
+pub(crate) async fn service_context(store: &Store, ctx: &Context, input: &Value, services: Option<&crate::discovery::Discovery>) -> Result<Context, Error> {
+    if input.get("RoleArn").is_none() { return Ok(ctx.clone()); }
+    authorization::service_source(ctx, input)?;
+    #[cfg(feature = "sts")]
+    let identity = crate::sts::resolve_service_role(store, ctx, input, services).await.map_err(authorization::assume_error)?;
+    #[cfg(not(feature = "sts"))]
+    let identity = services.ok_or_else(|| Error::new("ServiceDisabled", "SNS execution roles require STS service discovery"))?
+        .json(ctx, "sts", "AwsEmulatedSts.ResolveServiceRole",
+            &json!({"RoleArn":input["RoleArn"],"Service":input["Service"],"SourceArn":input["SourceArn"]})).await.map_err(authorization::assume_error)?;
+    let ctx = Context { identity: Some(identity), ..ctx.clone() };
+    authorization::resolve(store, &ctx, services).await
+}
+
+fn publish_service_event_inner(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let depth = input["ChainDepth"]
         .as_u64()
         .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(|| invalid("Invalid service event chain depth"))?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let result = if input.get("Service").is_some() || input.get("SourceArn").is_some() {
+    let result = if input.get("Service").is_some() || input.get("SourceArn").is_some() || input.get("RoleArn").is_some() {
         publish_service(&tx, ctx, input, depth)?
     } else { publish(&tx, ctx, input, depth)? };
     tx.commit()?;
@@ -48,6 +75,21 @@ pub fn publish_service_event(store: &Store, ctx: &Context, input: &Value) -> Res
 }
 
 pub(crate) fn publish_service(db: &Connection, ctx: &Context, input: &Value, depth: u32) -> Result<Value, Error> {
+    if input.get("RoleArn").is_some() {
+        authorization::service_source(ctx, input)?;
+        let caller = if ctx.identity.is_none() {
+            #[cfg(feature = "sts")]
+            { Context { identity: Some(crate::sts::service_identity(db, ctx, input).map_err(authorization::assume_error)?), ..ctx.clone() } }
+            #[cfg(not(feature = "sts"))]
+            return Err(Error::new("ServiceDisabled", "SNS execution roles require STS service discovery"));
+        } else { ctx.clone() };
+        let identity = caller.identity.as_ref().ok_or_else(authorization::denied)?;
+        if identity["RoleArn"] != input["RoleArn"] || identity["SessionSourceArn"] != input["SourceArn"] {
+            return Err(authorization::denied());
+        }
+        authorization::check(db, &caller, "Publish", input)?;
+        return publish(db, &caller, input, depth);
+    }
     authorization::service(db,ctx,input)?;
     publish(db,ctx,input,depth)
 }

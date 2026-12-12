@@ -20,6 +20,12 @@ pub use ec2::handle as ec2_credentials;
 #[cfg(feature = "sts")]
 mod lambda;
 #[cfg(feature = "sts")]
+mod service;
+#[cfg(all(feature = "sts", feature = "sns"))]
+pub(crate) use service::identity as service_identity;
+#[cfg(all(feature = "sts", feature = "discovery"))]
+pub use service::resolve as resolve_service_role;
+#[cfg(feature = "sts")]
 pub use lambda::handle as lambda_credentials;
 use crate::{Context, Error};
 #[cfg(feature = "sts")]

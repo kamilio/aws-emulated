@@ -2549,6 +2549,8 @@ async fn dispatch(
         #[cfg(feature = "sts")]
         "AwsEmulatedSts" if matches!(request.action.as_str(), "GetLambdaRuntimeCredentials" | "ReleaseLambdaRuntimeCredentials") => aws_mock::sts::lambda_credentials(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "sts")]
+        "AwsEmulatedSts" if request.action == "ResolveServiceRole" => aws_mock::sts::resolve_service_role(&app.store, &context, &request.input, app.services.as_ref()).await,
+        #[cfg(feature = "sts")]
         "AwsEmulatedSts" => aws_mock::sts::ecs_credentials(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(any(feature = "iam", feature = "sts"))]
         "AwsEmulatedCredentials" if request.action == "Resolve" => aws_mock::discovery::resolve_credential(&app.store, &context, &request.input),
@@ -2559,7 +2561,7 @@ async fn dispatch(
         #[cfg(any(feature = "iam", feature = "sts"))]
         "AwsEmulatedCredentials" if request.action == "VerifyFunctionUrlRequest" => aws_mock::discovery::verify_function_url_request(&app.store, &context, &request.input).await,
         #[cfg(feature = "sns")]
-        "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event(&app.store, &context, &request.input),
+        "AwsEmulatedSns" if request.action == "PublishServiceEvent" => aws_mock::sns::publish_service_event_discovered(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "cloudwatch")]
         "AwsEmulatedCloudWatch" if request.action == "PublishMetricBatch" => aws_mock::cloudwatch::publish_metric_batch(&app.store, &context, &request.input),
         #[cfg(feature = "cloudwatch")]
