@@ -1609,7 +1609,8 @@ impl Store {
         )?;
         #[cfg(feature = "sns")]
         connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sns_topics (
+            "CREATE TABLE IF NOT EXISTS sns_iam_sources (account TEXT NOT NULL, partition TEXT NOT NULL, identity_id TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(account,partition,identity_id));
+            CREATE TABLE IF NOT EXISTS sns_topics (
                 arn TEXT PRIMARY KEY,
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

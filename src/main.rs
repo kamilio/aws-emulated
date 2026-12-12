@@ -2432,7 +2432,7 @@ async fn dispatch(
         #[cfg(feature = "dynamodb")]
         "dynamodb" | "dynamodbstreams" | "AwsEmulatedDynamoDb" => dynamodb::handle_discovered(&app.store, &context, &request.service, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "sns")]
-        "sns" => sns::handle(&app.store, &context, &request.action, &request.input),
+        "sns" => sns::handle_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "ssm")]
         "ssm" => ssm::handle_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "cognito")]

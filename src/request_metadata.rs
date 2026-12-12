@@ -1,17 +1,17 @@
 //! HTTP request metadata shared by AWS responses and audit records.
-#[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
+#[cfg(any(feature = "sns", feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
 use axum::extract::ConnectInfo;
 use axum::{extract::Request, middleware::Next, response::Response};
-#[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
+#[cfg(any(feature = "sns", feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
 use std::net::SocketAddr;
 
 struct Metadata {
     id: String,
     #[cfg(all(feature = "discovery", any(feature = "rdsdata", feature = "secretsmanager", feature = "ssm")))]
     caller_headers: axum::http::HeaderMap,
-    #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
+    #[cfg(any(feature = "sns", feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
     peer: Option<SocketAddr>,
-    #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
+    #[cfg(any(feature = "sns", feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
     user_agent: Option<String>,
 }
 
@@ -28,12 +28,12 @@ pub async fn capture(request: Request, next: Next) -> Response {
         #[cfg(all(feature = "discovery", any(feature = "rdsdata", feature = "secretsmanager", feature = "ssm")))]
         caller_headers: ["authorization", "x-amz-security-token", "x-amz-date", "user-agent"]
             .into_iter().filter_map(|name|request.headers().get(name).map(|value|(axum::http::HeaderName::from_static(name),value.clone()))).collect(),
-        #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
+        #[cfg(any(feature = "sns", feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
         peer: request
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .map(|peer| peer.0),
-        #[cfg(any(feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
+        #[cfg(any(feature = "sns", feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
         user_agent: request
             .headers()
             .get("user-agent")
@@ -62,7 +62,7 @@ pub(crate) fn audit(event: &mut serde_json::Value) {
     });
 }
 
-#[cfg(any(feature = "sqs", feature = "iam", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
+#[cfg(any(feature = "sns", feature = "sqs", feature = "iam", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
 pub(crate) fn policy_context(context: &mut std::collections::BTreeMap<String, serde_json::Value>) {
     let _ = REQUEST.try_with(|metadata| {
         if let Some(peer) = metadata.peer {

@@ -1,4 +1,6 @@
 //! Persistent SNS topics, subscriptions and local SQS/Lambda/Firehose deliveries.
+mod authorization;
+mod policy;
 #[cfg(feature = "discovery")]
 mod discovered;
 mod filter;
@@ -13,9 +15,24 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "discovery")]
+pub async fn handle_discovered(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    services: Option<&crate::discovery::Discovery>,
+) -> Result<Value, Error> {
+    let ctx = authorization::resolve(store, ctx, services).await?;
+    handle(store, &ctx, action, input)
+}
+
 /// Local service handoff preserving Lambda recursion depth across processes.
 #[doc(hidden)]
 pub fn publish_service_event(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    if crate::iam_identity::identity_id(ctx)?.is_some() {
+        return Err(authorization::denied());
+    }
     let depth = input["ChainDepth"]
         .as_u64()
         .and_then(|v| u32::try_from(v).ok())
@@ -31,6 +48,7 @@ pub fn publish_service_event(store: &Store, ctx: &Context, input: &Value) -> Res
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    authorization::check(&tx, ctx, action, input)?;
     let result = match action {
         "CreateTopic" => {
             let name = required(input, "Name")?;
@@ -93,7 +111,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             } else {
                 None
             };
-            let mut statement=tx.prepare("SELECT s.document FROM sns_subscriptions s JOIN sns_topics t ON s.topic=t.arn WHERE t.account=?1 AND t.region=?2 AND (?3 IS NULL OR t.arn=?3) ORDER BY s.arn")?;
+            let mut statement=tx.prepare("SELECT s.document FROM sns_subscriptions s JOIN sns_topics t ON s.topic=t.arn WHERE t.region=?2 AND ((?3 IS NULL AND json_extract(s.document,'$.Owner')=?1) OR t.arn=?3) ORDER BY s.arn")?;
             let rows = statement
                 .query_map(params![ctx.account, ctx.region, topic], |row| {
                     row.get::<_, String>(0)
@@ -406,6 +424,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                             }
                             statements.push(json!({"Sid":label,"Effect":"Allow","Principal":{"AWS":accounts.iter().map(|id|format!("arn:{}:iam::{id}:root",ctx.partition())).collect::<Vec<_>>()},"Action":actions.iter().map(|action|format!("SNS:{action}")).collect::<Vec<_>>(),"Resource":arn}));
                         }
+                        policy::validate(&policy.to_string(), arn)?;
                         topic["Attributes"]["Policy"] = json!(policy.to_string());
                         save_topic(&tx, &topic)?;
                         json!({})
@@ -744,17 +763,19 @@ fn lambda_event(input: &Value, subscription: &Value) -> Result<String, Error> {
 }
 
 fn load_topic(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+    let account = authorization::account(ctx, arn)?;
     let value: Option<String> = db
         .query_row(
             "SELECT document FROM sns_topics WHERE arn=?1 AND account=?2 AND region=?3",
-            params![arn, ctx.account, ctx.region],
+            params![arn, account, ctx.region],
             |row| row.get(0),
         )
         .optional()?;
     serde_json::from_str(&value.ok_or_else(not_found)?).map_err(Into::into)
 }
 fn load_subscription(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
-    let value:Option<String>=db.query_row("SELECT s.document FROM sns_subscriptions s JOIN sns_topics t ON s.topic=t.arn WHERE s.arn=?1 AND t.account=?2 AND t.region=?3",params![arn,ctx.account,ctx.region],|row|row.get(0)).optional()?;
+    let account = authorization::account(ctx, arn)?;
+    let value:Option<String>=db.query_row("SELECT s.document FROM sns_subscriptions s JOIN sns_topics t ON s.topic=t.arn WHERE s.arn=?1 AND t.account=?2 AND t.region=?3",params![arn,account,ctx.region],|row|row.get(0)).optional()?;
     serde_json::from_str(&value.ok_or_else(not_found)?).map_err(Into::into)
 }
 fn save_topic(db: &Connection, topic: &Value) -> Result<(), Error> {
@@ -776,10 +797,7 @@ fn topic_attribute(topic: &mut Value, key: &str, value: &str) -> Result<(), Erro
             }
         }
         "Policy" => {
-            let policy = parse_json(value)?;
-            if !policy.is_object() || policy.get("Statement").is_none() {
-                return Err(invalid("Invalid topic policy"));
-            }
+            policy::validate(value, required(topic, "TopicArn")?)?;
         }
         "FifoTopic" => {
             if topic["Attributes"]["FifoTopic"] != value {

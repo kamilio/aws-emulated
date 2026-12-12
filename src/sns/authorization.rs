@@ -1,0 +1,154 @@
+//! SNS uses current IAM grants, topic policies, and subscription ownership.
+use super::*;
+use crate::{iam_identity, iam_policy};
+
+pub(super) fn denied() -> Error {
+    let mut error = Error::new("AuthorizationError", "The caller is not authorized to access this SNS resource");
+    error.status = axum::http::StatusCode::FORBIDDEN;
+    error
+}
+
+#[cfg(feature = "discovery")]
+pub(super) async fn resolve(store: &Store, ctx: &Context, services: Option<&crate::discovery::Discovery>) -> Result<Context, Error> {
+    let mut ctx = ctx.clone();
+    if let Some(snapshot) = iam_identity::resolve(store, &ctx, services, "sns_iam_sources")
+        .await.map_err(|error| if error.code == "AccessDeniedException" { denied() } else { error })?
+    {
+        ctx.identity.as_mut().expect("caller")["_SnsPolicySnapshot"] = snapshot;
+    }
+    Ok(ctx)
+}
+
+pub(super) fn account<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
+    let prefix = format!("arn:{}:sns:{}:", ctx.partition(), ctx.region);
+    let (account, name) = arn.strip_prefix(&prefix).and_then(|v| v.split_once(':')).ok_or_else(not_found)?;
+    if account.len() != 12 || !account.bytes().all(|b| b.is_ascii_digit()) || name.is_empty() {
+        return Err(not_found());
+    }
+    Ok(account)
+}
+
+pub(super) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<(), Error> {
+    let id = iam_identity::identity_id(ctx)?;
+    // Confirmation tokens authenticate the endpoint independently of IAM credentials.
+    if ctx.access_key.is_empty() && matches!(action, "ConfirmSubscription" | "Unsubscribe") {
+        if action == "Unsubscribe" {
+            let arn = required(input, "SubscriptionArn")?;
+            let owner = http::context(ctx, arn)?;
+            match load_subscription(db, &owner, arn) {
+                Ok(subscription) if !http::is_http(&subscription) => return Err(denied()),
+                Err(error) if error.code != "NotFound" => return Err(error),
+                _ => {}
+            }
+        }
+        return Ok(());
+    }
+    let mut caller = ctx.clone();
+    let snapshot = if let Some(id) = id {
+        let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sns_iam_sources WHERE account=?1 AND partition=?2 AND identity_id=?3 AND source='iam')", params![ctx.account,ctx.partition(),id], |r| r.get(0))?;
+        let snapshot = if remote {
+            ctx.identity.as_ref().and_then(|v| v.get("_SnsPolicySnapshot")).cloned().ok_or_else(denied)?
+        } else { iam_identity::snapshot(db, ctx, id).map_err(|_| denied())? };
+        if !snapshot["Entity"].is_object() { return Err(denied()); }
+        snapshot
+    } else {
+        if caller.identity.is_none() {
+            caller.identity = Some(json!({"Arn":format!("arn:{}:iam::{}:root",ctx.partition(),ctx.account),"UserId":ctx.account}));
+        }
+        json!({"Entity":caller.identity,"Policies":[],"Boundary":null})
+    };
+    let ctx = &caller;
+    let subscription = matches!(action, "GetSubscriptionAttributes" | "SetSubscriptionAttributes" | "Unsubscribe");
+    let arn = match action {
+        "ListTopics" | "ListSubscriptions" => "*".to_owned(),
+        "CreateTopic" => format!("arn:{}:sns:{}:{}:{}",ctx.partition(),ctx.region,ctx.account,required(input,"Name")?),
+        "TagResource" | "UntagResource" | "ListTagsForResource" => required(input,"ResourceArn")?.into(),
+        _ if subscription => required(input,"SubscriptionArn")?.rsplit_once(':').ok_or_else(not_found)?.0.into(),
+        _ => required(input,"TopicArn")?.into(),
+    };
+    let topic = if arn == "*" { Value::Null } else {
+        account(ctx, &arn)?;
+        match load_topic(db, ctx, &arn) {
+            Ok(value) => value,
+            Err(error) if error.code == "NotFound" => Value::Null,
+            Err(error) => return Err(error),
+        }
+    };
+    if subscription {
+        match load_subscription(db, ctx, required(input,"SubscriptionArn")?) {
+            Ok(value) => {
+                let owner = value["Owner"] == ctx.account;
+                let topic_owner = topic["Owner"] == ctx.account;
+                if !owner && !(topic_owner && matches!(action, "Unsubscribe" | "GetSubscriptionAttributes")) {
+                    return Err(denied());
+                }
+            }
+            Err(error) if action == "Unsubscribe" && error.code == "NotFound" => {},
+            Err(error) => return Err(error),
+        }
+    }
+    let mut conditions = iam_policy::context(ctx, &snapshot["Entity"]);
+    conditions.insert("aws:principalisawsservice".into(), json!(false));
+    conditions.insert("aws:resourceaccount".into(), json!(arn.split(':').nth(4).unwrap_or(&ctx.account)));
+    for (key,value) in topic["Tags"].as_object().into_iter().flatten() {
+        conditions.insert(format!("aws:resourcetag/{}",key.to_lowercase()),value.clone());
+    }
+    let tags = tags(input)?;
+    let mut keys = Vec::new();
+    for (key,value) in &tags {
+        conditions.insert(format!("aws:requesttag/{}",key.to_lowercase()),json!(value));
+        keys.push(json!(key));
+    }
+    keys.extend(list(input,"TagKeys.member.")?.into_iter().map(Value::String));
+    if !keys.is_empty() { conditions.insert("aws:tagkeys".into(),json!(keys)); }
+    if action == "Subscribe" {
+        conditions.insert("sns:protocol".into(),input["Protocol"].clone());
+        conditions.insert("sns:endpoint".into(),input["Endpoint"].clone());
+        let existing: Option<String> = db.query_row("SELECT document FROM sns_subscriptions WHERE topic=?1 AND json_extract(document,'$.Protocol')=?2 AND json_extract(document,'$.Endpoint')=?3",params![arn,required(input,"Protocol")?,required(input,"Endpoint")?],|r|r.get(0)).optional()?;
+        if let Some(existing) = existing {
+            let existing: Value = serde_json::from_str(&existing)?;
+            if existing["Owner"] != ctx.account && !map(input,"Attributes.entry.","key","value")?.is_empty() {
+                return Err(denied());
+            }
+        }
+    }
+    let canonical = if action == "PublishBatch" { "Publish" } else { action };
+    let cross = arn != "*" && account(ctx,&arn)? != ctx.account;
+    let resource_policy = !subscription && !matches!(action,"CreateTopic" | "ConfirmSubscription");
+    if cross && resource_policy && !matches!(canonical,"Publish" | "Subscribe" | "GetTopicAttributes" | "ListSubscriptionsByTopic") {
+        return Err(denied());
+    }
+    let policy = if resource_policy {
+        match topic["Attributes"]["Policy"].as_str() {
+            // Old stores may contain malformed policies; only the owning root can repair them.
+            Some(raw) if action == "SetTopicAttributes" && input["AttributeName"] == "Policy"
+                && !cross && ctx.identity.as_ref().and_then(|v| v["Arn"].as_str()).is_some_and(|v| v.ends_with(":root"))
+                && policy::validate(raw,&arn).is_err() => Value::Null,
+            Some(raw) => serde_json::from_str(raw)?,
+            None => Value::Null,
+        }
+    } else { Value::Null };
+    let operation = format!("sns:{canonical}");
+    if !iam_policy::grants(&snapshot,ctx,&operation,&arn,&conditions,&policy,cross && resource_policy)?
+        || (cross && resource_policy && !iam_policy::grants(&snapshot,ctx,&operation,&arn,&conditions,&Value::Null,false)?) {
+        return Err(denied());
+    }
+    if action == "CreateTopic" && !tags.is_empty()
+        && !iam_policy::grants(&snapshot,ctx,"sns:TagResource",&arn,&conditions,&Value::Null,false)? {
+        return Err(denied());
+    }
+    let mut attributes = map(input,"Attributes.entry.","key","value")?;
+    if matches!(action,"SetTopicAttributes" | "SetSubscriptionAttributes") {
+        attributes.insert(required(input,"AttributeName")?.into(),input["AttributeValue"].as_str().unwrap_or_default().into());
+    }
+    for (name,role) in attributes {
+        if role.is_empty() || !(name == "SubscriptionRoleArn" || name.ends_with("FeedbackRoleArn")) { continue; }
+        let prefix = format!("arn:{}:iam::{}:role/",ctx.partition(),ctx.account);
+        if !role.strip_prefix(&prefix).is_some_and(|p| !p.is_empty()) { return Err(denied()); }
+        let mut conditions = conditions.clone();
+        conditions.insert("iam:passedtoservice".into(),json!("sns.amazonaws.com"));
+        conditions.insert("iam:associatedresourcearn".into(),json!(arn));
+        if !iam_policy::grants(&snapshot,ctx,"iam:PassRole",&role,&conditions,&Value::Null,false)? { return Err(denied()); }
+    }
+    Ok(())
+}
