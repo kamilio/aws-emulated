@@ -405,11 +405,16 @@ impl Native {
                             self.root.join("install.log").display()
                         )));
                     }
+                    // Existing channels keep running; new channels must use the
+                    // reloaded guest's session capacity instead of the old master.
+                    let _ = Command::new("ssh").current_dir(&self.root)
+                        .args(["-S", "./control", "-O", "stop", "root@127.0.0.1"])
+                        .output().await;
                 }
             }
         }
         let mut check = crate::docker::ssh(&self.root, self.ssh);
-        check.arg("test -f /var/lib/aws-emulated-ecs-ready && test -f /etc/systemd/system/podman.service.d/aws-emulated.conf && test -S /run/podman/podman.sock");
+        check.arg("test -f /var/lib/aws-emulated-ecs-ready && test -f /etc/systemd/system/podman.service.d/aws-emulated.conf && test -f /etc/ssh/sshd_config.d/00-aws-emulated.conf && test -S /run/podman/podman.sock");
         if output(check).await.is_ok() {
             state.ready = self.pid()?;
             return Ok(state.ready.is_some());
@@ -432,6 +437,12 @@ if ! test -f /var/lib/aws-emulated-ecs-ready; then
 fi
 mkdir -p /etc/containers/registries.conf.d
 printf '%s\n' 'unqualified-search-registries = ["docker.io"]' 'short-name-mode = "permissive"' > /etc/containers/registries.conf.d/99-aws-emulated.conf
+# Resource sockets and Engine requests share one SSH connection. The default
+# ten-session ceiling forces busy stacks into repeated authentication handshakes.
+mkdir -p /etc/ssh/sshd_config.d
+printf '%s\n' 'MaxSessions 1024' > /etc/ssh/sshd_config.d/00-aws-emulated.conf
+sshd -t
+systemctl reload ssh
 # Keep polling and log requests on a live API instead of racing its idle shutdown.
 mkdir -p /etc/systemd/system/podman.service.d
 printf '%s\n' '[Service]' 'ExecStart=' 'ExecStart=/usr/bin/podman system service --time=0' > /etc/systemd/system/podman.service.d/aws-emulated.conf
