@@ -33,6 +33,8 @@ pub(super) fn caller(ctx: &Context, input: &Value) -> Result<Context, Error> {
         for field in [
             "RoleArn",
             "SessionType",
+            "SessionPolicy",
+            "SessionPolicyArns",
             "IssuerId",
             "PrincipalTags",
             "SessionTags",

@@ -149,6 +149,10 @@ pub(super) fn check(
                     "because no identity-based policy allows the action",
                 ));
             }
+            let (session_allow, session_deny) = crate::iam_policy::session(&snapshot, identity, &operation, &resource, &context)?;
+            if !session_allow || session_deny {
+                return Err(denied(ctx, action, &resource, "because the session policy does not allow the action"));
+            }
             if !snapshot["Boundary"].is_null() {
                 let (allow, deny) =
                     evaluate(&snapshot["Boundary"], &operation, &resource, &context)?;

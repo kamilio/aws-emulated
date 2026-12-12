@@ -39,9 +39,9 @@ async fn assume_inner(
         .as_object()
         .ok_or_else(|| invalid("Invalid Query parameters"))?
     {
-        if key == "Policy" || key.starts_with("PolicyArns.") || key == "ProviderId" {
+        if key == "ProviderId" {
             return Err(Error::unsupported(
-                "Web identity session policies and OAuth access tokens",
+                "Web identity OAuth access tokens",
             ));
         }
     }
@@ -203,7 +203,11 @@ async fn assume_inner(
         &decode(parts[2])?,
     )?;
     valid_time(&claims)?;
-    // Read IAM again after potentially slow discovery/signature verification.
+    #[cfg(feature = "discovery")]
+    let verified = session_policy::verify_remote(&owner, input, services, remote_iam.is_some()).await?;
+    #[cfg(not(feature = "discovery"))]
+    let verified = false;
+    // Read IAM again after potentially slow discovery/signature/policy verification.
     #[cfg(feature = "discovery")]
     let current = if let Some(services) = remote_iam {
         Some(discovered::web_identity(services, &owner, role_arn, &provider_arn).await?)
@@ -290,9 +294,14 @@ async fn assume_inner(
             params![issuer, service],
         )?;
     }
+    session_policy::apply(&tx, input, &mut session, verified)?;
     let credentials = issue(&tx, &mut session, duration)?;
     tx.commit()?;
     let mut result = json!({"Credentials":credentials,"AssumedRoleUser":{"Arn":arn,"AssumedRoleId":user_id},"SubjectFromWebIdentityToken":subject,"Audience":audience,"Provider":issuer,"PackedPolicySize":0});
+    // AWS's packed binary format is private; do not invent a percentage for supplied policies.
+    if session.get("SessionPolicy").is_some() || session.get("SessionPolicyArns").is_some() {
+        result.as_object_mut().expect("response").remove("PackedPolicySize");
+    }
     if let Some(source) = source_identity {
         result["SourceIdentity"] = json!(source);
     }

@@ -85,7 +85,7 @@ def test_invalid_signatures_claims_discovery_and_unsupported_options_never_issue
     for token in tokens: rejected(endpoint,role,token)
     rejected(endpoint,role,issuer.token({'exp':time.time()-10}),code='ExpiredToken')
     rejected(endpoint,role,issuer.token(),code='ValidationError',DurationSeconds=7201)
-    rejected(endpoint,role,issuer.token(),code='NotImplemented',Policy='{}')
+    rejected(endpoint,role,issuer.token(),code='MalformedPolicyDocument',Policy='{}')
     rejected(endpoint,role,issuer.token({'https://aws.amazon.com/tags':{'principal_tags':{'team':['dev']}}}),code='NotImplemented')
     issuer.discovery_issuer=issuer.url+'/wrong';rejected(endpoint,role,issuer.token());issuer.discovery_issuer=None
     issuer.available=False;rejected(endpoint,role,issuer.token(),code='IDPCommunicationError');issuer.available=True

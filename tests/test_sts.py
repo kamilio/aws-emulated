@@ -172,7 +172,7 @@ def test_user_sessions_preserve_identity_and_reject_unsupported_credentials(emul
     assert error.value.response["Error"]["Code"] == "NotImplemented"
     with pytest.raises(ClientError) as error:
         sts.get_federation_token(Name="local-user", Policy=json.dumps({"Version": "2012-10-17", "Statement": []}))
-    assert error.value.response["Error"]["Code"] == "NotImplemented"
+    assert error.value.response["Error"]["Code"] == "MalformedPolicyDocument"
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT COUNT(*) FROM local_credentials").fetchone()[0] == count
 

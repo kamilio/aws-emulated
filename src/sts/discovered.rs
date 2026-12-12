@@ -29,8 +29,17 @@ pub async fn handle(
         None
     };
     let ctx = authorization::resolve(store, ctx, action, services).await?;
+    let verified = if matches!(action, "AssumeRole" | "GetFederationToken") {
+        let mut owner = ctx.clone();
+        if action == "AssumeRole" {
+            owner.account = role_name(ctx.partition(), required(input, "RoleArn")?)?.0.into();
+        }
+        let remote = role.is_some() || !store.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='iam_resources')", [], |r|r.get::<_,bool>(0))?;
+        session_policy::verify_remote(&owner, input, services, remote).await?
+    } else { false };
     // This is a fresh IAM snapshot for this request, not a distributed transaction.
-    handle_inner(store, &ctx, action, input, role.as_ref())
+    handle_inner(store, &ctx, action, input, role.as_ref(), verified)
 }
 
 pub(super) fn uses_remote_catalog(db: &Connection, arn: &str) -> Result<bool, Error> {

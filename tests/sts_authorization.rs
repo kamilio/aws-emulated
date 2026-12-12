@@ -49,3 +49,38 @@ fn embedded_sts_does_not_promote_unresolved_keys_or_expired_sessions_to_root() {
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn embedded_session_policy_survives_credential_resolution_without_discovery() {
+    let path = std::env::current_dir().unwrap().join(".work").join(format!("sts-policy-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&path.join("state.sqlite")).unwrap();
+    let root = Context { account: "000000000000".into(), region: "us-east-1".into(),
+        endpoint: "http://localhost".into(), access_key: "test".into(), identity: None };
+    let role = iam::handle(&store, &root, "CreateRole", &json!({
+        "RoleName":"scoped", "AssumeRolePolicyDocument":json!({"Statement":[{
+            "Effect":"Allow", "Principal":{"AWS":"arn:aws:iam::000000000000:root"}, "Action":"sts:AssumeRole"
+        }]}).to_string()
+    })).unwrap()["Role"].clone();
+    iam::handle(&store, &root, "PutRolePolicy", &json!({
+        "RoleName":"scoped", "PolicyName":"base", "PolicyDocument":json!({"Statement":[{
+            "Effect":"Allow", "Action":"iam:*", "Resource":"*"
+        }]}).to_string()
+    })).unwrap();
+    let result = sts::handle(&store, &root, "AssumeRole", &json!({
+        "RoleArn":role["Arn"], "RoleSessionName":"scoped", "Policy":json!({"Statement":[{
+            "Effect":"Allow", "Action":"iam:ListRoles", "Resource":"*"
+        }]}).to_string()
+    })).unwrap();
+    let credentials = &result["Credentials"];
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("authorization", format!("AWS4-HMAC-SHA256 Credential={}/19700101/us-east-1/iam/aws4_request",
+        credentials["AccessKeyId"].as_str().unwrap()).parse().unwrap());
+    headers.insert("x-amz-security-token", credentials["SessionToken"].as_str().unwrap().parse().unwrap());
+    let uri = "/".parse().unwrap();
+    let mut caller = Context::from_request(&headers, &uri, &root.endpoint);
+    caller.resolve_credentials(&store, &headers, &uri).unwrap();
+    assert!(iam::handle(&store, &caller, "ListRoles", &json!({})).is_ok());
+    assert_eq!(iam::handle(&store, &caller, "ListUsers", &json!({})).unwrap_err().code, "AccessDenied");
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}

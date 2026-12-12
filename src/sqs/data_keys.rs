@@ -15,8 +15,7 @@ pub(crate) fn init(db: &Connection) -> Result<(), Error> {
 
 fn requester(ctx: &Context) -> String {
     let identity = ctx.identity.as_ref().unwrap_or(&Value::Null);
-    // Role sessions share a cache unless their security context differs. STS currently
-    // rejects session policies; do not key the cache on RoleSessionName or access keys.
+    // Role sessions share a cache unless their security context differs.
     let principal = identity["UserId"]
         .as_str()
         .map(|s| {
@@ -32,6 +31,8 @@ fn requester(ctx: &Context) -> String {
         ctx.account,
         principal,
         identity["SessionTags"],
+        identity["SessionPolicy"],
+        identity["SessionPolicyArns"],
         identity["SourceIdentity"]
     ])
     .to_string()

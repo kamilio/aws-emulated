@@ -2,6 +2,8 @@
 #[cfg(feature = "sts")]
 mod authorization;
 #[cfg(feature = "sts")]
+mod session_policy;
+#[cfg(feature = "sts")]
 mod web_identity;
 #[cfg(all(feature = "sts", feature = "discovery"))]
 mod discovered;
@@ -70,7 +72,7 @@ pub fn respond(action: &str, query: bool, headers: &axum::http::HeaderMap, resul
 /// Handle an STS Query action using locally resolved caller credentials.
 #[cfg(feature = "sts")]
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
-    handle_inner(store, ctx, action, input, None)
+    handle_inner(store, ctx, action, input, None, false)
 }
 
 #[cfg(feature = "sts")]
@@ -80,6 +82,7 @@ fn handle_inner(
     action: &str,
     input: &Value,
     discovered_role: Option<&Value>,
+    remote_policies: bool,
 ) -> Result<Value, Error> {
     crate::iam_identity::identity_id(ctx)?;
     let root = ctx.identity.is_none().then(|| Context {
@@ -101,12 +104,12 @@ fn handle_inner(
         .as_object()
         .ok_or_else(|| invalid("Invalid Query parameters"))?
     {
-        if matches!(key.as_str(), "SerialNumber" | "TokenCode" | "Policy")
-            || key.starts_with("PolicyArns.")
+        if matches!(key.as_str(), "SerialNumber" | "TokenCode")
+            || (action == "GetSessionToken" && (key == "Policy" || key.starts_with("PolicyArns.")))
             || key.starts_with("ProvidedContexts.")
         {
             return Err(Error::unsupported(
-                "STS MFA, session policies, or provided contexts",
+                "STS MFA, GetSessionToken policies, or provided contexts",
             ));
         }
     }
@@ -324,6 +327,12 @@ fn handle_inner(
             "INSERT OR IGNORE INTO sts_remote_roles(arn) VALUES(?1)",
             [required(input, "RoleArn")?],
         )?;
+    }
+    if action != "GetSessionToken" {
+        session_policy::apply(&tx, input, &mut session, remote_policies)?;
+        if session.get("SessionPolicy").is_none() && session.get("SessionPolicyArns").is_none() {
+            result["PackedPolicySize"] = json!(0);
+        }
     }
     result["Credentials"] = issue(&tx, &mut session, duration)?;
     tx.commit()?;

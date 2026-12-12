@@ -337,6 +337,8 @@ pub(crate) async fn verify(
     if let Some(stored) = &stored {
         for field in [
             "SessionType",
+            "SessionPolicy",
+            "SessionPolicyArns",
             "IssuerArn",
             "IssuerId",
             "RoleArn",

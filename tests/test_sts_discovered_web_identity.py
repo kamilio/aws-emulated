@@ -84,7 +84,7 @@ def test_rejected_tokens_never_persist_sessions_or_bindings(services, issuer):
         rejected(endpoint, role, token)
     rejected(endpoint, role, issuer.token({'sub':'wrong'}), code='AccessDenied')
     rejected(endpoint, role, issuer.token({'exp':time.time()-1}), code='ExpiredToken')
-    rejected(endpoint, role, issuer.token(), code='NotImplemented', Policy='{}')
+    rejected(endpoint, role, issuer.token(), code='MalformedPolicyDocument', Policy='{}')
     empty(db)
 
 
@@ -126,6 +126,30 @@ def test_expiration_is_rechecked_after_slow_verification(services, issuer):
     _, _, role, _, endpoint, db, _, _ = independent(services, issuer)
     issuer.delay = 1
     rejected(endpoint, role, issuer.token({'exp':time.time()+.5}), code='ExpiredToken')
+    empty(db)
+
+
+@pytest.mark.parametrize('mutation,code', [('expiry','ExpiredToken'), ('provider','InvalidIdentityToken')])
+def test_managed_policy_lookup_cannot_skip_final_oidc_validation(services, issuer, tmp_path, mutation, code):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    from botocore.exceptions import ClientError
+    from test_secretsmanager_discovered_writes import delayed_kms
+    from test_iam_authorization import policy, grant
+    iam, provider, role, _, endpoint, db, _, _ = independent(services, issuer)
+    arn = iam.create_policy(PolicyName='scope', PolicyDocument=policy(grant('sqs:*')))['Policy']['Arn']
+    expiration = time.time()+2
+    token = issuer.token({'exp':expiration}) if mutation == 'expiry' else issuer.token()
+    with delayed_kms(services, tmp_path, iam.meta.endpoint_url, action='GetFunctionUrlPolicies', service='iam') as (accepted, release):
+        with ThreadPoolExecutor() as pool:
+            future = pool.submit(assume, endpoint, role, token, PolicyArns=[{'arn':arn}])
+            try:
+                assert accepted.wait(5), 'Session policy lookup did not reach IAM'
+                if mutation == 'expiry': time.sleep(max(0, expiration-time.time())+.1)
+                else: iam.delete_open_id_connect_provider(OpenIDConnectProviderArn=provider)
+            finally: release.set()
+            with pytest.raises(ClientError) as caught: future.result(timeout=10)
+            assert caught.value.response['Error']['Code'] == code, caught.value.response
     empty(db)
 
 

@@ -39,7 +39,9 @@ pub fn function_url_policies(store: &Store, ctx: &Context, input: &Value) -> Res
     if id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(invalid("Invalid IAM identity ID"));
     }
-    crate::iam_identity::snapshot(&*store.lock()?, ctx, id)
+    let mut caller = ctx.clone();
+    caller.identity = Some(json!({"SessionPolicyArns":input["SessionPolicyArns"]}));
+    crate::iam_identity::snapshot(&*store.lock()?, &caller, id)
 }
 
 /// Handle an IAM Query action. Input retains the form field names sent by AWS clients.

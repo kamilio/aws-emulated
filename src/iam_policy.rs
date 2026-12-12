@@ -730,6 +730,39 @@ pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, 
     context
 }
 
+// Session policies form a union, then constrain identity and role-principal grants.
+// Direct session-principal resource grants bypass implicit denies, but never explicit denies.
+pub(crate) fn session(
+    snapshot: &Value,
+    identity: &Value,
+    action: &str,
+    resource: &str,
+    conditions: &BTreeMap<String, Value>,
+) -> Result<(bool, bool), Error> {
+    let inline = identity.get("SessionPolicy");
+    let arns = identity["SessionPolicyArns"].as_array();
+    let managed = if arns.is_some_and(|a| !a.is_empty()) {
+        let policies = snapshot["SessionPolicies"]
+            .as_array()
+            .filter(|p| Some(p.len()) == arns.map(Vec::len))
+            .ok_or_else(|| Error::unsupported("Missing session managed policy evidence"))?;
+        policies.as_slice()
+    } else {
+        &[]
+    };
+    if inline.is_none() && managed.is_empty() {
+        return Ok((identity["SessionType"] != "Federation", false));
+    }
+    let mut allow = false;
+    let mut deny = false;
+    for policy in inline.into_iter().chain(managed) {
+        let result = evaluate(policy, action, resource, conditions)?;
+        allow |= result.0;
+        deny |= result.1;
+    }
+    Ok((allow, deny))
+}
+
 #[cfg(any(feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb", feature = "sqs", feature = "logs", feature = "aps", feature = "elasticache"))]
 pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resource: &str,
     conditions: &BTreeMap<String, Value>, policy: &Value, require_resource_policy: bool) -> Result<bool, Error> {
@@ -746,9 +779,12 @@ pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resou
         allowed |= allow;
     }
     let federation = identity["SessionType"] == "Federation";
-    // STS currently rejects session policies for federation; only direct resource grants apply.
-    if federation {
-        allowed = false;
+    if federation && snapshot["Entity"]["Arn"].as_str().is_some_and(|a| a.ends_with(":root")) {
+        allowed = true;
+    }
+    let (session_allow, session_deny) = session(snapshot, identity, action, resource, conditions)?;
+    if session_deny {
+        return Ok(false);
     }
     let boundary = if snapshot["Boundary"].is_null() {
         true
@@ -760,7 +796,7 @@ pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resou
         }
         allow
     };
-    let identity_allowed = allowed && boundary;
+    let identity_allowed = allowed && boundary && session_allow;
     let mut resource_allowed = false;
     if !policy.is_null() {
         for statement in statements(policy)? {
@@ -794,7 +830,7 @@ pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resou
                 } else if direct {
                     true
                 } else {
-                    entity && boundary && !federation
+                    entity && boundary && session_allow
                 };
             }
             // AWS NotPrincipal denies apply to IAM principals with boundaries even if excluded.

@@ -270,7 +270,7 @@ pub(super) fn caller(ctx: &Context) -> Value {
     let mut identity = Value::Null;
     if let Some(source) = &ctx.identity {
         identity = json!({});
-        for field in ["Arn","UserId","RoleArn","SessionType","IssuerId","PrincipalTags","SessionTags","SourceIdentity"] {
+        for field in ["Arn","UserId","RoleArn","SessionType","SessionPolicy","SessionPolicyArns","IssuerId","PrincipalTags","SessionTags","SourceIdentity"] {
             if let Some(value) = source.get(field) { identity[field] = value.clone(); }
         }
     }

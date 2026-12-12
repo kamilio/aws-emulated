@@ -30,7 +30,17 @@ pub(crate) fn snapshot(db: &Connection, caller: &Context, id: &str) -> Result<Va
             }
         }
     }
-    Ok(json!({"IdentityId":id,"Entity":selected,"Policies":policies,"Boundary":boundary}))
+    if selected.is_null() && id == caller.account && table(db, "iam_resources")? {
+        selected = json!({"Arn":format!("arn:{}:iam::{}:root",caller.partition(),caller.account),"UserId":id});
+    }
+    let arns = caller.identity.as_ref().map(|v| &v["SessionPolicyArns"]).unwrap_or(&Value::Null);
+    let mut session = Vec::new();
+    if selected.is_object() {
+        for arn in arns.as_array().into_iter().flatten() {
+            session.push(managed(db, caller, arn.as_str().ok_or_else(denied)?).map_err(|_|denied())?);
+        }
+    }
+    Ok(json!({"IdentityId":id,"Entity":selected,"Policies":policies,"Boundary":boundary,"SessionPolicies":session,"SessionPolicyArns":arns}))
 }
 
 fn table(db: &Connection, name: &str) -> Result<bool, Error> {
@@ -52,7 +62,7 @@ fn entity(db: &Connection, caller: &Context, id: &str) -> Result<Option<Value>, 
     let value:Option<String>=db.query_row("SELECT document FROM iam_resources WHERE account=?1 AND partition=?2 AND kind IN ('User','Role') AND (json_extract(document,'$.UserId')=?3 OR json_extract(document,'$.RoleId')=?3)",params![caller.account,caller.partition(),id],|r|r.get(0)).optional()?;
     Ok(value.map(|s| serde_json::from_str(&s)).transpose()?)
 }
-fn managed(db: &Connection, caller: &Context, arn: &str) -> Result<Value, Error> {
+pub(crate) fn managed(db: &Connection, caller: &Context, arn: &str) -> Result<Value, Error> {
     if let Some(path) = arn.strip_prefix(&format!("arn:{}:iam::aws:policy/", caller.partition())) {
         return crate::iam_catalog::catalog()
             .get(path)
@@ -115,9 +125,14 @@ pub(crate) async fn policies_discovered(
             .next()
             .expect("identity ID")
     };
-    // Local account-root identities have no IAM policy catalog to consult.
+    // Root has no IAM entity, but root-issued federation can reference managed policies.
     if id == caller.account {
-        return Ok(Value::Null);
+        if identity["SessionPolicyArns"].as_array().is_none_or(Vec::is_empty)
+            || table(&*store.lock()?, "iam_resources")?
+        {
+            return Ok(Value::Null);
+        }
+        return remote(services, caller, id).await;
     }
     let owner = {
         let db = store.lock()?;
@@ -177,7 +192,7 @@ pub(crate) async fn remote(
             caller,
             "iam",
             "AwsEmulatedIam.GetFunctionUrlPolicies",
-            &json!({"IdentityId":id}),
+            &json!({"IdentityId":id,"SessionPolicyArns":caller.identity.as_ref().map(|v|&v["SessionPolicyArns"])}),
         )
         .await
         .map_err(|_| denied())?;
@@ -186,6 +201,11 @@ pub(crate) async fn remote(
         || !(result["Boundary"].is_null() || result["Boundary"].is_object())
     {
         return Err(denied());
+    }
+    if let Some(arns) = caller.identity.as_ref().and_then(|v|v["SessionPolicyArns"].as_array()).filter(|a|!a.is_empty()) {
+        if result["SessionPolicyArns"] != json!(arns) || result["SessionPolicies"].as_array().is_none_or(|p|p.len()!=arns.len()) {
+            return Err(denied());
+        }
     }
     let selected = &result["Entity"];
     if !selected.is_null() {
@@ -202,21 +222,6 @@ pub(crate) async fn remote(
     Ok(result)
 }
 
-#[cfg(all(
-    any(
-        feature = "sqs",
-        feature = "lambda",
-        feature = "logs",
-        feature = "aps",
-        feature = "elasticache",
-        feature = "rdsdata",
-        feature = "secretsmanager",
-        feature = "ssm",
-        feature = "sts", feature = "dynamodb",
-        feature = "kms"
-    ),
-    feature = "discovery"
-))]
 fn denied() -> Error {
     let mut error = Error::new("AccessDeniedException", "Forbidden");
     error.status = axum::http::StatusCode::FORBIDDEN;

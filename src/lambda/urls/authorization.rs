@@ -52,6 +52,7 @@ pub(super) fn authorize(
     let mut root = false;
     let mut identity_exists = false;
     let mut federation = false;
+    let mut session_snapshot = Value::Null;
     if let Some((caller, evidence)) = caller {
         let identity = caller.identity.as_ref().ok_or_else(http::forbidden)?;
         principal_arn = required(identity, "Arn")?.into();
@@ -117,6 +118,7 @@ pub(super) fn authorize(
         } else {
             crate::iam_identity::snapshot(db, caller, identity_id)?
         };
+        session_snapshot = snapshot.clone();
         if snapshot["Entity"].is_object() {
             let entity = &snapshot["Entity"];
             identity_exists = true;
@@ -177,10 +179,12 @@ pub(super) fn authorize(
             }
             identity_allow |= allow;
         }
-        // GetFederationToken currently accepts no session policies; only direct resource grants can authorize it.
-        if federation {
-            identity_allow = false;
-        }
+        if federation && identity_arn.ends_with(":root") { identity_allow = true; }
+        let (session_allow, session_deny) = if let Some((_, evidence)) = caller {
+            crate::iam_policy::session(&session_snapshot, &evidence["Credential"], action, &resource, &context)?
+        } else { (true, false) };
+        if session_deny { return Err(http::forbidden()); }
+        identity_allow &= session_allow;
         let boundary_allow = if let Some(boundary) = &boundary {
             let (allow, deny) = evaluate(boundary, action, &resource, &context)?;
             if deny {
@@ -226,7 +230,7 @@ pub(super) fn authorize(
                     } else if direct {
                         true
                     } else {
-                        boundary_allow && !federation
+                        boundary_allow && session_allow
                     };
                 }
             }
