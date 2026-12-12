@@ -125,6 +125,20 @@ def test_invalid_rules_are_atomic(emulator,rule):
     assert info(api,'stable')==before and history(api,'stable')==records
 
 
+def test_deep_rules_accept_the_element_limit_without_exhausting_the_worker_stack(emulator):
+    _,endpoint,_=emulator();api=client(endpoint)
+    for name,rule,state in [
+        ('nested','('*249+'TRUE'+')'*249,'ALARM'),
+        ('negated','NOT ('*249+'TRUE'+')'*249,'OK'),
+        ('flat',' OR '.join(['FALSE']*499+['TRUE']),'ALARM'),
+    ]:
+        put(api,name,rule)
+        assert info(api,name)['StateValue']==state
+        before=info(api,name)
+        with pytest.raises(ClientError):put(api,name,'('*250+'TRUE'+')'*250)
+        assert info(api,name)==before
+
+
 def test_atomic_delete_type_conflicts_and_storage_failure(emulator):
     _,endpoint,db=emulator();api=client(endpoint)
     metric(api,'leaf');metric(api,'spare');put(api,'parent','ALARM(leaf)');put(api,'other','FALSE')

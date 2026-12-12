@@ -45,6 +45,43 @@ struct Parser<'a> {
     elements: usize,
     references: Vec<String>,
 }
+enum Operator {
+    Open,
+    Or,
+    And,
+    Not,
+}
+impl Operator {
+    fn precedence(&self) -> u8 {
+        match self {
+            Self::Open => 0,
+            Self::Or => 1,
+            Self::And => 2,
+            Self::Not => 3,
+        }
+    }
+    fn apply(self, values: &mut Vec<Expression>) -> Result<(), Error> {
+        let right = values
+            .pop()
+            .ok_or_else(|| invalid_rule("Missing AlarmRule operand"))?;
+        let value = match self {
+            Self::Open => return Err(invalid_rule("Expected ')' in AlarmRule")),
+            Self::Not => Expression::Not(Box::new(right)),
+            Self::And | Self::Or => {
+                let left = values
+                    .pop()
+                    .ok_or_else(|| invalid_rule("Missing AlarmRule operand"))?;
+                if matches!(self, Self::And) {
+                    Expression::And(Box::new(left), Box::new(right))
+                } else {
+                    Expression::Or(Box::new(left), Box::new(right))
+                }
+            }
+        };
+        values.push(value);
+        Ok(())
+    }
+}
 fn invalid_rule(message: &str) -> Error {
     Error::new("ValidationError", message)
 }
@@ -57,7 +94,7 @@ pub(super) fn parse(input: &str) -> Result<Rule, Error> {
         elements: 0,
         references: Vec::new(),
     };
-    let expression = parser.or()?;
+    let expression = parser.expression()?;
     if !parser.input.trim().is_empty() {
         return Err(invalid_rule("Invalid AlarmRule"));
     }
@@ -107,40 +144,66 @@ impl Parser<'_> {
             Ok(())
         }
     }
-    fn or(&mut self) -> Result<Expression, Error> {
-        let mut left = self.and()?;
-        while self.word("OR") {
-            left = Expression::Or(Box::new(left), Box::new(self.and()?));
+    fn expression(&mut self) -> Result<Expression, Error> {
+        let mut values = Vec::new();
+        let mut operators: Vec<Operator> = Vec::new();
+        let mut operand = true;
+        loop {
+            if operand {
+                let mut negate = false;
+                while self.word("NOT") {
+                    negate = !negate;
+                }
+                if negate {
+                    operators.push(Operator::Not);
+                }
+                if self.character('(') {
+                    self.element()?;
+                    operators.push(Operator::Open);
+                    continue;
+                }
+                values.push(self.primary()?);
+                operand = false;
+            } else if self.character(')') {
+                self.element()?;
+                loop {
+                    let op = operators
+                        .pop()
+                        .ok_or_else(|| invalid_rule("Unexpected ')' in AlarmRule"))?;
+                    if matches!(op, Operator::Open) {
+                        break;
+                    }
+                    op.apply(&mut values)?;
+                }
+            } else {
+                let op = if self.word("AND") {
+                    Operator::And
+                } else if self.word("OR") {
+                    Operator::Or
+                } else if self.input.trim().is_empty() {
+                    break;
+                } else {
+                    return Err(invalid_rule("Expected AND or OR in AlarmRule"));
+                };
+                while operators
+                    .last()
+                    .is_some_and(|previous| previous.precedence() >= op.precedence())
+                {
+                    operators.pop().expect("operator").apply(&mut values)?;
+                }
+                operators.push(op);
+                operand = true;
+            }
         }
-        Ok(left)
-    }
-    fn and(&mut self) -> Result<Expression, Error> {
-        let mut left = self.atom()?;
-        while self.word("AND") {
-            left = Expression::And(Box::new(left), Box::new(self.atom()?));
+        while let Some(op) = operators.pop() {
+            op.apply(&mut values)?;
         }
-        Ok(left)
-    }
-    fn atom(&mut self) -> Result<Expression, Error> {
-        let mut negate = false;
-        while self.word("NOT") {
-            negate = !negate;
-        }
-        let operand = self.primary()?;
-        Ok(if negate {
-            Expression::Not(Box::new(operand))
-        } else {
-            operand
-        })
+        values
+            .pop()
+            .ok_or_else(|| invalid_rule("Missing AlarmRule operand"))
     }
     fn primary(&mut self) -> Result<Expression, Error> {
         self.element()?;
-        if self.character('(') {
-            let nested = self.or()?;
-            self.require(')')?;
-            self.element()?;
-            return Ok(nested);
-        }
         if self.word("TRUE") {
             return Ok(Expression::Constant(true));
         }
