@@ -15,7 +15,7 @@ fn copy_error(error: &Error) -> Error {
     result
 }
 
-async fn prepare_send(
+pub(super) async fn prepare_send(
     store: &Store,
     ctx: &Context,
     queue: &Queue,
@@ -59,10 +59,10 @@ async fn prepare_send(
 
 // A service producer prepares remote encryption outside its transaction, then
 // rechecks queue ownership/configuration while committing its own acknowledgement.
-#[cfg(any(feature = "sns", feature = "eventbridge", feature = "scheduler"))]
 pub(crate) struct PreparedDelivery {
-    queue: Queue,
-    encrypted: Option<encryption::PreparedSend>,
+    pub(super) queue: Queue,
+    pub(super) encrypted: Option<encryption::PreparedSend>,
+    pub(super) caller: Option<Context>,
 }
 #[cfg(any(feature = "sns", feature = "eventbridge", feature = "scheduler"))]
 pub(crate) async fn prepare_delivery(
@@ -73,9 +73,8 @@ pub(crate) async fn prepare_delivery(
 ) -> Result<PreparedDelivery, Error> {
     let (ctx, queue) = queue_from_arn(&*store.lock()?, arn)?;
     let encrypted = prepare_send(store, &ctx, &queue, input, Some(services)).await?;
-    Ok(PreparedDelivery { queue, encrypted })
+    Ok(PreparedDelivery { queue, encrypted, caller: None })
 }
-#[cfg(any(feature = "sns", feature = "eventbridge", feature = "scheduler"))]
 impl PreparedDelivery {
     pub(crate) fn send(&self, db: &Connection, arn: &str, input: &Value) -> Result<Value, Error> {
         let (ctx, current) = queue_from_arn(db, arn)?;
@@ -85,7 +84,13 @@ impl PreparedDelivery {
         {
             return Err(encryption::changed());
         }
-        send_prepared(db, &ctx, &current, input, self.encrypted.as_ref())
+        let caller = self.caller.as_ref().unwrap_or(&ctx);
+        if self.caller.is_some() {
+            let mut request = input.clone();
+            request["QueueUrl"] = json!(queue_url(&ctx, &current.name));
+            authorization::check(db, caller, "SendMessage", &request)?;
+        }
+        send_prepared(db, caller, &current, input, self.encrypted.as_ref())
     }
 }
 

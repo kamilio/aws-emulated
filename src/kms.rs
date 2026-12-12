@@ -103,16 +103,42 @@ pub fn encrypt_secret_value(store: &Store, ctx: &Context, input: &Value) -> Resu
 pub fn router(
     data: impl AsRef<std::path::Path>,
 ) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    router_inner(data, #[cfg(feature = "discovery")] None)
+}
+
+/// Embed KMS with independently owned IAM policies and credentials.
+#[cfg(feature = "discovery")]
+pub fn router_discovered(
+    data: impl AsRef<std::path::Path>,
+    services: crate::discovery::Discovery,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    router_inner(data, Some(services))
+}
+
+struct HttpState {
+    store: std::sync::Arc<Store>,
+    #[cfg(feature = "discovery")]
+    services: Option<crate::discovery::Discovery>,
+}
+
+fn router_inner(
+    data: impl AsRef<std::path::Path>,
+    #[cfg(feature = "discovery")] services: Option<crate::discovery::Discovery>,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
     use axum::{
         body::Bytes,
         extract::State,
         http::{HeaderMap, Method, Uri},
         response::IntoResponse,
     };
-    let store = std::sync::Arc::new(Store::open(data.as_ref())?);
+    let state = std::sync::Arc::new(HttpState {
+        store: std::sync::Arc::new(Store::open(data.as_ref())?),
+        #[cfg(feature = "discovery")]
+        services,
+    });
     Ok(axum::Router::new()
         .fallback(
-            |State(store): State<std::sync::Arc<Store>>,
+            |State(state): State<std::sync::Arc<HttpState>>,
              method: Method,
              uri: Uri,
              headers: HeaderMap,
@@ -129,12 +155,26 @@ pub fn router(
                         }))
                         .ok_or_else(|| Error::new("InvalidAction", "Missing KMS action"))?;
                     let input: Value = serde_json::from_slice(&body)?;
-                    let mut context = Context::from_request(&headers, &uri, "");
-                    context.resolve_credentials(&store, &headers, &uri)?;
+                    let context = Context::from_request(&headers, &uri, "");
                     Ok((context, action.to_owned(), input))
                 })();
                 let result = match result {
-                    Ok((context, action, input)) => dispatch(store, context, action, input).await,
+                    Ok((mut context, action, input)) => {
+                        #[cfg(feature = "discovery")]
+                        {
+                            match context.resolve_credentials_discovered(&state.store, state.services.as_ref(), &headers, &uri).await {
+                                Ok(()) => dispatch_discovered(state.store.clone(), context, action, input, state.services.as_ref()).await,
+                                Err(error) => Err(error),
+                            }
+                        }
+                        #[cfg(not(feature = "discovery"))]
+                        {
+                            match context.resolve_credentials(&state.store, &headers, &uri) {
+                                Ok(()) => dispatch(state.store.clone(), context, action, input).await,
+                                Err(error) => Err(error),
+                            }
+                        }
+                    },
                     Err(error) => Err(error),
                 };
                 let mut response = match result {
@@ -154,7 +194,7 @@ pub fn router(
         )
         .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024))
-        .with_state(store))
+        .with_state(state))
 }
 
 /// Resolve current independent IAM policies before entering cryptographic workers.

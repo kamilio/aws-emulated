@@ -21,7 +21,7 @@ pub use ec2::handle as ec2_credentials;
 mod lambda;
 #[cfg(feature = "sts")]
 mod service;
-#[cfg(all(feature = "sts", any(feature = "sns", feature = "scheduler")))]
+#[cfg(all(feature = "sts", any(feature = "sns", feature = "sqs", feature = "scheduler")))]
 pub(crate) use service::identity as service_identity;
 #[cfg(all(feature = "sts", feature = "discovery"))]
 pub use service::resolve as resolve_service_role;

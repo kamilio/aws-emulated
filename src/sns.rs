@@ -50,12 +50,7 @@ pub async fn publish_service_event_discovered(store: &Store, ctx: &Context, inpu
 pub(crate) async fn service_context(store: &Store, ctx: &Context, input: &Value, services: Option<&crate::discovery::Discovery>) -> Result<Context, Error> {
     if input.get("RoleArn").is_none() { return Ok(ctx.clone()); }
     authorization::service_source(ctx, input)?;
-    #[cfg(feature = "sts")]
-    let identity = crate::sts::resolve_service_role(store, ctx, input, services).await.map_err(authorization::assume_error)?;
-    #[cfg(not(feature = "sts"))]
-    let identity = services.ok_or_else(|| Error::new("ServiceDisabled", "SNS execution roles require STS service discovery"))?
-        .json(ctx, "sts", "AwsEmulatedSts.ResolveServiceRole",
-            &json!({"RoleArn":input["RoleArn"],"Service":input["Service"],"SourceArn":input["SourceArn"]})).await.map_err(authorization::assume_error)?;
+    let identity = crate::service_role::resolve(store, ctx, input, services).await.map_err(authorization::assume_error)?;
     let ctx = Context { identity: Some(identity), ..ctx.clone() };
     authorization::resolve(store, &ctx, services).await
 }
@@ -78,15 +73,10 @@ pub(crate) fn publish_service(db: &Connection, ctx: &Context, input: &Value, dep
     if input.get("RoleArn").is_some() {
         authorization::service_source(ctx, input)?;
         let caller = if ctx.identity.is_none() {
-            #[cfg(feature = "sts")]
-            { Context { identity: Some(crate::sts::service_identity(db, ctx, input).map_err(authorization::assume_error)?), ..ctx.clone() } }
-            #[cfg(not(feature = "sts"))]
-            return Err(Error::new("ServiceDisabled", "SNS execution roles require STS service discovery"));
+            Context { identity: Some(crate::service_role::identity(db, ctx, input).map_err(authorization::assume_error)?), ..ctx.clone() }
         } else { ctx.clone() };
         let identity = caller.identity.as_ref().ok_or_else(authorization::denied)?;
-        if identity["RoleArn"] != input["RoleArn"] || identity["SessionSourceArn"] != input["SourceArn"] {
-            return Err(authorization::denied());
-        }
+        crate::service_role::validate(input, identity)?;
         authorization::check(db, &caller, "Publish", input)?;
         return publish(db, &caller, input, depth);
     }

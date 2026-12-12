@@ -54,9 +54,11 @@ resource "aws_iam_role" "scheduler" {
 }
 resource "aws_iam_role_policy" "scheduler" {
   role = aws_iam_role.scheduler.id
-  policy = jsonencode({ Version = "2012-10-17", Statement = [{
+  policy = jsonencode({ Version = "2012-10-17", Statement = concat([{
     Effect = "Allow", Action = "sqs:SendMessage", Resource = [aws_sqs_queue.work.arn, aws_sqs_queue.dead.arn]
-  }] })
+  }], var.encrypt_queues ? [{
+    Effect = "Allow", Action = ["kms:GenerateDataKey", "kms:Decrypt"], Resource = aws_kms_key.queues[*].arn
+  }] : []) })
 }
 resource "aws_scheduler_schedule" "work" {
   depends_on                   = [aws_iam_role_policy.scheduler]

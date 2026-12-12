@@ -7,7 +7,7 @@
     feature = "discovery"
 ))]
 use aws_mock::{Context, Store, discovery::Discovery, scheduler, sqs};
-use axum::http::HeaderMap;
+use axum::{http::HeaderMap, response::IntoResponse};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -41,13 +41,15 @@ struct Fixture {
     #[cfg(feature = "ecs")]
     tasks: aws_mock::ecs::Tasks,
     gate: Arc<Gate>,
-    server: tokio::task::JoinHandle<()>,
+    servers: Vec<tokio::task::JoinHandle<()>>,
     key_endpoint: String,
     messages: tokio::sync::Notify,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        self.server.abort();
+        for server in &self.servers {
+            server.abort();
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -64,7 +66,8 @@ impl Fixture {
             release: tokio::sync::Semaphore::new(0),
             calls: AtomicUsize::new(0),
         });
-        let router = aws_mock::kms::router(root.join("kms.sqlite"))
+        let services = Discovery::new(root.join("endpoints.json")).unwrap();
+        let router = aws_mock::kms::router_discovered(root.join("kms.sqlite"), services.clone())
             .unwrap()
             .layer(axum::middleware::from_fn({
                 let gate = gate.clone();
@@ -106,7 +109,6 @@ impl Fixture {
             json!({"services":{"kms":key_endpoint,"sqs":"http://127.0.0.1:1"}}).to_string(),
         )
         .unwrap();
-        let services = Discovery::new(root.join("endpoints.json")).unwrap();
         let ctx = Context::from_request(
             &HeaderMap::new(),
             &"/".parse().unwrap(),
@@ -121,6 +123,34 @@ impl Fixture {
             "RoleName":"scheduler", "PolicyName":"queue",
             "PolicyDocument":json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:SendMessage","kms:GenerateDataKey","kms:Decrypt"],"Resource":"*"}]}).to_string()
         })).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let iam_endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let iam = axum::Router::new().route(
+            "/",
+            axum::routing::post({
+                let store = store.clone();
+                let ctx = ctx.clone();
+                move |body: axum::body::Bytes| {
+                    let input: Value = serde_json::from_slice(&body).unwrap();
+                    let result = aws_mock::iam::function_url_policies(&store, &ctx, &input);
+                    async move {
+                        match result {
+                            Ok(value) => axum::Json(value).into_response(),
+                            Err(error) => error.json_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let iam_server = tokio::spawn(async move { axum::serve(listener, iam).await.unwrap() });
+        std::fs::write(
+            root.join("endpoints.json"),
+            json!({"services":{
+                "kms":key_endpoint,"iam":iam_endpoint,"sqs":"http://127.0.0.1:1"
+            }})
+            .to_string(),
+        )
+        .unwrap();
         #[cfg(feature = "ecs")]
         let tasks = aws_mock::ecs::Tasks::new(
             store.clone(),
@@ -137,7 +167,7 @@ impl Fixture {
             #[cfg(feature = "ecs")]
             tasks,
             gate,
-            server,
+            servers: vec![server, iam_server],
             key_endpoint,
             messages: tokio::sync::Notify::new(),
         }
@@ -282,7 +312,17 @@ async fn fifo_context_and_ciphertext_use_independent_key() {
             json!({"SqsParameters":{"MessageGroupId":"group"}}),
         )
         .await;
-    assert_eq!(f.deliver().await, 1);
+    assert_eq!(
+        f.deliver().await,
+        1,
+        "{:?}",
+        f.store
+            .lock()
+            .unwrap()
+            .query_row("SELECT last_error FROM scheduler_deliveries", [], |r| {
+                r.get::<_, String>(0)
+            })
+    );
     let (cipher, metadata): (String, String) = f
         .store
         .lock()

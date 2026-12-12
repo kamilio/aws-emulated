@@ -14,19 +14,22 @@ from test_scheduler import records, execute
 from test_sns import messages, queue
 
 
-@pytest.fixture(params=['combined', 'independent', 'independent_iam'])
-def stack(request, emulator, services):
-    process, endpoint, database = emulator()
-    endpoints = dict.fromkeys(['iam', 'sts', 'sqs', 'sns', 'lambda', 'kinesis', 'states', 'events', 'ecs'], endpoint)
+@pytest.fixture(params=['combined', 'independent', 'independent_iam', 'independent_services'])
+def stack(request, emulator, services, tmp_path):
+    process, endpoint, database = emulator('--service-endpoints', str(tmp_path / 'endpoints.json'))
+    endpoints = dict.fromkeys(['iam', 'sts', 'sqs', 'sns', 'kms', 'lambda', 'kinesis', 'states', 'events', 'ecs'], endpoint)
     if request.param != 'combined':
         services.endpoints.update(endpoints)
-        if request.param == 'independent_iam':
+        if request.param in ['independent_iam', 'independent_services']:
             for kind in ['iam', 'sts']:
+                endpoints[kind] = services(kind)[1]
+        if request.param == 'independent_services':
+            for kind in ['sqs', 'sns', 'kms']:
                 endpoints[kind] = services(kind)[1]
         process, source, database = services('scheduler')
     else:
         source = endpoint
-    iam, sqs, scheduler = api('iam', endpoints['iam']), api('sqs', endpoint), api('scheduler', source)
+    iam, sqs, scheduler = api('iam', endpoints['iam']), api('sqs', endpoints['sqs']), api('scheduler', source)
     scheduler.create_schedule_group(Name='jobs')
     group = f'arn:aws:scheduler:us-east-1:{ACCOUNT}:schedule-group/jobs'
     trust = {'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow', 'Principal': {'Service': 'scheduler.amazonaws.com'}, 'Action': 'sts:AssumeRole', 'Condition': {'ArnEquals': {'aws:SourceArn': group}, 'StringEquals': {'aws:SourceAccount': ACCOUNT}}}]}
@@ -34,7 +37,7 @@ def stack(request, emulator, services):
     iam.put_role_policy(RoleName='scheduler', PolicyName='targets', PolicyDocument=json.dumps({'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow', 'Action': ['sqs:SendMessage', 'sns:Publish', 'lambda:InvokeFunction', 'states:StartExecution', 'kinesis:PutRecord', 'events:PutEvents', 'ecs:RunTask', 'iam:PassRole'], 'Resource': '*'}]}))
     url, arn = queue(sqs, 'scheduled')
     schedule = dict(Name='job', GroupName='jobs', ScheduleExpression='rate(1 hour)', FlexibleTimeWindow={'Mode': 'OFF'}, Target={'Arn': arn, 'RoleArn': role, 'Input': '{}'})
-    return dict(iam=iam, sqs=sqs, scheduler=scheduler, schedule=schedule, trust=trust, url=url, database=database)
+    return dict(endpoint=endpoint, endpoints=endpoints, iam=iam, sqs=sqs, scheduler=scheduler, schedule=schedule, trust=trust, url=url, database=database)
 
 
 def update_trust(s, trust):

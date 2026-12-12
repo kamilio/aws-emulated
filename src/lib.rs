@@ -5,6 +5,8 @@
 ))]
 mod container_logs;
 mod context;
+#[cfg(any(feature = "scheduler", feature = "sqs", feature = "sns"))]
+mod service_role;
 pub mod request_metadata;
 #[cfg(any(feature = "lambda", feature = "iam", all(feature = "discovery", feature = "sts")))]
 mod lambda_url_identity;

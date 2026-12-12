@@ -27,7 +27,9 @@ pub(super) async fn deliver(
         let result = async {
             let ctx = context(account.clone(), region.clone());
             authorization::check(&*store.lock()?, &ctx, &document, Some(assumed))?;
-            discovery(services)?.send_queue(arn, &dead_letter_input(&terminal)).await
+            let mut input = service_input(&ctx, &document, &dead_letter_input(&terminal))?;
+            input["QueueArn"] = json!(arn);
+            discovery(services)?.json(&ctx, "sqs", "AwsEmulatedSqs.SendServiceMessage", &input).await
         }.await;
         let mut db = store.lock()?;
         let tx = db.transaction()?;
@@ -94,7 +96,7 @@ pub(super) async fn deliver(
     } else {
         async {
             authorization::check(&*store.lock()?, &ctx, &document, Some(assumed))?;
-            send(discovery(services)?, &ctx, &source, target, &request).await
+            send(discovery(services)?, &ctx, &source, &document, &request).await
         }.await
     };
     let mut db = store.lock()?;
@@ -155,14 +157,19 @@ async fn send(
     services: &Discovery,
     ctx: &Context,
     source: &str,
-    target: &Value,
+    document: &Value,
     request: &Value,
 ) -> Result<(), Error> {
+    let target = &document["Target"];
     match source {
-        "sqs" => { services.send_queue(required(target, "Arn")?, request).await?; }
+        "sqs" => {
+            let mut input = service_input(ctx, document, request)?;
+            input["QueueArn"] = target["Arn"].clone();
+            services.json(ctx, "sqs", "AwsEmulatedSqs.SendServiceMessage", &input).await?;
+        }
         "sns" => {
             services.json(ctx, "sns", "AwsEmulatedSns.PublishServiceEvent",
-                &json!({"TopicArn":request["TopicArn"],"Message":request["Message"],"ChainDepth":0})).await?;
+                &service_input(ctx, document, request)?).await?;
         }
         "lambda" => {
             services.json(ctx, "lambda", "AwsEmulatedLambda.EnqueueServiceEvent",

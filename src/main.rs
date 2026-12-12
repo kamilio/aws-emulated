@@ -2663,6 +2663,8 @@ async fn dispatch(
         #[cfg(feature = "msk")]
         "AwsEmulatedKafka" if matches!(request.action.as_str(), "ReadScalingCluster" | "ApplyScalingCapacity" | "ReleaseScalingTarget") => aws_mock::msk_storage::scaling::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "sqs")]
+        "AwsEmulatedSqs" if request.action == "SendServiceMessage" => aws_mock::sqs::service::send_message_discovered(&app.store, &context, &request.input, app.services.as_ref()).await,
+        #[cfg(feature = "sqs")]
         "AwsEmulatedSqs" => aws_mock::sqs::lambda::handle_discovered(&app.store, &context, &request.action, &request.input,app.services.as_ref()).await,
         #[cfg(feature = "msk")]
         "AwsEmulatedKafka" if matches!(request.action.as_str(), "GetPipeSource" | "DescribePipeSource" | "ReadPipeSource" | "CommitPipeSource" | "ReleasePipeSource") => aws_mock::kafka_wire::pipes::handle(&app.store, &context, &request.action, &request.input).await,

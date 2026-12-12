@@ -12,6 +12,7 @@ pub(crate) use discovered::PreparedDelivery;
 pub mod lambda;
 mod permissions;
 mod authorization;
+pub mod service;
 mod redrive;
 use crate::{Context, Error, Store};
 use base64::Engine;
@@ -149,18 +150,26 @@ fn router_inner(
                 } else if request.service == "AwsEmulatedSqs" {
                     #[cfg(feature = "discovery")]
                     {
-                        lambda::handle_discovered(
-                            &state.store,
-                            &ctx,
-                            &request.action,
-                            &request.input,
-                            state.services.as_ref(),
-                        )
-                        .await
+                        if request.action == "SendServiceMessage" {
+                            service::send_message_discovered(&state.store, &ctx, &request.input, state.services.as_ref()).await
+                        } else {
+                            lambda::handle_discovered(
+                                &state.store,
+                                &ctx,
+                                &request.action,
+                                &request.input,
+                                state.services.as_ref(),
+                            )
+                            .await
+                        }
                     }
                     #[cfg(not(feature = "discovery"))]
                     {
-                        lambda::handle(&state.store, &ctx, &request.action, &request.input)
+                        if request.action == "SendServiceMessage" {
+                            service::send_message(&state.store, &ctx, &request.input)
+                        } else {
+                            lambda::handle(&state.store, &ctx, &request.action, &request.input)
+                        }
                     }
                 } else {
                     #[cfg(feature = "discovery")]
@@ -1635,7 +1644,6 @@ fn receive_matching_prepared(
 
 /// Deliver within the caller's transaction so acknowledgement and queue insertion are atomic.
 #[cfg(any(
-    feature = "scheduler",
     feature = "sns",
     feature = "lambda",
     feature = "eventbridge",
