@@ -219,7 +219,7 @@ def signed(o, target, body, signing_service='dynamodb'):
     from botocore.credentials import Credentials
     request=AWSRequest(method='POST',url=o['endpoint'],data=json.dumps(body),
         headers={'X-Amz-Target':target,'Content-Type':'application/x-amz-json-1.0'})
-    SigV4Auth(Credentials(o['key']['AccessKeyId'],o['key']['SecretAccessKey']),signing_service,'us-east-1').add_auth(request)
+    SigV4Auth(Credentials(o['key']['AccessKeyId'],o['key']['SecretAccessKey'],o['key'].get('SessionToken')),signing_service,'us-east-1').add_auth(request)
     return requests.post(o['endpoint'],headers=dict(request.headers),data=request.data,timeout=10)
 
 

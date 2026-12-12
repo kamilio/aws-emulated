@@ -3,7 +3,7 @@ use super::*;
 use crate::{iam_identity, iam_policy};
 
 pub(super) fn caller(ctx: &Context, input: &Value) -> Result<Context, Error> {
-    if iam_identity::identity_id(ctx)?.is_some() {
+    if iam_identity::identity_id(ctx)?.is_some() || ctx.identity.is_some() {
         return Err(iam_identity::access_denied(
             ctx,
             "kms:SqsServiceOperation",

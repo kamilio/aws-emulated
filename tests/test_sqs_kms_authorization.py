@@ -159,13 +159,26 @@ def test_colocated_queue_and_key_reuse_independent_iam_snapshot(emulator,service
     assert caller.receive_message(QueueUrl=url)['Messages'][0]['Body']=='independent IAM'
 
 
-def test_signed_callers_cannot_forge_kms_service_identity(encrypted):
+@pytest.mark.parametrize('caller', ['user', 'root_session'])
+@pytest.mark.parametrize('operation', ['EncryptSqsMessages', 'DecryptSqsMessages'])
+def test_signed_callers_cannot_forge_kms_service_identity(encrypted,services,caller,operation):
     from test_dynamodb_authorization import signed
     import base64,uuid
     q=encrypted;identity(q,grant('sqs:*'),grant('kms:*'))
-    response=signed({'endpoint':q['kms'].meta.endpoint_url,'key':q['credentials']},'AwsEmulatedKms.EncryptSqsMessages',{
-        'Caller':{'Account':ACCOUNT,'Identity':None},
-        'Records':[{'KeyId':q['key'],'Plaintext':base64.b64encode(b'forged').decode(),'EncryptionContext':{'aws:sqs:arn':q['arn'],'MessageId':str(uuid.uuid4())}}]},'kms')
+    key=q['credentials']
+    if caller=='root_session':
+        endpoint=q['endpoint'] if q['mode']=='combined' else services('sts')[1]
+        key=api('sts',endpoint).get_session_token()['Credentials']
+        assert api('sts',endpoint,key).get_caller_identity()['Arn']==f'arn:aws:iam::{ACCOUNT}:root'
+    record={'KeyId':q['key'],'Plaintext':base64.b64encode(b'forged').decode(),'EncryptionContext':{'aws:sqs:arn':q['arn'],'MessageId':str(uuid.uuid4())}}
+    bootstrap={'endpoint':q['kms'].meta.endpoint_url,'key':{'AccessKeyId':ACCOUNT,'SecretAccessKey':'local'}}
+    if operation=='DecryptSqsMessages':
+        ciphertext=signed(bootstrap,'AwsEmulatedKms.EncryptSqsMessages',{'Records':[record]},'kms')
+        assert ciphertext.status_code==200,ciphertext.text
+        record.pop('Plaintext')
+        record['CiphertextBlob']=ciphertext.json()['Records'][0]['CiphertextBlob']
+    response=signed({'endpoint':q['kms'].meta.endpoint_url,'key':key},'AwsEmulatedKms.'+operation,{
+        'Caller':{'Account':ACCOUNT,'Identity':None},'Records':[record]},'kms')
     assert response.status_code in [400,403] and response.json()['__type']=='AccessDeniedException',response.text
 
 
