@@ -1,5 +1,7 @@
 //! Persistent KMS keys and local AWS-compatible cryptographic operations.
 mod agreement;
+#[cfg(feature = "discovery")]
+mod audit;
 mod authorization;
 mod data_key_pair;
 mod encryption;
@@ -140,6 +142,10 @@ pub fn router(
                     Err(error) => error.json_response(),
                 };
                 response.headers_mut().insert(
+                    "x-amzn-requestid",
+                    crate::request_metadata::id().parse().expect("request ID"),
+                );
+                response.headers_mut().insert(
                     "content-type",
                     "application/x-amz-json-1.1".parse().expect("content type"),
                 );
@@ -163,7 +169,15 @@ pub async fn dispatch_discovered(
     if let Some(operation) = action.strip_prefix("AwsEmulatedKms.").filter(|v|matches!(*v,"EncryptSqsMessages"|"DecryptSqsMessages")) {
         return stream_records_discovered(&store,&ctx,operation,&input,services).await;
     }
-    let ctx = authorization::resolve(&store, &ctx, services).await?;
+    let ctx = match authorization::resolve(&store, &ctx, services).await {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            let result = Err(error);
+            let event = audit::prepare(&store, &ctx, &action, &input);
+            audit::record(&store, &ctx, &action, &input, event, &result);
+            return result;
+        }
+    };
     dispatch(store, ctx, action, input).await
 }
 
@@ -198,7 +212,9 @@ pub async fn dispatch(
         return encrypt_secret_value(&store, &ctx, &input);
     }
     authorization::request_context(&mut ctx);
-    if matches!(
+    #[cfg(feature = "discovery")]
+    let event = audit::prepare(&store, &ctx, &action, &input);
+    let blocking = matches!(
         action.as_str(),
         "CreateKey"
             | "GenerateDataKeyPair"
@@ -212,12 +228,20 @@ pub async fn dispatch(
             | "ReEncrypt"
             | "GetParametersForImport"
             | "ImportKeyMaterial"
-    ) {
-        tokio::task::spawn_blocking(move || handle(&store, &ctx, &action, &input))
+    );
+    // Keep capture with the operation if its HTTP request is cancelled while a worker runs.
+    let run = move || {
+        let result = handle_inner(&store, &ctx, &action, &input);
+        #[cfg(feature = "discovery")]
+        audit::record(&store, &ctx, &action, &input, event, &result);
+        result
+    };
+    if blocking {
+        tokio::task::spawn_blocking(run)
             .await
-            .map_err(|_| Error::internal("KMS request worker failed"))?
+            .unwrap_or_else(|_| Err(Error::internal("KMS request worker failed")))
     } else {
-        handle(&store, &ctx, &action, &input)
+        run()
     }
 }
 
@@ -232,6 +256,15 @@ struct Key {
 
 /// Handle a KMS JSON action using the selected local account and region.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    #[cfg(feature = "discovery")]
+    let event = audit::prepare(store, ctx, action, input);
+    let result = handle_inner(store, ctx, action, input);
+    #[cfg(feature = "discovery")]
+    audit::record(store, ctx, action, input, event, &result);
+    result
+}
+
+fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     if input["DryRun"] == true {
         return Err(Error::unsupported("KMS DryRun"));
     }

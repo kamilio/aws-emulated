@@ -58,9 +58,11 @@ def test_hmac_independent_crypto_aliases_scope_restart_and_states(emulator, bits
         with pytest.raises(ClientError, match='KMSInvalidMacException') as error:
             api.verify_mac(KeyId=identifier, Message=body, MacAlgorithm=algorithm, Mac=invalid)
         assert error.value.response['ResponseMetadata']['HTTPStatusCode'] == 400
-    for other in [client(endpoint, account='999999999999'), client(endpoint, region='eu-west-1')]:
+    for other, foreign in [(client(endpoint, account='999999999999'), True), (client(endpoint, region='eu-west-1'), False)]:
         for identifier in [key, arn, 'alias/mac', alias_arn]:
-            with pytest.raises(ClientError, match='NotFoundException'):
+            # Existing foreign ARNs reach key authorization; local names and absent regions do not.
+            code = 'AccessDeniedException' if foreign and identifier.startswith('arn:') else 'NotFoundException'
+            with pytest.raises(ClientError, match=code):
                 other.generate_mac(KeyId=identifier, Message=message, MacAlgorithm=algorithm)
     process.kill(); process.wait(timeout=10); emulator(executable=binary)
     assert api.generate_mac(KeyId=alias_arn, Message=message, MacAlgorithm=algorithm)['Mac'] == mac

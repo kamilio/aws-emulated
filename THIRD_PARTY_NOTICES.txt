@@ -162,11 +162,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-IAM CloudTrail wire-shape data
+IAM and KMS CloudTrail wire-shape data
 
-The transformed schema in src/iam/audit-shapes.json derives from botocore
-1.44.5 IAM service models. The following notice and Apache 2.0 license apply
-to that derived data. No botocore code is required by the Rust runtime.
+The transformed schemas in src/iam/audit-shapes.json and src/kms/audit-shapes.json
+derive from botocore 1.44.5 IAM and KMS service models. The following notice
+and Apache 2.0 license apply to that derived data. No botocore code is required by the Rust runtime.
 
 Botocore
 Copyright 2012-2022 Amazon.com, Inc. or its affiliates. All Rights Reserved.

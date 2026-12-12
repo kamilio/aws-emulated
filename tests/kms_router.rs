@@ -334,3 +334,143 @@ async fn embedded_secret_decryption_preserves_existing_large_ciphertext() {
     assert!(server.await.unwrap_err().is_cancelled());
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[cfg(feature = "cloudtrail")]
+#[tokio::test(flavor = "current_thread")]
+async fn embedded_kms_preserves_http_metadata_across_crypto_workers() {
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("kms-audit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let database = directory.join("state.sqlite");
+    let router = aws_mock::kms::router(&database).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let client = reqwest::Client::new();
+    let created = client
+        .post(format!("http://{address}"))
+        .header("connection", "close")
+        .header("x-amz-target", "TrentService.CreateKey")
+        .header("user-agent", "embedded-kms-audit")
+        .json(&json!({"KeySpec":"ECC_NIST_P256","KeyUsage":"SIGN_VERIFY"}))
+        .send()
+        .await
+        .unwrap();
+    let created_id = created.headers()["x-amzn-requestid"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let key: Value = created.json().await.unwrap();
+    let signed = client.post(format!("http://{address}")).header("connection", "close")
+        .header("x-amz-target", "TrentService.Sign").header("user-agent", "embedded-kms-sign")
+        .json(&json!({"KeyId":key["KeyMetadata"]["Arn"],"Message":"c2VjcmV0","SigningAlgorithm":"ECDSA_SHA_256"})).send().await.unwrap();
+    let signed_id = signed.headers()["x-amzn-requestid"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(signed.status().is_success());
+    let _: Value = signed.json().await.unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    let store = aws_mock::Store::open(&database).unwrap();
+    let ctx = aws_mock::Context::from_request(&Default::default(), &"/".parse().unwrap(), "");
+    let events = aws_mock::cloudtrail::handle(&store, &ctx, "LookupEvents", &json!({})).unwrap();
+    assert_eq!(events["Events"].as_array().unwrap().len(), 2);
+    for item in events["Events"].as_array().unwrap() {
+        let event: Value = serde_json::from_str(item["CloudTrailEvent"].as_str().unwrap()).unwrap();
+        let (id, agent) = if event["eventName"] == "Sign" {
+            (&signed_id, "embedded-kms-sign")
+        } else {
+            (&created_id, "embedded-kms-audit")
+        };
+        assert_eq!(event["requestID"], *id);
+        assert_eq!(event["userAgent"], agent);
+        assert_eq!(event["sourceIPAddress"], "127.0.0.1");
+        assert_eq!(event["resources"][0]["ARN"], key["KeyMetadata"]["Arn"]);
+        assert!(!event.to_string().contains("c2VjcmV0"));
+    }
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "cloudtrail")]
+#[test]
+fn synchronous_kms_library_calls_capture_management_events_once() {
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join(".work")
+        .join(format!("kms-sync-audit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let store = aws_mock::Store::open(&directory.join("state.sqlite")).unwrap();
+    let ctx = aws_mock::Context::from_request(&Default::default(), &"/".parse().unwrap(), "");
+    let key = aws_mock::kms::handle(&store, &ctx, "CreateKey", &json!({})).unwrap();
+    let response = aws_mock::kms::handle(
+        &store,
+        &ctx,
+        "GenerateDataKey",
+        &json!({"KeyId":key["KeyMetadata"]["Arn"],"KeySpec":"AES_256"}),
+    )
+    .unwrap();
+    let events = aws_mock::cloudtrail::handle(&store, &ctx, "LookupEvents", &json!({})).unwrap();
+    assert_eq!(events["Events"].as_array().unwrap().len(), 2);
+    assert!(
+        !events
+            .to_string()
+            .contains(response["Plaintext"].as_str().unwrap())
+    );
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "cloudtrail")]
+#[test]
+fn crypto_completion_is_audited_after_the_request_future_is_dropped() {
+    use std::{
+        future::Future,
+        sync::{Arc, mpsc},
+        task::Poll,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let directory = std::env::current_dir().unwrap().join(".work").join(format!("kms-cancel-audit-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let store = Arc::new(aws_mock::Store::open(&directory.join("state.sqlite")).unwrap());
+        let ctx = aws_mock::Context::from_request(&Default::default(), &"/".parse().unwrap(), "");
+        let key = aws_mock::kms::handle(&store,&ctx,"CreateKey",&json!({})).unwrap();
+        let (release, blocked) = mpsc::channel();
+        let (started, running) = mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || { started.send(()).unwrap(); blocked.recv().unwrap(); });
+        running.recv().unwrap();
+        let mut request = Box::pin(aws_mock::kms::dispatch(store.clone(),ctx.clone(),"Encrypt".into(),json!({"KeyId":key["KeyMetadata"]["Arn"],"Plaintext":"c2VjcmV0"})));
+        // Poll once to queue crypto behind the blocked worker, then cancel its caller.
+        std::future::poll_fn(|cx| { assert!(request.as_mut().poll(cx).is_pending()); Poll::Ready(()) }).await;
+        drop(request);
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let events = aws_mock::cloudtrail::handle(&store,&ctx,"LookupEvents",&json!({"LookupAttributes":[{"AttributeKey":"EventName","AttributeValue":"Encrypt"}]})).unwrap();
+            if !events["Events"].as_array().unwrap().is_empty() {
+                assert_eq!(events["Events"].as_array().unwrap().len(),1);
+                break;
+            }
+            assert!(tokio::time::Instant::now()<deadline,"completed crypto lost its audit event");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    });
+}

@@ -25,6 +25,12 @@ pub fn configure(store: &Store, services: Option<&Discovery>) -> Result<(), Erro
     Ok(())
 }
 
+#[cfg(feature = "kms")]
+pub(crate) fn enabled(store: &Store) -> Result<bool, Error> {
+    configure(store, None)?;
+    Ok(owner(&*store.lock()?)?.is_some())
+}
+
 /// Record the explicitly supplied audit parameters; response fields remain empty.
 pub fn record(
     store: &Store,
@@ -159,6 +165,10 @@ pub fn management(
     action: &str,
     error: Option<&Error>,
 ) -> Result<(), Error> {
+    #[cfg(feature = "kms")]
+    if service == "kms" {
+        return Ok(());
+    }
     if (service == "cloudtrail" && action == "LookupEvents")
         || service.starts_with("AwsEmulated")
         || !service.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
