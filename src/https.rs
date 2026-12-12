@@ -24,7 +24,6 @@ type Stream = Either<TcpStream, tokio_rustls::server::TlsStream<TcpStream>>;
 #[derive(Debug, Clone, Copy)]
 pub struct Connection {
     pub peer: SocketAddr,
-    #[cfg_attr(not(feature = "eventbridgev2"), allow(dead_code))]
     pub secure: bool,
 }
 impl Connected<IncomingStream<'_, Listener>> for Connection {
@@ -279,5 +278,6 @@ pub async fn connection_info(
     request
         .extensions_mut()
         .insert(axum::extract::ConnectInfo(connection.peer));
+    request.extensions_mut().insert(aws_mock::request_metadata::SecureTransport(connection.secure));
     next.run(request).await
 }

@@ -5,8 +5,13 @@ use axum::{extract::Request, middleware::Next, response::Response};
 #[cfg(any(feature = "sns", feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
 use std::net::SocketAddr;
 
+/// Set by the listener, never by client-controlled forwarding headers.
+#[derive(Clone, Copy)]
+pub struct SecureTransport(pub bool);
+
 struct Metadata {
     id: String,
+    secure: Option<bool>,
     #[cfg(all(feature = "discovery", any(feature = "rdsdata", feature = "secretsmanager", feature = "ssm")))]
     caller_headers: axum::http::HeaderMap,
     #[cfg(any(feature = "sns", feature = "sqs", feature = "discovery", feature = "logs", feature = "iam", feature = "elasticache", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
@@ -25,6 +30,7 @@ tokio::task_local! {
 pub async fn capture(request: Request, next: Next) -> Response {
     let metadata = Metadata {
         id: uuid::Uuid::new_v4().to_string(),
+        secure: request.extensions().get::<SecureTransport>().map(|v|v.0),
         #[cfg(all(feature = "discovery", any(feature = "rdsdata", feature = "secretsmanager", feature = "ssm")))]
         caller_headers: ["authorization", "x-amz-security-token", "x-amz-date", "user-agent"]
             .into_iter().filter_map(|name|request.headers().get(name).map(|value|(axum::http::HeaderName::from_static(name),value.clone()))).collect(),
@@ -65,6 +71,9 @@ pub(crate) fn audit(event: &mut serde_json::Value) {
 #[cfg(any(feature = "sns", feature = "sqs", feature = "iam", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
 pub(crate) fn policy_context(context: &mut std::collections::BTreeMap<String, serde_json::Value>) {
     let _ = REQUEST.try_with(|metadata| {
+        if let Some(secure) = metadata.secure {
+            context.insert("aws:securetransport".into(),serde_json::json!(secure));
+        }
         if let Some(peer) = metadata.peer {
             context.insert(
                 "aws:sourceip".into(),

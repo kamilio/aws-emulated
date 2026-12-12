@@ -51,6 +51,38 @@ def test_queue_deny_overrides_identity_and_bootstrap_root(queues):
     assert not q['root'].receive_message(QueueUrl=q['url']).get('Messages')
 
 
+@pytest.mark.parametrize('protocol', ['json', 'query'])
+@pytest.mark.parametrize('caller', ['root', 'user'])
+@pytest.mark.parametrize('advertised_https', [False, True])
+def test_secure_transport_uses_the_connection_not_the_advertised_endpoint(emulator,tmp_path,monkeypatch,protocol,caller,advertised_https):
+    import boto3
+    import botocore.model
+    import requests
+    monkeypatch.setattr(botocore.model,'PRIORITY_ORDERED_SUPPORTED_PROTOCOLS',[protocol,*botocore.model.PRIORITY_ORDERED_SUPPORTED_PROTOCOLS])
+    _,endpoint,_=emulator('--tls',*(['--endpoint','https://localhost'] if advertised_https else []))
+    ca=tmp_path/'ca.pem';ca.write_text(requests.get(endpoint+'/_aws/ca.pem',timeout=5).text)
+    root=api('sqs',endpoint);url=root.create_queue(QueueName='secure')['QueueUrl']
+    arn=root.get_queue_attributes(QueueUrl=url,AttributeNames=['QueueArn'])['Attributes']['QueueArn']
+    credentials={'AccessKeyId':ACCOUNT,'SecretAccessKey':'local'}
+    if caller=='user':
+        iam=api('iam',endpoint);iam.create_user(UserName='worker')
+        credentials=iam.create_access_key(UserName='worker')['AccessKey']
+        iam.put_user_policy(UserName='worker',PolicyName='queue',PolicyDocument=document(grant('sqs:*',arn)))
+    root.set_queue_attributes(QueueUrl=url,Attributes={'Policy':document(dict(Effect='Deny',Principal='*',Action='sqs:*',Resource=arn,Condition={'Bool':{'aws:SecureTransport':'false'}}))})
+    secure=boto3.client('sqs',endpoint_url=endpoint.replace('http:','https:'),region_name='us-east-1',
+        aws_access_key_id=credentials['AccessKeyId'],aws_secret_access_key=credentials['SecretAccessKey'],verify=str(ca))
+    insecure=api('sqs',endpoint,credentials)
+    def forwarded(request,**kwargs):
+        request.headers['X-Forwarded-Proto']='https'
+        request.headers['Forwarded']='proto=https'
+    insecure.meta.events.register('before-sign.sqs',forwarded)
+    secure.send_message(QueueUrl=url,MessageBody='verified TLS')
+    error('AccessDenied',insecure.get_queue_attributes,QueueUrl=url,AttributeNames=['QueueArn'])
+    error('AccessDenied',insecure.receive_message,QueueUrl=url)
+    assert secure.receive_message(QueueUrl=url)['Messages'][0]['Body']=='verified TLS'
+    secure.get_queue_attributes(QueueUrl=url,AttributeNames=['QueueArn'])
+
+
 def test_named_principal_resource_grant_does_not_require_identity_allow(queues):
     q=queues
     policy(q,grant('sqs:SendMessage',q['arn'],Principal={'AWS':q['user']['Arn']}))
