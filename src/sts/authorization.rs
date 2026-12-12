@@ -57,7 +57,6 @@ pub(super) fn check(
     };
     let mut conditions = iam_policy::context(ctx, &snapshot["Entity"]);
     conditions.insert("aws:resourceaccount".into(), json!(resource.split(':').nth(4).unwrap_or(&ctx.account)));
-    conditions.insert("aws:principalisawsservice".into(), json!(false));
     for (field, key) in [("ExternalId", "sts:externalid"), ("RoleSessionName", "sts:rolesessionname")] {
         if let Some(value) = input.get(field) {
             conditions.insert(key.into(), value.clone());

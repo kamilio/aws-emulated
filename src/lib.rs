@@ -5,7 +5,7 @@
 ))]
 mod container_logs;
 mod context;
-#[cfg(any(feature = "scheduler", feature = "sqs", feature = "sns"))]
+#[cfg(any(feature = "scheduler", feature = "sqs", feature = "sns", feature = "stepfunctions"))]
 mod service_role;
 pub mod request_metadata;
 #[cfg(any(feature = "lambda", feature = "iam", all(feature = "discovery", feature = "sts")))]
@@ -41,11 +41,11 @@ pub mod dns;
     all(feature = "eks", any(feature = "logs", feature = "discovery"))
 ))]
 mod docker;
-#[cfg(any(feature = "sns", feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
+#[cfg(any(feature = "sns", feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb", feature = "stepfunctions"))]
 mod iam_catalog;
-#[cfg(any(feature = "sns", feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
+#[cfg(any(feature = "sns", feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb", feature = "stepfunctions"))]
 mod iam_identity;
-#[cfg(any(feature = "sns", feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb"))]
+#[cfg(any(feature = "sns", feature = "sqs", feature = "iam", feature = "lambda", feature = "logs", feature = "aps", feature = "elasticache", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb", feature = "stepfunctions"))]
 mod iam_policy;
 #[cfg(any(feature = "pipes", feature = "sqs", all(feature = "lambda", feature = "discovery")))]
 mod sqs_event;

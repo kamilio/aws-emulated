@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(any(feature = "stepfunctions", feature = "discovery"))]
+pub(super) fn states_input(rule: &Value, target: &Value, payload: &str) -> Value {
+    json!({"stateMachineArn":target["Arn"],"input":payload,"RoleArn":target["RoleArn"],"Service":"events","SourceArn":rule["Arn"]})
+}
+
 #[cfg(any(feature = "sns", feature = "discovery"))]
 pub(super) fn sns_input(rule: &Value, target: &Value, payload: &str, depth: u32) -> Value {
     let mut input = json!({"TopicArn":target["Arn"],"Message":payload,"ChainDepth":depth,"Service":"events","SourceArn":rule["Arn"]});
@@ -407,11 +412,10 @@ pub(super) fn send(
         }
         #[cfg(feature = "stepfunctions")]
         "states" => {
-            crate::stepfunctions::request(
+            crate::stepfunctions::service::start(
                 _db,
                 ctx,
-                "StartExecution",
-                &json!({"stateMachineArn":target["Arn"],"input":_payload}),
+                &states_input(_rule, target, _payload),
             )?;
             Ok(())
         }

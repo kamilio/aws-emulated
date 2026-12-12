@@ -140,7 +140,6 @@ pub(super) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value)
         }
     }
     let mut conditions = iam_policy::context(ctx, &snapshot["Entity"]);
-    conditions.insert("aws:principalisawsservice".into(), json!(false));
     conditions.insert("aws:resourceaccount".into(), json!(arn.split(':').nth(4).unwrap_or(&ctx.account)));
     for (key,value) in topic["Tags"].as_object().into_iter().flatten() {
         conditions.insert(format!("aws:resourcetag/{}",key.to_lowercase()),value.clone());

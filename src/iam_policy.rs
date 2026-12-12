@@ -353,6 +353,7 @@ fn conditions_match(conditions: &Value, context: &BTreeMap<String, Value>) -> Re
                     | "aws:sourceowner"
                     | "sns:endpoint"
                     | "sns:protocol"
+                    | "states:statemachinequalifier"
                     | "aws:principalorgid"
                     | "aws:tagkeys"
                     | "aws:principalisawsservice"
@@ -690,7 +691,7 @@ mod tests {
     feature = "rdsdata",
     feature = "secretsmanager",
     feature = "ssm",
-    feature = "sts", feature = "dynamodb",
+    feature = "sts", feature = "dynamodb", feature = "stepfunctions",
     feature = "kms"
 ))]
 pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, Value> {
@@ -707,6 +708,7 @@ pub(crate) fn context(ctx: &crate::Context, entity: &Value) -> BTreeMap<String, 
             },
         ),
         ("aws:principalaccount".into(), json!(ctx.account)),
+        ("aws:principalisawsservice".into(), json!(false)),
         ("aws:userid".into(), identity["UserId"].clone()),
         (
             "aws:principaltype".into(),
@@ -792,7 +794,7 @@ pub(crate) fn session(
     Ok((allow, deny))
 }
 
-#[cfg(any(feature = "sns", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb", feature = "sqs", feature = "logs", feature = "aps", feature = "elasticache"))]
+#[cfg(any(feature = "sns", feature = "rdsdata", feature = "secretsmanager", feature = "kms", feature = "ssm", feature = "sts", feature = "dynamodb", feature = "stepfunctions", feature = "sqs", feature = "logs", feature = "aps", feature = "elasticache"))]
 pub(crate) fn grants(snapshot: &Value, ctx: &crate::Context, action: &str, resource: &str,
     conditions: &BTreeMap<String, Value>, policy: &Value, require_resource_policy: bool) -> Result<bool, Error> {
     let identity = ctx.identity.as_ref().expect("resolved caller");

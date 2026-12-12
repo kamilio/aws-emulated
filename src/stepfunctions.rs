@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 mod activities;
+mod authorization;
+pub(crate) mod service;
+#[cfg(feature = "discovery")]
+pub use service::start_discovered as start_service_discovered;
 mod branches;
 mod callbacks;
 mod data;
@@ -224,6 +228,12 @@ fn configuration(ctx: &Context, input: &Value, document: &mut Value) -> Result<(
 }
 
 /// HTTP dispatch, including the activity worker's bounded long poll.
+#[cfg(feature = "discovery")]
+pub async fn dispatch_discovered(store: &Store, ctx: &Context, action: &str, input: &Value, services: Option<&crate::discovery::Discovery>) -> Result<Value, Error> {
+    let ctx = authorization::resolve(store, ctx, services).await?;
+    dispatch(store, &ctx, action, input).await
+}
+
 pub async fn dispatch(
     store: &Store,
     ctx: &Context,
@@ -263,6 +273,7 @@ pub(crate) fn request(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    authorization::check(db, ctx, action, input)?;
     match action {
         "CreateActivity" | "DescribeActivity" | "DeleteActivity" | "ListActivities"
         | "GetActivityTask" => activities::handle(db, ctx, action, input),

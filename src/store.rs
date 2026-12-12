@@ -1982,7 +1982,8 @@ impl Store {
         }
         #[cfg(feature = "stepfunctions")]
         connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS stepfunctions_machines (
+            "CREATE TABLE IF NOT EXISTS stepfunctions_iam_sources(account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,identity_id));
+            CREATE TABLE IF NOT EXISTS stepfunctions_machines (
                 account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
                 document TEXT NOT NULL, tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name)

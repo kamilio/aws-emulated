@@ -81,9 +81,9 @@ def test_async_names_scope_versions_aliases_and_unavailable_reads(emulator):
     for target in [arn, version, alias]:
         with pytest.raises(ClientError, match='StateMachineTypeNotSupported'): api.list_executions(stateMachineArn=target)
     endpoint = api.meta.endpoint_url
-    for other in [client(endpoint, region='us-west-2'), client(endpoint, account='123456789012')]:
-        with pytest.raises(ClientError, match='InvalidArn'): sync(other, arn)
-        with pytest.raises(ClientError, match='InvalidArn'): other.describe_execution(executionArn=executions[0])
+    for other, error in [(client(endpoint, region='us-west-2'), 'InvalidArn'), (client(endpoint, account='123456789012'), 'AccessDeniedException')]:
+        with pytest.raises(ClientError, match=error): sync(other, arn)
+        with pytest.raises(ClientError, match=error): other.describe_execution(executionArn=executions[0])
     process.kill(); process.wait(timeout=10); emulator(executable=os.environ.get('AWS_MOCK_STEPFUNCTIONS_BINARY'))
     assert start(api, arn, name='duplicate') not in executions
     assert sync(api, alias)['stateMachineArn'] == alias

@@ -162,9 +162,12 @@ def test_stream_and_workflow_destinations(services, kind):
         arn = stream['StreamARN']
         options['KinesisParameters'] = {'PartitionKeyPath': '$.detail.order'}
     else:
-        options['RoleArn'] = 'arn:aws:iam::000000000000:role/events'
-        arn = target.create_state_machine(name='orders', roleArn='arn:aws:iam::000000000000:role/events',
+        _, iam_endpoint, _ = services('iam'); services('sts')
+        iam = service(iam_endpoint, 'iam')
+        options['RoleArn'] = iam.create_role(RoleName='events', AssumeRolePolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Principal':{'Service':['events.amazonaws.com','states.amazonaws.com']},'Action':'sts:AssumeRole'}]}))['Role']['Arn']
+        arn = target.create_state_machine(name='orders', roleArn=options['RoleArn'],
             definition=json.dumps({'StartAt': 'Done', 'States': {'Done': {'Type': 'Pass', 'End': True}}}))['stateMachineArn']
+        iam.put_role_policy(RoleName='events',PolicyName='start',PolicyDocument=json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Action':'states:StartExecution','Resource':arn}]}))
     attach(api, arn, **options)
     eid = event(api, detail={'order': 'key'})
     pending(database, lambda rows: not rows)

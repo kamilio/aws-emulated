@@ -16,6 +16,7 @@ pub(super) async fn start_sync(
     let started = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
+        authorization::check(&tx, ctx, "StartSyncExecution", input)?;
         let result = executions::handle(&tx, ctx, "StartSyncExecution", input)?;
         tx.commit()?;
         result

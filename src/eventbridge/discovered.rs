@@ -56,8 +56,8 @@ async fn send(services: &Discovery, delivery: &Delivery, payload: &str) -> Resul
                 .json(
                     ctx,
                     "states",
-                    "AWSStepFunctions.StartExecution",
-                    &json!({"stateMachineArn":arn,"input":payload}),
+                    "AwsEmulatedStates.StartServiceExecution",
+                    &targets::states_input(&delivery.rule, target, payload),
                 )
                 .await?;
         }
@@ -204,9 +204,21 @@ async fn send_local(
     } else { delivery.ctx.clone() };
     #[cfg(not(feature = "sns"))]
     let context = delivery.ctx.clone();
+    #[cfg(feature = "stepfunctions")]
+    let states = if targets::service(&delivery.ctx, arn)? == "states" {
+        Some(crate::stepfunctions::service::context(store, &delivery.ctx,
+            &targets::states_input(&delivery.rule, &delivery.target, payload), Some(services)).await?)
+    } else { None };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     if !delivery.pending(&tx)? { return Ok(0); }
+    #[cfg(feature = "stepfunctions")]
+    if let Some(caller) = states {
+        crate::stepfunctions::request(&tx, &caller, "StartExecution", &json!({"stateMachineArn":arn,"input":payload}))?;
+        delivery.acknowledge(&tx)?;
+        tx.commit()?;
+        return Ok(1);
+    }
     #[cfg(feature = "kinesis")]
     if let Some(prepared) = prepared {
         prepared.commit(&tx, &delivery.ctx)?;

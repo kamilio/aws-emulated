@@ -2399,8 +2399,12 @@ async fn dispatch(
             .await
         }
         #[cfg(feature = "stepfunctions")]
+        "AwsEmulatedStates" if request.action == "StartServiceExecution" => {
+            aws_mock::stepfunctions::start_service_discovered(&app.store, &context, &request.input, app.services.as_ref()).await
+        }
+        #[cfg(feature = "stepfunctions")]
         "states" => {
-            aws_mock::stepfunctions::dispatch(&app.store, &context, &request.action, &request.input)
+            aws_mock::stepfunctions::dispatch_discovered(&app.store, &context, &request.action, &request.input, app.services.as_ref())
                 .await
         }
         #[cfg(feature = "eventbridge")]

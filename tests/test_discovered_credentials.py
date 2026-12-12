@@ -22,6 +22,7 @@ ACCOUNT='111122223333'
 def api(service,endpoint,credentials=None,account=ACCOUNT,region='us-east-1',signature=None):
     credentials=credentials or {'AccessKeyId':account,'SecretAccessKey':'local'}
     config={'retries':{'max_attempts':0},'connect_timeout':5,'read_timeout':15}
+    if service=='stepfunctions':config['inject_host_prefix']=False
     if signature:config['signature_version']=signature
     return boto3.client(service,endpoint_url=endpoint,region_name=region,aws_access_key_id=credentials['AccessKeyId'],aws_secret_access_key=credentials['SecretAccessKey'],aws_session_token=credentials.get('SessionToken'),config=Config(**config))
 

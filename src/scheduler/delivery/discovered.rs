@@ -176,7 +176,7 @@ async fn send(
                 &json!({"FunctionArn":target["Arn"],"Payload":request["Payload"],"ChainDepth":0})).await?;
         }
         "kinesis" => { services.json(ctx, "kinesis", "Kinesis_20131202.PutRecord", request).await?; }
-        "states" => { services.json(ctx, "states", "AWSStepFunctions.StartExecution", request).await?; }
+        "states" => { services.json(ctx, "states", "AwsEmulatedStates.StartServiceExecution", &service_input(ctx, document, request)?).await?; }
         "events" => {
             let response = services.json(ctx, "events", "AWSEvents.PutEvents", request).await?;
             if response["FailedEntryCount"].as_u64().unwrap_or(0) > 0 {

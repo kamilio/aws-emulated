@@ -359,7 +359,7 @@ fn send(
         }
         #[cfg(feature = "stepfunctions")]
         "states" => {
-            crate::stepfunctions::request(_db, ctx, "StartExecution", _request)?;
+            crate::stepfunctions::service::start(_db, ctx, &service_input(ctx, document, _request)?)?;
             Ok(())
         }
         #[cfg(feature = "lambda")]
@@ -516,8 +516,10 @@ fn cleanup(store: &Store) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns"), feature = "discovery"))]
+#[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
 enum PreparedDelivery {
+    #[cfg(feature = "stepfunctions")]
+    States(Context),
     #[cfg(feature = "sns")]
     Sns(Context),
     #[cfg(feature = "sqs")]
@@ -534,7 +536,7 @@ fn deliver_one(
     endpoint: &str,
     assumed: Option<&Result<Value, Error>>,
     #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
-    #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns"), feature = "discovery"))]
+    #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
     mut prepared: Option<(String, Result<Option<PreparedDelivery>, Error>)>,
 ) -> Result<usize, Error> {
     let (id, account, region, raw, scheduled, created, attempts, terminal) = row;
@@ -560,12 +562,12 @@ fn deliver_one(
     let target = &document["Target"];
     let mut terminal: Option<Value> = terminal.map(|v| serde_json::from_str(&v)).transpose()?;
     if terminal.is_none() {
-        #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns"), feature = "discovery"))]
+        #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
         let execution = prepared
             .as_ref()
             .map(|v| v.0.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..16].to_owned());
-        #[cfg(not(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns"), feature = "discovery")))]
+        #[cfg(not(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery")))]
         let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
         let payload = payload(&ctx, &document, &id, scheduled, attempts + 1, &execution)?;
         let request = request(&ctx, target, &payload)?;
@@ -596,12 +598,14 @@ fn deliver_one(
                 )
             };
             let authorized = authorization::check(&tx, &ctx, &document, assumed);
-            #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns"), feature = "discovery"))]
+            #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
             {
                 authorized.and_then(|_| match prepared.take() {
                     Some((_, prepared)) => prepared.and_then(|p| {
                         if let Some(p) = p {
                             match p {
+                                #[cfg(feature = "stepfunctions")]
+                                PreparedDelivery::States(caller) => crate::stepfunctions::request(&tx, &caller, "StartExecution", &request).map(|_| ()),
                                 #[cfg(feature = "sns")]
                                 PreparedDelivery::Sns(caller) => crate::sns::publish_service(&tx, &caller, &service_input(&ctx, &document, &request)?, 0).map(|_| ()),
                                 #[cfg(feature = "sqs")]
@@ -627,7 +631,7 @@ fn deliver_one(
                     None => local(),
                 })
             }
-            #[cfg(not(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns"), feature = "discovery")))]
+            #[cfg(not(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery")))]
             authorized.and_then(|_| local())
         };
         match result {
@@ -726,7 +730,7 @@ pub fn tick(
             None,
             #[cfg(feature = "ecs")]
             tasks,
-            #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns"), feature = "discovery"))]
+            #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
             None,
         )?;
     }
@@ -751,7 +755,7 @@ pub async fn tick_discovered(
             count += delivered;
             continue;
         }
-        #[cfg(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns"))]
+        #[cfg(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"))]
         let prepared = {
             let target = &document["Target"];
             let prepared = if row.7.is_none() {
@@ -761,6 +765,8 @@ pub async fn tick_discovered(
                     let payload = payload(&ctx, &document, &row.0, row.4, row.6 + 1, &execution)?;
                     let request = request(&ctx, target, &payload)?;
                     match service(&ctx, required(target, "Arn")?)? {
+                        #[cfg(feature = "stepfunctions")]
+                        "states" => crate::stepfunctions::service::context(store, &ctx, &service_input(&ctx, &document, &request)?, services).await.map(|ctx|Some(PreparedDelivery::States(ctx))),
                         #[cfg(feature = "sqs")]
                         "sqs" => {
                             let mut input = service_input(&ctx, &document, &request)?;
@@ -816,7 +822,7 @@ pub async fn tick_discovered(
             Some(&assumed),
             #[cfg(feature = "ecs")]
             tasks,
-            #[cfg(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns"))]
+            #[cfg(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"))]
             prepared,
         )?;
     }
