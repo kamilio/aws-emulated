@@ -104,11 +104,12 @@ impl Fixture {
         )
         .unwrap();
         let services = Discovery::new(root.join("endpoints.json")).unwrap();
-        let ctx = Context::from_request(
+        let mut ctx = Context::from_request(
             &HeaderMap::new(),
             &"/".parse().unwrap(),
             "http://127.0.0.1:4566",
         );
+        ctx.access_key = "test".into();
         let store = Arc::new(Store::open(&root.join("source.sqlite")).unwrap());
         let topic=sns::handle(&store,&ctx,"CreateTopic",&json!({"Name":"events"})).unwrap()["TopicArn"].as_str().unwrap().to_string();
         Self {

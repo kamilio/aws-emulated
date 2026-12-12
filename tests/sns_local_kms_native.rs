@@ -290,6 +290,11 @@ async fn local_fanout_with_independent_kms_survives_terraform_restart_and_module
         let published = publish(se, topic, "signed updated delivery", "two");
         receive(se, url, "signed updated delivery", false, &published);
         aws(ke, "kms", "disable-key", json!({"KeyId":key}));
+        // Restart SQS to clear its reusable data key before testing a KMS failure.
+        drop(process);
+        let (new, current) = start(&root.0, "source", &source).await;
+        process = new;
+        assert_eq!(current, endpoints);
         let pending = publish(se, topic, "retained through independent restarts", "two");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(count(&root.0, "source", "sns_deliveries"), 1);
@@ -322,6 +327,10 @@ async fn local_fanout_with_independent_kms_survives_terraform_restart_and_module
         assert_eq!(local_keys, 0);
         drop(db);
         aws(ke, "kms", "disable-key", json!({"KeyId":key}));
+        drop(process);
+        let (new, current) = start(&root.0, "source", &source).await;
+        process = new;
+        assert_eq!(current, endpoints);
         let pending = publish(
             se,
             topic,

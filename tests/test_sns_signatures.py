@@ -133,14 +133,16 @@ def test_cloudwatch_notifications_include_retrievable_signatures(emulator):
     cw.delete_alarms(AlarmNames=['requests']); sns.delete_topic(TopicArn=topic)
 
 
-def test_lambda_admission_keeps_a_verifiable_aws_event_envelope(emulator, tmp_path, monkeypatch):
+def test_lambda_admission_keeps_a_verifiable_aws_event_envelope(emulator):
     from test_lambda import create
-    monkeypatch.setenv('AWS_MOCK_DOCKER', str(tmp_path / 'missing-docker'))
     _, endpoint, database = emulator(executable=os.environ.get('AWS_MOCK_SNS_BINARY'))
     if 'lambda' not in requests.get(endpoint + '/health', timeout=5).json()['services']:
         pytest.skip('Lambda omitted from this module build')
     functions, sns = client(endpoint, 'lambda'), client(endpoint, 'sns')
     function = create(functions, 'signed-events')['FunctionArn']
+    # Hold the event before execution so this checks admission with either runtime.
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER hold_event AFTER INSERT ON lambda_events BEGIN UPDATE lambda_events SET available=available+60 WHERE id=NEW.id; END")
     topic = sns.create_topic(Name='lambda-signatures', Attributes={'SignatureVersion': '2'})['TopicArn']
     subscription = sns.subscribe(TopicArn=topic, Protocol='lambda', Endpoint=function)['SubscriptionArn']
     published = sns.publish(TopicArn=topic, Message='signed Lambda input')['MessageId']

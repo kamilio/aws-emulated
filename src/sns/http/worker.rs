@@ -44,6 +44,8 @@ fn claim(store: &Store, endpoint: &str, limit: usize) -> Result<Vec<Job>, Error>
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     tx.execute("DELETE FROM sns_http_confirmations WHERE expires<?1 AND NOT EXISTS(SELECT 1 FROM sns_subscriptions s WHERE s.arn=sns_http_confirmations.subscription)",[now()])?;
+    // Confirmation delivery ends with its two-day token lifetime, including after a restart.
+    tx.execute("DELETE FROM sns_http_deliveries WHERE json_extract(document,'$.HttpType') IN ('SubscriptionConfirmation','UnsubscribeConfirmation') AND subscription IN (SELECT subscription FROM sns_http_confirmations WHERE expires<=?1)",[now()])?;
     let rows = {
         let mut stmt=tx.prepare("SELECT d.id,d.document,d.attempts,d.terminal,COALESCE(s.document,c.snapshot),t.document FROM sns_http_deliveries d JOIN sns_http_confirmations c ON c.subscription=d.subscription JOIN sns_topics t ON t.arn=c.topic LEFT JOIN sns_subscriptions s ON s.arn=d.subscription WHERE d.available<=?1 ORDER BY d.id LIMIT ?2")?;
         stmt.query_map(params![now(), limit as i64], |row| {
@@ -63,7 +65,7 @@ fn claim(store: &Store, endpoint: &str, limit: usize) -> Result<Vec<Job>, Error>
         let mut input: Value = serde_json::from_str(&document)?;
         let subscription: Value = serde_json::from_str(&subscription)?;
         let topic: Value = serde_json::from_str(&topic)?;
-        let policy = effective(&topic, &subscription)?;
+        let policy = if is_http(&subscription) { effective(&topic, &subscription)? } else { Value::Null };
         if !terminal && let Some(rate) = policy["throttlePolicy"]["maxReceivesPerSecond"].as_u64() {
             let arn = required(&subscription, "SubscriptionArn")?;
             let next: i64 = tx.query_row(
@@ -90,7 +92,7 @@ fn claim(store: &Store, endpoint: &str, limit: usize) -> Result<Vec<Job>, Error>
         {
             let mut envelope: Value = serde_json::from_str(required(&input, "MessageBody")?)?;
             if envelope["Type"] == "Notification" {
-                envelope["UnsubscribeURL"] = json!(link(
+                envelope["UnsubscribeURL"] = json!(confirmation::link(
                     endpoint,
                     "Unsubscribe",
                     &[(
@@ -236,12 +238,12 @@ fn finish(store: &Store, job: &Job, result: Result<(), (bool, String)>) -> Resul
 // A subscription change or expired lease cannot commit stale prepared work.
 fn current(db: &Connection, job: &Job) -> Result<bool, Error> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sns_http_deliveries d JOIN sns_subscriptions s ON s.arn=d.subscription WHERE d.id=?1 AND d.lease=?2 AND s.document=?3)",
-        params![job.id, job.lease, job.subscription.to_string()], |r| r.get(0),
+        "SELECT EXISTS(SELECT 1 FROM sns_http_deliveries d JOIN sns_http_confirmations c ON c.subscription=d.subscription LEFT JOIN sns_subscriptions s ON s.arn=d.subscription WHERE d.id=?1 AND d.lease=?2 AND COALESCE(s.document,c.snapshot)=?3 AND (json_extract(d.document,'$.HttpType')='Notification' OR c.expires>?4))",
+        params![job.id, job.lease, job.subscription.to_string(), now()], |r| r.get(0),
     )?)
 }
 
-async fn deliver_dead_letter(
+async fn deliver_queue(
     store: &Store, job: &Job, target: &str, input: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<bool, Error> {
@@ -285,16 +287,16 @@ async fn deliver_dead_letter(
     #[cfg(not(feature = "sqs"))]
     {
         let _ = (target, input);
-        Err(Error::new("ServiceDisabled", "HTTP dead letters require local SQS or an independent queue without a retained local catalog"))
+        Err(Error::new("ServiceDisabled", "SNS queue delivery requires local SQS or an independent queue without a retained local catalog"))
     }
 }
 
-/// Run HTTP deliveries with local dead-letter queues.
+/// Run HTTP notifications and endpoint confirmations with local queues.
 pub async fn run(store: Weak<Store>, endpoint: String, client: reqwest::Client) {
     run_inner(store, endpoint, client, #[cfg(feature = "discovery")] None).await;
 }
 
-/// Run HTTP deliveries with local or independently discovered SQS/KMS owners.
+/// Run HTTP notifications and endpoint confirmations with local or independent SQS/KMS owners.
 #[cfg(feature = "discovery")]
 pub async fn run_discovered(store: Weak<Store>, endpoint: String, client: reqwest::Client, services: Option<crate::discovery::Discovery>) {
     run_inner(store, endpoint, client, services).await;
@@ -317,15 +319,20 @@ async fn run_inner(store: Weak<Store>, endpoint: String, client: reqwest::Client
                         #[cfg(feature = "discovery")]
                         let services = services.clone();
                         pending.push(async move {
-                            let result=if job.terminal {Err((false,"HTTP delivery exhausted; awaiting dead letter queue".into()))} else {send(&client,&job).await};
-                            if let Some((target, input)) = finish(&store, &job, result)? {
-                                let delivered = deliver_dead_letter(&store, &job, &target, &input,
+                            let queue = if job.subscription["Protocol"] == "sqs" {
+                                Some((required(&job.subscription,"Endpoint")?.to_owned(), job.input.clone()))
+                            } else {
+                                let result=if job.terminal {Err((false,"HTTP delivery exhausted; awaiting dead letter queue".into()))} else {send(&client,&job).await};
+                                finish(&store, &job, result)?
+                            };
+                            if let Some((target, input)) = queue {
+                                let delivered = deliver_queue(&store, &job, &target, &input,
                                     #[cfg(feature = "discovery")] services.as_ref(),
                                 ).await;
                                 if !matches!(delivered, Ok(true)) {
                                     let message = match delivered {
                                         Err(error) => error.to_string(),
-                                        _ => "Subscription changed while preparing dead letter".into(),
+                                        _ => "Subscription changed while preparing queue delivery".into(),
                                     };
                                     store.lock()?.execute("UPDATE sns_http_deliveries SET lease=NULL,available=?3,last_error=?4 WHERE id=?1 AND lease=?2",
                                         params![job.id, job.lease, now()+1000, message])?;

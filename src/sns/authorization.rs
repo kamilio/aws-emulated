@@ -34,9 +34,9 @@ pub(super) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value)
     if ctx.access_key.is_empty() && matches!(action, "ConfirmSubscription" | "Unsubscribe") {
         if action == "Unsubscribe" {
             let arn = required(input, "SubscriptionArn")?;
-            let owner = http::context(ctx, arn)?;
+            let owner = confirmation::context(ctx, arn)?;
             match load_subscription(db, &owner, arn) {
-                Ok(subscription) if !http::is_http(&subscription) => return Err(denied()),
+                Ok(subscription) if confirmation::authenticated(db,&subscription)? => return Err(denied()),
                 Err(error) if error.code != "NotFound" => return Err(error),
                 _ => {}
             }
@@ -79,7 +79,8 @@ pub(super) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value)
             Ok(value) => {
                 let owner = value["Owner"] == ctx.account;
                 let topic_owner = topic["Owner"] == ctx.account;
-                if !owner && !(topic_owner && matches!(action, "Unsubscribe" | "GetSubscriptionAttributes")) {
+                if !owner && !(topic_owner && matches!(action, "Unsubscribe" | "GetSubscriptionAttributes"))
+                    && !(action == "Unsubscribe" && !confirmation::authenticated(db,&value)?) {
                     return Err(denied());
                 }
             }

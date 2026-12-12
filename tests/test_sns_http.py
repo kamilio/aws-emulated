@@ -138,6 +138,8 @@ def test_confirmation_signatures_filtering_raw_delivery_and_restart(emulator, we
     verify(envelope)
     wait(lambda: drained(database))
     process.kill(); process.wait(timeout=15); emulator(executable=binary)
+    # The confirmation token expiring must not stop an already confirmed subscription.
+    with sqlite3.connect(database) as db: db.execute('UPDATE sns_http_confirmations SET expires=0')
     api.set_subscription_attributes(SubscriptionArn=subscription, AttributeName='RawMessageDelivery', AttributeValue='true')
     api.publish(TopicArn=topic, MessageStructure='json', Message=json.dumps({'default': 'ignored', protocol: message}))
     headers, raw = receive(inbox, 'Notification')

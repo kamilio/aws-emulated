@@ -1,5 +1,6 @@
 //! Persistent SNS topics, subscriptions and local SQS/Lambda/Firehose deliveries.
 mod authorization;
+mod confirmation;
 mod policy;
 #[cfg(feature = "discovery")]
 mod discovered;
@@ -137,7 +138,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             let arn = required(input, "SubscriptionArn")?;
             let link_ctx;
             let ctx = if action == "Unsubscribe" {
-                link_ctx = http::context(ctx, arn)?;
+                link_ctx = confirmation::context(ctx, arn)?;
                 &link_ctx
             } else {
                 ctx
@@ -146,8 +147,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             if action == "Unsubscribe" {
                 match loaded {
                     Ok(subscription) => {
-                        if http::is_http(&subscription) {
-                            http::unsubscribe(&tx, ctx, &subscription)?;
+                        if http::is_http(&subscription) || subscription["Protocol"] == "sqs" {
+                            confirmation::unsubscribe(&tx, ctx, &subscription)?;
                         } else {
                             tx.execute("DELETE FROM sns_subscriptions WHERE arn=?1", [arn])?;
                         }
@@ -190,7 +191,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 }
             }
         }
-        "ConfirmSubscription" => http::confirm(&tx, ctx, input)?,
+        "ConfirmSubscription" => confirmation::confirm(&tx, ctx, input)?,
         "Publish" => publish(&tx, ctx, input, 0)?,
         "PublishBatch" => {
             let arn = required(input, "TopicArn")?;
@@ -364,7 +365,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         save_subscription(&tx, &subscription)?;
                         if http::is_http(&subscription) {
                             http::effective(&topic, &subscription)?;
-                            http::subscribe(&tx, ctx, &topic, &mut subscription, new)?;
+                        }
+                        if http::is_http(&subscription) || (protocol == "sqs" && endpoint.split(':').nth(4) != Some(ctx.account.as_str())) {
+                            confirmation::subscribe(&tx, ctx, &topic, &mut subscription, new)?;
                         }
                         match input["ReturnSubscriptionArn"].as_str() {
                             None | Some("true" | "false") => {}
@@ -572,7 +575,7 @@ pub(crate) fn publish(
                 envelope["Subject"] = json!(subject);
             }
             if http::is_http(&subscription) {
-                envelope["UnsubscribeURL"] = json!(http::link(
+                envelope["UnsubscribeURL"] = json!(confirmation::link(
                     &ctx.endpoint,
                     "Unsubscribe",
                     &[(

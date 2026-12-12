@@ -191,6 +191,9 @@ def test_cross_account_queue_delivery_and_subscription_deletion(emulator):
     topic = sns.create_topic(Name="cross-account")["TopicArn"]
     url, arn = queue(sqs, "target")
     sns.subscribe(TopicArn=topic, Protocol="sqs", Endpoint=arn, Attributes={"RawMessageDelivery": "true"})
+    confirmation = json.loads(messages(sqs, url)[0]["Body"])
+    assert confirmation["Type"] == "SubscriptionConfirmation"
+    sns.confirm_subscription(TopicArn=topic, Token=confirmation["Token"])
     sns.publish(TopicArn=topic, Message="target account")
     assert messages(sqs, url)[0]["Body"] == "target account"
     pending = sns.subscribe(TopicArn=topic, Protocol="sqs", Endpoint="arn:aws:sqs:us-east-1:000000000000:missing")["SubscriptionArn"]
