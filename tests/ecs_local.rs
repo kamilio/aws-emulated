@@ -179,6 +179,107 @@ async fn local_cancellation_kills_descendants_without_blocking_other_tasks() {
 }
 
 #[tokio::test]
+async fn local_completion_cancellation_and_restart_clean_child_process_groups() {
+    for mode in ["complete", "cancel", "restart"] {
+        let mut fixture = Fixture::new();
+        let tail = if mode == "complete" { "" } else { "; wait" };
+        let task = fixture.run(
+            fixture.definition("test:local", &format!("exec /bin/bash -c 'set -m; trap \"\" TERM; sleep 60 & echo $! > descendant{tail}'")),
+            json!({}),
+        );
+        fixture.tasks.tick().await.unwrap();
+        for _ in 0..100 {
+            if fixture.root.join("descendant").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pid: i32 = std::fs::read_to_string(fixture.root.join("descendant"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut previous = None;
+        if mode == "cancel" {
+            fixture
+                .tasks
+                .handle(
+                    &fixture.ctx,
+                    "StopTask",
+                    &json!({"cluster":"local","task":task["taskArn"]}),
+                )
+                .unwrap();
+        } else if mode == "restart" {
+            // Keep the old runtime alive so its Drop cannot hide missing cleanup
+            // in the replacement. Kill and reap the entrypoint as a crashed
+            // emulator's parent-death signal and init would do.
+            let saved: String = fixture
+                .store
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT internal FROM ecs_tasks WHERE arn=?1",
+                    [task["taskArn"].as_str().unwrap()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let parent = serde_json::from_str::<Value>(&saved).unwrap()["localPid"]
+                .as_i64()
+                .unwrap() as i32;
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(parent),
+                nix::sys::signal::Signal::SIGKILL,
+            )
+            .unwrap();
+            nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(parent), None).unwrap();
+            let replacement = ecs::Tasks::new(
+                fixture.store.clone(),
+                "/nonexistent/docker".into(),
+                &fixture.root.join("state.sqlite"),
+            )
+            .unwrap()
+            .local(
+                &fixture.root.join("state.sqlite"),
+                &fixture.root.join("images.json"),
+            )
+            .unwrap();
+            previous = Some(std::mem::replace(&mut fixture.tasks, replacement));
+        }
+        let end = fixture.stopped(&task).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| {
+                s.rsplit_once(") ")
+                    .map(|(_, rest)| rest.split_whitespace().next().unwrap().to_owned())
+            });
+        // Also clean the child when testing a runtime with the regression.
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        drop(previous);
+        assert!(
+            state.is_none() || state.as_deref() == Some("Z"),
+            "child survived {mode}: {state:?}"
+        );
+        if mode == "restart" {
+            assert!(
+                end["stoppedReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("interrupted")
+            );
+        } else {
+            assert_eq!(
+                end["containers"][0]["exitCode"],
+                if mode == "cancel" { 137 } else { 0 }
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn local_unknown_images_missing_programs_and_stop_before_start() {
     let fixture = Fixture::new();
     let unknown = fixture.definition("unregistered:local", "exit 0");

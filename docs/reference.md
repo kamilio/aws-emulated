@@ -4475,9 +4475,11 @@ Task `command` and environment overrides retain their ECS meaning. The program
 gets a fresh environment, private `HOME` and `TMPDIR`, and task-role credentials
 from the emulator's ordinary credential endpoint. Parent environment variables
 and credentials are not inherited. Output reaches CloudWatch Logs. `StopTask`
-sends SIGTERM to the process group, then SIGKILL after `stopTimeout`; interrupted
-work is not rerun after an emulator restart. Use a separate database from a Docker
-or VM runtime.
+sends SIGTERM to the entrypoint's process group, then SIGKILL after `stopTimeout`.
+Each task has its own process session; completion and forced shutdown also clean
+up child process groups in that session. Programs that daemonize into another
+session must manage their own lifetime. Interrupted work is not rerun after an
+emulator restart. Use a separate database from a Docker or VM runtime.
 
 This mode uses the host filesystem and network and does not enforce task CPU or
 memory limits. It accepts one essential container per task. Use shared absolute

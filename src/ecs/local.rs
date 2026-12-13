@@ -3,10 +3,10 @@
 use super::*;
 use nix::{
     sys::signal::{Signal, killpg},
-    unistd::Pid,
+    unistd::{Pid, getpgid, getsid},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt},
@@ -39,8 +39,33 @@ struct Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        // The group includes subprocesses left behind by an exited entrypoint.
-        let _ = killpg(Pid::from_raw(self.pid as i32), Signal::SIGKILL);
+        kill_session(self.pid);
+    }
+}
+fn kill_session(session: u32) {
+    // Workers can create their own process groups (supervisors and browsers do).
+    // Each task has a separate session, so these groups still belong to it even
+    // after its entrypoint exits and the children are reparented.
+    let mut groups = BTreeSet::from([session as i32]);
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|v| v.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            let pid = Pid::from_raw(pid);
+            if getsid(Some(pid)).ok() == Some(Pid::from_raw(session as i32)) {
+                if let Ok(group) = getpgid(Some(pid)) {
+                    groups.insert(group.as_raw());
+                }
+            }
+        }
+    }
+    for group in groups {
+        let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
     }
 }
 fn io(error: std::io::Error) -> Error {
@@ -156,8 +181,12 @@ impl Local {
                         internal["localPid"].as_u64(),
                         internal["localStartTime"].as_str(),
                     ) {
-                        if start_time(pid as u32).as_deref() == Some(saved) {
-                            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+                        // A session retains its ID while children remain, even
+                        // if the old entrypoint has already been reaped.
+                        if start_time(pid as u32).as_deref() == Some(saved)
+                            || !Path::new(&format!("/proc/{pid}")).exists()
+                        {
+                            kill_session(pid as u32);
                         }
                     }
                     failed = Some("Local ECS runtime restarted; task was interrupted".to_owned());
@@ -193,7 +222,7 @@ impl Local {
                     time.elapsed()
                         >= Duration::from_secs(container["stopTimeout"].as_u64().unwrap_or(30))
                 }) {
-                    let _ = killpg(Pid::from_raw(process.pid as i32), Signal::SIGKILL);
+                    kill_session(process.pid);
                 }
                 if let Some(status) = process.child.try_wait().map_err(io)? {
                     exit = Some(
@@ -323,8 +352,7 @@ impl Local {
             .stdin(Stdio::null())
             .stdout(output.try_clone().map_err(io)?)
             .stderr(output)
-            .kill_on_drop(true)
-            .process_group(0);
+            .kill_on_drop(true);
         let overrides = task["overrides"]["containerOverrides"]
             .as_array()
             .and_then(|items| items.iter().find(|v| v["name"] == container["name"]));
@@ -391,6 +419,7 @@ impl Local {
             // Only async-signal-safe operations run between fork and exec.
             unsafe {
                 command.pre_exec(move || {
+                    nix::unistd::setsid().map_err(std::io::Error::from)?;
                     nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)
                         .map_err(std::io::Error::from)?;
                     if nix::unistd::getppid() != parent {
