@@ -10,6 +10,7 @@ use std::{
 type StopRequest = tokio::task::JoinHandle<Result<(), Error>>;
 
 pub struct Tasks {
+    pub(super) local: Option<local::Local>,
     pub(super) native: Option<native::Native>,
     pub(super) store: Arc<Store>,
     pub(super) docker: crate::docker::Engine,
@@ -50,6 +51,7 @@ impl Tasks {
         let path = std::fs::canonicalize(database)?;
         Ok(Self {
             native: None,
+            local: None,
             store,
             docker: docker.into(),
             #[cfg(feature = "discovery")]
@@ -65,8 +67,16 @@ impl Tasks {
             owner: format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
         })
     }
+    /// Map image names to installed executables for trusted local development.
+    pub fn local(mut self, database: &Path, manifest: &Path) -> Result<Self, Error> {
+        if self.native.is_some() { return Err(invalid("Choose one ECS runtime")); }
+        self.local = Some(local::Local::new(database, manifest)?);
+        self.check_engine(&*self.store.lock()?)?;
+        Ok(self)
+    }
     /// Run containers in a persistent Podman/QEMU VM with local AWS DNS for awsvpc tasks.
     pub fn native(mut self, database: &Path, qemu: PathBuf, image_tool: PathBuf, image: PathBuf) -> Result<Self, Error> {
+        if self.local.is_some() { return Err(invalid("Choose one ECS runtime")); }
         let recorded: bool = self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE json_extract(internal,'$.native')=1)", [], |r| r.get(0))?;
         let native = native::Native::new(database, qemu, image_tool, image, recorded)?;
         self.docker = native.engine();
@@ -77,7 +87,8 @@ impl Tasks {
     }
     fn check_engine(&self, db: &Connection) -> Result<(), Error> {
         let conflict: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE coalesce(json_extract(internal,'$.native'),0) != ?1)", [self.docker.native()], |r| r.get(0))?;
-        if conflict { return Err(Error::new("ContainerRuntimeConflict", "This ECS database belongs to another runtime; restart with its original runtime or use a separate state directory")) }
+        let local_conflict: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks WHERE coalesce(json_extract(internal,'$.local'),0) != ?1)", [self.local.is_some()], |r| r.get(0))?;
+        if conflict || local_conflict { return Err(Error::new("ContainerRuntimeConflict", "This ECS database belongs to another runtime; restart with its original runtime or use a separate state directory")) }
         Ok(())
     }
     /// Discover independent services used by ECS secrets, networking, logs and metrics.
@@ -287,6 +298,7 @@ impl Tasks {
                     ));
                 }
                 validate_run(&launch_request, &definition)?;
+                if let Some(local) = &self.local { local.validate(&definition)?; }
                 secrets::validate_sources(tx, &definition, self.discovery_enabled())?;
                 credentials::validate_source(tx, &definition, self.discovery_enabled())?;
                 let mut service_balancers = json!([]);
@@ -330,6 +342,7 @@ impl Tasks {
                     }
                 }
 
+                if self.local.is_some() && (service_balancers.as_array().is_some_and(|v| !v.is_empty()) || service_registries.as_array().is_some_and(|v| !v.is_empty())) { return Err(Error::unsupported("Local ECS load balancers and service discovery")); }
                 let mut counts = vec![0; strategy.len()];
                 if service {
                     for (index, provider) in strategy.iter().enumerate() {
@@ -417,6 +430,7 @@ impl Tasks {
                     let mut internal = json!({"registrySource":registry_source,"balancerSource":balancer_source,"balancerToken":balancer_token,"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
                     internal["efsSource"] = json!(volumes::source(tx, &definition)?);
                     internal["native"] = json!(self.docker.native());
+                    internal["local"] = json!(self.local.is_some());
                     internal["agentToken"] = json!(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
                     if let Some(service) = &service_arn {
                         internal["serviceArn"] = json!(service);
@@ -656,6 +670,7 @@ impl Tasks {
     }
     pub async fn tick(&self) -> Result<(), Error> {
         self.check_engine(&*self.store.lock()?)?;
+        if let Some(local) = &self.local { return local.tick(self).await; }
         // Docker owns the accepted grace period. Observe its completion without
         // holding up other tasks or serializing unrelated container shutdowns.
         let finished = {
@@ -1635,7 +1650,7 @@ fn load_task(db: &Connection, ctx: &Context, cluster: &str, id: &str) -> Result<
     let saved:Option<String>=db.query_row("SELECT document FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND (arn=?4 OR arn=?5) ORDER BY arn=?4 DESC LIMIT 1",params![ctx.account,ctx.region,cluster,arn,current],|r|r.get(0)).optional()?;
     serde_json::from_str(&saved.ok_or_else(|| invalid("Task not found"))?).map_err(Into::into)
 }
-fn save_task(db: &Connection, task: &Value) -> Result<(), Error> {
+pub(super) fn save_task(db: &Connection, task: &Value) -> Result<(), Error> {
     if task["lastStatus"] == "STOPPED" {
         credentials::revoke(db, required(task, "taskArn")?)?;
     }

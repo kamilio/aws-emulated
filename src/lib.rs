@@ -15,6 +15,7 @@ pub mod msk_identity;
 #[cfg(any(feature = "eks", all(feature = "discovery", any(feature = "iam", feature = "sts"))))]
 mod eks_identity;
 #[cfg(any(
+    feature = "ecs",
     feature = "logs",
     all(
         feature = "discovery",

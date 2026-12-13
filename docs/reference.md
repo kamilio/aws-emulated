@@ -4455,3 +4455,34 @@ Retention protects versions: new writes and ordinary deletes can create new vers
 The Object Lock SDK suite checks real expiration, batch failures, atomic storage failures, concurrent holds, old null versions, copies, multipart completion and lifecycle cleanup. Set `AWS_MOCK_NO_S3_BINARY` to exercise removing S3 from a build. Set `AWS_MOCK_TEST_LOCK_KMS=1` and `AWS_MOCK_LOCK_S3_BINARY` to a current S3-only binary to verify that encrypted versions remain protected while KMS is absent. The embedded S3 example also checks retention across restart.
 
 ECS services with zero desired capacity retain registered task definitions without requiring native execution support for every container setting. Launch/network validation still applies; scaling up validates execution support before changing capacity. `tests/test_ecs_services.py` checks atomic rejection of an unsupported scale-up. `tests/test_applicationautoscaling_tracking.py` checks managed metric-math alarms, actual metric-driven capacity changes, invalid expressions and restart persistence.
+
+### ECS as local processes
+
+For trusted development workloads, `--ecs-local images.json` runs installed programs
+through the ECS API without Docker, QEMU, or an image download. The manifest maps
+exact task-definition image names to local programs:
+
+```json
+{
+  "app-worker:local": {
+    "entryPoint": ["/absolute/path/to/worker"],
+    "workingDirectory": "/absolute/path/to/app"
+  }
+}
+```
+
+Task `command` and environment overrides retain their ECS meaning. The program
+gets a fresh environment, private `HOME` and `TMPDIR`, and task-role credentials
+from the emulator's ordinary credential endpoint. Parent environment variables
+and credentials are not inherited. Output reaches CloudWatch Logs. `StopTask`
+sends SIGTERM to the process group, then SIGKILL after `stopTimeout`; interrupted
+work is not rerun after an emulator restart. Use a separate database from a Docker
+or VM runtime.
+
+This mode uses the host filesystem and network and does not enforce task CPU or
+memory limits. It accepts one essential container per task. Use shared absolute
+host paths for files. Container mounts, custom entrypoints, health checks,
+container dependencies, secrets, port mappings, load balancers and service
+discovery are rejected rather than simulated. Subnets and task roles can still
+be provisioned through Terraform, but this mode does not test VPC isolation,
+EFS/NFS mounts or EC2 guest boot. Do not run untrusted programs in this mode.

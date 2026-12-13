@@ -173,6 +173,7 @@ mod tests {
 /// `discovered` queues a batch for `discovery::deliver_logs`; otherwise use local Logs.
 /// The matching `discovery` or `logs` Cargo feature must be enabled.
 #[cfg(any(
+    feature = "ecs",
     feature = "cloudfront",
     feature = "eks",
     feature = "lambda",

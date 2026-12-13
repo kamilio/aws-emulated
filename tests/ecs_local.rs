@@ -1,0 +1,388 @@
+#![cfg(all(feature = "ecs", feature = "logs"))]
+use aws_mock::{Context, Store, ecs};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+struct Fixture {
+    tasks: ecs::Tasks,
+    store: Arc<Store>,
+    root: PathBuf,
+    ctx: Context,
+}
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(".work")
+            .join(format!("ecs-local-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(Store::open(&root.join("state.sqlite")).unwrap());
+        std::fs::write(root.join("images.json"),json!({"test:local":{"entryPoint":["/bin/sh"],"workingDirectory":root},"missing:local":{"entryPoint":["/missing/local-executable"],"workingDirectory":root}}).to_string()).unwrap();
+        let tasks = ecs::Tasks::new(
+            store.clone(),
+            "/nonexistent/docker".into(),
+            &root.join("state.sqlite"),
+        )
+        .unwrap()
+        .local(&root.join("state.sqlite"), &root.join("images.json"))
+        .unwrap();
+        let ctx = Context {
+            account: "123456789012".into(),
+            region: "us-east-1".into(),
+            endpoint: "http://127.0.0.1:4566".into(),
+            identity: None,
+            access_key: String::new(),
+        };
+        ecs::handle(
+            &store,
+            &ctx,
+            "CreateCluster",
+            &json!({"clusterName":"local"}),
+        )
+        .unwrap();
+        Self {
+            tasks,
+            store,
+            root,
+            ctx,
+        }
+    }
+    fn definition(&self, image: &str, script: &str) -> Value {
+        ecs::handle(&self.store,&self.ctx,"RegisterTaskDefinition",&json!({"family":"fixture","networkMode":"host","containerDefinitions":[{"name":"main","image":image,"command":["-ec",script],"stopTimeout":1}]})).unwrap()["taskDefinition"]["taskDefinitionArn"].clone()
+    }
+    fn run(&self, definition: Value, extra: Value) -> Value {
+        let mut input = json!({"cluster":"local","taskDefinition":definition,"clientToken":uuid::Uuid::new_v4().to_string()});
+        for (key, value) in extra.as_object().unwrap() {
+            input[key] = value.clone();
+        }
+        self.tasks.handle(&self.ctx, "RunTask", &input).unwrap()["tasks"][0].clone()
+    }
+    fn read(&self, task: &Value) -> Value {
+        self.tasks
+            .handle(
+                &self.ctx,
+                "DescribeTasks",
+                &json!({"cluster":"local","tasks":[task["taskArn"]]}),
+            )
+            .unwrap()["tasks"][0]
+            .clone()
+    }
+    async fn stopped(&self, task: &Value) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            self.tasks.tick().await.unwrap();
+            let value = self.read(task);
+            if value["lastStatus"] == "STOPPED" {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "task did not stop: {value}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    fn events(&self, task: &Value) -> Vec<Value> {
+        let id = task["taskArn"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap();
+        aws_mock::logs::handle(
+            &self.store,
+            &self.ctx,
+            "GetLogEvents",
+            &json!({"logGroupName":"/aws/ecs/fixture","logStreamName":format!("ecs/main/{id}")}),
+        )
+        .unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn local_success_failure_overrides_shared_files_and_logs() {
+    let fixture = Fixture::new();
+    // A worker sees explicit env only, and neither HOME nor credentials from its parent.
+    let first=fixture.run(fixture.definition("test:local","test -z \"$CAAS_ARTIFACTORY_READER_PASSWORD\"; test -z \"$AWS_SECRET_ACCESS_KEY\"; test \"$HOME\" != /home/kjopek; printf '%s' \"$VALUE\" > shared; printf 'one\\ntwo'; exit 7"),json!({"overrides":{"containerOverrides":[{"name":"main","environment":[{"name":"VALUE","value":"persisted"}]}]}}));
+    let end = fixture.stopped(&first).await;
+    assert_eq!(end["containers"][0]["exitCode"], 7);
+    assert_eq!(
+        fixture
+            .events(&first)
+            .iter()
+            .map(|e| e["message"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["one", "two"]
+    );
+    let next=fixture.run(fixture.definition("test:local","exit 42"),json!({"overrides":{"containerOverrides":[{"name":"main","command":["-ec","test \"$(cat shared)\" = persisted; printf done"]}]}}));
+    assert_eq!(fixture.stopped(&next).await["containers"][0]["exitCode"], 0);
+    assert_eq!(fixture.events(&next)[0]["message"], "done");
+    assert_eq!(
+        std::fs::read_dir(fixture.root.join("state.sqlite.ecs-local"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn local_cancellation_kills_descendants_without_blocking_other_tasks() {
+    let fixture = Fixture::new();
+    let task = fixture.run(
+        fixture.definition(
+            "test:local",
+            "trap '' TERM; sleep 60 & echo $! > descendant; wait",
+        ),
+        json!({}),
+    );
+    fixture.tasks.tick().await.unwrap();
+    for _ in 0..100 {
+        if fixture.root.join("descendant").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid = std::fs::read_to_string(fixture.root.join("descendant")).unwrap();
+    fixture
+        .tasks
+        .handle(
+            &fixture.ctx,
+            "StopTask",
+            &json!({"cluster":"local","task":task["taskArn"],"reason":"fixture cancellation"}),
+        )
+        .unwrap();
+    let other = fixture.run(fixture.definition("test:local", "printf other"), json!({}));
+    assert_eq!(
+        fixture.stopped(&other).await["containers"][0]["exitCode"],
+        0
+    );
+    let end = fixture.stopped(&task).await;
+    assert_eq!(end["containers"][0]["exitCode"], 137);
+    assert_eq!(end["stopCode"], "UserInitiated");
+    assert_eq!(end["stoppedReason"], "fixture cancellation");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+        assert_eq!(
+            stat.rsplit_once(") ").unwrap().1.split_whitespace().next(),
+            Some("Z")
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_unknown_images_missing_programs_and_stop_before_start() {
+    let fixture = Fixture::new();
+    let unknown = fixture.definition("unregistered:local", "exit 0");
+    assert!(
+        fixture
+            .tasks
+            .handle(
+                &fixture.ctx,
+                "RunTask",
+                &json!({"cluster":"local","taskDefinition":unknown})
+            )
+            .is_err()
+    );
+    let missing = fixture.run(fixture.definition("missing:local", ""), json!({}));
+    let end = fixture.stopped(&missing).await;
+    assert_eq!(end["stopCode"], "TaskFailedToStart");
+    assert!(end["containers"][0].get("exitCode").is_none());
+    let pending = fixture.run(
+        fixture.definition("test:local", "touch must-not-exist"),
+        json!({}),
+    );
+    fixture
+        .tasks
+        .handle(
+            &fixture.ctx,
+            "StopTask",
+            &json!({"cluster":"local","task":pending["taskArn"]}),
+        )
+        .unwrap();
+    fixture.stopped(&pending).await;
+    assert!(!fixture.root.join("must-not-exist").exists());
+}
+
+#[tokio::test]
+async fn local_restart_does_not_replay_and_cannot_switch_to_docker() {
+    let mut fixture = Fixture::new();
+    let task = fixture.run(
+        fixture.definition("test:local", "echo once >> count; sleep 60"),
+        json!({}),
+    );
+    fixture.tasks.tick().await.unwrap();
+    for _ in 0..100 {
+        if fixture.root.join("count").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let replacement = ecs::Tasks::new(
+        fixture.store.clone(),
+        "/nonexistent/docker".into(),
+        &fixture.root.join("state.sqlite"),
+    )
+    .unwrap();
+    let previous = std::mem::replace(&mut fixture.tasks, replacement);
+    drop(previous);
+    assert!(fixture.tasks.tick().await.is_err());
+    fixture.tasks = ecs::Tasks::new(
+        fixture.store.clone(),
+        "/nonexistent/docker".into(),
+        &fixture.root.join("state.sqlite"),
+    )
+    .unwrap()
+    .local(
+        &fixture.root.join("state.sqlite"),
+        &fixture.root.join("images.json"),
+    )
+    .unwrap();
+    let end = fixture.stopped(&task).await;
+    assert!(
+        end["stoppedReason"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted")
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("count")).unwrap(),
+        "once\n"
+    );
+}
+
+#[tokio::test]
+async fn local_log_failure_retains_exit_receipt_and_does_not_reexecute() {
+    let fixture = Fixture::new();
+    fixture.store.lock().unwrap().execute_batch("CREATE TRIGGER logs_unavailable BEFORE INSERT ON logs_events BEGIN SELECT RAISE(ABORT,'fixture logs unavailable'); END;").unwrap();
+    let task = fixture.run(
+        fixture.definition(
+            "test:local",
+            "echo once >> count; printf 'preserved'; exit 17",
+        ),
+        json!({}),
+    );
+    for _ in 0..100 {
+        let _ = fixture.tasks.tick().await;
+        let internal: String = fixture
+            .store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT internal FROM ecs_tasks WHERE arn=?1",
+                [task["taskArn"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let internal: Value = serde_json::from_str(&internal).unwrap();
+        if internal["localExit"] == 17 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fixture
+        .store
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER logs_unavailable;")
+        .unwrap();
+    let end = fixture.stopped(&task).await;
+    assert_eq!(end["containers"][0]["exitCode"], 17);
+    assert_eq!(fixture.events(&task)[0]["message"], "preserved");
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("count")).unwrap(),
+        "once\n"
+    );
+}
+
+#[cfg(all(feature = "iam", feature = "sts"))]
+#[tokio::test]
+async fn local_role_credentials_are_scoped_and_revoked_after_exit() {
+    use axum::{
+        body::to_bytes,
+        http::{HeaderMap, Method},
+    };
+    let fixture = Fixture::new();
+    let role=aws_mock::iam::handle(&fixture.store,&fixture.ctx,"CreateRole",&json!({"RoleName":"worker","AssumeRolePolicyDocument":json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs-tasks.amazonaws.com"},"Action":"sts:AssumeRole"}]}).to_string()})).unwrap()["Role"]["Arn"].clone();
+    let definition=ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&json!({"family":"fixture","networkMode":"host","taskRoleArn":role,"containerDefinitions":[{"name":"main","image":"test:local","command":["-ec","test -z \"$AWS_ACCESS_KEY_ID\"; printf '%s' \"$AWS_CONTAINER_CREDENTIALS_FULL_URI\" > role-uri; sleep 60"],"stopTimeout":1}]})).unwrap()["taskDefinition"]["taskDefinitionArn"].clone();
+    let task = fixture.run(definition, json!({}));
+    fixture.tasks.tick().await.unwrap();
+    for _ in 0..100 {
+        if fixture.root.join("role-uri").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let url = std::fs::read_to_string(fixture.root.join("role-uri")).unwrap();
+    let uri = url::Url::parse(&url).unwrap().path().parse().unwrap();
+    let response = fixture
+        .tasks
+        .credentials_request(&Method::GET, &uri, &HeaderMap::new())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let value: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(value["RoleArn"], role);
+    assert!(value["AccessKeyId"].as_str().unwrap().starts_with("ASIA"));
+    fixture
+        .tasks
+        .handle(
+            &fixture.ctx,
+            "StopTask",
+            &json!({"cluster":"local","task":task["taskArn"]}),
+        )
+        .unwrap();
+    fixture.stopped(&task).await;
+    let response = fixture
+        .tasks
+        .credentials_request(&Method::GET, &uri, &HeaderMap::new())
+        .unwrap();
+    assert_ne!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn local_unused_volumes_do_not_mount_or_create_host_paths() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("unused-volume");
+    let base = json!({"family":"fixture","networkMode":"host","volumes":[{"name":"unused","host":{"sourcePath":path}}],"containerDefinitions":[{"name":"main","image":"test:local","command":["-ec","printf ok"]}]});
+    let definition = ecs::handle(
+        &fixture.store,
+        &fixture.ctx,
+        "RegisterTaskDefinition",
+        &base,
+    )
+    .unwrap()["taskDefinition"]["taskDefinitionArn"]
+        .clone();
+    let task = fixture.run(definition, json!({}));
+    assert_eq!(fixture.stopped(&task).await["containers"][0]["exitCode"], 0);
+    assert!(!path.exists());
+    let mut mounted = base;
+    mounted["containerDefinitions"][0]["mountPoints"] =
+        json!([{"sourceVolume":"unused","containerPath":"/volume"}]);
+    let definition = ecs::handle(
+        &fixture.store,
+        &fixture.ctx,
+        "RegisterTaskDefinition",
+        &mounted,
+    )
+    .unwrap()["taskDefinition"]["taskDefinitionArn"]
+        .clone();
+    assert!(
+        fixture
+            .tasks
+            .handle(
+                &fixture.ctx,
+                "RunTask",
+                &json!({"cluster":"local","taskDefinition":definition})
+            )
+            .is_err()
+    );
+}

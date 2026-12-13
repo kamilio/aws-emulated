@@ -30,6 +30,7 @@ mod agent;
 mod restart;
 mod runtime;
 mod native;
+mod local;
 #[cfg(feature = "discovery")]
 mod role;
 #[cfg(feature = "discovery")]

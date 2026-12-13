@@ -148,6 +148,10 @@ struct Args {
     #[cfg(feature = "ecs")]
     #[arg(long, env = "AWS_MOCK_ECS_NATIVE")]
     ecs_native: bool,
+    /// JSON mapping of ECS image names to installed local entryPoint/workingDirectory.
+    #[cfg(feature = "ecs")]
+    #[arg(long, env = "AWS_MOCK_ECS_LOCAL", conflicts_with = "ecs_native")]
+    ecs_local: Option<PathBuf>,
     /// Debian cloud image used by the native ECS runtime.
     #[cfg(feature = "ecs")]
     #[arg(long, env = "AWS_MOCK_ECS_IMAGE", default_value = ".tools/images/debian-12-genericcloud-amd64.qcow2")]
@@ -366,6 +370,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tasks = {
         let mut tasks = aws_mock::ecs::Tasks::new(store.clone(), args.docker.clone(), &args.data)?;
         if args.ecs_native { tasks = tasks.native(&args.data, args.qemu.clone(), args.qemu_img.clone(), args.ecs_image)?; }
+        if let Some(manifest) = &args.ecs_local { tasks = tasks.local(&args.data, manifest)?; }
         if let Some(path) = &args.service_endpoints {
             tasks = tasks.discovery(aws_mock::discovery::Discovery::new(path)?);
         }
