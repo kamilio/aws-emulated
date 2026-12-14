@@ -135,6 +135,76 @@ async fn local_success_failure_overrides_shared_files_and_logs() {
 }
 
 #[tokio::test]
+async fn local_task_working_directory_overrides_the_image_without_fallback() {
+    let fixture = Fixture::new();
+    let directory = fixture.root.join("packaged worker's files");
+    std::fs::create_dir(&directory).unwrap();
+    let definition = |working_directory: Value| {
+        ecs::handle(
+            &fixture.store,
+            &fixture.ctx,
+            "RegisterTaskDefinition",
+            &json!({
+                "family":"fixture", "networkMode":"host", "containerDefinitions":[{
+                    "name":"main", "image":"test:local", "workingDirectory":working_directory,
+                    "command":["-ec", "pwd; printf received > receipt"], "stopTimeout":1
+                }]
+            }),
+        )
+        .unwrap()["taskDefinition"]["taskDefinitionArn"]
+            .clone()
+    };
+    for (working_directory, expected) in
+        [(json!(directory), &directory), (Value::Null, &fixture.root)]
+    {
+        let task = fixture.run(definition(working_directory), json!({}));
+        assert_eq!(fixture.stopped(&task).await["containers"][0]["exitCode"], 0);
+        assert_eq!(fixture.events(&task)[0]["message"], json!(expected));
+        assert_eq!(
+            std::fs::read_to_string(expected.join("receipt")).unwrap(),
+            "received"
+        );
+        std::fs::remove_file(expected.join("receipt")).unwrap();
+    }
+    let file = fixture.root.join("not-a-directory");
+    std::fs::write(&file, "file").unwrap();
+    for invalid in [
+        json!(""),
+        json!("relative"),
+        json!(true),
+        json!([]),
+        json!(file),
+        json!(fixture.root.join("missing")),
+    ] {
+        let error = fixture
+            .tasks
+            .handle(
+                &fixture.ctx,
+                "RunTask",
+                &json!({
+                    "cluster":"local", "taskDefinition":definition(invalid)
+                }),
+            )
+            .unwrap_err();
+        assert!(error.message.contains("workingDirectory"), "{error:?}");
+    }
+    // A directory lost between admission and execution must fail, not run in
+    // the image's default directory and write into a different installation.
+    let pending = fixture.run(definition(json!(directory)), json!({}));
+    std::fs::remove_dir(&directory).unwrap();
+    let end = fixture.stopped(&pending).await;
+    assert_eq!(end["stopCode"], "TaskFailedToStart");
+    assert!(end["containers"][0].get("exitCode").is_none());
+    assert!(!fixture.root.join("receipt").exists());
+    assert_eq!(
+        std::fs::read_dir(fixture.root.join("state.sqlite.ecs-local"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn local_cancellation_kills_descendants_without_blocking_other_tasks() {
     let fixture = Fixture::new();
     let task = fixture.run(

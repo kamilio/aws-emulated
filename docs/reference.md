@@ -4472,7 +4472,10 @@ exact task-definition image names to local programs:
 ```
 
 Task `command` and environment overrides retain their ECS meaning. The program
-gets a fresh environment, private `HOME` and `TMPDIR`, and task-role credentials
+uses the image's working directory unless the container definition supplies
+`workingDirectory`, which must be an existing absolute host directory. If that
+directory disappears before startup, the task fails without falling back.
+The program gets a fresh environment, private `HOME` and `TMPDIR`, and task-role credentials
 from the emulator's ordinary credential endpoint. Parent environment variables
 and credentials are not inherited. Output reaches CloudWatch Logs. `StopTask`
 sends SIGTERM to the entrypoint's process group, then SIGKILL after `stopTimeout`.

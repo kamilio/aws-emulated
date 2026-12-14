@@ -126,9 +126,18 @@ impl Local {
                 "ECS image is not registered in the local runtime manifest",
             ));
         }
+        if let Some(directory) = c.get("workingDirectory").filter(|v| !v.is_null()) {
+            let directory = Path::new(directory.as_str().ok_or_else(|| {
+                invalid("Local ECS workingDirectory must be an existing absolute directory")
+            })?);
+            if !directory.is_absolute() || !directory.is_dir() {
+                return Err(invalid(
+                    "Local ECS workingDirectory must be an existing absolute directory",
+                ));
+            }
+        }
         for key in [
             "entryPoint",
-            "workingDirectory",
             "user",
             "healthCheck",
             "restartPolicy",
@@ -344,7 +353,12 @@ impl Local {
         let mut command = Command::new(&image.entry_point[0]);
         command
             .args(&image.entry_point[1..])
-            .current_dir(&image.working_directory)
+            .current_dir(
+                container["workingDirectory"]
+                    .as_str()
+                    .map(Path::new)
+                    .unwrap_or(&image.working_directory),
+            )
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("HOME", directory)
