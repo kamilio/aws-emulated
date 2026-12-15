@@ -270,7 +270,10 @@ impl Local {
                     );
                 }
             }
-            self.logs(tasks, &task, &container, &directory, &mut internal, stopped)?;
+            if let Err(error) = self.logs(tasks, &task, &container, &directory, &mut internal, stopped) {
+                tracing::warn!(%arn, %error, "Local ECS log delivery will retry");
+                continue;
+            }
             if stopped && directory.exists() {
                 fs::remove_dir_all(&directory).map_err(io)?;
             }

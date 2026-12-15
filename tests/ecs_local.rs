@@ -506,6 +506,42 @@ async fn local_log_failure_retains_exit_receipt_and_does_not_reexecute() {
     );
 }
 
+#[tokio::test]
+async fn local_log_failure_does_not_block_other_tasks_and_retries_without_duplicates() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition("test:local", r#"echo once >> "$VALUE-count"; printf '%s\n' "$VALUE"; while test ! -f release; do sleep 0.01; done"#);
+    let mut tasks = ["one", "two"].map(|value| {
+        (fixture.run(definition.clone(), json!({"overrides":{"containerOverrides":[{"name":"main","environment":[{"name":"VALUE","value":value}]}]}})), value)
+    });
+    tasks.sort_by(|a,b| a.0["taskArn"].as_str().cmp(&b.0["taskArn"].as_str()));
+    let (blocked, value) = &tasks[0];
+    let (other, _) = &tasks[1];
+    fixture.store.lock().unwrap().execute_batch(&format!(
+        "CREATE TRIGGER logs_unavailable BEFORE INSERT ON logs_events WHEN NEW.message='{value}' BEGIN SELECT RAISE(ABORT,'fixture logs unavailable'); END;"
+    )).unwrap();
+    let _ = fixture.tasks.tick().await;
+    for _ in 0..100 {
+        if fixture.root.join(format!("{value}-count")).exists() { break; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = fixture.tasks.tick().await;
+    std::fs::write(fixture.root.join("release"), "").unwrap();
+    for _ in 0..100 {
+        let _ = fixture.tasks.tick().await;
+        if fixture.read(other)["lastStatus"] == "STOPPED" { break; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let other_status = fixture.read(other)["lastStatus"].clone();
+    fixture.store.lock().unwrap().execute_batch("DROP TRIGGER logs_unavailable").unwrap();
+    assert_eq!(fixture.stopped(blocked).await["containers"][0]["exitCode"], 0);
+    assert_eq!(fixture.stopped(other).await["containers"][0]["exitCode"], 0);
+    assert_eq!(other_status, "STOPPED", "a task's logging failure stalled another task");
+    for (task, value) in tasks {
+        assert_eq!(std::fs::read_to_string(fixture.root.join(format!("{value}-count"))).unwrap(), "once\n");
+        assert_eq!(fixture.events(&task).iter().map(|event| event["message"].clone()).collect::<Vec<_>>(), vec![json!(value)]);
+    }
+}
+
 #[cfg(all(feature = "iam", feature = "sts"))]
 #[tokio::test]
 async fn local_role_credentials_are_scoped_and_revoked_after_exit() {
