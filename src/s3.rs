@@ -1898,9 +1898,11 @@ fn list_objects(
             .cloned()
             .unwrap_or_default()
     };
-    let mut statement=db.prepare("SELECT key,modified,etag,COALESCE(size,length(body)),headers,restored_until FROM s3_objects WHERE bucket=?1 AND deleted=0 AND id IN (SELECT MAX(id) FROM s3_objects WHERE bucket=?1 GROUP BY key) ORDER BY key")?;
+    // Seek into the key index and read only enough latest versions to fill the
+    // page. Collecting the bucket first makes even tiny GC pages scale with it.
+    let mut statement=db.prepare("SELECT o.key,o.modified,o.etag,COALESCE(o.size,length(o.body)),o.headers,o.restored_until FROM (SELECT key,MAX(id) AS id FROM s3_objects WHERE bucket=?1 AND key>=?2 GROUP BY key ORDER BY key) latest CROSS JOIN s3_objects o ON o.id=latest.id WHERE o.deleted=0 ORDER BY latest.key")?;
     let rows = statement
-        .query_map([bucket], |r| {
+        .query_map([bucket, prefix.max(marker.as_str())], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -1909,8 +1911,7 @@ fn list_objects(
                 r.get::<_, String>(4)?,
                 r.get::<_, Option<i64>>(5)?,
             ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        })?;
     let encode = |value: &str| {
         if query.get("encoding-type").is_some_and(|v| v == "url") {
             percent_encoding::utf8_percent_encode(value, URL_CHARS).to_string()
@@ -1919,21 +1920,23 @@ fn list_objects(
         }
     };
     let mut entries = BTreeMap::new();
-    for (key, modified, etag, size, headers, restored_until) in rows {
-        let Some(suffix) = key.strip_prefix(prefix) else {
-            continue;
-        };
-        if !delimiter.is_empty()
-            && let Some(position) = suffix.find(delimiter)
-        {
-            let common = &key[..prefix.len() + position + delimiter.len()];
-            if common > marker.as_str() {
-                entries.entry(common.to_owned()).or_insert(None);
+    if limit > 0 {
+        for row in rows {
+            let (key, modified, etag, size, headers, restored_until) = row?;
+            let Some(suffix) = key.strip_prefix(prefix) else {
+                break;
+            };
+            if !delimiter.is_empty()
+                && let Some(position) = suffix.find(delimiter)
+            {
+                let common = &key[..prefix.len() + position + delimiter.len()];
+                if common > marker.as_str() {
+                    entries.entry(common.to_owned()).or_insert(None);
+                }
+            } else if key > marker {
+                entries.insert(key, Some((modified, etag, size, headers, restored_until)));
             }
-            continue;
-        }
-        if key > marker {
-            entries.insert(key, Some((modified, etag, size, headers, restored_until)));
+            if entries.len() > limit { break; }
         }
     }
     let truncated = limit > 0 && entries.len() > limit;
