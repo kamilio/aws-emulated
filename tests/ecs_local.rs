@@ -384,6 +384,38 @@ async fn local_unknown_images_missing_programs_and_stop_before_start() {
 }
 
 #[tokio::test]
+async fn local_pending_task_fails_cleanly_when_its_image_is_removed_on_restart() {
+    let mut fixture = Fixture::new();
+    let pending = fixture.run(
+        fixture.definition("test:local", "touch must-not-exist"),
+        json!({}),
+    );
+    std::fs::write(
+        fixture.root.join("images.json"),
+        json!({"replacement:local":{"entryPoint":["/bin/sh"],"workingDirectory":fixture.root}}).to_string(),
+    ).unwrap();
+    fixture.tasks = ecs::Tasks::new(
+        fixture.store.clone(),
+        "/nonexistent/docker".into(),
+        &fixture.root.join("state.sqlite"),
+    ).unwrap().local(
+        &fixture.root.join("state.sqlite"),
+        &fixture.root.join("images.json"),
+    ).unwrap();
+    let other = fixture.run(
+        fixture.definition("replacement:local", "printf continued"),
+        json!({}),
+    );
+    let end = fixture.stopped(&pending).await;
+    assert_eq!(end["stopCode"], "TaskFailedToStart");
+    assert!(end["stoppedReason"].as_str().unwrap().contains("image is not registered"));
+    assert!(end["containers"][0].get("exitCode").is_none());
+    assert!(!fixture.root.join("must-not-exist").exists());
+    assert_eq!(fixture.stopped(&other).await["containers"][0]["exitCode"], 0);
+    assert_eq!(fixture.events(&other)[0]["message"], "continued");
+}
+
+#[tokio::test]
 async fn local_restart_does_not_replay_and_cannot_switch_to_docker() {
     let mut fixture = Fixture::new();
     let task = fixture.run(

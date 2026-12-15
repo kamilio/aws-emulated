@@ -338,7 +338,9 @@ impl Local {
     }
     fn spawn(&self, task: &Value, internal: &Value, directory: &Path) -> Result<Process, Error> {
         let container = &internal["definition"]["containerDefinitions"][0];
-        let image = &self.images[required(container, "image")?];
+        let image = self.images.get(required(container, "image")?).ok_or_else(|| {
+            invalid("ECS image is not registered in the local runtime manifest")
+        })?;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
