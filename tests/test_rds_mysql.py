@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 import pytest
 import boto3
+import requests
 from botocore.config import Config
 
 from test_rds import error, client as aws_client
@@ -50,9 +51,19 @@ def sql(mysql, state, address, query, *, password=PASSWORD, tls='VERIFY_IDENTITY
     return result.stdout.strip() if success else result.stderr
 
 
+def proxy_subnets(endpoint):
+    if 'ec2' not in requests.get(endpoint + '/health', timeout=5).json()['services']:
+        return ['subnet-one', 'subnet-two']
+    ec2 = aws_client(endpoint, 'ec2')
+    vpc = ec2.create_vpc(CidrBlock='10.93.0.0/16')['Vpc']['VpcId']
+    return [ec2.create_subnet(VpcId=vpc, CidrBlock=f'10.93.{index}.0/24',
+        AvailabilityZone=f'us-east-1{zone}')['Subnet']['SubnetId'] for index, zone in enumerate(['a', 'b'])]
+
+
 def test_instance_and_proxy_tls_sql_restart_and_removal(emulator, mysql):
     process, endpoint, state = emulator('--mysql-server', mysql[0], '--mysql-client', mysql[1])
     api = client(endpoint)
+    subnets = proxy_subnets(endpoint)
     db = create(api)
     assert db['Engine'] == 'mysql' and db['Endpoint']['Port'] == 3306
     assert sql(mysql,state,db['Endpoint'],'SELECT current_user(),database()') == 'developer@%\tapp'
@@ -62,7 +73,7 @@ def test_instance_and_proxy_tls_sql_restart_and_removal(emulator, mysql):
     assert denied == 'NULL'
     assert 'denied' in sql(mysql,state,db['Endpoint'],'SELECT authentication_string FROM mysql.user',success=False)
     proxy = api.create_db_proxy(DBProxyName='application-proxy', EngineFamily='MYSQL',
-        RoleArn='arn:aws:iam::000000000000:role/local-proxy', VpcSubnetIds=['subnet-one','subnet-two'], RequireTLS=True,
+        RoleArn='arn:aws:iam::000000000000:role/local-proxy', VpcSubnetIds=subnets, RequireTLS=True,
         Auth=[dict(AuthScheme='SECRETS',SecretArn='arn:aws:secretsmanager:us-east-1:000000000000:secret:local',IAMAuth='DISABLED',
                    ClientPasswordAuthType='MYSQL_CACHING_SHA2_PASSWORD')])['DBProxy']
     api.register_db_proxy_targets(DBProxyName='application-proxy', DBInstanceIdentifiers=['application'])
@@ -107,6 +118,7 @@ def test_instance_and_proxy_tls_sql_restart_and_removal(emulator, mysql):
 def test_aurora_mysql_reader_replication_tls_and_snapshot(emulator, mysql):
     _, endpoint, state = emulator('--mysql-server',mysql[0],'--mysql-client',mysql[1])
     api = client(endpoint)
+    subnets = proxy_subnets(endpoint)
     cluster = api.create_db_cluster(DBClusterIdentifier='application',Engine='aurora-mysql',
         EngineVersion='8.0.mysql_aurora.3.08.2',MasterUsername='developer',MasterUserPassword=PASSWORD,
         DatabaseName='app',BackupRetentionPeriod=0)['DBCluster']
@@ -122,12 +134,12 @@ def test_aurora_mysql_reader_replication_tls_and_snapshot(emulator, mysql):
     api.create_db_cluster_snapshot(DBClusterIdentifier='application',DBClusterSnapshotIdentifier='saved')
     until(lambda: api.describe_db_cluster_snapshots(DBClusterSnapshotIdentifier='saved')['DBClusterSnapshots'][0]['Status'] == 'available',timeout=60)
     proxy = api.create_db_proxy(DBProxyName='application-proxy',EngineFamily='MYSQL',
-        RoleArn='arn:aws:iam::000000000000:role/local-proxy',VpcSubnetIds=['subnet-one','subnet-two'],RequireTLS=True,
+        RoleArn='arn:aws:iam::000000000000:role/local-proxy',VpcSubnetIds=subnets,RequireTLS=True,
         Auth=[dict(SecretArn='arn:aws:secretsmanager:us-east-1:000000000000:secret:local',IAMAuth='DISABLED')])['DBProxy']
     api.register_db_proxy_targets(DBProxyName='application-proxy',DBClusterIdentifiers=['application'])
     proxied = dict(Address=proxy['Endpoint'],Port=3306)
     assert sql(mysql,state,proxied,'SELECT id FROM jobs') == '42'
-    readonly = api.create_db_proxy_endpoint(DBProxyName='application-proxy',DBProxyEndpointName='read-only',VpcSubnetIds=['subnet-one','subnet-two'],TargetRole='READ_ONLY')['DBProxyEndpoint']
+    readonly = api.create_db_proxy_endpoint(DBProxyName='application-proxy',DBProxyEndpointName='read-only',VpcSubnetIds=subnets,TargetRole='READ_ONLY')['DBProxyEndpoint']
     readonly_address = dict(Address=readonly['Endpoint'],Port=3306)
     assert sql(mysql,state,readonly_address,'SELECT @@read_only,id FROM jobs') == '1\t42'
     api.failover_db_cluster(DBClusterIdentifier='application',TargetDBInstanceIdentifier='reader')
