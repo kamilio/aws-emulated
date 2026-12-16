@@ -412,3 +412,116 @@ if sys.argv[1]!='setup':time.sleep(60)
     wait_for(lambda: all((tmp_path / name).exists() for name in ('dependency', 'setup', 'application')), process, tmp_path)
     process.terminate()
     assert process.wait(timeout=15) == 0, (tmp_path / 'stack.log').read_text()
+
+
+def test_saved_services_recover_before_mocks_bind(launch, tmp_path):
+    # Delay AWS recovery so the old concurrent launcher reliably starts mocks first.
+    wrapper = tmp_path / 'recover-aws'
+    wrapper.write_text('#!' + sys.executable + '\n' + """
+import os,sys,time
+from pathlib import Path
+endpoint = Path(sys.argv[sys.argv.index('--endpoint-file') + 1])
+for _ in range(20):
+    if (endpoint.parent.parent / 'http/endpoint.json').exists():
+        (endpoint.parent.parent / 'mock-started-before-recovery').touch()
+    time.sleep(.05)
+os.execv(os.environ['AWS_MOCK_BINARY'], [os.environ['AWS_MOCK_BINARY'], *sys.argv[1:]])
+""")
+    wrapper.chmod(0o755)
+    fixtures = tmp_path / 'fixtures.json'
+    fixtures.write_text('[]')
+    for _ in range(2):
+        process = launch('--mocks', str(fixtures), services=['aws=' + str(wrapper)])
+        wait_for(lambda: (tmp_path / 'state/endpoints.json').exists(), process, tmp_path)
+        assert not (tmp_path / 'state/mock-started-before-recovery').exists()
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+
+
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL')
+def test_stack_restart_recovers_saved_postgres_before_mocks(launch, tmp_path):
+    import sqlite3
+    from test_rds_instances import sql
+
+    postgres = Path(os.environ['AWS_MOCK_POSTGRES_BIN']).resolve()
+    version = subprocess.check_output([str(postgres / 'postgres'), '--version'], text=True).split()[-1].split('.')[0]
+    fixtures = tmp_path / 'fixtures.json'
+    fixtures.write_text('[]')
+    state = tmp_path / 'state/aws/state.sqlite'
+    runtime = ['--postgres-bin', str(postgres)]
+    process = launch('--mocks', str(fixtures), runtime=runtime)
+    endpoints = wait_for(lambda: json.loads((tmp_path / 'state/endpoints.json').read_text())['services']
+                         if (tmp_path / 'state/endpoints.json').exists() else None, process, tmp_path)
+    import boto3
+    from botocore.config import Config
+    api = boto3.client('rds', endpoint_url=endpoints['rds'], region_name='us-east-1',
+        aws_access_key_id='test', aws_secret_access_key='test',
+        config=Config(retries={'max_attempts': 0}, read_timeout=30))
+    instance = api.create_db_instance(DBInstanceIdentifier='saved', DBInstanceClass='db.t3.micro',
+        Engine='postgres', EngineVersion=version, MasterUsername='developer',
+        MasterUserPassword="local'pass\\word1", DBName='app', AllocatedStorage=20,
+        BackupRetentionPeriod=0)['DBInstance']
+    sql(postgres, instance, state, 'CREATE TABLE saved(value integer); INSERT INTO saved VALUES(42)')
+    with sqlite3.connect(state) as db:
+        original = json.loads(db.execute("SELECT document FROM rds_resources WHERE kind='db'").fetchone()[0])
+    for _ in range(2):
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+        process = launch('--mocks', str(fixtures), runtime=runtime)
+        wait_for(lambda: (tmp_path / 'state/endpoints.json').exists(), process, tmp_path)
+        restored = api.describe_db_instances(DBInstanceIdentifier='saved')['DBInstances'][0]
+        assert restored['DBInstanceStatus'] == 'available'
+        assert restored['Endpoint'] == instance['Endpoint']
+        assert sql(postgres, restored, state, 'SELECT value FROM saved') == '42'
+        with sqlite3.connect(state) as db:
+            current = json.loads(db.execute("SELECT document FROM rds_resources WHERE kind='db'").fetchone()[0])
+        assert current['Local']['NativePort'] == original['Local']['NativePort']
+
+    # An external owner of a saved native port must leave the DB failed, never available.
+    import socket
+    process.terminate()
+    assert process.wait(timeout=15) == 0
+    with socket.socket() as occupied:
+        occupied.bind(('127.0.0.1', original['Local']['NativePort']))
+        occupied.listen()
+        process = launch('--mocks', str(fixtures), runtime=runtime)
+        wait_for(lambda: (tmp_path / 'state/endpoints.json').exists(), process, tmp_path)
+        assert api.describe_db_instances(DBInstanceIdentifier='saved')['DBInstances'][0]['DBInstanceStatus'] == 'failed'
+        process.terminate()
+        assert process.wait(timeout=15) == 0
+    process = launch('--mocks', str(fixtures), runtime=runtime)
+    wait_for(lambda: (tmp_path / 'state/endpoints.json').exists(), process, tmp_path)
+    assert api.describe_db_instances(DBInstanceIdentifier='saved')['DBInstances'][0]['DBInstanceStatus'] == 'available'
+    assert sql(postgres, instance, state, 'SELECT value FROM saved') == '42'
+
+
+def test_standalone_services_can_recover_concurrently(launch, tmp_path):
+    script = '#!' + sys.executable + '\n' + """
+import http.server,json,os,sys,time
+from pathlib import Path
+endpoint = Path(sys.argv[sys.argv.index('--endpoint-file') + 1])
+endpoint.parent.mkdir(parents=True,exist_ok=True)
+name = endpoint.parent.name
+(endpoint.parent / 'recovering').touch()
+other = 'rds' if name == 's3' else 's3'
+for _ in range(40):
+    if (endpoint.parent.parent / other / 'recovering').exists(): break
+    time.sleep(.05)
+else: raise SystemExit('Peer service was not started concurrently')
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+        self.wfile.write(json.dumps({'status':'running','services':{name:'running'}}).encode())
+    def log_message(self,*args): pass
+server = http.server.HTTPServer(('127.0.0.1',0),Handler)
+endpoint.write_text(json.dumps({'pid':os.getpid(),'services':{name:'http://127.0.0.1:'+str(server.server_port)}}))
+server.serve_forever()
+"""
+    services = []
+    for name in ['s3', 'rds']:
+        executable = tmp_path / name
+        executable.write_text(script)
+        executable.chmod(0o755)
+        services.append(name + '=' + str(executable))
+    process = launch(services=services)
+    wait_for(lambda: (tmp_path / 'state/endpoints.json').exists(), process, tmp_path)

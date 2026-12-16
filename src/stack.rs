@@ -142,114 +142,118 @@ async fn serve(
     applications: &mut Vec<Application>,
     dependencies: &mut Vec<Application>,
 ) -> Result<()> {
-    for service in &args.services {
-        let directory = args.data_dir.join(&service.name);
-        let mut command = Command::new(&service.executable);
-        if let Some(fixtures) = &service.mocks {
-            command.arg("mock").arg("--fixtures").arg(fixtures);
-        } else {
-            command.envs(runtime.iter().map(|(name, value)| (name, value)));
-            if tls {
-                command.arg("--tls");
-            }
-            command
-                .arg("--data")
-                .arg(directory.join("state.sqlite"))
-                .arg("--service-endpoints")
-                .arg(args.data_dir.join("endpoints.json"));
-        }
-        command
-            .arg("--bind")
-            .arg(bind.to_string())
-            .arg("--endpoint-file")
-            .arg(directory.join("endpoint.json"))
-            .env_remove("AWS_MOCK_ENDPOINT")
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        parent_death(&mut command);
-        children.push(
-            command
-                .spawn()
-                .map_err(|error| format!("Cannot start {}: {error}", service.name))?,
-        );
-    }
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(1))
         .build()?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     let mut endpoints = BTreeMap::new();
-
-    for (index, service) in args.services.iter().enumerate() {
-        let path = args.data_dir.join(&service.name).join("endpoint.json");
-        loop {
-            for (candidate, child) in args.services.iter().zip(children.iter_mut()) {
-                if let Some(status) = child.try_wait()? {
-                    return Err(
-                        format!("{} exited during startup: {status}", candidate.name).into(),
-                    );
+    // AWS services recover concurrently; mocks bind only after those saved
+    // listeners are restored, so an ephemeral mock port cannot steal one.
+    for services in args.services.chunk_by(|left, right| left.mocks.is_some() == right.mocks.is_some()) {
+        let first = children.len();
+        for service in services {
+            let directory = args.data_dir.join(&service.name);
+            let mut command = Command::new(&service.executable);
+            if let Some(fixtures) = &service.mocks {
+                command.arg("mock").arg("--fixtures").arg(fixtures);
+            } else {
+                command.envs(runtime.iter().map(|(name, value)| (name, value)));
+                if tls {
+                    command.arg("--tls");
                 }
+                command
+                    .arg("--data")
+                    .arg(directory.join("state.sqlite"))
+                    .arg("--service-endpoints")
+                    .arg(args.data_dir.join("endpoints.json"));
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(
-                    format!("{} did not become ready within 90 seconds", service.name).into(),
-                );
-            }
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let document: Value = serde_json::from_slice(&bytes)?;
-                    // Never reuse a stale announcement from the previous owner.
-                    if document["pid"] == json!(children[index].id()) {
-                        let services = document["services"]
-                            .as_object()
-                            .ok_or("Invalid service announcement")?;
-                        if services.is_empty()
-                            || service.name != "aws"
-                                && (services.len() != 1 || !services.contains_key(&service.name))
-                        {
-                            return Err(format!("{} must enable exactly that service; build a standalone executable with --no-default-features and the matching Cargo service feature", service.name).into());
-                        }
-                        let endpoint = services
-                            .values()
-                            .next()
-                            .and_then(Value::as_str)
-                            .ok_or("Invalid service endpoint")?;
-                        // The API supports HTTP and HTTPS on the same local socket.
-                        let local = endpoint.replacen("https://", "http://", 1);
-                        if let Ok(response) = client.get(format!("{local}/health")).send().await
-                            && response.status().is_success()
-                            && let Ok(health) = response.json::<Value>().await
-                            && health["status"] == "running"
-                            && (service.mocks.is_some()
-                                || services
-                                    .keys()
-                                    .all(|name| health["services"][name] == "running"))
-                        {
-                            for (name, endpoint) in services {
-                                if endpoints
-                                    .insert(
-                                        name.clone(),
-                                        endpoint
-                                            .as_str()
-                                            .ok_or("Invalid service endpoint")?
-                                            .to_owned(),
-                                    )
-                                    .is_some()
-                                {
-                                    return Err(
-                                        format!("Multiple executables provide {name}").into()
-                                    );
-                                }
-                            }
-                            break;
-                        }
+            command
+                .arg("--bind")
+                .arg(bind.to_string())
+                .arg("--endpoint-file")
+                .arg(directory.join("endpoint.json"))
+                .env_remove("AWS_MOCK_ENDPOINT")
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+            parent_death(&mut command);
+            children.push(
+                command
+                    .spawn()
+                    .map_err(|error| format!("Cannot start {}: {error}", service.name))?,
+            );
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        for (index, service) in services.iter().enumerate() {
+            let path = args.data_dir.join(&service.name).join("endpoint.json");
+            loop {
+                for (candidate, child) in args.services.iter().zip(children.iter_mut()) {
+                    if let Some(status) = child.try_wait()? {
+                        return Err(
+                            format!("{} exited during startup: {status}", candidate.name).into(),
+                        );
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(
+                        format!("{} did not become ready within 90 seconds", service.name).into(),
+                    );
+                }
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let document: Value = serde_json::from_slice(&bytes)?;
+                        // Never reuse a stale announcement from the previous owner.
+                        if document["pid"] == json!(children[first + index].id()) {
+                            let services = document["services"]
+                                .as_object()
+                                .ok_or("Invalid service announcement")?;
+                            if services.is_empty()
+                                || service.name != "aws"
+                                    && (services.len() != 1 || !services.contains_key(&service.name))
+                            {
+                                return Err(format!("{} must enable exactly that service; build a standalone executable with --no-default-features and the matching Cargo service feature", service.name).into());
+                            }
+                            let endpoint = services
+                                .values()
+                                .next()
+                                .and_then(Value::as_str)
+                                .ok_or("Invalid service endpoint")?;
+                            // The API supports HTTP and HTTPS on the same local socket.
+                            let local = endpoint.replacen("https://", "http://", 1);
+                            if let Ok(response) = client.get(format!("{local}/health")).send().await
+                                && response.status().is_success()
+                                && let Ok(health) = response.json::<Value>().await
+                                && health["status"] == "running"
+                                && (service.mocks.is_some()
+                                    || services
+                                        .keys()
+                                        .all(|name| health["services"][name] == "running"))
+                            {
+                                for (name, endpoint) in services {
+                                    if endpoints
+                                        .insert(
+                                            name.clone(),
+                                            endpoint
+                                                .as_str()
+                                                .ok_or("Invalid service endpoint")?
+                                                .to_owned(),
+                                        )
+                                        .is_some()
+                                    {
+                                        return Err(
+                                            format!("Multiple executables provide {name}").into()
+                                        );
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
     publication.write(&json!({"pid": std::process::id(), "services": endpoints}))?;
