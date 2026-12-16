@@ -676,7 +676,7 @@ fn describe(
         let filter_name = required(&filter, "Name")?;
         if !matches!(
             filter_name,
-            "db-cluster-id" | "db-cluster-resource-id" | "engine"
+            "db-cluster-id" | "db-cluster-resource-id" | "engine" | "clone-group-id" | "domain"
         ) {
             return Err(invalid("Unsupported DB cluster filter"));
         }
@@ -693,6 +693,10 @@ fn describe(
                     d["DBClusterIdentifier"] == v.to_ascii_lowercase() || d["DBClusterArn"] == *v
                 }
                 "db-cluster-resource-id" => d["DbClusterResourceId"] == *v,
+                "clone-group-id" => d["CloneGroupId"] == *v,
+                "domain" => d["DomainMemberships"].as_array().is_some_and(|memberships| {
+                    memberships.iter().any(|membership| membership["Domain"] == *v)
+                }),
                 _ => d["Engine"] == *v,
             })
         });

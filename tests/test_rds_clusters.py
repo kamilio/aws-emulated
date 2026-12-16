@@ -134,6 +134,20 @@ def test_cluster_native_lifecycle_tags_http_endpoint_and_restart(services, postg
     assert not list(state.with_suffix('.rds').glob('*/pgdata'))
 
 
+def test_cluster_discovery_filters(emulator, postgres):
+    _, endpoint, _ = emulator('--postgres-bin', str(postgres))
+    api = client(endpoint)
+    cluster = create(api)
+    try:
+        by_id = dict(Name='db-cluster-id', Values=['other', cluster['DBClusterArn']])
+        assert api.describe_db_clusters(Filters=[by_id])['DBClusters'][0]['DBClusterIdentifier'] == 'application'
+        for name in ['clone-group-id', 'domain']:
+            assert api.describe_db_clusters(Filters=[by_id, dict(Name=name, Values=['absent'])])['DBClusters'] == []
+        error('InvalidParameterValue', api.describe_db_clusters, Filters=[dict(Name='unknown', Values=['x'])])
+    finally:
+        api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
+
+
 @pytest.mark.parametrize('region', ['us-east-1', 'cn-north-1', 'us-gov-west-1'])
 def test_cluster_scope_validation_password_and_protection(services, postgres, region):
     _, endpoint, state = services('rds', '--postgres-bin', str(postgres))
