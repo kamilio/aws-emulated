@@ -108,6 +108,21 @@ fn usage(stats: &Value) -> (Option<f64>, Option<f64>) {
     });
     (cpu, memory)
 }
+fn statistics(bytes: &[u8], id: &str, native: bool) -> Result<Option<Value>, Error> {
+    // Podman's stats endpoint returns 200 with no body when the container exits
+    // before the sampler observes its new state. Retry without inventing usage.
+    if native && bytes.is_empty() {
+        return Ok(None);
+    }
+    let stats: Value = serde_json::from_slice(bytes)?;
+    if stats[if native { "Id" } else { "id" }] != id {
+        return Err(Error::new(
+            "DockerMetricUnavailable",
+            "Docker returned statistics for another container",
+        ));
+    }
+    Ok(Some(stats))
+}
 fn native_cpu(previous: &Value, current: &Value) -> Option<f64> {
     let start = chrono::DateTime::parse_from_rfc3339(previous["read"].as_str()?).ok()?;
     let end = chrono::DateTime::parse_from_rfc3339(current["read"].as_str()?).ok()?;
@@ -294,21 +309,18 @@ impl Tasks {
                                 format!("Docker stats returned {status}"),
                             ));
                         }
-                        let stats: Value = serde_json::from_slice(&bytes)?;
-                        if stats[if docker.native() { "Id" } else { "id" }] != id {
-                            return Err(Error::new(
-                                "DockerMetricUnavailable",
-                                "Docker returned statistics for another container",
-                            ));
-                        }
-                        Ok::<_, Error>(stats)
+                        statistics(&bytes, &id, docker.native())
                     };
-                    let first = read().await?;
+                    let Some(first) = read().await? else {
+                        return Ok((id, (None, None)));
+                    };
                     let sample = if let crate::docker::Engine::Podman { root, port } = &docker {
                         // Podman omits Docker's previous counters and CPU count. Its
                         // own percentage samples back-to-back, so measure a full interval.
                         tokio::time::sleep(Duration::from_secs(1)).await;
-                        let current = read().await?;
+                        let Some(current) = read().await? else {
+                            return Ok((id, (None, None)));
+                        };
                         (
                             native_cpu(&first, &current),
                             Some(native_memory(root, *port, &id).await?),
@@ -465,6 +477,15 @@ impl Tasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_stopped_container_has_no_sample() {
+        assert_eq!(statistics(b"", "container", true).unwrap(), None);
+        assert_eq!(statistics(br#"{"Id":"container"}"#, "container", true).unwrap(), Some(json!({"Id":"container"})));
+        assert_eq!(statistics(br#"{"id":"container"}"#, "container", false).unwrap(), Some(json!({"id":"container"})));
+        assert!(statistics(b"", "container", false).is_err());
+        assert!(statistics(b"{", "container", true).is_err());
+        assert!(statistics(br#"{"Id":"other"}"#, "container", true).is_err());
+    }
     #[test]
     fn native_cgroup_usage_and_resource_reservations() {
         let stats = json!({"cpu_stats":{"system_cpu_usage":2000,"online_cpus":4,"cpu_usage":{"total_usage":500}},"precpu_stats":{"system_cpu_usage":1000,"cpu_usage":{"total_usage":250}},"memory_stats":{"usage":41943040,"stats":{"inactive_file":8388608}}});
