@@ -146,6 +146,85 @@ fn fill_preserves_observations_and_supplies_missing_worker_counts() {
 }
 
 #[test]
+fn fill_repeat_and_linear_respect_observations_and_unbounded_gaps() {
+    let f = Fixture::new();
+    f.put("Errors", 6, -6.);
+    f.put("Errors", 2, 6.);
+    for (mode, values, minutes) in [
+        ("REPEAT", json!([-6., -6., -6., -6., 6., 6.]), vec![6, 5, 4, 3, 2, 1]),
+        ("LINEAR", json!([-6., -3., 0., 3., 6.]), vec![6, 5, 4, 3, 2]),
+    ] {
+        let mut request = f.request(queries(&format!("FILL(errors, {mode})")));
+        request["StartTime"] = json!(f.end - 420);
+        let result = f.call("GetMetricData", request);
+        assert_eq!(result["MetricDataResults"][0]["Values"], values, "{mode}");
+        assert_eq!(result["MetricDataResults"][0]["Timestamps"], json!(minutes.into_iter().map(|minutes| f.end - minutes * 60).collect::<Vec<_>>()));
+    }
+    // A newly observed value becomes the boundary for both adjacent gaps.
+    f.put("Errors", 4, 2.);
+    let mut request = f.request(queries("FILL(errors, LINEAR)"));
+    request["StartTime"] = json!(f.end - 420);
+    assert_eq!(f.call("GetMetricData", request)["MetricDataResults"][0]["Values"], json!([-6., -2., 2., 4., 6.]));
+}
+
+#[test]
+fn fill_modes_handle_empty_single_and_derived_series() {
+    let f = Fixture::new();
+    for mode in ["REPEAT", "LINEAR"] {
+        assert_eq!(f.get(queries(&format!("FILL(errors, {mode})")))["MetricDataResults"][0]["Values"], json!([]));
+    }
+    f.put("Errors", 2, 0.);
+    assert_eq!(f.get(queries("FILL(errors, REPEAT)"))["MetricDataResults"][0]["Values"], json!([0., 0.]));
+    assert_eq!(f.get(queries("FILL(errors, LINEAR)"))["MetricDataResults"][0]["Values"], json!([0.]));
+    assert_eq!(f.get(queries("FILL(errors + 2, REPEAT) * 3"))["MetricDataResults"][0]["Values"], json!([6., 6.]));
+    assert_eq!(f.get(queries("FILL(FILL(errors, LINEAR), REPEAT)"))["MetricDataResults"][0]["Values"], json!([0., 0.]));
+}
+
+#[test]
+fn fill_modes_keep_pagination_observations_stable() {
+    for mode in ["REPEAT", "LINEAR"] {
+        let f = Fixture::new();
+        f.put("Errors", 3, 0.);
+        f.put("Errors", 1, 4.);
+        let expression = format!("FILL(errors, {mode})");
+        let mut input = f.request(queries(&expression));
+        input["MaxDatapoints"] = json!(1);
+        let first = f.call("GetMetricData", input.clone());
+        assert_eq!(first["MetricDataResults"][0]["Values"], json!([0.]));
+        f.put("Errors", 1, 4.);
+        input["NextToken"] = first["NextToken"].clone();
+        let second = f.call("GetMetricData", input.clone());
+        assert_eq!(second["MetricDataResults"][0]["Values"], json!([if mode == "LINEAR" { 2. } else { 0. }]));
+        input["NextToken"] = second["NextToken"].clone();
+        let third = f.call("GetMetricData", input);
+        assert_eq!(third["MetricDataResults"][0]["Values"], json!([4.]));
+        assert!(third.get("NextToken").is_none());
+        assert_eq!(f.get(queries(&expression))["MetricDataResults"][0]["Values"], json!([0., if mode == "LINEAR" { 4. } else { 0. }, 8.]));
+    }
+}
+
+#[test]
+fn fill_modes_evaluate_alarms_from_sparse_metrics() {
+    let f = Fixture::new();
+    f.put("Errors", 2, 8.);
+    f.call("PutMetricAlarm", alarm(queries("FILL(errors, REPEAT)")));
+    f.tick();
+    assert_eq!(f.alarm()["StateValue"], "ALARM");
+    f.put("Errors", 1, 2.);
+    f.tick();
+    assert_eq!(f.alarm()["StateValue"], "OK");
+    f.put("Requests", 3, 8.);
+    f.put("Requests", 1, 0.);
+    let mut input = alarm(queries("FILL(requests, LINEAR)"));
+    input["Threshold"] = json!(3);
+    input["EvaluationPeriods"] = json!(3);
+    input["DatapointsToAlarm"] = json!(2);
+    f.call("PutMetricAlarm", input);
+    f.tick();
+    assert_eq!(f.alarm()["StateValue"], "ALARM");
+}
+
+#[test]
 fn queue_alarm_recovers_when_workers_report_capacity() {
     let f = Fixture::new();
     f.put("Visible", 1, 3.);
@@ -270,6 +349,13 @@ fn invalid_graphs_types_functions_and_scopes_leave_existing_alarms_unchanged() {
         queries("FILL(1, 2)"),
         queries("FILL(errors)"),
         queries("FILL(errors, [requests])"),
+        queries("FILL(1, REPEAT)"),
+        queries("FILL([errors], LINEAR)"),
+        queries("FILL(errors, REPEAT, 0)"),
+        queries("FILL(errors, repeat)"),
+        queries("FILL(errors, REPEAT + 1)"),
+        queries("REPEAT + errors"),
+        queries("LINEAR"),
         queries("[errors, requests]"),
         queries("errors + [requests]"),
         queries("SUM([])"),

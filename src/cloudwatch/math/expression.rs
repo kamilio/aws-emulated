@@ -8,6 +8,12 @@ pub(super) enum Expression {
     Binary(&'static str, Box<Self>, Box<Self>),
     Call(String, Vec<Self>),
     List(Vec<Self>),
+    Fill(Box<Self>, FillMode),
+}
+#[derive(Clone, Copy)]
+pub(super) enum FillMode {
+    Repeat,
+    Linear,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Kind {
@@ -37,7 +43,7 @@ impl Expression {
     pub(super) fn references(&self, output: &mut Vec<String>) {
         match self {
             Self::Reference(id) => output.push(id.clone()),
-            Self::Negate(value) => value.references(output),
+            Self::Negate(value) | Self::Fill(value, _) => value.references(output),
             Self::Binary(_, left, right) => {
                 left.references(output);
                 right.references(output);
@@ -61,6 +67,12 @@ impl Expression {
                 .get(id)
                 .copied()
                 .ok_or_else(|| invalid("Unknown metric query reference")),
+            Self::Fill(value, _) => {
+                if value.kind(kinds, metrics)? != Kind::Series {
+                    return Err(invalid("Invalid arguments to FILL"));
+                }
+                Ok(Kind::Series)
+            }
             Self::Negate(value) => {
                 let kind = value.kind(kinds, metrics)?;
                 if kind == Kind::List {
@@ -225,7 +237,19 @@ impl Parser<'_> {
                     {
                         return Err(Error::unsupported(&format!("Metric math function {name}")));
                     }
-                    Expression::Call(name, self.arguments(")")?)
+                    let args = self.arguments(")")?;
+                    let mode = if name == "FILL" && args.len() == 2 {
+                        match &args[1] {
+                            Expression::Reference(mode) if mode == "REPEAT" => Some(FillMode::Repeat),
+                            Expression::Reference(mode) if mode == "LINEAR" => Some(FillMode::Linear),
+                            _ => None,
+                        }
+                    } else { None };
+                    if let Some(mode) = mode {
+                        Expression::Fill(Box::new(args.into_iter().next().unwrap()), mode)
+                    } else {
+                        Expression::Call(name, args)
+                    }
                 } else {
                     Expression::Reference(name)
                 }
@@ -380,6 +404,35 @@ impl Expression {
                     )
                 }
             }
+            Self::Fill(value, mode) => {
+                let Values::Series(mut points) = evaluate(value)? else { unreachable!("validated FILL input") };
+                if (end.saturating_sub(start) as u64).div_ceil(period as u64) > *remaining as u64 {
+                    return Err(invalid("Metric math exceeds one million evaluated points"));
+                }
+                // Only actual observations bound gaps. Leading gaps have no
+                // previous value, and LINEAR also requires a following value.
+                let mut observations = points.iter().peekable();
+                let mut previous = None;
+                let mut generated = Vec::new();
+                for at in (start..end).step_by(period as usize) {
+                    while observations.peek().is_some_and(|(time, _)| **time <= at) {
+                        previous = observations.next().map(|(time, value)| (*time, *value));
+                    }
+                    let Some((time, value)) = previous else { continue };
+                    if time == at { continue; }
+                    let value = match mode {
+                        FillMode::Repeat => value,
+                        FillMode::Linear => {
+                            let Some((next_time, next_value)) = observations.peek() else { continue };
+                            let fraction = (at - time) as f64 / (**next_time - time) as f64;
+                            value * (1.0 - fraction) + **next_value * fraction
+                        }
+                    };
+                    if value.is_finite() { generated.push((at, value)); }
+                }
+                points.extend(generated);
+                Values::Series(points)
+            }
             Self::Negate(value) => Values::map(&[evaluate(value)?], |v| -v[0]),
             Self::Binary(operator, left, right) => {
                 Values::map(&[evaluate(left)?, evaluate(right)?], |v| {
@@ -504,6 +557,11 @@ mod tests {
         };
         assert_eq!(points.len(), 6);
         assert!(points.values().all(|v| *v == 3.));
+        for mode in ["REPEAT", "LINEAR"] {
+            let expression = Expression::parse(&format!("FILL(TIME_SERIES(1), {mode})")).unwrap();
+            assert!(expression.evaluate(&[], &[], 0, 360, 60, &mut 10).is_err());
+            assert!(expression.evaluate(&[], &[], 0, 360, 60, &mut 12).is_ok());
+        }
         assert!(
             Expression::parse("TIME_SERIES(1)")
                 .unwrap()
