@@ -98,6 +98,7 @@ impl Expression {
                     "IF" => {
                         (2..=3).contains(&types.len()) && types.iter().all(|t| *t != Kind::List)
                     }
+                    "FILL" => matches!(types.as_slice(), [Kind::Series, Kind::Scalar | Kind::Series]),
                     "TIME_SERIES" => types == [Kind::Scalar],
                     "PERIOD" => {
                         types == [Kind::Series]
@@ -207,6 +208,7 @@ impl Parser<'_> {
                     if ![
                         "IF",
                         "TIME_SERIES",
+                        "FILL",
                         "PERIOD",
                         "SUM",
                         "AVG",
@@ -430,7 +432,7 @@ impl Expression {
                             v.get(2).copied().unwrap_or(f64::NAN)
                         }
                     }),
-                    "TIME_SERIES" => {
+                    "TIME_SERIES" | "FILL" => {
                         if (end.saturating_sub(start) as u64).div_ceil(period as u64)
                             > *remaining as u64
                         {
@@ -438,13 +440,26 @@ impl Expression {
                                 "Metric math exceeds one million evaluated points",
                             ));
                         }
-                        let value = values[0].at(0);
-                        Values::Series(
-                            (start..end)
-                                .step_by(period as usize)
-                                .filter_map(|t| value.is_finite().then_some((t, value)))
-                                .collect(),
-                        )
+                        let mut args = values.into_iter();
+                        let (mut points, fill) = match args.next().unwrap() {
+                            Values::Scalar(value) => (BTreeMap::new(), Values::Scalar(value)),
+                            Values::Series(points) => (points, args.next().unwrap()),
+                            Values::List(_) => unreachable!(),
+                        };
+                        for t in (start..end).step_by(period as usize) {
+                            let value = match &fill {
+                                Values::Scalar(value) => *value,
+                                Values::Series(other) => match other.get(&t) {
+                                    Some(value) => *value,
+                                    None => continue,
+                                },
+                                Values::List(_) => unreachable!(),
+                            };
+                            if value.is_finite() {
+                                points.entry(t).or_insert(value);
+                            }
+                        }
+                        Values::Series(points)
                     }
                     "SUM" | "AVG" | "MIN" | "MAX" => match values.into_iter().next().unwrap() {
                         Values::Series(points) => {

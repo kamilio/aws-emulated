@@ -134,6 +134,35 @@ fn functions_reduce_series_lists_and_preserve_scalar_dependencies() {
 }
 
 #[test]
+fn fill_preserves_observations_and_supplies_missing_worker_counts() {
+    let f = Fixture::new();
+    f.put("Errors", 3, 0.);
+    f.put("Errors", 1, 2.);
+    assert_eq!(f.get(queries("FILL(errors, 7)"))["MetricDataResults"][0]["Values"], json!([0., 7., 2.]));
+    assert_eq!(f.get(queries("FILL(requests, 0)"))["MetricDataResults"][0]["Values"], json!([0., 0., 0.]));
+    f.put("Requests", 2, 5.);
+    assert_eq!(f.get(queries("FILL(errors, requests)"))["MetricDataResults"][0]["Values"], json!([0., 5., 2.]));
+    assert_eq!(f.get(queries("IF(errors > 0 AND FILL(requests, 0) == 0, 1, 0)"))["MetricDataResults"][0]["Values"], json!([0., 0., 1.]));
+}
+
+#[test]
+fn queue_alarm_recovers_when_workers_report_capacity() {
+    let f = Fixture::new();
+    f.put("Visible", 1, 3.);
+    let mut input = alarm(json!([
+        {"Id":"alarm","Expression":"IF(visible > 0 AND FILL(running, 0) == 0, 1, 0)","ReturnData":true},
+        metric("visible", "Visible"), metric("running", "Running")
+    ]));
+    input["Threshold"] = json!(0);
+    f.call("PutMetricAlarm", input);
+    f.tick();
+    assert_eq!(f.alarm()["StateValue"], "ALARM");
+    f.put("Running", 1, 1.);
+    f.tick();
+    assert_eq!(f.alarm()["StateValue"], "OK");
+}
+
+#[test]
 fn pagination_keeps_the_same_sample_watermark_for_all_dependencies() {
     let f = Fixture::new();
     for minute in 1..=3 {
@@ -238,6 +267,9 @@ fn invalid_graphs_types_functions_and_scopes_leave_existing_alarms_unchanged() {
         queries("IF(errors)"),
         queries("PERIOD(1)"),
         queries("TIME_SERIES(errors)"),
+        queries("FILL(1, 2)"),
+        queries("FILL(errors)"),
+        queries("FILL(errors, [requests])"),
         queries("[errors, requests]"),
         queries("errors + [requests]"),
         queries("SUM([])"),
