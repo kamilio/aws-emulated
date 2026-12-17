@@ -78,8 +78,30 @@ def test_object_and_decoded_expansion_limits_fail_before_child_admission(emulato
     assert api.list_map_runs(executionArn=execution)['mapRuns'] == []
     s3.put_object(Bucket='reader-data', Key='input', Body='h' * 10241 + '\nx\n')
     assert '10 KiB' in finished(api, start(api, arn), status='FAILED')['cause']
-    s3.put_object(Bucket='reader-data', Key='input', Body='name,value\npath,C:\\folder\n')
-    assert 'backslash escaping' in finished(api, start(api, arn), status='FAILED')['cause']
+
+
+@pytest.mark.parametrize('delimiter,enum', [(',', 'COMMA'), ('|', 'PIPE'), (';', 'SEMICOLON'), (' ', 'SPACE'), ('\t', 'TAB')])
+def test_csv_backslash_escapes(emulator, delimiter, enum):
+    api, s3 = setup(emulator)
+    rows = [
+        ['path', r'C:\\folder\\file'],
+        ['unquoted', 'left\\' + delimiter + 'right'],
+        ['quoted', '"left\\' + delimiter + r'right \"yes\""'],
+        ['other', r'one\xtwo'],
+        ['nul', 'literal\0d\0q\0b\0z'],
+        ['unicode', 'a\\é'],
+    ]
+    text = delimiter.join(['na\\me', 'value']) + '\n' + '\n'.join(delimiter.join(row) for row in rows) + '\n'
+    s3.put_object(Bucket='reader-data', Key='input', Body=text)
+    arn = create(api, 'CSV', {'CSVDelimiter': enum})
+    assert json.loads(finished(api, start(api, arn))['output']) == [
+        {'name': 'path', 'value': r'C:\folder\file'},
+        {'name': 'unquoted', 'value': 'left' + delimiter + 'right'},
+        {'name': 'quoted', 'value': 'left' + delimiter + 'right "yes"'},
+        {'name': 'other', 'value': 'onextwo'},
+        {'name': 'nul', 'value': 'literal\0d\0q\0b\0z'},
+        {'name': 'unicode', 'value': 'aé'},
+    ]
 
 
 def test_large_source_item_can_be_reduced_by_selector(emulator):

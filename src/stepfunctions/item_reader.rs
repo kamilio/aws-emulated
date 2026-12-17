@@ -282,21 +282,20 @@ fn parse(bytes: &[u8], config: &Value, limit: usize) -> Result<Value, Error> {
                 _ => b',',
             };
             let first = config["CSVHeaderLocation"] != "GIVEN";
-            if text.contains('\\') {
-                return Err(failed(
-                    "CSV backslash escaping is not implemented; use standard doubled quotes",
-                ));
-            }
+            let normalized = csv_escapes(text, delimiter);
             let mut csv = csv::ReaderBuilder::new()
                 .flexible(true)
                 .has_headers(first)
                 .delimiter(delimiter)
-                .from_reader(text.as_bytes());
+                .from_reader(normalized.as_slice());
             let names = if first {
                 let names = csv
                     .headers()
                     .map_err(|e| failed(format!("Invalid CSV header: {e}")))?;
-                headers(&json!(names.iter().collect::<Vec<_>>()))?
+                headers(&json!(names
+                    .iter()
+                    .map(|name| csv_unescape(name, delimiter))
+                    .collect::<Vec<_>>()))?
             } else {
                 headers(&config["CSVHeaders"])?
             };
@@ -309,7 +308,13 @@ fn parse(bytes: &[u8], config: &Value, limit: usize) -> Result<Value, Error> {
                             .iter()
                             .enumerate()
                             .map(|(index, name)| {
-                                (name.clone(), json!(row.get(index).unwrap_or_default()))
+                                (
+                                    name.clone(),
+                                    json!(csv_unescape(
+                                        row.get(index).unwrap_or_default(),
+                                        delimiter
+                                    )),
+                                )
                             })
                             .collect(),
                     ),
@@ -320,6 +325,50 @@ fn parse(bytes: &[u8], config: &Value, limit: usize) -> Result<Value, Error> {
         _ => unreachable!("validated reader"),
     }
     Ok(Value::Array(items))
+}
+
+// The csv crate handles record and quote syntax. Protect AWS backslash escapes
+// before parsing so an escaped delimiter in an unquoted field stays literal.
+#[cfg(feature = "s3")]
+fn csv_escapes(text: &str, delimiter: u8) -> Vec<u8> {
+    let mut output = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'\\' {
+            match bytes.next() {
+                Some(value) if value == delimiter => output.extend_from_slice(b"\0d"),
+                Some(b'"') => output.extend_from_slice(b"\0q"),
+                Some(b'\\') => output.extend_from_slice(b"\0b"),
+                Some(0) => output.extend_from_slice(b"\0z"),
+                Some(value) => output.push(value),
+                None => {}
+            }
+        } else if byte == 0 {
+            output.extend_from_slice(b"\0z");
+        } else {
+            output.push(byte);
+        }
+    }
+    output
+}
+
+#[cfg(feature = "s3")]
+fn csv_unescape(field: &str, delimiter: u8) -> String {
+    let mut output = Vec::with_capacity(field.len());
+    let mut bytes = field.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == 0 {
+            output.push(match bytes.next() {
+                Some(b'd') => delimiter,
+                Some(b'q') => b'"',
+                Some(b'b') => b'\\',
+                _ => 0,
+            });
+        } else {
+            output.push(byte);
+        }
+    }
+    String::from_utf8(output).expect("CSV escape normalization preserves UTF-8")
 }
 
 #[cfg(not(feature = "s3"))]
