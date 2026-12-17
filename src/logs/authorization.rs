@@ -291,6 +291,7 @@ fn targets(
         "DescribeLogGroups"
         | "ListLogGroups"
         | "DescribeQueries"
+        | "ListLogGroupsForQuery"
         | "StopQuery"
         | "TestMetricFilter"
         | "PutAccountPolicy"
@@ -303,7 +304,8 @@ fn targets(
         | "DescribeQueryDefinitions"
         | "DeleteQueryDefinition" => return Ok(vec![("*".into(), None)]),
         "StartQuery" => {
-            let mut names = Vec::new();
+            let dynamic = insights::source_groups(db,ctx,input["queryString"].as_str().unwrap_or_default())?;
+            let mut names = dynamic.as_ref().map(|(names,_)|names.clone()).unwrap_or_default();
             if let Some(name) = input["logGroupName"].as_str() {
                 names.push(name.to_owned());
             }
@@ -321,6 +323,7 @@ fn targets(
                 }
             }
             if names.is_empty() {
+                if dynamic.is_some() { return Ok(vec![("*".into(),None)]); }
                 return Err(invalid("Log groups are required"));
             }
             names

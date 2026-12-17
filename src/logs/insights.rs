@@ -28,6 +28,7 @@ pub(super) fn handle(
             Ok(json!({"success":true}))
         }
         "DescribeQueries" => describe(db, ctx, input),
+        "ListLogGroupsForQuery" => query_groups(db, ctx, input),
         _ => Err(Error::unsupported(action)),
     }
 }
@@ -75,6 +76,29 @@ pub(super) fn group_identifier(name: &str) -> &str {
         name
     }
 }
+// Resolve the supported SOURCE form once, so execution and listing share a
+// durable source snapshot instead of reselecting groups while a query runs.
+pub(super) fn source_groups<'a>(db: &Connection, ctx: &Context, source: &'a str) -> Result<Option<(Vec<String>, &'a str)>, Error> {
+    if !source.trim_start().split_whitespace().next().is_some_and(|word| word.eq_ignore_ascii_case("SOURCE")) { return Ok(None); }
+    let syntax = regex::Regex::new(r#"(?is)^\s*SOURCE\s+logGroups\s*\(\s*namePrefix\s*:\s*\[([^\]]*)\]\s*\)\s*(?:\|\s*(.*))?$"#).expect("SOURCE grammar");
+    let parts = syntax.captures(source).ok_or_else(|| Error::unsupported("SOURCE supports only logGroups(namePrefix: [...]) with local groups"))?;
+    let mut prefixes = Vec::new();
+    for item in parts[1].split(',') {
+        let item = item.trim();
+        let prefix = item.strip_prefix('\'').and_then(|value| value.strip_suffix('\''))
+            .or_else(|| item.strip_prefix('"').and_then(|value| value.strip_suffix('"')))
+            .ok_or_else(|| invalid("SOURCE namePrefix requires quoted log group prefixes"))?;
+        if prefix.len()>512 || !prefix.bytes().all(|byte|byte.is_ascii_alphanumeric() || b".-_/#".contains(&byte)) {
+            return Err(invalid("Invalid SOURCE log group prefix"));
+        }
+        prefixes.push(prefix.to_owned());
+    }
+    if prefixes.is_empty() || prefixes.len() > 5 { return Err(invalid("SOURCE supports one to five name prefixes")); }
+    let mut stmt = db.prepare("SELECT name FROM logs_groups WHERE account=?1 AND region=?2 AND coalesce(json_extract(document,'$.logGroupClass'),'STANDARD')='STANDARD' AND EXISTS(SELECT 1 FROM json_each(?3) WHERE substr(name,1,length(value))=value) ORDER BY name LIMIT 10001")?;
+    let names = stmt.query_map(params![ctx.account,ctx.region,json!(prefixes).to_string()],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+    if names.len()>10000 { return Err(invalid("SOURCE matched more than 10000 log groups")); }
+    Ok(Some((names,parts.get(2).map_or("fields @timestamp, @message", |part|part.as_str()))))
+}
 fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     if language(input)?.is_some_and(|v| v != "CWLI") {
         return Err(Error::unsupported("SQL/PPL Logs Insights execution"));
@@ -105,13 +129,16 @@ fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> 
         .into_iter()
         .filter(|field| input.get(*field).is_some())
         .collect();
-    if selectors.len() != 1 {
+    let dynamic = source_groups(db,ctx,source)?;
+    if (dynamic.is_some() && !selectors.is_empty()) || (dynamic.is_none() && selectors.len() != 1) {
         return Err(invalid(
             "Specify exactly one logGroupName, logGroupNames or logGroupIdentifiers",
         ));
     }
-    let selector = selectors[0];
-    let names: Vec<_> = if selector == "logGroupName" {
+    let selector = selectors.first().copied().unwrap_or("SOURCE");
+    let names: Vec<_> = if let Some((names,_)) = &dynamic {
+        names.iter().map(String::as_str).collect()
+    } else if selector == "logGroupName" {
         vec![required(input, selector)?]
     } else {
         input[selector]
@@ -124,7 +151,7 @@ fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> 
             })
             .collect::<Result<_, _>>()?
     };
-    if names.is_empty() || names.len() > 50 {
+    if dynamic.is_none() && (names.is_empty() || names.len() > 50) {
         return Err(invalid("Specify between 1 and 50 log groups"));
     }
     let mut ids = Vec::new();
@@ -154,7 +181,7 @@ fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> 
     let maximum: i64 = db.query_row("SELECT COALESCE(MAX(id),0) FROM logs_events", [], |r| {
         r.get(0)
     })?;
-    let request = json!({"queryString":source,"logGroupNames":groups,"groups":ids,"start":start,"end":end,"limit":limit,"maximum":maximum});
+    let request = json!({"executionQuery":dynamic.as_ref().map_or(source,|(_,query)|*query),"queryString":source,"logGroupNames":groups,"groups":ids,"start":start,"end":end,"limit":limit,"maximum":maximum});
     let id = uuid::Uuid::new_v4().to_string();
     db.execute("INSERT INTO logs_queries(id,account,region,created,expires,status,request,statistics) VALUES(?1,?2,?3,?4,?5,'Scheduled',?6,?7)",
         params![id,ctx.account,ctx.region,now(),now()+RETENTION,request.to_string(),statistics(0,0,0).to_string()])?;
@@ -213,6 +240,31 @@ fn results(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error
         response["results"] = json!(values);
     } else if start != 0 {
         return Err(invalid("Query results are not available"));
+    }
+    Ok(response)
+}
+fn query_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let id = query_id(input)?;
+    let maximum = input.get("maxResults").map(|value| value.as_u64()
+        .filter(|value| (50..=500).contains(value))
+        .ok_or_else(|| invalid("maxResults must be between 50 and 500")))
+        .transpose()?.unwrap_or(500) as usize;
+    let request: String = db.query_row(
+        "SELECT request FROM logs_queries WHERE id=?1 AND account=?2 AND region=?3",
+        params![id,ctx.account,ctx.region], |row| row.get(0),
+    ).optional()?.ok_or_else(missing)?;
+    let request: Value = serde_json::from_str(&request)?;
+    let groups = request["logGroupNames"].as_array()
+        .ok_or_else(|| Error::internal("Invalid saved query groups"))?;
+    let scope = page_scope(ctx,"ListLogGroupsForQuery",input);
+    let cursor = token(input,&scope)?;
+    let start = cursor.as_ref().map(|cursor| cursor["position"].as_u64()
+        .filter(|position| *position <= groups.len() as u64)
+        .ok_or_else(invalid_next_token)).transpose()?.unwrap_or(0) as usize;
+    let end = (start+maximum).min(groups.len());
+    let mut response = json!({"logGroupIdentifiers":groups[start..end]});
+    if end < groups.len() {
+        response["nextToken"] = json!(encode(&scope,json!({"position":end})));
     }
     Ok(response)
 }
@@ -412,7 +464,7 @@ async fn tick(
     };
     let request: Value = serde_json::from_str(&request)?;
     let query = Query::parse(
-        request["queryString"]
+        request.get("executionQuery").unwrap_or(&request["queryString"])
             .as_str()
             .ok_or_else(|| Error::internal("Invalid saved query string"))?,
         request["limit"].as_u64().unwrap_or(10000) as usize,

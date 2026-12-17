@@ -440,7 +440,7 @@ fn dispatch_prepared(
         "PutSubscriptionFilter" | "DescribeSubscriptionFilters" | "DeleteSubscriptionFilter" => {
             subscriptions::handle(db, ctx, action, input)?
         }
-        "StartQuery" | "GetQueryResults" | "StopQuery" | "DescribeQueries" => {
+        "StartQuery" | "GetQueryResults" | "StopQuery" | "DescribeQueries" | "ListLogGroupsForQuery" => {
             insights::handle(db, ctx, action, input)?
         }
         "PutResourcePolicy" | "DescribeResourcePolicies" | "DeleteResourcePolicy" => {
