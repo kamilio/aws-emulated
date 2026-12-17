@@ -222,3 +222,96 @@ def test_native_destination_crash_during_large_slot_migration(streams):
     assert int((directory/'redis.pid').read_text())!=pid
     assert connection.mget(keys)==[payload]*len(keys)
     assert connection.xautoclaim(stream,'workers','replacement',min_idle_time=0)[1]==[(message,{b'payload':b'stream\x00\xff'})]
+
+
+@pytest.mark.parametrize('engine', ['redis', 'valkey'])
+@pytest.mark.parametrize('protocol', [2, 3])
+def test_native_stream_delivery_and_pubsub_during_resharding(emulator, engine, protocol):
+    import os
+    from test_elasticache import runtime
+    from test_sns import client
+
+    args = ['--redis-server', str(runtime())]
+    if engine == 'valkey':
+        executable = os.environ.get('AWS_MOCK_VALKEY_SERVER')
+        if not executable:
+            pytest.skip('Set AWS_MOCK_VALKEY_SERVER to a native Valkey executable')
+        args += ['--cache-runtime', executable]
+    _, endpoint, _ = emulator(*args)
+    api = client(endpoint, 'elasticache')
+    api.create_replication_group(
+        ReplicationGroupId='streams', ReplicationGroupDescription='Live stream and notification migration',
+        Engine=engine, CacheNodeType='cache.t3.micro', NumNodeGroups=2,
+        ReplicasPerNodeGroup=0, AutomaticFailoverEnabled=False, SnapshotRetentionLimit=0)
+    group = ready(api, 2)
+    address = group['ConfigurationEndpoint']
+    subscriber = group['NodeGroups'][0]['PrimaryEndpoint']
+    # This slot moves from 0002 to 0003 on scale-out, then to retained 0001.
+    tag = next(f'live-{i}' for i in range(1000)
+               if 12000 <= redis.crc.key_slot(f'live-{i}'.encode()) < 12500)
+    key = f'{{{tag}}}:queue'
+    channel = b'events:jobs\x00\xff'
+    stopped = threading.Event()
+    started = threading.Event()
+    script = """
+        local id = redis.call('XADD', KEYS[1], '*', 'payload', ARGV[1])
+        redis.call('PUBLISH', ARGV[2], ARGV[1])
+        return id
+    """
+    with redis.RedisCluster(host=address['Address'], port=address['Port'], protocol=protocol,
+                            socket_timeout=10) as connection, \
+            redis.Redis(host=subscriber['Address'], port=subscriber['Port'], protocol=protocol,
+                        socket_timeout=10) as listener, listener.pubsub() as subscription:
+        connection.xgroup_create(key, 'workers', id='0', mkstream=True)
+        deleted = connection.xadd(key, {'payload': 'deleted pending delivery'})
+        connection.xreadgroup('workers', 'lost-worker', {key: '>'})
+        connection.xdel(key, deleted)
+        subscription.psubscribe(b'events:*')
+        assert subscription.get_message(timeout=5)['type'] == 'psubscribe'
+
+        def deliver():
+            delivered = []
+            while not stopped.is_set():
+                payload = str(len(delivered)).encode() + b'\x00\xff'
+                message = connection.eval(script, 1, key, payload, channel)
+                notification = subscription.get_message(ignore_subscribe_messages=True, timeout=5)
+                assert notification is not None
+                assert notification['type'] == 'pmessage'
+                assert notification['channel'] == channel
+                assert notification['data'] == payload
+                result = connection.xreadgroup('workers', 'lost-worker', {key: '>'}, count=1)
+                entries = list(result.values())[0][0] if protocol == 3 else result[0][1]
+                assert entries == [(message, {b'payload': payload})]
+                delivered.append((message, {b'payload': payload}))
+                started.set()
+                time.sleep(.01)
+            return delivered
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(deliver)
+            try:
+                assert started.wait(10), 'Native stream worker did not start'
+                api.modify_replication_group_shard_configuration(
+                    ReplicationGroupId='streams', NodeGroupCount=3, ApplyImmediately=True)
+                ready(api, 3)
+                assert not worker.done(), 'Stream delivery failed during scale-out'
+                api.modify_replication_group_shard_configuration(
+                    ReplicationGroupId='streams', NodeGroupCount=1, ApplyImmediately=True,
+                    NodeGroupsToRetain=['0001'])
+                final = ready(api, 1)
+                assert final['ConfigurationEndpoint'] == address
+            finally:
+                stopped.set()
+            delivered = worker.result(timeout=15)
+        assert delivered
+        # The original pattern subscription survives both topology changes.
+        connection.publish(channel, b'after migration')
+        assert subscription.get_message(ignore_subscribe_messages=True, timeout=5)['data'] == b'after migration'
+        assert connection.xpending(key, 'workers')['pending'] == len(delivered) + 1
+        claimed = connection.xautoclaim(key, 'workers', 'replacement', min_idle_time=0,
+                                       count=len(delivered) + 1)
+        assert claimed == [b'0-0', delivered, [deleted]]
+        assert connection.xack(key, 'workers', *(message for message, _ in delivered)) == len(delivered)
+        assert connection.xpending(key, 'workers')['pending'] == 0
+        assert connection.xrange(key) == delivered
+    api.delete_replication_group(ReplicationGroupId='streams')
