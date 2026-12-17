@@ -1,6 +1,7 @@
 //! Durable scheduled Logs Insights query definitions and execution history.
 use super::*;
 mod delivery;
+pub(super) mod managed;
 pub(super) mod runtime;
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -68,10 +69,7 @@ fn load(db: &Connection, ctx: &Context, identifier: &str) -> Result<(String, Val
     Ok((row.0, serde_json::from_str(&row.1)?))
 }
 fn public(mut document: Value) -> Value {
-    document
-        .as_object_mut()
-        .expect("scheduled query")
-        .remove("tags");
+    document.as_object_mut().expect("scheduled query").retain(|key, _| key != "tags" && !key.starts_with("_logAlarm"));
     document
 }
 
@@ -82,12 +80,13 @@ pub(super) fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
-        "CreateScheduledQuery" | "UpdateScheduledQuery" => put(db, ctx, action, input),
+        "CreateScheduledQuery" | "UpdateScheduledQuery" => put(db, ctx, action, input, None),
         "GetScheduledQuery" => Ok(public(
             load(db, ctx, string(input, "identifier", 1, 300)?)?.1,
         )),
         "DeleteScheduledQuery" => {
-            let (id, _) = load(db, ctx, string(input, "identifier", 1, 300)?)?;
+            let (id, document) = load(db, ctx, string(input, "identifier", 1, 300)?)?;
+            managed::customer_edit(&document)?;
             db.execute("DELETE FROM logs_scheduled_queries WHERE id=?1", [id])?;
             Ok(json!({}))
         }
@@ -97,7 +96,7 @@ pub(super) fn handle(
         _ => Err(Error::unsupported(action)),
     }
 }
-fn put(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+fn put(db: &Connection, ctx: &Context, action: &str, input: &Value, managed: Option<(&str, &str)>) -> Result<Value, Error> {
     let create = action == "CreateScheduledQuery";
     let clock = now();
     let (id, mut document) = if create {
@@ -122,6 +121,17 @@ fn put(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Va
     } else {
         load(db, ctx, string(input, "identifier", 1, 300)?)?
     };
+    if let Some((alarm, aggregation)) = managed {
+        document["scheduleType"] = json!("AWS_MANAGED");
+        document["_logAlarmName"] = json!(alarm);
+        document["_logAlarmAggregation"] = json!(aggregation);
+        document["_logAlarmScheduleStart"] = json!(clock);
+        if input.get("logGroupIdentifiers").is_none() {
+            document.as_object_mut().expect("scheduled query").remove("logGroupIdentifiers");
+        }
+    } else {
+        managed::customer_edit(&document)?;
+    }
     for key in [
         "queryLanguage",
         "queryString",

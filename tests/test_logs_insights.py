@@ -150,7 +150,7 @@ def test_insights_invalid_syntax_is_failed_not_partial_success(emulator,name):
         "1+1=2 or level='INFO'","level.='INFO'","level='INFO' x","(level='INFO'","level='INFO",
         "level=INFO","level=1+1","n=1or n=2","level='INFO\\' or level='ERROR'","()"]
     queries=['','  ','fields @message |','fields @message || sort @timestamp',
-             'fields @message | stats sum(n)','fields @message | parse @message "*" as x',
+             'fields @message | stats percentile(n)','fields @message | parse @message "*" as x',
              'sort','sort @timestamp sideways','sort @timestamp desc ignored','dedup','limit abc','limit -1']
     for query in queries+['fields @message | filter '+v for v in predicates]:
         response=wait(api,start(api,name,query),'Failed')

@@ -6,6 +6,23 @@ use chrono_tz::Tz;
 
 pub(super) fn next(document: &Value, after_ms: i64) -> Result<Option<i64>, Error> {
     let expression = required(document, "scheduleExpression")?;
+    if document["scheduleType"] == "AWS_MANAGED" {
+        let crate::aws_schedule::Schedule::Rate(seconds) =
+            crate::aws_schedule::Schedule::parse(expression)?
+        else {
+            return Err(invalid(
+                "Managed log alarm queries require a rate expression",
+            ));
+        };
+        let interval = (seconds * 1000.0) as i64;
+        let anchor = document["_logAlarmScheduleStart"]
+            .as_i64()
+            .unwrap_or(after_ms);
+        let elapsed = after_ms.saturating_sub(anchor).max(0);
+        let next = anchor.saturating_add((elapsed / interval + 1).saturating_mul(interval));
+        return Ok((document["state"] != "DISABLED").then_some(next));
+    }
+
     if expression.len() > 256 || !expression.starts_with("cron(") {
         return Err(invalid(
             "scheduleExpression must be an AWS six-field cron expression",
@@ -103,7 +120,15 @@ pub(crate) fn tick(store: &Store) -> Result<(), Error> {
         let end = (due / 1000)
             .saturating_sub(config["endTimeOffset"].as_i64().unwrap_or(0))
             .max(0);
-        let mut input = json!({"queryString":config["queryString"],"queryLanguage":config["queryLanguage"],"startTime":start,"endTime":end});
+        let query_string = if let Some(aggregation) = config["_logAlarmAggregation"].as_str() {
+            super::managed::query(
+                config["queryString"].as_str().unwrap_or_default(),
+                aggregation,
+            )?
+        } else {
+            required(&config, "queryString")?.to_owned()
+        };
+        let mut input = json!({"queryString":query_string,"queryLanguage":config["queryLanguage"],"startTime":start,"endTime":end});
         if let Some(groups) = config.get("logGroupIdentifiers") {
             input["logGroupIdentifiers"] = groups.clone();
         }
@@ -252,6 +277,15 @@ mod tests {
         DateTime::parse_from_rfc3339(value)
             .unwrap()
             .timestamp_millis()
+    }
+    #[test]
+    fn managed_rate_keeps_anchor_and_skips_missed_slots() {
+        let mut doc = json!({"scheduleType":"AWS_MANAGED","state":"ENABLED","scheduleExpression":"rate(5 minutes)","_logAlarmScheduleStart":1000});
+        assert_eq!(next(&doc, 1000).unwrap(), Some(301000));
+        assert_eq!(next(&doc, 302000).unwrap(), Some(601000));
+        assert_eq!(next(&doc, 1205000).unwrap(), Some(1501000));
+        doc["state"] = json!("DISABLED");
+        assert_eq!(next(&doc, 1205000).unwrap(), None);
     }
     #[test]
     fn timezone_dst_boundaries_and_disabled_validation() {

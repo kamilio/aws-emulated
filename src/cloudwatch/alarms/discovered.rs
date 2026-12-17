@@ -40,7 +40,9 @@ pub async fn deliver(store: &Store, services: Option<&Discovery>) -> Result<usiz
             identity: None,
             access_key: String::new(),
         };
-        let alarm_type = composite::alarm_type(&serde_json::from_str::<Value>(&message)?);
+        let payload=serde_json::from_str::<Value>(&message)?;
+        let alarm_type = composite::alarm_type(&payload);
+        let action_kind=if payload.get("AlarmContributorId").is_some() {"AlarmContributorAction"}else{"Action"};
         let mut input = notification(&ctx, &name, &target, &message, &subject, event);
         input["ChainDepth"] = json!(0);
         let result = services
@@ -61,9 +63,9 @@ pub async fn deliver(store: &Store, services: Option<&Discovery>) -> Result<usiz
                 &tx,
                 &ctx,
                 &name,
-                "Action",
+                action_kind,
                 &format!("Successfully executed action {target}"),
-                json!({"version":"1.0","actionState":"Succeeded","notificationResource":target}),
+                contributor_history_data(&payload,json!({"version":"1.0","actionState":"Succeeded","notificationResource":target})),
                 alarm_type,
             )?;
             Ok(())
@@ -82,9 +84,9 @@ pub async fn deliver(store: &Store, services: Option<&Discovery>) -> Result<usiz
                         &tx,
                         &ctx,
                         &name,
-                        "Action",
+                        action_kind,
                         &format!("Failed to execute action {target}"),
-                        json!({"version":"1.0","actionState":"Failed","notificationResource":target,"error":message}),
+                        contributor_history_data(&payload,json!({"version":"1.0","actionState":"Failed","notificationResource":target,"error":message})),
                         alarm_type,
                     )?;
                 }

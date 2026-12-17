@@ -13,6 +13,7 @@ mod suppression;
 pub(super) mod mute;
 pub(super) mod composite;
 mod tracking;
+pub(super) mod log;
 pub use tracking::handle as service_tracking;
 pub use scaling_policy::handle as service_scaling_policy;
 #[cfg(feature = "discovery")]
@@ -25,6 +26,7 @@ const COMPARISONS: [&str; 4] = [
     "LessThanOrEqualToThreshold",
 ];
 
+fn public_alarm(mut alarm:Value)->Value {alarm.as_object_mut().expect("alarm").remove("Local");alarm}
 fn missing(code: &str) -> Error {
     let mut e = Error::new(code, "The specified alarm does not exist");
     e.status = axum::http::StatusCode::NOT_FOUND;
@@ -66,6 +68,11 @@ fn history(
         Err(error) => return Err(error),
     };
     history_typed(db,ctx,name,kind,summary,data,alarm_type)
+}
+fn contributor_history_data(notification:&Value,mut data:Value)->Value {
+    if let Some(id)=notification.get("AlarmContributorId") {data["contributorId"]=id.clone();}
+    if let Some(attributes)=notification.get("AlarmContributorAttributes") {data["contributorAttributes"]=attributes.clone();}
+    data
 }
 fn history_typed(db: &Connection, ctx: &Context, name: &str, kind: &str, summary: &str, data: Value, alarm_type: &str) -> Result<(), Error> {
     db.execute("INSERT INTO cloudwatch_alarm_history(account,region,name,timestamp,kind,summary,data,alarm_type) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![ctx.account,ctx.region,name,now(),kind,summary,data.to_string(),alarm_type])?;
@@ -294,11 +301,13 @@ pub(crate) fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    if matches!(action, "PutMetricAlarm" | "PutCompositeAlarm" | "SetAlarmState" | "DeleteAlarms" | "EnableAlarmActions" | "DisableAlarmActions") {
+    if matches!(action, "PutMetricAlarm" | "PutCompositeAlarm" | "PutLogAlarm" | "SetAlarmState" | "DeleteAlarms" | "EnableAlarmActions" | "DisableAlarmActions") {
         mute::reconcile(db, ctx)?;
     }
     match action {
         "PutMetricAlarm" => put_bound(db, ctx, input, false),
+        "PutLogAlarm" => log::put(db,ctx,input,false),
+        "DescribeAlarmContributors" => {let alarm=load(db,ctx,required(input,"AlarmName")?)?;if composite::alarm_type(&alarm)!="LogAlarm" {return Err(Error::unsupported("Contributors require a log alarm locally"));}log::evaluation::contributors(db,ctx,&alarm,input)},
         "PutCompositeAlarm" => composite::put(db, ctx, input, false),
         "DescribeAlarms" | "DescribeAlarmsForMetric" => describe(db, ctx, action, input),
         "DescribeAlarmHistory" => describe_history(db, ctx, input),
@@ -312,6 +321,7 @@ pub(crate) fn handle(
                     Err(e) => return Err(e),
                 };
                 if action == "DeleteAlarms" {
+                    if composite::alarm_type(&alarm)=="LogAlarm" {log::delete(db,ctx,&alarm)?;}
                     history(
                         db,
                         ctx,
@@ -334,7 +344,7 @@ pub(crate) fn handle(
                         &name,
                         "ConfigurationUpdate",
                         "Alarm actions updated",
-                        json!({"version":"1.0","type":"Update","updatedAlarm":alarm}),
+                        json!({"version":"1.0","type":"Update","updatedAlarm":public_alarm(alarm)}),
                     )?;
                 }
             }
@@ -368,7 +378,7 @@ pub(crate) fn handle(
                 })
                 .transpose()?;
             transition(db, ctx, &mut alarm, state, reason, reason_data)?;
-            if composite::alarm_type(&alarm) == "CompositeAlarm" { return Ok(json!({})); }
+            if composite::alarm_type(&alarm) != "MetricAlarm" { return Ok(json!({})); }
             let (_, sample) = metric(db, ctx, &alarm)?;
             let cadence = cadence(&alarm, super::math::alarm_period(&alarm, &ctx)?);
             db.execute("UPDATE cloudwatch_alarms SET evaluated_boundary=?4,evaluated_sample=?5 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name,(now() as i64/cadence)*cadence,sample])?;
@@ -513,7 +523,7 @@ fn describe(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
                 continue;
             }
         }
-        alarms.push(alarm);
+        alarms.push(public_alarm(alarm));
     }
     if action == "DescribeAlarmsForMetric" {
         return Ok(json!({"MetricAlarms":alarms}));
@@ -524,7 +534,7 @@ fn describe(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
     let more = alarms.len().saturating_sub(offset) > limit;
     let mut result = json!({"MetricAlarms":[],"CompositeAlarms":[],"LogAlarms":[]});
     for alarm in alarms.into_iter().skip(offset).take(limit) {
-        let field = if composite::alarm_type(&alarm) == "CompositeAlarm" { "CompositeAlarms" } else { "MetricAlarms" };
+        let field = match composite::alarm_type(&alarm) {"CompositeAlarm"=>"CompositeAlarms","LogAlarm"=>"LogAlarms",_=>"MetricAlarms"};
         result[field].as_array_mut().expect("alarms").push(alarm);
     }
     if more {
@@ -534,16 +544,14 @@ fn describe(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
 }
 fn alarm_types(input: &Value, relationships: bool) -> Result<Vec<&str>, Error> {
     let Some(types) = input.get("AlarmTypes") else {
-        return Ok(if relationships { vec!["MetricAlarm", "CompositeAlarm"] } else { vec!["MetricAlarm"] });
+        return Ok(if relationships { vec!["MetricAlarm", "CompositeAlarm", "LogAlarm"] } else { vec!["MetricAlarm"] });
     };
     let types = types.as_array().ok_or_else(|| invalid("Invalid AlarmTypes"))?;
     if types.is_empty() { return Ok(vec!["MetricAlarm"]); }
     types.iter().map(|v| v.as_str().filter(|v| matches!(*v,"MetricAlarm"|"CompositeAlarm"|"LogAlarm")).ok_or_else(|| invalid("Invalid AlarmTypes"))).collect()
 }
 fn describe_history(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    if input.get("AlarmContributorId").is_some() {
-        return Err(Error::unsupported("CloudWatch contributor alarms"));
-    }
+    let contributor=input.get("AlarmContributorId").map(|v|v.as_str().filter(|s|!s.is_empty()&&s.len()<=16).ok_or_else(||invalid("Invalid AlarmContributorId"))).transpose()?;
     let limit = page_limit(input)?;
     let start = input
         .get("StartDate")
@@ -593,8 +601,13 @@ fn describe_history(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
             |r| r.get(0),
         )?,
     ));
-    let mut statement=db.prepare(&format!("SELECT name,timestamp,kind,summary,data,alarm_type FROM cloudwatch_alarm_history WHERE account=?1 AND region=?2 AND timestamp>=?3 AND timestamp<=?4 AND (?5 IS NULL OR name=?5) AND (?6 IS NULL OR kind=?6) AND id<=?7 AND alarm_type IN (SELECT value FROM json_each(?10)) ORDER BY id {} LIMIT ?8 OFFSET ?9",if ascending{"ASC"}else{"DESC"}))?;
-    let mut rows=statement.query_map(params![ctx.account,ctx.region,start,end,name,kind,watermark,(limit+1) as i64,offset as i64,serde_json::to_string(&types)?],|r|Ok(json!({"AlarmName":r.get::<_,String>(0)?,"AlarmType":r.get::<_,String>(5)?,"Timestamp":r.get::<_,f64>(1)?,"HistoryItemType":r.get::<_,String>(2)?,"HistorySummary":r.get::<_,String>(3)?,"HistoryData":r.get::<_,String>(4)?})))?.collect::<Result<Vec<_>,_>>()?;
+    let mut statement=db.prepare(&format!("SELECT name,timestamp,kind,summary,data,alarm_type FROM cloudwatch_alarm_history WHERE account=?1 AND region=?2 AND timestamp>=?3 AND timestamp<=?4 AND (?5 IS NULL OR name=?5) AND (?6 IS NULL OR kind=?6) AND id<=?7 AND alarm_type IN (SELECT value FROM json_each(?10)) AND (?11 IS NULL OR (alarm_type='LogAlarm' AND json_extract(data,'$.contributorId')=?11)) ORDER BY id {} LIMIT ?8 OFFSET ?9",if ascending{"ASC"}else{"DESC"}))?;
+    let mut rows=statement.query_map(params![ctx.account,ctx.region,start,end,name,kind,watermark,(limit+1) as i64,offset as i64,serde_json::to_string(&types)?,contributor],|r|Ok(json!({"AlarmName":r.get::<_,String>(0)?,"AlarmType":r.get::<_,String>(5)?,"Timestamp":r.get::<_,f64>(1)?,"HistoryItemType":r.get::<_,String>(2)?,"HistorySummary":r.get::<_,String>(3)?,"HistoryData":r.get::<_,String>(4)?})))?.collect::<Result<Vec<_>,_>>()?;
+    for row in &mut rows {
+        let data:Value=serde_json::from_str(row["HistoryData"].as_str().expect("history data"))?;
+        if let Some(id)=data.get("contributorId") {row["AlarmContributorId"]=id.clone();}
+        if let Some(attributes)=data.get("contributorAttributes") {row["AlarmContributorAttributes"]=attributes.clone();}
+    }
     let more = rows.len() > limit;
     rows.truncate(limit);
     let mut result = json!({"AlarmHistoryItems":rows});
@@ -664,7 +677,8 @@ fn enqueue(
     let name = required(alarm, "AlarmName")?;
     let state = required(alarm, "StateValue")?;
     let reason = alarm["StateReason"].as_str().expect("state reason");
-    if alarm["ActionsEnabled"] != true || mute::muted(db, ctx, name)? {
+    if alarm["ActionsEnabled"] != true || mute::muted(db, ctx, name)?
+        || alarm["Local"]["LogAlarmGrouped"]==true && alarm.get("AlarmContributorId").is_none() {
         return Ok(());
     }
     let field = match state {
@@ -675,6 +689,9 @@ fn enqueue(
     let mut trigger = json!({});
     for key in [
         "Metrics",
+        "ScheduledQueryConfiguration",
+        "QueryResultsToEvaluate",
+        "QueryResultsToAlarm",
         "EvaluationWindow",
         "MetricName",
         "Namespace",
@@ -692,7 +709,7 @@ fn enqueue(
             trigger[key] = v.clone();
         }
     }
-    if alarm.get("Metrics").is_none() {
+    if composite::alarm_type(alarm)=="MetricAlarm" && alarm.get("Metrics").is_none() {
         trigger["StatisticType"] = json!("Statistic");
         trigger["Dimensions"] = json!(
             alarm["Dimensions"]
@@ -709,6 +726,7 @@ fn enqueue(
         message["AlarmRule"] = rule.clone();
         message["TriggeringChildren"] = composite::notification_children(db, ctx, alarm)?;
     }
+    for key in ["AlarmContributorId","AlarmContributorAttributes"] {if let Some(value)=alarm.get(key) {message[key]=value.clone();}}
     let message = message.to_string();
     let subject = format!("{state}: \"{name}\" in {}", ctx.region)
         .chars()
@@ -918,6 +936,10 @@ fn tick_at(store: &Store, at: i64) -> Result<(), Error> {
         };
         let mut alarm: Value = serde_json::from_str(&document)?;
         if composite::alarm_type(&alarm) == "CompositeAlarm" { continue; }
+        if composite::alarm_type(&alarm) == "LogAlarm" {
+            log::evaluation::evaluate(&tx,&ctx,&mut alarm)?;
+            continue;
+        }
         let period = super::math::alarm_period(&alarm, &ctx)?;
         let cadence = cadence(&alarm, period);
         let boundary = (at / cadence) * cadence;
@@ -1056,6 +1078,8 @@ fn deliver(db: &Connection) -> Result<(), Error> {
                 Err(Error::new("ServiceDisabled", "SNS is not enabled"))
             }
         };
+        let notification=serde_json::from_str::<Value>(&message).unwrap_or(Value::Null);
+        let action_kind=if notification.get("AlarmContributorId").is_some() {"AlarmContributorAction"}else{"Action"};
         match result {
             Ok(_) => {
                 db.execute_batch("RELEASE cloudwatch_action")?;
@@ -1064,9 +1088,9 @@ fn deliver(db: &Connection) -> Result<(), Error> {
                     db,
                     &ctx,
                     &name,
-                    "Action",
+                    action_kind,
                     &format!("Successfully executed action {target}"),
-                    json!({"version":"1.0","actionState":"Succeeded","notificationResource":target}),
+                    contributor_history_data(&notification,json!({"version":"1.0","actionState":"Succeeded","notificationResource":target})),
                     alarm_type,
                 )?;
             }
@@ -1078,9 +1102,9 @@ fn deliver(db: &Connection) -> Result<(), Error> {
                         db,
                         &ctx,
                         &name,
-                        "Action",
+                        action_kind,
                         &format!("Failed to execute action {target}"),
-                        json!({"version":"1.0","actionState":"Failed","notificationResource":target,"error":message}),
+                        contributor_history_data(&notification,json!({"version":"1.0","actionState":"Failed","notificationResource":target,"error":message})),
                         alarm_type,
                     )?;
                 }

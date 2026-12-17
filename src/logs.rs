@@ -927,3 +927,6 @@ pub fn publish_metrics(store: &Store) -> Result<(), Error> {
     tx.commit()?;
     Ok(())
 }
+
+#[cfg(feature = "cloudwatch")]
+pub(crate) use scheduled::managed::{upsert_log_alarm_query, delete_log_alarm_query};

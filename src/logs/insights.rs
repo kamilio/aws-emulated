@@ -100,6 +100,11 @@ pub(super) fn source_groups<'a>(db: &Connection, ctx: &Context, source: &'a str)
     if names.len()>10000 { return Err(invalid("SOURCE matched more than 10000 log groups")); }
     Ok(Some((names,parts.get(2).map_or("fields @timestamp, @message", |part|part.as_str()))))
 }
+pub(super) fn validate_managed_query(db: &Connection, ctx: &Context, source: &str) -> Result<(), Error> {
+    let selected = source_groups(db, ctx, source)?;
+    let query = selected.as_ref().map_or(source, |(_, body)| *body);
+    Query::parse(query, 10000).map(|_| ()).map_err(|message| Error::new("ValidationException", message))
+}
 pub(super) fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     if language(input)?.is_some_and(|v| v != "CWLI") {
         return Err(Error::unsupported("SQL/PPL Logs Insights execution"));

@@ -3,6 +3,9 @@ use super::*;
 pub(super) fn alarm_type(alarm: &Value) -> &'static str {
     if alarm.get("AlarmRule").is_some() {
         "CompositeAlarm"
+    } else if alarm.get("ScheduledQueryConfiguration").is_some()
+        || alarm["Trigger"].get("ScheduledQueryConfiguration").is_some() {
+        "LogAlarm"
     } else {
         "MetricAlarm"
     }

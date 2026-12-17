@@ -150,6 +150,12 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
                     | "EvaluationPeriods"
                     | "ActionsSuppressorWaitPeriod"
                     | "ActionsSuppressorExtensionPeriod"
+                    | "ActionLogLineCount"
+                    | "QueryResultsToEvaluate"
+                    | "QueryResultsToAlarm"
+                    | "StartTimeOffset"
+                    | "EndTimeOffset"
+                    | "WarmUpPeriodDurationInMinutes"
                     | "DatapointsToAlarm"
                     | "Threshold"
                     | "StartDate"
@@ -175,6 +181,8 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
                 | "IncludeLinkedAccounts"
                 | "IncludeLinkedAccountsMetrics"
                 | "ActionsEnabled"
+                | "OnlyStartEvaluatingAfterWarmUpPeriodEnds"
+                | "Enabled"
         ) {
             match value.as_str() {
                 "true" => json!(true),

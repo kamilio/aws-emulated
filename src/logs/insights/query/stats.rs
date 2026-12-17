@@ -14,6 +14,10 @@ enum Operation {
     Count,
     Distinct,
     Latest,
+    Average,
+    Sum,
+    Minimum,
+    Maximum,
 }
 struct Group {
     name: String,
@@ -24,7 +28,7 @@ impl Stats {
         static BY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+by\s+").unwrap());
         static AGGREGATE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
-            r"(?i)^(count|count_distinct|countDistinct|latest)\(\s*(\*|[@A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)?\s*\)(?:\s+as\s+([@A-Za-z_][A-Za-z0-9_]*))?$"
+            r"(?i)^(count|count_distinct|countDistinct|latest|avg|sum|min|max)\(\s*(\*|[@A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)?\s*\)(?:\s+as\s+([@A-Za-z_][A-Za-z0-9_]*))?$"
         ).unwrap()
         });
         static BIN: LazyLock<Regex> =
@@ -42,6 +46,10 @@ impl Stats {
             let operation = match matched[1].to_ascii_lowercase().as_str() {
                 "count" => Operation::Count,
                 "latest" => Operation::Latest,
+                "avg" => Operation::Average,
+                "sum" => Operation::Sum,
+                "min" => Operation::Minimum,
+                "max" => Operation::Maximum,
                 _ => Operation::Distinct,
             };
             let field = matched.get(2).map(|v| v.as_str()).filter(|v| *v != "*");
@@ -101,6 +109,13 @@ impl Stats {
                 Operation::Count => Accumulator::Count(0),
                 Operation::Distinct => Accumulator::Distinct(HashSet::new()),
                 Operation::Latest => Accumulator::Latest(None),
+                Operation::Average | Operation::Sum | Operation::Minimum | Operation::Maximum => {
+                    Accumulator::Numeric {
+                        value: None,
+                        count: 0,
+                        average: matches!(v.operation, Operation::Average),
+                    }
+                }
             })
             .collect()
     }
@@ -137,6 +152,24 @@ impl Stats {
                         distinct.insert(value);
                     }
                 }
+                Accumulator::Numeric {
+                    value: current,
+                    count,
+                    ..
+                } => {
+                    if let Some(number) = value.and_then(|value| BigDecimal::from_str(&value).ok())
+                    {
+                        *count += 1;
+                        *current = Some(match current.take() {
+                            None => number,
+                            Some(previous) => match aggregate.operation {
+                                Operation::Minimum => previous.min(number),
+                                Operation::Maximum => previous.max(number),
+                                _ => previous + number,
+                            },
+                        });
+                    }
+                }
                 Accumulator::Latest(latest) => {
                     if let Some(value) = value {
                         if latest
@@ -168,6 +201,21 @@ impl Stats {
                     .map(|value| match value {
                         Accumulator::Count(count) => count.to_string(),
                         Accumulator::Distinct(values) => values.len().to_string(),
+                        Accumulator::Numeric {
+                            value,
+                            count,
+                            average,
+                        } => value
+                            .map(|value| {
+                                (if average {
+                                    value / BigDecimal::from(count)
+                                } else {
+                                    value
+                                })
+                                .normalized()
+                                .to_string()
+                            })
+                            .unwrap_or_default(),
                         Accumulator::Latest(value) => {
                             value.map(|(_, value)| value).unwrap_or_default()
                         }
@@ -190,10 +238,9 @@ impl Stats {
                     .is_some_and(|v| !matches!(v.operation, Operation::Latest));
                 rows.sort_by(|a, b| {
                     let order = if numeric {
-                        a[index]
-                            .parse::<u64>()
-                            .unwrap()
-                            .cmp(&b[index].parse::<u64>().unwrap())
+                        BigDecimal::from_str(&a[index])
+                            .ok()
+                            .cmp(&BigDecimal::from_str(&b[index]).ok())
                     } else {
                         a[index].cmp(&b[index])
                     };
@@ -229,4 +276,9 @@ enum Accumulator {
     Count(u64),
     Distinct(HashSet<String>),
     Latest(Option<(i64, String)>),
+    Numeric {
+        value: Option<BigDecimal>,
+        count: u64,
+        average: bool,
+    },
 }

@@ -129,7 +129,7 @@ pub fn handle_discovered(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    if !matches!(action, "PutMetricAlarm" | "PutCompositeAlarm" | "PutMetricStream") {
+    if !matches!(action, "PutMetricAlarm" | "PutCompositeAlarm" | "PutLogAlarm" | "PutMetricStream") {
         return handle(store, ctx, action, input);
     }
     if !input.is_object() {
@@ -139,6 +139,7 @@ pub fn handle_discovered(
     let tx = db.transaction()?;
     if action != "PutMetricStream" { alarms::mute::reconcile(&tx, ctx)?; }
     let value = match action {
+        "PutLogAlarm" => alarms::log::put(&tx,ctx,input,services.is_some()),
         "PutMetricAlarm" => alarms::put_bound(&tx, ctx, input, services.is_some()),
         "PutCompositeAlarm" => alarms::composite::put(&tx, ctx, input, services.is_some()),
         _ => streams::put_bound(&tx, ctx, input, services.is_some()),
@@ -162,6 +163,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "GetMetricStatistics" => statistics(&tx, ctx, input),
         "GetMetricData" => data(&tx, ctx, input),
         "PutMetricAlarm"
+        | "PutLogAlarm"
+        | "DescribeAlarmContributors"
         | "PutCompositeAlarm"
         | "DescribeAlarms"
         | "DescribeAlarmsForMetric"
