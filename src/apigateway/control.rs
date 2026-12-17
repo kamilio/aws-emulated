@@ -127,6 +127,23 @@ pub(crate) fn dispatch(
         _ => Err(Error::unsupported(&format!("REST API {}", p[2]))),
     }
 }
+fn resource_path_part(part: &str) -> Result<(), Error> {
+    let variable = part.strip_prefix('{').and_then(|v| v.strip_suffix('}'));
+    let text = variable
+        .map(|v| v.strip_suffix('+').unwrap_or(v))
+        .unwrap_or(part);
+    if text.is_empty()
+        || part == "."
+        || part == ".."
+        || !text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-.:".contains(c))
+    {
+        return Err(invalid("Invalid resource path part"));
+    }
+    Ok(())
+}
+
 fn resource_control(
     db: &Connection,
     ctx: &Context,
@@ -149,24 +166,15 @@ fn resource_control(
             Method::GET => Ok((StatusCode::OK, node)),
             Method::POST => {
                 let part = required(input, "pathPart")?;
-                let variable = part.strip_prefix('{').and_then(|v| v.strip_suffix('}'));
-                if part.is_empty()
-                    || part.contains('/')
-                    || part.chars().any(char::is_whitespace)
-                    || part == "."
-                    || part == ".."
-                    || variable.is_some_and(|s| s.trim_end_matches('+').is_empty())
-                    || variable.is_none() && (part.contains('{') || part.contains('}'))
-                {
-                    return Err(invalid("Invalid resource path part"));
-                }
+                resource_path_part(part)?;
+                let variable = part.starts_with('{');
                 if node["pathPart"].as_str().is_some_and(|v| v.ends_with("+}")) {
                     return Err(invalid("A greedy resource cannot have children"));
                 }
                 for sibling in resources(db, aid, "resources")? {
                     if sibling["parentId"] == rid
                         && (sibling["pathPart"] == part
-                            || variable.is_some()
+                            || variable
                                 && sibling["pathPart"]
                                     .as_str()
                                     .is_some_and(|v| v.starts_with('{')))
@@ -183,6 +191,71 @@ fn resource_control(
                 let value = json!({"id":nid,"parentId":rid,"pathPart":part,"path":path,"resourceMethods":{}});
                 save(db, aid, "resources", &nid, &value)?;
                 Ok((StatusCode::CREATED, value))
+            }
+            Method::PATCH => {
+                let operations = input.get("patchOperations").map_or(Ok(&[][..]), |value| {
+                    value
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .ok_or_else(|| invalid("patchOperations must be an array"))
+                })?;
+                for operation in operations {
+                    if node["path"] == "/" {
+                        return Err(invalid("Cannot update the root resource"));
+                    }
+                    let field = match required(operation, "path")? {
+                        "/parentId" => "parentId",
+                        "/pathPart" => "pathPart",
+                        _ => return Err(invalid("Invalid resource patch path")),
+                    };
+                    if required(operation, "op")? != "replace" {
+                        return Err(invalid("Only replace is supported for resources"));
+                    }
+                    let old_path = required(&node, "path")?.to_owned();
+                    node[field] = json!(required(operation, "value")?);
+                    let part = required(&node, "pathPart")?;
+                    resource_path_part(part)?;
+                    let parent = resource(db, aid, "resources", required(&node, "parentId")?)?;
+                    let parent_path = required(&parent, "path")?;
+                    if parent_path == old_path || parent_path.starts_with(&format!("{old_path}/")) {
+                        return Err(invalid("A resource cannot be its own ancestor"));
+                    }
+                    if parent["pathPart"]
+                        .as_str()
+                        .is_some_and(|v| v.ends_with("+}"))
+                    {
+                        return Err(invalid("A greedy resource cannot have children"));
+                    }
+                    let nodes = resources(db, aid, "resources")?;
+                    for sibling in &nodes {
+                        if sibling["id"] != rid
+                            && sibling["parentId"] == node["parentId"]
+                            && (sibling["pathPart"] == part
+                                || part.starts_with('{')
+                                    && sibling["pathPart"]
+                                        .as_str()
+                                        .is_some_and(|v| v.starts_with('{')))
+                        {
+                            return Err(conflict("A matching resource already exists"));
+                        }
+                        if part.ends_with("+}") && sibling["parentId"] == rid {
+                            return Err(invalid("A greedy resource cannot have children"));
+                        }
+                    }
+                    let path = format!("{}/{}", parent_path.trim_end_matches('/'), part);
+                    node["path"] = json!(path);
+                    save(db, aid, "resources", rid, &node)?;
+                    for mut child in nodes {
+                        if let Some(suffix) = child["path"]
+                            .as_str()
+                            .and_then(|p| p.strip_prefix(&format!("{old_path}/")))
+                        {
+                            child["path"] = json!(format!("{path}/{suffix}"));
+                            save(db, aid, "resources", required(&child, "id")?, &child)?;
+                        }
+                    }
+                }
+                Ok((StatusCode::OK, node))
             }
             Method::DELETE => {
                 let path = required(&node, "path")?;
