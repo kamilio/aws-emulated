@@ -133,6 +133,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
+        // Published default provisioned quotas; these are totals, not unused capacity.
+        // https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html
+        "DescribeLimits" => json!({"AccountMaxReadCapacityUnits":80000,"AccountMaxWriteCapacityUnits":80000,"TableMaxReadCapacityUnits":40000,"TableMaxWriteCapacityUnits":40000}),
         "CreateTable" => create(&tx, ctx, input)?,
         "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => policy::handle(&tx, ctx, action, input)?,
         "RestoreTableToPointInTime" => pitr::restore(&tx, ctx, input)?,

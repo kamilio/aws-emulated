@@ -300,3 +300,44 @@ def test_condition_failure_without_existing_item_has_no_item_member(emulator):
     assert error.value.response["Error"]["Code"] == "ConditionalCheckFailedException"
     assert "Item" not in error.value.response
     assert ddb.scan(TableName="records")["Count"] == 0
+
+
+def test_describe_limits_reports_default_totals_with_provisioned_tables_and_indexes(emulator):
+    process, endpoint, _ = emulator()
+    ddb = client(endpoint)
+    expected = {'AccountMaxReadCapacityUnits': 80000, 'AccountMaxWriteCapacityUnits': 80000,
+                'TableMaxReadCapacityUnits': 40000, 'TableMaxWriteCapacityUnits': 40000}
+
+    def limits(api):
+        response = api.describe_limits()
+        assert response.pop('ResponseMetadata')['HTTPStatusCode'] == 200
+        return response
+
+    assert limits(ddb) == expected
+    ddb.create_table(TableName='capacity', BillingMode='PROVISIONED',
+        AttributeDefinitions=[{'AttributeName': 'pk', 'AttributeType': 'S'}, {'AttributeName': 'group', 'AttributeType': 'S'}],
+        KeySchema=[{'AttributeName': 'pk', 'KeyType': 'HASH'}],
+        ProvisionedThroughput={'ReadCapacityUnits': 5, 'WriteCapacityUnits': 8},
+        GlobalSecondaryIndexes=[{'IndexName': 'by-group', 'KeySchema': [{'AttributeName': 'group', 'KeyType': 'HASH'}],
+            'Projection': {'ProjectionType': 'ALL'}, 'ProvisionedThroughput': {'ReadCapacityUnits': 3, 'WriteCapacityUnits': 4}}])
+    ddb.put_item(TableName='capacity', Item={'pk': {'S': 'one'}, 'group': {'S': 'shared'}})
+    assert ddb.query(TableName='capacity', IndexName='by-group',
+        KeyConditionExpression='#g = :g', ExpressionAttributeNames={'#g': 'group'},
+        ExpressionAttributeValues={':g': {'S': 'shared'}})['Count'] == 1
+    ddb.update_table(TableName='capacity', ProvisionedThroughput={'ReadCapacityUnits': 10, 'WriteCapacityUnits': 12},
+        GlobalSecondaryIndexUpdates=[{'Update': {'IndexName': 'by-group', 'ProvisionedThroughput': {'ReadCapacityUnits': 6, 'WriteCapacityUnits': 7}}}])
+    description = ddb.describe_table(TableName='capacity')['Table']
+    assert description['ProvisionedThroughput']['ReadCapacityUnits'] == 10
+    assert description['GlobalSecondaryIndexes'][0]['ProvisionedThroughput']['WriteCapacityUnits'] == 7
+    assert limits(ddb) == expected  # Allocations do not reduce the reported maximum.
+    for other in [client(endpoint, account='111122223333'), client(endpoint, region='eu-west-1')]:
+        assert limits(other) == expected
+        assert other.list_tables()['TableNames'] == []
+    process.terminate(); process.wait(timeout=10)
+    emulator()
+    assert limits(ddb) == expected
+    assert ddb.get_item(TableName='capacity', Key={'pk': {'S': 'one'}})['Item']['group'] == {'S': 'shared'}
+    ddb.update_table(TableName='capacity', BillingMode='PAY_PER_REQUEST')
+    assert limits(ddb) == expected
+    ddb.delete_table(TableName='capacity')
+    assert limits(ddb) == expected
