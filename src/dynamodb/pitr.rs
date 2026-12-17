@@ -1,7 +1,7 @@
 //! Transactional point-in-time history and restores into independent local tables.
 use super::*;
 
-fn time() -> f64 {
+pub(super) fn time() -> f64 {
     (now() * 1_000_000.0).floor() / 1_000_000.0
 }
 
@@ -98,17 +98,7 @@ pub(super) fn finish(db: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn restore(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    let source = match (input.get("SourceTableName"), input.get("SourceTableArn")) {
-        (Some(_), None) => required(input, "SourceTableName")?,
-        (None, Some(_)) => required(input, "SourceTableArn")?,
-        _ => {
-            return Err(invalid(
-                "Specify exactly one of SourceTableName and SourceTableArn",
-            ));
-        }
-    };
-    let table = load(db, ctx, source)?;
+pub(super) fn window(db: &Connection, table: &Table) -> Result<(f64, f64), Error> {
     let config: Option<(f64, i64)> = db
         .query_row(
             "SELECT earliest,days FROM dynamodb_pitr WHERE table_id=?1",
@@ -124,6 +114,23 @@ pub(super) fn restore(db: &Connection, ctx: &Context, input: &Value) -> Result<V
     })?;
     let latest = time();
     let earliest = earliest.max(latest - days as f64 * 86400.0);
+    Ok((earliest, latest))
+}
+
+pub(super) const ITEMS_AT: &str = "SELECT key,item,size FROM dynamodb_pitr_items WHERE seq IN (SELECT max(seq) FROM dynamodb_pitr_items WHERE table_id=?1 AND created<=?2 GROUP BY key) AND item IS NOT NULL";
+
+pub(super) fn restore(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let source = match (input.get("SourceTableName"), input.get("SourceTableArn")) {
+        (Some(_), None) => required(input, "SourceTableName")?,
+        (None, Some(_)) => required(input, "SourceTableArn")?,
+        _ => {
+            return Err(invalid(
+                "Specify exactly one of SourceTableName and SourceTableArn",
+            ));
+        }
+    };
+    let table = load(db, ctx, source)?;
+    let (earliest, latest) = window(db, &table)?;
     let use_latest = input
         .get("UseLatestRestorableTime")
         .map(|value| {
@@ -157,7 +164,7 @@ pub(super) fn restore(db: &Connection, ctx: &Context, input: &Value) -> Result<V
     let description: String = db.query_row("SELECT description FROM dynamodb_pitr_descriptions WHERE table_id=?1 AND created<=?2 ORDER BY seq DESC LIMIT 1", params![table.id,at], |r|r.get(0))?;
     let description: Value = serde_json::from_str(&description)?;
     let mut restored = restored_table(db, ctx, input, &description)?;
-    db.execute("INSERT INTO dynamodb_items(table_id,key,item,size) SELECT ?3,key,item,size FROM dynamodb_pitr_items WHERE seq IN (SELECT max(seq) FROM dynamodb_pitr_items WHERE table_id=?1 AND created<=?2 GROUP BY key) AND item IS NOT NULL", params![table.id,at,restored.id])?;
+    db.execute(&format!("INSERT INTO dynamodb_items(table_id,key,item,size) SELECT ?3,key,item,size FROM ({ITEMS_AT})"), params![table.id,at,restored.id])?;
     restored.description["RestoreSummary"] = json!({"SourceTableArn":table.description["TableArn"],"RestoreDateTime":at,"RestoreInProgress":false});
     save(db, &restored)?;
     Ok(json!({"TableDescription":describe(db,&restored)?}))

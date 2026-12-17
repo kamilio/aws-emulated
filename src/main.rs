@@ -1165,6 +1165,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(error) = aws_mock::dynamodb::expire(&app.store) {
                     tracing::error!(%error,"DynamoDB TTL expiration failed");
                 }
+                let export_app = app.clone();
+                match tokio::task::spawn_blocking(move || aws_mock::dynamodb::export_pending(&export_app.store)).await {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) => tracing::error!(%error,"DynamoDB export progress failed; will retry"),
+                    Err(error) => tracing::error!(%error,"DynamoDB export worker failed"),
+                }
             }
         })
     };

@@ -1153,6 +1153,22 @@ impl Store {
                 size INTEGER NOT NULL,
                 PRIMARY KEY(table_id,key)
             );
+            CREATE TABLE IF NOT EXISTS dynamodb_exports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
+                arn TEXT NOT NULL UNIQUE, table_arn TEXT NOT NULL, created REAL NOT NULL,
+                token TEXT NOT NULL, request TEXT NOT NULL, description TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'IN_PROGRESS', cursor INTEGER NOT NULL DEFAULT 0,
+                part INTEGER NOT NULL DEFAULT 0, manifest TEXT NOT NULL DEFAULT '',
+                last_attempt REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_exports_token ON dynamodb_exports(account,region,token,created);
+            CREATE INDEX IF NOT EXISTS dynamodb_exports_listing ON dynamodb_exports(account,region,id);
+            CREATE TABLE IF NOT EXISTS dynamodb_export_items (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                export_id INTEGER NOT NULL REFERENCES dynamodb_exports(id) ON DELETE CASCADE,
+                item TEXT NOT NULL, size INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_export_items_cursor ON dynamodb_export_items(export_id,seq);
             CREATE TABLE IF NOT EXISTS dynamodb_backups (
                 id INTEGER PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL,
                 arn TEXT NOT NULL UNIQUE, table_name TEXT NOT NULL, created REAL NOT NULL,
