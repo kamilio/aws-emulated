@@ -17,6 +17,7 @@ mod images;
 mod lifecycle;
 mod templates;
 mod settings;
+mod replication;
 pub use lifecycle::expire;
 pub mod registry;
 
@@ -347,6 +348,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "DescribeRegistry" | "PutReplicationConfiguration" | "DescribeImageReplicationStatus" => {
+            replication::api(&tx, ctx, action, input)?
+        }
         "CreateRepositoryCreationTemplate"
         | "UpdateRepositoryCreationTemplate"
         | "DeleteRepositoryCreationTemplate"

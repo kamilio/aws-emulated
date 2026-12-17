@@ -56,7 +56,7 @@ pub(super) fn resolve(db: &Connection, repository: i64, reference: &str) -> Resu
     };
     found.ok_or_else(|| Error::new("ImageNotFoundException", "Image does not exist"))
 }
-fn image_id(db: &Connection, repository: i64, value: &Value) -> Result<String, Error> {
+pub(super) fn image_id(db: &Connection, repository: i64, value: &Value) -> Result<String, Error> {
     let digest = value
         .get("imageDigest")
         .map(|_| required(value, "imageDigest"))
@@ -215,6 +215,10 @@ pub(super) fn put(
     Ok((digest, kind.into()))
 }
 pub(super) fn remove(db: &Connection, repository: i64, digest: &str) -> Result<(), Error> {
+    remove_local(db, repository, digest)?;
+    replication::deleted(db, repository, digest, None)
+}
+pub(super) fn remove_local(db: &Connection, repository: i64, digest: &str) -> Result<(), Error> {
     let referenced:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM ecr_images,json_each(json_extract(manifest,'$.manifests')) AS refs WHERE repository=?1 AND json_extract(refs.value,'$.digest')=?2)",params![repository,digest],|r|r.get(0))?;
     if referenced {
         return Err(Error::new(
@@ -374,6 +378,7 @@ pub(super) fn api(
                 .map(|_| required(input, "imageDigest"))
                 .transpose()?;
             let (digest, media) = put(db, id, &repository, manifest, media, tag, expected)?;
+            replication::push(db, ctx, name, id, &digest, tag)?;
             let mut image_id = json!({"imageDigest":digest});
             if let Some(tag) = tag {
                 image_id["imageTag"] = json!(tag);
@@ -417,6 +422,7 @@ pub(super) fn api(
                                 "DELETE FROM ecr_image_tags WHERE repository=?1 AND tag=?2",
                                 params![id, required(value, "imageTag")?],
                             )?;
+                            replication::deleted(db, id, &digest, value["imageTag"].as_str())?;
                         }
                         Ok(image_id)
                     }

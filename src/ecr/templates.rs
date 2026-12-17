@@ -181,6 +181,15 @@ pub(super) fn api(
 
 // The caller keeps creation and the first registry write in one transaction.
 pub(super) fn on_push(db: &Connection, ctx: &Context, name: &str) -> Result<(i64, Value), Error> {
+    for_event(db, ctx, name, "CREATE_ON_PUSH")
+}
+
+pub(super) fn for_event(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    event: &str,
+) -> Result<(i64, Value), Error> {
     match repository(db, ctx, name) {
         Ok(repository) => return Ok(repository),
         Err(error) if error.code == "RepositoryNotFoundException" => {}
@@ -202,15 +211,16 @@ pub(super) fn on_push(db: &Connection, ctx: &Context, name: &str) -> Result<(i64
             break;
         }
     }
-    let Some(mut template) = selected.or(root) else {
+    let Some(mut template) = selected.or(root).filter(|template| {
+        template["appliedFor"]
+            .as_array()
+            .is_some_and(|values| values.iter().any(|v| v == event))
+    }) else {
+        if event == "REPLICATION" {
+            return create_repository(db, ctx, name, &json!({}));
+        }
         return repository(db, ctx, name);
     };
-    if !template["appliedFor"]
-        .as_array()
-        .is_some_and(|values| values.iter().any(|v| v == "CREATE_ON_PUSH"))
-    {
-        return repository(db, ctx, name);
-    }
     for field in ["repositoryPolicy", "lifecyclePolicy", "customRoleArn"] {
         if template.get(field).is_some() {
             return Err(Error::unsupported(&format!(

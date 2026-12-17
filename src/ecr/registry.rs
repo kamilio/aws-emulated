@@ -468,6 +468,7 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
             (!valid_digest(reference)).then_some(reference),
             valid_digest(reference).then_some(reference),
         )?;
+        replication::push(&tx, &ctx, repo_name, repo, &digest, (!valid_digest(reference)).then_some(reference))?;
         tx.commit()?;
         return response(
             StatusCode::CREATED,
