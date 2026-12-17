@@ -190,6 +190,15 @@ impl Databases {
             .split_whitespace()
             .find(|v| v.starts_with("16.") || v.starts_with("17.") || v.starts_with("18."))
             .ok_or_else(|| invalid("The configured PostgreSQL runtime must be version 16, 17 or 18"))?;
+        // A working server binary does not guarantee that psql can load its
+        // matching libpq. Diagnose this before initialization/readiness retries.
+        let client = tokio::time::timeout(Duration::from_secs(2), self.command("psql").arg("--version").output())
+            .await
+            .map_err(|_| runtime_error("PostgreSQL psql --version timed out; check the client tools in --postgres-bin"))?
+            .map_err(|error| runtime_error(format!("PostgreSQL psql could not start: {error}; install matching PostgreSQL client tools in --postgres-bin")))?;
+        if !client.status.success() {
+            return Err(runtime_error(format!("PostgreSQL psql --version failed: {}; install client tools and libpq matching the configured PostgreSQL installation. For an unpacked installation, set LD_LIBRARY_PATH to its lib directory before starting the emulator. Check <postgres-bin>/psql --version.", String::from_utf8_lossy(&client.stderr).trim())));
+        }
         Ok(version.into())
     }
     /// Recover running instances before accepting API requests. Saved ports never change.
@@ -2292,6 +2301,49 @@ mod startup_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn broken_postgres_client_reports_matching_library_instructions_before_startup() {
+        let directory = Directory(
+            std::env::current_dir()
+                .unwrap()
+                .join(".work")
+                .join(format!("postgres-client-{}", uuid::Uuid::new_v4())),
+        );
+        let bin = directory.0.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for (program, script) in [
+            ("postgres", "#!/bin/sh\necho 'postgres (PostgreSQL) 17.7'\n"),
+            (
+                "psql",
+                "#!/bin/sh\necho 'psql: undefined symbol: PQchangePassword' >&2\nexit 127\n",
+            ),
+        ] {
+            let path = bin.join(program);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let databases = Databases::new(
+            bin,
+            &directory.0.join("state.sqlite"),
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1".into(),
+        )
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), databases.version())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.message.contains("PQchangePassword"), "{error}");
+        assert!(error.message.contains("LD_LIBRARY_PATH"), "{error}");
+        assert!(error.message.contains("libpq"), "{error}");
+        assert!(
+            fs::read_dir(directory.0.join("state.rds"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 
     #[tokio::test]

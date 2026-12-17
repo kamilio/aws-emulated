@@ -3,6 +3,8 @@ pub(crate) mod authorization;
 mod backups;
 mod exports;
 mod imports;
+mod bulk;
+pub use bulk::bulk_pending;
 mod insights;
 pub use imports::import_pending;
 pub use exports::export_pending;
@@ -159,6 +161,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => policy::handle(&tx, ctx, action, input)?,
         "RestoreTableToPointInTime" => pitr::restore(&tx, ctx, input)?,
         "UpdateContributorInsights" | "DescribeContributorInsights" | "ListContributorInsights" => insights::handle(&tx,ctx,action,input)?,
+        "StartBulkPutItems" | "DescribeBulkOperation" | "CancelBulkOperation" | "ListBulkOperations" => bulk::handle(&tx,ctx,action,input)?,
         "ImportTable" | "DescribeImport" | "ListImports" => imports::handle(&tx,ctx,action,input)?,
         "ExportTableToPointInTime" | "DescribeExport" | "ListExports" => exports::handle(&tx, ctx, action, input)?,
         "CreateBackup" | "DescribeBackup" | "ListBackups" | "DeleteBackup" | "RestoreTableFromBackup" => backups::handle(&tx, ctx, action, input)?,

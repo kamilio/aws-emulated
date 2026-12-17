@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(super) struct Query {
+    pub(super) indexes: Vec<(String, Vec<String>)>,
     fields: Vec<String>,
     stages: Vec<Stage>,
     sort: Option<(String, bool)>,
@@ -74,6 +75,7 @@ impl Comparison {
 impl Query {
     pub(super) fn parse(source: &str, limit: usize) -> Result<Self, String> {
         let mut query = Self {
+            indexes: Vec::new(),
             fields: Vec::new(),
             stages: Vec::new(),
             sort: None,
@@ -107,7 +109,14 @@ impl Query {
             if query.stats.is_some()
                 && matches!(
                     command.as_str(),
-                    "fields" | "display" | "filter" | "where" | "dedup" | "lookup" | "cidrlookup"
+                    "fields"
+                        | "display"
+                        | "filter"
+                        | "where"
+                        | "filterindex"
+                        | "dedup"
+                        | "lookup"
+                        | "cidrlookup"
                 )
             {
                 return Err(format!("Unsupported command after stats: {command}"));
@@ -121,6 +130,68 @@ impl Query {
                     }
                 }
                 "filter" | "where" => query.stages.push(Stage::Filter(disjunction(arguments)?)),
+                "filterindex" => {
+                    let end = arguments
+                        .find(|c: char| c.is_whitespace() || c == '=')
+                        .unwrap_or(arguments.len());
+                    let field = &arguments[..end];
+                    let mut tail = arguments[end..].trim();
+                    let comparisons = if keyword(&mut tail, "in") {
+                        let mut rest = tail
+                            .strip_prefix('[')
+                            .and_then(|v| v.strip_suffix(']'))
+                            .ok_or("filterIndex IN requires an array")?
+                            .trim();
+                        let mut comparisons = vec![];
+                        while !rest.is_empty() {
+                            let end = if rest.starts_with(['\'', '\"']) {
+                                let (_, tail) = delimited(rest)?;
+                                rest.len() - tail.len()
+                            } else {
+                                rest.find(',').unwrap_or(rest.len())
+                            };
+                            comparisons
+                                .extend(disjunction(&format!("{field} = {}", &rest[..end]))?);
+                            rest = rest[end..].trim_start();
+                            if rest.is_empty() {
+                                break;
+                            }
+                            rest = rest
+                                .strip_prefix(',')
+                                .ok_or("Invalid filterIndex IN separator")?
+                                .trim_start();
+                            if rest.is_empty() {
+                                return Err("Missing filterIndex IN value".into());
+                            }
+                        }
+                        comparisons
+                    } else {
+                        disjunction(arguments)?
+                    };
+                    let field = comparisons
+                        .first()
+                        .ok_or("Missing filterIndex predicate")?
+                        .field
+                        .clone();
+                    let mut values = vec![];
+                    for comparison in comparisons {
+                        if comparison.field != field {
+                            return Err("filterIndex requires one field".into());
+                        }
+                        match comparison.predicate {
+                            Predicate::Equal {
+                                negate: false,
+                                literal,
+                                number,
+                            } => values.push(super::super::indexes::key(
+                                &number.map_or(literal, |n| n.normalized().to_string()),
+                            )),
+                            _ => return Err("filterIndex supports only equality and IN".into()),
+                        }
+                    }
+                    query.indexes.push((field, values));
+                }
+
                 "lookup" | "cidrlookup" => {
                     if query.sort.is_some() || limited || !query.dedup.is_empty() {
                         return Err("Unsupported lookup after sort, limit or dedup".into());

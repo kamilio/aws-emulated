@@ -1,6 +1,7 @@
 //! RDS Data API backed by native PostgreSQL and MySQL connections and independently owned catalogs.
 mod authorization;
 mod connection;
+mod legacy;
 mod mysql;
 mod output;
 mod parameters;
@@ -312,6 +313,13 @@ impl DataApi {
         #[cfg(feature = "rds")] databases: Option<&crate::rds::Databases>,
     ) -> Result<Value, Error> {
         self.cleanup();
+        let legacy;
+        let input = if action == "ExecuteSql" {
+            legacy = legacy::request(input)?;
+            &legacy
+        } else {
+            input
+        };
         validate(action, input)?;
         let arn = required(input, "resourceArn")?;
         let secret = required(input, "secretArn")?;
@@ -479,7 +487,7 @@ impl DataApi {
                 "/BeginTransaction" => "BeginTransaction",
                 "/CommitTransaction" => "CommitTransaction",
                 "/RollbackTransaction" => "RollbackTransaction",
-                "/ExecuteSql" => return Err(invalid("ExecuteSql is not supported")),
+                "/ExecuteSql" => "ExecuteSql",
                 _ => return Err(invalid("Unknown RDS Data API operation")),
             };
             let input: Value =
@@ -520,6 +528,7 @@ fn validate(action: &str, input: &Value) -> Result<(), Error> {
     if !matches!(
         action,
         "ExecuteStatement"
+            | "ExecuteSql"
             | "BatchExecuteStatement"
             | "BeginTransaction"
             | "CommitTransaction"
@@ -534,13 +543,29 @@ fn validate(action: &str, input: &Value) -> Result<(), Error> {
             "database must be a string of at most 64 characters",
         ));
     }
-    if matches!(action, "ExecuteStatement" | "BatchExecuteStatement" | "BeginTransaction") && input.get("schema").is_some() {
-        return Err(Error::new("ValidationException", "The schema parameter isn't supported."));
+    if matches!(
+        action,
+        "ExecuteStatement" | "BatchExecuteStatement" | "BeginTransaction"
+    ) && input.get("schema").is_some()
+    {
+        return Err(Error::new(
+            "ValidationException",
+            "The schema parameter isn't supported.",
+        ));
     }
-    if matches!(action, "ExecuteStatement" | "BatchExecuteStatement") {
-        let sql = input["sql"].as_str().ok_or_else(|| invalid("sql is required"))?;
-        if sql.trim().is_empty() { return Err(Error::new("ValidationException", "SQL is empty")); }
-        if sql.chars().count() > 65536 { return Err(invalid("SQL exceeds 65536 characters")); }
+    if matches!(
+        action,
+        "ExecuteStatement" | "BatchExecuteStatement" | "ExecuteSql"
+    ) {
+        let sql = input["sql"]
+            .as_str()
+            .ok_or_else(|| invalid("sql is required"))?;
+        if sql.trim().is_empty() {
+            return Err(Error::new("ValidationException", "SQL is empty"));
+        }
+        if sql.chars().count() > 65536 {
+            return Err(invalid("SQL exceeds 65536 characters"));
+        }
     }
     if action == "ExecuteStatement" {
         output::Options::read(input)?;
@@ -624,12 +649,25 @@ async fn statement(connection: &mut Connection, action: &str, input: &Value) -> 
     };
     let client = &connection.client;
     let sql = required(input, "sql")?;
+    let bound = if action == "ExecuteStatement" {
+        Some(parameters::bind(sql, &input["parameters"])?)
+    } else {
+        None
+    };
+    if let Some((sql, _, _, true)) = &bound {
+        // SET fails in an aborted transaction; native savepoint rollback recovers it.
+        client.batch_execute(sql).await.map_err(database_error)?;
+        return Ok(json!({"numberOfRecordsUpdated":0,"generatedFields":[]}));
+    }
     client
         .batch_execute(if continued(action, input) {
             "SET statement_timeout=0; SET standard_conforming_strings=on;"
         } else { "SET statement_timeout='45s'; SET standard_conforming_strings=on;" })
         .await
         .map_err(database_error)?;
+    if action == "ExecuteSql" {
+        return legacy::postgres(client, input).await;
+    }
     if action == "BatchExecuteStatement" {
         let empty = Vec::new();
         let sets = if input["parameterSets"].is_null() {
@@ -642,7 +680,7 @@ async fn statement(connection: &mut Connection, action: &str, input: &Value) -> 
         // Validate and prepare every set before any write, including mismatched values.
         let mut prepared = Vec::with_capacity(sets.len());
         for set in sets {
-            let (sql, parameters, modifying) = parameters::bind(sql, set)?;
+            let (sql, parameters, modifying, _) = parameters::bind(sql, set)?;
             let kinds = parameters
                 .iter()
                 .map(|p| p.kind.clone())
@@ -697,8 +735,16 @@ async fn statement(connection: &mut Connection, action: &str, input: &Value) -> 
         }
         return Ok(json!({"updateResults":results}));
     }
+    let (sql, parameters, _, _) = bound.ok_or_else(|| invalid("Unsupported statement action"))?;
+    postgres_statement(client, &sql, &parameters, input).await
+}
+async fn postgres_statement(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    parameters: &[parameters::Parameter],
+    input: &Value,
+) -> Result<Value, Error> {
     let options = output::Options::read(input)?;
-    let (sql, parameters, _) = parameters::bind(sql, &input["parameters"])?;
     let kinds = parameters
         .iter()
         .map(|p| p.kind.clone())

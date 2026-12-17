@@ -13,6 +13,7 @@ mod discovered;
 mod encryption;
 mod events;
 mod transformers;
+mod indexes;
 mod exports;
 pub use exports::start_worker as start_export_worker;
 mod emf;
@@ -443,6 +444,7 @@ fn dispatch_prepared(
         }
         "DescribeLogStreams" => describe_streams(db, ctx, input)?,
         "PutLogEvents" => events::put(db, ctx, input)?,
+        "PutIndexPolicy" | "DeleteIndexPolicy" | "DescribeIndexPolicies" | "DescribeFieldIndexes" => indexes::handle(db,ctx,action,input)?,
         "PutTransformer" | "GetTransformer" | "DeleteTransformer" | "TestTransformer" => transformers::handle(db,ctx,action,input)?,
         "TestMetricFilter" => filter::test(input)?,
         "PutMetricFilter" | "DescribeMetricFilters" | "DeleteMetricFilter" => {

@@ -397,7 +397,7 @@ fn finish(db: &Connection, ctx: &Context, id: i64, doc: &mut Value) -> Result<()
     checkpoint(db, id, doc)
 }
 #[cfg(feature = "s3")]
-fn source(db: &Connection, ctx: &Context, doc: &Value, key: &str) -> Result<Vec<u8>, Error> {
+pub(super) fn source(db: &Connection, ctx: &Context, doc: &Value, key: &str) -> Result<Vec<u8>, Error> {
     // This is an explicit local per-object limit; reject instead of truncating.
     const MAX: usize = 64 * 1024 * 1024;
     let bytes = crate::s3::source_object(

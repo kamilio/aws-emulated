@@ -147,6 +147,9 @@ pub(super) fn commit_put(
         transformed,
         ..
     } = pending;
+    let index_fields = super::indexes::active(db, ctx, &group_id, &group)?;
+    let mut index_statistics = std::collections::BTreeMap::new();
+    let index_stream = required(input, "logStreamName")?;
     let mut subscription_events = Vec::with_capacity(accepted.len());
     let mut transformed_events = Vec::with_capacity(transformed.len());
     let mut transformed_stored = transformed_stored.into_iter();
@@ -168,12 +171,14 @@ pub(super) fn commit_put(
             stored.remote
         ])?;
         let event_id=db.last_insert_rowid();
+        super::indexes::ingest(db,ctx,&group_id,&index_fields,event_id,*time,now,transformed_message.unwrap_or(message),index_stream,group["logGroupName"].as_str().unwrap_or(""),&mut index_statistics)?;
         subscription_events.push(json!({"id":event_id.to_string(),"timestamp":time,"message":message}));
         if !transformed.is_empty() {transformed_events.push(json!({"id":event_id.to_string(),"timestamp":time,"message":transformed_message.unwrap_or(message)}));}
         if let (Some(message),Some(stored))=(transformed_message,transformed_stored){
             db.execute("INSERT INTO logs_transformed_events(event_id,message,kms_key,ciphertext,encryption_id,message_bytes,kms_remote) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![event_id,if stored.key.is_some(){""}else{message},stored.key,stored.ciphertext,stored.id,stored.bytes,stored.remote])?;
         }
     }
+    super::indexes::statistics(db,&group_id,now,index_statistics)?;
     super::subscriptions::ingest(
         db,
         ctx,

@@ -1195,6 +1195,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Err(error) = aws_mock::dynamodb::import_pending(&export_app.store) {
                         tracing::error!(%error,"DynamoDB import progress failed; will retry");
                     }
+                    #[cfg(feature = "s3")]
+                    if let Err(error) = aws_mock::dynamodb::bulk_pending(&export_app.store) {
+                        tracing::error!(%error,"DynamoDB bulk progress failed; will retry");
+                    }
                     aws_mock::dynamodb::export_pending(&export_app.store)
                 }).await {
                     Ok(Ok(())) => {},

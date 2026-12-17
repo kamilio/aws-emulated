@@ -34,6 +34,7 @@ pub(super) fn handle(
     }
 }
 fn expire(db: &Connection) -> Result<(), Error> {
+    db.execute("DELETE FROM logs_index_entries WHERE rowid IN (SELECT rowid FROM logs_index_entries WHERE expires<?1 LIMIT 1024)",[now()])?;
     db.execute("DELETE FROM logs_queries WHERE expires<?1", [now()])?;
     Ok(())
 }
@@ -576,7 +577,13 @@ async fn tick(
             // Walk a bounded primary-key range. Filtering before LIMIT lets SQLite repeatedly
             // sort every remaining matching event, holding the store lock during that work.
             // Unselected events advance the cursor without loading their message into Rust.
-            let mut statement = db.prepare("SELECT e.id,e.stream_id,e.timestamp,e.ingested,CASE WHEN s.group_id IN (SELECT value FROM json_each(?1)) AND e.timestamp>=?4 AND e.timestamp<=?5 AND (json_extract(g.document,'$.retentionInDays') IS NULL OR e.timestamp>=?6-json_extract(g.document,'$.retentionInDays')*86400000) THEN coalesce(t.message,e.message) END,g.name,s.name,g.account,coalesce(t.kms_key,e.kms_key),coalesce(t.ciphertext,e.ciphertext),coalesce(t.encryption_id,e.encryption_id),coalesce(t.message_bytes,e.message_bytes),coalesce(t.kms_remote,e.kms_remote),g.region FROM logs_events e LEFT JOIN logs_transformed_events t ON t.event_id=e.id CROSS JOIN logs_streams s ON s.id=e.stream_id CROSS JOIN logs_groups g ON g.id=s.group_id WHERE e.id>?2 AND e.id<=?3 ORDER BY e.id LIMIT 256")?;
+            let indexed = !query.indexes.is_empty();
+            let source = if indexed {
+                "WITH candidates AS (SELECT DISTINCT i.event_id FROM logs_index_entries i WHERE i.group_id IN (SELECT value FROM json_each(?1)) AND i.field=json_extract(?7,'$[0][0]') AND i.value IN (SELECT value FROM json_each(json_extract(?7,'$[0][1]'))) AND i.expires>?6 AND i.event_id>?2 AND i.event_id<=?3 AND NOT EXISTS (SELECT 1 FROM json_each(?7) clause WHERE NOT EXISTS (SELECT 1 FROM logs_index_entries other WHERE other.event_id=i.event_id AND other.field=json_extract(clause.value,'$[0]') AND other.value IN (SELECT value FROM json_each(json_extract(clause.value,'$[1]'))) AND other.expires>?6)) ORDER BY i.event_id LIMIT 256) "
+            } else { "" };
+            let selection = if indexed {"AND e.id IN (SELECT event_id FROM candidates)"} else {"AND ?7 IS NOT NULL"};
+            let sql = format!("{source}SELECT e.id,e.stream_id,e.timestamp,e.ingested,CASE WHEN s.group_id IN (SELECT value FROM json_each(?1)) AND e.timestamp>=?4 AND e.timestamp<=?5 AND (json_extract(g.document,'$.retentionInDays') IS NULL OR e.timestamp>=?6-json_extract(g.document,'$.retentionInDays')*86400000) THEN coalesce(t.message,e.message) END,g.name,s.name,g.account,coalesce(t.kms_key,e.kms_key),coalesce(t.ciphertext,e.ciphertext),coalesce(t.encryption_id,e.encryption_id),coalesce(t.message_bytes,e.message_bytes),coalesce(t.kms_remote,e.kms_remote),g.region FROM logs_events e LEFT JOIN logs_transformed_events t ON t.event_id=e.id CROSS JOIN logs_streams s ON s.id=e.stream_id CROSS JOIN logs_groups g ON g.id=s.group_id WHERE e.id>?2 AND e.id<=?3 {selection} ORDER BY e.id LIMIT 256");
+            let mut statement = db.prepare(&sql)?;
             let rows = statement.query_map(
                 params![
                     request["groups"].to_string(),
@@ -584,7 +591,8 @@ async fn tick(
                     request["maximum"].as_i64(),
                     request["start"].as_i64(),
                     request["end"].as_i64(),
-                    now()
+                    now(),
+                    serde_json::to_string(&query.indexes)?
                 ],
                 |r| {
                     Ok((

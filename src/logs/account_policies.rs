@@ -97,6 +97,7 @@ pub(super) fn handle_bound(
             "policyDocument must contain a JSON object."
         }));
     }
+    if kind == "FIELD_INDEX_POLICY" { super::indexes::fields(raw)?; }
     let scope = text(input, "scope")?.unwrap_or("ALL");
     if scope != "ALL" {
         return Err(invalid("scope must be ALL."));
@@ -116,7 +117,7 @@ pub(super) fn handle_bound(
     db.execute("INSERT INTO logs_account_policies(account,region,kind,name,document,subscription) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,kind,name) DO UPDATE SET document=excluded.document,subscription=excluded.subscription", params![ctx.account,ctx.region,kind,name,policy.to_string(),subscription.map(|v|v.to_string())])?;
     Ok(json!({"accountPolicy":policy}))
 }
-fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error> {
+pub(super) fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error> {
     let mut statement = db.prepare("SELECT document FROM logs_account_policies WHERE account=?1 AND region=?2 AND kind=?3 ORDER BY name")?;
     let mut values = Vec::new();
     for row in statement.query_map(params![ctx.account, ctx.region, kind], |r| {

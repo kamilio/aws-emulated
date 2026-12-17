@@ -1,7 +1,7 @@
 use super::*;
 use bytes::BytesMut;
 use std::collections::BTreeMap;
-use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
+use tokio_postgres::types::{to_sql_checked, Format, IsNull, ToSql, Type};
 
 #[derive(Debug)]
 pub(super) struct Parameter {
@@ -86,8 +86,11 @@ fn value(parameter: &Value) -> Result<Parameter, Error> {
     };
     Ok(Parameter { kind, value })
 }
-pub(super) fn bind(sql: &str, input: &Value) -> Result<(String, Vec<Parameter>, bool), Error> {
-    let (sql, parameters, modifying) = scan(sql, input, None)?;
+pub(super) fn bind(
+    sql: &str,
+    input: &Value,
+) -> Result<(String, Vec<Parameter>, bool, bool), Error> {
+    let (sql, parameters, modifying, _, rollback) = scan_inner(sql, input, None, false)?;
     Ok((
         sql,
         parameters
@@ -95,13 +98,27 @@ pub(super) fn bind(sql: &str, input: &Value) -> Result<(String, Vec<Parameter>, 
             .map(value)
             .collect::<Result<_, _>>()?,
         modifying,
+        rollback,
     ))
 }
 pub(super) fn scan<'a>(
     sql: &str,
     input: &'a Value,
     mysql_mode: Option<&str>,
-) -> Result<(String, Vec<&'a Value>, bool), Error> {
+) -> Result<(String, Vec<&'a Value>, bool, bool), Error> {
+    let (sql, values, modifying, _, control) = scan_inner(sql, input, mysql_mode, false)?;
+    Ok((sql, values, modifying, control))
+}
+
+pub(super) fn statements(sql: &str) -> Result<Vec<String>, Error> {
+    Ok(scan_inner(sql, &Value::Null, None, true)?.3)
+}
+fn scan_inner<'a>(
+    sql: &str,
+    input: &'a Value,
+    mysql_mode: Option<&str>,
+    script: bool,
+) -> Result<(String, Vec<&'a Value>, bool, Vec<String>, bool), Error> {
     let mysql = mysql_mode.is_some();
     let no_backslash =
         mysql_mode.is_some_and(|m| m.split(',').any(|m| m == "NO_BACKSLASH_ESCAPES"));
@@ -123,6 +140,11 @@ pub(super) fn scan<'a>(
     let mut parameters = Vec::new();
     let (mut i, mut copied, mut ended) = (0, 0, false);
     let mut first = true;
+    let mut statements = Vec::new();
+    let mut statement_start = 0;
+    let mut begin = false;
+    let mut words = Vec::new();
+    let mut transaction = false;
     let mut modifying = false;
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
@@ -159,6 +181,16 @@ pub(super) fn scan<'a>(
             continue;
         }
         if bytes[i] == b';' {
+            if script {
+                if !first {
+                    statements.push(sql[statement_start..i].to_owned());
+                }
+                statement_start = i + 1;
+                first = true;
+                begin = false;
+                i += 1;
+                continue;
+            }
             ended = true;
             i += 1;
             continue;
@@ -180,14 +212,10 @@ pub(super) fn scan<'a>(
                 keyword.as_str(),
                 "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE"
             );
-            if matches!(
+            transaction = matches!(
                 keyword.as_str(),
                 "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "PREPARE"
-            ) {
-                return Err(invalid(
-                    "Use the Data API transaction operations to begin or finish a transaction",
-                ));
-            }
+            );
         }
         if matches!(bytes[i], b'\'' | b'"') || (mysql && bytes[i] == b'`') {
             let quote = bytes[i];
@@ -235,11 +263,32 @@ pub(super) fn scan<'a>(
                 continue;
             }
         }
+        if bytes[i].is_ascii_alphabetic() {
+            let end = bytes[i..]
+                .iter()
+                .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                .map_or(bytes.len(), |n| i + n);
+            if script && begin && sql[i..end].eq_ignore_ascii_case("ATOMIC") {
+                return Err(invalid("ExecuteSql does not support SQL-standard BEGIN ATOMIC bodies; use dollar-quoted function bodies"));
+            }
+            if script && sql[i..end].eq_ignore_ascii_case("standard_conforming_strings") {
+                return Err(invalid(
+                    "ExecuteSql cannot change standard_conforming_strings",
+                ));
+            }
+            if words.len() < 3 {
+                words.push(sql[i..end].to_ascii_uppercase());
+            }
+            begin = sql[i..end].eq_ignore_ascii_case("BEGIN");
+            i = end;
+            continue;
+        }
         if bytes[i..].starts_with(b"::") {
             i += 2;
             continue;
         }
-        if bytes[i] == b':'
+        if !script
+            && bytes[i] == b':'
             && i + 1 < bytes.len()
             && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
         {
@@ -265,5 +314,24 @@ pub(super) fn scan<'a>(
         i += 1;
     }
     output.push_str(&sql[copied..]);
-    Ok((output, parameters, modifying))
+    if script && !first {
+        statements.push(sql[statement_start..].to_owned());
+    }
+    let rollback = words.first().is_some_and(|v| v == "ROLLBACK")
+        && (words.get(1).is_some_and(|v| v == "TO")
+            || (words
+                .get(1)
+                .is_some_and(|v| v == "WORK" || v == "TRANSACTION")
+                && words.get(2).is_some_and(|v| v == "TO")));
+    if !script && transaction && !rollback {
+        return Err(invalid(
+            "Use the Data API transaction operations to begin or finish a transaction",
+        ));
+    }
+    let control = rollback
+        || (mysql
+            && (words.first().is_some_and(|v| v == "SAVEPOINT")
+                || (words.first().is_some_and(|v| v == "RELEASE")
+                    && words.get(1).is_some_and(|v| v == "SAVEPOINT"))));
+    Ok((output, parameters, modifying, statements, control))
 }

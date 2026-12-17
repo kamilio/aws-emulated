@@ -106,9 +106,49 @@ impl Connection {
             database_error(error)
         };
         let client = self.client.as_mut().ok_or_else(missing)?;
-        client.query_drop(if continued(action, input) {
-            "SET SESSION max_execution_time=0"
-        } else { "SET SESSION max_execution_time=45000" }).await.map_err(&mut database_error)?;
+        client
+            .query_drop(if continued(action, input) {
+                "SET SESSION max_execution_time=0"
+            } else {
+                "SET SESSION max_execution_time=45000"
+            })
+            .await
+            .map_err(&mut database_error)?;
+        if action == "ExecuteSql" {
+            if let Some(schema) = input["schema"].as_str() {
+                client
+                    .query_drop(format!("USE `{}`", schema.replace('`', "``")))
+                    .await
+                    .map_err(&mut database_error)?;
+            }
+            let mut result = client
+                .query_iter(required(input, "sql")?)
+                .await
+                .map_err(&mut database_error)?;
+            let mut results = Vec::new();
+            let mut size = 0;
+            while let Some(columns) = result.columns() {
+                let updated = result.affected_rows();
+                let mut rows = output::Records::new(
+                    output::Options::default(),
+                    columns.iter().map(|c| c.name_str().into_owned()),
+                )?;
+                while let Some(row) = result.next().await.map_err(&mut database_error)? {
+                    rows.push(record(row, &columns, output::Options::default())?)?;
+                }
+                let response = if columns.is_empty() {
+                    json!({"numberOfRecordsUpdated":updated})
+                } else {
+                    let mut response = rows.finish();
+                    response["columnMetadata"] =
+                        json!(columns.iter().map(metadata).collect::<Vec<_>>());
+                    response
+                };
+                legacy::push(&mut results, &mut size, response)?;
+            }
+            result.drop_result().await.map_err(&mut database_error)?;
+            return Ok(json!({"sqlStatementResults":results}));
+        }
         let mode: Option<String> = client
             .query_first("SELECT @@SESSION.sql_mode")
             .await
@@ -125,7 +165,7 @@ impl Connection {
             };
             let mut prepared = Vec::with_capacity(sets.len());
             for set in sets {
-                let (sql, values, modifying) =
+                let (sql, values, modifying, _) =
                     parameters::scan(sql, set, Some(mode.as_deref().unwrap_or_default()))?;
                 let values = values
                     .into_iter()
@@ -159,7 +199,7 @@ impl Connection {
             return Ok(json!({"updateResults":results}));
         }
         let options = output::Options::read(input)?;
-        let (sql, values, _) = parameters::scan(
+        let (sql, values, _, control) = parameters::scan(
             sql,
             &input["parameters"],
             Some(mode.as_deref().unwrap_or_default()),
@@ -168,6 +208,10 @@ impl Connection {
             .into_iter()
             .map(parameter)
             .collect::<Result<Vec<_>, _>>()?;
+        if control && values.is_empty() {
+            client.query_drop(sql).await.map_err(&mut database_error)?;
+            return Ok(json!({"numberOfRecordsUpdated":0,"generatedFields":[]}));
+        }
         let mut result = client
             .exec_iter(sql, values)
             .await
@@ -299,6 +343,38 @@ fn record(
                     return Err(unsupported("Non-finite result"));
                 }
                 json!({"doubleValue":v})
+            }
+            SqlValue::Bytes(v)
+                if matches!(
+                    column.column_type(),
+                    MYSQL_TYPE_TINY
+                        | MYSQL_TYPE_SHORT
+                        | MYSQL_TYPE_LONG
+                        | MYSQL_TYPE_LONGLONG
+                        | MYSQL_TYPE_INT24
+                        | MYSQL_TYPE_YEAR
+                ) =>
+            {
+                let text = std::str::from_utf8(&v)
+                    .map_err(|_| unsupported("Invalid native numeric result"))?;
+                if column.column_type() == MYSQL_TYPE_TINY && column.column_length() == 1 {
+                    json!({"booleanValue":text!="0"})
+                } else {
+                    options.long(
+                        text.parse::<i64>()
+                            .map_err(|_| unsupported("Integer exceeds signed 64-bit range"))?,
+                    )
+                }
+            }
+            SqlValue::Bytes(v)
+                if matches!(column.column_type(), MYSQL_TYPE_FLOAT | MYSQL_TYPE_DOUBLE) =>
+            {
+                let value = std::str::from_utf8(&v)
+                    .ok()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| unsupported("Invalid native floating-point result"))?;
+                json!({"doubleValue":value})
             }
             SqlValue::Bytes(v)
                 if column.column_type() == MYSQL_TYPE_BIT && column.column_length() == 1 =>

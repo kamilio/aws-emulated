@@ -941,6 +941,23 @@ impl Store {
                 message TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS logs_event_order ON logs_events(stream_id,timestamp,ingested,id);
+            CREATE TABLE IF NOT EXISTS logs_index_policies (
+                group_id TEXT PRIMARY KEY REFERENCES logs_groups(id) ON DELETE CASCADE,
+                modified INTEGER NOT NULL, document TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS logs_field_indexes (
+                group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,
+                field TEXT NOT NULL, scanned INTEGER NOT NULL, first_event INTEGER, last_event INTEGER,
+                PRIMARY KEY(group_id,field)
+            );
+            CREATE TABLE IF NOT EXISTS logs_index_entries (
+                event_id INTEGER NOT NULL REFERENCES logs_events(id) ON DELETE CASCADE,
+                group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,
+                field TEXT NOT NULL, value TEXT NOT NULL, expires INTEGER NOT NULL,
+                PRIMARY KEY(event_id,field)
+            );
+            CREATE INDEX IF NOT EXISTS logs_index_lookup ON logs_index_entries(group_id,field,value,event_id);
+            CREATE INDEX IF NOT EXISTS logs_index_expiry ON logs_index_entries(expires);
             CREATE TABLE IF NOT EXISTS logs_transformers (
                 group_id TEXT PRIMARY KEY REFERENCES logs_groups(id) ON DELETE CASCADE,
                 created INTEGER NOT NULL, modified INTEGER NOT NULL, document TEXT NOT NULL
@@ -1255,6 +1272,21 @@ impl Store {
                 item TEXT NOT NULL,
                 size INTEGER NOT NULL,
                 PRIMARY KEY(table_id,key)
+            );
+            CREATE TABLE IF NOT EXISTS dynamodb_bulk_operations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
+                arn TEXT NOT NULL UNIQUE, table_arn TEXT NOT NULL, created REAL NOT NULL,
+                token TEXT NOT NULL, request TEXT NOT NULL, description TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'IN_PROGRESS', listed INTEGER NOT NULL DEFAULT 0,
+                next_attempt REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_bulk_token ON dynamodb_bulk_operations(account,region,token,created);
+            CREATE INDEX IF NOT EXISTS dynamodb_bulk_pending ON dynamodb_bulk_operations(next_attempt,id) WHERE status IN ('IN_PROGRESS','CANCELLING');
+            CREATE TABLE IF NOT EXISTS dynamodb_bulk_objects (
+                operation INTEGER NOT NULL REFERENCES dynamodb_bulk_operations(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL, key TEXT NOT NULL, etag TEXT NOT NULL, size INTEGER NOT NULL,
+                body BLOB, offset INTEGER NOT NULL DEFAULT 0, records INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'NOT_PROCESSED', PRIMARY KEY(operation,position)
             );
             CREATE TABLE IF NOT EXISTS dynamodb_imports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
