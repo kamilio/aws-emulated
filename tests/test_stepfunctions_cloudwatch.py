@@ -116,3 +116,74 @@ def test_cloudwatch_alarm_transitions_when_evaluation_is_overdue_after_restart(e
     points = metrics.get_metric_statistics(Namespace='AlarmTests', MetricName='Requests',
         StartTime=stamp - 60, EndTime=stamp + 60, Period=60, Statistics=['Sum'])['Datapoints']
     assert len(points) == 1 and points[0]['Sum'] == 10
+
+
+def test_express_bad_metric_batch_is_catchable_and_atomic(emulator):
+    _, endpoint, _ = emulator()
+    api, metrics = client(endpoint), cloudwatch_client(endpoint)
+    arn = machine(api, {
+        'Publish': task('putMetricData', {'Namespace': 'Cleanup', 'MetricData': [
+            {'MetricName': 'Completed', 'Value': 1},
+            {'MetricName': 'Completed', 'Value': 1, 'StorageResolution': 2},
+        ]}, Next='Unexpected', Catch=[{'ErrorEquals': ['CloudWatch.InvalidParameterValueException'],
+                                       'Next': 'Caught'}]),
+        'Unexpected': {'Type': 'Fail'},
+        'Caught': {'Type': 'Pass', 'End': True},
+    }, type='EXPRESS')['stateMachineArn']
+    result = api.start_sync_execution(stateMachineArn=arn)
+    assert result['status'] == 'SUCCEEDED', result
+    assert json.loads(result['output'])['Error'] == 'CloudWatch.InvalidParameterValueException'
+    assert metrics.list_metrics(Namespace='Cleanup')['Metrics'] == []
+
+
+def test_cloudwatch_sdk_resources_against_installed_model(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    operations = cloudwatch_client(endpoint).meta.service_model.operation_names
+    # Widget rendering runs outside the database lock. Dataset APIs are unimplemented.
+    excluded = {'GetMetricWidgetImage', 'GetDataset', 'AssociateDatasetKmsKey', 'DisassociateDatasetKmsKey'}
+    states = {}
+    for op in operations:
+        if op in excluded:
+            continue
+        if states:
+            states[next(reversed(states))]['Next'] = op
+        states[op] = task(op[0].lower() + op[1:], {})
+    states[next(reversed(states))]['End'] = True
+    definition = json.dumps({'StartAt': next(iter(states)), 'States': states})
+    result = api.validate_state_machine_definition(definition=definition)
+    assert result['result'] == 'OK', result
+
+
+def test_metric_publication_survives_missing_module_and_failed_checkpoint(emulator):
+    import pytest
+    from test_scheduler import wait
+    from test_stepfunctions import history, wait_for_history
+
+    standalone = os.environ.get('AWS_MOCK_STEPFUNCTIONS_ONLY_BINARY')
+    if not standalone:
+        pytest.skip('Set AWS_MOCK_STEPFUNCTIONS_ONLY_BINARY')
+    process, endpoint, database = emulator(executable=standalone)
+    api, metrics = client(endpoint), cloudwatch_client(endpoint)
+    arn = machine(api, {'Report': task('putMetricData', {
+        'Namespace': 'Cleanup', 'MetricData': [{'MetricName': 'Completed', 'Value': 1}],
+    }, End=True)})['stateMachineArn']
+    execution = start(api, arn)
+    wait_for_history(api, execution, 'TaskStateEntered')
+    process.kill()
+    process.wait(timeout=10)
+    with sqlite3.connect(database) as db:
+        db.execute("""CREATE TRIGGER reject_report BEFORE INSERT ON stepfunctions_history
+            WHEN json_extract(NEW.document,'$.type')='TaskSucceeded'
+            BEGIN SELECT RAISE(ABORT,'report checkpoint failed'); END""")
+    emulator()
+    wait(lambda: 'report checkpoint failed' in (database.parent / 'server.log').read_text())
+    assert metrics.list_metrics(Namespace='Cleanup')['Metrics'] == []
+    with sqlite3.connect(database) as db:
+        db.execute('DROP TRIGGER reject_report')
+    finished(api, execution)
+    now = int(time.time())
+    points = metrics.get_metric_statistics(Namespace='Cleanup', MetricName='Completed',
+        StartTime=now-120, EndTime=now+60, Period=60, Statistics=['SampleCount'])['Datapoints']
+    assert sum(point['SampleCount'] for point in points) == 1
+    assert sum(event['type'] == 'TaskSucceeded' for event in history(api, execution)) == 1

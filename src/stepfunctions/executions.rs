@@ -609,6 +609,15 @@ pub(super) fn task_failure(
     runtime["outcome"] = json!({"error":{"code":error.code,"message":error.message}});
     Ok(clock)
 }
+#[cfg(feature = "cloudwatch")]
+fn sdk_timestamp(value: &mut Value) {
+    if let Some(text) = value.as_str()
+        && let Ok(time) = chrono::DateTime::parse_from_rfc3339(text)
+    {
+        *value = json!(time.timestamp_millis() as f64 / 1000.0);
+    }
+}
+
 fn task(
     _db: &Connection,
     ctx: &Context,
@@ -631,6 +640,8 @@ fn task(
     }
     #[allow(unused_mut, unused_variables)]
     let mut input = input.clone();
+    #[cfg(any(feature = "cloudwatch", feature = "dynamodb"))]
+    let action = || format!("{}{}", _action[..1].to_ascii_uppercase(), &_action[1..]);
     let result = match service {
         #[cfg(feature = "sqs")]
         "sqs" => {
@@ -647,9 +658,22 @@ fn task(
             crate::sns::publish(_db, ctx, &input, 0)
         }
         #[cfg(feature = "dynamodb")]
-        "dynamodb" => {
-            let action = format!("{}{}", _action[..1].to_ascii_uppercase(), &_action[1..]);
-            crate::dynamodb::dispatch(_db, ctx, &action, &input)
+        "dynamodb" => crate::dynamodb::dispatch(_db, ctx, &action(), &input),
+        #[cfg(feature = "cloudwatch")]
+        "cloudwatch" => {
+            for key in ["StartTime", "EndTime", "StartDate", "EndDate"] {
+                if let Some(value) = input.get_mut(key) {
+                    sdk_timestamp(value);
+                }
+            }
+            if let Some(metrics) = input.get_mut("MetricData").and_then(Value::as_array_mut) {
+                for metric in metrics {
+                    if let Some(value) = metric.get_mut("Timestamp") {
+                        sdk_timestamp(value);
+                    }
+                }
+            }
+            crate::cloudwatch::dispatch(_db, ctx, &action(), &input)
         }
         _ => Err(Error::new(
             "ServiceDisabled",
@@ -669,9 +693,14 @@ fn task(
                         ("dynamodb", false) => "DynamoDB",
                         ("sqs", true) => "Sqs",
                         ("sns", true) => "Sns",
+                        ("cloudwatch", true) => "CloudWatch",
                         _ => "DynamoDb",
                     },
-                    error.code
+                    if service == "cloudwatch" && !error.code.ends_with("Exception") {
+                        format!("{}Exception", error.code)
+                    } else {
+                        error.code
+                    }
                 ),
                 error.message,
             )
@@ -956,6 +985,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
             let enabled = matches!(service, "states" | "sfn" | "activity")
                 || service == "sqs" && cfg!(feature = "sqs")
                 || service == "sns" && cfg!(feature = "sns")
+                || service == "cloudwatch" && cfg!(feature = "cloudwatch")
                 || service == "dynamodb" && cfg!(feature = "dynamodb")
                 || service == "lambda" && cfg!(feature = "lambda")
                 || service == "ecs" && cfg!(any(feature = "ecs", feature = "discovery"));

@@ -175,7 +175,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let result = match action {
+    let result = dispatch(&tx, ctx, action, input)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn dispatch(tx: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    match action {
         "PutInsightRule"
         | "DescribeInsightRules"
         | "EnableInsightRules"
@@ -183,35 +189,35 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         | "DeleteInsightRules"
         | "ListManagedInsightRules"
         | "PutManagedInsightRules"
-        | "GetInsightRuleReport" => contributors::handle(&tx, ctx, action, input),
+        | "GetInsightRuleReport" => contributors::handle(tx, ctx, action, input),
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["ResourceARN"]
                 .as_str()
                 .is_some_and(|v| v.contains(":insight-rule/")) =>
         {
-            contributors::handle(&tx, ctx, action, input)
+            contributors::handle(tx, ctx, action, input)
         }
         "PutAlarmMuteRule" | "GetAlarmMuteRule" | "ListAlarmMuteRules" | "DeleteAlarmMuteRule" => {
-            alarms::mute::handle(&tx, ctx, action, input)
+            alarms::mute::handle(tx, ctx, action, input)
         }
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["ResourceARN"]
                 .as_str()
                 .is_some_and(|v| v.contains(":alarm-mute-rule:")) =>
         {
-            alarms::mute::handle(&tx, ctx, action, input)
+            alarms::mute::handle(tx, ctx, action, input)
         }
-        "PutMetricDataQueryDefinition" | "GetMetricDataQueryDefinition" | "ListMetricDataQueryDefinitions" | "DeleteMetricDataQueryDefinition" => query_definitions::handle(&tx,ctx,action,input),
-        "TagResource" | "UntagResource" | "ListTagsForResource" if input["ResourceARN"].as_str().is_some_and(|v|v.contains(":metric-query-definition/")) => query_definitions::handle(&tx,ctx,action,input),
-        "CreateResourceMetricsConfiguration" | "GetResourceMetricsConfiguration" | "UpdateResourceMetricsConfiguration" | "DeleteResourceMetricsConfiguration" => resource_metrics::handle(&tx,ctx,action,input),
+        "PutMetricDataQueryDefinition" | "GetMetricDataQueryDefinition" | "ListMetricDataQueryDefinitions" | "DeleteMetricDataQueryDefinition" => query_definitions::handle(tx,ctx,action,input),
+        "TagResource" | "UntagResource" | "ListTagsForResource" if input["ResourceARN"].as_str().is_some_and(|v|v.contains(":metric-query-definition/")) => query_definitions::handle(tx,ctx,action,input),
+        "CreateResourceMetricsConfiguration" | "GetResourceMetricsConfiguration" | "UpdateResourceMetricsConfiguration" | "DeleteResourceMetricsConfiguration" => resource_metrics::handle(tx,ctx,action,input),
         "GetOTelEnrichment" | "StartOTelEnrichment" | "UpdateOTelEnrichment" | "StopOTelEnrichment" => {
-            enrichment::handle(&tx, ctx, action, input)
+            enrichment::handle(tx, ctx, action, input)
         }
-        "PutMetricData" => put(&tx, ctx, input),
-        "ListMetrics" => list(&tx, ctx, input),
-        "GetMetricStatistics" => statistics(&tx, ctx, input),
-        "GetMetricData" => data(&tx, ctx, input),
-        "PutAnomalyDetector" | "DescribeAnomalyDetectors" | "DeleteAnomalyDetector" => anomaly::handle(&tx,ctx,action,input),
+        "PutMetricData" => put(tx, ctx, input),
+        "ListMetrics" => list(tx, ctx, input),
+        "GetMetricStatistics" => statistics(tx, ctx, input),
+        "GetMetricData" => data(tx, ctx, input),
+        "PutAnomalyDetector" | "DescribeAnomalyDetectors" | "DeleteAnomalyDetector" => anomaly::handle(tx,ctx,action,input),
         "PutMetricAlarm"
         | "PutLogAlarm"
         | "DescribeAlarmContributors"
@@ -222,23 +228,23 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         | "EnableAlarmActions"
         | "DisableAlarmActions"
         | "SetAlarmState"
-        | "DescribeAlarmHistory" => alarms::handle(&tx, ctx, action, input),
+        | "DescribeAlarmHistory" => alarms::handle(tx, ctx, action, input),
         "PutMetricStream" | "GetMetricStream" | "ListMetricStreams" | "DeleteMetricStream"
-        | "StartMetricStreams" | "StopMetricStreams" => streams::handle(&tx, ctx, action, input),
+        | "StartMetricStreams" | "StopMetricStreams" => streams::handle(tx, ctx, action, input),
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["ResourceARN"]
                 .as_str()
                 .and_then(|arn| arn.splitn(6, ':').nth(5))
                 .is_some_and(|resource| resource.starts_with("metric-stream/")) =>
         {
-            streams::handle(&tx, ctx, action, input)
+            streams::handle(tx, ctx, action, input)
         }
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["ResourceARN"]
                 .as_str()
                 .is_some_and(|v| v.contains(":alarm:")) =>
         {
-            alarms::handle(&tx, ctx, action, input)
+            alarms::handle(tx, ctx, action, input)
         }
         "PutDashboard"
         | "GetDashboard"
@@ -246,11 +252,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         | "ListDashboards"
         | "TagResource"
         | "UntagResource"
-        | "ListTagsForResource" => dashboards::handle(&tx, ctx, action, input),
+        | "ListTagsForResource" => dashboards::handle(tx, ctx, action, input),
         _ => Err(Error::unsupported(action)),
-    }?;
-    tx.commit()?;
-    Ok(result)
+    }
 }
 
 pub(crate) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {

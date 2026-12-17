@@ -45,6 +45,29 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
             "Step Functions task integration pattern",
         ));
     }
+    if sdk && service == "cloudwatch" && matches!(action,
+        "createResourceMetricsConfiguration" | "deleteAlarmMuteRule" | "deleteAlarms"
+        | "deleteAnomalyDetector" | "deleteDashboards" | "deleteInsightRules"
+        | "deleteMetricDataQueryDefinition" | "deleteMetricStream" | "deleteResourceMetricsConfiguration"
+        | "describeAlarmContributors" | "describeAlarmHistory" | "describeAlarms"
+        | "describeAlarmsForMetric" | "describeAnomalyDetectors" | "describeInsightRules"
+        | "disableAlarmActions" | "disableInsightRules" | "enableAlarmActions"
+        | "enableInsightRules" | "getAlarmMuteRule" | "getDashboard"
+        | "getInsightRuleReport" | "getMetricData" | "getMetricDataQueryDefinition"
+        | "getMetricStatistics" | "getMetricStream" | "getOTelEnrichment"
+        | "getResourceMetricsConfiguration" | "listAlarmMuteRules" | "listDashboards"
+        | "listManagedInsightRules" | "listMetricDataQueryDefinitions" | "listMetricStreams"
+        | "listMetrics" | "listTagsForResource" | "putAlarmMuteRule"
+        | "putAnomalyDetector" | "putCompositeAlarm" | "putDashboard"
+        | "putInsightRule" | "putLogAlarm" | "putManagedInsightRules"
+        | "putMetricAlarm" | "putMetricData" | "putMetricDataQueryDefinition"
+        | "putMetricStream" | "setAlarmState" | "startMetricStreams"
+        | "startOTelEnrichment" | "stopMetricStreams" | "stopOTelEnrichment"
+        | "tagResource" | "untagResource" | "updateOTelEnrichment"
+        | "updateResourceMetricsConfiguration"
+    ) {
+        return Ok((service, action, sdk));
+    }
     if sdk && service == "dynamodb" && matches!(action,
         "batchExecuteStatement" | "batchGetItem" | "batchWriteItem"
         | "cancelBulkOperation" | "createBackup" | "createGlobalTable"

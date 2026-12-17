@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import sys
+import time
 
 import pytest
 
@@ -48,7 +49,7 @@ sys.exit(75 if attempt == 1 else 0)
     }))
     iam.put_role_policy(RoleName='workflows', PolicyName='cleanup', PolicyDocument=json.dumps({
         'Version':'2012-10-17', 'Statement':[{'Effect':'Allow', 'Resource':'*',
-        'Action':['ecs:RunTask','ecs:DescribeTasks','ecs:StopTask','ecs:TagResource']}],
+        'Action':['ecs:RunTask','ecs:DescribeTasks','ecs:StopTask','ecs:TagResource','cloudwatch:PutMetricData']}],
     }))
     ecs.create_cluster(clusterName='cleanup')
     definition = ecs.register_task_definition(family='cleanup', networkMode='none',
@@ -60,7 +61,13 @@ sys.exit(75 if attempt == 1 else 0)
             'Overrides':{'ContainerOverrides':[{'Name':'worker',
                 'Environment':[{'Name':'CUTOFF','Value.$':'$.cutoff'}]}]}},
         'Retry':[{'ErrorEquals':['States.TaskFailed'], 'IntervalSeconds':5, 'MaxAttempts':1}],
-        'End':True,
+        'Next':'Report',
+    }, 'Report': {
+        'Type':'Task', 'Resource':'arn:aws:states:::aws-sdk:cloudwatch:putMetricData',
+        'Parameters':{'Namespace':'Cleanup', 'MetricData':[{
+            'MetricName':'Completed', 'Value':1, 'Unit':'Count', 'Timestamp.$':'$$.State.EnteredTime',
+        }]},
+        'ResultPath':None, 'End':True,
     }}, name='bounded-cleanup')['stateMachineArn']
     schedule = config('bounded-cleanup', target=arn)
     schedule['Target']['Input'] = json.dumps({'cutoff':'100'})
@@ -91,6 +98,11 @@ sys.exit(75 if attempt == 1 else 0)
         assert db.execute('SELECT id FROM effects ORDER BY id').fetchall() == [(1,),(2,),(3,),(4,)]
         assert db.execute('SELECT * FROM records ORDER BY id').fetchall() == [(5,101),(6,None)]
     assert ecs.list_tasks(cluster='cleanup')['taskArns'] == []
+    now = int(time.time())
+    points = service(endpoint, 'cloudwatch').get_metric_statistics(
+        Namespace='Cleanup', MetricName='Completed', StartTime=now-120, EndTime=now+60,
+        Period=60, Statistics=['Sum','SampleCount'])['Datapoints']
+    assert len(points) == 1 and points[0]['Sum'] == points[0]['SampleCount'] == 1
 
 
 @pytest.mark.parametrize('mode',['success','retry-runtime','init-failure'])
