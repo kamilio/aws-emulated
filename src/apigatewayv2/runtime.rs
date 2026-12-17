@@ -73,14 +73,29 @@ pub async fn invoke_discovered(
                 (mapped.0.as_str(),mapped.2.as_str(),resource(&db,&mapped.0,"stages",&mapped.1)?)
             };
             let row: (String,String,String) = db.query_row("SELECT account,region,document FROM apigateway_apis WHERE id=?1",[api_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(missing)?;
+            let current_api: Value = serde_json::from_str(&row.2)?;
+            if domain.is_none() && current_api["disableExecuteApiEndpoint"] == true {
+                return Err(failure(StatusCode::FORBIDDEN,"Forbidden"));
+            }
+            if current_api["protocolType"] == "WEBSOCKET" {
+                let stage_name = required(&stage, "stageName")?;
+                let path = if domain.is_some() {
+                    raw_path
+                } else {
+                    raw_path[1..].split_once('/').map_or("", |(_, path)| path)
+                };
+                if let Some(id) = path.trim_start_matches('/').strip_prefix("@connections/") {
+                    drop(db);
+                    return connections::manage(&store.gateway_connections, api_id, stage_name, id, method, body);
+                }
+            }
             let deployment = stage["deploymentId"].as_str().ok_or_else(missing)?;
             let snapshot: String = db.query_row("SELECT snapshot FROM apigateway_resources WHERE api=?1 AND kind='deployments' AND id=?2",params![api_id,deployment],|r|r.get(0)).optional()?.ok_or_else(missing)?;
-            (api_id,raw_path,Context{account:row.0,region:row.1,endpoint:endpoint.into(),identity:None,access_key:String::new()},stage,serde_json::from_str::<Value>(&snapshot)?,serde_json::from_str::<Value>(&row.2)?)
+            (api_id,raw_path,Context{account:row.0,region:row.1,endpoint:endpoint.into(),identity:None,access_key:String::new()},stage,serde_json::from_str::<Value>(&snapshot)?,current_api)
         };
-        if domain.is_none() && current_api["disableExecuteApiEndpoint"] == true { return Err(failure(StatusCode::FORBIDDEN,"Forbidden")); }
         if current_api["protocolType"] == "WEBSOCKET" {
             let upgrade = socket.ok_or_else(|| failure(StatusCode::UPGRADE_REQUIRED, "Expected WebSocket upgrade"))?;
-            return websocket::open(upgrade, snapshot, &stage, uri, headers).await;
+            return websocket::open(upgrade, snapshot, &stage, uri, headers, &store.gateway_connections, peer).await;
         }
         let raw_path = if floci && stage["stageName"] == "$default" {
             raw_path[1..].find('/').map(|i| &raw_path[i+1..]).unwrap_or("/")

@@ -5,6 +5,8 @@ use std::{
 };
 
 pub struct Store {
+    #[cfg(feature = "apigatewayv2")]
+    pub(crate) gateway_connections: crate::apigatewayv2::connections::Registry,
     #[cfg(feature = "logs")]
     pub(crate) logs_live_sessions: Mutex<std::collections::HashMap<(String, String), usize>>,
     #[cfg(feature = "eventbridgev2")]
@@ -2730,6 +2732,8 @@ impl Store {
             connection.execute("UPDATE s3_buckets SET configuration=json_set(configuration,'$.kms_source',?1) WHERE json_type(configuration,'$.kms_source') IS NULL", [if local { "local" } else { "kms" }])?;
         }
         Ok(Self {
+            #[cfg(feature = "apigatewayv2")]
+            gateway_connections: Default::default(),
             #[cfg(feature = "logs")]
             logs_live_sessions: Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "eventbridgev2")]

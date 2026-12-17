@@ -1,6 +1,7 @@
 //! Optional HTTP API Gateway control plane and local HTTP proxy integrations.
 mod authorizers;
 mod control;
+pub(crate) mod connections;
 mod domains;
 pub use domains::is_custom_domain;
 #[cfg(feature = "discovery")]

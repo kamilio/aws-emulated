@@ -1,6 +1,6 @@
 use super::*;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use regex::Regex;
 
 const MAX_MESSAGE: usize = 128 * 1024;
@@ -19,6 +19,8 @@ pub(super) async fn open(
     stage: &Value,
     uri: &Uri,
     headers: &HeaderMap,
+    registry: &connections::Registry,
+    peer: SocketAddr,
 ) -> Result<Response, Error> {
     let mut patterns = BTreeMap::new();
     for response in snapshot["responses"]
@@ -70,10 +72,27 @@ pub(super) async fn open(
         }
         session.invoke(route, "").await?;
     }
+    let registry = registry.clone();
+    let api = required(&session.snapshot["api"], "apiId")?.to_owned();
+    let agent = headers
+        .get("user-agent")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
     Ok(upgrade
         .max_frame_size(32 * 1024)
         .max_message_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| session.run(socket)))
+        .on_upgrade(move |socket| {
+            let (subscription, messages) = connections::Subscription::register(
+                registry,
+                api,
+                session.stage.clone(),
+                session.id.clone(),
+                peer,
+                agent,
+            );
+            session.run(socket, subscription, messages)
+        }))
 }
 
 impl Session {
@@ -84,67 +103,102 @@ impl Session {
             .find(|r| r["routeKey"] == key)
     }
 
-    async fn run(self, mut socket: WebSocket) {
+    async fn reply(&self, text: &str) -> Option<Message> {
+        let key = mapping::select(
+            required(&self.snapshot["api"], "routeSelectionExpression").unwrap_or("$default"),
+            text,
+            0,
+        );
+        let route = key
+            .as_deref()
+            .filter(|k| !matches!(*k, "$connect" | "$disconnect"))
+            .and_then(|k| self.route(k))
+            .or_else(|| self.route("$default"));
+        let result = match route {
+            Some(route) => self.invoke(route, text).await,
+            None => Err(failure(StatusCode::NOT_FOUND, "Not Found")),
+        };
+        Some(match result {
+            Ok(Some(reply)) if reply.len() <= MAX_MESSAGE => Message::Text(reply.into()),
+            Ok(Some(_)) => Message::Close(Some(CloseFrame {
+                code: 1009,
+                reason: "Message too large".into(),
+            })),
+            Ok(None) => return None,
+            Err(error) => Message::Text(
+                json!({"message":error.message,"connectionId":self.id,"requestId":id()})
+                    .to_string()
+                    .into(),
+            ),
+        })
+    }
+
+    async fn run(
+        self,
+        socket: WebSocket,
+        subscription: connections::Subscription,
+        mut messages: tokio::sync::mpsc::Receiver<Message>,
+    ) {
+        let (mut writer, mut reader) = socket.split();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(7200);
-        loop {
-            let until = deadline.min(tokio::time::Instant::now() + Duration::from_secs(600));
-            let message = match tokio::time::timeout_at(until, socket.recv()).await {
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    let key = mapping::select(
-                        required(&self.snapshot["api"], "routeSelectionExpression")
-                            .unwrap_or("$default"),
-                        &text,
-                        0,
-                    );
-                    let route = key
-                        .as_deref()
-                        .filter(|k| !matches!(*k, "$connect" | "$disconnect"))
-                        .and_then(|k| self.route(k))
-                        .or_else(|| self.route("$default"));
-                    let result = match route {
-                        Some(route) => self.invoke(route, &text).await,
-                        None => Err(failure(StatusCode::NOT_FOUND, "Not Found")),
-                    };
-                    match result {
-                        Ok(Some(reply)) if reply.len() <= MAX_MESSAGE => Message::Text(reply.into()),
-                        Ok(Some(_)) => Message::Close(Some(CloseFrame {code: 1009, reason: "Message too large".into()})),
-                        Ok(None) => continue,
-                        Err(error) => Message::Text(json!({"message":error.message,"connectionId":self.id,"requestId":id()}).to_string().into()),
+        'session: loop {
+            // A backend can post to this socket before its integration returns.
+            let incoming = async {
+                match reader.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        subscription.touch();
+                        self.reply(&text).await
                     }
+                    Some(Ok(Message::Binary(_))) => Some(Message::Close(Some(CloseFrame {
+                        code: 1003,
+                        reason: "Binary messages are unsupported".into(),
+                    }))),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => None,
+                    Some(Err(error)) => {
+                        match error.into_inner().downcast_ref::<tungstenite::Error>() {
+                            Some(tungstenite::Error::Capacity(_)) => {
+                                Some(Message::Close(Some(CloseFrame {
+                                    code: 1009,
+                                    reason: "Message too large".into(),
+                                })))
+                            }
+                            _ => Some(Message::Close(None)),
+                        }
+                    }
+                    _ => Some(Message::Close(None)),
                 }
-                Ok(Some(Ok(Message::Binary(_)))) => Message::Close(Some(CloseFrame {
-                    code: 1003,
-                    reason: "Binary messages are unsupported".into(),
-                })),
-                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
-                Ok(Some(Ok(Message::Close(_)))) => {
-                    let _ = socket.flush().await;
+            };
+            tokio::pin!(incoming);
+            loop {
+                let until = deadline.min(tokio::time::Instant::now() + Duration::from_secs(600));
+                let (message, done) = tokio::select! {
+                    result = &mut incoming => match result {
+                        Some(Message::Close(None)) => {
+                            let _ = writer.flush().await;
+                            break 'session;
+                        }
+                        Some(reply) => (reply, true),
+                        None => break,
+                    },
+                    pushed = messages.recv() => (pushed.unwrap_or(Message::Close(None)), false),
+                    _ = tokio::time::sleep_until(until) => (Message::Close(Some(CloseFrame {
+                        code: 1001, reason: "Connection expired".into(),
+                    })), true),
+                };
+                let closing = matches!(message, Message::Close(_));
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(30), writer.send(message)).await,
+                    Ok(Ok(()))
+                ) || closing
+                {
+                    break 'session;
+                }
+                if done {
                     break;
                 }
-                Ok(Some(Err(error))) => {
-                    match error.into_inner().downcast_ref::<tungstenite::Error>() {
-                        Some(tungstenite::Error::Capacity(_)) => Message::Close(Some(CloseFrame {
-                            code: 1009,
-                            reason: "Message too large".into(),
-                        })),
-                        _ => break,
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => Message::Close(Some(CloseFrame {
-                    code: 1001,
-                    reason: "Connection expired".into(),
-                })),
-            };
-            let closing = matches!(message, Message::Close(_));
-            if !matches!(
-                tokio::time::timeout_at(until, socket.send(message)).await,
-                Ok(Ok(()))
-            ) || closing
-            {
-                break;
             }
         }
+        drop(subscription);
         if let Some(route) = self.route("$disconnect") {
             let _ = self.invoke(route, "").await;
         }

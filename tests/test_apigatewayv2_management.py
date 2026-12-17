@@ -121,3 +121,142 @@ def test_peer_close_removes_connection(management):
         assert time.monotonic() < deadline, 'Closed connection remains registered'
         time.sleep(0.05)
     assert_gone(api, connection_id)
+
+
+def test_backend_can_push_before_integration_finishes(emulator):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    _, endpoint, _ = emulator()
+    api = client(endpoint, 'apigatewayv2')
+    aid = websocket(api)
+    base = f'{endpoint}/_aws/apigateway/{aid}/live'
+    management = client(base, 'apigatewaymanagementapi')
+    received = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            connection_id = self.rfile.read(int(self.headers['Content-Length'])).decode()
+            management.post_to_connection(ConnectionId=connection_id, Data=b'callback')
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'complete' if received.wait(5) else b'timed out')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            iid = api.create_integration(
+                ApiId=aid, IntegrationType='HTTP', IntegrationMethod='POST',
+                IntegrationUri=f'http://127.0.0.1:{server.server_port}/callback',
+                RequestTemplates={'$default': '$context.connectionId'})['IntegrationId']
+            api.create_integration_response(ApiId=aid, IntegrationId=iid, IntegrationResponseKey='$default')
+            rid = api.create_route(ApiId=aid, RouteKey='$default', Target=f'integrations/{iid}',
+                                   RouteResponseSelectionExpression='$default')['RouteId']
+            api.create_route_response(ApiId=aid, RouteId=rid, RouteResponseKey='$default')
+            api.create_stage(ApiId=aid, StageName='live', AutoDeploy=True)
+            with connect(base.replace('http://', 'ws://'), proxy=None, close_timeout=2) as socket:
+                socket.send('start')
+                assert socket.recv(timeout=4) == 'callback'
+                received.set()
+                assert socket.recv(timeout=4) == 'complete'
+        finally:
+            received.set()
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def test_payload_limit(management):
+    import requests
+
+    base, api = management
+    with connect(f'{base}/live'.replace('http://', 'ws://'), proxy=None, close_timeout=2) as socket:
+        socket.send('identify')
+        cid = socket.recv(timeout=5)
+        response = requests.post(f'{base}/live/@connections/{cid}', data=b'x' * 131073, timeout=5)
+        assert response.status_code == 413
+        assert response.headers['x-amzn-errortype'] == 'PayloadTooLargeException'
+        api.post_to_connection(ConnectionId=cid, Data=b'y' * 131072)
+        assert socket.recv(timeout=5) == 'y' * 131072
+
+
+def test_restart_preserves_deployment_but_invalidates_connection(emulator):
+    process, endpoint, _ = emulator()
+    api = client(endpoint, 'apigatewayv2')
+    aid = websocket(api)
+    mock_route(api, aid, '$default', '$context.connectionId')
+    api.create_stage(ApiId=aid, StageName='live', AutoDeploy=True)
+    base = f'{endpoint}/_aws/apigateway/{aid}/live'
+    management = client(base, 'apigatewaymanagementapi')
+    url = base.replace('http://', 'ws://')
+    with connect(url, proxy=None, close_timeout=2) as socket:
+        socket.send('identify')
+        cid = socket.recv(timeout=5)
+        process.kill()
+        process.wait(timeout=10)
+    emulator()
+    assert_gone(management, cid)
+    with connect(url, proxy=None, close_timeout=2) as socket:
+        socket.send('identify')
+        new = socket.recv(timeout=5)
+        assert new != cid
+        management.post_to_connection(ConnectionId=new, Data=b'after restart')
+        assert socket.recv(timeout=5) == 'after restart'
+
+
+def test_parallel_pushes_are_isolated_by_api_and_connection(emulator):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    _, endpoint, _ = emulator()
+    api = client(endpoint, 'apigatewayv2')
+    targets = []
+    with ExitStack() as stack:
+        for _ in range(2):
+            aid = websocket(api)
+            mock_route(api, aid, '$default', '$context.connectionId')
+            api.create_stage(ApiId=aid, StageName='live', AutoDeploy=True)
+            base = f'{endpoint}/_aws/apigateway/{aid}/live'
+            management = client(base, 'apigatewaymanagementapi')
+            for _ in range(4):
+                socket = stack.enter_context(connect(base.replace('http://', 'ws://'), proxy=None, close_timeout=2))
+                socket.send('identify')
+                targets.append((management, socket, socket.recv(timeout=5)))
+        assert_gone(targets[0][0], targets[-1][2])
+        assert_gone(targets[-1][0], targets[0][2])
+
+        def push(target):
+            management, socket, cid = target
+            expected = [f'{cid}/{i}' for i in range(24)]
+            for message in expected:
+                management.post_to_connection(ConnectionId=cid, Data=message.encode())
+            assert [socket.recv(timeout=5) for _ in expected] == expected
+
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            list(pool.map(push, targets))
+
+
+def test_management_alias_and_custom_domain_share_the_same_connection(emulator):
+    import requests
+    from test_apigatewayv2_domains import CONFIG, DOMAIN
+
+    _, endpoint, _ = emulator()
+    api = client(endpoint, 'apigatewayv2')
+    aid = websocket(api)
+    mock_route(api, aid, '$default', '$context.connectionId')
+    api.create_stage(ApiId=aid, StageName='live', AutoDeploy=True)
+    api.create_domain_name(DomainName=DOMAIN, DomainNameConfigurations=CONFIG)
+    api.create_api_mapping(DomainName=DOMAIN, ApiId=aid, Stage='live', ApiMappingKey='chat')
+    base = f'{endpoint}/execute-api/{aid}/live'
+    management = client(base, 'apigatewaymanagementapi')
+    with connect(base.replace('http://', 'ws://'), proxy=None, close_timeout=2) as socket:
+        socket.send('identify')
+        cid = socket.recv(timeout=5)
+        management.post_to_connection(ConnectionId=cid, Data=b'alias')
+        assert socket.recv(timeout=5) == 'alias'
+        url = f'{endpoint}/chat/@connections/{cid}'
+        response = requests.post(url, headers={'Host': DOMAIN}, data=b'custom', timeout=5)
+        assert response.status_code == 200
+        assert socket.recv(timeout=5) == 'custom'
+        assert requests.delete(url, headers={'Host': DOMAIN}, timeout=5).status_code == 204
+        assert_gone(management, cid)
