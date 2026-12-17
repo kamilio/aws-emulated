@@ -224,6 +224,44 @@ fn list(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
     }
     Ok(output)
 }
+fn with_receipt(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    parameters: &Value,
+    apply: impl FnOnce() -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    let Some(token) = optional(input, "clientToken")? else {
+        return apply();
+    };
+    if token.is_empty() || token.len() > 64 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid("clientToken must contain 1 to 64 printable ASCII characters without spaces"));
+    }
+    // Keep existing workspace receipt keys. Spaces cannot appear in a client token.
+    let key = if action == "CreateWorkspace" {
+        token.to_owned()
+    } else {
+        format!("{action} {} {token}", required(input, "workspaceId")?)
+    };
+    let receipt: Option<(String, String)> = db.query_row(
+        "SELECT parameters,response FROM aps_receipts WHERE account=?1 AND region=?2 AND token=?3",
+        params![ctx.account,ctx.region,key], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()?;
+    if let Some((saved,response)) = receipt {
+        if serde_json::from_str::<Value>(&saved)? != *parameters {
+            return Err(conflict("clientToken has already been used with different parameters"));
+        }
+        return Ok(serde_json::from_str(&response)?);
+    }
+    let response = apply()?;
+    db.execute(
+        "INSERT INTO aps_receipts(account,region,token,parameters,response) VALUES(?1,?2,?3,?4,?5)",
+        params![ctx.account,ctx.region,key,parameters.to_string(),response.to_string()],
+    )?;
+    Ok(response)
+}
+
 /// Execute AMP operations. Authorization, resource updates and creation receipts commit together.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     if !input.is_object() {
@@ -237,28 +275,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             let alias = alias(input)?;
             let tags = tags(input.get("tags"))?;
             let kms = optional(input, "kmsKeyArn")?;
-            let token = optional(input, "clientToken")?;
-            if token.is_some_and(|s| {
-                s.is_empty() || s.len() > 64 || !s.bytes().all(|b| (33..=126).contains(&b))
-            }) {
-                return Err(invalid(
-                    "clientToken must contain 1 to 64 printable ASCII characters without spaces",
-                ));
-            }
             let parameters = json!({"alias":alias,"tags":tags,"kmsKeyArn":kms});
-            let receipt: Option<(String, String)> = if let Some(token) = token {
-                tx.query_row("SELECT parameters,response FROM aps_receipts WHERE account=?1 AND region=?2 AND token=?3",params![ctx.account,ctx.region,token],|r|Ok((r.get(0)?,r.get(1)?))).optional()?
-            } else {
-                None
-            };
-            if let Some((saved, response)) = receipt {
-                if serde_json::from_str::<Value>(&saved)? != parameters {
-                    return Err(conflict(
-                        "clientToken has already been used with different workspace parameters",
-                    ));
-                }
-                serde_json::from_str(&response)?
-            } else {
+            with_receipt(&tx, ctx, action, input, &parameters, || {
                 let id = format!("ws-{}", uuid::Uuid::new_v4());
                 let mut doc = json!({"workspaceId":id,"arn":arn(ctx,&format!("workspace/{id}")),"status":{"statusCode":"ACTIVE"},"createdAt":now(),"tags":tags});
                 if !alias.is_null() {
@@ -272,11 +290,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     "INSERT INTO aps_workspaces(account,region,id,document) VALUES(?1,?2,?3,?4)",
                     params![ctx.account, ctx.region, id, doc.to_string()],
                 )?;
-                if let Some(token) = token {
-                    tx.execute("INSERT INTO aps_receipts(account,region,token,parameters,response) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,token,parameters.to_string(),response.to_string()])?;
-                }
-                response
-            }
+                Ok(response)
+            })?
         }
         "DescribeWorkspace" => {
             let id = required(input, "workspaceId")?;
@@ -385,10 +400,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 json!({})
             }
         }
+        "DescribeAlertManagerDefinition" => alertmanager::handle(&tx, ctx, action, input)?,
         "CreateAlertManagerDefinition"
         | "PutAlertManagerDefinition"
-        | "DescribeAlertManagerDefinition"
-        | "DeleteAlertManagerDefinition" => alertmanager::handle(&tx, ctx, action, input)?,
+        | "DeleteAlertManagerDefinition" => with_receipt(&tx, ctx, action, input, input, || {
+            alertmanager::handle(&tx, ctx, action, input)
+        })?,
         "CreateLoggingConfiguration"
         | "UpdateLoggingConfiguration"
         | "DescribeLoggingConfiguration"

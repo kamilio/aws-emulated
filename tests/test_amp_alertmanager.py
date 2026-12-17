@@ -92,3 +92,23 @@ def test_scope_and_atomic_failed_update(aps):
         db.execute("CREATE TRIGGER reject_alertmanager BEFORE UPDATE ON aps_alertmanager BEGIN SELECT RAISE(ABORT,'injected'); END")
     error('InternalServerException', api.put_alert_manager_definition, workspaceId=wid, data=DEFINITION.replace(b'30s', b'2m'))
     assert api.describe_alert_manager_definition(workspaceId=wid)['alertManagerDefinition'] == original
+
+
+def test_alertmanager_receipts_do_not_replay_stale_updates_or_deletes(aps, emulator):
+    _, api, _ = aps
+    wid = api.create_workspace(clientToken='same')['workspaceId']
+    request = dict(workspaceId=wid, clientToken='same')
+    changed = DEFINITION.replace(b'30s', b'60s')
+    api.create_alert_manager_definition(**request, data=DEFINITION)
+    api.create_alert_manager_definition(**request, data=DEFINITION)
+    error('ConflictException', api.create_alert_manager_definition, **request, data=changed)
+    api.put_alert_manager_definition(**request, data=changed)
+    api.put_alert_manager_definition(workspaceId=wid, data=DEFINITION)
+    emulator.stop()
+    emulator(executable=os.environ.get('AWS_MOCK_APS_BINARY'))
+    api.put_alert_manager_definition(**request, data=changed)
+    assert api.describe_alert_manager_definition(workspaceId=wid)['alertManagerDefinition']['data'] == DEFINITION
+    api.delete_alert_manager_definition(**request)
+    api.create_alert_manager_definition(workspaceId=wid, data=changed)
+    api.delete_alert_manager_definition(**request)
+    assert api.describe_alert_manager_definition(workspaceId=wid)['alertManagerDefinition']['data'] == changed
