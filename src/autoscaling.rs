@@ -478,6 +478,53 @@ pub(crate) async fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    // ELBv2 traffic sources share the target catalog, lock and reconciliation path.
+    let normalized;
+    let (action, input) = if matches!(action, "AttachTrafficSources" | "DetachTrafficSources")
+        || (action == "CreateAutoScalingGroup"
+            && input
+                .as_object()
+                .is_some_and(|m| m.keys().any(|k| k.starts_with("TrafficSources."))))
+    {
+        let sources = members(input, "TrafficSources");
+        if sources.is_empty() || (action != "CreateAutoScalingGroup" && sources.len() > 10) {
+            return Err(invalid("Specify one to ten traffic sources"));
+        }
+        let mut request = input.clone();
+        request
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| !k.starts_with("TrafficSources."));
+        let existing = strings(input, "TargetGroupARNs").len();
+        for (i, source) in sources.iter().enumerate() {
+            let id = required(source, "Identifier")?;
+            match text(source, "Type") {
+                "elb" | "vpc-lattice" => {
+                    return Err(Error::unsupported(
+                        "Only ELBv2 traffic sources are supported",
+                    ))
+                }
+                "" if id.contains(":vpc-lattice:") => {
+                    return Err(Error::unsupported("VPC Lattice traffic sources"))
+                }
+                "elbv2" | ""
+                    if id.contains(":elasticloadbalancing:") && id.contains(":targetgroup/") => {}
+                _ => return Err(invalid("Invalid traffic source type or identifier")),
+            }
+            request[format!("TargetGroupARNs.member.{}", existing + i + 1)] = json!(id);
+        }
+        normalized = request;
+        (
+            match action {
+                "AttachTrafficSources" => "AttachLoadBalancerTargetGroups",
+                "DetachTrafficSources" => "DetachLoadBalancerTargetGroups",
+                _ => action,
+            },
+            &normalized,
+        )
+    } else {
+        (action, input)
+    };
     let _targets = if matches!(
         action,
         "CreateAutoScalingGroup"
@@ -493,7 +540,12 @@ pub(crate) async fn handle(
     } else {
         None
     };
-    let mut checked = catalog::prepare(app, ctx, action, input).await?;
+    let lookup = if action == "DescribeTrafficSources" {
+        "DescribeLoadBalancerTargetGroups"
+    } else {
+        action
+    };
+    let mut checked = catalog::prepare(app, ctx, lookup, input).await?;
     target_catalog::prepare(app, ctx, action, input, &mut checked).await?;
     role::prepare(app, ctx, action, input, &mut checked).await?;
     let result = handle_checked(app, ctx, action, input, &checked)?;
@@ -551,7 +603,7 @@ fn handle_checked(
     let tx = db.transaction()?;
     if !matches!(
         action,
-        "CreateAutoScalingGroup" | "DescribeLoadBalancerTargetGroups"
+        "CreateAutoScalingGroup" | "DescribeLoadBalancerTargetGroups" | "DescribeTrafficSources"
     ) && !catalog::unchanged(&tx, ctx, checked)?
     {
         let mut error = Error::new(
@@ -666,6 +718,14 @@ fn handle_checked(
                 for row in &mut rows {
                     row.as_object_mut().expect("group").remove("Instances");
                 }
+            }
+            for row in &mut rows {
+                row["TrafficSources"] = Value::Array(
+                    targets::ids(&row["TargetGroupARNs"])
+                        .into_iter()
+                        .map(|arn| json!({"Identifier":arn,"Type":"elbv2"}))
+                        .collect(),
+                );
             }
             paginate(ctx, action, input, "AutoScalingGroups", rows)?
         }
@@ -800,9 +860,10 @@ fn handle_checked(
         }
         "AttachLoadBalancerTargetGroups"
         | "DetachLoadBalancerTargetGroups"
-        | "DescribeLoadBalancerTargetGroups" => {
+        | "DescribeLoadBalancerTargetGroups"
+        | "DescribeTrafficSources" => {
             let name = required(input, "AutoScalingGroupName")?;
-            let (mut group, mut internal) = if action == "DescribeLoadBalancerTargetGroups" {
+            let (mut group, mut internal) = if action.starts_with("Describe") {
                 (checked["current"].clone(), checked["internal"].clone())
             } else {
                 load(&tx, ctx, name)?
@@ -812,7 +873,18 @@ fn handle_checked(
                     "Restore the local ELB module to use saved target groups",
                 ));
             }
-            if action == "DescribeLoadBalancerTargetGroups" {
+            if action == "DescribeTrafficSources" {
+                let rows = match text(input, "TrafficSourceType") {
+                    "elb" | "vpc-lattice" => vec![],
+                    "" | "elbv2" => targets::describe(&tx, ctx, &group, &internal, checked)?
+                        .into_iter().map(|t| {
+                            let id = &t["LoadBalancerTargetGroupARN"];
+                            json!({"Identifier":id,"TrafficSource":id,"State":t["State"],"Type":"elbv2"})
+                        }).collect(),
+                    _ => return Err(invalid("Invalid traffic source type")),
+                };
+                paginate(ctx, action, input, "TrafficSources", rows)?
+            } else if action == "DescribeLoadBalancerTargetGroups" {
                 paginate(
                     ctx,
                     action,
