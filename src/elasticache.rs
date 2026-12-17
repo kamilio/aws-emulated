@@ -14,6 +14,7 @@ mod engine;
 mod events;
 mod iam;
 mod network;
+mod node_types;
 mod rbac;
 mod replication;
 #[cfg(feature = "discovery")]
@@ -62,6 +63,7 @@ fn handle_checked(
     network::recheck(&tx, ctx, prepared)?;
     let result = match action {
         "DescribeEvents" => events::describe(&tx, ctx, input)?,
+        "ListAllowedNodeTypeModifications" => node_types::describe(&tx, ctx, input)?,
         "DescribeSnapshots" => snapshots::describe(&tx, ctx, input)?,
         "CreateCacheSubnetGroup" | "ModifyCacheSubnetGroup" => {
             let name = name(input, "CacheSubnetGroupName")?;

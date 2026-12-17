@@ -95,6 +95,7 @@ pub(super) fn modify(
         ));
     }
     memory_units(required(&target, "CacheNodeType")?)?;
+    super::node_types::validate(doc, &target)?;
     if restart {
         compatible(doc, &target)?;
         let family = family(
