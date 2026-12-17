@@ -21,6 +21,7 @@ mod filter;
 mod fields;
 mod aggregate;
 mod sources;
+mod storage_tier;
 mod live;
 mod lookup;
 pub use live::start as start_live_tail;
@@ -248,6 +249,7 @@ fn dispatch_prepared(
     }
     expire_events(db, ctx)?;
     let result = match action {
+        "GetStorageTierPolicy" | "PutStorageTierPolicy" => storage_tier::handle(db,ctx,action,input)?,
         "CreateLookupTable" | "UpdateLookupTable" | "DeleteLookupTable" | "GetLookupTable" | "DescribeLookupTables" => lookup::handle(db,ctx,action,input)?,
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":lookup-table:")) => lookup::handle(db,ctx,action,input)?,
