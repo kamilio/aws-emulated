@@ -63,7 +63,7 @@ pub(super) async fn describe(
     )
 }
 
-pub(super) fn classes(engine: &str) -> &'static [&'static str] {
+pub(in crate::rds) fn classes(engine: &str) -> &'static [&'static str] {
     if engine.starts_with("aurora-") {
         &[
             "db.r5.large",

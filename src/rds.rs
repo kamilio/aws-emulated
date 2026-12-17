@@ -19,6 +19,7 @@ mod snapshots;
 mod global;
 mod backups;
 mod maintenance;
+mod capacity_reservations;
 pub use protocol::{respond, router};
 
 #[cfg(any(feature = "discovery", all(feature = "secretsmanager", feature = "kms")))]
@@ -63,7 +64,9 @@ fn handle_checked(
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     network::recheck(&tx, ctx, prepared)?;
+    capacity_reservations::refresh(&tx, ctx)?;
     let result = match action {
+        "CreateDBCapacityReservation" | "DescribeDBCapacityReservations" | "ModifyDBCapacityReservation" | "CancelDBCapacityReservation" => capacity_reservations::handle(&tx, ctx, action, input)?,
         "DescribePendingMaintenanceActions" | "ApplyPendingMaintenanceAction" => maintenance::handle(&tx,ctx,action,input)?,
         "DescribeEvents" => events::describe(&tx, ctx, input)?,
         "DescribeEventCategories" => events::categories(input)?,

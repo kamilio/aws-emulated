@@ -23,7 +23,7 @@ mod role;
 
 mod logging;
 mod engines;
-mod orderable;
+pub(super) mod orderable;
 mod reserved;
 mod capabilities;
 mod platform;
@@ -935,6 +935,11 @@ pub async fn dispatch_discovered(
     input: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    if matches!(action, "CreateDBCapacityReservation" | "DescribeDBCapacityReservations" | "ModifyDBCapacityReservation" | "CancelDBCapacityReservation") {
+        let _live = databases.children.lock().await;
+        return handle(store, ctx, action, input);
+    }
+    capacity_reservations::refresh(&*store.lock()?, ctx)?;
     if action.contains("BlueGreenDeployment") { return blue_green::dispatch(store,databases,ctx,action,input).await; }
     blue_green::guarded(store,ctx,action,input)?;
     if databases.encrypted.exists() || clusters::boolean(input,"StorageEncrypted",false)? {
@@ -1173,6 +1178,7 @@ pub async fn dispatch_discovered(
                 if let Some((backup,_)) = &point_restore { backups::recheck(&tx,ctx,backup)?; }
                 let name = required(&document, "DBInstanceIdentifier")?;
                 absent(&tx, ctx, "db", name)?;
+                capacity_reservations::attach(&tx, ctx, input, &mut document)?;
                 if !remote {
                     sql = bootstrap(&tx, databases, ctx, input, &mut document)?;
                 }
@@ -1226,6 +1232,11 @@ pub async fn dispatch_discovered(
                     "InvalidDBInstanceState",
                     "Instance must be available or stopped",
                 ));
+            }
+            if document.get("DBCapacityReservationIdentifier").is_some()
+                && ["DBInstanceClass", "MultiAZ", "LicenseModel", "Engine"].iter().any(|key| input.get(key).is_some())
+            {
+                return Err(Error::unsupported("Changes to reserved instance configuration; cancel its reservation first"));
             }
             #[cfg(feature = "discovery")]
             let prepared = network::prepare_update(store, ctx, input, &document, services).await?;
@@ -1612,6 +1623,7 @@ fn create(
             | "EngineVersion"
             | "DBInstanceIdentifier"
             | "DBInstanceClass"
+            | "DBCapacityReservationIdentifier"
             | "AllocatedStorage"
             | "MaxAllocatedStorage"
             | "StorageType"
@@ -1877,6 +1889,7 @@ fn create(
             };
         }
     }
+    capacity_reservations::attach(db, ctx, input, &mut document)?;
     Ok(document)
 }
 

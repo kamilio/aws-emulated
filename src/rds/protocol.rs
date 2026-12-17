@@ -86,6 +86,7 @@ fn write(out: &mut String, key: &str, value: &Value) {
     match value {
         Value::Array(values) => {
             let item = match key {
+                "AvailableCapacityPerAvailabilityZoneList" => "AvailableCapacityPerAvailabilityZone",
                 "Events" => "Event",
                 "EventSubscriptionsList" => "EventSubscription",
                 "SourceIdsList" => "SourceId",
