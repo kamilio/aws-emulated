@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 mod alertmanager;
 mod authorization;
+mod configuration;
 
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS aps_workspaces(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
@@ -21,6 +22,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
         CREATE TABLE IF NOT EXISTS aps_logging(account TEXT NOT NULL,region TEXT NOT NULL,workspace TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,workspace),FOREIGN KEY(account,region,workspace) REFERENCES aps_workspaces(account,region,id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS aps_receipts(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,parameters TEXT NOT NULL,response TEXT NOT NULL,PRIMARY KEY(account,region,token));
         CREATE TABLE IF NOT EXISTS aps_iam_sources(account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,identity_id));")?;
+    configuration::migrate(db)?;
     Ok(())
 }
 fn invalid(message: impl Into<String>) -> Error {
@@ -400,6 +402,15 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 json!({})
             }
         }
+        "DescribeWorkspaceConfiguration" | "DescribeQueryLoggingConfiguration" => {
+            configuration::handle(&tx, ctx, action, input)?
+        }
+        "UpdateWorkspaceConfiguration"
+        | "CreateQueryLoggingConfiguration"
+        | "UpdateQueryLoggingConfiguration"
+        | "DeleteQueryLoggingConfiguration" => with_receipt(&tx, ctx, action, input, input, || {
+            configuration::handle(&tx, ctx, action, input)
+        })?,
         "DescribeAlertManagerDefinition" => alertmanager::handle(&tx, ctx, action, input)?,
         "CreateAlertManagerDefinition"
         | "PutAlertManagerDefinition"
@@ -568,6 +579,12 @@ fn request(method: &Method, uri: &Uri, body: &Bytes) -> Result<(&'static str, Va
                 (&Method::PUT, ["alertmanager", "definition"]) => "PutAlertManagerDefinition",
                 (&Method::GET, ["alertmanager", "definition"]) => "DescribeAlertManagerDefinition",
                 (&Method::DELETE, ["alertmanager", "definition"]) => "DeleteAlertManagerDefinition",
+                (&Method::GET, ["configuration"]) => "DescribeWorkspaceConfiguration",
+                (&Method::PATCH, ["configuration"]) => "UpdateWorkspaceConfiguration",
+                (&Method::POST, ["logging", "query"]) => "CreateQueryLoggingConfiguration",
+                (&Method::GET, ["logging", "query"]) => "DescribeQueryLoggingConfiguration",
+                (&Method::PUT, ["logging", "query"]) => "UpdateQueryLoggingConfiguration",
+                (&Method::DELETE, ["logging", "query"]) => "DeleteQueryLoggingConfiguration",
                 (&Method::POST, ["logging"]) => "CreateLoggingConfiguration",
                 (&Method::GET, ["logging"]) => "DescribeLoggingConfiguration",
                 (&Method::PUT, ["logging"]) => "UpdateLoggingConfiguration",
@@ -606,7 +623,11 @@ fn response(action: &str, result: Result<Value, Error>) -> Response {
                 | "DeleteAlertManagerDefinition"
                 | "CreateLoggingConfiguration"
                 | "UpdateLoggingConfiguration"
-                | "DeleteLoggingConfiguration" => StatusCode::ACCEPTED,
+                | "DeleteLoggingConfiguration"
+                | "UpdateWorkspaceConfiguration"
+                | "CreateQueryLoggingConfiguration"
+                | "UpdateQueryLoggingConfiguration"
+                | "DeleteQueryLoggingConfiguration" => StatusCode::ACCEPTED,
                 _ => StatusCode::OK,
             };
             if value.as_object().is_some_and(|v| v.is_empty()) {
