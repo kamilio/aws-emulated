@@ -114,6 +114,7 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "DBMajorEngineVersions" => "DBMajorEngineVersion",
                 "SupportedEngineLifecycles" => "SupportedEngineLifecycle",
                 "DBClusters" => "DBCluster",
+                "DBShardGroups" => "DBShardGroup",
                 "DBClusterEndpoints" => "DBClusterEndpointList",
                 "DBClusterAutomatedBackups" => "DBClusterAutomatedBackup",
                 "DBInstanceAutomatedBackups" => "DBInstanceAutomatedBackup",

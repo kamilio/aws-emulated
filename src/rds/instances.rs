@@ -939,7 +939,7 @@ pub async fn dispatch_discovered(
     input: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
-    if matches!(action, "CreateDBCapacityReservation" | "DescribeDBCapacityReservations" | "ModifyDBCapacityReservation" | "CancelDBCapacityReservation") {
+    if matches!(action, "CreateDBShardGroup" | "DescribeDBShardGroups" | "ModifyDBShardGroup" | "DeleteDBShardGroup" | "RebootDBShardGroup" | "CreateDBCapacityReservation" | "DescribeDBCapacityReservations" | "ModifyDBCapacityReservation" | "CancelDBCapacityReservation") {
         let _live = databases.children.lock().await;
         return handle(store, ctx, action, input);
     }

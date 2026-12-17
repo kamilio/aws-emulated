@@ -261,6 +261,9 @@ fn create(
         "cluster",
         &clusters::cluster_name(ctx, required(input, "DBClusterIdentifier")?)?,
     )?;
+    if cluster["ClusterScalabilityType"] == "limitless" {
+        return Err(Error::new("InvalidDBClusterStateFault", "Limitless clusters use DB shard groups instead of DB instances"));
+    }
     if cluster["Status"] != "available" {
         return Err(Error::new(
             "InvalidDBClusterStateFault",

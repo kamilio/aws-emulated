@@ -160,6 +160,7 @@ fn create(
             | "EnableHttpEndpoint"
             | "PreferredBackupWindow"
             | "PreferredMaintenanceWindow" => {}
+            "ClusterScalabilityType" if value == "standard" || value == "limitless" => {}
             "EngineMode" if value == "provisioned" || value == "serverless" => {}
             "BackupRetentionPeriod" => { crate::rds::backups::retention(input, 1)?; }
             "BacktrackWindow" => {}
@@ -174,6 +175,9 @@ fn create(
             "ManageMasterUserPassword" => { boolean(input, field, false)?; }
             _ => return Err(Error::unsupported(&format!("RDS CreateDBCluster {field}"))),
         }
+    }
+    if text(input,"ClusterScalabilityType") == Some("limitless") {
+        crate::rds::shard_groups::engine(engine, version, text(input,"EngineMode").unwrap_or("provisioned"))?;
     }
     let username = required(origin.unwrap_or(input), "MasterUsername")?;
     if username.len() > if engine == "aurora-mysql" {16} else {63}
@@ -246,6 +250,7 @@ fn create(
         "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
         "AssociatedRoles":[],"EnabledCloudwatchLogsExports":[],"PendingModifiedValues":{},"NetworkType":"IPV4","ClusterCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    if let Some(value) = text(input,"ClusterScalabilityType") { doc["ClusterScalabilityType"] = json!(value); }
     if loopback {
         doc["Endpoint"] = json!(loopback_address(port)?);
         doc["ReaderEndpoint"] = json!(loopback_address(port)?);
@@ -913,6 +918,9 @@ pub(super) async fn dispatch(
         if matches!(action,"DeleteDBCluster"|"StopDBCluster"|"StartDBCluster"|"FailoverDBCluster"|"ModifyDBCluster"|"RebootDBCluster") {
             let current=load(&*store.lock()?,ctx,"cluster",&cluster_name(ctx,required(input,"DBClusterIdentifier")?)?)?;
             regional::guard(&current, action)?;
+            if matches!(action,"DeleteDBCluster"|"StopDBCluster") {
+                crate::rds::shard_groups::guard(&*store.lock()?,ctx,required(&current,"DBClusterIdentifier")?)?;
+            }
             if current.get("GlobalClusterIdentifier").is_some() {
                 if action=="DeleteDBCluster"||matches!(action,"StopDBCluster"|"StartDBCluster"|"FailoverDBCluster") {return Err(crate::rds::global::state("Detach the regional cluster or use the global topology operation"));}
                 if action=="ModifyDBCluster"||action=="RebootDBCluster" {return Err(Error::unsupported("Regional modification or reboot while attached to a global cluster"));}

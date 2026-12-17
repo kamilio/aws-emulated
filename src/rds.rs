@@ -20,6 +20,7 @@ mod global;
 mod backups;
 mod maintenance;
 mod capacity_reservations;
+mod shard_groups;
 pub use protocol::{respond, router};
 
 #[cfg(any(feature = "discovery", all(feature = "secretsmanager", feature = "kms")))]
@@ -66,6 +67,7 @@ fn handle_checked(
     network::recheck(&tx, ctx, prepared)?;
     capacity_reservations::refresh(&tx, ctx)?;
     let result = match action {
+        "CreateDBShardGroup" | "DescribeDBShardGroups" | "ModifyDBShardGroup" | "DeleteDBShardGroup" | "RebootDBShardGroup" => shard_groups::handle(&tx, ctx, action, input)?,
         "CreateDBCapacityReservation" | "DescribeDBCapacityReservations" | "ModifyDBCapacityReservation" | "CancelDBCapacityReservation" => capacity_reservations::handle(&tx, ctx, action, input)?,
         "DescribePendingMaintenanceActions" | "ApplyPendingMaintenanceAction" => maintenance::handle(&tx,ctx,action,input)?,
         "DescribeEvents" => events::describe(&tx, ctx, input)?,
@@ -386,7 +388,9 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
     let document: Option<String> = db.query_row("SELECT document FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;
     let document = document.ok_or_else(|| {
         let mut error = Error::new(
-            if kind == "og" {
+            if kind == "shard-group" {
+                "DBShardGroupNotFoundFault"
+            } else if kind == "og" {
                 "OptionGroupNotFoundFault"
             } else if kind == "es" {
                 "SubscriptionNotFound"
@@ -438,7 +442,9 @@ fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error>
 fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
     match load(db, ctx, kind, name) {
         Ok(_) => Err(Error::new(
-            if kind == "og" {
+            if kind == "shard-group" {
+                "DBShardGroupAlreadyExistsFault"
+            } else if kind == "og" {
                 "OptionGroupAlreadyExistsFault"
             } else if matches!(kind, "pg" | "cluster-pg") {
                 "DBParameterGroupAlreadyExists"
@@ -542,7 +548,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup" | "ri" | "blue-green-deployment") || name.is_empty() {
+    if !matches!(kind, "shard-group" | "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup" | "ri" | "blue-green-deployment") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
