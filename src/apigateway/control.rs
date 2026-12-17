@@ -119,6 +119,7 @@ pub(crate) fn dispatch(
         };
     }
     match p[2] {
+        "gatewayresponses" => responses::control(db, ctx, aid, method, uri, &p, input),
         "models" | "requestvalidators" => models::control(db, ctx, aid, method, uri, &p, input),
         "authorizers" => authorizers::control(db, ctx, aid, method, uri, &p, input),
         "resources" => resource_control(db, ctx, aid, method, uri, &p, input),

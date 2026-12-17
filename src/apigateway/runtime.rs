@@ -89,6 +89,7 @@ pub async fn invoke_discovered(
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
+    let mut gateway_responses = Vec::new();
     let result=async{
         if body.len()>LIMIT{return Err(failure(StatusCode::PAYLOAD_TOO_LARGE,"Request exceeds 10 MiB"));}
         let mut decoded_headers = headers.clone();
@@ -118,6 +119,7 @@ pub async fn invoke_discovered(
             }
         }
         request.api_key=usage::admit(store,&request,defined,snapshot["api"]["apiKeySource"].as_str().unwrap_or("HEADER"))?;
+        gateway_responses = resources(&*store.lock()?, aid, "gatewayresponses")?;
         request_validation::validate(&request,defined,&snapshot)?;
         let integration=defined.get("methodIntegration").ok_or_else(gateway)?;
         let response = if integration["type"]=="MOCK" {mapping::mock(&request,&snapshot["api"],defined,integration)} else {
@@ -146,7 +148,7 @@ pub async fn invoke_discovered(
         }?;
         compression::response(response, method, headers, snapshot["api"]["minimumCompressionSize"].as_u64()).await
     }.await;
-    let mut response = result.unwrap_or_else(error_response);
+    let mut response = result.unwrap_or_else(|error| responses::render(error, &gateway_responses, &request_id));
     response
         .headers_mut()
         .insert("x-amzn-requestid", request_id.parse().expect("UUID"));
