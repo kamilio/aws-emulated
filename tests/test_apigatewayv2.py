@@ -83,7 +83,7 @@ def test_auto_deployment_quick_create_and_atomic_validation(emulator):
     updated = api.get_stage(ApiId=aid, StageName='$default')
     assert updated['DeploymentId'] != stage['DeploymentId']
     error('BadRequestException', api.update_stage, ApiId=aid, StageName='$default', DeploymentId=stage['DeploymentId'])
-    error('NotImplemented', api.create_api, Name='websocket', ProtocolType='WEBSOCKET', RouteSelectionExpression='$request.body.action')
+    error('BadRequestException', api.create_api, Name='websocket', ProtocolType='WEBSOCKET')
     error('BadRequestException', api.create_api, Name='bad-quick', ProtocolType='HTTP', Target='ftp://invalid')
     error('NotImplemented', api.create_route, ApiId=aid, RouteKey='GET /private', AuthorizationType='AWS_IAM')
     error('BadRequestException', api.create_route, ApiId=aid, RouteKey='GET /{proxy+}/invalid')

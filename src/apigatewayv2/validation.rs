@@ -227,13 +227,13 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
     {
         return Err(invalid("Invalid API name"));
     }
-    if value.get("protocolType").is_some_and(|v| v != "HTTP") {
-        return Err(Error::unsupported("WebSocket APIs"));
+    if value.get("protocolType").is_some_and(|v| v != "HTTP" && v != "WEBSOCKET") {
+        return Err(invalid("Invalid protocolType"));
     }
     if value.get("ipAddressType").is_some_and(|v| v != "ipv4") {
         return Err(Error::unsupported("Dual-stack APIs"));
     }
-    if value
+    if value["protocolType"] != "WEBSOCKET" && value
         .get("routeSelectionExpression")
         .is_some_and(|v| v != "$request.method $request.path")
     {

@@ -56,6 +56,14 @@ pub(super) fn dispatch(
             validation::validate("apis", input)?;
             required(input, "name")?;
             required(input, "protocolType")?;
+            if input["protocolType"] == "WEBSOCKET" {
+                required(input, "routeSelectionExpression")?;
+                for key in ["target", "routeKey", "corsConfiguration"] {
+                    if input.get(key).is_some() {
+                        return Err(invalid(format!("{key} is not supported for WebSocket APIs")));
+                    }
+                }
+            }
             if input.get("routeKey").is_some() && input.get("target").is_none() {
                 return Err(invalid("routeKey requires a quick-create target"));
             }
@@ -102,7 +110,17 @@ pub(super) fn dispatch(
             match method.as_str() {
                 "GET" => endpoint(ctx, api_value),
                 "PATCH" => {
-                    validation::validate("apis", input)?;
+                    let mut updated = api_value.clone();
+                    merge(&mut updated, input);
+                    validation::validate("apis", &updated)?;
+                    if updated["protocolType"] == "WEBSOCKET" {
+                        required(&updated, "routeSelectionExpression")?;
+                        for key in ["target", "routeKey", "corsConfiguration"] {
+                            if input.get(key).is_some() {
+                                return Err(invalid(format!("{key} is not supported for WebSocket APIs")));
+                            }
+                        }
+                    }
                     if input.get("protocolType").is_some() {
                         return Err(invalid("Cannot update protocolType"));
                     }
@@ -162,6 +180,15 @@ pub(super) fn dispatch(
             }
         } else {
             let kind = &path[3];
+            if kind == "models" {
+                if api_value["protocolType"] != "WEBSOCKET" {
+                    return Err(invalid("Models are only supported for WebSocket APIs"));
+                }
+                return models::dispatch(db, ctx, method, uri, &path, input);
+            }
+            if api_value["protocolType"] == "WEBSOCKET" {
+                return Err(Error::unsupported("WebSocket resources other than models"));
+            }
             if path.len() == 7
                 && kind == "stages"
                 && path[5] == "routesettings"
