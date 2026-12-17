@@ -1072,6 +1072,10 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS logs_syslog_configurations (
+                group_id TEXT PRIMARY KEY REFERENCES logs_groups(id) ON DELETE CASCADE,
+                document TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS logs_anomaly_detectors(
                 arn TEXT NOT NULL PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,
                 group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,

@@ -23,6 +23,7 @@ mod fields;
 mod aggregate;
 mod sources;
 mod storage_tier;
+mod syslog;
 mod live;
 mod lookup;
 pub use live::start as start_live_tail;
@@ -253,6 +254,7 @@ fn dispatch_prepared(
         "CreateLogAnomalyDetector"|"DeleteLogAnomalyDetector"|"GetLogAnomalyDetector"|"ListAnomalies"|"ListLogAnomalyDetectors"|"UpdateAnomaly"|"UpdateLogAnomalyDetector"=>anomalies::handle(db,ctx,action,input)?,
         "TagResource"|"UntagResource"|"ListTagsForResource" if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":anomaly-detector:"))=>anomalies::handle(db,ctx,action,input)?,
         "GetStorageTierPolicy" | "PutStorageTierPolicy" => storage_tier::handle(db,ctx,action,input)?,
+        "PutSyslogConfiguration" | "DeleteSyslogConfiguration" | "ListSyslogConfigurations" => syslog::handle(db,ctx,action,input)?,
         "CreateLookupTable" | "UpdateLookupTable" | "DeleteLookupTable" | "GetLookupTable" | "DescribeLookupTables" => lookup::handle(db,ctx,action,input)?,
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":lookup-table:")) => lookup::handle(db,ctx,action,input)?,
@@ -494,7 +496,29 @@ fn dispatch_prepared(
 
 fn expire_events(db: &Connection, ctx: &Context) -> Result<(), Error> {
     // Expiration is immediate locally; AWS can retain expired storage for up to 72 hours.
-    db.execute("DELETE FROM logs_events WHERE id IN (SELECT e.id FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE g.account=?1 AND g.region=?2 AND json_extract(g.document,'$.retentionInDays') IS NOT NULL AND e.timestamp < ?3-json_extract(g.document,'$.retentionInDays')*86400000)",params![ctx.account,ctx.region,now()])?;
+    // Only streams whose oldest event crossed the cutoff need an indexed range delete.
+    let mut expired = db.prepare(
+        "SELECT s.id, ?3-json_extract(g.document,'$.retentionInDays')*86400000 AS cutoff
+         FROM logs_groups g JOIN logs_streams s ON s.group_id=g.id
+         WHERE g.account=?1 AND g.region=?2 AND json_extract(g.document,'$.retentionInDays') IS NOT NULL
+           AND json_extract(s.document,'$.firstEventTimestamp') < cutoff",
+    )?;
+    let streams = expired.query_map(params![ctx.account, ctx.region, now()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?.collect::<Result<Vec<_>, _>>()?;
+    if streams.is_empty() { return Ok(()); }
+    let mut delete = db.prepare("DELETE FROM logs_events WHERE stream_id=?1 AND timestamp < ?2")?;
+    let mut refresh = db.prepare(
+        "UPDATE logs_streams SET document=CASE WHEN first IS NULL
+            THEN json_remove(document,'$.firstEventTimestamp','$.lastEventTimestamp')
+            ELSE json_set(document,'$.firstEventTimestamp',first) END
+         FROM (SELECT min(timestamp) AS first FROM logs_events WHERE stream_id=?1)
+         WHERE id=?1",
+    )?;
+    for (stream, cutoff) in streams {
+        delete.execute(params![stream, cutoff])?;
+        refresh.execute([stream])?;
+    }
     Ok(())
 }
 

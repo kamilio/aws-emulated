@@ -205,3 +205,35 @@ def test_log_batch_storage_failure_rolls_back_earlier_events_and_metadata(emulat
     with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_batch')
     api.put_log_events(logGroupName=name, logStreamName='app', logEvents=batch)
     assert messages(api.get_log_events(logGroupName=name, logStreamName='app', startFromHead=True)) == ['original', 'first', 'fail', 'last']
+
+
+def test_retention_refreshes_stream_bounds_and_preserves_write_position(emulator, name):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    setup(api, name, ('mixed', 'empty', 'recent'))
+    now = int(time.time() * 1000)
+    old = now - 2 * 86400000
+
+    def write(stream, stamp):
+        return api.put_log_events(logGroupName=name, logStreamName=stream,
+                                  logEvents=[{'timestamp': stamp, 'message': stream}])['nextSequenceToken']
+
+    write('mixed', now - 1000)
+    write('mixed', old)
+    token = write('empty', old)
+    write('recent', now)
+    api.put_retention_policy(logGroupName=name, retentionInDays=1)
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    streams = api.describe_log_streams(logGroupName=name, orderBy='LastEventTime', descending=True)['logStreams']
+    assert [s['logStreamName'] for s in streams] == ['recent', 'mixed', 'empty']
+    recent, mixed, empty = streams
+    assert recent['firstEventTimestamp'] == recent['lastEventTimestamp'] == now
+    assert mixed['firstEventTimestamp'] == mixed['lastEventTimestamp'] == now - 1000
+    assert 'firstEventTimestamp' not in empty and 'lastEventTimestamp' not in empty
+    assert empty['uploadSequenceToken'] == token
+    assert messages(api.filter_log_events(logGroupName=name)) == ['mixed', 'recent']
+    write('empty', now + 1000)
+    revived = api.describe_log_streams(logGroupName=name, logStreamNamePrefix='empty')['logStreams'][0]
+    assert revived['firstEventTimestamp'] == revived['lastEventTimestamp'] == now + 1000

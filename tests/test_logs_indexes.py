@@ -82,3 +82,23 @@ def test_encrypted_index_values_and_atomic_ingestion(emulator,name):
         assert db.execute('SELECT count(*) FROM logs_events').fetchone()[0]==1
         db.execute('DROP TRIGGER index_unavailable')
     assert execute(api,name,"filterIndex customer = 'failed'")==[]
+
+
+def test_retention_removes_indexed_events_before_query(emulator, name):
+    import time
+
+    _, endpoint, state = emulator()
+    api = client(endpoint)
+    setup(api, name)
+    api.put_index_policy(logGroupIdentifier=name, policyDocument=json.dumps({'Fields': ['job']}))
+    now = int(time.time())
+    put(api, name, [{'job': 'expired'}] * 200, start=(now - 2 * 86400) * 1000)
+    put(api, name, [{'job': 'current'}])
+    query = "filterIndex job IN ['expired', 'current'] | fields job"
+    assert len(rows(wait(api, start(api, name, query, startTime=now - 3 * 86400)))) == 201
+    api.put_retention_policy(logGroupName=name, retentionInDays=1)
+    result = wait(api, start(api, name, query, startTime=now - 3 * 86400))
+    assert [row['job'] for row in rows(result)] == ['current']
+    assert result['statistics']['recordsScanned'] == 1
+    with sqlite3.connect(state) as db:
+        assert db.execute("SELECT count(*) FROM logs_index_entries WHERE field='job'").fetchone()[0] == 1
