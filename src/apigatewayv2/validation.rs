@@ -364,6 +364,141 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
     }
     Ok(())
 }
+pub(super) fn websocket(kind: &str, value: &Value) -> Result<(), Error> {
+    let fields: &[&str] = match kind {
+        "routes" => &[
+            "routeId", "routeKey", "target", "authorizationType", "authorizerId",
+            "authorizationScopes", "apiKeyRequired", "operationName", "apiGatewayManaged",
+            "modelSelectionExpression", "requestModels", "requestParameters",
+            "routeResponseSelectionExpression",
+        ],
+        "integrations" => &[
+            "integrationId", "apiGatewayManaged", "integrationType", "integrationUri",
+            "integrationMethod", "payloadFormatVersion", "timeoutInMillis", "connectionType",
+            "connectionId", "credentialsArn", "description", "contentHandlingStrategy",
+            "passthroughBehavior", "requestParameters", "requestTemplates",
+            "templateSelectionExpression", "integrationResponseSelectionExpression",
+        ],
+        _ => return Err(Error::unsupported(kind)),
+    };
+    for (key, v) in value.as_object().ok_or_else(|| invalid("Expected object"))? {
+        if !fields.contains(&key.as_str()) {
+            return Err(Error::unsupported(&format!("{kind}.{key}")));
+        }
+        match key.as_str() {
+            "apiKeyRequired" | "apiGatewayManaged" => {
+                if !v.is_boolean() {
+                    return Err(invalid(format!("{key} must be a boolean")));
+                }
+            }
+            "timeoutInMillis" => {
+                if v.as_u64().is_none_or(|n| !(50..=29000).contains(&n)) {
+                    return Err(invalid("timeoutInMillis must be between 50 and 29000"));
+                }
+            }
+            "authorizationScopes" => {
+                if v.as_array().is_none_or(|items| items.iter().any(|v| !v.is_string())) {
+                    return Err(invalid("authorizationScopes must be an array of strings"));
+                }
+            }
+            "requestParameters" if kind == "routes" => {
+                let parameters = v.as_object()
+                    .ok_or_else(|| invalid("requestParameters must be an object"))?;
+                for (name, parameter) in parameters {
+                    let parameter = parameter.as_object()
+                        .ok_or_else(|| invalid("Route request parameters must be objects"))?;
+                    if name.is_empty()
+                        || parameter.keys().any(|key| key != "required")
+                        || parameter.get("required").is_some_and(|v| !v.is_boolean())
+                    {
+                        return Err(invalid("Invalid route request parameter"));
+                    }
+                }
+            }
+            "requestParameters" | "requestTemplates" | "requestModels" => {
+                let mappings = v.as_object()
+                    .ok_or_else(|| invalid(format!("{key} must be an object")))?;
+                if mappings.iter().any(|(key, value)| key.is_empty() || !value.is_string()) {
+                    return Err(invalid(format!("{key} must map names to strings")));
+                }
+            }
+            _ => {
+                if !v.is_string() {
+                    return Err(invalid(format!("{key} must be a string")));
+                }
+            }
+        }
+    }
+    if kind == "routes" {
+        if let Some(key) = value["routeKey"].as_str()
+            && (key.is_empty() || key.len() > 128 || key.chars().any(char::is_control)
+                || (key.starts_with('$') && !["$connect", "$disconnect", "$default"].contains(&key)))
+        {
+            return Err(invalid("Invalid WebSocket routeKey"));
+        }
+        if value.get("authorizationType")
+            .is_some_and(|v| v != "NONE" && v != "AWS_IAM" && v != "CUSTOM")
+        {
+            return Err(invalid("Invalid WebSocket authorizationType"));
+        }
+        if value.get("routeKey").is_some_and(|v| v != "$connect")
+            && value.get("authorizationType").is_some_and(|v| v != "NONE")
+        {
+            return Err(invalid("WebSocket authorization requires the $connect route"));
+        }
+        if let Some(target) = value["target"].as_str()
+            && !target.is_empty()
+            && target.strip_prefix("integrations/").is_none_or(|id| id.is_empty() || id.contains('/'))
+        {
+            return Err(invalid("Invalid route target"));
+        }
+    } else {
+        if value.get("integrationType")
+            .is_some_and(|v| !["MOCK", "HTTP", "HTTP_PROXY", "AWS", "AWS_PROXY"].contains(&v.as_str().unwrap_or_default()))
+        {
+            return Err(invalid("Invalid integrationType"));
+        }
+        if value.get("connectionType").is_some_and(|v| v != "INTERNET" && v != "VPC_LINK") {
+            return Err(invalid("Invalid connectionType"));
+        }
+        if value.get("contentHandlingStrategy")
+            .is_some_and(|v| v != "CONVERT_TO_BINARY" && v != "CONVERT_TO_TEXT")
+        {
+            return Err(invalid("Invalid contentHandlingStrategy"));
+        }
+        if value.get("passthroughBehavior")
+            .is_some_and(|v| v != "WHEN_NO_MATCH" && v != "WHEN_NO_TEMPLATES" && v != "NEVER")
+        {
+            return Err(invalid("Invalid passthroughBehavior"));
+        }
+        if value.get("payloadFormatVersion").is_some_and(|v| v != "1.0") {
+            return Err(invalid("WebSocket integrations require payloadFormatVersion 1.0"));
+        }
+        if let Some(method) = value["integrationMethod"].as_str()
+            && !["ANY", "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"].contains(&method)
+        {
+            return Err(invalid("Invalid integrationMethod"));
+        }
+        if let Some(uri) = value["integrationUri"].as_str() {
+            if value["integrationType"] == "HTTP" || value["integrationType"] == "HTTP_PROXY" {
+                let url = url::Url::parse(uri).map_err(|_| invalid("Invalid integration URI"))?;
+                if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
+                    || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some()
+                {
+                    return Err(invalid("Invalid HTTP integration URI"));
+                }
+            } else if value["integrationType"] == "AWS_PROXY" {
+                lambda_arn(uri)?;
+                if value.get("integrationMethod").is_some_and(|v| v != "POST") {
+                    return Err(invalid("Lambda integrations require POST"));
+                }
+            } else if value["integrationType"] == "AWS" && !uri.starts_with("arn:") {
+                return Err(invalid("AWS integrations require an ARN"));
+            }
+        }
+    }
+    Ok(())
+}
 pub(super) fn lambda_arn(uri: &str) -> Result<&str, Error> {
     let arn = if uri.contains(":apigateway:") {
         uri.split_once("/functions/")
