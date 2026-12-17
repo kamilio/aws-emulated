@@ -8,7 +8,7 @@ from test_ses_tenants import client, send, start
 
 def classic_destination(enabled=True):
     return dict(Name='events', Enabled=enabled, MatchingEventTypes=['send', 'renderingFailure'],
-                SNSDestination={'TopicArn': 'arn:aws:sns:us-east-1:000000000000:local'})
+                SNSDestination={'TopicARN': 'arn:aws:sns:us-east-1:000000000000:local'})
 
 
 def describe(api):
@@ -27,7 +27,7 @@ def test_classic_v2_interchange_restart_and_scope(emulator):
     assert describe(api) == [classic_destination()]
     assert 'EventDestinations' not in api.describe_configuration_set(**args)
     value = dict(Enabled=True, MatchingEventTypes=['SEND', 'RENDERING_FAILURE'],
-                 SnsDestination=classic_destination()['SNSDestination'])
+                 SnsDestination={'TopicArn':classic_destination()['SNSDestination']['TopicARN']})
     assert v2.get_configuration_set_event_destinations(**args)['EventDestinations'] == [dict(Name='events', **value)]
     error('EventDestinationAlreadyExists', api.create_configuration_set_event_destination,
           **args, EventDestination=classic_destination())
@@ -94,3 +94,18 @@ def test_classic_cloudwatch_publication_and_v2_disable(emulator):
             Dimensions=[dict(Name='stage', Value=value)], StartTime=now-dt.timedelta(minutes=2),
             EndTime=now+dt.timedelta(minutes=1), Period=60, Statistics=['Sum'])
         assert sum(point['Sum'] for point in data['Datapoints']) == 1
+
+
+def test_firehose_destination_uses_version_specific_arn_fields(emulator):
+    _, endpoint, _, v2 = start(emulator)
+    api = client(endpoint, 'ses')
+    args = dict(ConfigurationSetName='local')
+    v2.create_configuration_set(**args)
+    role = 'arn:aws:iam::000000000000:role/local'
+    stream = 'arn:aws:firehose:us-east-1:000000000000:deliverystream/events'
+    dest = dict(Name='events', Enabled=True, MatchingEventTypes=['send'],
+                KinesisFirehoseDestination=dict(IAMRoleARN=role, DeliveryStreamARN=stream))
+    api.create_configuration_set_event_destination(**args, EventDestination=dest)
+    assert describe(api) == [dest]
+    stored = v2.get_configuration_set_event_destinations(**args)['EventDestinations'][0]
+    assert stored['KinesisFirehoseDestination'] == dict(IamRoleArn=role, DeliveryStreamArn=stream)

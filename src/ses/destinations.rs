@@ -93,6 +93,17 @@ pub(super) fn classic(destination: &mut Value, to_v2: bool) -> Result<(), Error>
     let object = destination.as_object_mut().ok_or_else(|| invalid("EventDestination must be an object"))?;
     let (from, to) = if to_v2 { ("SNSDestination", "SnsDestination") } else { ("SnsDestination", "SNSDestination") };
     if let Some(value) = object.remove(from) { object.insert(to.into(), value); }
+    for (field,classic,v2) in [
+        (to, "TopicARN", "TopicArn"),
+        ("KinesisFirehoseDestination", "IAMRoleARN", "IamRoleArn"),
+        ("KinesisFirehoseDestination", "DeliveryStreamARN", "DeliveryStreamArn"),
+    ] {
+        let (source,target)=if to_v2 {(classic,v2)} else {(v2,classic)};
+        if let Some(target_fields)=object.get_mut(field).and_then(Value::as_object_mut)
+            && let Some(value)=target_fields.remove(source) {
+            target_fields.insert(target.into(),value);
+        }
+    }
     if let Some(events) = destination["MatchingEventTypes"].as_array_mut() {
         for event in events {
             let pairs = [("send", "SEND"), ("reject", "REJECT"), ("bounce", "BOUNCE"),
