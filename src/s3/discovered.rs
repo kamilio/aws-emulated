@@ -39,6 +39,9 @@ async fn handle_request(
         return response;
     }
     let ctx = &resolved;
+    if *method == Method::POST && uri.path() == "/WriteGetObjectResponse" {
+        return super::handle_prepared(store, ctx, method, uri, headers, body, None, false);
+    }
     if *method == Method::POST && header(headers,"x-amz-target") == cloudfront_logs::TARGET {
         return cloudfront_logs::handle_discovered(store,services,ctx,&body).await;
     }

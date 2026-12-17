@@ -114,6 +114,7 @@ pub fn router(
 }
 
 pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    if *method == Method::POST && uri.path() == "/WriteGetObjectResponse" { return true; }
     if header(headers, "x-amz-target").starts_with("AwsEmulatedTagging.") { return false; }
     if website::bucket(uri, headers).is_some() {
         return true;
@@ -259,6 +260,16 @@ fn dispatch(
     prepared: Option<&encryption::Prepared>,
     post: bool,
 ) -> Result<Response, Error> {
+    if *method == Method::POST && uri.path() == "/WriteGetObjectResponse" {
+        for name in ["x-amz-request-route", "x-amz-request-token"] {
+            if header(headers, name).is_empty() {
+                return Err(s3_error(StatusCode::BAD_REQUEST, "InvalidRequest", &format!("{name} is required")));
+            }
+        }
+        // This API completes a pending Object Lambda GetObject; it never creates an S3 object.
+        // Object Lambda invocations are not implemented, so no matching output request exists.
+        return Err(s3_error(StatusCode::BAD_REQUEST, "ValidationError", "Invalid token"));
+    }
     if control::is_request(uri, headers) {
         return control::dispatch(store, ctx, method, uri, headers, body);
     }
