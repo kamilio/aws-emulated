@@ -228,6 +228,7 @@ def test_native_destination_crash_during_large_slot_migration(streams):
 @pytest.mark.parametrize('protocol', [2, 3])
 def test_native_stream_delivery_and_pubsub_during_resharding(emulator, engine, protocol):
     import os
+    from contextlib import ExitStack
     from test_elasticache import runtime
     from test_sns import client
 
@@ -261,7 +262,7 @@ def test_native_stream_delivery_and_pubsub_during_resharding(emulator, engine, p
     with redis.RedisCluster(host=address['Address'], port=address['Port'], protocol=protocol,
                             socket_timeout=10) as connection, \
             redis.Redis(host=subscriber['Address'], port=subscriber['Port'], protocol=protocol,
-                        socket_timeout=10) as listener, listener.pubsub() as subscription:
+                        socket_timeout=10) as listener, listener.pubsub() as subscription, ExitStack() as sockets:
         connection.xgroup_create(key, 'workers', id='0', mkstream=True)
         deleted = connection.xadd(key, {'payload': 'deleted pending delivery'})
         connection.xreadgroup('workers', 'lost-worker', {key: '>'})
@@ -269,17 +270,37 @@ def test_native_stream_delivery_and_pubsub_during_resharding(emulator, engine, p
         subscription.psubscribe(b'events:*')
         assert subscription.get_message(timeout=5)['type'] == 'psubscribe'
 
+        # redis-py 7.4 cannot resolve ASK for a new shard outside its cached topology.
+        # Start at the retained node and follow only explicit server redirects.
+        nodes = {}
+
+        def routed(command, *args, **kwargs):
+            node = listener
+            for _ in range(8):
+                try:
+                    return getattr(node, command)(*args, **kwargs)
+                except redis.exceptions.AskError as redirect:
+                    assert redirect.slot_id == redis.crc.key_slot(key.encode())
+                    if redirect.node_addr not in nodes:
+                        nodes[redirect.node_addr] = sockets.enter_context(redis.Redis(
+                            host=redirect.host, port=redirect.port, protocol=protocol,
+                            single_connection_client=True, socket_timeout=10))
+                    node = nodes[redirect.node_addr]
+                    if not isinstance(redirect, redis.exceptions.MovedError):
+                        node.execute_command('ASKING')
+            pytest.fail('Slot redirect loop')
+
         def deliver():
             delivered = []
             while not stopped.is_set():
                 payload = str(len(delivered)).encode() + b'\x00\xff'
-                message = connection.eval(script, 1, key, payload, channel)
+                message = routed("eval", script, 1, key, payload, channel)
                 notification = subscription.get_message(ignore_subscribe_messages=True, timeout=5)
                 assert notification is not None
                 assert notification['type'] == 'pmessage'
                 assert notification['channel'] == channel
                 assert notification['data'] == payload
-                result = connection.xreadgroup('workers', 'lost-worker', {key: '>'}, count=1)
+                result = routed('xreadgroup', 'workers', 'lost-worker', {key: '>'}, count=1)
                 entries = list(result.values())[0][0] if protocol == 3 else result[0][1]
                 assert entries == [(message, {b'payload': payload})]
                 delivered.append((message, {b'payload': payload}))
@@ -294,7 +315,8 @@ def test_native_stream_delivery_and_pubsub_during_resharding(emulator, engine, p
                 api.modify_replication_group_shard_configuration(
                     ReplicationGroupId='streams', NodeGroupCount=3, ApplyImmediately=True)
                 ready(api, 3)
-                assert not worker.done(), 'Stream delivery failed during scale-out'
+                if worker.done():
+                    worker.result()
                 api.modify_replication_group_shard_configuration(
                     ReplicationGroupId='streams', NodeGroupCount=1, ApplyImmediately=True,
                     NodeGroupsToRetain=['0001'])
@@ -305,13 +327,13 @@ def test_native_stream_delivery_and_pubsub_during_resharding(emulator, engine, p
             delivered = worker.result(timeout=15)
         assert delivered
         # The original pattern subscription survives both topology changes.
-        connection.publish(channel, b'after migration')
+        listener.publish(channel, b'after migration')
         assert subscription.get_message(ignore_subscribe_messages=True, timeout=5)['data'] == b'after migration'
-        assert connection.xpending(key, 'workers')['pending'] == len(delivered) + 1
-        claimed = connection.xautoclaim(key, 'workers', 'replacement', min_idle_time=0,
+        assert listener.xpending(key, 'workers')['pending'] == len(delivered) + 1
+        claimed = listener.xautoclaim(key, 'workers', 'replacement', min_idle_time=0,
                                        count=len(delivered) + 1)
         assert claimed == [b'0-0', delivered, [deleted]]
-        assert connection.xack(key, 'workers', *(message for message, _ in delivered)) == len(delivered)
-        assert connection.xpending(key, 'workers')['pending'] == 0
-        assert connection.xrange(key) == delivered
+        assert listener.xack(key, 'workers', *(message for message, _ in delivered)) == len(delivered)
+        assert listener.xpending(key, 'workers')['pending'] == 0
+        assert listener.xrange(key) == delivered
     api.delete_replication_group(ReplicationGroupId='streams')
