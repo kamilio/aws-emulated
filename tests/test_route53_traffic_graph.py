@@ -3,7 +3,7 @@ import json
 import dns.rcode
 import pytest
 
-from test_route53 import client, error
+from test_route53 import change, client, error, record
 from test_route53_dns import query, start, values
 from test_route53_traffic import instance
 
@@ -81,3 +81,58 @@ def test_weighted_shared_multivalue_child_aaaa_and_unreachable_rules(emulator):
     assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] == before
     for tcp in [False, True]:
         assert query(host, port, 'app.traffic.test', 'AAAA', tcp=tcp).rcode() == dns.rcode.NXDOMAIN
+
+
+def test_nested_cname_chain_resolves_without_exposing_intermediate_names(emulator):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='chain')['HostedZone']['Id']
+    change(api, zone, ('CREATE', record('destination.traffic.test')))
+    rules = {'leaf': {'RuleType': 'weighted', 'Items': [{'EndpointReference': 'target', 'Weight': 1}]}}
+    child = 'leaf'
+    for i in range(16):
+        parent = f'chain-{i}'
+        rules[parent] = {'RuleType': 'weighted', 'Items': [{'RuleReference': child, 'Weight': 1}]}
+        child = parent
+    doc = dict(AWSPolicyFormatVersion='2023-05-09', RecordType='CNAME', StartRule=child,
+               Endpoints={'target': {'Type': 'value', 'Value': 'destination.traffic.test.'}}, Rules=rules)
+    policy = api.create_traffic_policy(Name='chain', Document=json.dumps(doc))['TrafficPolicy']
+    item = instance(api, zone, policy)['TrafficPolicyInstance']
+    for tcp in [False, True]:
+        answer = query(host, port, 'app.traffic.test', tcp=tcp)
+        assert values(answer) == {'destination.traffic.test.', '192.0.2.10'}
+        assert [str(rr.name) for rr in answer.answer] == ['app.traffic.test.', 'destination.traffic.test.']
+        assert values(query(host, port, 'app.traffic.test', 'CNAME', tcp=tcp)) == {'destination.traffic.test.'}
+    rules['extra'] = {'RuleType': 'weighted', 'Items': [{'RuleReference': child, 'Weight': 1}]}
+    doc['StartRule'] = 'extra'
+    error('InvalidTrafficPolicyDocument', api.create_traffic_policy_version,
+          Id=policy['Id'], Document=json.dumps(doc))
+    api.delete_traffic_policy_instance(Id=item['Id'])
+    assert values(query(host, port, 'destination.traffic.test')) == {'192.0.2.10'}
+
+
+def test_nested_policy_at_record_batch_limit_and_oversized_update_rollback(emulator):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='wide')['HostedZone']['Id']
+    branches = [{'RuleReference': f'pool{i}', 'Weight': 1} for i in range(10)]
+    rules = {'root': {'RuleType': 'weighted', 'Items': branches}}
+    endpoints = {str(i): {'Type': 'value', 'Value': f'192.0.2.{i}'} for i in range(1, 101)}
+    for branch in branches:
+        rules[branch['RuleReference']] = {'RuleType': 'weighted', 'Items': [
+            {'EndpointReference': str(i), 'Weight': int(i == 1)} for i in range(1, 100)]}
+    doc = dict(AWSPolicyFormatVersion='2015-10-01', RecordType='A', StartRule='root',
+               Endpoints=endpoints, Rules=rules)
+    policy = api.create_traffic_policy(Name='wide', Document=json.dumps(doc))['TrafficPolicy']
+    item = instance(api, zone, policy)['TrafficPolicyInstance']
+    assert api.get_hosted_zone(Id=zone)['HostedZone']['ResourceRecordSetCount'] == 1002
+    assert values(query(host, port, 'app.traffic.test')) == {'192.0.2.1'}
+    rules['pool0']['Items'].append({'EndpointReference': '100', 'Weight': 1})
+    api.create_traffic_policy_version(Id=policy['Id'], Document=json.dumps(doc))
+    error('InvalidChangeBatch', api.update_traffic_policy_instance, Id=item['Id'], TTL=55,
+          TrafficPolicyId=policy['Id'], TrafficPolicyVersion=2)
+    assert api.get_traffic_policy_instance(Id=item['Id'])['TrafficPolicyInstance'] == item
+    assert api.get_hosted_zone(Id=zone)['HostedZone']['ResourceRecordSetCount'] == 1002
+    assert values(query(host, port, 'app.traffic.test')) == {'192.0.2.1'}
+    api.delete_traffic_policy_instance(Id=item['Id'])
+    assert api.get_hosted_zone(Id=zone)['HostedZone']['ResourceRecordSetCount'] == 2

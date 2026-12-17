@@ -438,12 +438,15 @@ impl Resolver<'_> {
         if kind != RecordType::CNAME
             && let Some(cname) = owned.iter().find(|r| r["Type"] == "CNAME")
         {
-            let cname = wire_record(name, cname)?;
-            let target = match &cname[0].data {
-                RData::CNAME(c) => c.0.clone(),
+            if let Some(alias) = cname.get("AliasTarget") {
+                self.alias(name, RecordType::CNAME, alias, response, depth)?;
+            } else {
+                response.answers.extend(wire_record(name, cname)?);
+            }
+            let target = match response.answers.last().map(|record| &record.data) {
+                Some(RData::CNAME(c)) => c.0.clone(),
                 _ => return Err(Error::internal("Invalid CNAME")),
             };
-            response.answers.extend(cname);
             self.resolve(&target, kind, None, response, depth + 1)?;
             return Ok(());
         }

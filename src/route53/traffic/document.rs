@@ -3,7 +3,13 @@ fn bad(message: impl Into<String>) -> Error {
     Error::new("InvalidTrafficPolicyDocument", message)
 }
 /// Compile supported Traffic Flow rules to the same records as manual DNS changes.
-pub(super) fn compile(raw: &str, name: &str, ttl: u64) -> Result<Vec<Value>, Error> {
+pub(super) fn compile(
+    raw: &str,
+    name: &str,
+    ttl: u64,
+    zone_id: &str,
+    zone: &str,
+) -> Result<Vec<Value>, Error> {
     if raw.is_empty() || raw.len() > 102400 {
         return Err(bad(
             "Traffic policy document must contain 1 to 102400 bytes",
@@ -57,11 +63,6 @@ pub(super) fn compile(raw: &str, name: &str, ttl: u64) -> Result<Vec<Value>, Err
         {
             return Err(Error::unsupported("Traffic Flow endpoint options"));
         }
-        let zone = name
-            .split_once('.')
-            .map(|(_, zone)| zone)
-            .filter(|zone| !zone.is_empty())
-            .unwrap_or(name);
         let record=control::canonical_record(&json!({"Name":name,"Type":kind,"TTL":ttl,"ResourceRecords":[{"Value":required(endpoint,"Value")?}]}),zone).map_err(|e|bad(e.message))?;
         compiled.insert(id.clone(), record);
     }
@@ -69,21 +70,12 @@ pub(super) fn compile(raw: &str, name: &str, ttl: u64) -> Result<Vec<Value>, Err
         .get("Rules")
         .map(|v| v.as_object().ok_or_else(|| bad("Rules must be an object")))
         .transpose()?;
-    let mut result = match (doc.get("StartEndpoint"), doc.get("StartRule")) {
-        (Some(endpoint), None) => Some(vec![
-            compiled
-                .get(
-                    endpoint
-                        .as_str()
-                        .ok_or_else(|| bad("Invalid StartEndpoint"))?,
-                )
-                .ok_or_else(|| bad("Unknown StartEndpoint"))?
-                .clone(),
-        ]),
-        (None, Some(_)) => None,
-        _ => return Err(bad("Specify exactly one StartEndpoint or StartRule")),
-    };
+    let mut graph = BTreeMap::new();
     for (id, rule) in rules.into_iter().flatten() {
+        if id.is_empty() || id.len() > 128 {
+            return Err(bad("Invalid rule ID"));
+        }
+        let mut rows = Vec::new();
         let policy = rule["RuleType"]
             .as_str()
             .ok_or_else(|| bad("Missing RuleType"))?;
@@ -112,12 +104,10 @@ pub(super) fn compile(raw: &str, name: &str, ttl: u64) -> Result<Vec<Value>, Err
                 .collect()
         };
         for (i, item) in items.into_iter().enumerate() {
-            if item.get("RuleReference").is_some() {
-                return Err(Error::unsupported("Nested Traffic Flow rules"));
-            }
             if item.as_object().is_none_or(|v| {
                 v.keys().any(|k| match k.as_str() {
                     "EndpointReference" | "HealthCheck" => false,
+                    "RuleReference" => policy == "multivalue",
                     "Weight" => policy != "weighted",
                     "EvaluateTargetHealth" => policy == "multivalue",
                     _ => true,
@@ -131,11 +121,26 @@ pub(super) fn compile(raw: &str, name: &str, ttl: u64) -> Result<Vec<Value>, Err
             {
                 return Err(bad("EvaluateTargetHealth must be boolean"));
             }
-            let endpoint = item["EndpointReference"]
-                .as_str()
-                .and_then(|key| compiled.get(key))
-                .ok_or_else(|| bad("Unknown endpoint reference"))?;
-            let mut record = endpoint.clone();
+            let mut record = match (item.get("EndpointReference"), item.get("RuleReference")) {
+                (Some(endpoint), None) => endpoint
+                    .as_str()
+                    .and_then(|key| compiled.get(key))
+                    .ok_or_else(|| bad("Unknown endpoint reference"))?
+                    .clone(),
+                (None, Some(child)) => {
+                    let child = child
+                        .as_str()
+                        .ok_or_else(|| bad("Invalid rule reference"))?;
+                    // Resolve rule IDs to managed DNS names after checking the whole graph.
+                    json!({"Type":kind,"AliasTarget":{"HostedZoneId":zone_id,"DNSName":child,
+                        "EvaluateTargetHealth":item["EvaluateTargetHealth"].as_bool().unwrap_or(policy == "failover")}})
+                }
+                _ => {
+                    return Err(bad(
+                        "Specify exactly one EndpointReference or RuleReference",
+                    ));
+                }
+            };
             record["SetIdentifier"] = json!(format!("traffic-{i}"));
             if let Some(check) = item.get("HealthCheck") {
                 record["HealthCheckId"] = json!(
@@ -157,10 +162,76 @@ pub(super) fn compile(raw: &str, name: &str, ttl: u64) -> Result<Vec<Value>, Err
                     record["Weight"] = item["Weight"].clone();
                 }
             }
-            if doc["StartRule"] == *id {
-                result.get_or_insert_with(Vec::new).push(record);
+            rows.push(record);
+        }
+        graph.insert(id.as_str(), rows);
+    }
+    let mut heights = BTreeMap::new();
+    for id in graph.keys() {
+        height(id, &graph, &mut heights, 0)?;
+    }
+    let start = match (doc.get("StartEndpoint"), doc.get("StartRule")) {
+        (Some(endpoint), None) => {
+            return Ok(vec![
+                endpoint
+                    .as_str()
+                    .and_then(|key| compiled.remove(key))
+                    .ok_or_else(|| bad("Unknown StartEndpoint"))?,
+            ]);
+        }
+        (None, Some(rule)) => rule.as_str().ok_or_else(|| bad("Invalid StartRule"))?,
+        _ => return Err(bad("Specify exactly one StartEndpoint or StartRule")),
+    };
+    // Materialize each reachable rule once, even when several branches share it.
+    let mut names = BTreeMap::from([(start.to_owned(), name.to_owned())]);
+    let mut remaining = vec![start.to_owned()];
+    let mut result = Vec::new();
+    while let Some(id) = remaining.pop() {
+        let rows = graph
+            .remove(id.as_str())
+            .ok_or_else(|| bad("Unknown StartRule"))?;
+        for mut row in rows {
+            row["Name"] = json!(names[&id]);
+            if let Some(target) = row.get_mut("AliasTarget") {
+                let child = required(target, "DNSName")?.to_owned();
+                let owner = names.entry(child.clone()).or_insert_with(|| {
+                    remaining.push(child);
+                    format!("traffic-{}.{}", uuid::Uuid::new_v4().simple(), zone)
+                });
+                target["DNSName"] = json!(owner);
             }
+            result.push(row);
         }
     }
-    result.ok_or_else(|| bad("Unknown StartRule"))
+    Ok(result)
+}
+
+// Bound both traversal and the longest path through shared subgraphs to the DNS alias limit.
+fn height<'a>(
+    id: &str,
+    graph: &BTreeMap<&'a str, Vec<Value>>,
+    heights: &mut BTreeMap<&'a str, Option<usize>>,
+    depth: usize,
+) -> Result<usize, Error> {
+    if depth > 16 {
+        return Err(bad("Traffic rule chain exceeds 16 links"));
+    }
+    if let Some(value) = heights.get(id) {
+        return value.ok_or_else(|| bad("Cyclic rule reference"));
+    }
+    let (&id, rows) = graph
+        .get_key_value(id)
+        .ok_or_else(|| bad("Unknown rule reference"))?;
+    heights.insert(id, None);
+    let mut longest = 0;
+    for row in rows {
+        if let Some(child) = row["AliasTarget"]["DNSName"].as_str() {
+            longest = longest.max(1 + height(child, graph, heights, depth + 1)?);
+        }
+    }
+    if longest > 16 {
+        return Err(bad("Traffic rule chain exceeds 16 links"));
+    }
+    heights.insert(id, Some(longest));
+    Ok(longest)
 }

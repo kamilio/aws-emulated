@@ -44,18 +44,16 @@ fn materialize(
     let zone = required(doc, "HostedZoneId")?;
     let name = required(doc, "Name")?;
     let instance = required(doc, "Id")?;
-    load(db, ctx, zone)?;
-    let rows = document::compile(required(&policy, "Document")?, name, ttl)?;
+    let (hosted, _) = load(db, ctx, zone)?;
+    let rows = document::compile(required(&policy, "Document")?, name, ttl, zone, required(&hosted,"Name")?)?;
     db.execute("DELETE FROM route53_records WHERE zone=?1 AND json_extract(document,'$.TrafficPolicyInstanceId')=?2",params![zone,instance])?;
     control::batch(
         db,
         ctx,
         zone,
+        Some(instance),
         &json!({"ChangeBatch":{"Changes":rows.iter().map(|record|json!({"Action":"CREATE","ResourceRecordSet":record})).collect::<Vec<_>>()}}),
     )?;
-    for row in rows {
-        db.execute("UPDATE route53_records SET document=json_set(document,'$.TrafficPolicyInstanceId',?5) WHERE zone=?1 AND name=?2 AND kind=?3 AND identifier=?4", params![zone,text(&row,"Name"),text(&row,"Type"),text(&row,"SetIdentifier"),instance])?;
-    }
     doc["TTL"] = json!(ttl);
     doc["TrafficPolicyId"] = policy["Id"].clone();
     doc["TrafficPolicyVersion"] = policy["Version"].clone();

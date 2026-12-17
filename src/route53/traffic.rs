@@ -41,7 +41,7 @@ fn limit(q: &Value) -> Result<usize, Error> {
 }
 fn policy_document(input: &Value, id: &str, name: &str, version: i64) -> Result<Value, Error> {
     let raw = required(input, "Document")?;
-    let records = document::compile(raw, "traffic.invalid.", 60)?;
+    let records = document::compile(raw, "traffic.invalid.", 60, "preview", "invalid.")?;
     Ok(
         json!({"Id":id,"Name":name,"Version":version,"Type":records[0]["Type"],"Document":raw,"Comment":comment(input)?}),
     )

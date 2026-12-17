@@ -197,8 +197,11 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
         if input.get("TTL").is_some() || input.get("ResourceRecords").is_some() {
             return Err(fail("Alias records cannot include TTL or resource values"));
         }
-        if !["A", "AAAA"].contains(&kind) {
-            return Err(Error::unsupported("Route 53 aliases other than A and AAAA"));
+        if !["A", "AAAA", "CNAME"].contains(&kind) {
+            return Err(Error::unsupported("Route 53 aliases other than A, AAAA and CNAME"));
+        }
+        if kind == "CNAME" && name == zone {
+            return Err(fail("A CNAME cannot replace the zone apex"));
         }
         let target = &input["AliasTarget"];
         let target_name = required(target, "DNSName")?;
@@ -310,6 +313,7 @@ pub(super) fn batch(
     db: &Connection,
     ctx: &Context,
     identifier: &str,
+    instance: Option<&str>,
     input: &Value,
 ) -> Result<Value, Error> {
     let (zone, _) = load(db, ctx, identifier)?;
@@ -324,26 +328,35 @@ pub(super) fn batch(
                 "Changes must contain 1 to 1000 entries",
             )
         })?;
+    let discovery = discovery_records(db, identifier)?;
+    let mut by_name = db.prepare_cached(
+        "SELECT document FROM route53_records WHERE zone=?1 AND name=?2",
+    )?;
     for change in changes {
-        let record = canonical_record(&change["ResourceRecordSet"], name)?;
-        let managed = discovery_records(db, identifier)?.iter().any(|(_, group)| {
-            group.as_array().is_some_and(|v| {
-                v.iter().any(|v| {
-                    v["record"]["Name"] == record["Name"] && v["record"]["Type"] == record["Type"]
-                })
-            })
-        });
-        if managed {
-            return Err(Error::new(
-                "InvalidChangeBatch",
-                "Change Cloud Map registrations through the service discovery API",
-            ));
+        let mut record = canonical_record(&change["ResourceRecordSet"], name)?;
+        // Read only this owner, including writes from earlier changes in this transaction.
+        let mut existing = by_name
+            .query_map(params![id(identifier), text(&record, "Name")], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
+            .collect::<Result<Vec<_>, Error>>()?;
+        for (_, group) in &discovery {
+            for entry in group.as_array().ok_or_else(|| Error::internal("Invalid Cloud Map DNS state"))? {
+                let managed = &entry["record"];
+                if managed["Name"] == record["Name"] {
+                    if managed["Type"] == record["Type"] {
+                        return Err(Error::new(
+                            "InvalidChangeBatch",
+                            "Change Cloud Map registrations through the service discovery API",
+                        ));
+                    }
+                    existing.push(managed.clone());
+                }
+            }
         }
-        let existing = records(db, identifier)?;
         if existing.iter().any(|r| {
             r["Name"] == record["Name"]
                 && r["Type"] == record["Type"]
-                && r.get("TrafficPolicyInstanceId").is_some()
+                && r["TrafficPolicyInstanceId"].as_str().is_some_and(|owner| Some(owner) != instance)
         }) {
             return Err(Error::new(
                 "InvalidChangeBatch",
@@ -365,6 +378,11 @@ pub(super) fn batch(
                         ));
                     }
                 }
+                if record["Type"] == "CNAME" && record.get("AliasTarget").is_some()
+                    && record["AliasTarget"]["HostedZoneId"] != id(identifier)
+                {
+                    return Err(Error::unsupported("External CNAME alias targets"));
+                }
                 if record.get("Failover").is_some() {
                     if let Some(target) = record.get("AliasTarget") {
                         if text(target, "HostedZoneId") != id(identifier) {
@@ -372,7 +390,7 @@ pub(super) fn batch(
                                 "Route 53 external failover alias targets",
                             ));
                         }
-                        if target["EvaluateTargetHealth"] != true {
+                        if instance.is_none() && target["EvaluateTargetHealth"] != true {
                             return Err(Error::new(
                                 "InvalidChangeBatch",
                                 "Failover aliases require EvaluateTargetHealth=true",
@@ -449,6 +467,9 @@ pub(super) fn batch(
                         "InvalidChangeBatch",
                         "At most 100 weighted records can share a name and type",
                     ));
+                }
+                if let Some(owner) = instance {
+                    record["TrafficPolicyInstanceId"] = json!(owner);
                 }
                 put_record(db, identifier, &record)?;
             }
@@ -784,7 +805,7 @@ pub(crate) fn dispatch(
         }
         ("POST", ["hostedzone", identifier, "rrset"]) => (
             "ChangeResourceRecordSets",
-            batch(db, ctx, identifier, input)?,
+            batch(db, ctx, identifier, None, input)?,
         ),
         ("GET", ["hostedzone", identifier, "rrset"]) => {
             load(db, ctx, identifier)?;
