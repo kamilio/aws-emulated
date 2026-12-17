@@ -526,7 +526,8 @@ fn accept_due(store: &Store) -> Result<Vec<PendingDelivery>, Error> {
         } else {
             0
         };
-        let available = clock + delay as f64;
+        // Flexible windows begin at the scheduled occurrence, including after a restart.
+        let available = due + delay as f64;
         let next = timing::next(&document, due, clock)?;
         tx.execute("INSERT INTO scheduler_deliveries(id,schedule,document,scheduled,created,available,target_source,dead_letter_source) SELECT ?1,?2,?3,?4,?5,?6,target_source,dead_letter_source FROM scheduler_schedules WHERE arn=?2",params![id,required(&document,"Arn")?,raw,due,available,available])?;
         tx.execute(
