@@ -22,13 +22,21 @@ fn save(db: &Connection, doc: &Value, runtime: &Value) -> Result<(), Error> {
     )?;
     Ok(())
 }
-fn counts(db: &Connection, id: &str, total: usize) -> Result<Value, Error> {
-    let mut count = json!({"pending":total,"running":0,"succeeded":0,"failed":0,"timedOut":0,"aborted":0,"total":total,"resultsWritten":0,"failuresNotRedrivable":0,"pendingRedrive":0});
-    let mut stmt=db.prepare("SELECT e.status,count(*) FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 GROUP BY e.status")?;
+fn counts(db: &Connection, id: &str, total: usize) -> Result<(Value, Value), Error> {
+    let empty = json!({"pending":0,"running":0,"succeeded":0,"failed":0,"timedOut":0,"aborted":0,"total":0,"resultsWritten":0,"failuresNotRedrivable":0,"pendingRedrive":0});
+    let mut items = empty.clone();
+    let mut executions = empty;
+    items["pending"] = json!(total);
+    items["total"] = json!(total);
+    let mut stmt=db.prepare("SELECT e.status,count(*),sum(COALESCE(json_extract(e.document,'$.itemCount'),1)) FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 GROUP BY e.status")?;
     for row in stmt.query_map([id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)? as u64,
+            r.get::<_, i64>(2)? as u64,
+        ))
     })? {
-        let (status, n) = row?;
+        let (status, n, weight) = row?;
         let key = match status.as_str() {
             "RUNNING" => "running",
             "SUCCEEDED" => "succeeded",
@@ -38,19 +46,21 @@ fn counts(db: &Connection, id: &str, total: usize) -> Result<Value, Error> {
             "PENDING_REDRIVE" => "pendingRedrive",
             _ => continue,
         };
-        count[key] = json!(n);
-        count["pending"] = json!(count["pending"].as_u64().unwrap().saturating_sub(n));
+        items[key] = json!(weight);
+        items["pending"] = json!(items["pending"].as_u64().unwrap().saturating_sub(weight));
+        executions[key] = json!(n);
+        executions["total"] = json!(executions["total"].as_u64().unwrap() + n);
     }
-    Ok(count)
+    Ok((items, executions))
 }
 fn refresh(db: &Connection, doc: &mut Value, runtime: &Value) -> Result<(), Error> {
-    let count = counts(
+    let (items, executions) = counts(
         db,
         required(doc, "mapRunArn")?,
         runtime["items"].as_array().unwrap().len(),
     )?;
-    doc["itemCounts"] = count.clone();
-    doc["executionCounts"] = count;
+    doc["itemCounts"] = items;
+    doc["executionCounts"] = executions;
     Ok(())
 }
 pub(super) fn handle(
@@ -255,9 +265,39 @@ pub(super) fn run(
                 return Err(Error::new("States.Runtime", format!("Invalid {key}")));
             }
         }
-        let internal = json!({"state":runtime["state"],"items":items,"next":0,"input":input,"has_toleratedFailureCount":state.get("ToleratedFailureCount").or_else(||state.get("ToleratedFailureCountPath")).is_some(),"has_toleratedFailurePercentage":state.get("ToleratedFailurePercentage").or_else(||state.get("ToleratedFailurePercentagePath")).is_some()});
-        doc["itemCounts"] = counts(db, &run_arn, items.len())?;
-        doc["executionCounts"] = doc["itemCounts"].clone();
+        let mut internal = json!({"state":runtime["state"],"items":items,"next":0,"input":input,"has_toleratedFailureCount":state.get("ToleratedFailureCount").or_else(||state.get("ToleratedFailureCountPath")).is_some(),"has_toleratedFailurePercentage":state.get("ToleratedFailurePercentage").or_else(||state.get("ToleratedFailurePercentagePath")).is_some()});
+        if let Some(batcher) = state.get("ItemBatcher") {
+            let max_items = setting(
+                batcher,
+                "MaxItemsPerBatch",
+                input,
+                context,
+                &variables,
+                json!(u64::MAX),
+            )?;
+            let max_bytes = setting(
+                batcher,
+                "MaxInputBytesPerBatch",
+                input,
+                context,
+                &variables,
+                json!(262144),
+            )?;
+            if max_items.as_u64().is_none_or(|v| v == 0)
+                || max_bytes.as_u64().is_none_or(|v| v == 0 || v > 262144)
+            {
+                return Err(Error::new(
+                    "States.Runtime",
+                    "Invalid resolved ItemBatcher limit",
+                ));
+            }
+            internal["batcher"] = json!({"maxItems":max_items,"maxBytes":max_bytes});
+            if let Some(batch_input) = batcher.get("BatchInput") {
+                internal["batcher"]["BatchInput"] =
+                    data::template(batch_input, input, context, &variables)?;
+            }
+        }
+        refresh(db, &mut doc, &internal)?;
         db.execute("INSERT INTO stepfunctions_map_runs(arn,account,region,parent,document,runtime,created) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![run_arn,ctx.account,ctx.region,required(parent,"executionArn")?,doc.to_string(),internal.to_string(),clock])?;
         executions::history(
             db,
@@ -299,7 +339,7 @@ pub(super) fn run(
         ));
     }
     let mut next = internal["next"].as_u64().unwrap() as usize;
-    let active = count["running"].as_u64().unwrap() as usize;
+    let active = doc["executionCounts"]["running"].as_u64().unwrap() as usize;
     if next == total as usize && active == 0 && count["pendingRedrive"] == 0 {
         let mut outputs = Vec::new();
         let mut bytes = 2usize;
@@ -341,26 +381,32 @@ pub(super) fn run(
         slots -= 1;
         budget.steps = budget.steps.saturating_sub(1);
     }
+    let mut item_context = if slots > 0
+        && state
+            .get("ItemSelector")
+            .or_else(|| state.get("Parameters"))
+            .is_some()
+    {
+        context.clone()
+    } else {
+        Value::Null
+    };
+    let batch_variables = if slots > 0 {
+        variables::visible(runtime)
+    } else {
+        Value::Null
+    };
     for _ in 0..slots {
         if next == total as usize {
             break;
         }
-        let item = &internal["items"][next];
-        let mut item_context = context.clone();
-        item_context["Map"] = json!({"Item":{"Index":next,"Value":item,"Source":"STATE_DATA"}});
-        let item = if let Some(selector) = state
-            .get("ItemSelector")
-            .or_else(|| state.get("Parameters"))
-        {
-            data::template(
-                selector,
-                &internal["input"],
-                &item_context,
-                &variables::visible(runtime),
-            )?
-        } else {
-            item.clone()
-        };
+        let (item, item_count) = batch_input(
+            &mut internal,
+            next,
+            state,
+            &mut item_context,
+            &batch_variables,
+        )?;
         executions::size(&item)?;
         let mut child_snapshot = snapshot.clone();
         let mut definition = state["ItemProcessor"].clone();
@@ -382,7 +428,7 @@ pub(super) fn run(
                     .unwrap()
             ),
         );
-        let child_doc = json!({"executionArn":child,"stateMachineArn":doc["stateMachineArn"],"mapRunArn":id,"name":child_name,"status":"RUNNING","startDate":clock,"input":item.to_string(),"inputDetails":{"included":true},"redriveCount":0,"redriveStatus":"NOT_REDRIVABLE","redriveStatusReason":"Execution is RUNNING"});
+        let child_doc = json!({"executionArn":child,"stateMachineArn":doc["stateMachineArn"],"mapRunArn":id,"itemCount":item_count,"name":child_name,"status":"RUNNING","startDate":clock,"input":item.to_string(),"inputDetails":{"included":true},"redriveCount":0,"redriveStatus":"NOT_REDRIVABLE","redriveStatusReason":"Execution is RUNNING"});
         let child_runtime = json!({"state":definition["StartAt"],"data":item,"entered":false,"attempts":{},"retryCount":0});
         db.execute("INSERT INTO stepfunctions_executions(arn,account,region,machine,name,document,snapshot,runtime,status,available,created,event_remote) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'RUNNING',?9,?9,?10)",params![child,ctx.account,ctx.region,required(&doc,"stateMachineArn")?,child_name,child_doc.to_string(),child_snapshot.to_string(),child_runtime.to_string(),clock,cfg!(feature="eventbridge").then_some(false)])?;
         db.execute(
@@ -398,7 +444,7 @@ pub(super) fn run(
         )?;
         metrics::emit(db, &child_doc)?;
         events::emit(db, &child_doc)?;
-        next += 1;
+        next += item_count;
         budget.steps = budget.steps.saturating_sub(1);
     }
     internal["next"] = json!(next);
@@ -467,7 +513,7 @@ fn list(
         )
     } else {
         (
-            "SELECT json_object('executionArn',e.arn,'stateMachineArn',e.machine,'name',e.name,'status',e.status,'startDate',e.created,'stopDate',json_extract(e.document,'$.stopDate'),'mapRunArn',c.map_run,'redriveCount',json_extract(e.document,'$.redriveCount')) FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND (?2 IS NULL OR e.status=?2) ORDER BY e.created DESC,c.item LIMIT ?3 OFFSET ?4",
+            "SELECT json_object('executionArn',e.arn,'stateMachineArn',e.machine,'name',e.name,'status',e.status,'startDate',e.created,'stopDate',json_extract(e.document,'$.stopDate'),'mapRunArn',c.map_run,'redriveCount',json_extract(e.document,'$.redriveCount'),'itemCount',COALESCE(json_extract(e.document,'$.itemCount'),1)) FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND (?2 IS NULL OR e.status=?2) ORDER BY e.created DESC,c.item LIMIT ?3 OFFSET ?4",
             "executions",
         )
     };
@@ -565,4 +611,114 @@ pub(super) fn redrive(db: &Connection, parent: &Value, runtime: &mut Value) -> R
         json!({"mapRunArn":id,"redriveCount":doc["redriveCount"]}),
     )?;
     Ok(())
+}
+
+pub(super) fn validate_batcher(value: &Value) -> Result<(), Error> {
+    let bad = |message: &str| Error::new("InvalidDefinition", message);
+    let fields = value
+        .as_object()
+        .ok_or_else(|| bad("ItemBatcher must be an object"))?;
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "MaxItemsPerBatch"
+                | "MaxItemsPerBatchPath"
+                | "MaxInputBytesPerBatch"
+                | "MaxInputBytesPerBatchPath"
+                | "BatchInput"
+        )
+    }) {
+        return Err(bad("Unsupported ItemBatcher field"));
+    }
+    if !fields.keys().any(|key| key.starts_with("Max")) {
+        return Err(bad("ItemBatcher requires an item or byte limit"));
+    }
+    for (key, max) in [
+        ("MaxItemsPerBatch", u64::MAX),
+        ("MaxInputBytesPerBatch", 262144),
+    ] {
+        let path = format!("{key}Path");
+        if fields.contains_key(key) && fields.contains_key(&path) {
+            return Err(bad("ItemBatcher limit and path are mutually exclusive"));
+        }
+        if fields
+            .get(key)
+            .is_some_and(|v| v.as_u64().is_none_or(|v| v == 0 || v > max))
+        {
+            return Err(bad("Invalid ItemBatcher limit"));
+        }
+        if let Some(path) = fields.get(&path) {
+            data::validate_reference(
+                path.as_str()
+                    .ok_or_else(|| bad("Invalid ItemBatcher reference path"))?,
+            )
+            .map_err(|e| bad(&e.message))?;
+        }
+    }
+    if let Some(input) = fields.get("BatchInput") {
+        data::validate_template(input).map_err(|e| bad(&e.message))?;
+    }
+    Ok(())
+}
+fn selected_item(
+    internal: &Value,
+    index: usize,
+    state: &Value,
+    context: &mut Value,
+    variables: &Value,
+) -> Result<Value, Error> {
+    let item = &internal["items"][index];
+    if let Some(selector) = state
+        .get("ItemSelector")
+        .or_else(|| state.get("Parameters"))
+    {
+        context["Map"] = json!({"Item":{"Index":index,"Value":item,"Source":"STATE_DATA"}});
+        data::template(selector, &internal["input"], context, variables)
+    } else {
+        Ok(item.clone())
+    }
+}
+fn batch_input(
+    internal: &mut Value,
+    start: usize,
+    state: &Value,
+    context: &mut Value,
+    variables: &Value,
+) -> Result<(Value, usize), Error> {
+    let Some(batcher) = internal.get("batcher") else {
+        return Ok((
+            selected_item(internal, start, state, context, variables)?,
+            1,
+        ));
+    };
+    let max_items = batcher["maxItems"].as_u64().expect("batch item limit");
+    let max_bytes = batcher["maxBytes"].as_u64().expect("batch byte limit") as usize;
+    let mut payload = json!({"Items":[]});
+    if let Some(input) = batcher.get("BatchInput") {
+        payload["BatchInput"] = input.clone();
+    }
+    let mut bytes = payload.to_string().len();
+    let mut count = 0;
+    while start + count < internal["items"].as_array().unwrap().len() && (count as u64) < max_items
+    {
+        let item = match internal.as_object_mut().unwrap().remove("batchNext") {
+            Some(item) => item,
+            None => selected_item(internal, start + count, state, context, variables)?,
+        };
+        let added = item.to_string().len() + usize::from(count > 0);
+        if bytes.saturating_add(added) > max_bytes {
+            if count == 0 {
+                return Err(Error::new(
+                    "States.DataLimitExceeded",
+                    "A selected item and BatchInput exceed the batch input byte limit",
+                ));
+            }
+            internal["batchNext"] = item;
+            break;
+        }
+        bytes += added;
+        payload["Items"].as_array_mut().unwrap().push(item);
+        count += 1;
+    }
+    Ok((payload, count))
 }

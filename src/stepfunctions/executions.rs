@@ -346,7 +346,7 @@ pub(super) fn handle(
     }
     let mut doc = execution(db, ctx, resource_arn)?;
     match action {
-        "DescribeExecution" => { redrive::describe(db, &mut doc)?; Ok(doc) },
+        "DescribeExecution" => { redrive::describe(db, &mut doc)?; doc.as_object_mut().expect("execution").remove("itemCount"); Ok(doc) },
         "RedriveExecution" => redrive::handle(db, &mut doc, input),
         "DescribeStateMachineForExecution" => {
             let snapshot: String = db.query_row(

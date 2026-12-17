@@ -204,6 +204,7 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
                             | "Iterator"
                             | "ItemProcessor"
                             | "ItemSelector"
+                            | "ItemBatcher"
                             | "MaxConcurrency"
                             | "MaxConcurrencyPath"
                             | "Label" | "ToleratedFailureCount" | "ToleratedFailureCountPath" | "ToleratedFailurePercentage" | "ToleratedFailurePercentagePath"
@@ -450,6 +451,7 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
             "Map" => {
                 let distributed=state.get("ItemProcessor").is_some_and(|v|v["ProcessorConfig"]["Mode"]=="DISTRIBUTED");
                 if distributed && (express || jsonata) {return Err(Error::unsupported("Distributed Map requires a Standard JSONPath parent"));}
+                if let Some(batcher)=state.get("ItemBatcher") {if !distributed{return Err(Error::unsupported("ItemBatcher requires Distributed Map"));}super::map_runs::validate_batcher(batcher)?;}
                 for (key,max,integer) in [("ToleratedFailureCount",u64::MAX as f64,true),("ToleratedFailurePercentage",100.0,false)] {
                     let path_key=format!("{key}Path");
                     if !distributed && (state.contains_key(key) || state.contains_key(&path_key)){return Err(bad("Failure thresholds require Distributed Map"));}
