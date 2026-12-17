@@ -775,8 +775,15 @@ pub(super) async fn dispatch(
     blue_green::guarded(store,ctx,action,input)?;
     let result = async {
         if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime") {
+            let global_source = if action == "CreateDBCluster" {
+                let db = store.lock()?;
+                if input.get("ReplicationSourceIdentifier").is_some() {
+                    regional::prepare(&db, ctx, input)?
+                } else {
+                    crate::rds::global::prepare(&db, ctx, input)?
+                }
+            } else { None };
             let version = runtime.version_for(text(input,"Engine").unwrap_or("aurora-postgresql")).await?;
-            let global_source=if action=="CreateDBCluster"{{ let db = store.lock()?; regional::prepare(&db,ctx,input)?.or(crate::rds::global::prepare(&db,ctx,input)?) }}else{None};
             let point_restore = if action == "RestoreDBClusterToPointInTime" { Some(backups::restore_source(store,runtime,ctx,input,true).await?) } else { None };
             let input = point_restore.as_ref().map(|(_,fields)|fields).unwrap_or(input);
             let snapshot = if action == "RestoreDBClusterFromSnapshot" {

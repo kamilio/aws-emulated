@@ -1,5 +1,6 @@
 """Aurora MySQL regional replicas preserve SQL and detach independently."""
 import os
+import sqlite3
 
 import pytest
 
@@ -8,7 +9,7 @@ from test_rds import error
 from test_rds_global import api
 from test_rds_mysql import mysql, sql, PASSWORD
 
-pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native MySQL')
+pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_MYSQL') != '1', reason='Requires native MySQL')
 
 
 def test_regional_replication_promotion_restart_and_source_links(emulator, mysql):
@@ -66,3 +67,37 @@ def test_regional_replica_rejects_incompatible_sources(emulator, mysql):
     error('NotImplemented', api(endpoint, 'ap-south-1').create_db_cluster, **(args | dict(ReplicationSourceIdentifier=replica['DBClusterArn'])))
     error('NotImplemented', west.modify_db_cluster, DBClusterIdentifier='replica', MasterUserPassword='DifferentPassword123')
     assert len(east.describe_db_clusters()['DBClusters'][0]['ReadReplicaIdentifiers']) == 1
+
+
+def test_regional_promotion_recovers_after_detaching_before_availability(emulator, mysql):
+    args = ('--mysql-server', mysql[0], '--mysql-client', mysql[1])
+    process, endpoint, state = emulator(*args)
+    east, west = api(endpoint), api(endpoint, 'eu-west-1')
+    source = east.create_db_cluster(DBClusterIdentifier='source', Engine='aurora-mysql',
+        MasterUsername='developer', MasterUserPassword=PASSWORD, DatabaseName='app',
+        BackupRetentionPeriod=0)['DBCluster']
+    sql(mysql, state, dict(Address=source['Endpoint'], Port=source['Port']),
+        'CREATE TABLE jobs(id INT PRIMARY KEY); INSERT INTO jobs VALUES(1)')
+    replica = west.create_db_cluster(DBClusterIdentifier='replica', Engine='aurora-mysql',
+        ReplicationSourceIdentifier=source['DBClusterArn'], BackupRetentionPeriod=0)['DBCluster']
+    with sqlite3.connect(state) as db:
+        db.execute("""CREATE TRIGGER interrupt_publication BEFORE UPDATE ON rds_resources
+            WHEN NEW.kind='cluster' AND NEW.name='replica'
+            AND json_extract(OLD.document,'$.Status')='promoting'
+            AND json_extract(NEW.document,'$.Status')='available'
+            BEGIN SELECT RAISE(ABORT,'interrupted publication'); END""")
+    error('InternalError', west.promote_read_replica_db_cluster, DBClusterIdentifier='replica')
+    assert west.describe_db_clusters()['DBClusters'][0]['Status'] == 'promoting'
+    assert east.describe_db_clusters()['DBClusters'][0]['ReadReplicaIdentifiers'] == []
+    process.kill()
+    process.wait(timeout=15)
+    with sqlite3.connect(state) as db:
+        db.execute('DROP TRIGGER interrupt_publication')
+    emulator(*args)
+    until(lambda: west.describe_db_clusters()['DBClusters'][0]['Status'] == 'available')
+    address = dict(Address=replica['Endpoint'], Port=replica['Port'])
+    assert sql(mysql, state, address, 'INSERT INTO jobs VALUES(2); SELECT sum(id) FROM jobs') == '3'
+    assert sql(mysql, state, dict(Address=source['Endpoint'], Port=source['Port']),
+               'SELECT sum(id) FROM jobs') == '1'
+    west.delete_db_cluster(DBClusterIdentifier='replica', SkipFinalSnapshot=True)
+    east.delete_db_cluster(DBClusterIdentifier='source', SkipFinalSnapshot=True)
