@@ -939,6 +939,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "logs")]
     let log_queries = aws_mock::logs::start_query_worker_discovered(&app.store, app.services.clone());
     #[cfg(feature = "logs")]
+    let log_exports = aws_mock::logs::start_export_worker(&app.store);
+    #[cfg(feature = "logs")]
     let log_subscriptions = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1750,6 +1752,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "logs")]
     {
+        log_exports.abort();
+        let _ = log_exports.await;
         log_queries.abort();
         let _ = log_queries.await;
         log_metrics.abort();

@@ -12,6 +12,8 @@ mod destinations;
 mod discovered;
 mod encryption;
 mod events;
+mod exports;
+pub use exports::start_worker as start_export_worker;
 mod emf;
 mod filter;
 mod fields;
@@ -108,6 +110,7 @@ fn router_bound(
     let queries = std::sync::Arc::new(std::sync::Once::new());
     if tokio::runtime::Handle::try_current().is_ok() {
         queries.call_once(|| {
+            exports::start_worker(&store);
             insights::start_worker_bound(
                 &store,
                 #[cfg(feature = "discovery")]
@@ -129,6 +132,7 @@ fn router_bound(
                 let services = services.clone();
                 async move {
                     queries.call_once(|| {
+                        exports::start_worker(&store);
                         insights::start_worker_bound(
                             &store,
                             #[cfg(feature = "discovery")]
@@ -231,6 +235,7 @@ fn dispatch_prepared(
     }
     expire_events(db, ctx)?;
     let result = match action {
+        "CreateExportTask" | "DescribeExportTasks" | "CancelExportTask" => exports::handle(db,ctx,action,input)?,
         "CreateLogGroup" => {
             let name = required(input, "logGroupName")?;
             valid_group(name)?;

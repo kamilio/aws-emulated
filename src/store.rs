@@ -838,6 +838,13 @@ impl Store {
                 request TEXT NOT NULL,definition_id TEXT NOT NULL,
                 PRIMARY KEY(account,region,token)
             );
+            CREATE TABLE IF NOT EXISTS logs_export_tasks (
+                id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,
+                group_id TEXT NOT NULL,stream_prefix TEXT NOT NULL,document TEXT NOT NULL,
+                cursor INTEGER NOT NULL DEFAULT 0,high_water INTEGER NOT NULL,
+                status TEXT NOT NULL,created INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS logs_exports_scope ON logs_export_tasks(account,region,created,id);
             CREATE TABLE IF NOT EXISTS logs_streams (
                 id TEXT PRIMARY KEY,
                 group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,
