@@ -1,6 +1,7 @@
 //! Persistent SNS topics, subscriptions and local SQS/Lambda/Firehose deliveries.
 mod authorization;
 mod confirmation;
+mod data_protection;
 mod policy;
 mod platform;
 mod sms;
@@ -133,6 +134,9 @@ pub(crate) fn dispatch(tx: &Connection, ctx: &Context, action: &str, input: &Val
                 topic_attribute(&mut topic, &key, &value)?;
             }
             topic["Tags"] = json!(tags(input)?);
+            if let Some(policy) = input.get("DataProtectionPolicy") {
+                data_protection::set(&mut topic, policy)?;
+            }
             let existing: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sns_topics WHERE arn=?1)",
                 [&arn],
@@ -306,6 +310,7 @@ pub(crate) fn dispatch(tx: &Connection, ctx: &Context, action: &str, input: &Val
                 if matches!(
                     action,
                     "TagResource" | "UntagResource" | "ListTagsForResource"
+                        | "GetDataProtectionPolicy" | "PutDataProtectionPolicy"
                 ) {
                     "ResourceArn"
                 } else {
@@ -324,6 +329,18 @@ pub(crate) fn dispatch(tx: &Connection, ctx: &Context, action: &str, input: &Val
             } else {
                 let mut topic = load_topic(tx, ctx, arn)?;
                 match action {
+                    "GetDataProtectionPolicy" => {
+                        data_protection::standard(&topic)?;
+                        match topic.get("DataProtectionPolicy") {
+                            Some(policy) => json!({"DataProtectionPolicy":policy}),
+                            None => json!({}),
+                        }
+                    }
+                    "PutDataProtectionPolicy" => {
+                        data_protection::set(&mut topic, &input["DataProtectionPolicy"])?;
+                        save_topic(tx, &topic)?;
+                        json!({})
+                    }
                     "GetTopicAttributes" => {
                         let count: i64 = tx.query_row(
                             "SELECT COUNT(*) FROM sns_subscriptions WHERE topic=?1 AND COALESCE(json_extract(document,'$.Attributes.PendingConfirmation'),'false')!='true'",

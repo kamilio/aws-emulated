@@ -666,6 +666,16 @@ fn task(
                 input["Message"] = json!(input["Message"].to_string());
             }
             if _sdk {
+                if matches!(_action, "checkIfPhoneNumberIsOptedOut" | "optInPhoneNumber")
+                    && let Some(number) = input.as_object_mut().unwrap().remove("PhoneNumber")
+                {
+                    input["phoneNumber"] = number;
+                }
+                if _action == "listPhoneNumbersOptedOut"
+                    && let Some(token) = input.as_object_mut().unwrap().remove("NextToken")
+                {
+                    input["nextToken"] = token;
+                }
                 if matches!(_action, "getSMSAttributes" | "setSMSAttributes")
                     && let Some(attributes) = input.as_object_mut().unwrap().remove("Attributes")
                 {

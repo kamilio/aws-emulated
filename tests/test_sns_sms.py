@@ -63,3 +63,54 @@ def test_sandbox_limits_and_validation(emulator):
     error('UserErrorException',api.create_sms_sandbox_phone_number,PhoneNumber='+12025550200')
     api.create_sms_sandbox_phone_number(PhoneNumber='+12025550100')
     assert len(api.list_sms_sandbox_phone_numbers()['PhoneNumbers'])==10
+
+
+def test_carrier_opt_out_pages_and_opt_in_cooldown(emulator):
+    process, url, database = emulator()
+    api = client(url, 'sns')
+    numbers = [f'+1202555{i:04}' for i in range(101)]
+    first = numbers[0]
+    assert not api.check_if_phone_number_is_opted_out(phoneNumber=first)['isOptedOut']
+    error('InvalidParameter', api.check_if_phone_number_is_opted_out, phoneNumber='invalid')
+    # Simulate STOP events from the carrier. SNS has no API to generate them.
+    with sqlite3.connect(database) as db:
+        db.executemany("INSERT INTO sns_sms_opt_outs(partition,account,region,phone) VALUES('aws','000000000000','us-east-1',?)",
+                       [(number,) for number in numbers])
+    page = api.list_phone_numbers_opted_out()
+    assert page['phoneNumbers'] == numbers[:100]
+    assert api.list_phone_numbers_opted_out(nextToken=page['nextToken'])['phoneNumbers'] == numbers[100:]
+    other = client(url, 'sns', account='111111111111')
+    error('InvalidParameter', other.list_phone_numbers_opted_out, nextToken=page['nextToken'])
+    assert not other.check_if_phone_number_is_opted_out(phoneNumber=first)['isOptedOut']
+    assert api.check_if_phone_number_is_opted_out(phoneNumber=first)['isOptedOut']
+    api.opt_in_phone_number(phoneNumber=first)
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    assert not api.check_if_phone_number_is_opted_out(phoneNumber=first)['isOptedOut']
+    assert api.list_phone_numbers_opted_out()['phoneNumbers'] == numbers[1:]
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE sns_sms_opt_outs SET opted_out=1 WHERE phone=?', (first,))
+    error('InvalidParameter', api.opt_in_phone_number, phoneNumber=first)
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE sns_sms_opt_outs SET last_opt_in=last_opt_in-30*86400 WHERE phone=?', (first,))
+    api.opt_in_phone_number(phoneNumber=first)
+
+
+def test_originating_numbers_are_distinct_from_sandbox_destinations(emulator):
+    _, url, database = emulator()
+    api = client(url, 'sns')
+    api.create_sms_sandbox_phone_number(PhoneNumber='+12025550199')
+    assert api.list_origination_numbers()['PhoneNumbers'] == []
+    with sqlite3.connect(database) as db:
+        db.executemany("""INSERT INTO sns_sms_origination_numbers VALUES
+            ('aws','000000000000','us-east-1',?, '{"Status":"ACTIVE","Iso2CountryCode":"US","NumberCapabilities":["SMS"]}')""",
+            [('+12025550101',), ('+12025550100',)])
+    page = api.list_origination_numbers(MaxResults=1)
+    assert page['PhoneNumbers'] == [{'PhoneNumber': '+12025550100', 'Status': 'ACTIVE',
+                                     'Iso2CountryCode': 'US', 'NumberCapabilities': ['SMS']}]
+    last = api.list_origination_numbers(NextToken=page['NextToken'])
+    assert last['PhoneNumbers'][0]['PhoneNumber'] == '+12025550101'
+    assert 'NextToken' not in last
+    error('InvalidParameter', api.list_sms_sandbox_phone_numbers, NextToken=page['NextToken'])
+    error('InvalidParameter', api.list_origination_numbers, MaxResults=31)

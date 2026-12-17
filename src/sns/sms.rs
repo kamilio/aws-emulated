@@ -6,7 +6,11 @@ use super::*;
 pub(super) fn handles(action: &str) -> bool {
     matches!(
         action,
-        "GetSMSAttributes"
+        "CheckIfPhoneNumberIsOptedOut"
+            | "OptInPhoneNumber"
+            | "ListPhoneNumbersOptedOut"
+            | "ListOriginationNumbers"
+            | "GetSMSAttributes"
             | "SetSMSAttributes"
             | "GetSMSSandboxAccountStatus"
             | "CreateSMSSandboxPhoneNumber"
@@ -115,18 +119,66 @@ pub(super) fn handle(
         db.execute("INSERT INTO sns_sms_attributes(partition,account,region,document) VALUES(?1,?2,?3,?4) ON CONFLICT(partition,account,region) DO UPDATE SET document=excluded.document",params![ctx.partition(),ctx.account,ctx.region,attributes.to_string()])?;
         return Ok(json!({}));
     }
-    if action == "ListSMSSandboxPhoneNumbers" {
-        let limit = input
-            .get("MaxResults")
-            .map(|v| {
-                v.as_str().and_then(|s| s.parse::<usize>().ok())
-                    .filter(|n| (1..=100).contains(n))
-                    .ok_or_else(|| invalid("MaxResults must be between 1 and 100"))
-            })
-            .transpose()?
-            .unwrap_or(100);
+    // STOP replies and carrier-provisioned numbers are external inputs, independent of sandbox destinations.
+    if matches!(action, "CheckIfPhoneNumberIsOptedOut" | "OptInPhoneNumber") {
+        let number = required(input, "phoneNumber")?;
+        if !number.strip_prefix('+').is_some_and(|digits| {
+            (1..=15).contains(&digits.len())
+                && !digits.starts_with('0')
+                && digits.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            return Err(invalid("phoneNumber must be in E.164 format"));
+        }
+        let state: Option<(bool, Option<i64>)> = db.query_row(
+            "SELECT opted_out,last_opt_in FROM sns_sms_opt_outs WHERE partition=?1 AND account=?2 AND region=?3 AND phone=?4",
+            params![ctx.partition(),ctx.account,ctx.region,number], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if action == "CheckIfPhoneNumberIsOptedOut" {
+            return Ok(json!({"isOptedOut":state.is_some_and(|(out,_)|out)}));
+        }
+        let now = chrono::Utc::now().timestamp();
+        if state.is_some_and(|(_, last)| last.is_some_and(|t| t > now - 30 * 86400)) {
+            return Err(invalid(
+                "A phone number can only be opted in once every 30 days",
+            ));
+        }
+        if !matches!(state, Some((true, _))) {
+            return Err(invalid("Phone number is not opted out"));
+        }
+        db.execute("UPDATE sns_sms_opt_outs SET opted_out=0,last_opt_in=?5 WHERE partition=?1 AND account=?2 AND region=?3 AND phone=?4",
+            params![ctx.partition(),ctx.account,ctx.region,number,now])?;
+        return Ok(json!({}));
+    }
+    if matches!(
+        action,
+        "ListSMSSandboxPhoneNumbers" | "ListOriginationNumbers" | "ListPhoneNumbersOptedOut"
+    ) {
+        let opted = action == "ListPhoneNumbersOptedOut";
+        let (token_key, numbers_key) = if opted {
+            ("nextToken", "phoneNumbers")
+        } else {
+            ("NextToken", "PhoneNumbers")
+        };
+        let max = if action == "ListOriginationNumbers" {
+            30
+        } else {
+            100
+        };
+        let limit = if opted {
+            100
+        } else {
+            input
+                .get("MaxResults")
+                .map(|v| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| (1..=max).contains(n))
+                        .ok_or_else(|| invalid(format!("MaxResults must be between 1 and {max}")))
+                })
+                .transpose()?
+                .unwrap_or(max)
+        };
         let binding = json!([ctx.partition(), ctx.account, ctx.region, action]);
-        let after = if let Some(token) = input.get("NextToken") {
+        let after = if let Some(token) = input.get(token_key) {
             let raw = STANDARD
                 .decode(token.as_str().ok_or_else(|| invalid("Invalid NextToken"))?)
                 .map_err(|_| invalid("Invalid NextToken"))?;
@@ -139,19 +191,37 @@ pub(super) fn handle(
         } else {
             String::new()
         };
-        let mut statement=db.prepare("SELECT phone,status FROM sns_sms_sandbox_numbers WHERE partition=?1 AND account=?2 AND region=?3 AND phone>?4 ORDER BY phone LIMIT ?5")?;
-        let mut rows = statement
-            .query_map(
-                params![ctx.partition(), ctx.account, ctx.region, after, limit as i64 + 1],
-                |r| Ok(json!({"PhoneNumber":r.get::<_,String>(0)?,"Status":r.get::<_,String>(1)?})),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut statement = db.prepare(match action {
+            "ListOriginationNumbers" => "SELECT phone,document FROM sns_sms_origination_numbers WHERE partition=?1 AND account=?2 AND region=?3 AND phone>?4 ORDER BY phone LIMIT ?5",
+            "ListPhoneNumbersOptedOut" => "SELECT phone FROM sns_sms_opt_outs WHERE partition=?1 AND account=?2 AND region=?3 AND opted_out=1 AND phone>?4 ORDER BY phone LIMIT ?5",
+            _ => "SELECT phone,status FROM sns_sms_sandbox_numbers WHERE partition=?1 AND account=?2 AND region=?3 AND phone>?4 ORDER BY phone LIMIT ?5",
+        })?;
+        let mut entries = statement.query(params![
+            ctx.partition(),
+            ctx.account,
+            ctx.region,
+            after,
+            limit as i64 + 1
+        ])?;
+        let mut rows = Vec::new();
+        while let Some(row) = entries.next()? {
+            let number: String = row.get(0)?;
+            rows.push(match action {
+                "ListOriginationNumbers" => {
+                    let mut info: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                    info["PhoneNumber"] = json!(number);
+                    info
+                }
+                "ListPhoneNumbersOptedOut" => json!(number),
+                _ => json!({"PhoneNumber":number,"Status":row.get::<_,String>(1)?}),
+            });
+        }
         let more = rows.len() > limit;
         rows.truncate(limit);
-        let mut result = json!({"PhoneNumbers":rows});
+        let mut result = json!({(numbers_key):rows});
         if more {
-            result["NextToken"] = json!(STANDARD.encode(serde_json::to_vec(
-                &json!({"Binding":binding,"After":rows.last().unwrap()["PhoneNumber"]})
+            result[token_key] = json!(STANDARD.encode(serde_json::to_vec(
+                &json!({"Binding":binding,"After":if opted { &rows[limit-1] } else { &rows[limit-1]["PhoneNumber"] }})
             )?));
         }
         return Ok(result);

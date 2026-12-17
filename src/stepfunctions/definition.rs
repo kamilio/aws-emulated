@@ -58,7 +58,9 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
         action
     };
     if sdk && service == "sns" && matches!(action,
-        "addPermission" | "confirmSubscription" | "createPlatformApplication"
+        "checkIfPhoneNumberIsOptedOut" | "optInPhoneNumber" | "listOriginationNumbers"
+        | "listPhoneNumbersOptedOut" | "getDataProtectionPolicy" | "putDataProtectionPolicy"
+        | "addPermission" | "confirmSubscription" | "createPlatformApplication"
         | "createPlatformEndpoint" | "createSMSSandboxPhoneNumber" | "createTopic"
         | "deleteEndpoint" | "deletePlatformApplication" | "deleteSMSSandboxPhoneNumber"
         | "deleteTopic" | "getEndpointAttributes" | "getPlatformApplicationAttributes"

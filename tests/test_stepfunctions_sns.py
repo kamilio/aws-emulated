@@ -117,12 +117,8 @@ def test_sns_sdk_fifo_batch_sequence_and_deduplication(emulator):
 def test_sdk_resources_match_supported_sns_operations(emulator):
     _, endpoint, _ = emulator()
     api = client(endpoint)
-    excluded = {'CheckIfPhoneNumberIsOptedOut', 'GetDataProtectionPolicy', 'ListOriginationNumbers',
-                'ListPhoneNumbersOptedOut', 'OptInPhoneNumber', 'PutDataProtectionPolicy'}
     states = {}
     for op in service(endpoint, 'sns').meta.service_model.operation_names:
-        if op in excluded:
-            continue
         if states:
             states[next(reversed(states))]['Next'] = op
         states[op] = {'Type': 'Task', 'Resource': 'arn:aws:states:::aws-sdk:sns:' + op[0].lower() + op[1:]}
@@ -217,3 +213,35 @@ def test_sdk_sms_settings_and_empty_sandbox(emulator):
     result = json.loads(finished(api, start(api, arn))['output'])
     assert result['attributes'] == {'DefaultSMSType': 'Transactional'}
     assert result['sandbox']['PhoneNumbers'] == []
+
+
+def test_sdk_policy_and_carrier_operations(emulator):
+    import sqlite3
+    from test_sns_data_policy import policy
+
+    _, endpoint, database = emulator()
+    api, sns = client(endpoint), service(endpoint, 'sns')
+    topic = sns.create_topic(Name='workflow-policy')['TopicArn']
+    number = '+12025550100'
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO sns_sms_opt_outs(partition,account,region,phone) VALUES('aws','000000000000','us-east-1',?)", (number,))
+    steps = [
+        ('putDataProtectionPolicy', {'ResourceArn': topic, 'DataProtectionPolicy': policy()}),
+        ('getDataProtectionPolicy', {'ResourceArn': topic}),
+        ('listOriginationNumbers', {'MaxResults': 2}),
+        ('listPhoneNumbersOptedOut', {}),
+        ('optInPhoneNumber', {'PhoneNumber': number}),
+        ('checkIfPhoneNumberIsOptedOut', {'PhoneNumber': number}),
+    ]
+    states = {}
+    for i, (action, params) in enumerate(steps):
+        states[action] = {'Type': 'Task', 'Resource': 'arn:aws:states:::aws-sdk:sns:' + action,
+                          'Parameters': params, 'ResultPath': '$.' + action,
+                          **({'Next': steps[i+1][0]} if i+1 < len(steps) else {'End': True})}
+    arn = machine(api, states)['stateMachineArn']
+    result = json.loads(finished(api, start(api, arn))['output'])
+    assert result['getDataProtectionPolicy']['DataProtectionPolicy'] == policy()
+    assert result['listOriginationNumbers']['PhoneNumbers'] == []
+    assert result['listPhoneNumbersOptedOut']['phoneNumbers'] == [number]
+    assert not result['checkIfPhoneNumberIsOptedOut']['isOptedOut']
+    assert not sns.check_if_phone_number_is_opted_out(phoneNumber=number)['isOptedOut']

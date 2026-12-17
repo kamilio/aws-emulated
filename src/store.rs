@@ -2093,6 +2093,15 @@ impl Store {
                 document TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS sns_sms_opt_outs (
+                partition TEXT, account TEXT, region TEXT, phone TEXT,
+                opted_out INTEGER NOT NULL DEFAULT 1, last_opt_in INTEGER,
+                PRIMARY KEY(partition,account,region,phone)
+            );
+            CREATE TABLE IF NOT EXISTS sns_sms_origination_numbers (
+                partition TEXT, account TEXT, region TEXT, phone TEXT, document TEXT NOT NULL,
+                PRIMARY KEY(partition,account,region,phone)
+            );
             CREATE TABLE IF NOT EXISTS sns_sms_attributes (
                 partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL,
                 document TEXT NOT NULL, PRIMARY KEY(partition,account,region)

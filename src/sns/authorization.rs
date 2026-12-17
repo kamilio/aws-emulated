@@ -120,7 +120,7 @@ pub(super) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value)
         "GetEndpointAttributes" | "SetEndpointAttributes" | "DeleteEndpoint" => required(input,"EndpointArn")?.into(),
         "Publish" if input.get("TargetArn").is_some() => required(input,"TargetArn")?.into(),
         "CreateTopic" => format!("arn:{}:sns:{}:{}:{}",ctx.partition(),ctx.region,ctx.account,required(input,"Name")?),
-        "TagResource" | "UntagResource" | "ListTagsForResource" => required(input,"ResourceArn")?.into(),
+        "TagResource" | "UntagResource" | "ListTagsForResource" | "GetDataProtectionPolicy" | "PutDataProtectionPolicy" => required(input,"ResourceArn")?.into(),
         _ if subscription => required(input,"SubscriptionArn")?.rsplit_once(':').ok_or_else(not_found)?.0.into(),
         _ => required(input,"TopicArn")?.into(),
     };
