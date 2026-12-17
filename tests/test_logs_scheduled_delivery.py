@@ -117,8 +117,8 @@ def test_scheduled_query_unsupported_destinations_explicit(emulator,name,change)
     config['s3Configuration'].update(change)
     with pytest.raises(ClientError,match='ValidationException'):
         create(api,name,config)
-    with pytest.raises(ClientError,match='lookup table'):
-        create(api,name,{'lookupTableConfiguration':{'tableName':'reference','roleArn':'arn:aws:iam::000000000000:role/delivery'}})
+    with pytest.raises(ClientError,match='ValidationException'):
+        create(api,name,{'lookupTableConfiguration':{'tableName':'invalid-name','roleArn':'arn:aws:iam::000000000000:role/delivery'}})
 
 
 def test_scheduled_query_completion_without_destination(emulator,name):

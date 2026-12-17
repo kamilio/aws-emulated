@@ -831,6 +831,10 @@ impl Store {
             CREATE INDEX IF NOT EXISTS logs_scheduled_history_time ON logs_scheduled_query_history(scheduled_query_id,triggered,id);
             CREATE INDEX IF NOT EXISTS logs_scheduled_history_expiration ON logs_scheduled_query_history(triggered);
             CREATE INDEX IF NOT EXISTS logs_scheduled_history_phase ON logs_scheduled_query_history(json_extract(runtime,'$.phase'),triggered,id);
+            CREATE TABLE IF NOT EXISTS logs_lookup_tables (
+                account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
+                document TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,region,name)
+            );
             CREATE TABLE IF NOT EXISTS logs_queries (
                 id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,
                 created INTEGER NOT NULL,started INTEGER,expires INTEGER NOT NULL,
@@ -839,6 +843,10 @@ impl Store {
             CREATE INDEX IF NOT EXISTS logs_query_scope ON logs_queries(account,region,created,id);
             CREATE INDEX IF NOT EXISTS logs_query_pending ON logs_queries(created,id) WHERE status IN ('Scheduled','Running');
             CREATE INDEX IF NOT EXISTS logs_query_expiration ON logs_queries(expires);
+            CREATE TABLE IF NOT EXISTS logs_query_lookups (
+                query_id TEXT NOT NULL REFERENCES logs_queries(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(query_id,name)
+            );
             CREATE TABLE IF NOT EXISTS logs_query_results (
                 query_id TEXT NOT NULL REFERENCES logs_queries(id) ON DELETE CASCADE,
                 position INTEGER NOT NULL,document TEXT NOT NULL,PRIMARY KEY(query_id,position)

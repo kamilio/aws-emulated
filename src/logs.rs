@@ -18,6 +18,7 @@ mod emf;
 mod filter;
 mod fields;
 mod live;
+mod lookup;
 pub use live::start as start_live_tail;
 mod insights;
 mod metrics;
@@ -206,7 +207,8 @@ fn router_bound(
             },
         )
         .layer(axum::middleware::from_fn(crate::request_metadata::capture))
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        // JSON escaping can expand a 10 MiB lookup CSV body up to sixfold.
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(store))
 }
 
@@ -242,6 +244,9 @@ fn dispatch_prepared(
     }
     expire_events(db, ctx)?;
     let result = match action {
+        "CreateLookupTable" | "UpdateLookupTable" | "DeleteLookupTable" | "GetLookupTable" | "DescribeLookupTables" => lookup::handle(db,ctx,action,input)?,
+        "TagResource" | "UntagResource" | "ListTagsForResource"
+            if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":lookup-table:")) => lookup::handle(db,ctx,action,input)?,
         "CreateScheduledQuery" | "UpdateScheduledQuery" | "DeleteScheduledQuery" | "GetScheduledQuery" | "ListScheduledQueries" | "GetScheduledQueryHistory" => scheduled::handle(db,ctx,action,input)?,
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":scheduled-query:")) => scheduled::handle(db,ctx,action,input)?,

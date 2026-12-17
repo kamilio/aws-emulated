@@ -11,13 +11,19 @@ pub(super) fn validate(ctx: &Context, configuration: &Value) -> Result<(), Error
     let object = configuration
         .as_object()
         .ok_or_else(|| invalid("destinationConfiguration must be an object"))?;
-    if object.contains_key("lookupTableConfiguration") {
-        return Err(invalid(
-            "Scheduled query lookup table delivery is not supported locally",
-        ));
+    if let Some(lookup) = object.get("lookupTableConfiguration") {
+        super::super::lookup::validate_destination(lookup).map_err(|error| {
+            if error.code == "InvalidParameterException" {
+                invalid(error.message)
+            } else {
+                error
+            }
+        })?;
     }
-    if !object.contains_key("s3Configuration") {
-        return Err(invalid("destinationConfiguration requires s3Configuration"));
+    if !object.contains_key("s3Configuration") && !object.contains_key("lookupTableConfiguration") {
+        return Err(invalid(
+            "destinationConfiguration requires S3 or lookup table configuration",
+        ));
     }
     if let Some(s3) = object.get("s3Configuration") {
         if !cfg!(feature = "s3") {
@@ -68,6 +74,7 @@ fn destination(uri: &str) -> Result<(&str, &str), Error> {
     Ok((bucket, prefix))
 }
 
+// A failed destination must not undo another destination or partially replace a table.
 pub(super) fn deliver(
     db: &Connection,
     ctx: &Context,
@@ -76,7 +83,50 @@ pub(super) fn deliver(
     results: &Value,
 ) -> Result<Value, Error> {
     let configuration = &scheduled["destinationConfiguration"];
-    validate(ctx, configuration)?;
+    let mut destinations = Vec::new();
+    for (field, kind, identifier_field) in [
+        ("s3Configuration", "S3", "destinationIdentifier"),
+        ("lookupTableConfiguration", "LOOKUP_TABLE", "tableName"),
+    ] {
+        let Some(config) = configuration.get(field) else {
+            continue;
+        };
+        db.execute_batch("SAVEPOINT scheduled_destination")?;
+        let delivered = if kind == "S3" {
+            deliver_s3(db, ctx, scheduled, execution_id, results)
+        } else {
+            super::super::lookup::replace_results(db, ctx, config, &results["results"]).map(
+                |table| {
+                    json!({"destinationType":kind,"destinationIdentifier":config[identifier_field],
+                    "status":"COMPLETE","processedIdentifier":table["lookupTableArn"]})
+                },
+            )
+        };
+        destinations.push(match delivered {
+            Ok(value) => {
+                db.execute_batch("RELEASE scheduled_destination")?;
+                value
+            }
+            Err(error) => {
+                db.execute_batch(
+                    "ROLLBACK TO scheduled_destination; RELEASE scheduled_destination",
+                )?;
+                json!({"destinationType":kind,"destinationIdentifier":config[identifier_field],
+                    "status":"FAILED","errorMessage":error.message})
+            }
+        });
+    }
+    Ok(Value::Array(destinations))
+}
+
+fn deliver_s3(
+    db: &Connection,
+    ctx: &Context,
+    scheduled: &Value,
+    execution_id: &str,
+    results: &Value,
+) -> Result<Value, Error> {
+    let configuration = &scheduled["destinationConfiguration"];
     let uri = required(&configuration["s3Configuration"], "destinationIdentifier")?;
     let (bucket, prefix) = destination(uri)?;
     #[cfg(feature = "s3")]

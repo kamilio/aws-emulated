@@ -25,6 +25,7 @@ pub(super) fn handle(
                 "UPDATE logs_queries SET status='Cancelled' WHERE id=?1",
                 [id],
             )?;
+            db.execute("DELETE FROM logs_query_lookups WHERE query_id=?1", [id])?;
             Ok(json!({"success":true}))
         }
         "DescribeQueries" => describe(db, ctx, input),
@@ -189,9 +190,34 @@ pub(super) fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
     })?;
     let mut request = json!({"queryString":source,"logGroupNames":groups,"groups":ids,"start":start,"end":end,"limit":limit,"maximum":maximum});
     if let Some((_,execution)) = dynamic { request["executionQuery"] = json!(execution); }
+    // Capture only referenced lookup tables, before accepting the durable query.
+    let mut snapshots = Vec::new();
+    let mut snapshot_bytes = 0usize;
+    let execution = request
+        .get("executionQuery")
+        .unwrap_or(&request["queryString"])
+        .as_str()
+        .expect("query string");
+    if execution
+        .split(|ch: char| ch.is_whitespace() || ch == '|')
+        .any(|word| word.eq_ignore_ascii_case("lookup") || word.eq_ignore_ascii_case("cidrlookup"))
+        && let Ok(query) = Query::parse(execution, limit)
+    {
+        for table in query.tables() {
+            let body = super::lookup::snapshot(db, ctx, table)?;
+            snapshot_bytes = snapshot_bytes.saturating_add(body.len());
+            if snapshot_bytes > 32 * 1024 * 1024 {
+                return Err(invalid("Native query lookup snapshots exceed 32 MiB"));
+            }
+            snapshots.push((table.to_owned(), body));
+        }
+    }
     let id = uuid::Uuid::new_v4().to_string();
     db.execute("INSERT INTO logs_queries(id,account,region,created,expires,status,request,statistics) VALUES(?1,?2,?3,?4,?5,'Scheduled',?6,?7)",
         params![id,ctx.account,ctx.region,now(),now()+RETENTION,request.to_string(),statistics(0,0,0).to_string()])?;
+    for (name, body) in snapshots {
+        db.execute("INSERT INTO logs_query_lookups(query_id,name,body) VALUES(?1,?2,?3)", params![id, name, body])?;
+    }
     Ok(json!({"queryId":id}))
 }
 fn statistics(matched: usize, scanned: u64, bytes: u64) -> Value {
@@ -488,7 +514,32 @@ async fn tick(
     if let Err(reason) = &query {
         return finish(store, &id, "Failed", Default::default(), 0, 0, Some(reason));
     }
-    let query = query.expect("checked parser result");
+    let mut query = query.expect("checked parser result");
+    let snapshots = {
+        let Some(owner) = store.upgrade() else {
+            return Ok(());
+        };
+        let db = owner.lock()?;
+        let mut statement =
+            db.prepare("SELECT name,body FROM logs_query_lookups WHERE query_id=?1 ORDER BY name")?;
+        statement
+            .query_map([&id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let binding = query.bind(snapshots);
+    if let Err(reason) = binding {
+        return finish(
+            store,
+            &id,
+            "Failed",
+            Default::default(),
+            0,
+            0,
+            Some(&reason),
+        );
+    }
     let mut results = Results::default();
     let mut position = 0i64;
     let mut scanned = 0u64;
@@ -674,6 +725,7 @@ fn finish(
         let mut statement = tx.prepare("INSERT INTO logs_query_results(query_id,position,document) VALUES(?1,?2,?3)")?;
         for (position,row) in rows.into_iter().enumerate() { statement.execute(params![id,position as i64,serde_json::to_string(&row)?])?; }
     }
+    tx.execute("DELETE FROM logs_query_lookups WHERE query_id=?1",[id])?;
     tx.commit()?;
     Ok(())
 }

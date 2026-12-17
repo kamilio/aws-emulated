@@ -161,7 +161,7 @@ def test_unsupported_scheduled_destinations_and_languages_are_explicit(emulator)
         payload['queryLanguage'] = language
         with pytest.raises(ClientError, match='NotImplemented'):
             api.create_scheduled_query(**payload)
-    payload = request(destinationConfiguration={'lookupTableConfiguration': {'tableName': 'results', 'roleArn': ROLE}})
-    with pytest.raises(ClientError, match='not supported locally'):
+    payload = request(destinationConfiguration={'lookupTableConfiguration': {'tableName': 'results', 'roleArn': ROLE, 'kmsKeyId': 'arn:aws:kms:us-east-1:000000000000:key/example'}})
+    with pytest.raises(ClientError, match='NotImplemented'):
         api.create_scheduled_query(**payload)
     assert api.list_scheduled_queries()['scheduledQueries'] == []

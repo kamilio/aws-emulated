@@ -1,6 +1,8 @@
 use super::*;
+mod lookup;
 mod stats;
 use bigdecimal::BigDecimal;
+use lookup::Lookup;
 use regex::Regex;
 use stats::{Groups, Stats};
 use std::{
@@ -11,11 +13,15 @@ use std::{
 
 pub(super) struct Query {
     fields: Vec<String>,
-    filters: Vec<Vec<Comparison>>,
+    stages: Vec<Stage>,
     sort: Option<(String, bool)>,
     dedup: Vec<String>,
     limit: usize,
     stats: Option<Stats>,
+}
+enum Stage {
+    Filter(Vec<Comparison>),
+    Lookup(Lookup),
 }
 struct Comparison {
     field: String,
@@ -69,7 +75,7 @@ impl Query {
     pub(super) fn parse(source: &str, limit: usize) -> Result<Self, String> {
         let mut query = Self {
             fields: Vec::new(),
-            filters: Vec::new(),
+            stages: Vec::new(),
             sort: None,
             dedup: Vec::new(),
             limit,
@@ -101,7 +107,7 @@ impl Query {
             if query.stats.is_some()
                 && matches!(
                     command.as_str(),
-                    "fields" | "display" | "filter" | "where" | "dedup"
+                    "fields" | "display" | "filter" | "where" | "dedup" | "lookup" | "cidrlookup"
                 )
             {
                 return Err(format!("Unsupported command after stats: {command}"));
@@ -114,7 +120,19 @@ impl Query {
                         }
                     }
                 }
-                "filter" | "where" => query.filters.push(disjunction(arguments)?),
+                "filter" | "where" => query.stages.push(Stage::Filter(disjunction(arguments)?)),
+                "lookup" | "cidrlookup" => {
+                    if query.sort.is_some() || limited || !query.dedup.is_empty() {
+                        return Err("Unsupported lookup after sort, limit or dedup".into());
+                    }
+                    let lookup = Lookup::parse(arguments, command == "cidrlookup")?;
+                    for field in lookup.output_fields() {
+                        if !query.fields.contains(field) {
+                            query.fields.push(field.clone());
+                        }
+                    }
+                    query.stages.push(Stage::Lookup(lookup));
+                }
                 "sort" | "order" => {
                     let (field, descending) = match arguments.rsplit_once(char::is_whitespace) {
                         Some((field, direction))
@@ -166,13 +184,71 @@ impl Query {
         Ok(query)
     }
 
+    pub(super) fn tables(&self) -> std::collections::BTreeSet<&str> {
+        self.stages
+            .iter()
+            .filter_map(|stage| match stage {
+                Stage::Lookup(lookup) => Some(lookup.table()),
+                _ => None,
+            })
+            .collect()
+    }
+    pub(super) fn bind(&mut self, snapshots: Vec<(String, String)>) -> Result<(), String> {
+        let mut bytes = 0usize;
+        for (name, raw) in snapshots {
+            let mut reader = csv::ReaderBuilder::new().from_reader(raw.as_bytes());
+            let columns: Vec<String> = reader
+                .headers()
+                .map_err(|e| e.to_string())?
+                .iter()
+                .map(str::to_owned)
+                .collect();
+            let mut rows = Vec::new();
+            for record in reader.records() {
+                let record = record.map_err(|e| e.to_string())?;
+                bytes = bytes.saturating_add(
+                    record.len() * std::mem::size_of::<String>()
+                        + record.as_slice().len()
+                        + std::mem::size_of::<Vec<String>>(),
+                );
+                if bytes > 64 * 1024 * 1024 {
+                    return Err("Native lookup indexes exceed 64 MiB".into());
+                }
+                rows.push(record.iter().map(str::to_owned).collect::<Vec<_>>());
+            }
+            let rows = std::sync::Arc::new(rows);
+            for stage in &mut self.stages {
+                if let Stage::Lookup(lookup) = stage {
+                    if lookup.table() == name {
+                        lookup.bind(&columns, rows.clone(), &mut bytes)?;
+                    }
+                }
+            }
+        }
+        if self
+            .stages
+            .iter()
+            .any(|stage| matches!(stage,Stage::Lookup(lookup) if !lookup.bound()))
+        {
+            return Err("Missing lookup snapshot".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn consider(&self, row: Row, results: &mut Results) {
-        let parsed = serde_json::from_str::<Value>(&row.message).unwrap_or(Value::Null);
-        if !self.filters.iter().all(|any| {
-            any.iter()
-                .any(|filter| filter.matches(row.resolve(&parsed, &filter.field)))
-        }) {
-            return;
+        let mut parsed = serde_json::from_str::<Value>(&row.message).unwrap_or(Value::Null);
+        for stage in &self.stages {
+            match stage {
+                Stage::Filter(any)
+                    if !any
+                        .iter()
+                        .any(|filter| filter.matches(row.resolve(&parsed, &filter.field))) =>
+                {
+                    return;
+                }
+                Stage::Lookup(lookup) => lookup.apply(&row, &mut parsed),
+                _ => {}
+            }
         }
         if let Some(stats) = &self.stats {
             stats.consider(&row, &parsed, &mut results.groups);

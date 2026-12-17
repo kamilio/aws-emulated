@@ -212,7 +212,7 @@ fn reconcile_one(store: &Store, id: &str) -> Result<(), Error> {
         statistics["logGroupsScanned"] = json!(groups);
         let mut results = json!({"status":"Complete","queryLanguage":"CWLI"});
         results["statistics"] = statistics;
-        if runtime["config"]["destinationConfiguration"]["s3Configuration"].is_object() {
+        if runtime["config"]["destinationConfiguration"].is_object() {
             let mut stmt = tx.prepare(
                 "SELECT document FROM logs_query_results WHERE query_id=?1 ORDER BY position",
             )?;
@@ -223,18 +223,8 @@ fn reconcile_one(store: &Store, id: &str) -> Result<(), Error> {
                 output.push(serde_json::from_str(&raw)?);
             }
             results["results"] = Value::Array(output);
-            tx.execute_batch("SAVEPOINT scheduled_delivery")?;
-            let delivered = super::delivery::deliver(&tx, &ctx, &runtime["config"], id, &results);
-            document["destinations"] = json!([match delivered {
-                Ok(value) => {
-                    tx.execute_batch("RELEASE scheduled_delivery")?;
-                    value
-                }
-                Err(error) => {
-                    tx.execute_batch("ROLLBACK TO scheduled_delivery; RELEASE scheduled_delivery")?;
-                    json!({"destinationType":"S3","destinationIdentifier":runtime["config"]["destinationConfiguration"]["s3Configuration"]["destinationIdentifier"],"status":"FAILED","errorMessage":error.message})
-                }
-            }]);
+            document["destinations"] =
+                super::delivery::deliver(&tx, &ctx, &runtime["config"], id, &results)?;
         }
         super::delivery::completed(
             &tx,
