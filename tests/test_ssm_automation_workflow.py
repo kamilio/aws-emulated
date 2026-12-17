@@ -1,0 +1,70 @@
+import json
+import time
+
+import pytest
+
+from test_ssm import client
+from test_ssm_automation_actions import complete, execution, start
+from test_stepfunctions import client as workflow_client, machine
+
+
+def workflow_step(arn, **options):
+    return dict(name='workflow', action='aws:executeStateMachine',
+                inputs={'stateMachineArn': arn, 'input': '{"hello":"world"}',
+                        'name': 'automation-child'}, **options)
+
+
+def child_started(api, run):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        result = execution(api, run)
+        steps = result.get('StepExecutions', [])
+        if steps and steps[0].get('Outputs', {}).get('executionArn'):
+            return steps[0]['Outputs']['executionArn'][0]
+        time.sleep(0.05)
+    raise AssertionError('Automation did not start its workflow')
+
+
+def test_automation_executes_state_machine_and_exposes_outputs(emulator):
+    _, endpoint, _ = emulator()
+    api, workflows = client(endpoint), workflow_client(endpoint)
+    arn = machine(workflows)['stateMachineArn']
+    run = start(api, 'execute-workflow', [workflow_step(arn)])
+    result = complete(api, run)
+    assert result['AutomationExecutionStatus'] == 'Success'
+    outputs = result['StepExecutions'][0]['Outputs']
+    assert outputs['status'] == ['SUCCEEDED']
+    assert json.loads(outputs['output'][0]) == {'hello': 'world'}
+    child = workflows.describe_execution(executionArn=outputs['executionArn'][0])
+    assert child['name'] == 'automation-child'
+    assert json.loads(child['input']) == {'hello': 'world'}
+    assert len(workflows.list_executions(stateMachineArn=arn)['executions']) == 1
+
+
+def test_automation_reports_child_failure(emulator):
+    _, endpoint, _ = emulator()
+    api, workflows = client(endpoint), workflow_client(endpoint)
+    arn = machine(workflows, {'Fail': {'Type': 'Fail', 'Error': 'ExpectedFailure',
+                                     'Cause': 'workflow failure fixture'}})['stateMachineArn']
+    run = start(api, 'failed-workflow', [workflow_step(arn)])
+    result = complete(api, run)
+    assert result['AutomationExecutionStatus'] == 'Failed'
+    step = result['StepExecutions'][0]
+    assert step['Outputs']['status'] == ['FAILED']
+    assert 'ExpectedFailure' in step['FailureMessage']
+
+
+@pytest.mark.parametrize('cancel', [True, False])
+def test_automation_stop_and_timeout_cancel_state_machine(emulator, cancel):
+    _, endpoint, _ = emulator()
+    api, workflows = client(endpoint), workflow_client(endpoint)
+    arn = machine(workflows, {'Wait': {'Type': 'Wait', 'Seconds': 60, 'End': True}})['stateMachineArn']
+    step = workflow_step(arn, timeoutSeconds=30 if cancel else 2)
+    run = start(api, 'cancel-workflow', [step])
+    child = child_started(api, run)
+    assert workflows.describe_execution(executionArn=child)['status'] == 'RUNNING'
+    if cancel:
+        api.stop_automation_execution(AutomationExecutionId=run)
+    result = complete(api, run)
+    assert result['AutomationExecutionStatus'] == ('Cancelled' if cancel else 'TimedOut')
+    assert workflows.describe_execution(executionArn=child)['status'] == 'ABORTED'
