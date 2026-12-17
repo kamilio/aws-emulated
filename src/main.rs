@@ -2772,7 +2772,7 @@ async fn dispatch(
             aws_mock::ec2_catalog::eks::handle(&app.store, &context, &request.action, &request.input)
         },
         #[cfg(feature = "ec2")]
-        "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireResolverNetwork" | "ReleaseResolverNetwork" | "ReadResolverVpc") => aws_mock::ec2_catalog::resolver::handle(&app.store, &context, &request.action, &request.input).await,
+        "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireResolverNetwork" | "UpdateResolverNetwork" | "ReleaseResolverNetwork" | "ReadResolverVpc") => aws_mock::ec2_catalog::resolver::handle(&app.store, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireCacheNetwork" | "ReleaseCacheNetwork") => ec2::cache_network::handle(&app, &context, &request.action, &request.input).await,
         #[cfg(feature = "ec2")]
