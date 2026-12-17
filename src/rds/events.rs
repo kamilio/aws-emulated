@@ -1,0 +1,312 @@
+//! Persisted native lifecycle events. The category catalog follows the RDS User Guide.
+use super::*;
+use chrono::{DateTime, Utc};
+const RETENTION: i64 = 14 * 24 * 60 * 60 * 1000;
+const SOURCES: &[&str] = &[
+    "db-instance",
+    "db-cluster",
+    "db-parameter-group",
+    "db-security-group",
+    "db-snapshot",
+    "db-cluster-snapshot",
+    "db-proxy",
+    "blue-green-deployment",
+    "custom-engine-version",
+    "db-shard-group",
+    "zero-etl",
+];
+
+pub(super) fn categories(input: &Value) -> Result<Value, Error> {
+    no_filters(input)?;
+    let source = text(input, "SourceType");
+    if source.is_some_and(|s| !SOURCES.contains(&s)) {
+        return Err(invalid("Invalid SourceType"));
+    }
+    // https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_Events.Messages.html
+    // A category listing does not imply the corresponding event producer is implemented.
+    let catalog = [
+        (
+            "db-instance",
+            "availability,backup,configuration change,creation,deletion,failover,failure,low storage,maintenance,notification,read replica,recovery,restoration,security,security patching",
+        ),
+        (
+            "db-cluster",
+            "configuration change,creation,failover,failure,maintenance,notification,read replica",
+        ),
+        ("db-parameter-group", "configuration change"),
+        ("db-security-group", "configuration change,failure"),
+        (
+            "db-snapshot",
+            "creation,deletion,failure,notification,restoration",
+        ),
+        ("db-cluster-snapshot", "backup,failure,notification"),
+        ("db-proxy", "configuration change,creation,deletion,failure"),
+        (
+            "blue-green-deployment",
+            "creation,deletion,failure,notification",
+        ),
+        ("custom-engine-version", "creation,failure,restoring"),
+    ];
+    Ok(
+        json!({"EventCategoriesMapList":catalog.into_iter().filter(|(kind,_)| source.is_none_or(|s| s == *kind))
+        .map(|(kind, categories)|json!({"SourceType":kind,"EventCategories":categories.split(',').collect::<Vec<_>>()})).collect::<Vec<_>>()}),
+    )
+}
+
+// Triggers keep the event and resource mutation atomic, including direct deletes.
+// A repeated save of the same status produces no event, including after restart.
+pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS rds_events(id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,source TEXT NOT NULL,name TEXT NOT NULL,arn TEXT NOT NULL,time INTEGER NOT NULL,category TEXT NOT NULL,message TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS rds_events_scope ON rds_events(account,region,id);
+        CREATE INDEX IF NOT EXISTS rds_events_time ON rds_events(time);")?;
+    for (kind, source, status, arn) in [
+        ("db", "db-instance", "DBInstanceStatus", "DBInstanceArn"),
+        ("cluster", "db-cluster", "Status", "DBClusterArn"),
+        ("snapshot", "db-snapshot", "Status", "DBSnapshotArn"),
+        (
+            "cluster-snapshot",
+            "db-cluster-snapshot",
+            "Status",
+            "DBClusterSnapshotArn",
+        ),
+        ("db-proxy", "db-proxy", "Status", "DBProxyArn"),
+    ] {
+        for operation in ["INSERT", "UPDATE", "DELETE"] {
+            let row = if operation == "DELETE" { "OLD" } else { "NEW" };
+            let name = if kind == "db-proxy" {
+                format!("json_extract({row}.document,'$.DBProxyName')")
+            } else {
+                format!("{row}.name")
+            };
+            let ordinary = if kind == "db-proxy" {
+                "configuration change"
+            } else {
+                "notification"
+            };
+            let current = format!("json_extract({row}.document,'$.{status}')");
+            let prior = format!("json_extract(OLD.document,'$.{status}')");
+            let changed = if operation == "UPDATE" {
+                format!(" AND {current} IS NOT {prior}")
+            } else {
+                String::new()
+            };
+            let state = if operation == "DELETE" {
+                "'deleted'".to_owned()
+            } else {
+                format!("COALESCE({current},'created')")
+            };
+            let creation = if source == "db-cluster-snapshot" {
+                "backup"
+            } else {
+                "creation"
+            };
+            let deletion = if matches!(source, "db-cluster" | "db-cluster-snapshot") {
+                "notification"
+            } else {
+                "deletion"
+            };
+            let available = if operation == "UPDATE" {
+                format!(
+                    "CASE WHEN {prior} IN ('creating','copying') THEN '{creation}' WHEN {prior}='failing-over' OR json_extract(OLD.document,'$.Local.Failover') IS NOT NULL THEN 'failover' ELSE '{ordinary}' END"
+                )
+            } else {
+                format!("'{creation}'")
+            };
+            let category = format!("CASE WHEN json_extract({row}.document,'$.Local.Failover') IS NOT NULL OR {state}='failing-over' THEN 'failover'
+                WHEN {state} IN ('creating','copying','created') THEN '{creation}'
+                WHEN {state} IN ('deleting','deleted') THEN '{deletion}'
+                WHEN {state}='failed' THEN 'failure'
+                WHEN {state}='available' THEN {available}
+                ELSE '{ordinary}' END");
+            db.execute_batch(&format!("DROP TRIGGER IF EXISTS rds_events_{trigger_kind}_{operation}; CREATE TRIGGER rds_events_{trigger_kind}_{operation} AFTER {operation} ON rds_resources
+                WHEN {row}.kind='{kind}'{changed} BEGIN
+                DELETE FROM rds_events WHERE time < CAST(unixepoch('subsec')*1000 AS INTEGER)-{RETENTION};
+                INSERT INTO rds_events(account,region,source,name,arn,time,category,message)
+                VALUES({row}.account,{row}.region,'{source}',{name},COALESCE(json_extract({row}.document,'$.{arn}'),''),CAST(unixepoch('subsec')*1000 AS INTEGER),{category},'{source} ' || {name} || ' ' || {state}); END;", trigger_kind=kind.replace('-',"_")))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    no_filters(input)?;
+    let source = text(input, "SourceType");
+    if text(input, "SourceIdentifier").is_some() && source.is_none() {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "SourceIdentifier requires SourceType",
+        ));
+    }
+    if text(input, "SourceIdentifier")
+        .is_some_and(|s| s.ends_with('-') || s.contains("--") || s.starts_with("arn:"))
+    {
+        return Err(invalid(
+            "SourceIdentifier must be a resource name without a trailing or consecutive hyphen",
+        ));
+    }
+    let categories: Vec<_> = input
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.iter())
+        .filter(|(key, _)| {
+            key.starts_with("EventCategories.EventCategory.")
+                || key.starts_with("EventCategories.member.")
+        })
+        .filter_map(|(_, value)| value.as_str())
+        .collect();
+    if source.is_some_and(|s| !SOURCES.contains(&s)) {
+        return Err(invalid("Invalid SourceType"));
+    }
+    let duration = text(input, "Duration")
+        .unwrap_or("60")
+        .parse::<i64>()
+        .ok()
+        .filter(|v| (1..=20160).contains(v))
+        .ok_or_else(|| invalid("Duration must be 1 to 20160 minutes"))?;
+    let limit = text(input, "MaxRecords")
+        .unwrap_or("100")
+        .parse::<usize>()
+        .ok()
+        .filter(|v| (20..=100).contains(v))
+        .ok_or_else(|| invalid("MaxRecords must be 20 to 100"))?;
+    let timestamp = |key| -> Result<Option<i64>, Error> {
+        text(input, key)
+            .map(|value| {
+                DateTime::parse_from_rfc3339(value)
+                    .map(|t| t.timestamp_millis())
+                    .map_err(|_| invalid(format!("Invalid {key}")))
+            })
+            .transpose()
+    };
+    let now = Utc::now().timestamp_millis();
+    let mut end = timestamp("EndTime")?.unwrap_or(now);
+    let mut start = timestamp("StartTime")?.unwrap_or(end - duration * 60_000);
+    if start > end {
+        return Err(invalid("StartTime must not exceed EndTime"));
+    }
+    let mut query = input.clone();
+    for key in ["Marker", "MaxRecords"] {
+        query.as_object_mut().expect("query").remove(key);
+    }
+    let binding = json!({"account":ctx.account,"region":ctx.region,"query":query});
+    let mut after = 0i64;
+    let mut high: i64 = db.query_row(
+        "SELECT COALESCE(MAX(id),0) FROM rds_events WHERE account=?1 AND region=?2",
+        params![ctx.account, ctx.region],
+        |r| r.get(0),
+    )?;
+    if let Some(marker) = text(input, "Marker") {
+        let token: Value = URL_SAFE_NO_PAD
+            .decode(marker)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or_else(|| invalid("Invalid Marker"))?;
+        if token["binding"] != binding {
+            return Err(invalid("Marker belongs to another request"));
+        }
+        let integer = |key| token[key].as_i64().ok_or_else(|| invalid("Invalid Marker"));
+        after = integer("after")?;
+        high = integer("high")?;
+        start = integer("start")?;
+        end = integer("end")?;
+        if after < 0 || after > high || start > end {
+            return Err(invalid("Invalid Marker"));
+        }
+    }
+    let mut statement = db.prepare("SELECT id,source,name,time,message,arn,category FROM rds_events WHERE account=?1 AND region=?2 AND id>?3 AND id<=?4 AND time>=?5 AND time<=?6 AND (?7 IS NULL OR source=?7) AND (?8 IS NULL OR name=?8) AND (?9='[]' OR category IN (SELECT value FROM json_each(?9))) ORDER BY id LIMIT ?10")?;
+    let rows = statement
+        .query_map(
+            params![
+                ctx.account,
+                ctx.region,
+                after,
+                high,
+                start.max(now - RETENTION),
+                end,
+                source,
+                text(input, "SourceIdentifier"),
+                serde_json::to_string(&categories)?,
+                (limit + 1) as i64
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let events: Vec<_> = rows.iter().take(limit).map(|(_,source,name,time,message,arn,category)| json!({
+        "SourceType":source,"SourceIdentifier":name,"Message":message,"SourceArn":arn,"EventCategories":[category],
+        "Date":DateTime::<Utc>::from_timestamp_millis(*time).expect("stored timestamp").to_rfc3339(),
+    })).collect();
+    let mut result = json!({"Events":events});
+    if rows.len() > limit {
+        result["Marker"] = json!(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
+            "binding":binding,"after":rows[limit-1].0,"high":high,"start":start,"end":end,
+        }))?));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_history_is_atomic_and_schema_refresh_does_not_replay_resources() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE rds_resources(account TEXT,region TEXT,kind TEXT,name TEXT,document TEXT,PRIMARY KEY(account,region,kind,name));").unwrap();
+        initialize(&db).unwrap();
+        let ctx = Context {
+            account: "123456789012".into(),
+            region: "us-east-1".into(),
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let mut doc = json!({"DBInstanceStatus":"creating","DBInstanceArn":"arn:aws:rds:us-east-1:123456789012:db:application"});
+        {
+            let tx = db.transaction().unwrap();
+            save(&tx, &ctx, "db", "application", &doc).unwrap();
+            assert_eq!(
+                describe(&tx, &ctx, &json!({})).unwrap()["Events"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            tx.rollback().unwrap();
+        }
+        assert!(
+            describe(&db, &ctx, &json!({})).unwrap()["Events"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        save(&db, &ctx, "db", "application", &doc).unwrap();
+        doc["DBInstanceStatus"] = json!("failed");
+        save(&db, &ctx, "db", "application", &doc).unwrap();
+        let history = describe(&db, &ctx, &json!({})).unwrap();
+        assert_eq!(history["Events"][1]["EventCategories"], json!(["failure"]));
+        initialize(&db).unwrap();
+        for _ in 0..3 {
+            save(&db, &ctx, "db", "application", &doc).unwrap();
+        }
+        assert_eq!(describe(&db, &ctx, &json!({})).unwrap(), history);
+        // An event failure must roll back the resource change in the same statement.
+        db.execute_batch("CREATE TRIGGER reject_event BEFORE INSERT ON rds_events BEGIN SELECT RAISE(ABORT,'injected event failure'); END;").unwrap();
+        doc["DBInstanceStatus"] = json!("available");
+        assert!(save(&db, &ctx, "db", "application", &doc).is_err());
+        assert_eq!(
+            load(&db, &ctx, "db", "application").unwrap()["DBInstanceStatus"],
+            "failed"
+        );
+        assert_eq!(describe(&db, &ctx, &json!({})).unwrap(), history);
+    }
+}

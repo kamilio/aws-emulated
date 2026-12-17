@@ -944,7 +944,7 @@ pub async fn dispatch_discovered(
     }
     if matches!(
         action,
-        "DescribeDBClusterEndpoints" | "DescribeDBClusterAutomatedBackups" | "DescribeDBInstanceAutomatedBackups" | "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
+        "DescribeEvents" | "DescribeEventCategories" | "DescribeDBClusterEndpoints" | "DescribeDBClusterAutomatedBackups" | "DescribeDBInstanceAutomatedBackups" | "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
     ) {
         return handle(store, ctx, action, input);
     }

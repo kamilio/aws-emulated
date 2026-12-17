@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod instances;
+pub(crate) mod events;
 mod network;
 pub use instances::{Databases, dispatch, dispatch_discovered};
 mod parameters;
@@ -56,6 +57,8 @@ fn handle_checked(
     let tx = db.transaction()?;
     network::recheck(&tx, ctx, prepared)?;
     let result = match action {
+        "DescribeEvents" => events::describe(&tx, ctx, input)?,
+        "DescribeEventCategories" => events::categories(input)?,
         "DescribeDBClusterEndpoints" => {
             let clusters = if let Some(id) = text(input, "DBClusterIdentifier") {
                 let id = if id.starts_with("arn:") {

@@ -748,6 +748,8 @@ impl Store {
             name TEXT NOT NULL, file_identity TEXT NOT NULL DEFAULT '', offset INTEGER NOT NULL DEFAULT 0,
             archived INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,region,instance)
         );")?;
+        #[cfg(feature = "rds")]
+        crate::rds::events::initialize(&connection)?;
         // Preserve pending PostgreSQL output when Logs is temporarily omitted.
         #[cfg(feature = "rds")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS rds_log_sources (
