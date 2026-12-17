@@ -355,6 +355,7 @@ pub fn tick(store: &Store) -> Result<(), Error> {
             }
         }
     }
+    predictive::tick(&tx)?;
     tx.commit()?;
     Ok(())
 }

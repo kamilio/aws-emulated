@@ -567,7 +567,7 @@ fn statistics(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Er
     }
     Ok(json!({"Label":required(input,"MetricName")?,"Datapoints":points}))
 }
-fn data(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(crate) fn data(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let (start, end) = window(input)?;
     let limit = match input.get("MaxDatapoints") {
         None => 100800,

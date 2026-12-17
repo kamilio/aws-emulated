@@ -560,7 +560,7 @@ fn handle_checked(
         "DescribeAdjustmentTypes" => {
             json!({"AdjustmentTypes":[{"AdjustmentType":"ChangeInCapacity"},{"AdjustmentType":"ExactCapacity"},{"AdjustmentType":"PercentChangeInCapacity"}]})
         }
-        "PutScheduledUpdateGroupAction" | "DeleteScheduledAction" | "DescribeScheduledActions" => {
+        "PutScheduledUpdateGroupAction" | "DeleteScheduledAction" | "DescribeScheduledActions" | "BatchPutScheduledUpdateGroupAction" | "BatchDeleteScheduledAction" => {
             schedules::handle(&tx, ctx, action, input)?
         }
         "CreateAutoScalingGroup" => {

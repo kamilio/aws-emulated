@@ -1,9 +1,12 @@
-//! Service Quotas catalogs and persistent pending increase requests.
+//! Service Quotas catalogs, request history, applied values and native local outcomes.
+mod requests;
+mod tags;
 use crate::{Context, Error, Store};
 use base64::{
     Engine,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
+pub use requests::resolve_request;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -26,14 +29,45 @@ const SERVICES: &[(&str, &str)] = &[
 ];
 
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS servicequotas_requests(
-        account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,
-        service TEXT NOT NULL,quota TEXT NOT NULL,document TEXT NOT NULL,
-        PRIMARY KEY(account,region,id),UNIQUE(account,region,service,quota));",
-    )?;
+    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='servicequotas_requests')",[],|r|r.get(0))?;
+    let legacy = exists
+        && !db
+            .prepare("PRAGMA table_info(servicequotas_requests)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|c| c == "seq");
+    db.execute_batch("SAVEPOINT servicequotas_migration")?;
+    let result = (|| -> Result<(), Error> {
+        if legacy {
+            db.execute_batch(
+                "ALTER TABLE servicequotas_requests RENAME TO servicequotas_requests_legacy",
+            )?;
+        }
+        db.execute_batch("CREATE TABLE IF NOT EXISTS servicequotas_requests(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,
+            service TEXT NOT NULL,quota TEXT NOT NULL,document TEXT NOT NULL,UNIQUE(account,region,id));
+            CREATE INDEX IF NOT EXISTS servicequotas_history ON servicequotas_requests(account,region,service,seq);
+            CREATE INDEX IF NOT EXISTS servicequotas_history_all ON servicequotas_requests(account,region,seq);
+            CREATE UNIQUE INDEX IF NOT EXISTS servicequotas_open_request ON servicequotas_requests(account,region,service,quota) WHERE json_extract(document,'$.Status') IN ('PENDING','CASE_OPENED');
+            CREATE TABLE IF NOT EXISTS servicequotas_quotas(account TEXT NOT NULL,region TEXT NOT NULL,service TEXT NOT NULL,quota TEXT NOT NULL,value REAL,tags TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(account,region,service,quota));")?;
+        if legacy {
+            db.execute_batch("INSERT INTO servicequotas_requests(account,region,id,service,quota,document) SELECT account,region,id,service,quota,document FROM servicequotas_requests_legacy ORDER BY rowid; DROP TABLE servicequotas_requests_legacy;")?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => db.execute_batch("RELEASE servicequotas_migration")?,
+        Err(error) => {
+            db.execute_batch(
+                "ROLLBACK TO servicequotas_migration; RELEASE servicequotas_migration",
+            )?;
+            return Err(error);
+        }
+    }
     Ok(())
 }
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("IllegalArgumentException", message)
 }
@@ -233,103 +267,134 @@ pub fn handle(
     let tx = db.transaction()?;
     let output = match action {
         "GetRequestedServiceQuotaChange" => {
-            let id = required(input, "RequestId")?;
-            let raw:Option<String>=tx.query_row("SELECT document FROM servicequotas_requests WHERE account=?1 AND region=?2 AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0)).optional()?;
-            let raw = raw.ok_or_else(|| {
-                Error::new(
-                    "NoSuchResourceException",
-                    "The request failed because the specified request ID does not exist.",
-                )
-            })?;
-            json!({"RequestedQuota":serde_json::from_str::<Value>(&raw)?})
+            json!({"RequestedQuota":requests::load(&tx,ctx,&required(input,"RequestId")?)?})
+        }
+        "CreateSupportCase" => requests::support(&tx, ctx, input)?,
+        "ListRequestedServiceQuotaChangeHistory"
+        | "ListRequestedServiceQuotaChangeHistoryByQuota" => {
+            requests::history(&tx, ctx, action, input)?
+        }
+        "TagResource" | "UntagResource" | "ListTagsForResource" => {
+            tags::handle(&tx, ctx, action, input, standard_vcpus)?
         }
         "ListServiceQuotas"
         | "ListAWSDefaultServiceQuotas"
         | "GetServiceQuota"
         | "GetAWSDefaultServiceQuota"
-        | "RequestServiceQuotaIncrease"
-        | "ListRequestedServiceQuotaChangeHistoryByQuota" => {
+        | "RequestServiceQuotaIncrease" => {
             let service = service(input)?;
-            let applied = matches!(action, "ListServiceQuotas" | "GetServiceQuota");
+            let applied = matches!(
+                action,
+                "ListServiceQuotas" | "GetServiceQuota" | "RequestServiceQuotaIncrease"
+            );
             let mut quotas = catalog(ctx, &service, applied, standard_vcpus);
+            if applied {
+                for quota in &mut quotas {
+                    let region = if quota["GlobalQuota"] == true {
+                        "*"
+                    } else {
+                        &ctx.region
+                    };
+                    let value:Option<f64>=tx.query_row("SELECT value FROM servicequotas_quotas WHERE account=?1 AND region=?2 AND service=?3 AND quota=?4",params![ctx.account,region,service,required(quota,"QuotaCode")?],|r|r.get::<_,Option<f64>>(0)).optional()?.flatten();
+                    if let Some(value) = value {
+                        quota["Value"] = json!(value.max(quota["Value"].as_f64().unwrap()));
+                    }
+                }
+            }
             if matches!(action, "ListServiceQuotas" | "ListAWSDefaultServiceQuotas") {
                 if let Some(code) = text(input, "QuotaCode").filter(|v| !v.is_empty()) {
                     quotas.retain(|q| q["QuotaCode"] == code);
                 }
-                if applied {
-                    if let Some(level) =
+                if applied
+                    && let Some(level) =
                         text(input, "QuotaAppliedAtLevel").filter(|v| !v.trim().is_empty())
-                    {
-                        match level.as_str() {
-                            "ALL" | "ACCOUNT" => {}
-                            "RESOURCE" => quotas.clear(),
-                            _ => {
-                                return Err(invalid(format!(
-                                    "Invalid value for QuotaAppliedAtLevel: {level}. Valid values: ACCOUNT, RESOURCE, ALL."
-                                )));
-                            }
+                {
+                    match level.as_str() {
+                        "ALL" | "ACCOUNT" => {}
+                        "RESOURCE" => quotas.clear(),
+                        _ => {
+                            return Err(invalid(format!(
+                                "Invalid value for QuotaAppliedAtLevel: {level}. Valid values: ACCOUNT, RESOURCE, ALL."
+                            )));
                         }
                     }
                 }
                 page(input, quotas, "Quotas", max)?
             } else {
                 let code = required(input, "QuotaCode")?;
-                if action == "RequestServiceQuotaIncrease" {
+                let quota = quotas
+                    .into_iter()
+                    .find(|q| q["QuotaCode"] == code)
+                    .ok_or_else(missing_quota)?;
+                if input.get("ContextId").is_some() {
+                    return Err(invalid(
+                        "This catalog quota applies at ACCOUNT level and does not accept ContextId",
+                    ));
+                }
+                if action != "RequestServiceQuotaIncrease" {
+                    json!({"Quota":quota})
+                } else {
                     let desired = input["DesiredValue"]
                         .as_f64()
-                        .ok_or_else(|| invalid("Invalid input: DesiredValue must not be null."))?;
-                    if !desired.is_finite() || !(0.0..=10000000000.0).contains(&desired) {
-                        return Err(invalid(
-                            "Invalid input: DesiredValue must be between 0 and 10000000000.",
-                        ));
+                        .filter(|v| v.is_finite() && (0.0..=10000000000.0).contains(v))
+                        .ok_or_else(|| invalid("DesiredValue must be between 0 and 10000000000"))?;
+                    if desired <= quota["Value"].as_f64().unwrap() {
+                        return Err(invalid("DesiredValue must exceed the applied quota"));
                     }
-                    let quota = quotas
-                        .into_iter()
-                        .find(|q| q["QuotaCode"] == code)
-                        .ok_or_else(missing_quota)?;
-                    let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM servicequotas_requests WHERE account=?1 AND region=?2 AND service=?3 AND quota=?4)",params![ctx.account,ctx.region,service,code],|r|r.get(0))?;
+                    let support = input
+                        .get("SupportCaseAllowed")
+                        .map(|v| {
+                            v.as_bool()
+                                .ok_or_else(|| invalid("SupportCaseAllowed must be boolean"))
+                        })
+                        .transpose()?
+                        .unwrap_or(true);
+                    let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM servicequotas_requests WHERE account=?1 AND region=?2 AND service=?3 AND quota=?4 AND json_extract(document,'$.Status') IN ('PENDING','CASE_OPENED'))",params![ctx.account,ctx.region,service,code],|r|r.get(0))?;
                     if exists {
                         return Err(Error::new(
                             "ResourceAlreadyExistsException",
-                            "Only one open service quota increase request is allowed per quota.",
+                            "Only one open service quota increase request is allowed per quota",
                         ));
                     }
                     let id = uuid::Uuid::new_v4().to_string();
                     let now = chrono::Utc::now().timestamp();
-                    let mut requested = json!({"Id":id,"ServiceCode":service,"ServiceName":quota["ServiceName"],"QuotaCode":code,"QuotaName":quota["QuotaName"],"QuotaArn":quota["QuotaArn"],"DesiredValue":desired,"Status":"PENDING","Requester":"aws-emulated","Unit":"None","GlobalQuota":quota["GlobalQuota"],"QuotaRequestedAtLevel":"ACCOUNT","Created":now,"LastUpdated":now});
-                    if let Some(context) = text(input, "ContextId") {
-                        requested["QuotaContext"] =
-                            json!({"ContextId":context,"ContextScope":"RESOURCE"});
-                    }
-                    tx.execute("INSERT INTO servicequotas_requests(account,region,id,service,quota,document) VALUES(?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,id,service,code,requested.to_string()])?;
-                    json!({"RequestedQuota":requested})
-                } else {
-                    if action == "ListRequestedServiceQuotaChangeHistoryByQuota"
-                        && code.trim().is_empty()
-                    {
-                        return Err(invalid("Invalid input: QuotaCode must not be empty."));
-                    }
-                    let quota = quotas
-                        .into_iter()
-                        .find(|q| q["QuotaCode"] == code)
-                        .ok_or_else(missing_quota)?;
-                    if action == "ListRequestedServiceQuotaChangeHistoryByQuota" {
-                        let mut statement=tx.prepare("SELECT document FROM servicequotas_requests WHERE account=?1 AND region=?2 AND service=?3 AND quota=?4 ORDER BY id")?;
-                        let rows = statement
-                            .query_map(params![ctx.account, ctx.region, service, code], |r| {
-                                r.get::<_, String>(0)
-                            })?
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let rows = rows
-                            .into_iter()
-                            .map(|raw| serde_json::from_str(&raw))
-                            .collect::<Result<Vec<Value>, _>>()?;
-                        page(input, rows, "RequestedQuotas", max)?
-                    } else {
-                        json!({"Quota":quota})
-                    }
+                    let requester = ctx
+                        .identity
+                        .as_ref()
+                        .and_then(|v| v["Arn"].as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            format!("arn:{}:iam::{}:root", ctx.partition(), ctx.account)
+                        });
+                    let doc = json!({"Id":id,"ServiceCode":service,"ServiceName":quota["ServiceName"],"QuotaCode":code,"QuotaName":quota["QuotaName"],"QuotaArn":quota["QuotaArn"],"DesiredValue":desired,"Status":if support{"PENDING"}else{"NOT_APPROVED"},"Requester":requester,"Unit":quota["Unit"],"GlobalQuota":quota["GlobalQuota"],"QuotaRequestedAtLevel":"ACCOUNT","Created":now,"LastUpdated":now});
+                    tx.execute("INSERT INTO servicequotas_requests(account,region,id,service,quota,document) VALUES(?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,id,service,code,doc.to_string()])?;
+                    json!({"RequestedQuota":doc})
                 }
             }
+        }
+        "AssociateServiceQuotaTemplate"
+        | "DisassociateServiceQuotaTemplate"
+        | "GetAssociationForServiceQuotaTemplate"
+        | "PutServiceQuotaIncreaseRequestIntoTemplate"
+        | "GetServiceQuotaIncreaseRequestFromTemplate"
+        | "DeleteServiceQuotaIncreaseRequestFromTemplate"
+        | "ListServiceQuotaIncreaseRequestsInTemplate" => {
+            return Err(Error::unsupported(
+                "Organization quota template application",
+            ));
+        }
+        "StartAutoManagement"
+        | "StopAutoManagement"
+        | "UpdateAutoManagement"
+        | "GetAutoManagementConfiguration" => {
+            return Err(Error::unsupported(
+                "Service Quotas utilization monitoring and User Notifications",
+            ));
+        }
+        "StartQuotaUtilizationReport" | "GetQuotaUtilizationReport" => {
+            return Err(Error::unsupported(
+                "Service Quotas utilization collection across services",
+            ));
         }
         _ => {
             return Err(Error::new(

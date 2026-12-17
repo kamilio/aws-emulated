@@ -83,7 +83,7 @@ def test_schedule_validation_and_admission_rollback(emulator):
     error('ValidationError', api.put_scheduled_update_group_action, AutoScalingGroupName='first', ScheduledActionName='empty', StartTime=future())
     error('ValidationError', api.put_scheduled_update_group_action, **{**args, 'AutoScalingGroupName': 'absent'})
     with sqlite3.connect(database) as db: db.execute("CREATE TRIGGER fail_schedule BEFORE INSERT ON autoscaling_schedules BEGIN SELECT RAISE(ABORT,'injected schedule admission'); END")
-    error('InternalError', api.put_scheduled_update_group_action, **{**args, 'ScheduledActionName': 'rolled-back'})
+    error('InternalError', api.put_scheduled_update_group_action, **{**args, 'ScheduledActionName': 'rolled-back', 'StartTime': future(7200)})
     assert actions(api) == saved
     with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_schedule')
     cleanup(api, ec2, resources)

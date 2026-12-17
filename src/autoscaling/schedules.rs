@@ -75,6 +75,12 @@ pub(super) fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if matches!(
+        action,
+        "BatchPutScheduledUpdateGroupAction" | "BatchDeleteScheduledAction"
+    ) {
+        return batch(db, ctx, action, input);
+    }
     if action == "DescribeScheduledActions" {
         let names = strings(input, "ScheduledActionNames");
         if names.len() > 50 {
@@ -192,6 +198,18 @@ pub(super) fn handle(
     if start.zip(end).is_some_and(|(a, b)| a >= b) {
         return Err(invalid("EndTime must follow StartTime"));
     }
+    if let Some(start) = start {
+        let duplicate: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM autoscaling_schedules WHERE account=?1 AND region=?2 AND group_name=?3 AND name<>?4 AND due=?5)",
+            params![ctx.account, ctx.region, group, name, start], |r| r.get(0),
+        )?;
+        if duplicate {
+            return Err(Error::new(
+                "AlreadyExists",
+                "A scheduled action with this start time already exists",
+            ));
+        }
+    }
     let due = start.or_else(|| schedule.as_ref().and_then(|s| next(s, clock)));
     if let Some(due) = due {
         doc["StartTime"] = json!(date(due));
@@ -202,6 +220,47 @@ pub(super) fn handle(
     }
     db.execute("INSERT INTO autoscaling_schedules(account,region,group_name,name,document,due) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,group_name,name) DO UPDATE SET document=excluded.document,due=excluded.due",params![ctx.account,ctx.region,group,name,doc.to_string(),due])?;
     Ok(json!({}))
+}
+
+fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let deleting = action == "BatchDeleteScheduledAction";
+    let mut entries = if deleting {
+        strings(input, "ScheduledActionNames")
+            .into_iter()
+            .map(|name| json!({"ScheduledActionName":name}))
+            .collect::<Vec<_>>()
+    } else {
+        members(input, "ScheduledUpdateGroupActions")
+    };
+    if entries.is_empty() || entries.len() > 50 {
+        return Err(invalid("A batch must contain 1 to 50 scheduled actions"));
+    }
+    let group = required(input, "AutoScalingGroupName")?;
+    let (_, internal) = load(db, ctx, group)?;
+    if internal["deleting"] == true {
+        return Err(Error::new(
+            "ResourceContention",
+            "Group deletion is in progress",
+        ));
+    }
+    let single = if deleting {
+        "DeleteScheduledAction"
+    } else {
+        "PutScheduledUpdateGroupAction"
+    };
+    let mut failed = Vec::new();
+    for entry in &mut entries {
+        let fields = entry
+            .as_object_mut()
+            .ok_or_else(|| invalid("Expected a scheduled action object"))?;
+        fields.insert("AutoScalingGroupName".into(), json!(group));
+        if let Err(error) = handle(db, ctx, single, entry) {
+            failed.push(json!({"ScheduledActionName":entry["ScheduledActionName"],"ErrorCode":error.code,"ErrorMessage":error.message}));
+        }
+    }
+    Ok(
+        json!({if deleting {"FailedScheduledActions"} else {"FailedScheduledUpdateGroupActions"}:failed}),
+    )
 }
 
 pub(super) fn tick(db: &Connection, endpoint: &str, clock: i64) -> Result<(), Error> {

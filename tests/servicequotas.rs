@@ -132,11 +132,9 @@ fn catalog_reads_filters_and_configured_values_match_floci() {
 fn requests_survive_restart_and_remain_pending_without_changing_applied_quota() {
     let dir = Directory::new();
     let store = dir.open();
-    let mut input = request();
-    input["ContextId"] = json!("resource-context");
-    let original = call(&store, "RequestServiceQuotaIncrease", input)["RequestedQuota"].clone();
+    let original = call(&store, "RequestServiceQuotaIncrease", request())["RequestedQuota"].clone();
     assert_eq!(original["Status"], "PENDING");
-    assert_eq!(original["QuotaContext"]["ContextId"], "resource-context");
+    assert_eq!(original["QuotaRequestedAtLevel"], "ACCOUNT");
     assert!(original["Created"].as_i64().unwrap() > 0);
     assert!(original.get("CaseId").is_none());
     drop(store);
@@ -422,4 +420,197 @@ async fn embedded_router_exposes_json_protocol_without_other_services() {
     }
     server.abort();
     let _ = server.await;
+}
+
+#[test]
+fn local_outcomes_update_applied_values_atomically_and_keep_history_and_tags() {
+    let dir = Directory::new();
+    let store = dir.open();
+    let arn = call(&store, "GetServiceQuota", request())["Quota"]["QuotaArn"].clone();
+    call(
+        &store,
+        "TagResource",
+        json!({"ResourceARN":arn,"Tags":[{"Key":"owner","Value":"local"}]}),
+    );
+    let pending = call(&store, "RequestServiceQuotaIncrease", request())["RequestedQuota"].clone();
+    call(
+        &store,
+        "CreateSupportCase",
+        json!({"RequestId":pending["Id"]}),
+    );
+    let opened = call(
+        &store,
+        "GetRequestedServiceQuotaChange",
+        json!({"RequestId":pending["Id"]}),
+    )["RequestedQuota"]
+        .clone();
+    assert_eq!(opened["Status"], "CASE_OPENED");
+    assert!(opened["CaseId"].as_str().unwrap().starts_with("local-"));
+    error(
+        &store,
+        "CreateSupportCase",
+        json!({"RequestId":pending["Id"]}),
+        "ResourceAlreadyExistsException",
+    );
+    store.lock().unwrap().execute_batch("CREATE TRIGGER fail_resolution BEFORE UPDATE ON servicequotas_requests BEGIN SELECT RAISE(ABORT,'resolution failure'); END").unwrap();
+    assert!(
+        servicequotas::resolve_request(&store, &ctx(), pending["Id"].as_str().unwrap(), "APPROVED")
+            .is_err()
+    );
+    assert_eq!(
+        call(&store, "GetServiceQuota", request())["Quota"]["Value"],
+        7.0
+    );
+    assert_eq!(
+        call(
+            &store,
+            "GetRequestedServiceQuotaChange",
+            json!({"RequestId":pending["Id"]})
+        )["RequestedQuota"]["Status"],
+        "CASE_OPENED"
+    );
+    store
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_resolution")
+        .unwrap();
+    let approved =
+        servicequotas::resolve_request(&store, &ctx(), pending["Id"].as_str().unwrap(), "APPROVED")
+            .unwrap();
+    assert_eq!(approved["Status"], "APPROVED");
+    assert_eq!(
+        servicequotas::resolve_request(&store, &ctx(), pending["Id"].as_str().unwrap(), "APPROVED")
+            .unwrap(),
+        approved
+    );
+    assert_eq!(
+        call(&store, "GetServiceQuota", request())["Quota"]["Value"],
+        20.0
+    );
+    assert_eq!(
+        call(&store, "GetAWSDefaultServiceQuota", request())["Quota"]["Value"],
+        5.0
+    );
+    assert_eq!(
+        call(&store, "ListTagsForResource", json!({"ResourceARN":arn}))["Tags"],
+        json!([{"Key":"owner","Value":"local"}])
+    );
+    error(
+        &store,
+        "RequestServiceQuotaIncrease",
+        request(),
+        "IllegalArgumentException",
+    );
+    let mut next = request();
+    next["DesiredValue"] = json!(30);
+    let second = call(&store, "RequestServiceQuotaIncrease", next)["RequestedQuota"].clone();
+    servicequotas::resolve_request(&store, &ctx(), second["Id"].as_str().unwrap(), "DENIED")
+        .unwrap();
+    assert_eq!(
+        call(&store, "GetServiceQuota", request())["Quota"]["Value"],
+        20.0
+    );
+    drop(store);
+    let store = dir.open();
+    assert_eq!(
+        call(&store, "GetServiceQuota", request())["Quota"]["Value"],
+        20.0
+    );
+    let history = call(
+        &store,
+        "ListRequestedServiceQuotaChangeHistory",
+        json!({"ServiceCode":"ec2"}),
+    );
+    assert_eq!(history["RequestedQuotas"].as_array().unwrap().len(), 2);
+    assert_eq!(history["RequestedQuotas"][0]["Id"], second["Id"]);
+}
+
+#[test]
+fn old_request_table_upgrades_without_losing_records_or_unrelated_data() {
+    let dir = Directory::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let db = rusqlite::Connection::open(dir.0.join("state.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE servicequotas_requests(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,service TEXT NOT NULL,quota TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id),UNIQUE(account,region,service,quota)); CREATE TABLE preserved(value TEXT); INSERT INTO preserved VALUES('keep');").unwrap();
+    let document = json!({"Id":"legacy-request","ServiceCode":"ec2","QuotaCode":"L-1216C47A","DesiredValue":20.0,"Status":"PENDING","QuotaRequestedAtLevel":"ACCOUNT","GlobalQuota":false,"Created":chrono::Utc::now().timestamp(),"LastUpdated":chrono::Utc::now().timestamp()});
+    db.execute(
+        "INSERT INTO servicequotas_requests VALUES(?1,?2,?3,?4,?5,?6)",
+        rusqlite::params![
+            ctx().account,
+            ctx().region,
+            "legacy-request",
+            "ec2",
+            "L-1216C47A",
+            document.to_string()
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let store = dir.open();
+    assert_eq!(
+        call(
+            &store,
+            "GetRequestedServiceQuotaChange",
+            json!({"RequestId":"legacy-request"})
+        )["RequestedQuota"],
+        document
+    );
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM preserved", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "keep"
+    );
+    servicequotas::resolve_request(&store, &ctx(), "legacy-request", "DENIED").unwrap();
+    let fresh = call(&store, "RequestServiceQuotaIncrease", request())["RequestedQuota"].clone();
+    assert_ne!(fresh["Id"], "legacy-request");
+    drop(store);
+    let store = dir.open();
+    assert_eq!(
+        call(
+            &store,
+            "ListRequestedServiceQuotaChangeHistoryByQuota",
+            request()
+        )["RequestedQuotas"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn global_outcomes_are_shared_but_history_is_scoped_and_terminal_transitions_are_guarded() {
+    let dir = Directory::new();
+    let store = dir.open();
+    let request = json!({"ServiceCode":"organizations","QuotaCode":"L-E619E033","DesiredValue":60});
+    let pending =
+        call(&store, "RequestServiceQuotaIncrease", request.clone())["RequestedQuota"].clone();
+    assert!(
+        servicequotas::resolve_request(
+            &store,
+            &ctx(),
+            pending["Id"].as_str().unwrap(),
+            "CASE_CLOSED"
+        )
+        .is_err()
+    );
+    servicequotas::resolve_request(&store, &ctx(), pending["Id"].as_str().unwrap(), "APPROVED")
+        .unwrap();
+    assert!(
+        servicequotas::resolve_request(&store, &ctx(), pending["Id"].as_str().unwrap(), "DENIED")
+            .is_err()
+    );
+    let mut other = ctx();
+    other.region = "us-west-2".into();
+    assert_eq!(
+        servicequotas::handle(&store, &other, "GetServiceQuota", &request, 7).unwrap()["Quota"]["Value"],
+        60.0
+    );
+    other.account = "222222222222".into();
+    assert_eq!(
+        servicequotas::handle(&store, &other, "GetServiceQuota", &request, 7).unwrap()["Quota"]["Value"],
+        50.0
+    );
 }

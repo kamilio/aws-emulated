@@ -8,6 +8,7 @@ mod capacity;
 #[cfg(feature="discovery")]
 pub use capacity::tick as tick_capacity;
 mod policies;
+mod predictive;
 #[cfg(feature = "cloudwatch")]
 pub(crate) use policies::execute_policy;
 mod alarms;
@@ -318,6 +319,7 @@ fn handle_bound(
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "GetPredictiveScalingForecast" => predictive::handle(&tx,ctx,input)?,
         "PutScalingPolicy" | "DeleteScalingPolicy" | "DescribeScalingPolicies" => {
             policies::handle(&tx, ctx, action, input, discovery)?
         }

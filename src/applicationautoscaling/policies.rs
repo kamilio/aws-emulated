@@ -215,9 +215,6 @@ pub(super) fn handle(
     if db.query_row("SELECT EXISTS(SELECT 1 FROM application_scaling_alarm_updates WHERE account=?1 AND region=?2 AND resource=?3)",params![ctx.account,ctx.region,resource],|r|r.get::<_,bool>(0))? {
         return Err(Error::new("ResourceContention","A target tracking policy update is pending"));
     }
-    if input.get("PredictiveScalingPolicyConfiguration").is_some() {
-        return Err(Error::unsupported("Predictive scaling"));
-    }
     let existed = previous.is_some();
     let mut document: Value = match previous {
         Some(previous) => serde_json::from_str(&previous)?,
@@ -231,12 +228,13 @@ pub(super) fn handle(
         .as_str()
         .ok_or_else(|| invalid("Invalid PolicyType"))?
         .to_owned();
-    if !["StepScaling", "TargetTrackingScaling"].contains(&policy_type.as_str()) {
+    if !["StepScaling", "TargetTrackingScaling", "PredictiveScaling"].contains(&policy_type.as_str()) {
         return Err(Error::unsupported(
-            "Only StepScaling and TargetTrackingScaling are implemented",
+            "Invalid PolicyType",
         ));
     }
-    if (document.get("StepScalingPolicyConfiguration").is_some()
+    if (document.get("PredictiveScalingPolicyConfiguration").is_some()
+        || document.get("StepScalingPolicyConfiguration").is_some()
         || document
             .get("TargetTrackingScalingPolicyConfiguration")
             .is_some())
@@ -250,7 +248,12 @@ pub(super) fn handle(
         return Err(invalid("MSK storage supports only TargetTrackingScaling"));
     }
     document["PolicyType"] = json!(policy_type);
-    if policy_type == "StepScaling" {
+    if policy_type != "PredictiveScaling" && input.get("PredictiveScalingPolicyConfiguration").is_some() {return Err(invalid("Predictive configuration requires PredictiveScaling"));}
+    if policy_type == "PredictiveScaling" {
+        if input.get("StepScalingPolicyConfiguration").is_some() || input.get("TargetTrackingScalingPolicyConfiguration").is_some() {return Err(invalid("Predictive policies cannot include step or target tracking configuration"));}
+        document["PredictiveScalingPolicyConfiguration"]=predictive::configuration(document.get("PredictiveScalingPolicyConfiguration"),input.get("PredictiveScalingPolicyConfiguration"))?;
+        predictive::validate(db,ctx,&document)?;
+    } else if policy_type == "StepScaling" {
         if input
             .get("TargetTrackingScalingPolicyConfiguration")
             .is_some()
@@ -295,6 +298,9 @@ pub(super) fn handle(
     }
     db.execute("INSERT INTO application_scaling_policies(account,region,resource,name,arn,document) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,resource,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,resource,policy_name,arn,document.to_string()])?;
     db.execute("UPDATE application_scaling_policies SET remote_cloudwatch=?4 WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn,remote])?;
+    if policy_type == "PredictiveScaling" {
+        db.execute("UPDATE application_scaling_policies SET movement='{}',remote_cloudwatch=0 WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,arn])?;
+    }
     #[cfg(feature = "cloudwatch")]
     if policy_type == "TargetTrackingScaling" {
         tracking::put_alarms(db, ctx, &document)?;

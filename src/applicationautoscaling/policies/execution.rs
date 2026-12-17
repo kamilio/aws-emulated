@@ -45,6 +45,7 @@ pub(crate) fn execute_policy(
         ));
     }
     let policy: Value = serde_json::from_str(&policy)?;
+    if policy["PolicyType"] == "PredictiveScaling" {return Err(invalid("Predictive policies execute from forecasts, not alarm actions"));}
     let movement: Value = serde_json::from_str(&movement)?;
     let resource = required(&policy, "ResourceId")?;
     let target = load(db, ctx, resource)?;
