@@ -21,7 +21,7 @@ impl Fixture {
             .join(format!("ecs-local-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let store = Arc::new(Store::open(&root.join("state.sqlite")).unwrap());
-        std::fs::write(root.join("images.json"),json!({"test:local":{"entryPoint":["/bin/sh"],"workingDirectory":root},"missing:local":{"entryPoint":["/missing/local-executable"],"workingDirectory":root}}).to_string()).unwrap();
+        std::fs::write(root.join("images.json"),json!({"test:local":{"entryPoint":["/bin/sh"],"workingDirectory":root},"missing:local":{"entryPoint":["/missing/local-executable"],"workingDirectory":root},"args:local":{"entryPoint":["/bin/sh","-c","printf manifest"],"workingDirectory":root}}).to_string()).unwrap();
         let tasks = ecs::Tasks::new(
             store.clone(),
             "/nonexistent/docker".into(),
@@ -624,4 +624,35 @@ async fn local_unused_volumes_do_not_mount_or_create_host_paths() {
             )
             .is_err()
     );
+}
+
+
+#[tokio::test]
+async fn local_explicit_entrypoint_replaces_image_arguments_and_preserves_command_overrides() {
+    let fixture = Fixture::new();
+    let definition = |entry: Value, command: Value| {
+        ecs::handle(&fixture.store, &fixture.ctx, "RegisterTaskDefinition", &json!({
+            "family":"fixture", "networkMode":"host", "containerDefinitions":[{
+                "name":"main", "image":"args:local", "entryPoint":entry, "command":command
+            }]
+        })).unwrap()["taskDefinition"]["taskDefinitionArn"].clone()
+    };
+    for executable in ["/bin/sh", "sh"] {
+        let task = fixture.run(definition(json!([executable, "-c"]), json!(["printf replaced"])), json!({}));
+        assert_eq!(fixture.stopped(&task).await["containers"][0]["exitCode"], 0);
+        assert_eq!(fixture.events(&task)[0]["message"], "replaced");
+        let task = fixture.run(definition(json!([executable, "-c", "printf '%s|%s' \"$0\" \"$1\""]), json!(["task-zero", "task-one"])),
+            json!({"overrides":{"containerOverrides":[{"name":"main","command":["override-zero", "override-one"]}]}}));
+        assert_eq!(fixture.stopped(&task).await["containers"][0]["exitCode"], 0);
+        assert_eq!(fixture.events(&task)[0]["message"], "override-zero|override-one");
+    }
+    for entry in [Value::Null, json!([])] {
+        let task = fixture.run(definition(entry, json!([])), json!({}));
+        assert_eq!(fixture.stopped(&task).await["containers"][0]["exitCode"], 0);
+        assert_eq!(fixture.events(&task)[0]["message"], "manifest");
+    }
+    for entry in [json!(["python"]), json!(["/other/sh"]), json!(["./sh"]), json!([""]), json!(["sh", 1]), json!("sh")] {
+        let error = fixture.tasks.handle(&fixture.ctx, "RunTask", &json!({"cluster":"local", "taskDefinition":definition(entry, json!([]))})).unwrap_err();
+        assert!(error.message.contains("entryPoint"), "{error:?}");
+    }
 }

@@ -27,6 +27,24 @@ struct Image {
     entry_point: Vec<String>,
     working_directory: PathBuf,
 }
+impl Image {
+    fn entry_point<'a>(&self, container: &'a Value) -> Result<Option<&'a [Value]>, Error> {
+        let Some(entry) = container.get("entryPoint").filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let entry = entry.as_array().ok_or_else(|| invalid("Local ECS entryPoint must be an array of strings"))?;
+        if entry.is_empty() { return Ok(None); }
+        if entry.iter().any(|value| !value.is_string()) {
+            return Err(invalid("Local ECS entryPoint must be an array of strings"));
+        }
+        let executable = entry[0].as_str().unwrap();
+        let installed = Path::new(&self.entry_point[0]);
+        if executable != self.entry_point[0] && installed.file_name().and_then(|name| name.to_str()) != Some(executable) {
+            return Err(Error::unsupported("Local ECS entryPoint must use the manifest's installed executable or its basename"));
+        }
+        Ok(Some(entry))
+    }
+}
 pub(super) struct Local {
     images: BTreeMap<String, Image>,
     root: PathBuf,
@@ -121,11 +139,10 @@ impl Local {
             ));
         }
         let c = &containers[0];
-        if !self.images.contains_key(required(c, "image")?) {
-            return Err(invalid(
-                "ECS image is not registered in the local runtime manifest",
-            ));
-        }
+        let image = self.images.get(required(c, "image")?).ok_or_else(|| invalid(
+            "ECS image is not registered in the local runtime manifest",
+        ))?;
+        image.entry_point(c)?;
         if let Some(directory) = c.get("workingDirectory").filter(|v| !v.is_null()) {
             let directory = Path::new(directory.as_str().ok_or_else(|| {
                 invalid("Local ECS workingDirectory must be an existing absolute directory")
@@ -137,7 +154,6 @@ impl Local {
             }
         }
         for key in [
-            "entryPoint",
             "user",
             "healthCheck",
             "restartPolicy",
@@ -356,8 +372,12 @@ impl Local {
             .open(directory.join("output"))
             .map_err(io)?;
         let mut command = Command::new(&image.entry_point[0]);
+        if let Some(entry) = image.entry_point(container)? {
+            command.args(entry[1..].iter().map(|value| value.as_str().unwrap()));
+        } else {
+            command.args(&image.entry_point[1..]);
+        }
         command
-            .args(&image.entry_point[1..])
             .current_dir(
                 container["workingDirectory"]
                     .as_str()

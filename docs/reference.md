@@ -4471,7 +4471,9 @@ exact task-definition image names to local programs:
 }
 ```
 
-Task `command` and environment overrides retain their ECS meaning. The program
+Task `command` and environment overrides retain their ECS meaning; explicit
+`entryPoint` replaces the manifest arguments when it names the installed executable
+or its basename, while an omitted or empty entrypoint retains the manifest default. The program
 uses the image's working directory unless the container definition supplies
 `workingDirectory`, which must be an existing absolute host directory. If that
 directory disappears before startup, the task fails without falling back.
@@ -4486,7 +4488,7 @@ emulator restart. Use a separate database from a Docker or VM runtime.
 
 This mode uses the host filesystem and network and does not enforce task CPU or
 memory limits. It accepts one essential container per task. Use shared absolute
-host paths for files. Container mounts, custom entrypoints, health checks,
+host paths for files. Container mounts, entrypoints naming another executable, health checks,
 container dependencies, secrets, port mappings, load balancers and service
 discovery are rejected rather than simulated. Subnets and task roles can still
 be provisioned through Terraform, but this mode does not test VPC isolation,
