@@ -1387,6 +1387,7 @@ impl Store {
                 minute INTEGER NOT NULL, units REAL NOT NULL,
                 PRIMARY KEY(table_id,index_name,dimension,minute)
             ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS dynamodb_scaling_due ON dynamodb_scaling_usage(minute);
             CREATE TABLE IF NOT EXISTS dynamodb_global_replicas (
                 table_id INTEGER PRIMARY KEY REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
                 account TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL DEFAULT '2019.11.21'
