@@ -112,11 +112,26 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             return Err(Error::unsupported(&format!("Route 53 record field {key}")));
         }
     }
-    if boolean(input, "MultiValueAnswer", false)? {
-        return Err(Error::unsupported("Route 53 multivalue routing"));
-    }
+    let multivalue = boolean(input, "MultiValueAnswer", false)?;
     let mut doc = json!({"Name":name,"Type":kind});
-    if let Some(config) = input.get("CidrRoutingConfig") {
+    if multivalue {
+        if input.get("Weight").is_some()
+            || input.get("Failover").is_some()
+            || input.get("CidrRoutingConfig").is_some()
+            || input.get("AliasTarget").is_some()
+            || matches!(kind, "CNAME" | "NS" | "SOA")
+        {
+            return Err(fail("Invalid multivalue routing combination"));
+        }
+        let identifier = input["SetIdentifier"]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.chars().count() <= 128)
+            .ok_or_else(|| {
+                fail("Multivalue records require a SetIdentifier of 1 to 128 characters")
+            })?;
+        doc["SetIdentifier"] = json!(identifier);
+        doc["MultiValueAnswer"] = json!(true);
+    } else if let Some(config) = input.get("CidrRoutingConfig") {
         if input.get("Weight").is_some()
             || input.get("Failover").is_some()
             || matches!(kind, "NS" | "SOA")
@@ -215,6 +230,9 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
         if input.get("Weight").is_some() && values.len() != 1 {
             return Err(fail("Weighted records require exactly one resource value"));
         }
+        if multivalue && values.len() != 1 {
+            return Err(fail("Multivalue records require exactly one resource value"));
+        }
         if (kind == "CNAME" || kind == "SOA") && values.len() != 1 {
             return Err(fail("CNAME and SOA require exactly one value"));
         }
@@ -257,6 +275,7 @@ fn equivalent(a: &Value, b: &Value) -> bool {
         || a["CidrRoutingConfig"] != b["CidrRoutingConfig"]
         || a["Failover"] != b["Failover"]
         || a["Weight"] != b["Weight"]
+        || (a["MultiValueAnswer"] == true) != (b["MultiValueAnswer"] == true)
         || a["HealthCheckId"] != b["HealthCheckId"]
     {
         return false;
@@ -406,6 +425,7 @@ pub(super) fn batch(
                 if siblings.iter().any(|r| {
                     r.get("Weight").is_some() != record.get("Weight").is_some()
                         || r.get("Failover").is_some() != record.get("Failover").is_some()
+                        || (r["MultiValueAnswer"] == true) != (record["MultiValueAnswer"] == true)
                 }) {
                     return Err(Error::new(
                         "InvalidChangeBatch",
