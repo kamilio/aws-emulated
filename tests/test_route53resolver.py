@@ -298,3 +298,57 @@ def test_resolver_rpc_path_does_not_steal_s3_objects(emulator):
     assert s3.get_object(Bucket='service', Key=key)['Body'].read() == b'ordinary object'
     s3.delete_object(Bucket='service', Key=key)
     s3.delete_bucket(Bucket='service')
+
+
+def test_endpoint_ip_association_lifecycle_and_recovery(services):
+    _, ec2_endpoint, _ = services('ec2')
+    source, endpoint, database = services('route53resolver')
+    ec2, _, subnets, group = network(ec2_endpoint)
+    api = client(endpoint, 'route53resolver')
+    doc = create(api, subnets, group)
+    identifier = doc['Id']
+    original = owned(ec2)
+    original_ips = api.list_resolver_endpoint_ip_addresses(ResolverEndpointId=identifier)['IpAddresses']
+    error('InvalidRequestException', api.disassociate_resolver_endpoint_ip_address,
+        ResolverEndpointId=identifier, IpAddress={'IpId': original_ips[0]['IpId']})
+    error('InvalidParameterException', api.associate_resolver_endpoint_ip_address,
+        ResolverEndpointId=identifier, IpAddress={'SubnetId': 'subnet-missing'})
+    assert owned(ec2) == original
+    assert api.get_resolver_endpoint(ResolverEndpointId=identifier)['ResolverEndpoint']['Status'] == 'OPERATIONAL'
+    for other in [client(endpoint, 'route53resolver', account='111122223333'),
+                  client(endpoint, 'route53resolver', region='eu-west-1')]:
+        error('ResourceNotFoundException', other.associate_resolver_endpoint_ip_address,
+            ResolverEndpointId=identifier, IpAddress={'SubnetId': subnets[0]})
+    added = api.associate_resolver_endpoint_ip_address(ResolverEndpointId=identifier,
+        IpAddress={'SubnetId': subnets[0], 'Ip': '10.86.0.20'})['ResolverEndpoint']
+    assert added['IpAddressCount'] == 3 and added['Status'] == 'OPERATIONAL'
+    assert all(interface in owned(ec2) for interface in original)
+    error('ResourceExistsException', api.associate_resolver_endpoint_ip_address,
+        ResolverEndpointId=identifier, IpAddress={'SubnetId': subnets[0], 'Ip': '10.86.0.20'})
+    error('ResourceNotFoundException', api.disassociate_resolver_endpoint_ip_address,
+        ResolverEndpointId=identifier, IpAddress={'Ip': '10.86.0.99'})
+    # An EC2 success followed by a resolver checkpoint failure must replay the
+    # existing allocation when the resolver restarts.
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER fail_ip_finish BEFORE UPDATE OF network ON resolver_resources BEGIN SELECT RAISE(FAIL,'checkpoint'); END")
+    error('InternalError', api.associate_resolver_endpoint_ip_address,
+        ResolverEndpointId=identifier, IpAddress={'SubnetId': subnets[1]})
+    interfaces = owned(ec2)
+    assert len(interfaces) == 4
+    source.kill(); source.wait(timeout=10)
+    with sqlite3.connect(database) as db: db.execute('DROP TRIGGER fail_ip_finish')
+    services('route53resolver')
+    until(lambda: api.get_resolver_endpoint(ResolverEndpointId=identifier)['ResolverEndpoint']['Status'] == 'OPERATIONAL')
+    assert owned(ec2) == interfaces
+    ips = api.list_resolver_endpoint_ip_addresses(ResolverEndpointId=identifier)['IpAddresses']
+    assert len(ips) == 4
+    automatic = next(v for v in ips if v['IpId'] not in {a['IpId'] for a in original_ips} and v['Ip'] != '10.86.0.20')
+    removed = api.disassociate_resolver_endpoint_ip_address(ResolverEndpointId=identifier,
+        IpAddress={'IpId': automatic['IpId']})['ResolverEndpoint']
+    assert removed['IpAddressCount'] == 3
+    removed = api.disassociate_resolver_endpoint_ip_address(ResolverEndpointId=identifier,
+        IpAddress={'SubnetId': subnets[0], 'Ip': '10.86.0.20'})['ResolverEndpoint']
+    assert removed['IpAddressCount'] == 2 and owned(ec2) == original
+    assert {v['IpId'] for v in api.list_resolver_endpoint_ip_addresses(ResolverEndpointId=identifier)['IpAddresses']} == {v['IpId'] for v in original_ips}
+    api.delete_resolver_endpoint(ResolverEndpointId=identifier)
+    assert owned(ec2) == []

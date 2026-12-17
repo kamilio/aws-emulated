@@ -31,7 +31,10 @@ pub async fn handle(
         let vpc = load(&db, ctx, "vpc", required(input, "VpcId")?).map_err(owner_error)?;
         return Ok(json!({"VpcId":vpc["vpcId"],"OwnerId":ctx.account}));
     }
-    if !matches!(action, "AcquireResolverNetwork" | "ReleaseResolverNetwork") {
+    if !matches!(
+        action,
+        "AcquireResolverNetwork" | "ReleaseResolverNetwork" | "UpdateResolverNetwork"
+    ) {
         return Err(Error::unsupported(action));
     }
     let owner = required(input, "Owner")?;
@@ -71,6 +74,94 @@ pub async fn handle(
         tx.execute("INSERT INTO ec2_resolver_networks(account,region,owner,request,response,released) VALUES(?1,?2,?3,'{}','{}',1) ON CONFLICT(account,region,owner) DO UPDATE SET released=1",params![ctx.account,ctx.region,owner])?;
         tx.commit()?;
         return Ok(json!({}));
+    }
+    if action == "UpdateResolverNetwork" {
+        let (_, response, released) = old.ok_or_else(|| {
+            Error::new(
+                "ResourceNotFoundException",
+                "Resolver network does not exist",
+            )
+        })?;
+        if released {
+            return Err(Error::new(
+                "ResourceNotFoundException",
+                "Resolver network ownership has been released",
+            ));
+        }
+        let mut response: Value = serde_json::from_str(&response)?;
+        let change = required(input, "ChangeId")?;
+        if response["ChangeId"] == change {
+            return Ok(response);
+        }
+        if response["ChangeId"] != input["PreviousChangeId"] {
+            return Err(Error::new(
+                "InvalidRequestException",
+                "Resolver network change is stale",
+            ));
+        }
+        let network = &input["Network"];
+        let addresses = network["IpAddresses"]
+            .as_array()
+            .filter(|v| v.len() >= 2 && v.len() <= 20)
+            .ok_or_else(|| invalid("Supply two to twenty endpoint addresses"))?;
+        let previous = response["IpAddresses"]
+            .as_array()
+            .ok_or_else(|| invalid("Missing endpoint addresses"))?;
+        let mut result = Vec::new();
+        for address in addresses {
+            if let Some(ip_id) = address.get("IpId") {
+                let saved = previous
+                    .iter()
+                    .find(|v| &v["IpId"] == ip_id)
+                    .ok_or_else(|| invalid("Unknown endpoint IP ID"))?;
+                if result.contains(saved) {
+                    return Err(invalid("Duplicate endpoint IP ID"));
+                }
+                result.push(saved.clone());
+                continue;
+            }
+            let subnet =
+                load(&tx, ctx, "subnet", required(address, "SubnetId")?).map_err(owner_error)?;
+            if subnet["vpcId"] != response["HostVPCId"] {
+                return Err(invalid("Endpoint subnets must belong to one VPC"));
+            }
+            let mut request = json!({"SubnetId":address["SubnetId"],"Description":format!("Route 53 Resolver: {endpoint}")});
+            if let Some(ip) = address.get("Ip") {
+                request["PrivateIpAddress"] = ip.clone();
+            }
+            for (i, group) in network["SecurityGroupIds"]
+                .as_array()
+                .ok_or_else(|| invalid("Missing security groups"))?
+                .iter()
+                .enumerate()
+            {
+                request[format!("SecurityGroupId.{}", i + 1)] = group.clone();
+            }
+            let mut interface = create_interface(&tx, ctx, &request).map_err(owner_error)?;
+            interface["status"] = json!("in-use");
+            interface["requesterManaged"] = json!(true);
+            interface["requesterId"] = json!("amazon-route53-resolver");
+            let id = required(&interface, "networkInterfaceId")?;
+            save(&tx, ctx, "network-interface", id, &interface)?;
+            tx.execute("UPDATE ec2_resources SET attributes=?4 WHERE account=?1 AND region=?2 AND kind='network-interface' AND id=?3",params![ctx.account,ctx.region,id,json!({"runtime":"resolver","resolverOwner":owner}).to_string()])?;
+            result.push(json!({"IpId":format!("rni-{}",&id[4..]),"SubnetId":interface["subnetId"],"Ip":interface["privateIpAddress"],"NetworkInterfaceId":id,"Status":"ATTACHED","StatusMessage":"This IP address is operational."}));
+        }
+        for address in previous {
+            if !result.iter().any(|v| v["IpId"] == address["IpId"]) {
+                remove(
+                    &tx,
+                    ctx,
+                    "network-interface",
+                    required(address, "NetworkInterfaceId")?,
+                )?;
+                update_subnet_capacity(&tx, ctx, required(address, "SubnetId")?)?;
+            }
+        }
+        response["IpAddresses"] = json!(result);
+        response["ChangeId"] = json!(change);
+        tx.execute("UPDATE ec2_resolver_networks SET response=?4 WHERE account=?1 AND region=?2 AND owner=?3",params![ctx.account,ctx.region,owner,response.to_string()])?;
+        tx.commit()?;
+        return Ok(response);
     }
     if let Some((request, response, released)) = old {
         if released {

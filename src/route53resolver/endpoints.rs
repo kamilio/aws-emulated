@@ -142,6 +142,8 @@ async fn finish(
         &source,
         if release {
             "ReleaseResolverNetwork"
+        } else if input.get("ChangeId").is_some() {
+            "UpdateResolverNetwork"
         } else {
             "AcquireResolverNetwork"
         },
@@ -161,6 +163,14 @@ async fn finish(
                 // release intent to fence delayed acquisitions, including during recovery.
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
+                if input.get("ChangeId").is_some() {
+                    let mut doc = load(&tx, ctx, "resolver-endpoint", id)?;
+                    doc["Status"] = json!("OPERATIONAL");
+                    save(&tx, ctx, "resolver-endpoint", id, &doc)?;
+                    tx.execute("DELETE FROM resolver_network_intents WHERE account=?1 AND region=?2 AND id=?3", params![ctx.account,ctx.region,id])?;
+                    tx.commit()?;
+                    return Err(error);
+                }
                 remove(&tx, ctx, "resolver-endpoint", id)?;
                 tx.execute("UPDATE resolver_network_intents SET release=1 WHERE account=?1 AND region=?2 AND id=?3", params![ctx.account,ctx.region,id])?;
                 tx.commit()?;
@@ -179,6 +189,7 @@ async fn finish(
     } else {
         let mut doc = load(&tx, ctx, "resolver-endpoint", id)?;
         doc["HostVPCId"] = response["HostVPCId"].clone();
+        doc["IpAddressCount"] = json!(response["IpAddresses"].as_array().map_or(0, Vec::len));
         doc["Status"] = json!("OPERATIONAL");
         doc["ModificationTime"] = json!(now());
         save(&tx, ctx, "resolver-endpoint", id, &doc)?;
@@ -268,6 +279,93 @@ pub(super) async fn handle(
             }
             finish(store, ctx, &id, services).await?;
             Ok(json!({"ResolverEndpoint":load(&*store.lock()?,ctx,"resolver-endpoint",&id)?}))
+        }
+        "AssociateResolverEndpointIpAddress" | "DisassociateResolverEndpointIpAddress" => {
+            let id = required(input, "ResolverEndpointId")?;
+            let address = input
+                .get("IpAddress")
+                .filter(|v| v.is_object())
+                .ok_or_else(|| invalid("IpAddress is required"))?;
+            if address.get("Ipv6").is_some() {
+                return Err(Error::unsupported("IPv6 Resolver endpoints"));
+            }
+            if address.get("Ip").is_some_and(|v| {
+                v.as_str()
+                    .is_none_or(|v| v.parse::<std::net::Ipv4Addr>().is_err())
+            }) {
+                return Err(invalid("Invalid endpoint IP address"));
+            }
+            {
+                let mut db = store.lock()?;
+                let tx = db.transaction()?;
+                let mut doc = load(&tx, ctx, "resolver-endpoint", id)?;
+                if doc["Status"] != "OPERATIONAL" {
+                    return Err(Error::new(
+                        "InvalidRequestException",
+                        "Resolver endpoint is changing",
+                    ));
+                }
+                let (source, raw): (String, String) = tx.query_row("SELECT network_owner,network FROM resolver_resources WHERE account=?1 AND region=?2 AND kind='resolver-endpoint' AND id=?3",params![ctx.account,ctx.region,id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                let network: Value = serde_json::from_str(&raw)?;
+                let mut addresses = network["IpAddresses"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if action == "AssociateResolverEndpointIpAddress" {
+                    required(address, "SubnetId")?;
+                    if address.get("IpId").is_some() {
+                        return Err(invalid("IpId is only used when removing an address"));
+                    }
+                    if addresses.len() >= 20 {
+                        return Err(Error::new(
+                            "LimitExceededException",
+                            "Endpoint address limit reached",
+                        ));
+                    }
+                    if address.get("Ip").is_some()
+                        && addresses.iter().any(|v| {
+                            v["Ip"] == address["Ip"] && v["SubnetId"] == address["SubnetId"]
+                        })
+                    {
+                        return Err(Error::new(
+                            "ResourceExistsException",
+                            "Address is already associated",
+                        ));
+                    }
+                    addresses.push(selected(address, &["SubnetId", "Ip"]));
+                } else {
+                    if address.get("IpId").is_none() && address.get("Ip").is_none() {
+                        return Err(invalid("IpId or Ip is required"));
+                    }
+                    for field in ["IpId", "SubnetId"] {
+                        if address.get(field).is_some() {
+                            required(address, field)?;
+                        }
+                    }
+                    let index = addresses
+                        .iter()
+                        .position(|v| {
+                            ["IpId", "Ip", "SubnetId"]
+                                .iter()
+                                .all(|field| address.get(*field).is_none_or(|a| a == &v[*field]))
+                        })
+                        .ok_or_else(missing)?;
+                    if addresses.len() <= 2 {
+                        return Err(Error::new(
+                            "InvalidRequestException",
+                            "Resolver endpoints require at least two IP addresses",
+                        ));
+                    }
+                    addresses.remove(index);
+                }
+                let change = json!({"Owner":doc["Arn"],"ChangeId":uuid::Uuid::new_v4().to_string(),"PreviousChangeId":network["ChangeId"],"Network":{"IpAddresses":addresses,"SecurityGroupIds":doc["SecurityGroupIds"]}});
+                doc["Status"] = json!("UPDATING");
+                save(&tx, ctx, "resolver-endpoint", id, &doc)?;
+                tx.execute("INSERT INTO resolver_network_intents(account,region,id,owner,request) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,id,source,change.to_string()])?;
+                tx.commit()?;
+            }
+            finish(store, ctx, id, services).await?;
+            Ok(json!({"ResolverEndpoint":load(&*store.lock()?,ctx,"resolver-endpoint",id)?}))
         }
         "DeleteResolverEndpoint" => {
             let id = required(input, "ResolverEndpointId")?;
