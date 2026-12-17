@@ -728,7 +728,8 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
     let mut unprocessed = Map::new();
     let mut consumed = Vec::new();
     let mut response_size = 0;
-    let mut partition_sizes = BTreeMap::new();
+    let mut lookup =
+        db.prepare("SELECT item,size FROM dynamodb_items WHERE table_id=?1 AND key=?2")?;
     for (name, request) in requests {
         let table = load(db, ctx, name)?;
         table.available()?;
@@ -742,19 +743,28 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
         let mut items = Vec::new();
         let mut pending = Vec::new();
         let mut units = 0.0;
-        if action == "BatchGetItem" {
-            expressions::projection_paths(request)?;
+        let paths = if action == "BatchGetItem" {
             expressions::validate_bindings(request, &["ProjectionExpression"])?;
-        }
+            expressions::projection_paths(request)?
+        } else {
+            None
+        };
+        let hash = table.description["KeySchema"]
+            .as_array()
+            .expect("schema")
+            .iter()
+            .find(|field| field["KeyType"] == "HASH")
+            .expect("HASH")["AttributeName"]
+            .as_str()
+            .expect("name");
+        let mut partition_sizes = BTreeMap::new();
         for entry in entries {
             count += 1;
             if count > if action == "BatchGetItem" { 100 } else { 25 } {
                 return Err(invalid("Batch item limit exceeded"));
             }
             let (operation, mut arguments) = if action == "BatchGetItem" {
-                let mut arguments = request.clone();
-                arguments["Key"] = entry.clone();
-                ("GetItem", arguments)
+                ("GetItem", json!({"Key":entry}))
             } else {
                 let map = entry
                     .as_object()
@@ -779,31 +789,47 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
                 return Err(invalid("Duplicate item keys in batch"));
             }
             if action == "BatchGetItem" {
-                let mut item = stored(db, &table, &key)?;
-                let size = item.as_mut().map(values::item).transpose()?.unwrap_or(0);
-                let hash = table.description["KeySchema"].as_array().expect("schema")
-                    .iter().find(|field| field["KeyType"] == "HASH").expect("HASH")
-                    ["AttributeName"].as_str().expect("name");
-                let partition_size = partition_sizes.entry((table.id, arguments["Key"][hash].to_string())).or_insert(0);
+                let mut rows = lookup.query(params![table.id, key])?;
+                let row = rows.next()?;
+                let size: i64 = row.map(|r| r.get(1)).transpose()?.unwrap_or(0);
+                let partition_size = partition_sizes
+                    .entry(arguments["Key"][hash].to_string())
+                    .or_insert(0);
                 if response_size + size > 16 * 1024 * 1024 || *partition_size + size > 1024 * 1024 {
                     pending.push(entry.clone());
                     continue;
                 }
                 response_size += size;
                 *partition_size += size;
-                units += (size as f64 / 4096.0).ceil().max(1.0)
-                    * if request["ConsistentRead"] == true { 1.0 } else { 0.5 };
-            }
-            let result = item_action(db, &table, operation, &arguments)?;
-            if let Some(item) = result.get("Item") {
-                items.push(item.clone());
+                let charge = (size as f64 / 4096.0).ceil().max(1.0)
+                    * if request["ConsistentRead"] == true {
+                        1.0
+                    } else {
+                        0.5
+                    };
+                units += charge;
+                if let Some(row) = row {
+                    let item: Value = serde_json::from_str(
+                        row.get_ref(0)?
+                            .as_str()
+                            .map_err(|_| Error::internal("Invalid stored item"))?,
+                    )?;
+                    items.push(match &paths {
+                        Some(paths) => expressions::project(&item, paths),
+                        None => item,
+                    });
+                }
+                replica_scaling::observe(db, &table, "", "read", charge)?;
+                insights::read(db, &table, "", &arguments["Key"], charge)?;
+            } else {
+                item_action(db, &table, operation, &arguments)?;
             }
         }
         if action == "BatchGetItem" {
-            responses.insert(name.into(), json!(items));
+            responses.insert(name.into(), Value::Array(items));
             if !pending.is_empty() {
                 let mut request = request.clone();
-                request["Keys"] = json!(pending);
+                request["Keys"] = Value::Array(pending);
                 unprocessed.insert(name.into(), request);
             }
             if capacity != "NONE" {
@@ -816,7 +842,9 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
         }
     }
     if action == "BatchGetItem" {
-        let mut result = json!({"Responses":responses,"UnprocessedKeys":unprocessed});
+        let mut result = json!({});
+        result["Responses"] = Value::Object(responses);
+        result["UnprocessedKeys"] = Value::Object(unprocessed);
         if capacity != "NONE" {
             result["ConsumedCapacity"] = json!(consumed);
         }

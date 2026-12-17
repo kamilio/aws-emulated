@@ -155,8 +155,8 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value, partiql_filt
                 continue;
             }
         }
-        if scanned == limit || (scanned > 0 && size + item_size > 1048576) {
-            result["LastEvaluatedKey"] = last.clone().expect("evaluated item");
+        if scanned > 0 && size + item_size > 1048576 {
+            result["LastEvaluatedKey"] = last.take().expect("evaluated item");
             break;
         }
         let item = stored(db, table, &key)?.expect("key exists in transaction");
@@ -185,9 +185,10 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value, partiql_filt
                 items.push(projection(input, item)?);
             }
         }
-    }
-    if scanned == limit {
-        result["LastEvaluatedKey"] = last.expect("evaluated item");
+        if scanned == limit {
+            result["LastEvaluatedKey"] = last.take().expect("evaluated item");
+            break;
+        }
     }
     super::replica_scaling::observe(db,table,if index.is_some_and(|(_,global)|global){input["IndexName"].as_str().unwrap_or("")}else{""},"read",(size as f64/4096.0).ceil().max(1.0)*if input["ConsistentRead"]==true{1.0}else{0.5})?;
     super::insights::read(db,table,input["IndexName"].as_str().unwrap_or(""),&json!({hash:hash_value}),(size as f64/4096.0).ceil().max(1.0)*if input["ConsistentRead"]==true{1.0}else{0.5})?;
