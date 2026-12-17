@@ -84,3 +84,21 @@ def test_cleanup_catalog_filters_are_subsets_but_statistics_require_all_dimensio
     assert api.get_metric_statistics(Namespace='Cleanup', MetricName='CPU',
         StartTime=start, EndTime=start + dt.timedelta(minutes=1), Period=60,
         Statistics=['Sum'])['Datapoints'] == []
+
+
+@pytest.mark.parametrize('days,too_short,minimum', [(16, 60, 300), (64, 300, 3600)])
+def test_retained_metric_buckets(emulator, days, too_short, minimum):
+    import sqlite3
+
+    _, endpoint, database = emulator()
+    api = client(endpoint)
+    api.put_metric_data(Namespace='Cleanup', MetricData=[{'MetricName': 'Expired', 'Value': 42}])
+    start = dt.datetime.now(dt.timezone.utc).replace(minute=0, second=0, microsecond=0) - dt.timedelta(days=days)
+    # The ingestion window ends at 14 days. Age an accepted sample to exercise retention.
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE cloudwatch_samples SET timestamp=?', (start.timestamp() + 2,))
+    args = dict(Namespace='Cleanup', MetricName='Expired', StartTime=start,
+                EndTime=start + dt.timedelta(hours=1), Statistics=['Sum'])
+    assert api.get_metric_statistics(**args, Period=too_short)['Datapoints'] == []
+    assert api.get_metric_statistics(**args, Period=minimum)['Datapoints'] == [
+        {'Timestamp': start, 'Unit': 'None', 'Sum': 42.0}]

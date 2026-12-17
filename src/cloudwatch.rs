@@ -537,15 +537,20 @@ fn aggregate(
     let Some(id) = id else {
         return Ok(vec![]);
     };
-    let rounding = if now() - start > 63.0 * 86400.0 {
-        3600.0
-    } else if now() - start > 15.0 * 86400.0 {
-        300.0
-    } else if period < 60 {
-        period as f64
+    let age = now() - start;
+    let minimum_period = if age > 63.0 * 86400.0 {
+        3600
+    } else if age > 15.0 * 86400.0 {
+        300
+    } else if age > 10800.0 {
+        60
     } else {
-        60.0
+        1
     };
+    if period % minimum_period != 0 {
+        return Ok(vec![]);
+    }
+    let rounding = minimum_period.max(period.min(60)) as f64;
     let start = if origin.is_some() {
         start
     } else {
@@ -579,19 +584,6 @@ fn statistics(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Er
         ));
     }
     let mut points = aggregate(db, ctx, input, start, end, period, i64::MAX, None)?;
-    let age = now() - start;
-    let minimum_period = if age > 63.0 * 86400.0 {
-        3600
-    } else if age > 15.0 * 86400.0 {
-        300
-    } else if age > 10800.0 {
-        60
-    } else {
-        1
-    };
-    if period % minimum_period != 0 {
-        points.clear();
-    }
     for point in &mut points {
         point.as_object_mut().expect("point").retain(|k, _| {
             matches!(k.as_str(), "Timestamp" | "Unit") || stats.iter().any(|v| v == k)
