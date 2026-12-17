@@ -17,6 +17,7 @@ mod network;
 mod node_types;
 mod rbac;
 mod replication;
+mod reserved;
 mod global;
 #[cfg(feature = "discovery")]
 mod role;
@@ -64,6 +65,7 @@ fn handle_checked(
     let tx = db.transaction()?;
     network::recheck(&tx, ctx, prepared)?;
     let result = match action {
+        "DescribeReservedCacheNodes" | "DescribeReservedCacheNodesOfferings" | "PurchaseReservedCacheNodesOffering" => reserved::handle(&tx,ctx,action,input)?,
         "DescribeServiceUpdates" | "DescribeUpdateActions" | "BatchApplyUpdateAction" | "BatchStopUpdateAction" => updates::handle(&tx,ctx,action,input)?,
         "DescribeEvents" => events::describe(&tx, ctx, input)?,
         "ListAllowedNodeTypeModifications" => node_types::describe(&tx, ctx, input)?,
@@ -449,6 +451,7 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
     let doc = doc.ok_or_else(|| {
         let mut error = Error::new(
             match kind {
+                "reserved-instance" => "ReservedCacheNodeNotFound",
                 "snapshot" => "SnapshotNotFoundFault",
                 "serverlesscache" => "ServerlessCacheNotFoundFault",
                 "user" => "UserNotFound",
@@ -470,6 +473,7 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
     match load(db, ctx, kind, name) {
         Ok(_) => Err(Error::new(
             match kind {
+                "reserved-instance" => "ReservedCacheNodeAlreadyExists",
                 "snapshot" => "SnapshotAlreadyExistsFault",
                 "serverlesscache" => "ServerlessCacheAlreadyExistsFault",
                 "user" => "UserAlreadyExists",
@@ -551,6 +555,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
             | "snapshot"
             | "serverlesscache"
             | "serverlesscachesnapshot"
+            | "reserved-instance"
     ) || name.is_empty()
     {
         return Err(invalid("Invalid ElastiCache ARN"));
