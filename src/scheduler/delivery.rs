@@ -4,7 +4,13 @@ mod discovered;
 use super::*;
 use chrono::{DateTime, SecondsFormat, Utc};
 
+// AWS documents the SDK identifier as sfn, rather than the API endpoint prefix.
+fn universal_states(ctx: &Context, arn: &str) -> bool {
+    arn == format!("arn:{}:scheduler:::aws-sdk:sfn:startExecution",ctx.partition())
+}
+
 fn service<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
+    if universal_states(ctx,arn) { return Ok("states"); }
     let parts: Vec<_> = arn.split(':').collect();
     if arn.len() > 1600
         || parts.len() < 6
@@ -52,6 +58,28 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
     }
     let arn = required(target, "Arn")?;
     let service = service(ctx, arn)?;
+    if universal_states(ctx,arn) {
+        let input: Value=serde_json::from_str(required(target,"Input")?).map_err(|_|invalid("Universal target Input must be a JSON request object"))?;
+        let fields=input.as_object().ok_or_else(||invalid("Universal target Input must be a JSON request object"))?;
+        if fields.keys().any(|key|!matches!(key.as_str(),"StateMachineArn"|"Name"|"Input"|"TraceHeader")) {
+            return Err(invalid("Unsupported StartExecution request field"));
+        }
+        let machine=required(&input,"StateMachineArn")?;
+        if universal_states(ctx,machine) || self::service(ctx,machine)? != "states" {
+            return Err(invalid("StateMachineArn must identify a local state machine"));
+        }
+        for (field,limit) in [("Name",80),("TraceHeader",256)] {
+            if input.get(field).is_some_and(|value|value.as_str().is_none_or(|value|field=="Name" && value.is_empty() || value.chars().count()>limit)) {
+                return Err(invalid(format!("Invalid StartExecution {field}")));
+            }
+        }
+        if let Some(payload)=input.get("Input") {
+            let payload=payload.as_str().ok_or_else(||invalid("StartExecution Input must be a JSON string"))?;
+            if payload.len()>262144 || serde_json::from_str::<Value>(payload).is_err() {
+                return Err(invalid("StartExecution Input must be a valid JSON string of at most 262144 bytes"));
+            }
+        }
+    }
     let role = required(target, "RoleArn")?;
     let prefix = format!("arn:{}:iam::{}:role/", ctx.partition(), ctx.account);
     if !role.starts_with(&prefix) || role.len() <= prefix.len() || role.len() > 1600 {
@@ -231,15 +259,22 @@ fn payload(
 ) -> Result<String, Error> {
     let time = stamp(due)?;
     if let Some(input) = schedule["Target"]["Input"].as_str() {
-        Ok(substitute(
-            input,
-            &[
-                ("<aws.scheduler.schedule-arn>", required(schedule, "Arn")?),
-                ("<aws.scheduler.scheduled-time>", &time),
-                ("<aws.scheduler.execution-id>", execution),
-                ("<aws.scheduler.attempt-number>", &attempt.to_string()),
-            ],
-        ))
+        let attempt=attempt.to_string();
+        let context=[
+            ("<aws.scheduler.schedule-arn>", required(schedule, "Arn")?),
+            ("<aws.scheduler.scheduled-time>", &time),
+            ("<aws.scheduler.execution-id>", execution),
+            ("<aws.scheduler.attempt-number>", &attempt),
+        ];
+        let mut expanded=substitute(input,&context);
+        if universal_states(ctx,required(&schedule["Target"],"Arn")?) {
+            let mut request: Value=serde_json::from_str(&expanded)?;
+            if let Some(nested)=request["Input"].as_str() {
+                request["Input"]=json!(substitute(nested,&context));
+            }
+            expanded=request.to_string();
+        }
+        Ok(expanded)
     } else {
         Ok(json!({"version":"0","id":id,"detail-type":"Scheduled Event","source":"aws.scheduler","account":ctx.account,"region":ctx.region,"time":time,"resources":[schedule["Arn"]],"detail":"{}"}).to_string())
     }
@@ -307,6 +342,14 @@ fn request(ctx: &Context, target: &Value, payload: &str) -> Result<Value, Error>
             request
         }
         "sns" => json!({"TopicArn":arn,"Message":payload}),
+        "states" if universal_states(ctx,arn) => {
+            let input: Value=serde_json::from_str(payload)?;
+            let mut request=json!({"stateMachineArn":input["StateMachineArn"]});
+            for (source,target) in [("Input","input"),("Name","name"),("TraceHeader","traceHeader")] {
+                if let Some(value)=input.get(source) {request[target]=value.clone();}
+            }
+            request
+        }
         "states" => json!({"stateMachineArn":arn,"input":payload}),
         "lambda" => json!({"FunctionName":arn,"InvocationType":"Event","Payload":payload}),
         "kinesis" => {
