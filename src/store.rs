@@ -312,6 +312,21 @@ impl Store {
             CREATE INDEX IF NOT EXISTS ecs_container_instance_cluster ON ecs_container_instances(account,region,cluster);
             CREATE TABLE IF NOT EXISTS ecs_capacity_providers (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS ecs_account_settings (account TEXT NOT NULL,region TEXT NOT NULL,principal TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(account,region,principal,name));
+            CREATE TABLE IF NOT EXISTS ecs_daemons (
+                partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, arn TEXT PRIMARY KEY,
+                cluster TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL, internal TEXT NOT NULL,
+                UNIQUE(partition,account,region,cluster,name)
+            );
+            CREATE TABLE IF NOT EXISTS ecs_daemon_revisions (
+                partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, arn TEXT PRIMARY KEY,
+                daemon TEXT NOT NULL, document TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ecs_revisions_by_daemon ON ecs_daemon_revisions(daemon);
+            CREATE TABLE IF NOT EXISTS ecs_daemon_deployments (
+                partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL, arn TEXT PRIMARY KEY,
+                daemon TEXT NOT NULL, document TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ecs_deployments_by_daemon ON ecs_daemon_deployments(daemon);
             CREATE TABLE IF NOT EXISTS ecs_daemon_task_definitions (
                 partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL,
                 arn TEXT NOT NULL UNIQUE, family TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -1231,6 +1246,11 @@ impl Store {
                 code BLOB NOT NULL,
                 tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name,version)
+            );
+            CREATE TABLE IF NOT EXISTS lambda_runtime_management (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL,
+                document TEXT NOT NULL, PRIMARY KEY(account,region,name,version),
+                FOREIGN KEY(account,region,name,version) REFERENCES lambda_functions(account,region,name,version) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS lambda_execution_roles (
                 account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,version TEXT NOT NULL,
