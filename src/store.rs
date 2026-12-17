@@ -345,6 +345,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecs_service_deployments (account TEXT NOT NULL,region TEXT NOT NULL,service TEXT NOT NULL,arn TEXT PRIMARY KEY,document TEXT NOT NULL,revision TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ecs_tasks (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT PRIMARY KEY,document TEXT NOT NULL,internal TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ecs_native_sources(address TEXT PRIMARY KEY,task TEXT NOT NULL UNIQUE REFERENCES ecs_tasks(arn) ON DELETE CASCADE,account TEXT NOT NULL,region TEXT NOT NULL,interface TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS ecs_daemon_live_tasks ON ecs_tasks(json_extract(internal,'$.daemonArn'),arn)
+                WHERE json_extract(internal,'$.daemonArn') IS NOT NULL AND json_extract(document,'$.lastStatus')!='STOPPED';
             CREATE INDEX IF NOT EXISTS ecs_task_scope ON ecs_tasks(account,region,cluster);
             CREATE INDEX IF NOT EXISTS ecs_task_container_instance ON ecs_tasks(account,region,cluster,json_extract(document,'$.containerInstanceArn')) WHERE json_extract(document,'$.containerInstanceArn') IS NOT NULL;
             CREATE TABLE IF NOT EXISTS ecs_requests (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,token TEXT NOT NULL,fingerprint TEXT NOT NULL,tasks TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(account,region,cluster,token));")?;
@@ -1830,6 +1832,9 @@ impl Store {
                 attributes TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY(account, region, kind, id)
             );
+            CREATE UNIQUE INDEX IF NOT EXISTS ec2_transit_gateway_vpc ON ec2_resources(
+                account,region,json_extract(document,'$.transitGatewayId'),json_extract(document,'$.vpcId'))
+                WHERE kind='transit-gateway-attachment';
             CREATE TABLE IF NOT EXISTS ec2_profile_credentials(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,instance TEXT NOT NULL,source TEXT NOT NULL,request TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ec2_elbv2_networks(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
             CREATE TABLE IF NOT EXISTS ec2_cache_networks(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
