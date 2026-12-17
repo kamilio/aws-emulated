@@ -15,22 +15,29 @@ pub(super) fn validate(writer: &Value) -> Result<(), Error> {
     {
         return Err(Error::unsupported("ResultWriter field"));
     }
-    if !matches!(
-        writer["Resource"].as_str(),
-        Some(
-            "arn:aws:states:::s3:putObject"
-                | "arn:aws-cn:states:::s3:putObject"
-                | "arn:aws-us-gov:states:::s3:putObject"
-        )
-    ) {
-        return Err(Error::unsupported(
-            "ResultWriter requires native S3 export; preview-only writers are not implemented",
+    let export = fields.contains_key("Resource") || fields.contains_key("Parameters");
+    if !export && !fields.contains_key("WriterConfig") {
+        return Err(definition::bad(
+            "ResultWriter must specify WriterConfig or S3 Resource and Parameters",
         ));
     }
-    #[cfg(not(feature = "s3"))]
-    return Err(Error::unsupported("ResultWriter requires the S3 feature"));
-    #[cfg(feature = "s3")]
-    {
+    if export {
+        if !matches!(
+            writer["Resource"].as_str(),
+            Some(
+                "arn:aws:states:::s3:putObject"
+                    | "arn:aws-cn:states:::s3:putObject"
+                    | "arn:aws-us-gov:states:::s3:putObject"
+            )
+        ) {
+            return Err(Error::unsupported(
+                "ResultWriter Resource must be an S3 putObject integration",
+            ));
+        }
+        #[cfg(not(feature = "s3"))]
+        return Err(Error::unsupported("ResultWriter requires the S3 feature"));
+    }
+    if export {
         let parameters = writer["Parameters"]
             .as_object()
             .ok_or_else(|| definition::bad("ResultWriter Parameters must be an object"))?;
@@ -60,31 +67,31 @@ pub(super) fn validate(writer: &Value) -> Result<(), Error> {
                 }
             }
         }
-        if let Some(config) = writer.get("WriterConfig") {
-            let config = config
-                .as_object()
-                .ok_or_else(|| definition::bad("WriterConfig must be an object"))?;
-            if config
-                .keys()
-                .any(|k| !matches!(k.as_str(), "Transformation" | "OutputType"))
-            {
-                return Err(Error::unsupported("ResultWriter WriterConfig field"));
-            }
-            if config
-                .get("Transformation")
-                .is_some_and(|v| !matches!(v.as_str(), Some("NONE" | "COMPACT" | "FLATTEN")))
-            {
-                return Err(definition::bad("Invalid ResultWriter Transformation"));
-            }
-            if config
-                .get("OutputType")
-                .is_some_and(|v| !matches!(v.as_str(), Some("JSON" | "JSONL")))
-            {
-                return Err(definition::bad("Invalid ResultWriter OutputType"));
-            }
-        }
-        Ok(())
     }
+    if let Some(config) = writer.get("WriterConfig") {
+        let config = config
+            .as_object()
+            .ok_or_else(|| definition::bad("WriterConfig must be an object"))?;
+        if config
+            .keys()
+            .any(|k| !matches!(k.as_str(), "Transformation" | "OutputType"))
+        {
+            return Err(Error::unsupported("ResultWriter WriterConfig field"));
+        }
+        if config
+            .get("Transformation")
+            .is_some_and(|v| !matches!(v.as_str(), Some("NONE" | "COMPACT" | "FLATTEN")))
+        {
+            return Err(definition::bad("Invalid ResultWriter Transformation"));
+        }
+        if config
+            .get("OutputType")
+            .is_some_and(|v| !matches!(v.as_str(), Some("JSON" | "JSONL")))
+        {
+            return Err(definition::bad("Invalid ResultWriter OutputType"));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn configure(
@@ -93,6 +100,11 @@ pub(super) fn configure(
     context: &Value,
     variables: &Value,
 ) -> Result<Value, Error> {
+    if writer.get("Resource").is_none() {
+        return Ok(
+            json!({"Preview":true,"Transformation":writer["WriterConfig"]["Transformation"].as_str().unwrap_or("COMPACT"),"OutputType":writer["WriterConfig"]["OutputType"].as_str().unwrap_or("JSON")}),
+        );
+    }
     let parameters = data::template(&writer["Parameters"], input, context, variables)?;
     let bucket = parameters["Bucket"]
         .as_str()
@@ -121,6 +133,9 @@ pub(super) fn reset(internal: &mut Value) {
     let Some(writer) = internal.get_mut("resultWriter") else {
         return;
     };
+    if writer["Preview"] == true {
+        return;
+    }
     writer["cursor"] = json!(-1);
     writer["pendingCursor"] = json!(0);
     writer["complete"] = json!(false);
@@ -136,6 +151,9 @@ pub(super) fn write(
     doc: &mut Value,
     internal: &mut Value,
 ) -> Result<Option<Value>, Error> {
+    if internal["resultWriter"]["Preview"] == true {
+        return preview(db, doc, &internal["resultWriter"]).map(Some);
+    }
     #[cfg(feature = "s3")]
     {
         db.execute_batch("SAVEPOINT stepfunctions_result_writer")?;
@@ -153,7 +171,6 @@ pub(super) fn write(
     }
 }
 
-#[cfg(feature = "s3")]
 fn metadata(doc: &Value) -> Value {
     let mut result = json!({});
     for (source, target) in [
@@ -169,6 +186,12 @@ fn metadata(doc: &Value) -> Value {
         ("redriveStatus", "RedriveStatus"),
         ("redriveStatusReason", "RedriveStatusReason"),
     ] {
+        // Failed-child eligibility is derived dynamically by DescribeExecution;
+        // its persisted status/reason can still describe the running execution.
+        if doc["status"] != "SUCCEEDED" && matches!(source, "redriveStatus" | "redriveStatusReason")
+        {
+            continue;
+        }
         if let Some(value) = doc.get(source) {
             result[target] = value.clone();
         }
@@ -244,17 +267,10 @@ fn checkpoint(
             ));
         }
         let status = if succeeded { "SUCCEEDED" } else { "FAILED" };
-        let values = groups.entry(status).or_default();
-        if !succeeded || writer["Transformation"] == "NONE" {
-            values.push(metadata(&child));
-        } else {
-            let output: Value = serde_json::from_str(required(&child, "output")?)?;
-            if writer["Transformation"] == "FLATTEN" && output.is_array() {
-                values.extend(output.as_array().unwrap().iter().cloned());
-            } else {
-                values.push(output);
-            }
-        }
+        groups
+            .entry(status)
+            .or_default()
+            .extend(record_values(&child, required(&writer, "Transformation")?)?);
         let weight = child["itemCount"].as_u64().unwrap_or(1);
         writer["itemsWritten"] = json!(writer["itemsWritten"].as_u64().unwrap() + weight);
         writer["executionsWritten"] = json!(writer["executionsWritten"].as_u64().unwrap() + 1);
@@ -329,4 +345,52 @@ fn checkpoint(
     doc["executionCounts"]["resultsWritten"] = writer["executionsWritten"].clone();
     internal["resultWriter"] = writer;
     Ok(complete.then_some(result))
+}
+
+fn record_values(child: &Value, transformation: &str) -> Result<Vec<Value>, Error> {
+    if child["status"] != "SUCCEEDED" || transformation == "NONE" {
+        return Ok(vec![metadata(child)]);
+    }
+    let output: Value = serde_json::from_str(required(child, "output")?)?;
+    Ok(match (transformation, output) {
+        ("FLATTEN", Value::Array(values)) => values,
+        (_, value) => vec![value],
+    })
+}
+
+fn preview(db: &Connection, doc: &Value, writer: &Value) -> Result<Value, Error> {
+    let jsonl = writer["OutputType"] == "JSONL";
+    let mut values = Vec::new();
+    let mut lines = String::new();
+    let mut bytes = 2; // JSON array brackets or JSON string quotes.
+    let mut stmt = db.prepare("SELECT e.document FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 ORDER BY c.item")?;
+    let mut rows = stmt.query([required(doc, "mapRunArn")?])?;
+    while let Some(row) = rows.next()? {
+        let child: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        for value in record_values(&child, required(writer, "Transformation")?)? {
+            let mut encoded = value.to_string();
+            if jsonl {
+                encoded.push('\n');
+                bytes += serde_json::to_string(&encoded)?.len() - 2;
+            } else {
+                bytes += encoded.len() + usize::from(!values.is_empty());
+            }
+            if bytes > 262144 {
+                return Err(Error::new(
+                    "States.DataLimitExceeded",
+                    "ResultWriter preview exceeds 256 KiB",
+                ));
+            }
+            if jsonl {
+                lines.push_str(&encoded);
+            } else {
+                values.push(value);
+            }
+        }
+    }
+    Ok(if jsonl {
+        Value::String(lines)
+    } else {
+        Value::Array(values)
+    })
 }

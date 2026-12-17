@@ -105,6 +105,7 @@ def test_failed_pending_exports_and_redrive_preserve_success_files(emulator):
     pending = records(s3, original, 'PENDING')
     assert len(failed) == len(pending) == 1
     assert failed[0]['Status'] == 'FAILED' and json.loads(failed[0]['Input']) == values[1]
+    assert 'RedriveStatusReason' not in failed[0] and 'RedriveStatus' not in failed[0]
     assert pending[0]['Status'] == 'PENDING' and json.loads(pending[0]['Input']) == values[2]
     assert run['itemCounts']['resultsWritten'] == 3 and run['executionCounts']['resultsWritten'] == 2
     queue(sqs, 'recoverable')
@@ -150,7 +151,7 @@ def test_writer_empty_dynamic_parameters_missing_bucket_and_validation(emulator)
     assert run['itemCounts']['resultsWritten'] == 0
     execution = start(api, arn, {'items':[1],'bucket':'absent','prefix':'jobs'})
     assert finished(api, execution, status='FAILED')['error'] == 'States.ResultWriterFailed'
-    for bad in [{'WriterConfig':{'Transformation':'COMPACT'}}, {**writer(), 'WriterConfig':{'Transformation':'UNKNOWN'}}, {**writer(),'Parameters':{'Bucket':'map-results','Bucket.$':'$.bucket'}}, {**writer(),'Parameters':{'Bucket':'map-results','Prefix':7}}]:
+    for bad in [{}, {**writer(), 'WriterConfig':{'Transformation':'UNKNOWN'}}, {**writer(),'Parameters':{'Bucket':'map-results','Bucket.$':'$.bucket'}}, {**writer(),'Parameters':{'Bucket':'map-results','Prefix':7}}]:
         with pytest.raises(ClientError):workflow(api,ResultWriter=bad)
 
 
@@ -174,3 +175,31 @@ def test_tolerated_failures_export_metadata_without_failing_parent(emulator):
     failed=records(s3,exported,'FAILED',jsonl=True)
     assert len(failed)==1 and failed[0]['Error']=='BadItem' and json.loads(failed[0]['Input'])==0
     assert run['itemCounts']['resultsWritten']==run['executionCounts']['resultsWritten']==2
+
+
+@pytest.mark.parametrize('transformation', ['NONE','COMPACT','FLATTEN'])
+@pytest.mark.parametrize('output_type', ['JSON','JSONL'])
+def test_preview_only_writer_returns_formatted_state_output(emulator,transformation,output_type):
+    _,endpoint,_=emulator(executable=os.environ.get('AWS_MOCK_BINARY'))
+    api=client(endpoint)
+    arn=workflow(api,ResultWriter={'WriterConfig':{'Transformation':transformation,'OutputType':output_type}})
+    execution=start(api,arn,[[1,2],[3],4]); result=json.loads(finished(api,execution)['output'])
+    if output_type=='JSONL':result=[json.loads(line) for line in result.splitlines()]
+    if transformation=='NONE':
+        assert [json.loads(row['Output']) for row in result]==[[1,2],[3],4]
+        assert all(row['Status']=='SUCCEEDED' for row in result)
+    else:assert result==([1,2,3,4] if transformation=='FLATTEN' else [[1,2],[3],4])
+    run=wait_run(api,execution)
+    assert run['itemCounts']['resultsWritten']==run['executionCounts']['resultsWritten']==0
+
+
+def test_preview_default_empty_and_size_limit(emulator):
+    _,endpoint,_=emulator(executable=os.environ.get('AWS_MOCK_BINARY'))
+    api=client(endpoint)
+    arn=workflow(api,ResultWriter={'WriterConfig':{}})
+    assert json.loads(finished(api,start(api,arn,[1,2]))['output'])==[1,2]
+    assert json.loads(finished(api,start(api,arn,[]))['output'])==[]
+    child={'Large':{'Type':'Pass','Result':'x'*140000,'End':True}}
+    definition={'StartAt':'Map','States':{'Map':{'Type':'Map','ItemProcessor':processor(child),'ResultWriter':{'WriterConfig':{'Transformation':'COMPACT','OutputType':'JSON'}},'End':True}}}
+    api.update_state_machine(stateMachineArn=arn,definition=json.dumps(definition))
+    assert finished(api,start(api,arn,[1,2]),status='FAILED')['error']=='States.DataLimitExceeded'
