@@ -23,6 +23,9 @@ mod role;
 
 mod logging;
 mod engines;
+mod orderable;
+mod platform;
+pub(crate) use platform::VERSION as SERVERLESS_V2_PLATFORM_VERSION;
 mod mysql;
 mod clusters;
 mod custom_endpoints;
@@ -957,6 +960,12 @@ pub async fn dispatch_discovered(
     }
     if matches!(action, "CreateDBClusterEndpoint" | "ModifyDBClusterEndpoint" | "DeleteDBClusterEndpoint") {
         return custom_endpoints::dispatch(store, databases, ctx, action, input).await;
+    }
+    if action == "DescribeOrderableDBInstanceOptions" {
+        return orderable::describe(databases, ctx, input).await;
+    }
+    if action == "DescribeServerlessV2PlatformVersions" {
+        return platform::describe(databases, ctx, input).await;
     }
     if action == "DescribeDBMajorEngineVersions" {
         return engines::major_versions(databases, ctx, input).await;

@@ -472,6 +472,12 @@ fn save(
     Ok(())
 }
 fn public(mut document: Value) -> Value {
+    if document.get("DBClusterArn").is_some()
+        && text(&document, "Engine").is_some_and(|engine| engine.starts_with("aurora-"))
+        && document.get("ServerlessV2ScalingConfiguration").is_some()
+    {
+        document["ServerlessV2PlatformVersion"] = json!(instances::SERVERLESS_V2_PLATFORM_VERSION);
+    }
     // Preserve proxies created before the PostgreSQL engine enum was corrected.
     if document.get("DBProxyName").is_some() && document["EngineFamily"] == "POSTGRES" {
         document["EngineFamily"] = json!("POSTGRESQL");
@@ -648,15 +654,21 @@ fn page(
     key: &str,
     values: Vec<Value>,
 ) -> Result<Value, Error> {
+    let (minimum, maximum, default) = match action {
+        "DescribeDBLogFiles" => (1, usize::MAX, 100),
+        "DescribeOrderableDBInstanceOptions" => (20, 1000, 100),
+        "DescribeServerlessV2PlatformVersions" => (1, 200, 20),
+        _ => (20, 100, 100),
+    };
     let limit = text(input, "MaxRecords")
         .map(|v| {
             v.parse::<usize>()
                 .ok()
-                .filter(|n| if action == "DescribeDBLogFiles" { *n > 0 } else { (20..=100).contains(n) })
-                .ok_or_else(|| invalid(if action == "DescribeDBLogFiles" { "MaxRecords must be positive" } else { "MaxRecords must be 20 to 100" }))
+                .filter(|n| (minimum..=maximum).contains(n))
+                .ok_or_else(|| invalid(format!("MaxRecords must be {minimum} to {maximum}")))
         })
         .transpose()?
-        .unwrap_or(100);
+        .unwrap_or(default);
     let mut query = input.clone();
     let query = query
         .as_object_mut()

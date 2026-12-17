@@ -61,7 +61,7 @@ pub(super) async fn describe(
     )
 }
 
-async fn catalog(
+pub(super) async fn catalog(
     runtime: &Databases,
     wanted_engine: Option<&str>,
     wanted_version: Option<&str>,
