@@ -796,13 +796,28 @@ fn cadence(alarm: &Value, period: i64) -> i64 {
     } else if period < 60 { 10 } else { 60 }
 }
 
-fn evaluate(
+fn evaluate(db: &Connection, ctx: &Context, alarm: &mut Value, id: Option<i64>, end: i64) -> Result<(), Error> {
+    if let Some((state, reason, data)) = evaluation(db, ctx, alarm, id, end)? {
+        transition_inner(db, ctx, alarm, state, &reason, data)?;
+    }
+    Ok(())
+}
+
+/// Evaluate metric data without changing alarm state, history, or notification queues.
+#[cfg(feature = "route53")]
+pub(crate) fn metric_health(db: &Connection, ctx: &Context, alarm: &Value) -> Result<&'static str, Error> {
+    let (id, _) = metric(db, ctx, alarm)?;
+    let end = now() as i64 / 60 * 60;
+    Ok(evaluation(db, ctx, alarm, id, end)?.map(|result| result.0).unwrap_or("INSUFFICIENT_DATA"))
+}
+
+fn evaluation(
     db: &Connection,
     ctx: &Context,
-    alarm: &mut Value,
+    alarm: &Value,
     id: Option<i64>,
     end: i64,
-) -> Result<(), Error> {
+) -> Result<Option<(&'static str, String, Option<String>)>, Error> {
     let spec = alarm.clone();
     let period = super::math::alarm_period(&spec, ctx)?;
     let n=alarm["EvaluationPeriods"].as_i64().expect("periods");
@@ -832,7 +847,7 @@ fn evaluate(
             });
         } else if plan.threshold.is_some() {output.points.clear();}
         if output.ambiguous_units {
-            return transition_inner(db, ctx, alarm, "INSUFFICIENT_DATA", "The metric contains multiple units; specify Unit for alarm evaluation", None);
+            return Ok(Some(("INSUFFICIENT_DATA", "The metric contains multiple units; specify Unit for alarm evaluation".into(), None)));
         }
         output.points
     } else {
@@ -850,14 +865,7 @@ fn evaluate(
         points.push(evaluated);
     }
     if units.len() > 1 {
-        return transition_inner(
-            db,
-            ctx,
-            alarm,
-            "INSUFFICIENT_DATA",
-            "The metric contains multiple units; specify Unit for alarm evaluation",
-            None,
-        );
+        return Ok(Some(("INSUFFICIENT_DATA", "The metric contains multiple units; specify Unit for alarm evaluation".into(), None)));
     }
     points.truncate(n as usize);
     let threshold = alarm["Threshold"].as_f64().unwrap_or(0.0);
@@ -903,7 +911,7 @@ fn evaluate(
             "notBreaching" => "OK",
             "missing" | "ignore" if not_breaching > 0 => "OK",
             "missing" if aged_breach => "ALARM",
-            "ignore" => return Ok(()),
+            "ignore" => return Ok(None),
             _ => "INSUFFICIENT_DATA",
         }
     };
@@ -918,7 +926,7 @@ fn evaluate(
         )
     };
     let data=json!({"version":"1.0","queryDate":iso(now()),"startDate":iso(start as f64),"statistic":statistic,"period":period,"threshold":alarm["Threshold"],"thresholdMetricId":alarm["ThresholdMetricId"],"recentDatapoints":points.iter().map(|p|p["value"].clone()).collect::<Vec<_>>(),"evaluatedDatapoints":points}).to_string();
-    transition_inner(db, ctx, alarm, state, &reason, Some(data))
+    Ok(Some((state, reason, Some(data))))
 }
 
 /// Evaluate due alarms and atomically transfer pending notifications into SNS's outbox.

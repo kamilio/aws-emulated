@@ -8,6 +8,8 @@ pub use discovered::handle as handle_discovered;
 #[cfg(feature = "discovery")]
 pub use cloudmap::{apply as apply_cloudmap, get_zone as get_cloudmap_zone};
 mod traffic;
+mod health;
+pub(crate) use health::healthy;
 pub mod dns;
 use crate::{Context, Error, Store};
 use axum::{
@@ -148,6 +150,10 @@ fn member(key: &str) -> Option<&'static str> {
         "NameServers" => Some("NameServer"),
         "ResourceIds" => Some("ResourceId"),
         "ResourceTagSets" => Some("ResourceTagSet"),
+        "HealthChecks" => Some("HealthCheck"),
+        "HealthCheckObservations" => Some("HealthCheckObservation"),
+        "Dimensions" => Some("Dimension"),
+        "ResetElements" => Some("ResettableElementName"),
         "Tags" | "AddTags" => Some("Tag"),
         "RemoveTagKeys" => Some("Key"),
         _ => None,
@@ -325,7 +331,9 @@ pub fn respond(result: Result<(StatusCode, &'static str, Value), Error>) -> Resp
         );
     }
     if status == StatusCode::CREATED {
-        let location = if let Some(policy) = output.get("TrafficPolicy") {
+        let location = if let Some(check) = output.get("HealthCheck") {
+            Some(format!("/2013-04-01/healthcheck/{}", text(check, "Id")))
+        } else if let Some(policy) = output.get("TrafficPolicy") {
             Some(format!(
                 "/2013-04-01/trafficpolicy/{}/{}",
                 text(policy, "Id"),

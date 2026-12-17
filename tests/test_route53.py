@@ -134,5 +134,5 @@ def test_batch_zone_tags_validate_request_and_maximum_size(emulator):
     error('NoSuchHostedZone', api.list_tags_for_resources, ResourceType='hostedzone', ResourceIds=[ids[0], 'ZMISSING'])
     error('InvalidInput', api.list_tags_for_resources, ResourceType='hostedzone')
     error('InvalidInput', api.list_tags_for_resources, ResourceType='unsupported', ResourceIds=[ids[0]])
-    error('NotImplemented', api.list_tags_for_resources, ResourceType='healthcheck', ResourceIds=[ids[0]])
+    error('NoSuchHealthCheck', api.list_tags_for_resources, ResourceType='healthcheck', ResourceIds=[ids[0]])
     assert len(api.list_tags_for_resources(ResourceType='hostedzone', ResourceIds=ids)['ResourceTagSets']) == 10
