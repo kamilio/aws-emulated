@@ -2,77 +2,109 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::HashSet;
 
-pub(super) fn expand(window: &Value, task: &Value) -> Result<Vec<Value>, Error> {
+pub(super) fn uses_inventory(window: &Value) -> bool {
+    ["_Tasks", "_Targets"]
+        .iter()
+        .flat_map(|key| window[*key].as_array().into_iter().flatten())
+        .flat_map(|item| item["Targets"].as_array().into_iter().flatten())
+        .any(|selector| {
+            selector["Key"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("tag:"))
+                || selector["Values"]
+                    .as_array()
+                    .is_some_and(|values| values.iter().any(|v| v == "*"))
+        })
+}
+
+pub(super) fn expand(
+    window: &Value,
+    task: &Value,
+    nodes: &BTreeMap<String, Value>,
+) -> Result<Vec<Value>, Error> {
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
+    let mut groups = Vec::new();
+    let mut direct = Vec::new();
     for selector in task["Targets"].as_array().into_iter().flatten() {
-        let key = required(selector, "Key")?;
-        let values = selector["Values"]
-            .as_array()
-            .ok_or_else(|| invalid("Invalid target Values"))?;
-        match key {
-            "InstanceIds" => {
+        if selector["Key"] != "WindowTargetIds" {
+            direct.push(selector);
+            continue;
+        }
+        for value in selector["Values"].as_array().into_iter().flatten() {
+            let registered = window["_Targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|target| target["WindowTargetId"] == *value)
+                .ok_or_else(missing)?;
+            if registered["ResourceType"] != "INSTANCE" {
+                return Err(Error::unsupported(
+                    "Maintenance window resource group targets",
+                ));
+            }
+            groups.push((
+                Some(registered),
+                registered["Targets"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>(),
+            ));
+        }
+    }
+    if !direct.is_empty() {
+        groups.push((None, direct));
+    }
+    for (registered, selectors) in groups {
+        let mut explicit = Vec::new();
+        let mut tags = Vec::new();
+        for selector in selectors {
+            let key = required(selector, "Key")?;
+            let values = selector["Values"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| invalid("Missing target values"))?;
+            if key == "InstanceIds" {
                 for value in values {
                     let id = value
                         .as_str()
+                        .filter(|id| !id.is_empty())
                         .ok_or_else(|| invalid("Invalid instance ID"))?;
                     if id == "*" {
-                        return Err(Error::unsupported("Wildcard maintenance window targets"));
-                    }
-                    if seen.insert(id.to_owned()) {
-                        targets.push((id, None));
-                    }
-                }
-            }
-            "WindowTargetIds" => {
-                for value in values {
-                    let registered = window["_Targets"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .find(|target| target["WindowTargetId"] == *value)
-                        .ok_or_else(missing)?;
-                    if registered["ResourceType"] != "INSTANCE" {
-                        return Err(Error::unsupported(
-                            "Maintenance window resource group targets",
-                        ));
-                    }
-                    for selector in registered["Targets"].as_array().into_iter().flatten() {
-                        if selector["Key"] != "InstanceIds" {
-                            return Err(Error::unsupported(
-                                "Maintenance window target selectors other than InstanceIds",
-                            ));
-                        }
-                        let ids = selector["Values"]
-                            .as_array()
-                            .ok_or_else(|| invalid("Invalid target Values"))?;
-                        for value in ids {
-                            let id = value
-                                .as_str()
-                                .ok_or_else(|| invalid("Invalid instance ID"))?;
-                            if id == "*" {
-                                return Err(Error::unsupported(
-                                    "Wildcard maintenance window targets",
-                                ));
-                            }
-                            if seen.insert(id.to_owned()) {
-                                targets.push((id, Some(registered)));
-                            }
-                        }
+                        explicit.extend(nodes.keys().map(String::as_str));
+                    } else {
+                        explicit.push(id);
                     }
                 }
+            } else if let Some(tag) = key.strip_prefix("tag:") {
+                tags.push((tag, values));
+            } else {
+                return Err(Error::unsupported("Maintenance window target selector"));
             }
-            _ => {
-                return Err(Error::unsupported(
-                    "Maintenance window target selectors other than InstanceIds and WindowTargetIds",
-                ));
+        }
+        if explicit.is_empty() && !tags.is_empty() {
+            explicit.extend(nodes.keys().map(String::as_str));
+        }
+        for id in explicit {
+            if tags.iter().all(|(key, values)| {
+                nodes
+                    .get(id)
+                    .is_some_and(|node| values.contains(&node["_Tags"][*key]))
+            }) && seen.insert(id)
+            {
+                targets.push((id, registered));
             }
         }
     }
     if task["Targets"].as_array().is_none_or(Vec::is_empty) {
         targets.push(("", None));
+    } else if targets.is_empty() {
+        return Err(invalid("No matching maintenance window targets"));
     }
-    let pattern = regex::Regex::new(r"\{\{\s*([A-Z_]+)\s*\}\}").expect("pseudo parameter pattern");
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\{\{\s*([A-Z_]+)\s*\}\}").expect("pseudo parameter pattern")
+    });
     let mut invocations = Vec::new();
     for (id, registered) in targets {
         let invocation_id = uuid::Uuid::new_v4().to_string();
@@ -94,7 +126,7 @@ pub(super) fn expand(window: &Value, task: &Value) -> Result<Vec<Value>, Error> 
             ("RESOURCE_ID", id),
         ];
         let substitute = |text: &str| {
-            pattern
+            PATTERN
                 .replace_all(text, |captures: &regex::Captures<'_>| {
                     substitutions
                         .iter()

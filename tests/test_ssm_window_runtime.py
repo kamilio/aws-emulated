@@ -3,6 +3,8 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from test_ssm import client
 from test_stepfunctions import finished, machine, wait_for_history
 
@@ -128,8 +130,9 @@ def test_cancel_window_stops_running_stepfunctions_execution(emulator):
     finished(sfn, workflow_arn, status="ABORTED")
 
 
-def test_running_stepfunctions_resumes_before_lower_priority_task(emulator):
-    process, endpoint, _ = emulator()
+@pytest.mark.parametrize("legacy", [False, True])
+def test_running_stepfunctions_resumes_before_lower_priority_task(emulator, legacy):
+    process, endpoint, state = emulator()
     ssm, sfn = client(endpoint), client(endpoint, service="stepfunctions")
     slow = machine(sfn, {"Wait": {"Type": "Wait", "Seconds": 5, "End": True}}, name="first")["stateMachineArn"]
     fast = machine(sfn, name="second")["stateMachineArn"]
@@ -144,6 +147,11 @@ def test_running_stepfunctions_resumes_before_lower_priority_task(emulator):
     assert sfn.list_executions(stateMachineArn=fast)["executions"] == []
     process.kill()
     process.wait(timeout=10)
+    if legacy:
+        # Prior releases only populated invocation records when the task started.
+        with sqlite3.connect(state) as db:
+            db.execute("UPDATE ssm_window_executions SET document=json_set(document,'$._Tasks[1]._Invocations',json('[]')) WHERE execution_id=?",
+                       (run["WindowExecutionId"],))
     emulator()
     restored = execution(ssm, window, "SUCCESS")
     assert restored["WindowExecutionId"] == run["WindowExecutionId"]
@@ -188,3 +196,77 @@ def test_missing_workflow_is_a_failed_invocation(emulator):
     calls = ssm.describe_maintenance_window_execution_task_invocations(**args)
     call, = calls["WindowExecutionTaskInvocationIdentities"]
     assert call["Status"] == "FAILED" and "ExecutionId" not in call
+
+
+def test_instance_fanout_bounds_and_resolved_parameters(emulator):
+    _, endpoint, _ = emulator()
+    ssm, sfn = client(endpoint), client(endpoint, service="stepfunctions")
+    arn = machine(sfn, {"Wait": {"Type": "Wait", "Seconds": 2, "End": True}})["stateMachineArn"]
+    payload = {"resource": "{{RESOURCE_ID}}", "target": "{{TARGET_ID}}", "type": "{{TARGET_TYPE}}",
+               "window": "{{WINDOW_ID}}", "task": "{{WINDOW_TASK_ID}}", "run": "{{WINDOW_EXECUTION_ID}}",
+               "execution": "{{TASK_EXECUTION_ID}}", "call": "{{INVOCATION_ID}}"}
+    window, task = schedule(ssm, arn, payload)
+    ids = [f"i-{n:017d}" for n in range(1, 5)]
+    ssm.update_maintenance_window_task(
+        WindowId=window, WindowTaskId=task, Targets=[{"Key": "InstanceIds", "Values": ids + ids[:1]}],
+        MaxConcurrency="50%", MaxErrors="0", TaskInvocationParameters={
+            "StepFunctions": {"Input": json.dumps(payload), "Name": "job-{{RESOURCE_ID}}"}})
+    run = execution(ssm, window, "SUCCESS")
+    args = dict(WindowExecutionId=run["WindowExecutionId"], TaskId=run["TaskIds"][0])
+    calls = ssm.describe_maintenance_window_execution_task_invocations(**args)["WindowExecutionTaskInvocationIdentities"]
+    assert len(calls) == len(ids)
+    assert len(sfn.list_executions(stateMachineArn=arn)["executions"]) == len(ids)
+    assert calls[0]["StartTime"] == calls[1]["StartTime"]
+    assert min(row["EndTime"] for row in calls[:2]) <= min(row["StartTime"] for row in calls[2:])
+    for call, resource in zip(calls, ids):
+        result = finished(sfn, call["ExecutionId"])
+        assert result["name"] == "job-" + resource
+        assert json.loads(result["input"]) == dict(resource=resource, target=resource, type="INSTANCE",
+            window=window, task=task, run=args["WindowExecutionId"], execution=args["TaskId"], call=call["InvocationId"])
+
+
+def test_error_limit_stops_new_targets_after_failure(emulator):
+    _, endpoint, _ = emulator()
+    ssm, sfn = client(endpoint), client(endpoint, service="stepfunctions")
+    arn = machine(sfn, {"Fail": {"Type": "Fail", "Error": "StopBatch"}})["stateMachineArn"]
+    window, task = schedule(ssm, arn, {})
+    ssm.update_maintenance_window_task(
+        WindowId=window, WindowTaskId=task, MaxConcurrency="1", MaxErrors="0",
+        Targets=[{"Key": "InstanceIds", "Values": [f"i-{i:017d}" for i in range(1, 4)]}])
+    run = execution(ssm, window, "FAILED")
+    args = dict(WindowExecutionId=run["WindowExecutionId"], TaskId=run["TaskIds"][0])
+    calls = ssm.describe_maintenance_window_execution_task_invocations(**args)["WindowExecutionTaskInvocationIdentities"]
+    assert [row["Status"] for row in calls] == ["FAILED", "CANCELLED", "CANCELLED"]
+    assert len(sfn.list_executions(stateMachineArn=arn)["executions"]) == 1
+    assert all("ExecutionId" not in row for row in calls[1:])
+
+
+def test_inventory_selectors_resolve_at_execution_with_account_isolation(emulator):
+    from test_ssm_inventory import STAMP, item
+
+    _, endpoint, _ = emulator()
+    ssm, sfn = client(endpoint), client(endpoint, service="stepfunctions")
+    arn = machine(sfn)["stateMachineArn"]
+    window, task = schedule(ssm, arn, {"id": "{{RESOURCE_ID}}", "group": "{{WINDOW_TARGET_ID}}"})
+    tag_id = ssm.register_target_with_maintenance_window(
+        WindowId=window, ResourceType="INSTANCE",
+        Targets=[{"Key": "tag:team", "Values": ["jobs"]}, {"Key": "tag:stage", "Values": ["dev"]}],
+    )["WindowTargetId"]
+    ssm.update_maintenance_window_task(WindowId=window, WindowTaskId=task, MaxConcurrency="2", MaxErrors="0",
+        Targets=[{"Key": "WindowTargetIds", "Values": [tag_id]}])
+    ssm.register_task_with_maintenance_window(WindowId=window, TaskType="STEP_FUNCTIONS", TaskArn=arn,
+        Targets=[{"Key": "InstanceIds", "Values": ["*"]}], MaxConcurrency="2", MaxErrors="0",
+        TaskInvocationParameters={"StepFunctions": {"Input": '{"id":"{{TARGET_ID}}","group":"all"}'}})
+    for n, stage in enumerate(["dev", "prod", "dev"], start=1):
+        api = ssm if n < 3 else client(endpoint, account="111122223333")
+        api.put_inventory(InstanceId=f"i-{n:017d}", Items=[
+            item("worker", kind="AWS:InstanceInformation"),
+            dict(TypeName="AWS:Tag", SchemaVersion="1.0", CaptureTime=STAMP,
+                 Content=[dict(Key="team", Value="jobs"), dict(Key="stage", Value=stage)])])
+    run = execution(ssm, window, "SUCCESS")
+    assert len(run["TaskIds"]) == 2
+    workflows = sfn.list_executions(stateMachineArn=arn)["executions"]
+    values = [json.loads(finished(sfn, row["executionArn"])["input"]) for row in workflows]
+    assert len(values) == 3
+    assert {(v["id"], v["group"]) for v in values} == {
+        ("i-00000000000000001", tag_id), ("i-00000000000000001", "all"), ("i-00000000000000002", "all")}

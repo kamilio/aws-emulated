@@ -123,7 +123,7 @@ impl Invocation {
             json!({"StatusCode":202,"SdkHttpMetadata":{"HttpStatusCode":202},"SdkResponseMetadata":{"RequestId":request_id}}),
         )
     }
-    #[cfg(feature = "stepfunctions")]
+    #[cfg(any(feature = "stepfunctions", feature = "ssm"))]
     pub async fn invoke(self, runtimes: &Runtimes, request_id: &str) -> Result<Value, Error> {
         let result = self.invoke_response(runtimes, request_id).await?;
         if result.get("FunctionError").is_some() {

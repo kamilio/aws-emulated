@@ -6,6 +6,7 @@ mod destinations;
 mod events;
 mod image;
 #[cfg(any(
+    feature = "ssm",
     feature = "appconfig",
     feature = "stepfunctions",
     feature = "apigatewayv2",
@@ -16,6 +17,7 @@ mod layers;
 mod recursion;
 mod runtime_management;
 #[cfg(any(
+    feature = "ssm",
     feature = "appconfig",
     feature = "stepfunctions",
     feature = "apigatewayv2",

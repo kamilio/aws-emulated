@@ -1052,10 +1052,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            let mut windows = ssm::maintenance_windows::Worker::default();
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
-                if let Err(error) = ssm::maintenance_windows::tick(&app.store, &app.endpoint) {
+                if let Err(error) = windows.tick(&app.store, &app.endpoint, #[cfg(feature="lambda")] &app.functions) {
                     tracing::error!(%error, "Maintenance window execution failed");
                 }
                 if let Err(error) = ssm::events::deliver_discovered(&app.store, app.services.as_ref()).await {

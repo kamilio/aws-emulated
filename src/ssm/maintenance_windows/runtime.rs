@@ -1,80 +1,109 @@
 use super::*;
 
-pub fn tick(store: &Store, endpoint: &str) -> Result<(), Error> {
-    let mut db = store.lock()?;
-    let mut tx = db.transaction()?;
-    let now = timestamp();
-    let rows = tx.prepare_cached(
+#[derive(Default)]
+pub struct Worker {
+    #[cfg(feature = "lambda")]
+    jobs: lambda::Jobs,
+}
+impl Worker {
+    pub fn tick(
+        &mut self,
+        store: &Store,
+        endpoint: &str,
+        #[cfg(feature = "lambda")] runtimes: &std::sync::Arc<crate::lambda::Runtimes>,
+    ) -> Result<(), Error> {
+        #[cfg(feature = "lambda")]
+        self.jobs.poll();
+        let mut db = store.lock()?;
+        let mut tx = db.transaction()?;
+        let now = timestamp();
+        let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Context, String)> {
+            Ok((
+                Context {
+                    account: row.get(0)?,
+                    region: row.get(1)?,
+                    endpoint: endpoint.to_owned(),
+                    identity: None,
+                    access_key: String::new(),
+                },
+                row.get(2)?,
+            ))
+        };
+        let rows = tx.prepare_cached(
         "SELECT account,region,document FROM ssm_maintenance_windows
          WHERE json_extract(document,'$.Enabled')=1 AND CASE WHEN json_type(document,'$._Due') IS NULL THEN 0 ELSE json_extract(document,'$._Due') END<=?1
          LIMIT 32"
     )?.query_map([now], read)?.collect::<Result<Vec<_>,_>>()?;
-    for (account, region, raw) in rows {
-        let mut window: Value = serde_json::from_str(&raw)?;
-        let id = required(&window, "WindowId")?.to_owned();
-        let due = match window["_Due"].as_f64() {
-            Some(time) => Some(time),
-            None => match next(&window, window["ModifiedDate"].as_f64().unwrap_or(now)) {
-                Ok(time) => time,
-                Err(error) => {
-                    tracing::warn!(%id, %error, "Skipping invalid stored maintenance schedule");
-                    None
-                }
-            },
-        };
-        if let Some(time) = due.filter(|t| *t <= now) {
-            window["_Due"] = json!(next(&window, now)?);
-            let overlap: bool = tx.query_row(
+        for (ctx, raw) in rows {
+            let mut window: Value = serde_json::from_str(&raw)?;
+            let id = required(&window, "WindowId")?.to_owned();
+            let due = match window["_Due"].as_f64() {
+                Some(time) => Some(time),
+                None => match next(&window, window["ModifiedDate"].as_f64().unwrap_or(now)) {
+                    Ok(time) => time,
+                    Err(error) => {
+                        tracing::warn!(%id, %error, "Skipping invalid stored maintenance schedule");
+                        None
+                    }
+                },
+            };
+            if let Some(time) = due.filter(|t| *t <= now) {
+                window["_Due"] = json!(next(&window, now)?);
+                let overlap: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM ssm_window_executions WHERE account=?1 AND region=?2
                  AND window_id=?3 AND json_extract(document,'$.Status') IN ('IN_PROGRESS','CANCELLING'))",
-                params![account,region,id], |r| r.get(0))?;
-            let run = execution(&window, time, now, overlap);
-            tx.execute(
-                "INSERT INTO ssm_window_executions VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    account,
-                    region,
-                    id,
-                    required(&run, "WindowExecutionId")?,
-                    run.to_string()
-                ],
-            )?;
-        } else {
-            window["_Due"] = json!(due);
+                params![ctx.account,ctx.region,id], |r| r.get(0))?;
+                let nodes = if !overlap && targets::uses_inventory(&window) {
+                    super::super::instances::nodes(&tx, &ctx)?
+                } else {
+                    BTreeMap::new()
+                };
+                let run = execution(&window, &nodes, time, now, overlap);
+                tx.execute(
+                    "INSERT INTO ssm_window_executions VALUES(?1,?2,?3,?4,?5)",
+                    params![
+                        ctx.account,
+                        ctx.region,
+                        id,
+                        required(&run, "WindowExecutionId")?,
+                        run.to_string()
+                    ],
+                )?;
+            } else {
+                window["_Due"] = json!(due);
+            }
+            tx.execute("UPDATE ssm_maintenance_windows SET document=?4 WHERE account=?1 AND region=?2 AND window_id=?3",
+            params![ctx.account,ctx.region,id,window.to_string()])?;
         }
-        tx.execute("UPDATE ssm_maintenance_windows SET document=?4 WHERE account=?1 AND region=?2 AND window_id=?3",
-            params![account,region,id,window.to_string()])?;
-    }
-    let active = tx
-        .prepare_cached(
-            "SELECT account,region,document FROM ssm_window_executions
+        let active = tx
+            .prepare_cached(
+                "SELECT account,region,document FROM ssm_window_executions
          WHERE json_extract(document,'$.Status') IN ('IN_PROGRESS','CANCELLING')",
-        )?
-        .query_map([], read)?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (account, region, raw) in active {
-        let ctx = Context {
-            account,
-            region,
-            endpoint: endpoint.to_owned(),
-            identity: None,
-            access_key: String::new(),
-        };
-        let mut run: Value = serde_json::from_str(&raw)?;
-        if advance(&mut tx, &ctx, &mut run, now)? {
-            tx.execute("UPDATE ssm_window_executions SET document=?4 WHERE account=?1 AND region=?2 AND execution_id=?3",
+            )?
+            .query_map([], read)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (ctx, raw) in active {
+            let mut run: Value = serde_json::from_str(&raw)?;
+            if self.advance(&mut tx, &ctx, &mut run, now)? {
+                tx.execute("UPDATE ssm_window_executions SET document=?4 WHERE account=?1 AND region=?2 AND execution_id=?3",
                 params![ctx.account,ctx.region,required(&run,"WindowExecutionId")?,run.to_string()])?;
+            }
         }
+        tx.commit()?;
+        drop(db);
+        #[cfg(feature = "lambda")]
+        self.jobs.submit(runtimes);
+        Ok(())
     }
-    tx.commit()?;
-    Ok(())
 }
 
-fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String, String)> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-}
-
-fn execution(window: &Value, due: f64, now: f64, overlap: bool) -> Value {
+fn execution(
+    window: &Value,
+    nodes: &BTreeMap<String, Value>,
+    due: f64,
+    now: f64,
+    overlap: bool,
+) -> Value {
     let id = uuid::Uuid::new_v4().to_string();
     let end = due + window["Duration"].as_f64().unwrap_or_default() * 3600.0;
     let mut run = json!({"WindowExecutionId":id,"WindowId":window["WindowId"],"Status":"IN_PROGRESS",
@@ -98,99 +127,203 @@ fn execution(window: &Value, due: f64, now: f64, overlap: bool) -> Value {
             task["TaskParameters"] = json!([params]);
         }
         task["Status"] = json!("PENDING");
-        task["_Invocations"] = json!([]);
+        match targets::expand(window, task, nodes) {
+            Ok(calls) => task["_Invocations"] = Value::Array(calls),
+            Err(error) => {
+                task["Status"] = json!("FAILED");
+                task["StatusDetails"] = json!(error.to_string());
+                task["EndTime"] = json!(now);
+            }
+        }
     }
     run["TaskIds"] = Value::Array(tasks.iter().map(|t| t["TaskExecutionId"].clone()).collect());
     run["_Tasks"] = Value::Array(tasks);
     run
 }
 
-fn advance(
-    tx: &mut rusqlite::Transaction<'_>,
-    ctx: &Context,
-    run: &mut Value,
-    now: f64,
-) -> Result<bool, Error> {
-    let cancel = run["Status"] == "CANCELLING";
-    let cutoff = now >= run["_Cutoff"].as_f64().expect("cutoff");
-    let tasks = run["_Tasks"].as_array_mut().expect("tasks");
-    let mut changed = false;
-    let mut priority = None;
-    for task in tasks.iter_mut() {
-        let pending = task["Status"] == "PENDING";
-        if !pending && task["Status"] != "IN_PROGRESS" {
-            continue;
+fn limit(value: &Value, total: usize) -> usize {
+    let text = value.as_str().unwrap_or("1");
+    match text.strip_suffix('%') {
+        Some(percent) => {
+            (total * percent.parse::<usize>().expect("validated percentage")).div_ceil(100)
         }
-        let level = task["Priority"].as_u64().unwrap_or_default();
-        if !cancel && !cutoff && level != *priority.get_or_insert(level) {
-            break;
-        }
-        // Step Functions executions already running at cutoff continue even for CANCEL_TASK.
-        if pending && (cancel || cutoff) {
-            task["Status"] = json!(if cancel { "CANCELLED" } else { "TIMED_OUT" });
-            task["EndTime"] = json!(now);
-            changed = true;
-            continue;
-        }
-        if pending {
-            task["StartTime"] = json!(now);
-            task["_Invocations"] = json!([{"WindowExecutionId": task["WindowExecutionId"],
-                "TaskExecutionId":task["TaskExecutionId"],"InvocationId":uuid::Uuid::new_v4().to_string(),
-                "TaskType":task["Type"],"StartTime":now,"Parameters":task["TaskInvocationParameters"].to_string()}]);
-        }
-        let mut savepoint = tx.savepoint()?;
-        let status = match workflow(&savepoint, ctx, task, cancel) {
-            Ok(status) => {
-                savepoint.commit()?;
-                status
+        None => text.parse().expect("validated limit"),
+    }
+}
+
+impl Worker {
+    fn advance(
+        &mut self,
+        tx: &mut rusqlite::Transaction<'_>,
+        ctx: &Context,
+        run: &mut Value,
+        now: f64,
+    ) -> Result<bool, Error> {
+        let cancel = run["Status"] == "CANCELLING";
+        let cutoff = now >= run["_Cutoff"].as_f64().expect("cutoff");
+        let window_id = run["WindowId"].clone();
+        let tasks = run["_Tasks"].as_array_mut().expect("tasks");
+        let mut changed = false;
+        let mut priority = None;
+        for task in tasks.iter_mut() {
+            let pending = task["Status"] == "PENDING";
+            if !pending && task["Status"] != "IN_PROGRESS" {
+                continue;
             }
-            Err(error) => {
-                savepoint.rollback()?;
-                let details = json!(error.to_string());
-                task["StatusDetails"] = details.clone();
-                task["_Invocations"][0]["StatusDetails"] = details;
+            let level = task["Priority"].as_u64().unwrap_or_default();
+            if !cancel && !cutoff && level != *priority.get_or_insert(level) {
+                break;
+            }
+            if pending {
+                task["StartTime"] = json!(now);
+                changed = true;
+            }
+            // Older snapshots deferred targetless invocation creation until the task started.
+            if pending && task["_Invocations"].as_array().is_some_and(Vec::is_empty) {
+                match targets::expand(&json!({"WindowId":window_id}), task, &BTreeMap::new()) {
+                    Ok(rows) => task["_Invocations"] = Value::Array(rows),
+                    Err(error) => {
+                        task["Status"] = json!("FAILED");
+                        task["StatusDetails"] = json!(error.to_string());
+                        task["EndTime"] = json!(now);
+                        continue;
+                    }
+                }
+            }
+            let mut calls = task["_Invocations"].take();
+            let rows = calls.as_array_mut().expect("invocations");
+            let max = limit(&task["MaxConcurrency"], rows.len());
+            let errors = limit(&task["MaxErrors"], rows.len());
+            let mut failures = rows
+                .iter()
+                .filter(|c| matches!(c["Status"].as_str(), Some("FAILED" | "TIMED_OUT")))
+                .count();
+            let mut running = 0;
+            // Poll all previous launches before admitting more work against the error budget.
+            for phase in ["IN_PROGRESS", "PENDING"] {
+                for call in rows.iter_mut().filter(|c| c["Status"] == phase) {
+                    let new = phase == "PENDING";
+                    let status = if new && (cancel || cutoff || failures > errors) {
+                        if cutoff && !cancel {
+                            "TIMED_OUT"
+                        } else {
+                            "CANCELLED"
+                        }
+                    } else {
+                        if new && running >= max {
+                            break;
+                        }
+                        let mut savepoint = tx.savepoint()?;
+                        match self.dispatch(&savepoint, ctx, task, call, cancel) {
+                            Ok(status) => {
+                                savepoint.commit()?;
+                                status
+                            }
+                            Err(e) => {
+                                savepoint.rollback()?;
+                                let details = json!(e.to_string());
+                                task["StatusDetails"] = details.clone();
+                                call["StatusDetails"] = details;
+                                "FAILED"
+                            }
+                        }
+                    };
+                    if status == "IN_PROGRESS" {
+                        running += 1;
+                    }
+                    if matches!(status, "FAILED" | "TIMED_OUT") {
+                        failures += 1;
+                    }
+                    if status == phase {
+                        continue;
+                    }
+                    if new && matches!(status, "IN_PROGRESS" | "FAILED") {
+                        call["StartTime"] = json!(now);
+                    }
+                    call["Status"] = json!(status);
+                    if status != "IN_PROGRESS" {
+                        call["EndTime"] = json!(now);
+                    }
+                    changed = true;
+                }
+            }
+            let status = if rows
+                .iter()
+                .any(|c| matches!(c["Status"].as_str(), Some("PENDING" | "IN_PROGRESS")))
+            {
+                "IN_PROGRESS"
+            } else if cancel {
+                "CANCELLED"
+            } else if rows.iter().any(|c| c["Status"] == "FAILED") {
                 "FAILED"
+            } else if rows.iter().any(|c| c["Status"] == "TIMED_OUT") {
+                "TIMED_OUT"
+            } else {
+                "SUCCESS"
+            };
+            task["_Invocations"] = calls;
+            task["Status"] = json!(status);
+            if status != "IN_PROGRESS" {
+                task["EndTime"] = json!(now);
+                changed = true;
             }
-        };
-        if task["Status"] == status {
-            continue;
         }
-        changed = true;
-        task["Status"] = json!(status);
-        task["_Invocations"][0]["Status"] = json!(status);
-        if status != "IN_PROGRESS" {
-            task["EndTime"] = json!(now);
-            task["_Invocations"][0]["EndTime"] = json!(now);
+        if tasks
+            .iter()
+            .any(|t| t["Status"] == "PENDING" || t["Status"] == "IN_PROGRESS")
+        {
+            return Ok(changed);
+        }
+        run["Status"] = json!(if cancel {
+            "CANCELLED"
+        } else if tasks.iter().any(|t| t["Status"] == "FAILED") {
+            "FAILED"
+        } else if tasks.iter().any(|t| t["Status"] != "SUCCESS") {
+            "TIMED_OUT"
+        } else {
+            "SUCCESS"
+        });
+        run["EndTime"] = json!(now);
+        Ok(true)
+    }
+
+    fn dispatch(
+        &mut self,
+        db: &Connection,
+        ctx: &Context,
+        task: &Value,
+        call: &mut Value,
+        cancel: bool,
+    ) -> Result<&'static str, Error> {
+        #[cfg(not(feature = "stepfunctions"))]
+        let _ = cancel;
+        #[cfg(not(any(feature = "stepfunctions", feature = "lambda")))]
+        let _ = (db, ctx, &call);
+        if task.get("AlarmConfiguration").is_some() {
+            return Err(Error::unsupported("Maintenance window alarm gating"));
+        }
+        match required(task, "Type")? {
+            #[cfg(feature = "lambda")]
+            "LAMBDA" => self.jobs.advance(db, ctx, required(task, "TaskArn")?, call),
+            #[cfg(feature = "stepfunctions")]
+            "STEP_FUNCTIONS" => workflow(db, ctx, task, call, cancel),
+            other => Err(Error::unsupported(&format!(
+                "Maintenance window task {other}"
+            ))),
         }
     }
-    if tasks
-        .iter()
-        .any(|t| t["Status"] == "PENDING" || t["Status"] == "IN_PROGRESS")
-    {
-        return Ok(changed);
-    }
-    run["Status"] = json!(if cancel {
-        "CANCELLED"
-    } else if tasks.iter().any(|t| t["Status"] == "FAILED") {
-        "FAILED"
-    } else if tasks.iter().any(|t| t["Status"] != "SUCCESS") {
-        "TIMED_OUT"
-    } else {
-        "SUCCESS"
-    });
-    run["EndTime"] = json!(now);
-    Ok(true)
 }
 
 #[cfg(feature = "stepfunctions")]
 fn workflow(
     db: &Connection,
     ctx: &Context,
-    task: &mut Value,
+    task: &Value,
+    call: &mut Value,
     stop: bool,
 ) -> Result<&'static str, Error> {
     use crate::stepfunctions::request;
-    if let Some(arn) = task["_Invocations"][0]["ExecutionId"].as_str() {
+    if let Some(arn) = call["ExecutionId"].as_str() {
         let input = json!({"executionArn":arn});
         if stop {
             request(db, ctx, "StopExecution", &input)?;
@@ -204,15 +337,8 @@ fn workflow(
             _ => "FAILED",
         });
     }
-    if task["Type"] != "STEP_FUNCTIONS"
-        || task["Targets"].as_array().is_some_and(|t| !t.is_empty())
-        || task.get("AlarmConfiguration").is_some()
-    {
-        return Err(Error::unsupported(
-            "Maintenance windows support targetless Step Functions tasks without alarm gating",
-        ));
-    }
-    let parameters = &task["TaskInvocationParameters"]["StepFunctions"];
+    let resolved: Value = serde_json::from_str(required(call, "Parameters")?)?;
+    let parameters = &resolved["StepFunctions"];
     let mut input = json!({"stateMachineArn":task["TaskArn"]});
     if let Some(name) = parameters.get("Name") {
         input["name"] = name.clone();
@@ -225,13 +351,6 @@ fn workflow(
     if arn.contains(":express:") {
         return Err(Error::unsupported("Maintenance window Express workflows"));
     }
-    task["_Invocations"][0]["ExecutionId"] = json!(arn);
+    call["ExecutionId"] = json!(arn);
     Ok("IN_PROGRESS")
-}
-
-#[cfg(not(feature = "stepfunctions"))]
-fn workflow(_: &Connection, _: &Context, _: &mut Value, _: bool) -> Result<&'static str, Error> {
-    Err(Error::unsupported(
-        "Maintenance window execution requires Step Functions",
-    ))
 }

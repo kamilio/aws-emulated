@@ -143,3 +143,32 @@ def test_scheduled_lambda_errors_fail_invocation(native, name, tmp_path, failure
         assert not output.exists()
         assert "ResourceNotFoundException" in result["StatusDetails"]
         assert "ExecutionId" not in result
+
+
+def test_interrupted_lambda_records_uncertainty_without_replay(native, emulator, name, tmp_path):
+    import time
+
+    process, api, _ = native
+    ssm = client(api.meta.endpoint_url)
+    output = tmp_path / "started"
+    source = '''import os, time
+def handler(event, context):
+ with open(os.environ["RESULT_FILE"], "a") as log:
+  log.write(context.aws_request_id + "\\n")
+ time.sleep(2)
+'''
+    arn = native_create(api, name, source, Environment={"Variables": {"RESULT_FILE": str(output)}})["FunctionArn"]
+    window_id = window(ssm)
+    ssm.register_task_with_maintenance_window(WindowId=window_id, TaskArn=arn, TaskType="LAMBDA")
+    deadline = time.monotonic() + 15
+    while (not output.exists() or not output.stat().st_size) and time.monotonic() < deadline:
+        time.sleep(.05)
+    request, = output.read_text().splitlines()
+    process.kill()
+    process.wait(timeout=10)
+    emulator("--docker", "/nonexistent/docker")
+    run = execution(ssm, window_id, "FAILED")
+    call, = history(ssm, run, arn, "FAILED")
+    assert "InvocationInterrupted" in call["StatusDetails"]
+    assert call["ExecutionId"] == request
+    assert output.read_text().splitlines() == [request]

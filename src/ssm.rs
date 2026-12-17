@@ -9,6 +9,7 @@ mod public;
 mod settings;
 mod documents;
 mod inventory;
+mod instances;
 pub mod maintenance_windows;
 mod ops_metadata;
 mod ops_items;
@@ -89,6 +90,7 @@ fn handle_inner(
         | "CancelMaintenanceWindowExecution" => maintenance_windows::history::handle(&tx, ctx, action, input)?,
         "DescribeMaintenanceWindowSchedule" | "CreateMaintenanceWindow" | "GetMaintenanceWindow" | "UpdateMaintenanceWindow" | "DeleteMaintenanceWindow" | "DescribeMaintenanceWindows" | "DescribeMaintenanceWindowsForTarget" | "RegisterTargetWithMaintenanceWindow" | "DeregisterTargetFromMaintenanceWindow" | "UpdateMaintenanceWindowTarget" | "DescribeMaintenanceWindowTargets" | "RegisterTaskWithMaintenanceWindow" | "GetMaintenanceWindowTask" | "DescribeMaintenanceWindowTasks" | "UpdateMaintenanceWindowTask" | "DeregisterTaskFromMaintenanceWindow" => maintenance_windows::handle(&tx, ctx, action, input)?,
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" if input["ResourceType"] == "MaintenanceWindow" => maintenance_windows::handle(&tx, ctx, action, input)?,
+        "DescribeInstanceInformation" => instances::describe(&tx, ctx, input)?,
         "PutInventory" | "GetInventory" | "GetInventorySchema" | "ListInventoryEntries" | "DeleteInventory" | "DescribeInventoryDeletions" => inventory::handle(&tx, ctx, action, input)?,
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" if input["ResourceType"] == "Document" => documents::tags(&tx,ctx,action,input)?,
         "ListDocumentMetadataHistory" | "UpdateDocumentMetadata" | "CreateDocument" | "UpdateDocument" | "DeleteDocument" | "DescribeDocument" | "GetDocument" | "ListDocuments" | "ListDocumentVersions" | "UpdateDocumentDefaultVersion" => documents::handle(&tx, ctx, action, input)?,

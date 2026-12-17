@@ -1,9 +1,12 @@
 use super::*;
 pub(crate) mod history;
+#[cfg(feature = "lambda")]
+mod lambda;
 mod runtime;
+mod targets;
 mod tasks;
 mod timing;
-pub use runtime::tick;
+pub use runtime::Worker;
 pub(crate) use timing::next;
 
 const WINDOW_FIELDS: &[&str] = &[
