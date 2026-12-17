@@ -138,3 +138,39 @@ def test_group_event_failure_rolls_back_mutation(emulator):
         with sqlite3.connect(database) as db:
             db.execute('DROP TRIGGER reject_group_checkpoint')
     assert api.list_groups()['Groups'] == []
+
+
+def test_membership_route_failure_does_not_block_other_groups_and_retries(emulator):
+    _, endpoint, database = emulator()
+    api, events, sqs = [client(service, endpoint) for service in ['resource-groups', 'events', 'sqs']]
+    url = sqs.create_queue(QueueName='route-failure-events')['QueueUrl']
+    queue_arn = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=['QueueArn'])['Attributes']['QueueArn']
+    events.put_rule(Name='membership', EventPattern=json.dumps({
+        'source': ['aws.resource-groups'], 'detail-type': ['ResourceGroups Group Membership Change']}))
+    events.put_targets(Rule='membership', Targets=[{'Id': 'queue', 'Arn': queue_arn}])
+    api.update_account_settings(GroupLifecycleEventsDesiredStatus='ACTIVE')
+    for name in ['a-failing', 'z-healthy']:
+        api.create_group(Name=name, ResourceQuery=query())
+    with sqlite3.connect(database) as db:
+        db.execute("""CREATE TRIGGER reject_membership_route BEFORE INSERT ON eventbridge_deliveries
+            WHEN json_extract(NEW.event,'$.detail.group.name')='a-failing'
+            BEGIN SELECT RAISE(ABORT,'injected route failure'); END""")
+    try:
+        sqs.create_queue(QueueName='matched', tags={'env': 'dev'})
+        delivered = collect(sqs, url, lambda rows: any(r['detail']['group']['name'] == 'z-healthy' for r in rows))
+        assert all(r['detail']['group']['name'] != 'a-failing' for r in delivered)
+        with sqlite3.connect(database) as db:
+            docs = {name: json.loads(document) for name, document in db.execute('SELECT name,document FROM resource_groups')}
+        assert not docs['a-failing'].get('observedMembers')
+        assert len(docs['z-healthy']['observedMembers']) == 1
+    finally:
+        with sqlite3.connect(database) as db:
+            db.execute('DROP TRIGGER reject_membership_route')
+    retried = collect(sqs, url, lambda rows: any(r['detail']['group']['name'] == 'a-failing' for r in rows))
+    assert next(r for r in retried if r['detail']['group']['name'] == 'a-failing')['detail']['event-sequence'] == 2
+    with sqlite3.connect(database) as db:
+        db.execute('CREATE TABLE group_write_audit(name TEXT)')
+        db.execute('CREATE TRIGGER audit_group_writes AFTER UPDATE ON resource_groups BEGIN INSERT INTO group_write_audit VALUES(NEW.name); END')
+    time.sleep(2.2)
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM group_write_audit').fetchone()[0] == 0
