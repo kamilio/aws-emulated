@@ -37,7 +37,7 @@ fn terminal(doc: &mut Value, status: &str, reason: &str) {
     doc["StatusReason"] = json!(reason);
     doc["EndTime"] = json!(chrono::Utc::now().to_rfc3339());
 }
-fn preferences(input: &Value, group: &Value) -> Result<Value, Error> {
+fn preferences(input: &Value, group: &Value, launch_first: bool) -> Result<Value, Error> {
     let mut p = json!({});
     for (key, value) in input.as_object().expect("request") {
         if let Some(key) = key.strip_prefix("Preferences.") {
@@ -66,8 +66,21 @@ fn preferences(input: &Value, group: &Value) -> Result<Value, Error> {
     if boolean(&p, "AutoRollback", false)? {
         return Err(Error::unsupported("AutoRollback"));
     }
-    let minimum = integer(&p, "MinHealthyPercentage", 90, 0)?;
-    let maximum = integer(&p, "MaxHealthyPercentage", 100, 100)?;
+    let account_defaults = launch_first
+        && p.get("MinHealthyPercentage").is_none()
+        && p.get("MaxHealthyPercentage").is_none();
+    let minimum = integer(
+        &p,
+        "MinHealthyPercentage",
+        if account_defaults { 100 } else { 90 },
+        0,
+    )?;
+    let maximum = integer(
+        &p,
+        "MaxHealthyPercentage",
+        if account_defaults { 110 } else { 100 },
+        100,
+    )?;
     if minimum > 100
         || maximum > 200
         || maximum - minimum > 100
@@ -160,7 +173,7 @@ pub(super) fn handle(
     if input["Strategy"].as_str().unwrap_or("Rolling") != "Rolling" {
         return Err(Error::unsupported("Instance refresh strategy"));
     }
-    let prefs = preferences(input, &group)?;
+    let prefs = preferences(input, &group, launch_before_terminate(db, ctx)?)?;
     let mut selected = group.clone();
     let mut desired = json!({});
     for (key, value) in input.as_object().expect("request") {
@@ -238,7 +251,7 @@ fn members_to_replace(
     }
     Ok(queue)
 }
-fn ready(
+pub(super) fn ready(
     db: &Connection,
     ctx: &Context,
     group: &Value,

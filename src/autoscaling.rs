@@ -1,11 +1,11 @@
 mod alarms;
 mod catalog;
+mod metrics;
 mod policies;
 mod refreshes;
 pub(crate) mod role;
 mod runtime;
 mod schedules;
-mod metrics;
 mod target_catalog;
 mod targets;
 pub(crate) use alarms::monitor as monitor_alarm_cleanup;
@@ -521,6 +521,14 @@ fn new_group(
     Ok(group)
 }
 
+fn launch_before_terminate(db: &Connection, ctx: &Context) -> Result<bool, Error> {
+    let value: Option<String> = db.query_row(
+        "SELECT value FROM autoscaling_account_settings WHERE account=?1 AND region=?2 AND name='launchBeforeTerminate'",
+        params![ctx.account, ctx.region], |r| r.get(0),
+    ).optional()?;
+    Ok(value.as_deref() == Some("enabled"))
+}
+
 fn handle_checked(
     app: &App,
     ctx: &Context,
@@ -544,6 +552,38 @@ fn handle_checked(
     }
     protect_managed(&tx, ctx, action, input)?;
     let result = match action {
+        "DescribeAccountLimits" => {
+            let count: i64 = tx.query_row(
+                "SELECT count(*) FROM autoscaling_groups WHERE account=?1 AND region=?2",
+                params![ctx.account, ctx.region],
+                |r| r.get(0),
+            )?;
+            json!({"MaxNumberOfAutoScalingGroups":500,"MaxNumberOfLaunchConfigurations":200,"NumberOfAutoScalingGroups":count,"NumberOfLaunchConfigurations":0})
+        }
+        "DescribeAccountSettings" | "PutAccountSetting" => {
+            if input.get("Name").is_some() && text(input, "Name") != "launchBeforeTerminate" {
+                return Err(invalid("Unknown account setting"));
+            }
+            if action == "PutAccountSetting" {
+                required(input, "Name")?;
+                let value = required(input, "Value")?;
+                if !matches!(value, "enabled" | "disabled") {
+                    return Err(invalid("launchBeforeTerminate must be enabled or disabled"));
+                }
+                tx.execute("INSERT INTO autoscaling_account_settings(account,region,name,value) VALUES(?1,?2,'launchBeforeTerminate',?3) ON CONFLICT(account,region,name) DO UPDATE SET value=excluded.value",params![ctx.account,ctx.region,value])?;
+                json!({})
+            } else {
+                paginate(
+                    ctx,
+                    action,
+                    input,
+                    "Settings",
+                    vec![
+                        json!({"Name":"launchBeforeTerminate","Value":if launch_before_terminate(&tx,ctx)? {"enabled"} else {"disabled"},"EnforcementType":"none"}),
+                    ],
+                )?
+            }
+        }
         "StartInstanceRefresh" | "DescribeInstanceRefreshes" | "CancelInstanceRefresh" => {
             refreshes::handle(&tx, ctx, action, input, checked)?
         }
@@ -558,15 +598,17 @@ fn handle_checked(
                     .is_some_and(|s| s.endpoint("cloudwatch").is_ok()),
             )?
         }
-        "DescribeMetricCollectionTypes" | "EnableMetricsCollection" | "DisableMetricsCollection" => {
-            metrics::handle(&tx, ctx, action, input)?
-        }
+        "DescribeMetricCollectionTypes"
+        | "EnableMetricsCollection"
+        | "DisableMetricsCollection" => metrics::handle(&tx, ctx, action, input)?,
         "DescribeAdjustmentTypes" => {
             json!({"AdjustmentTypes":[{"AdjustmentType":"ChangeInCapacity"},{"AdjustmentType":"ExactCapacity"},{"AdjustmentType":"PercentChangeInCapacity"}]})
         }
-        "PutScheduledUpdateGroupAction" | "DeleteScheduledAction" | "DescribeScheduledActions" | "BatchPutScheduledUpdateGroupAction" | "BatchDeleteScheduledAction" => {
-            schedules::handle(&tx, ctx, action, input)?
-        }
+        "PutScheduledUpdateGroupAction"
+        | "DeleteScheduledAction"
+        | "DescribeScheduledActions"
+        | "BatchPutScheduledUpdateGroupAction"
+        | "BatchDeleteScheduledAction" => schedules::handle(&tx, ctx, action, input)?,
         "CreateAutoScalingGroup" => {
             let group = new_group(&tx, ctx, input, checked)?;
             role::local(&tx, ctx, &group, checked)?;

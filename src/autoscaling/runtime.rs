@@ -126,6 +126,84 @@ fn prepare_launch(
         json!({"kind":"launch","id":id,"warmup":warmup,"request":request,"template":{"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]},"subnet":subnet,"protected":group["NewInstancesProtectedFromScaleIn"]}),
     )
 }
+// Keep the original member until its replacement is ready. The pair is saved
+// with the normal durable task, so retries and restarts cannot lose the surge.
+fn health_replacement(
+    db: &Connection,
+    ctx: &Context,
+    group: &Value,
+    internal: &mut Value,
+    unhealthy: Option<&Value>,
+    now: i64,
+    checked: &Value,
+) -> Result<Option<Value>, Error> {
+    if unhealthy.is_none() && !internal["healthReplacement"].is_object() {
+        return Ok(None);
+    }
+    let members = group["Instances"].as_array().expect("instances");
+    let desired = group["DesiredCapacity"].as_u64().unwrap_or(0);
+    let pair = &internal["healthReplacement"];
+    let recovered = pair.is_object()
+        && !members.iter().any(|m| m["InstanceId"] == pair["new"])
+        && members
+            .iter()
+            .any(|m| m["InstanceId"] == pair["old"] && m["HealthStatus"] == "Healthy");
+    if internal["deleting"] == true
+        || desired == 0
+        || desired < pair["desired"].as_u64().unwrap_or(desired)
+        || (!pair.is_object() && members.len() as u64 > desired)
+        || recovered
+        || !launch_before_terminate(db, ctx)?
+    {
+        internal
+            .as_object_mut()
+            .expect("internal")
+            .remove("healthReplacement");
+        return Ok(None);
+    }
+    if internal["healthReplacement"].is_object()
+        && !members
+            .iter()
+            .any(|m| m["InstanceId"] == internal["healthReplacement"]["old"])
+    {
+        internal
+            .as_object_mut()
+            .expect("internal")
+            .remove("healthReplacement");
+    }
+    if !internal["healthReplacement"].is_object() {
+        if let Some(member) = unhealthy.filter(|_| !suspended(group, "ReplaceUnhealthy")) {
+            internal["healthReplacement"] = json!({"old":member["InstanceId"],"desired":desired});
+        } else {
+            return Ok(None);
+        }
+    }
+    let mut intent = json!({"kind":"wait"});
+    if suspended(group, "ReplaceUnhealthy") || suspended(group, "Terminate") {
+        return Ok(Some(intent));
+    }
+    let replacement = members
+        .iter()
+        .find(|m| m["InstanceId"] == internal["healthReplacement"]["new"]);
+    if let Some(member) = replacement {
+        let warmup = group["DefaultInstanceWarmup"]
+            .as_i64()
+            .or(group["HealthCheckGracePeriod"].as_i64())
+            .unwrap_or(0);
+        if refreshes::ready(db, ctx, group, internal, member, warmup, now, checked)? {
+            intent = json!({"kind":"terminate","instance":internal["healthReplacement"]["old"]});
+        } else if member["HealthStatus"] == "Unhealthy"
+            && now - health_start(internal, text(member, "InstanceId"))
+                >= group["HealthCheckGracePeriod"].as_i64().unwrap_or(0)
+        {
+            intent = json!({"kind":"terminate","instance":member["InstanceId"]});
+        }
+    } else if !suspended(group, "Launch") {
+        intent = json!({"kind":"launch","healthReplacement":true});
+    }
+    Ok(Some(intent))
+}
+
 fn health_start(internal: &Value, id: &str) -> i64 {
     internal["healthStarts"][id]
         .as_i64()
@@ -425,20 +503,39 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             None
         };
         let id = uuid::Uuid::new_v4().to_string();
-        let refresh = refreshes::plan(&tx, &ctx, &mut group, &internal, now, &checked)?;
+        let replacing = internal["healthReplacement"].is_object();
+        let mut refresh = if replacing {
+            None
+        } else {
+            refreshes::plan(&tx, &ctx, &mut group, &internal, now, &checked)?
+        };
+        if refresh.is_none() {
+            refresh =
+                health_replacement(&tx, &ctx, &group, &mut internal, unhealthy, now, &checked)?;
+        }
         let task = if let Some(intent) = refresh {
             match text(&intent, "kind") {
                 "launch" => {
                     let mut selected = group.clone();
-                    selected["LaunchTemplate"] = intent["template"].clone();
+                    if intent.get("template").is_some() {
+                        selected["LaunchTemplate"] = intent["template"].clone();
+                    }
                     match prepare_launch(&tx, &ctx, &selected, &internal, &id, now, &checked) {
                         Ok(mut task) => {
                             task["refresh"] = intent["refresh"].clone();
-                            task["warmup"] = intent["warmup"].clone();
+                            if intent.get("warmup").is_some() {
+                                task["warmup"] = intent["warmup"].clone();
+                            }
+                            task["healthReplacement"] = intent["healthReplacement"].clone();
                             Some(task)
                         }
                         Err(error) => {
                             refreshes::delivered(&tx, &ctx, &intent, None, Some(&error.message))?;
+                            if intent["healthReplacement"] == true {
+                                let doc = json!({"ActivityId":id,"AutoScalingGroupName":name,"Description":"Launching a replacement EC2 instance","Cause":"Replacing an unhealthy instance","StartTime":chrono::Utc::now().to_rfc3339(),"EndTime":chrono::Utc::now().to_rfc3339(),"StatusCode":"Failed","StatusMessage":error.message,"Progress":0,"Details":"{}"});
+                                activity(&tx, &ctx, &name, &id, &doc)?;
+                                internal["nextAttempt"] = json!(now + 10);
+                            }
                             None
                         }
                     }
@@ -644,6 +741,9 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                 }
                 group["Instances"].as_array_mut().expect("instances").push(json!({"InstanceId":id,"InstanceType":instance["instanceType"],"AvailabilityZone":instance["placement"]["availabilityZone"],"LifecycleState":"InService","HealthStatus":if instance["instanceState"]["name"]=="running"{"Healthy"}else{"Unhealthy"},"ProtectedFromScaleIn":job.task["protected"],"LaunchTemplate":job.task["template"]}));
                 internal["memberTimes"][id] = json!(now);
+                if job.task["healthReplacement"] == true {
+                    internal["healthReplacement"]["new"] = json!(id);
+                }
                 if let Some(warmup) = job.task["warmup"].as_i64() {
                     if !internal["memberWarmups"].is_object() {
                         internal["memberWarmups"] = json!({});
@@ -745,7 +845,9 @@ pub(crate) async fn monitor(app: Weak<App>) {
         if let Err(error) = target_catalog::cleanup(&app).await {
             tracing::warn!(%error,"Auto Scaling target reference cleanup will retry");
         }
-        if let Err(error) = metrics::sample(&app.store, &app.endpoint, chrono::Utc::now().timestamp()) {
+        if let Err(error) =
+            metrics::sample(&app.store, &app.endpoint, chrono::Utc::now().timestamp())
+        {
             tracing::warn!(%error,"Auto Scaling metric sampling will retry");
         }
         match claim(&app).await {
@@ -757,5 +859,110 @@ pub(crate) async fn monitor(app: Weak<App>) {
             Ok(None) => {}
             Err(error) => tracing::error!(%error,"Could not reconcile Auto Scaling groups"),
         }
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    #[test]
+    fn account_health_replacement_preserves_original_through_retry_and_warmup() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE autoscaling_account_settings(account TEXT,region TEXT,name TEXT,value TEXT); INSERT INTO autoscaling_account_settings VALUES('test','us-east-1','launchBeforeTerminate','enabled');").unwrap();
+        let ctx = Context {
+            account: "test".into(),
+            region: "us-east-1".into(),
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let old =
+            json!({"InstanceId":"old","LifecycleState":"InService","HealthStatus":"Unhealthy"});
+        let new = json!({"InstanceId":"new","LifecycleState":"InService","HealthStatus":"Healthy"});
+        let mut group = json!({"Instances":[old],"SuspendedProcesses":[],"DefaultInstanceWarmup":10,"HealthCheckGracePeriod":0,"DesiredCapacity":1});
+        let mut internal = json!({"memberTimes":{"old":0,"new":100}});
+        let checked =
+            json!({"remote":true,"instances":{"new":{"instanceState":{"name":"running"}}}});
+        for _ in 0..2 {
+            let intent =
+                health_replacement(&db, &ctx, &group, &mut internal, Some(&old), 100, &checked)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(intent["kind"], "launch");
+            assert_eq!(internal["healthReplacement"]["old"], "old");
+        }
+        group["SuspendedProcesses"] = json!([{"ProcessName":"Launch"}]);
+        assert_eq!(
+            health_replacement(&db, &ctx, &group, &mut internal, Some(&old), 100, &checked)
+                .unwrap()
+                .unwrap()["kind"],
+            "wait"
+        );
+        group["SuspendedProcesses"] = json!([]);
+        group["Instances"] = json!([old, new]);
+        internal["healthReplacement"]["new"] = json!("new");
+        // Serialized state is sufficient to resume the pair after a restart.
+        internal = serde_json::from_str(&internal.to_string()).unwrap();
+        assert_eq!(
+            health_replacement(&db, &ctx, &group, &mut internal, Some(&old), 109, &checked)
+                .unwrap()
+                .unwrap()["kind"],
+            "wait"
+        );
+        assert_eq!(
+            health_replacement(&db, &ctx, &group, &mut internal, Some(&old), 110, &checked)
+                .unwrap()
+                .unwrap(),
+            json!({"kind":"terminate","instance":"old"})
+        );
+        group["Instances"][1]["HealthStatus"] = json!("Unhealthy");
+        assert_eq!(
+            health_replacement(&db, &ctx, &group, &mut internal, Some(&old), 110, &checked)
+                .unwrap()
+                .unwrap(),
+            json!({"kind":"terminate","instance":"new"})
+        );
+        group["Instances"] = json!([old]);
+        assert_eq!(
+            health_replacement(&db, &ctx, &group, &mut internal, Some(&old), 110, &checked)
+                .unwrap()
+                .unwrap()["kind"],
+            "launch"
+        );
+        group["DesiredCapacity"] = json!(0);
+        assert!(
+            health_replacement(&db, &ctx, &group, &mut internal, Some(&old), 110, &checked)
+                .unwrap()
+                .is_none()
+        );
+        assert!(internal.get("healthReplacement").is_none());
+        group["DesiredCapacity"] = json!(1);
+        group["Instances"] = json!([old, new]);
+        assert!(
+            health_replacement(&db, &ctx, &group, &mut internal, Some(&old), 110, &checked)
+                .unwrap()
+                .is_none()
+        );
+        group["Instances"] = json!([old]);
+        health_replacement(&db, &ctx, &group, &mut internal, Some(&old), 110, &checked).unwrap();
+        group["Instances"][0]["HealthStatus"] = json!("Healthy");
+        assert!(
+            health_replacement(&db, &ctx, &group, &mut internal, None, 110, &checked)
+                .unwrap()
+                .is_none()
+        );
+        assert!(internal.get("healthReplacement").is_none());
+        group["Instances"] = json!([old]);
+        db.execute(
+            "UPDATE autoscaling_account_settings SET value='disabled'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            health_replacement(&db, &ctx, &group, &mut internal, Some(&old), 110, &checked)
+                .unwrap()
+                .is_none()
+        );
+        assert!(internal.get("healthReplacement").is_none());
     }
 }
