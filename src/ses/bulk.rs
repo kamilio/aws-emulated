@@ -16,11 +16,7 @@ pub(super) fn send_bulk(
     .as_array()
     .filter(|v| !v.is_empty() && v.len() <= 50)
     .ok_or_else(|| invalid("Bulk email requires 1 to 50 destinations"))?;
-    for key in ["EndpointId", "TenantName", "ConfigurationOverrides"] {
-        if input.get(key).is_some() {
-            return Err(Error::unsupported(&format!("SES bulk {key}")));
-        }
-    }
+    if input.get("ConfigurationOverrides").is_some(){return Err(Error::unsupported("SES bulk ConfigurationOverrides"));}
     if v2
         && input["DefaultContent"]
             .as_object()
@@ -28,6 +24,8 @@ pub(super) fn send_bulk(
     {
         return Err(invalid("DefaultContent must select a template"));
     }
+    let routed=endpoints::route(db,ctx,input)?;
+    let ctx=&routed;
     let mut base = input.clone();
     base.as_object_mut()
         .ok_or_else(|| invalid("Expected an object"))?
@@ -92,7 +90,7 @@ pub(super) fn send_bulk(
                 "SES bulk template headers and attachments",
             ))
         } else {
-            send(db, ctx, send_action, &request)
+            send_local(db, ctx, send_action, &request)
         };
         match result {
             Ok(mut result) => {

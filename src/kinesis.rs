@@ -376,7 +376,7 @@ pub(crate) fn stream_description(db: &Connection, ctx: &Context, input: &Value) 
 }
 
 /// Insert a record in the caller's transaction, together with its delivery acknowledgement.
-#[cfg(any(feature = "eventbridge", feature = "scheduler", feature = "logs", feature = "dynamodb"))]
+#[cfg(any(feature = "eventbridge", feature = "scheduler", feature = "logs", feature = "cloudfront", feature = "dynamodb"))]
 pub(crate) fn put_record(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     records::put(db, ctx, &load(db, ctx, input)?, "PutRecord", input)
 }

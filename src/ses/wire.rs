@@ -15,12 +15,16 @@ pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) 
         .get("authorization")
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.split("Credential=").nth(1))
-        .map(str::to_owned)
+        .map(|scope| scope.split(',').next().unwrap_or_default().to_owned())
         .or_else(|| {
             url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
                 .find(|(k, _)| k == "X-Amz-Credential")
                 .map(|(_, v)| v.into_owned())
         });
+    if credential.as_deref().is_some_and(|scope| {
+        let parts=scope.split('/').collect::<Vec<_>>();
+        parts.get(2)==Some(&"ses") && parts.get(3)==Some(&"aws4_request")
+    }) { return true; }
     if let Some(service) = credential.as_deref().and_then(|s| s.split('/').nth(3)) {
         return service == "ses";
     }
@@ -182,11 +186,12 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
         return Err(invalid("Expected a JSON object"));
     }
     for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
-        if key == "TagKeys" {
-            if input.get("TagKeys").is_none() {
-                input["TagKeys"] = json!([]);
+        if key == "TagKeys" || key == "Reason" {
+            let key=if key=="Reason"{"Reasons"}else{"TagKeys"};
+            if input.get(key).is_none() {
+                input[key] = json!([]);
             }
-            input["TagKeys"]
+            input[key]
                 .as_array_mut()
                 .ok_or_else(|| invalid("Invalid TagKeys"))?
                 .push(json!(value));
@@ -201,6 +206,28 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
         }
     }
     let action = match (method.as_str(), parts.as_slice()) {
+        ("POST", ["tenants"]) => "CreateTenant",
+        ("POST", ["tenants","get"]) => "GetTenant",
+        ("POST", ["tenants","delete"]) => "DeleteTenant",
+        ("POST", ["tenants","list"]) => "ListTenants",
+        ("POST", ["tenants","resources"]) => "CreateTenantResourceAssociation",
+        ("POST", ["tenants","resources","delete"]) => "DeleteTenantResourceAssociation",
+        ("POST", ["tenants","resources","list"]) => "ListTenantResources",
+        ("POST", ["resources","tenants","list"]) => "ListResourceTenants",
+        ("POST", ["tenant","suppression"]) => "PutTenantSuppressionAttributes",
+        ("PUT", ["account","suppression"]) => "PutAccountSuppressionAttributes",
+        ("PUT", ["suppression","addresses"]) => "PutSuppressedDestination",
+        ("GET", ["suppression","addresses"]) => "ListSuppressedDestinations",
+        (method, ["suppression","addresses",address]) => {
+            input["EmailAddress"]=json!(address);
+            match method {"GET"=>"GetSuppressedDestination","DELETE"=>"DeleteSuppressedDestination",_=>return Err(Error::unsupported("SES suppression method"))}
+        }
+        ("POST", ["multi-region-endpoints"]) => "CreateMultiRegionEndpoint",
+        ("GET", ["multi-region-endpoints"]) => "ListMultiRegionEndpoints",
+        (method, ["multi-region-endpoints",name]) => {
+            input["EndpointName"]=json!(name);
+            match method {"GET"=>"GetMultiRegionEndpoint","DELETE"=>"DeleteMultiRegionEndpoint",_=>return Err(Error::unsupported("SES endpoint method"))}
+        }
         ("POST", ["identities"]) => "CreateEmailIdentity",
         ("GET", ["identities"]) | ("POST", ["list-identities"]) => "ListEmailIdentities",
         (method, ["identities", id]) => {
@@ -238,6 +265,7 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
                 "reputation-options" => "PutConfigurationSetReputationOptions",
                 "delivery-options" => "PutConfigurationSetDeliveryOptions",
                 "tracking-options" => "PutConfigurationSetTrackingOptions",
+                "suppression-options" => "PutConfigurationSetSuppressionOptions",
                 _ => return Err(Error::unsupported("SES configuration set setting")),
             }
         }

@@ -4,6 +4,8 @@ fn member(parent: &str, key: &str) -> Option<&'static str> {
     if key == "AliasICPRecordals" {
         return Some("AliasICPRecordal");
     }
+    if key == "EndPoints" {return Some("member");}
+    if key == "Fields" {return Some("Field");}
     if key != "Items" {
         return None;
     }
@@ -38,6 +40,7 @@ fn member(parent: &str, key: &str) -> Option<&'static str> {
         "KeyGroupConfig" => "PublicKey",
         "KeyValueStoreAssociations" => "KeyValueStoreAssociation",
         "DistributionList" => "DistributionSummary",
+        "RealtimeLogConfigs" => "RealtimeLogConfig",
         "InvalidationList" => "InvalidationSummary",
         "CachePolicyList" => "CachePolicySummary",
         "OriginRequestPolicyList" => "OriginRequestPolicySummary",

@@ -7,6 +7,7 @@ mod discovered;
 pub use discovered::handle as handle_discovered;
 #[cfg(feature = "discovery")]
 pub use cloudmap::{apply as apply_cloudmap, get_zone as get_cloudmap_zone};
+mod traffic;
 pub mod dns;
 use crate::{Context, Error, Store};
 use axum::{
@@ -135,6 +136,9 @@ fn change(db: &Connection, ctx: &Context, comment: &str) -> Result<Value, Error>
 }
 fn member(key: &str) -> Option<&'static str> {
     match key {
+        "TrafficPolicies" => Some("TrafficPolicy"),
+        "TrafficPolicySummaries" => Some("TrafficPolicySummary"),
+        "TrafficPolicyInstances" => Some("TrafficPolicyInstance"),
         "Changes" => Some("Change"),
         "ResourceRecords" => Some("ResourceRecord"),
         "ResourceRecordSets" => Some("ResourceRecordSet"),
@@ -319,6 +323,25 @@ pub fn respond(result: Result<(StatusCode, &'static str, Value), Error>) -> Resp
             "location",
             format!("/2013-04-01{zone}").parse().expect("zone location"),
         );
+    }
+    if status == StatusCode::CREATED {
+        let location = if let Some(policy) = output.get("TrafficPolicy") {
+            Some(format!(
+                "/2013-04-01/trafficpolicy/{}/{}",
+                text(policy, "Id"),
+                policy["Version"]
+            ))
+        } else {
+            output
+                .get("TrafficPolicyInstance")
+                .map(|v| format!("/2013-04-01/trafficpolicyinstance/{}", text(v, "Id")))
+        };
+        if let Some(location) = location {
+            response.headers_mut().insert(
+                "location",
+                location.parse().expect("traffic policy location"),
+            );
+        }
     }
     response
 }

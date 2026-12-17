@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::io::Write as _;
 
 const TARGET: &str = "AwsEmulatedS3.CloudFrontLogs";
-fn context(partition: &str, account: String) -> Context {
+pub(super) fn context(partition: &str, account: String) -> Context {
     Context {
         account,
         region: match partition {
@@ -241,7 +241,7 @@ pub(super) fn snapshot(
     Ok(())
 }
 const FIELDS: &str = "date time x-edge-location sc-bytes c-ip cs-method cs(Host) cs-uri-stem sc-status cs(Referer) cs(User-Agent) cs-uri-query cs(Cookie) x-edge-result-type x-edge-request-id x-host-header cs-protocol cs-bytes time-taken x-forwarded-for ssl-protocol ssl-cipher x-edge-response-result-type cs-protocol-version fle-status fle-encrypted-fields c-port time-to-first-byte x-edge-detailed-result-type sc-content-type sc-content-len sc-range-start sc-range-end";
-fn encoded(value: &str) -> String {
+pub(super) fn encoded(value: &str) -> String {
     if value.is_empty() {
         return "-".into();
     }
@@ -264,6 +264,8 @@ fn header(headers: &HeaderMap, name: &str) -> String {
 pub(super) struct Record {
     ctx: Context,
     input: Value,
+    standard: bool,
+    realtime: Option<Value>,
     fields: Vec<String>,
     started: std::time::Instant,
     empty: bool,
@@ -280,10 +282,10 @@ impl Record {
     ) -> Option<Self> {
         let (doc, partition, account) = selected;
         let logging = &doc["DistributionConfig"]["Logging"];
-        if !boolean(&logging["Enabled"]).unwrap_or(false) || !doc["_LoggingTarget"].is_object() {
-            return None;
-        }
+        let standard=boolean(&logging["Enabled"]).unwrap_or(false) && doc["_LoggingTarget"].is_object();
         let at = chrono::Utc::now();
+        let realtime=super::realtime_logs::capture(doc,uri,headers,peer);
+        if !standard && realtime.is_none() {return None;}
         let mut input = doc["_LoggingTarget"].clone();
         input["Operation"] = json!("Put");
         let prefix = text(logging, "Prefix").trim_matches('/');
@@ -342,6 +344,8 @@ impl Record {
         Some(Self {
             ctx: context(partition, account.clone()),
             input,
+            standard,
+            realtime,
             fields,
             started: std::time::Instant::now(),
             empty: method == Method::HEAD,
@@ -352,7 +356,7 @@ impl Record {
         store: &Store,
         response: &Response,
         ready: bool,
-    ) -> Result<(i64, Vec<String>, std::time::Instant), Error> {
+    ) -> Result<(Option<i64>, Vec<i64>, Vec<String>, std::time::Instant), Error> {
         self.fields[8] = response.status().as_u16().to_string();
         self.fields[13] = if response.status().as_u16() >= 400 {
             "Error"
@@ -377,15 +381,19 @@ impl Record {
             self.fields[31] = encoded(range.0);
             self.fields[32] = encoded(range.1);
         }
-        let id = enqueue(
-            &*store.lock()?,
-            &self.ctx,
-            &self.input,
-            Some(&json!(self.fields)),
-            ready,
-        )?;
-        Ok((id, self.fields, self.started))
+        let mut db=store.lock()?;let mut tx=db.transaction()?;
+        let id=if self.standard {Some(enqueue(&tx,&self.ctx,&self.input,Some(&json!(self.fields)),ready)?)}else{None};
+        let realtime=if self.realtime.is_some() {
+            let savepoint=tx.savepoint()?;
+            match super::realtime_logs::enqueue(&savepoint,&self.ctx,self.realtime.as_ref(),&self.fields,ready) {
+                Ok(ids)=>{savepoint.commit()?;ids},
+                Err(error)=>{tracing::warn!(%error,"Realtime capture failed; standard logging continues");vec![]},
+            }
+        } else {vec![]};
+        tx.commit()?;
+        Ok((id, realtime, self.fields, self.started))
     }
+
     pub(super) fn finish(self, store: &std::sync::Arc<Store>, response: Response) -> Response {
         use hyper::body::Body as _;
         let empty = self.empty
@@ -394,12 +402,14 @@ impl Record {
             || response.status() == StatusCode::NOT_MODIFIED
             || response.body().is_end_stream();
         match self.capture(store, &response, false) {
-            Ok((id, fields, started)) => {
+            Ok((id, realtime, fields, started)) => {
                 let (parts, body) = response.into_parts();
                 let mut body = LoggedBody {
                     body,
                     store: store.clone(),
-                    id: Some(id),
+                    id,
+                    realtime,
+                    completed: false,
                     fields,
                     started,
                     bytes: 0,
@@ -427,32 +437,37 @@ struct LoggedBody {
     body: axum::body::Body,
     store: std::sync::Arc<Store>,
     id: Option<i64>,
+    realtime: Vec<i64>,
+    completed: bool,
     fields: Vec<String>,
     started: std::time::Instant,
     bytes: u64,
 }
 impl LoggedBody {
     fn complete(&mut self, error: Option<&str>) {
-        let Some(id) = self.id.take() else { return };
+        if self.completed {return;}self.completed=true;
+        let id=self.id.take();
         self.fields[3] = self.bytes.to_string();
         self.fields[18] = format!("{:.6}", self.started.elapsed().as_secs_f64());
         if let Some(error) = error {
             self.fields[13] = "Error".into();
             self.fields[28] = error.into();
         }
-        let result = store_complete(&self.store, id, &self.fields);
+        let result = store_complete(&self.store, id, &self.realtime, &self.fields);
         if let Err(error) = result {
             tracing::warn!(%error,"CloudFront standard log completion failed; provisional record retained");
         }
     }
 }
-fn store_complete(store: &Store, id: i64, fields: &[String]) -> Result<(), Error> {
-    store.lock()?.execute(
-        "UPDATE cloudfront_log_deliveries SET fields=?2,ready=1 WHERE id=?1 AND ready=0",
-        params![id, json!(fields).to_string()],
-    )?;
+fn store_complete(store: &Store, id: Option<i64>, realtime: &[i64], fields: &[String]) -> Result<(), Error> {
+    let mut db=store.lock()?;let tx=db.transaction()?;
+    if let Some(id)=id {tx.execute("UPDATE cloudfront_log_deliveries SET fields=?2,ready=1 WHERE id=?1 AND ready=0",params![id,json!(fields).to_string()])?;}
+    tx.commit()?;
+    // A failed realtime completion cannot roll back the standard-log record.
+    super::realtime_logs::complete(&db,realtime,fields)?;
     Ok(())
 }
+
 impl hyper::body::Body for LoggedBody {
     type Data = Bytes;
     type Error = axum::Error;
@@ -512,6 +527,9 @@ pub async fn deliver(
     store: &Store,
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<(), Error> {
+    if let Err(error)=super::realtime_logs::deliver(store) {
+        tracing::warn!(%error,"CloudFront realtime log drain failed; standard logging continues");
+    }
     let rows=store.lock()?.prepare("SELECT id,partition,account,input,fields,attempts FROM cloudfront_log_deliveries WHERE ready=1 AND due<=?1 ORDER BY id LIMIT 100")?.query_map([chrono::Utc::now().timestamp()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,u32>(5)?)))?.collect::<Result<Vec<_>,_>>()?;
     let mut failed = std::collections::BTreeSet::new();
     for (id, partition, account, raw, fields, attempts) in rows {

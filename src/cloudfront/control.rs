@@ -227,6 +227,7 @@ fn normalize(
     for behavior in
         std::iter::once(&config["DefaultCacheBehavior"]).chain(items(&config["CacheBehaviors"]))
     {
+        super::realtime_logs::validate_association(db,ctx,behavior)?;
         if !ids.contains(required(behavior, "TargetOriginId")?) {
             return Err(error(
                 "NoSuchOrigin",
@@ -348,7 +349,7 @@ pub(super) fn page(rows: Vec<Value>, query: &Value) -> Result<Value, Error> {
     }
     Ok(out)
 }
-fn summary(doc: Value) -> Value {
+pub(super) fn summary(doc: Value) -> Value {
     let mut row = doc["DistributionConfig"].clone();
     row.as_object_mut().unwrap().remove("CallerReference");
     for k in ["Id", "ARN", "Status", "LastModifiedTime", "DomainName"] {
@@ -500,6 +501,9 @@ pub(super) fn dispatch(
     }
     if matches!(segments[0], "public-key" | "key-group") {
         return keys::dispatch(db, ctx, method, &segments, query, headers, root, input);
+    }
+    if matches!(segments[0],"realtime-log-config"|"get-realtime-log-config"|"delete-realtime-log-config"|"distributionsByRealtimeLogConfig") {
+        return super::realtime_logs::dispatch(db,ctx,method,segments[0],query,input);
     }
     match (method.as_str(), segments.as_slice()) {
         ("GET", ["distribution"]) => Ok(Output::new(

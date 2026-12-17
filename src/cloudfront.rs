@@ -6,6 +6,7 @@ pub(crate) mod functions;
 mod keys;
 mod logging;
 pub(crate) mod standard_logs;
+pub(crate) mod realtime_logs;
 pub use functions::reconcile as reconcile_functions;
 pub use standard_logs::deliver as deliver_standard_logs;
 pub(crate) mod keyvaluestore;

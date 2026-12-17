@@ -238,7 +238,12 @@ pub(crate) fn put_record(db: &Connection, zone: &str, record: &Value) -> Result<
     db.execute("INSERT INTO route53_records(zone,name,kind,identifier,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(zone,name,kind,identifier) DO UPDATE SET document=excluded.document",params![id(zone),required(record,"Name")?,required(record,"Type")?,text(record,"SetIdentifier"),record.to_string()])?;
     Ok(())
 }
-fn batch(db: &Connection, ctx: &Context, identifier: &str, input: &Value) -> Result<Value, Error> {
+pub(super) fn batch(
+    db: &Connection,
+    ctx: &Context,
+    identifier: &str,
+    input: &Value,
+) -> Result<Value, Error> {
     let (zone, _) = load(db, ctx, identifier)?;
     let name = required(&zone, "Name")?;
     let batch = &input["ChangeBatch"];
@@ -267,6 +272,16 @@ fn batch(db: &Connection, ctx: &Context, identifier: &str, input: &Value) -> Res
             ));
         }
         let existing = records(db, identifier)?;
+        if existing.iter().any(|r| {
+            r["Name"] == record["Name"]
+                && r["Type"] == record["Type"]
+                && r.get("TrafficPolicyInstanceId").is_some()
+        }) {
+            return Err(Error::new(
+                "InvalidChangeBatch",
+                "Change traffic-policy records through the traffic-policy instance API",
+            ));
+        }
         let previous = existing.iter().find(|v| {
             v["Name"] == record["Name"]
                 && v["Type"] == record["Type"]
@@ -371,6 +386,9 @@ pub(crate) fn dispatch(
 ) -> Result<(StatusCode, &'static str, Value), Error> {
     let decoded = path_parts(path)?;
     let parts = decoded.iter().map(|s| id(s)).collect::<Vec<_>>();
+    if parts.first().is_some_and(|p| p.starts_with("trafficpolic")) {
+        return traffic::dispatch(db, ctx, method, &parts, query, input);
+    }
     let mut status = StatusCode::OK;
     let (action, result) = match (method.as_str(), parts.as_slice()) {
         ("POST", ["hostedzone"]) => {

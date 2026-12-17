@@ -461,9 +461,25 @@ impl Store {
         crate::cloudfront::certificates::migrate(&connection)?;
         #[cfg(feature = "cloudfront")]
         crate::cloudfront::standard_logs::migrate(&connection)?;
+        #[cfg(feature = "cloudfront")]
+        crate::cloudfront::realtime_logs::migrate(&connection)?;
         #[cfg(feature = "route53")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
             CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,identifier TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,PRIMARY KEY(zone,name,kind,identifier));
+            CREATE TABLE IF NOT EXISTS route53_traffic_policies(
+                account TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,sequence INTEGER NOT NULL,
+                PRIMARY KEY(account,id),UNIQUE(account,name));
+            CREATE TABLE IF NOT EXISTS route53_traffic_versions(
+                account TEXT NOT NULL,policy TEXT NOT NULL,version INTEGER NOT NULL,document TEXT NOT NULL,
+                PRIMARY KEY(account,policy,version),
+                FOREIGN KEY(account,policy) REFERENCES route53_traffic_policies(account,id) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS route53_traffic_instances(
+                account TEXT NOT NULL,id TEXT NOT NULL,zone TEXT NOT NULL REFERENCES route53_zones(id),
+                policy TEXT NOT NULL,version INTEGER NOT NULL,document TEXT NOT NULL,
+                PRIMARY KEY(account,id),
+                FOREIGN KEY(account,policy,version) REFERENCES route53_traffic_versions(account,policy,version));
+            CREATE INDEX IF NOT EXISTS route53_traffic_zone ON route53_traffic_instances(zone);
+            CREATE INDEX IF NOT EXISTS route53_traffic_version ON route53_traffic_instances(account,policy,version);
             CREATE TABLE IF NOT EXISTS route53_changes (id TEXT PRIMARY KEY,account TEXT NOT NULL,document TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS route53_cloudmap_requests(namespace TEXT PRIMARY KEY,revision INTEGER NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,zone TEXT);
             CREATE TABLE IF NOT EXISTS route53_service_records(service TEXT NOT NULL,zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,policy TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(zone,name,kind));")?;
@@ -516,6 +532,8 @@ impl Store {
             CREATE INDEX IF NOT EXISTS xray_sampling_window ON xray_sampling_statistics(account,region,timestamp);")?;
         #[cfg(feature = "ses")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ses_resources(account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(account,region,kind,name));
+            CREATE INDEX IF NOT EXISTS ses_resource_address ON ses_resources(account,region,kind,lower(name));
+            CREATE INDEX IF NOT EXISTS ses_endpoint_id ON ses_resources(account,json_extract(document,'$.EndpointId')) WHERE kind='multi-region-endpoint';
             CREATE TABLE IF NOT EXISTS ses_messages(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS ses_message_scope ON ses_messages(account,region);
             CREATE TABLE IF NOT EXISTS ses_cognito_receipts(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,digest TEXT NOT NULL,response TEXT NOT NULL,PRIMARY KEY(account,region,id));

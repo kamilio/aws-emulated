@@ -2,6 +2,9 @@
 mod wire;
 mod bulk;
 mod cognito;
+mod tenants;
+mod suppression;
+mod endpoints;
 pub use cognito::deliver as deliver_cognito_email;
 use crate::{Context, Error, Store};
 use base64::{
@@ -95,6 +98,9 @@ fn save(
     Ok(())
 }
 fn delete(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
+    if matches!(kind,"identity"|"configuration-set"|"template") {
+        db.execute("DELETE FROM ses_resources WHERE account=?1 AND region=?2 AND kind='tenant-resource' AND json_extract(document,'$.ResourceArn')=?3",params![ctx.account,ctx.region,tenants::arn(ctx,kind,name)])?;
+    }
     db.execute(
         "DELETE FROM ses_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
         params![ctx.account, ctx.region, kind, name],
@@ -244,6 +250,9 @@ pub fn dispatch(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
+        "CreateTenant"|"GetTenant"|"DeleteTenant"|"ListTenants"|"CreateTenantResourceAssociation"|"DeleteTenantResourceAssociation"|"ListTenantResources"|"ListResourceTenants" => tenants::handle(db,ctx,action,input),
+        "PutConfigurationSetSuppressionOptions"|"PutTenantSuppressionAttributes"|"PutAccountSuppressionAttributes"|"PutSuppressedDestination"|"GetSuppressedDestination"|"DeleteSuppressedDestination"|"ListSuppressedDestinations" => suppression::handle(db,ctx,action,input),
+        "CreateMultiRegionEndpoint"|"GetMultiRegionEndpoint"|"DeleteMultiRegionEndpoint"|"ListMultiRegionEndpoints" => endpoints::handle(db,ctx,action,input),
         "VerifyEmailAddress"
         | "VerifyEmailIdentity"
         | "VerifyDomainIdentity"
@@ -459,7 +468,8 @@ pub fn dispatch(
                     v[key] = value.clone();
                 }
             }
-            for key in ["SuppressionOptions", "VdmOptions", "ArchivingOptions"] {
+            if let Some(options)=input.get("SuppressionOptions"){v["SuppressionOptions"]=suppression::attributes(options,false)?;}
+            for key in ["VdmOptions", "ArchivingOptions"] {
                 if input.get(key).is_some() {
                     return Err(Error::unsupported(&format!("SES {key}")));
                 }
@@ -652,7 +662,7 @@ pub fn dispatch(
             let quota = dispatch(db, ctx, "GetSendQuota", &json!({}))?;
             let enabled = dispatch(db, ctx, "GetAccountSendingEnabled", &json!({}))?;
             Ok(
-                json!({"DedicatedIpAutoWarmupEnabled":true,"ProductionAccessEnabled":true,"SendingEnabled":enabled["Enabled"],"EnforcementStatus":"HEALTHY","SendQuota":quota}),
+                json!({"DedicatedIpAutoWarmupEnabled":true,"ProductionAccessEnabled":true,"SendingEnabled":enabled["Enabled"],"EnforcementStatus":"HEALTHY","SendQuota":quota,"SuppressionAttributes":suppression::account(db,ctx)?}),
             )
         }
         "ListTagsForResource" | "TagResource" | "UntagResource" => {
@@ -666,9 +676,11 @@ pub fn dispatch(
             let (kind, n) = supplied
                 .strip_prefix(&prefix)
                 .and_then(|s| s.split_once('/'))
-                .filter(|(k, _)| ["identity", "configuration-set", "template"].contains(k))
+                .filter(|(k, _)| ["identity", "configuration-set", "template", "tenant", "multi-region-endpoint"].contains(k))
                 .ok_or_else(|| invalid("Invalid resource ARN"))?;
+            let n=if kind=="tenant" {n.split_once('/').map(|(name,_)|name).ok_or_else(||invalid("Invalid tenant ARN"))?}else{n};
             let mut v = load(db, ctx, kind, n)?;
+            if kind=="tenant" && v["TenantArn"]!=supplied {return Err(Error::new("NotFoundException","Tenant ARN does not exist"));}
             let mut current = v.get("Tags").cloned().unwrap_or(json!([]));
             if action == "TagResource" {
                 for row in tags(input.get("Tags"))?.as_array().unwrap() {
@@ -746,7 +758,7 @@ fn selected_template(
         e
     })
 }
-fn verified(db: &Connection, ctx: &Context, address: &str) -> Result<Option<Value>, Error> {
+fn verified(db: &Connection, ctx: &Context, address: &str) -> Result<Option<(Value, String)>, Error> {
     let (_, host) = address
         .rsplit_once('@')
         .ok_or_else(|| invalid("Invalid sender"))?;
@@ -761,7 +773,7 @@ fn verified(db: &Connection, ctx: &Context, address: &str) -> Result<Option<Valu
     }
     for n in names {
         match load(db, ctx, "identity", &n) {
-            Ok(v) => return Ok(Some(v)),
+            Ok(v) => return Ok(Some((v,n))),
             Err(e) if e.code == "NotFoundException" => {}
             Err(e) => return Err(e),
         }
@@ -795,6 +807,10 @@ fn render(template: &Value, data: &str) -> Result<Value, Error> {
     Ok(message)
 }
 fn send(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    let routed=endpoints::route(db,ctx,input)?;
+    send_local(db,&routed,action,input)
+}
+fn send_local(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     use mailparse::MailHeaderMap;
     if dispatch(db, ctx, "GetAccountSendingEnabled", &json!({}))?["Enabled"] == false {
         return Err(Error::new(
@@ -808,7 +824,6 @@ fn send(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
         "ReturnPathArn",
         "FeedbackForwardingEmailAddressIdentityArn",
         "ListManagementOptions",
-        "TenantName",
     ] {
         if input.get(key).is_some() {
             return Err(Error::unsupported(&format!("SES {key}")));
@@ -948,7 +963,7 @@ fn send(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
     }
     let source = source.ok_or_else(|| invalid("Sender is required"))?;
     let sender = mailbox(&source)?;
-    let identity = verified(db, ctx, &sender)?.ok_or_else(|| {
+    let (identity,identity_name) = verified(db, ctx, &sender)?.ok_or_else(|| {
         Error::new(
             "MessageRejected",
             "Email address is not verified in this account and region",
@@ -1001,6 +1016,10 @@ fn send(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
         }
         record["ConfigurationSetName"] = json!(n);
     }
+    let tenant=tenants::sending(db,ctx,input,&identity_name,config)?;
+    if let Some(tenant)=tenant.as_ref(){record["TenantName"]=tenant["TenantName"].clone();record["TenantId"]=tenant["TenantId"].clone();}
+    suppression::apply(db,ctx,tenant.as_ref(),config,&destination,&mut record)?;
+    if let Some(id)=input.get("EndpointId"){record["EndpointId"]=id.clone();record["SendingRegion"]=json!(ctx.region);}
     record["Tags"]=bulk::email_tags(input.get("EmailTags").or_else(||input.get("Tags")).unwrap_or(&Value::Null))?;
     record["Source"] = json!(source);
     if raw.is_none() {

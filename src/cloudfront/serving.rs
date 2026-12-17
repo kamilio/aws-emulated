@@ -29,7 +29,7 @@ pub(super) fn matches(pattern: &str, value: &str) -> bool {
     }
     i == p.len()
 }
-fn normalize(path: &str) -> String {
+pub(super) fn normalize(path: &str) -> String {
     let mut parts = Vec::new();
     for part in path.split('/') {
         match part {
@@ -226,6 +226,7 @@ pub(super) fn select(
     }
     if let Some((doc, partition, account)) = &mut selected {
         standard_logs::snapshot(&db, doc, partition, account)?;
+        super::realtime_logs::snapshot(&db,doc,&super::standard_logs::context(partition,account.clone()))?;
     }
     Ok(selected)
 }
@@ -594,7 +595,7 @@ async fn serve(
     }
     Ok(Response::from_parts(parts, body))
 }
-fn select_behavior<'a>(config: &'a Value, normalized: &str) -> &'a Value {
+pub(super) fn select_behavior<'a>(config: &'a Value, normalized: &str) -> &'a Value {
     items(&config["CacheBehaviors"])
         .iter()
         .find(|b| {
