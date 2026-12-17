@@ -1,5 +1,4 @@
-//! Regional Transit Gateway control plane. Attachments and packet forwarding
-//! are separate operations and remain unsupported.
+//! Regional Transit Gateway control plane; packet forwarding is unsupported.
 use super::*;
 
 const GATEWAY: &str = "transit-gateway";
@@ -135,6 +134,12 @@ pub(super) fn control(
                     "Change the gateway defaults before deleting this table",
                 ));
             }
+            for kind in ["transit-gateway-association", "transit-gateway-propagation"] {
+                if list(db,ctx,kind)?.iter().any(|a|a["transitGatewayRouteTableId"]==id) {
+                    return Err(Error::new("DependencyViolation","Route table has attachment associations or propagations"));
+                }
+            }
+            transit_routes::clear(db, ctx, id)?;
             remove(db, ctx, TABLE, id)?;
             row["state"] = json!("deleted");
             return Ok(json!({"transitGatewayRouteTable":row}));
@@ -156,10 +161,14 @@ pub(super) fn control(
         load(db, ctx, GATEWAY, &id)?
     };
     if action == "DeleteTransitGateway" {
+        if list(db,ctx,"transit-gateway-attachment")?.iter().any(|a|a["transitGatewayId"]==id) {
+            return Err(Error::new("DependencyViolation","Transit gateway has VPC attachments"));
+        }
         for row in list(db, ctx, TABLE)?
             .iter()
             .filter(|r| r["transitGatewayId"] == id)
         {
+            transit_routes::clear(db, ctx, text(row, "transitGatewayRouteTableId"))?;
             remove(db, ctx, TABLE, text(row, "transitGatewayRouteTableId"))?;
         }
         remove(db, ctx, GATEWAY, &id)?;

@@ -13,6 +13,8 @@ mod defaults;
 mod dhcp;
 mod egress;
 mod transit;
+mod transit_attachments;
+mod transit_routes;
 mod endpoints;
 pub(crate) mod privatelink;
 pub(crate) mod flow_logs;
@@ -331,6 +333,10 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         action if prefix_lists::handles(action) => prefix_lists::control(&tx, ctx, action, input),
         action if dhcp::handles(action) => dhcp::control(&tx, ctx, action, input),
         action if endpoints::handles(action) => endpoints::control(&tx, ctx, action, input),
+        "CreateTransitGatewayVpcAttachment" | "DescribeTransitGatewayVpcAttachments" | "ModifyTransitGatewayVpcAttachment" | "DeleteTransitGatewayVpcAttachment" | "DescribeTransitGatewayAttachments"
+        | "AssociateTransitGatewayRouteTable" | "DisassociateTransitGatewayRouteTable" | "GetTransitGatewayRouteTableAssociations"
+        | "EnableTransitGatewayRouteTablePropagation" | "DisableTransitGatewayRouteTablePropagation" | "GetTransitGatewayRouteTablePropagations" | "GetTransitGatewayAttachmentPropagations" => transit_attachments::control(&tx,ctx,action,input),
+        "CreateTransitGatewayRoute" | "ReplaceTransitGatewayRoute" | "DeleteTransitGatewayRoute" | "SearchTransitGatewayRoutes" => transit_routes::control(&tx,ctx,action,input),
         "CreateTransitGateway" | "ModifyTransitGateway" | "DeleteTransitGateway"
         | "DescribeTransitGateways" | "CreateTransitGatewayRouteTable"
         | "DeleteTransitGatewayRouteTable" | "DescribeTransitGatewayRouteTables" =>
@@ -403,6 +409,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         "DeleteVpc" => {
             let vpc = required(input, "VpcId")?;
             load(&tx, ctx, "vpc", vpc)?;
+            if list(&tx,ctx,"transit-gateway-attachment")?.iter().any(|a|a["vpcId"]==vpc) {
+                return Err(Error::new("DependencyViolation","VPC has a transit gateway attachment"));
+            }
             check_elbv2_dependency(&tx, ctx, "$.VpcId", "$", vpc)?;
             if list(&tx, ctx, "subnet")?
                 .iter()
@@ -509,6 +518,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         "DeleteSubnet" => {
             let id = required(input, "SubnetId")?;
             load(&tx, ctx, "subnet", id)?;
+            if list(&tx,ctx,"transit-gateway-attachment")?.iter().any(|a|a["subnetIds"].as_array().is_some_and(|ids|ids.iter().any(|v|v==id))) {
+                return Err(Error::new("DependencyViolation","Subnet is used by a transit gateway attachment"));
+            }
             check_eks_dependency(&tx, ctx, "subnetIds", id)?;
             check_msk_dependency(&tx, ctx, "clientSubnets", id)?;
             check_vpc_link_dependency(&tx, ctx, "$.subnetIds", id)?;
