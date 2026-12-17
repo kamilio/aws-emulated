@@ -1,4 +1,4 @@
-//! Independent native PostgreSQL hot standbys and recoverable promotion.
+//! Independent native database replicas and recoverable promotion.
 use super::*;
 
 pub(super) fn is_replica(doc: &Value) -> bool {
@@ -28,9 +28,11 @@ pub(super) async fn create_replica(
     let mut live = runtime.children.lock().await;
     let source_name = instance_name(ctx, required(input, "SourceDBInstanceIdentifier")?)?;
     let mut source = load(&*store.lock()?, ctx, "db", &source_name)?;
-    if source["Engine"] != "postgres" || runtime.pglite.is_some() {
+    if !matches!(text(&source, "Engine"), Some("postgres" | "mysql"))
+        || source["Engine"] == "postgres" && runtime.pglite.is_some()
+    {
         return Err(Error::unsupported(
-            "Instance read replicas require native PostgreSQL; MySQL and Aurora instance sources are not supported",
+            "Instance read replicas require native PostgreSQL or MySQL; Aurora instance sources are not supported",
         ));
     }
     if is_replica(&source) || source["MultiAZ"] == true || source["StorageEncrypted"] == true {
@@ -103,6 +105,7 @@ pub(super) async fn create_replica(
         .as_object_mut()
         .unwrap()
         .remove("SourceDBInstanceIdentifier");
+    fields["Engine"] = source["Engine"].clone();
     fields["DBInstanceClass"] =
         json!(text(input, "DBInstanceClass").unwrap_or(required(&source, "DBInstanceClass")?));
     fields["DBParameterGroupName"] = json!(group);
@@ -218,7 +221,11 @@ async fn start(
             "Replica source has been replaced",
         ));
     }
-    readers::start_reader(runtime, live, &source, doc).await?;
+    if mysql::engine(doc) {
+        mysql::replicas::start(runtime, live, &source, doc).await?;
+    } else {
+        readers::start_reader(runtime, live, &source, doc).await?;
+    }
     runtime.start(live, doc).await?;
     doc["DBInstanceStatus"] = json!("available");
     doc["Local"]["Initialized"] = json!(true);
@@ -242,6 +249,9 @@ pub(super) fn detach(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), 
         .as_array_mut()
         .unwrap()
         .retain(|name| *name != doc["DBInstanceIdentifier"]);
+    if mysql::engine(doc) {
+        return save(db, ctx, "db", name, &source);
+    }
     if !source["Local"]["ReplicaSlotsToDrop"].is_array() {
         source["Local"]["ReplicaSlotsToDrop"] = json!([]);
     }
@@ -365,82 +375,86 @@ async fn finish_promotion(
 ) -> Result<(), Error> {
     runtime.start(live, doc).await?;
     let source_name = required(doc, "ReadReplicaSourceDBInstanceIdentifier")?.to_owned();
-    if runtime
-        .admin_sql(doc, "SELECT pg_is_in_recovery()")
-        .await?
-        .trim()
-        == "t"
-    {
-        let source = {
-            let db = store.lock()?;
-            load(&db, ctx, "db", &source_name)
-        };
-        if let Ok(source) = source {
-            if matches!(
-                text(&source, "DBInstanceStatus"),
-                Some("available" | "deleting")
-            ) && source["Local"]["Id"] == doc["Local"]["StandbySource"]
-            {
-                let running = live
-                    .get_mut(required(&source["Local"], "Id")?)
-                    .is_some_and(|child| child.try_wait().is_ok_and(|exit| exit.is_none()));
-                if running {
-                    if wait {
-                        readers::catch_up_reader(runtime, &source, doc).await?;
-                    } else {
-                        let lsn = runtime
-                            .admin_sql(&source, "SELECT pg_current_wal_lsn()")
-                            .await?;
-                        if runtime
-                            .admin_sql(
-                                doc,
-                                &format!(
-                                    "SELECT pg_last_wal_replay_lsn()>={}::pg_lsn",
-                                    quote(lsn.trim())
-                                ),
-                            )
-                            .await?
-                            .trim()
-                            != "t"
-                        {
-                            return Err(Error::new(
-                                "InvalidDBInstanceState",
-                                "Read replica promotion is waiting for WAL replay",
-                            ));
+    if mysql::engine(doc) {
+        mysql::replicas::promote(runtime, store, ctx, live, doc, wait).await?;
+    } else {
+        if runtime
+            .admin_sql(doc, "SELECT pg_is_in_recovery()")
+            .await?
+            .trim()
+            == "t"
+        {
+            let source = {
+                let db = store.lock()?;
+                load(&db, ctx, "db", &source_name)
+            };
+            if let Ok(source) = source {
+                if matches!(
+                    text(&source, "DBInstanceStatus"),
+                    Some("available" | "deleting")
+                ) && source["Local"]["Id"] == doc["Local"]["StandbySource"]
+                {
+                    let running = live
+                        .get_mut(required(&source["Local"], "Id")?)
+                        .is_some_and(|child| child.try_wait().is_ok_and(|exit| exit.is_none()));
+                    if running {
+                        if wait {
+                            readers::catch_up_reader(runtime, &source, doc).await?;
+                        } else {
+                            let lsn = runtime
+                                .admin_sql(&source, "SELECT pg_current_wal_lsn()")
+                                .await?;
+                            if runtime
+                                .admin_sql(
+                                    doc,
+                                    &format!(
+                                        "SELECT pg_last_wal_replay_lsn()>={}::pg_lsn",
+                                        quote(lsn.trim())
+                                    ),
+                                )
+                                .await?
+                                .trim()
+                                != "t"
+                            {
+                                return Err(Error::new(
+                                    "InvalidDBInstanceState",
+                                    "Read replica promotion is waiting for WAL replay",
+                                ));
+                            }
                         }
                     }
                 }
             }
-        }
-        if runtime
-            .admin_sql(
-                doc,
-                if wait {
-                    "SELECT pg_promote(true,10)"
-                } else {
-                    "SELECT pg_promote(false,10)"
-                },
-            )
-            .await?
-            .trim()
-            != "t"
-        {
-            return Err(runtime_error("PostgreSQL read replica promotion timed out"));
-        }
-        if !wait
-            && runtime
-                .admin_sql(doc, "SELECT pg_is_in_recovery()")
+            if runtime
+                .admin_sql(
+                    doc,
+                    if wait {
+                        "SELECT pg_promote(true,10)"
+                    } else {
+                        "SELECT pg_promote(false,10)"
+                    },
+                )
                 .await?
                 .trim()
-                == "t"
-        {
-            return Err(Error::new(
-                "InvalidDBInstanceState",
-                "Read replica promotion is still in progress",
-            ));
+                != "t"
+            {
+                return Err(runtime_error("PostgreSQL read replica promotion timed out"));
+            }
+            if !wait
+                && runtime
+                    .admin_sql(doc, "SELECT pg_is_in_recovery()")
+                    .await?
+                    .trim()
+                    == "t"
+            {
+                return Err(Error::new(
+                    "InvalidDBInstanceState",
+                    "Read replica promotion is still in progress",
+                ));
+            }
         }
+        readers::clear_recovery_configuration(&runtime.directory(doc)?.join("pgdata"))?;
     }
-    readers::clear_recovery_configuration(&runtime.directory(doc)?.join("pgdata"))?;
     let original = doc.clone();
     doc["BackupRetentionPeriod"] = doc["Local"]["Promotion"]["BackupRetentionPeriod"].clone();
     doc["PreferredBackupWindow"] = doc["Local"]["Promotion"]["PreferredBackupWindow"].clone();

@@ -1,4 +1,4 @@
-//! Aurora readers use separate MySQL instances and native GTID replication.
+//! Independent MySQL readers use native GTID replication.
 use super::*;
 
 pub(in crate::rds::instances) async fn start(
@@ -73,5 +73,79 @@ pub(in crate::rds::instances) async fn catch_up(
     {
         return Err(runtime_error("MySQL replica replay timed out"));
     }
+    Ok(())
+}
+
+pub(in crate::rds::instances) async fn promote(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    live: &mut HashMap<String, Child>,
+    doc: &Value,
+    wait: bool,
+) -> Result<(), Error> {
+    // RESET REPLICA is durable. A replayed catalog commit must not reconnect a
+    // promoted database or discard writes made after its native promotion.
+    if runtime
+        .admin_sql(
+            doc,
+            "SELECT count(*) FROM performance_schema.replication_connection_configuration",
+        )
+        .await?
+        .trim()
+        != "0"
+    {
+        runtime.admin_sql(doc, "START REPLICA").await?;
+        let source = {
+            let db = store.lock()?;
+            load(
+                &db,
+                ctx,
+                "db",
+                required(doc, "ReadReplicaSourceDBInstanceIdentifier")?,
+            )
+        };
+        if let Ok(source) = source {
+            if source["Local"]["Id"] == doc["Local"]["StandbySource"]
+                && live
+                    .get_mut(required(&source["Local"], "Id")?)
+                    .is_some_and(|child| child.try_wait().is_ok_and(|exit| exit.is_none()))
+            {
+                if wait {
+                    catch_up(runtime, &source, doc).await?;
+                } else {
+                    let gtid = runtime
+                        .admin_sql(&source, "SELECT @@GLOBAL.gtid_executed")
+                        .await?;
+                    if runtime
+                        .admin_sql(
+                            doc,
+                            &format!(
+                                "SELECT GTID_SUBSET({},@@GLOBAL.gtid_executed)",
+                                literal(gtid.trim())
+                            ),
+                        )
+                        .await?
+                        .trim()
+                        != "1"
+                    {
+                        return Err(Error::new(
+                            "InvalidDBInstanceState",
+                            "Read replica promotion is waiting for GTID replay",
+                        ));
+                    }
+                }
+            }
+        }
+        runtime
+            .admin_sql(doc, "STOP REPLICA; RESET REPLICA ALL")
+            .await?;
+    }
+    runtime
+        .admin_sql(
+            doc,
+            "SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF",
+        )
+        .await?;
     Ok(())
 }

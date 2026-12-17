@@ -324,6 +324,12 @@ pub(super) async fn start(
         if directory.join("mysql-init.sql").exists() {
             fs::remove_file(directory.join("mysql-init.sql")).map_err(runtime_error)?;
         }
+        if read_replicas::is_replica(document)
+            && document["Local"].get("Promotion").is_none()
+            && sql(runtime, &directory, "SELECT count(*) FROM performance_schema.replication_connection_configuration").await?.trim() != "0"
+        {
+            sql(runtime, &directory, "START REPLICA").await?;
+        }
         // Publish application sessions only after bootstrap or binlog recovery.
         sql(runtime, &directory, "SET GLOBAL offline_mode=OFF").await?;
         Ok(())

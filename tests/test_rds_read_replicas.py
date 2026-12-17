@@ -10,7 +10,6 @@ import pytest
 
 from test_rds import client, error
 from test_rds_instances import postgres, sql
-from test_rds_mysql import mysql
 
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL')
 
@@ -184,13 +183,3 @@ def test_restart_finishes_interrupted_promotion_without_reseeding_promoted_write
     assert admin(postgres,state,source,'SELECT count(*) FROM pg_replication_slots')=='0'
     assert sql(postgres,other,state,'SELECT 1')=='1'
     for name in ['source','replica','unrelated']:api.delete_db_instance(DBInstanceIdentifier=name,SkipFinalSnapshot=True)
-
-
-@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_MYSQL')!='1',reason='Requires native MySQL')
-def test_mysql_read_replica_creation_remains_explicitly_unsupported(emulator,mysql):
-    from test_rds_mysql import create as create_mysql
-    _,endpoint,_=emulator('--mysql-server',mysql[0],'--mysql-client',mysql[1]);api=client(endpoint)
-    create_mysql(api)
-    error('NotImplemented',api.create_db_instance_read_replica,DBInstanceIdentifier='replica',SourceDBInstanceIdentifier='application')
-    assert not api.describe_db_engine_versions(Engine='mysql')['DBEngineVersions'][0]['SupportsReadReplica']
-    api.delete_db_instance(DBInstanceIdentifier='application',SkipFinalSnapshot=True)
