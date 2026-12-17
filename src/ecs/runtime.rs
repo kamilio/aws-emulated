@@ -181,7 +181,7 @@ impl Tasks {
         }
         if !matches!(
             action,
-            "RunTask" | "StartTask" | "DescribeTasks" | "ListTasks" | "StopTask"
+            "RunTask" | "StartTask" | "DescribeTasks" | "ListTasks" | "StopTask" | "SubmitTaskStateChange" | "SubmitContainerStateChange"
         ) {
             return super::handle(&self.store, ctx, action, input);
         }
@@ -340,7 +340,22 @@ impl Tasks {
                     ));
                 }
                 validate_run(tx, ctx, &launch_request, &definition)?;
-                if let Some(local) = &self.local { local.validate(&definition, tx, count)?; }
+                let mut external = BTreeSet::new();
+                if action == "StartTask" {
+                    for target in input["containerInstances"].as_array().expect("resolved instances") {
+                        let id = target.as_str().expect("instance ARN");
+                        let instance = instances::resource(tx, ctx, id)?;
+                        if instance["attributes"].as_array().is_some_and(|attrs| attrs.iter().any(|a| a["name"] == "ecs.capability.external")) {
+                            if definition["networkMode"] == "awsvpc" {
+                                return Err(invalid("EXTERNAL does not support awsvpc"));
+                            }
+                            external.insert(id);
+                        }
+                    }
+                }
+                if let Some(local) = &self.local && count > external.len() as u64 {
+                    local.validate(&definition, tx, count - external.len() as u64)?;
+                }
                 if daemon.is_none(){secrets::validate_sources(tx, &definition, self.discovery_enabled())?;}
                 credentials::validate_source(tx, &definition, self.discovery_enabled())?;
                 let mut service_balancers = json!([]);
@@ -486,6 +501,10 @@ impl Tasks {
                         }
                     }
                     let mut internal = json!({"registrySource":registry_source,"balancerSource":balancer_source,"balancerToken":balancer_token,"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
+                    if task["containerInstanceArn"].as_str().is_some_and(|id| external.contains(id)) {
+                        task["launchType"] = json!("EXTERNAL");
+                        internal["external"] = json!(true);
+                    }
                     if let Some(reference) = input.get("referenceId") {
                         internal["referenceId"] = reference.clone();
                     }
@@ -501,7 +520,7 @@ impl Tasks {
                             network::allocate(tx, ctx, input, &mut task, &self.owner, &definition, prepared)?;
                         dns::allocate(self, ctx, &mut internal)?;
                     }
-                    if definition.get("taskRoleArn").is_some() {
+                    if internal["external"] != true && definition.get("taskRoleArn").is_some() {
                         internal["credentials"] =
                             credentials::allocate(tx, ctx, &task, &internal, &self.owner, prepared)?;
                     }
@@ -606,6 +625,9 @@ impl Tasks {
                     values.push(task["taskArn"].clone());
                 }
                 page(ctx, action, input, "taskArns", values)?
+            }
+            "SubmitTaskStateChange" | "SubmitContainerStateChange" => {
+                state_changes::submit(tx, ctx, cluster_arn, action, input)?
             }
             "StopTask" => {
                 let mut task = load_task(tx, ctx, cluster_arn, required(input, "task")?)?;
@@ -774,7 +796,7 @@ impl Tasks {
         definitions::purge(&*self.store.lock()?)?;
         let rows = {
             let db = self.store.lock()?;
-            let mut stmt=db.prepare("SELECT arn,document,internal FROM ecs_tasks WHERE json_extract(internal,'$.cleaned')=0 ORDER BY arn")?;
+            let mut stmt=db.prepare("SELECT arn,document,internal FROM ecs_tasks WHERE json_extract(internal,'$.cleaned')=0 AND json_extract(internal,'$.external') IS NOT 1 ORDER BY arn")?;
             stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1708,7 +1730,7 @@ impl Tasks {
         }
     }
 }
-fn load_task(db: &Connection, ctx: &Context, cluster: &str, id: &str) -> Result<Value, Error> {
+pub(super) fn load_task(db: &Connection, ctx: &Context, cluster: &str, id: &str) -> Result<Value, Error> {
     let arn = if id.starts_with("arn:") {
         id.to_owned()
     } else {

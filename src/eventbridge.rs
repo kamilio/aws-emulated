@@ -139,22 +139,34 @@ pub fn put_stepfunctions_event(store: &Store, ctx: &Context, event: &Value) -> R
 pub fn put_ecs_hook_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value, Error> {
     let detail = &event["detail"];
     let prefix = format!("arn:{}:ecs:{}:{}:",ctx.partition(),ctx.region,ctx.account);
-    let service = required(detail,"serviceArn")?.strip_prefix(&format!("{prefix}service/"))
-        .filter(|v| v.split_once('/').is_some_and(|(cluster,name)| !cluster.is_empty() && !name.is_empty() && !name.contains('/')))
-        .ok_or_else(|| invalid("Invalid ECS hook service ARN"))?;
-    let cluster = service.split('/').next().expect("cluster");
-    if event["source"] != "aws.ecs" || event["version"] != "0" || event["account"] != ctx.account || event["region"] != ctx.region
-        || event["detail-type"] != "ECS Hook State Change" || detail["hookType"] != "PAUSE"
-        || uuid::Uuid::parse_str(required(event,"id")?).is_err()
-        || chrono::DateTime::parse_from_rfc3339(required(event,"time")?).is_err()
-        || chrono::DateTime::parse_from_rfc3339(required(detail,"expiresAt")?).is_err()
-        || chrono::DateTime::parse_from_rfc3339(required(detail,"updatedAt")?).is_err()
-        || detail["clusterArn"] != format!("{prefix}cluster/{cluster}")
-        || required(detail,"serviceDeploymentArn")?.strip_prefix(&format!("{prefix}service-deployment/{service}/")).is_none_or(str::is_empty)
-        || !matches!(detail["eventName"].as_str(), Some("HOOK_AWAITING_ACTION" | "HOOK_SUCCEEDED" | "HOOK_FAILED" | "HOOK_TIMED_OUT")) {
-        return Err(invalid("Invalid ECS hook event envelope"));
+    if event["detail-type"] == "ECS Task State Change" {
+        let cluster = required(detail,"clusterArn")?.strip_prefix(&format!("{prefix}cluster/"))
+            .filter(|v| !v.is_empty() && !v.contains('/')).ok_or_else(|| invalid("Invalid ECS task cluster"))?;
+        if event["source"] != "aws.ecs" || event["version"] != "0" || event["account"] != ctx.account || event["region"] != ctx.region
+            || uuid::Uuid::parse_str(required(event,"id")?).is_err()
+            || chrono::DateTime::parse_from_rfc3339(required(event,"time")?).is_err()
+            || required(detail,"taskArn")?.strip_prefix(&format!("{prefix}task/{cluster}/")).is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+            || event["resources"] != json!([detail["taskArn"]]) {
+            return Err(invalid("Invalid ECS task event envelope"));
+        }
+    } else {
+        let service = required(detail,"serviceArn")?.strip_prefix(&format!("{prefix}service/"))
+            .filter(|v| v.split_once('/').is_some_and(|(cluster,name)| !cluster.is_empty() && !name.is_empty() && !name.contains('/')))
+            .ok_or_else(|| invalid("Invalid ECS hook service ARN"))?;
+        let cluster = service.split('/').next().expect("cluster");
+        if event["source"] != "aws.ecs" || event["version"] != "0" || event["account"] != ctx.account || event["region"] != ctx.region
+            || event["detail-type"] != "ECS Hook State Change" || detail["hookType"] != "PAUSE"
+            || uuid::Uuid::parse_str(required(event,"id")?).is_err()
+            || chrono::DateTime::parse_from_rfc3339(required(event,"time")?).is_err()
+            || chrono::DateTime::parse_from_rfc3339(required(detail,"expiresAt")?).is_err()
+            || chrono::DateTime::parse_from_rfc3339(required(detail,"updatedAt")?).is_err()
+            || detail["clusterArn"] != format!("{prefix}cluster/{cluster}")
+            || required(detail,"serviceDeploymentArn")?.strip_prefix(&format!("{prefix}service-deployment/{service}/")).is_none_or(str::is_empty)
+            || !matches!(detail["eventName"].as_str(), Some("HOOK_AWAITING_ACTION" | "HOOK_SUCCEEDED" | "HOOK_FAILED" | "HOOK_TIMED_OUT")) {
+            return Err(invalid("Invalid ECS hook event envelope"));
+        }
+        required(detail,"hookId")?;
     }
-    required(detail,"hookId")?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     default_bus(&tx,ctx)?;

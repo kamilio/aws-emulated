@@ -33,6 +33,7 @@ mod protection;
 mod agent;
 mod restart;
 mod runtime;
+mod state_changes;
 mod native;
 mod local;
 #[cfg(feature = "discovery")]

@@ -259,7 +259,7 @@ impl Local {
                     return Err(Error::unsupported("Local ECS supports fixed matching TCP ports on the essential runtime only"));
                 }
                 if count != 1 { return Err(Error::unsupported("Local ECS fixed ports require one task per host port")); }
-                let occupied: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks t,json_each(t.internal,'$.definition.containerDefinitions') c,json_each(c.value,'$.portMappings') p WHERE json_extract(t.internal,'$.local')=1 AND json_extract(t.internal,'$.cleaned')=0 AND json_extract(p.value,'$.hostPort')=?1)", [port["hostPort"].as_i64()], |r|r.get(0))?;
+                let occupied: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks t,json_each(t.internal,'$.definition.containerDefinitions') c,json_each(c.value,'$.portMappings') p WHERE json_extract(t.internal,'$.local')=1 AND json_extract(t.internal,'$.external') IS NOT 1 AND json_extract(t.internal,'$.cleaned')=0 AND json_extract(p.value,'$.hostPort')=?1)", [port["hostPort"].as_i64()], |r|r.get(0))?;
                 if occupied { return Err(invalid("Local ECS host port is already assigned to a task")); }
             }
             if let Some(directory) = c.get("workingDirectory").filter(|v| !v.is_null()) {
@@ -303,7 +303,7 @@ impl Local {
         let (running, known) = &mut *state;
         let rows = {
             let db = tasks.store.lock()?;
-            let mut statement = db.prepare("SELECT document,internal FROM ecs_tasks WHERE json_extract(internal,'$.cleaned')=0 ORDER BY arn")?;
+            let mut statement = db.prepare("SELECT document,internal FROM ecs_tasks WHERE json_extract(internal,'$.cleaned')=0 AND json_extract(internal,'$.external') IS NOT 1 ORDER BY arn")?;
             statement
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?
