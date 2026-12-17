@@ -163,6 +163,34 @@ fn repository(db: &Connection, ctx: &Context, name: &str) -> Result<(i64, Value)
     document["repositoryUri"] = json!(repository_uri(ctx, name));
     Ok((id, document))
 }
+fn create_repository(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    input: &Value,
+) -> Result<(i64, Value), Error> {
+    let encryption = input
+        .get("encryptionConfiguration")
+        .cloned()
+        .unwrap_or(json!({"encryptionType":"AES256"}));
+    if encryption["encryptionType"] != "AES256" || encryption.get("kmsKey").is_some() {
+        return Err(Error::unsupported("ECR KMS repository encryption"));
+    }
+    let tags = tags(input.get("tags"))?;
+    let mut document = json!({"repositoryArn":format!("arn:{}:ecr:{}:{}:repository/{name}",ctx.partition(),ctx.region,ctx.account),"registryId":ctx.account,"repositoryName":name,"repositoryUri":repository_uri(ctx,name),"createdAt":now(),"encryptionConfiguration":encryption,"imageScanningConfiguration":scanning(input)?});
+    mutability(input, &mut document)?;
+    db.execute(
+        "INSERT INTO ecr_repositories(account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5)",
+        params![
+            ctx.account,
+            ctx.region,
+            name,
+            document.to_string(),
+            serde_json::to_string(&tags)?
+        ],
+    )?;
+    Ok((db.last_insert_rowid(), document))
+}
 fn save(db: &Connection, id: i64, document: &Value) -> Result<(), Error> {
     db.execute(
         "UPDATE ecr_repositories SET document=?2 WHERE id=?1",
@@ -318,10 +346,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
-        "CreateRepositoryCreationTemplate" | "UpdateRepositoryCreationTemplate"
-        | "DeleteRepositoryCreationTemplate" | "DescribeRepositoryCreationTemplates" => {
-            templates::api(&tx, ctx, action, input)?
-        }
+        "CreateRepositoryCreationTemplate"
+        | "UpdateRepositoryCreationTemplate"
+        | "DeleteRepositoryCreationTemplate"
+        | "DescribeRepositoryCreationTemplates" => templates::api(&tx, ctx, action, input)?,
         "GetAuthorizationToken" => {
             if let Some(ids) = input.get("registryIds") {
                 let ids = ids
@@ -364,17 +392,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     "Repository already exists",
                 ));
             }
-            let encryption = input
-                .get("encryptionConfiguration")
-                .cloned()
-                .unwrap_or(json!({"encryptionType":"AES256"}));
-            if encryption["encryptionType"] != "AES256" || encryption.get("kmsKey").is_some() {
-                return Err(Error::unsupported("ECR KMS repository encryption"));
-            }
-            let tags = tags(input.get("tags"))?;
-            let mut document = json!({"repositoryArn":format!("arn:{}:ecr:{}:{}:repository/{name}",ctx.partition(),ctx.region,ctx.account),"registryId":ctx.account,"repositoryName":name,"repositoryUri":repository_uri(ctx,name),"createdAt":now(),"encryptionConfiguration":encryption,"imageScanningConfiguration":scanning(input)?});
-            mutability(input, &mut document)?;
-            tx.execute("INSERT INTO ecr_repositories(account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,name,document.to_string(),serde_json::to_string(&tags)?])?;
+            let (_, document) = create_repository(&tx, ctx, name, input)?;
             json!({"repository":document})
         }
         "DescribeRepositories" => {

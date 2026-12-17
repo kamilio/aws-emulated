@@ -434,13 +434,62 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
             ));
         };
     let repo_name = scope(&ctx, name)?;
-    let (repo, _) = repository(&*store.lock()?, &ctx, repo_name)?;
-    match (operation, method.as_str()) {
-        ("upload", "POST") if reference.is_empty() => {
+    let previous = match repository(&*store.lock()?, &ctx, repo_name) {
+        Ok((id, _)) => Some(id),
+        Err(error) if error.code == "RepositoryNotFoundException" => None,
+        Err(error) => return Err(error),
+    };
+    if operation == "manifest" && method == Method::PUT {
+        let bytes = axum::body::to_bytes(body, 4 * 1024 * 1024)
+            .await
+            .map_err(|_| invalid("Invalid or oversized image manifest"))?;
+        let manifest =
+            std::str::from_utf8(&bytes).map_err(|_| invalid("Image manifest must be UTF-8"))?;
+        let media = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().expect("media type"));
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        // Policy changes made while the request body was arriving apply to this write.
+        let (repo, document) = templates::on_push(&tx, &ctx, repo_name)?;
+        if previous.is_some_and(|id| id != repo) {
+            return Err(Error::new(
+                "RepositoryNotFoundException",
+                "Repository was replaced during the upload",
+            ));
+        }
+        let (digest, _) = images::put(
+            &tx,
+            repo,
+            &document,
+            manifest,
+            media,
+            (!valid_digest(reference)).then_some(reference),
+            valid_digest(reference).then_some(reference),
+        )?;
+        tx.commit()?;
+        return response(
+            StatusCode::CREATED,
+            &[
+                ("location", format!("/v2/{name}/manifests/{digest}")),
+                ("docker-content-digest", digest),
+            ],
+            Body::empty(),
+        );
+    }
+    if operation == "upload" && method == Method::POST && reference.is_empty() {
+        if previous.is_none() && query.contains_key("digest") {
+            return Err(Error::unsupported(
+                "ECR create-on-push monolithic upload; initiate a multipart upload first",
+            ));
+        }
+        let (repo, id) = {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            let (repo, _) = templates::on_push(&tx, &ctx, repo_name)?;
             if let (Some(digest), Some(from)) = (query.get("mount"), query.get("from")) {
                 let source = scope(&ctx, from)?;
-                let mut db = store.lock()?;
-                let tx = db.transaction()?;
                 if let Ok((source, _)) = repository(&tx, &ctx, source)
                     && blobs::mount(&tx, source, repo, digest)?
                 {
@@ -455,29 +504,34 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
                     );
                 }
             }
-            let id = blobs::initiate(&*store.lock()?, repo)?;
-            if let Some(digest) = query.get("digest") {
-                append(&store, repo, &id, &headers, body).await?;
-                let mut db = store.lock()?;
-                let tx = db.transaction()?;
-                blobs::complete(&tx, repo, &id, digest)?;
-                tx.commit()?;
-                response(
-                    StatusCode::CREATED,
-                    &[
-                        ("location", format!("/v2/{name}/blobs/{digest}")),
-                        ("docker-content-digest", digest.clone()),
-                    ],
-                    Body::empty(),
-                )
-            } else {
-                response(
-                    StatusCode::ACCEPTED,
-                    &upload_headers(name, &id, 0),
-                    Body::empty(),
-                )
-            }
-        }
+            let id = blobs::initiate(&tx, repo)?;
+            tx.commit()?;
+            (repo, id)
+        };
+        return if let Some(digest) = query.get("digest") {
+            append(&store, repo, &id, &headers, body).await?;
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            blobs::complete(&tx, repo, &id, digest)?;
+            tx.commit()?;
+            response(
+                StatusCode::CREATED,
+                &[
+                    ("location", format!("/v2/{name}/blobs/{digest}")),
+                    ("docker-content-digest", digest.clone()),
+                ],
+                Body::empty(),
+            )
+        } else {
+            response(
+                StatusCode::ACCEPTED,
+                &upload_headers(name, &id, 0),
+                Body::empty(),
+            )
+        };
+    }
+    let (repo, _) = repository(&*store.lock()?, &ctx, repo_name)?;
+    match (operation, method.as_str()) {
         ("upload", "PATCH" | "PUT") if !reference.is_empty() => {
             let size = append(&store, repo, reference, &headers, body).await?;
             if method == Method::PUT {
@@ -520,45 +574,6 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
             )
         }
         ("blob", "GET" | "HEAD") => blob(store, repo, reference.into(), &method, &headers),
-        ("manifest", "PUT") => {
-            let bytes = axum::body::to_bytes(body, 4 * 1024 * 1024)
-                .await
-                .map_err(|_| invalid("Invalid or oversized image manifest"))?;
-            let manifest =
-                std::str::from_utf8(&bytes).map_err(|_| invalid("Image manifest must be UTF-8"))?;
-            let media = headers
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.split(';').next().expect("media type"));
-            let mut db = store.lock()?;
-            let tx = db.transaction()?;
-            // Policy changes made while the request body was arriving apply to this write.
-            let (current, document) = repository(&tx, &ctx, repo_name)?;
-            if current != repo {
-                return Err(Error::new(
-                    "RepositoryNotFoundException",
-                    "Repository was replaced during the upload",
-                ));
-            }
-            let (digest, _) = images::put(
-                &tx,
-                repo,
-                &document,
-                manifest,
-                media,
-                (!valid_digest(reference)).then_some(reference),
-                valid_digest(reference).then_some(reference),
-            )?;
-            tx.commit()?;
-            response(
-                StatusCode::CREATED,
-                &[
-                    ("location", format!("/v2/{name}/manifests/{digest}")),
-                    ("docker-content-digest", digest),
-                ],
-                Body::empty(),
-            )
-        }
         ("manifest", "GET" | "HEAD") => {
             let (digest, media, manifest) = images::read(&*store.lock()?, repo, reference)?;
             if headers.contains_key("accept")

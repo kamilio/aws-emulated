@@ -97,3 +97,99 @@ def test_template_unsupported_fields_are_atomic(emulator, settings):
     original = api.create_repository_creation_template(prefix='test', appliedFor=['REPLICATION'])['repositoryCreationTemplate']
     fails('NotImplemented', api.update_repository_creation_template, prefix='test', description='changed', **settings)
     assert api.describe_repository_creation_templates()['repositoryCreationTemplates'] == [original]
+
+
+def test_create_on_push_selection_settings_and_restart(emulator):
+    import requests
+    from test_ecr import auth, manifest, MEDIA
+
+    _, endpoint, _ = start(emulator)
+    api = client(endpoint)
+    headers = auth(api)
+    for prefix, scenarios, mutability in [
+        ('ROOT', ['CREATE_ON_PUSH'], 'IMMUTABLE'),
+        ('team', ['CREATE_ON_PUSH'], 'MUTABLE'),
+        ('team/sub/', ['CREATE_ON_PUSH'], 'IMMUTABLE_WITH_EXCLUSION'),
+        ('team/blocked', ['REPLICATION'], 'MUTABLE'),
+    ]:
+        settings = {'imageTagMutability': mutability}
+        if mutability.endswith('_WITH_EXCLUSION'):
+            settings['imageTagMutabilityExclusionFilters'] = [{'filterType': 'WILDCARD', 'filter': 'dev-*'}]
+        api.create_repository_creation_template(
+            prefix=prefix, appliedFor=scenarios, resourceTags=[{'Key': 'template', 'Value': prefix}], **settings)
+    for name, prefix, mode in [
+        ('outside', 'ROOT', 'IMMUTABLE'), ('team', 'ROOT', 'IMMUTABLE'),
+        ('teamish/repo', 'ROOT', 'IMMUTABLE'), ('team/repo', 'team', 'MUTABLE'),
+        ('team/sub/repo', 'team/sub/', 'IMMUTABLE_WITH_EXCLUSION'),
+    ]:
+        path = endpoint + '/v2/000000000000/us-east-1/' + name
+        assert requests.head(path + '/manifests/latest', headers=headers).status_code == 404
+        fails('RepositoryNotFoundException', api.describe_repositories, repositoryNames=[name])
+        assert requests.post(path + '/blobs/uploads/', headers=headers).status_code == 202
+        repo = api.describe_repositories(repositoryNames=[name])['repositories'][0]
+        assert repo['imageTagMutability'] == mode
+        assert repo['encryptionConfiguration'] == {'encryptionType': 'AES256'}
+        assert repo['imageScanningConfiguration'] == {'scanOnPush': False}
+        assert api.list_tags_for_resource(resourceArn=repo['repositoryArn'])['tags'] == [{'Key': 'template', 'Value': prefix}]
+    path = endpoint + '/v2/000000000000/us-east-1/team/blocked/repo'
+    assert requests.post(path + '/blobs/uploads/', headers=headers).status_code == 404
+    fails('RepositoryNotFoundException', api.describe_repositories, repositoryNames=['team/blocked/repo'])
+    name = 'team/sub/repo'
+    path = endpoint + '/v2/000000000000/us-east-1/' + name
+    first = manifest(api, name)
+    second = manifest(api, name, b'{"changed":true}')
+    for tag, status in [('release', 403), ('dev-latest', 201)]:
+        url = path + '/manifests/' + tag
+        assert requests.put(url, headers={**headers, 'Content-Type': MEDIA}, data=first).status_code == 201
+        assert requests.put(url, headers={**headers, 'Content-Type': MEDIA}, data=second).status_code == status
+    api.update_repository_creation_template(prefix='team/sub/', imageTagMutability='MUTABLE', resourceTags=[])
+    emulator.stop()
+    start(emulator)
+    assert api.describe_repositories(repositoryNames=[name])['repositories'][0]['imageTagMutability'] == 'IMMUTABLE_WITH_EXCLUSION'
+    assert requests.post(path + '/blobs/uploads/', headers=headers).status_code == 202
+    assert api.describe_repositories(repositoryNames=[name])['repositories'][0]['imageTagMutability'] == 'IMMUTABLE_WITH_EXCLUSION'
+
+
+def test_create_on_push_failures_are_atomic_and_scoped(emulator):
+    import requests
+    from test_ecr import auth, sha, INDEX
+
+    _, endpoint, _ = start(emulator)
+    api = client(endpoint)
+    headers = auth(api)
+    path = endpoint + '/v2/000000000000/us-east-1/new/repo'
+    assert requests.post(path + '/blobs/uploads/', headers=headers).status_code == 404
+    api.create_repository_creation_template(prefix='ROOT', appliedFor=['CREATE_ON_PUSH'])
+    for method, suffix in [('get', '/tags/list'), ('head', '/blobs/' + sha(b'')),
+                           ('delete', '/manifests/latest'), ('patch', '/blobs/uploads/missing')]:
+        assert getattr(requests, method)(path + suffix, headers=headers).status_code == 404
+    for data in ['bad json', '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":"' + sha(b'absent') + '","mediaType":"application/vnd.oci.image.manifest.v1+json","size":10}]}']:
+        assert requests.put(path + '/manifests/latest', headers={**headers, 'Content-Type': INDEX}, data=data).status_code == 400
+        fails('RepositoryNotFoundException', api.describe_repositories, repositoryNames=['new/repo'])
+    response = requests.post(path + '/blobs/uploads/', params={'digest': sha(b'')}, headers=headers)
+    assert response.json()['errors'][0]['code'] == 'NotImplemented'
+    fails('RepositoryNotFoundException', api.describe_repositories, repositoryNames=['new/repo'])
+    for other, scope in [(client(endpoint, region='eu-west-1'), '000000000000/eu-west-1'),
+                         (client(endpoint, key='111111111111'), '111111111111/us-east-1')]:
+        assert requests.post(endpoint + '/v2/' + scope + '/new/repo/blobs/uploads/', headers=auth(other)).status_code == 404
+    assert requests.post(path + '/blobs/uploads/', headers=headers).status_code == 202
+    assert api.describe_repositories(repositoryNames=['new/repo'])['repositories'][0]['imageTagMutability'] == 'MUTABLE'
+
+
+def test_create_on_push_concurrent_initiation(emulator):
+    from concurrent.futures import ThreadPoolExecutor
+    import requests
+    from test_ecr import auth
+
+    _, endpoint, _ = start(emulator)
+    api = client(endpoint)
+    api.create_repository_creation_template(prefix='ROOT', appliedFor=['CREATE_ON_PUSH'], imageTagMutability='IMMUTABLE')
+    headers = auth(api)
+    url = endpoint + '/v2/000000000000/us-east-1/concurrent/blobs/uploads/'
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        responses = list(pool.map(lambda _: requests.post(url, headers=headers), range(4)))
+    assert [response.status_code for response in responses] == [202] * 4
+    assert len({response.headers['Location'] for response in responses}) == 4
+    repositories = api.describe_repositories()['repositories']
+    assert len(repositories) == 1
+    assert repositories[0]['imageTagMutability'] == 'IMMUTABLE'

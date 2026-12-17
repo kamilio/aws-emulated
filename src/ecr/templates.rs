@@ -178,3 +178,46 @@ pub(super) fn api(
     db.execute("INSERT INTO ecr_repository_templates(account,region,prefix,document) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,prefix) DO UPDATE SET document=excluded.document", params![ctx.account,ctx.region,name,document.to_string()])?;
     Ok(json!({"registryId":ctx.account,"repositoryCreationTemplate":document}))
 }
+
+// The caller keeps creation and the first registry write in one transaction.
+pub(super) fn on_push(db: &Connection, ctx: &Context, name: &str) -> Result<(i64, Value), Error> {
+    match repository(db, ctx, name) {
+        Ok(repository) => return Ok(repository),
+        Err(error) if error.code == "RepositoryNotFoundException" => {}
+        Err(error) => return Err(error),
+    }
+    let mut statement = db.prepare("SELECT document FROM ecr_repository_templates WHERE account=?1 AND region=?2 ORDER BY length(prefix) DESC, prefix")?;
+    let rows = statement.query_map(params![ctx.account, ctx.region], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut root = None;
+    let mut selected = None;
+    for row in rows {
+        let template: Value = serde_json::from_str(&row?)?;
+        let prefix = required(&template, "prefix")?;
+        if prefix == "ROOT" {
+            root = Some(template);
+        } else if name.starts_with(&format!("{}/", prefix.trim_end_matches('/'))) {
+            selected = Some(template);
+            break;
+        }
+    }
+    let Some(mut template) = selected.or(root) else {
+        return repository(db, ctx, name);
+    };
+    if !template["appliedFor"]
+        .as_array()
+        .is_some_and(|values| values.iter().any(|v| v == "CREATE_ON_PUSH"))
+    {
+        return repository(db, ctx, name);
+    }
+    for field in ["repositoryPolicy", "lifecyclePolicy", "customRoleArn"] {
+        if template.get(field).is_some() {
+            return Err(Error::unsupported(&format!(
+                "ECR repository creation template {field}"
+            )));
+        }
+    }
+    template["tags"] = template["resourceTags"].clone();
+    create_repository(db, ctx, name, &template)
+}
