@@ -302,7 +302,11 @@ fn dispatch(
         if method != Method::GET {
             return Err(Error::unsupported("S3 root operation"));
         }
-        list_buckets(&tx, ctx, &query)?
+        let directory = header(headers, "host").starts_with("s3express-control.")
+            || header(headers, "authorization").contains("/s3express/aws4_request")
+            || query.get("X-Amz-Credential").is_some_and(|v| v.split('/').nth(3) == Some("s3express"))
+            || query.contains_key("max-directory-buckets");
+        list_buckets(&tx, ctx, &query, directory)?
     } else if method == Method::PUT && key.is_empty() && query.keys().all(|key| auth_query(key)) {
         let existing: Option<String> = tx
             .query_row(
@@ -434,6 +438,15 @@ fn bucket_operation(
     config: &Value,
     body: &[u8],
 ) -> Result<Response, Error> {
+    let directory = config.get("directory_zone").is_some();
+    if directory && method == Method::GET
+        && (query.contains_key("versions") || query.contains_key("start-after")
+            || query.contains_key("upload-id-marker")
+            || query.get("delimiter").is_some_and(|v| v != "/")
+            || query.get("prefix").is_some_and(|v| !v.is_empty() && !v.ends_with('/')))
+    {
+        return Err(invalid("Unsupported directory bucket listing parameter"));
+    }
     if query.contains_key("analytics") || query.contains_key("intelligent-tiering") { return analysis::configuration(db,ctx,method,bucket,query,config,body); }
     if query.contains_key("inventory") {return inventory::configuration(db,ctx,method,bucket,query,config,body);}
     if query.contains_key("metrics") {return metrics::configuration(db,method,bucket,query,config,body);}
@@ -446,7 +459,7 @@ fn bucket_operation(
         );
     }
     if query.contains_key("uploads") && method == Method::GET {
-        return multipart::list(db, bucket, query);
+        return multipart::list(db, bucket, query, config);
     }
     if query.keys().any(|key| {
         !auth_query(key)
@@ -487,11 +500,15 @@ fn bucket_operation(
         return Err(Error::unsupported("S3 bucket subresource"));
     }
     if method == Method::HEAD {
-        return response(
-            StatusCode::OK,
-            &[("x-amz-bucket-region", region.to_owned())],
-            Vec::new(),
-        );
+        let mut result = vec![("x-amz-bucket-region", region.to_owned())];
+        if let Some(zone) = config["directory_zone"].as_str() {
+            result.extend([
+                ("x-amz-bucket-location-name", zone.to_owned()),
+                ("x-amz-bucket-location-type", "AvailabilityZone".into()),
+                ("x-amz-bucket-arn", directory_arn(ctx, region, bucket)),
+            ]);
+        }
+        return response(StatusCode::OK, &result, Vec::new());
     }
     if query.contains_key("location") && method == Method::GET {
         return Ok(xml_response(
@@ -723,18 +740,21 @@ fn bucket_operation(
         );
     }
     if method == Method::GET {
-        return list_objects(db, bucket, query, headers);
+        if directory && !query.get("list-type").is_some_and(|value| value == "2") {
+            return Err(s3_error(StatusCode::BAD_REQUEST, "InvalidRequest", "Directory buckets require ListObjectsV2"));
+        }
+        return list_objects(db, bucket, query, headers, directory);
     }
     if method == Method::DELETE {
         if query.keys().any(|key| !auth_query(key)) {
             return Err(Error::unsupported("S3 bucket deletion with a subresource"));
         }
-        let count: i64 = db.query_row(
-            "SELECT COUNT(*) FROM s3_objects WHERE bucket=?1",
-            [bucket],
-            |r| r.get(0),
+        let occupied: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM s3_objects WHERE bucket=?1)
+             OR (?2 AND EXISTS(SELECT 1 FROM s3_uploads WHERE bucket=?1))",
+            params![bucket, directory], |r| r.get(0),
         )?;
-        if count != 0 {
+        if occupied {
             return Err(s3_error(
                 StatusCode::CONFLICT,
                 "BucketNotEmpty",
@@ -1877,25 +1897,42 @@ fn delete_object(
     Ok(("null".into(), false))
 }
 
+fn directory_arn(ctx: &Context, region: &str, bucket: &str) -> String {
+    format!("arn:{}:s3express:{region}:{}:bucket/{bucket}", ctx.partition(), ctx.account)
+}
+
 fn list_buckets(
     db: &Connection,
     ctx: &Context,
     query: &BTreeMap<String, String>,
+    directory: bool,
 ) -> Result<Response, Error> {
-    let limit = match query.get("max-buckets") {
-        None => 10_000,
-        Some(value) => value
-            .parse::<i64>()
-            .ok()
-            .filter(|n| (1..=10_000).contains(n))
-            .ok_or_else(|| invalid("max-buckets must be between 1 and 10000"))?,
+    if directory && query.keys().any(|key| !auth_query(key)
+        && !matches!(key.as_str(), "max-directory-buckets" | "continuation-token"))
+    {
+        return Err(invalid("Unsupported directory bucket listing parameter"));
+    }
+    let (parameter, minimum, maximum) = if directory {
+        ("max-directory-buckets", 0, 1000)
+    } else {
+        ("max-buckets", 1, 10000)
+    };
+    let limit = match query.get(parameter) {
+        None => maximum,
+        Some(value) => value.parse::<i64>().ok()
+            .filter(|n| (minimum..=maximum).contains(n))
+            .ok_or_else(|| invalid("Invalid bucket page size"))?,
     };
     let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
-    let region = query.get("bucket-region").map(String::as_str);
+    let region = if directory { Some(ctx.region.as_str()) } else { query.get("bucket-region").map(String::as_str) };
     if region == Some("") {
         return Err(invalid("bucket-region must not be empty"));
     }
-    let scope = json!(["ListBuckets", ctx.account, prefix, region]);
+    let scope = if directory {
+        json!(["ListDirectoryBuckets", ctx.account, region])
+    } else {
+        json!(["ListBuckets", ctx.account, prefix, region])
+    };
     let mut after = String::new();
     if let Some(token) = query
         .get("continuation-token")
@@ -1905,6 +1942,7 @@ fn list_buckets(
         if token.len() > 1024 {
             return Err(incorrect());
         }
+        let token = if directory { token.strip_prefix("dir.").ok_or_else(incorrect)? } else { token };
         let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| incorrect())?;
         let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| incorrect())?;
         if cursor["scope"] != scope {
@@ -1925,11 +1963,11 @@ fn list_buckets(
     .iter()
     .any(|key| query.contains_key(*key));
     let mut statement = db.prepare(
-        "SELECT name,created,region FROM s3_buckets WHERE account=?1 AND name>?2 AND substr(name,1,length(?3))=?3 AND (?4 IS NULL OR region=?4) ORDER BY name LIMIT ?5",
+        "SELECT name,created,region FROM s3_buckets WHERE account=?1 AND name>?2 AND substr(name,1,length(?3))=?3 AND (?4 IS NULL OR region=?4) AND (json_extract(configuration,'$.directory_zone') IS NOT NULL)=?6 ORDER BY name LIMIT ?5",
     )?;
     let mut buckets = statement
         .query_map(
-            params![ctx.account, after, prefix, region, limit + 1],
+            params![ctx.account, after, prefix, region, limit + 1, directory],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -1939,16 +1977,22 @@ fn list_buckets(
             },
         )?
         .collect::<Result<Vec<_>, _>>()?;
-    let more = buckets.len() > limit as usize;
+    let more = limit > 0 && buckets.len() > limit as usize;
     buckets.truncate(limit as usize);
-    let mut content = format!("<Owner>{}</Owner><Buckets>", field("ID", &ctx.account));
+    let mut content = if directory {
+        "<Buckets>".to_owned()
+    } else {
+        format!("<Owner>{}</Owner><Buckets>", field("ID", &ctx.account))
+    };
     for (name, created, region) in &buckets {
         content.push_str(&format!(
             "<Bucket>{}{}",
             field("Name", name),
             field("CreationDate", &timestamp(*created))
         ));
-        if reports_region {
+        if directory {
+            content.push_str(&field("BucketArn", &directory_arn(ctx, region, name)));
+        } else if reports_region {
             content.push_str(&field("BucketRegion", region));
         }
         content.push_str("</Bucket>");
@@ -1961,11 +2005,12 @@ fn list_buckets(
         let token = URL_SAFE_NO_PAD.encode(
             json!({"scope":scope,"after":buckets.last().expect("nonempty page").0}).to_string(),
         );
+        let token = if directory { format!("dir.{token}") } else { token };
         content.push_str(&field("ContinuationToken", &token));
     }
     Ok(xml_response(
         StatusCode::OK,
-        "ListAllMyBucketsResult",
+        if directory { "ListAllMyDirectoryBucketsResult" } else { "ListAllMyBucketsResult" },
         &content,
     ))
 }
@@ -2028,6 +2073,7 @@ fn list_objects(
     bucket: &str,
     query: &BTreeMap<String, String>,
     request_headers: &HeaderMap,
+    directory: bool,
 ) -> Result<Response, Error> {
     let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
     let delimiter = query
@@ -2094,6 +2140,27 @@ fn list_objects(
                 entries.insert(key, Some((modified, etag, size, headers, restored_until)));
             }
             if entries.len() > limit { break; }
+        }
+    }
+    // In-progress uploads contribute prefixes, never object entries. Read at most
+    // one page of distinct prefixes before merging with the ordered object page.
+    if directory && delimiter == "/" && limit > 0 {
+        let mut uploads = db.prepare_cached(
+            "SELECT key FROM s3_uploads WHERE bucket=?1 AND key>=?2 ORDER BY key",
+        )?;
+        let mut rows = uploads.query(params![bucket, prefix.max(marker.as_str())])?;
+        let mut added = 0;
+        while let Some(row) = rows.next()? {
+            let key = row.get::<_, String>(0)?;
+            let Some(suffix) = key.strip_prefix(prefix) else { break };
+            if let Some(pos) = suffix.find('/') {
+                let common = &key[..prefix.len() + pos + 1];
+                if common > marker.as_str() && !entries.contains_key(common) {
+                    entries.insert(common.to_owned(), None);
+                    added += 1;
+                    if added > limit { break; }
+                }
+            }
         }
     }
     let truncated = limit > 0 && entries.len() > limit;

@@ -4,10 +4,7 @@ from xml.etree import ElementTree
 import boto3
 import pytest
 import requests
-from botocore.auth import SigV4Auth
-from botocore.awsrequest import AWSRequest
 from botocore.config import Config
-from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
 
@@ -108,19 +105,23 @@ def test_directory_pagination_survives_deletion_and_restart_and_rejects_other_to
 
 def test_directory_control_host_returns_directory_xml_root(emulator):
     _, endpoint, _ = emulator(executable=os.environ.get("AWS_MOCK_S3_BINARY"))
-    api = client(endpoint)
+    api = client(endpoint, key="test")
     bucket = "directory-control--use1-az1--x-s3"
     create_directory(api, bucket)
     api.create_bucket(Bucket="general-control")
-    request = AWSRequest(method="GET", url=endpoint + "/", headers={
-        "Host": "s3express-control.us-east-1.amazonaws.com",
-    })
-    SigV4Auth(Credentials("123456789012", "test"), "s3express", "us-east-1").add_auth(request)
-    response = requests.get(request.url, headers=dict(request.headers), timeout=5)
+    host = {"Host": "s3express-control.us-east-1.amazonaws.com"}
+    response = requests.get(endpoint, headers=host, timeout=5)
     assert response.status_code == 200, response.text
     root = ElementTree.fromstring(response.content)
     assert root.tag == "{http://s3.amazonaws.com/doc/2006-03-01/}ListAllMyDirectoryBucketsResult"
     assert [item.text for item in root.findall("{*}Buckets/{*}Bucket/{*}Name")] == [bucket]
     assert root.findtext("{*}Buckets/{*}Bucket/{*}BucketArn") == (
-        f"arn:aws:s3express:us-east-1:123456789012:bucket/{bucket}")
+        f"arn:aws:s3express:us-east-1:000000000000:bucket/{bucket}")
     assert root.find("{*}Buckets/{*}Bucket/{*}BucketRegion") is None
+    empty = api.list_directory_buckets(MaxDirectoryBuckets=0)
+    assert not empty["Buckets"] and "ContinuationToken" not in empty
+    assert api.list_directory_buckets(MaxDirectoryBuckets=1000)["Buckets"][0]["Name"] == bucket
+    for params in [{"max-directory-buckets": v} for v in ["1001", "-1", "bad"]] + [{"prefix": "abc"}]:
+        invalid = requests.get(endpoint, headers=host, params=params, timeout=5)
+        assert invalid.status_code == 400
+        assert ElementTree.fromstring(invalid.content).findtext("Code") == "InvalidArgument"

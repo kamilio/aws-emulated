@@ -131,3 +131,37 @@ def test_directory_bucket_cannot_be_deleted_with_pending_uploads(directory_clien
         assert blocked.value.response["Error"]["Code"] == "BucketNotEmpty"
     api.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload)
     assert api.delete_bucket(Bucket=bucket)["ResponseMetadata"]["HTTPStatusCode"] == 204
+
+
+def test_directory_upload_marker_resumes_duplicate_keys_after_abort_and_restart(
+    directory_client, directory_bucket, emulator,
+):
+    api = directory_client
+    _, bucket = directory_bucket
+    args = dict(Bucket=bucket, Prefix="root/", Delimiter="/", MaxUploads=1)
+    keys = ["root/a", "root/a", "root/group/a", "root/group/b", "root/z"]
+    uploads = [(key, api.create_multipart_upload(Bucket=bucket, Key=key)["UploadId"]) for key in keys]
+    page = api.list_multipart_uploads(**args)
+    first = page["Uploads"][0]
+    marker = page["NextKeyMarker"]
+    assert marker != first["Key"] and "NextUploadIdMarker" not in page
+    api.abort_multipart_upload(Bucket=bucket, Key=first["Key"], UploadId=first["UploadId"])
+    emulator.stop()
+    emulator()
+    for bad in [dict(KeyMarker="root/a"), dict(KeyMarker=marker, Prefix="other/"),
+                dict(KeyMarker=marker, UploadIdMarker=first["UploadId"])]:
+        with pytest.raises(ClientError) as rejected:
+            api.list_multipart_uploads(**{**args, **bad})
+        assert rejected.value.response["Error"]["Code"] == "InvalidArgument"
+    seen = {first["UploadId"]}
+    groups = []
+    for _ in range(3):
+        page = api.list_multipart_uploads(**args, KeyMarker=marker)
+        assert page["KeyMarker"] == marker
+        assert "NextUploadIdMarker" not in page
+        groups.extend(p["Prefix"] for p in page.get("CommonPrefixes", []))
+        seen.update(item["UploadId"] for item in page.get("Uploads", []))
+        marker = page.get("NextKeyMarker")
+    assert not page["IsTruncated"] and marker is None
+    assert groups == ["root/group/"]
+    assert seen == {upload for key, upload in uploads if not key.startswith("root/group/")}

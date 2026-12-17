@@ -928,6 +928,7 @@ impl Store {
                 checksum_type TEXT NOT NULL,
                 algorithm_explicit INTEGER NOT NULL DEFAULT 1
             );
+            CREATE INDEX IF NOT EXISTS s3_upload_keys ON s3_uploads(bucket,key,id);
             CREATE TABLE IF NOT EXISTS s3_upload_parts (
                 upload_id TEXT NOT NULL REFERENCES s3_uploads(id) ON DELETE CASCADE,
                 number INTEGER NOT NULL,

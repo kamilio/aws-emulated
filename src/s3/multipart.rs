@@ -559,7 +559,9 @@ pub(super) fn list(
     db: &Connection,
     bucket: &str,
     query: &BTreeMap<String, String>,
+    config: &Value,
 ) -> Result<Response, Error> {
+    let directory = config.get("directory_zone").is_some();
     let delimiter = query
         .get("delimiter")
         .map(String::as_str)
@@ -575,14 +577,19 @@ pub(super) fn list(
         }
     };
     let prefix = query.get("prefix").map(String::as_str).unwrap_or_default();
-    let marker = query
-        .get("key-marker")
-        .map(String::as_str)
-        .unwrap_or_default();
-    let id_marker = query
-        .get("upload-id-marker")
-        .map(String::as_str)
-        .unwrap_or_default();
+    let supplied = query.get("key-marker").map(String::as_str).unwrap_or_default();
+    let cursor;
+    let (marker, id_marker) = if directory && !supplied.is_empty() {
+        let bad = || invalid("Invalid directory upload marker");
+        let raw = URL_SAFE_NO_PAD.decode(supplied.strip_prefix("mpu.").ok_or_else(bad)?).map_err(|_| bad())?;
+        cursor = serde_json::from_slice::<[String; 5]>(&raw).map_err(|_| bad())?;
+        if cursor[0] != config["identity"] || cursor[1] != prefix || cursor[2] != delimiter {
+            return Err(bad());
+        }
+        (cursor[3].as_str(), cursor[4].as_str())
+    } else {
+        (supplied, query.get("upload-id-marker").map(String::as_str).unwrap_or_default())
+    };
     let max = query
         .get("max-uploads")
         .map(|s| s.parse::<usize>())
@@ -591,22 +598,23 @@ pub(super) fn list(
         .unwrap_or(1000)
         .min(1000);
     let mut statement =
-        db.prepare("SELECT id,key,created,headers FROM s3_uploads WHERE bucket=?1 ORDER BY key,id")?;
+        db.prepare("SELECT id,key,created,headers FROM s3_uploads WHERE bucket=?1 AND key>=?2 ORDER BY key,id")?;
     let rows = statement
-        .query_map([bucket], |r| {
+        .query_map([bucket, prefix.max(marker)], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
             ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        })?;
     let mut entries = vec![];
     let mut prefixes = BTreeSet::new();
-    for (id, key, created, headers) in rows {
+    for row in rows {
+        if entries.len() > max || max == 0 { break; }
+        let (id, key, created, headers) = row?;
         let Some(suffix) = key.strip_prefix(prefix) else {
-            continue;
+            break;
         };
         if !delimiter.is_empty()
             && let Some(position) = suffix.find(delimiter)
@@ -626,8 +634,8 @@ pub(super) fn list(
         "{}{}{}{}{}{}",
         field("Bucket", bucket),
         field("Prefix", &encode(prefix)),
-        field("KeyMarker", &encode(marker)),
-        field("UploadIdMarker", id_marker),
+        field("KeyMarker", &encode(supplied)),
+        if directory { String::new() } else { field("UploadIdMarker", id_marker) },
         field("MaxUploads", &max.to_string()),
         field("IsTruncated", if truncated { "true" } else { "false" })
     );
@@ -639,11 +647,15 @@ pub(super) fn list(
     }
     for (index, (key, upload)) in entries.into_iter().take(max).enumerate() {
         if truncated && index + 1 == max {
-            content.push_str(&field("NextKeyMarker", &encode(&key)));
-            content.push_str(&field(
-                "NextUploadIdMarker",
-                upload.as_ref().map_or("", |v| v.0.as_str()),
-            ));
+            let upload_id = upload.as_ref().map_or("", |v| v.0.as_str());
+            if directory {
+                let cursor = json!([config["identity"], prefix, delimiter, key, upload_id]);
+                let token = URL_SAFE_NO_PAD.encode(cursor.to_string());
+                content.push_str(&field("NextKeyMarker", &format!("mpu.{token}")));
+            } else {
+                content.push_str(&field("NextKeyMarker", &encode(&key)));
+                content.push_str(&field("NextUploadIdMarker", upload_id));
+            }
         }
         if let Some((id, created, headers)) = upload {
             content.push_str(&format!(
