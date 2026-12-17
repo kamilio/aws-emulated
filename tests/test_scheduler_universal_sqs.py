@@ -27,7 +27,9 @@ def test_universal_sqs_body_attributes_context_and_restart(emulator):
     attributes = {'schedule': {'DataType': 'String', 'StringValue': '<aws.scheduler.schedule-arn>'},
                   'number': {'DataType': 'Number', 'StringValue': '42'},
                   'binary': {'DataType': 'Binary', 'BinaryValue': 'AP8Q'}}
-    request = universal('universal', url, MessageBody=body, DelaySeconds=0, MessageAttributes=attributes)
+    trace = 'Root=1-5759e988-bd862e3fe1be46a994272793;Parent=53995c3f42cd8ad8;Sampled=1;Attempt=<aws.scheduler.attempt-number>'
+    request = universal('universal', url, MessageBody=body, DelaySeconds=0, MessageAttributes=attributes,
+                        MessageSystemAttributes={'AWSTraceHeader': {'DataType': 'String', 'StringValue': trace}})
     request['Target']['Input'] = request['Target']['Input'].replace('<', r'\u003c').replace('>', r'\u003e')
     schedule = scheduler.create_schedule(**request)['ScheduleArn']
     received = messages(sqs, url, wait=5)[0]
@@ -38,6 +40,7 @@ def test_universal_sqs_body_attributes_context_and_restart(emulator):
     assert received['MessageAttributes'] == {
         'schedule': {'DataType': 'String', 'StringValue': schedule},
         'number': attributes['number'], 'binary': {'DataType': 'Binary', 'BinaryValue': b'\x00\xff\x10'}}
+    assert received['Attributes']['AWSTraceHeader'] == trace.replace('<aws.scheduler.attempt-number>', '1')
     wait(lambda: not records(database, 'SELECT id FROM scheduler_deliveries'))
     process.terminate(); process.wait(timeout=30); boot(emulator)
     target = scheduler.get_schedule(Name='universal')['Target']
@@ -70,7 +73,8 @@ def test_universal_sqs_validation_preserves_existing_schedule(emulator):
     _, endpoint, _ = boot(emulator)
     scheduler, sqs = client(endpoint, 'scheduler'), client(endpoint, 'sqs')
     url, _ = queue(sqs, 'validation')
-    request = universal('valid', url)
+    request = universal('valid', url, MessageSystemAttributes={
+        'AWSTraceHeader': {'DataType': 'String', 'StringValue': 'validated-by-sqs-at-delivery'}})
     request['State'] = 'DISABLED'
     scheduler.create_schedule(**request)
     original = describe(scheduler, Name='valid')
@@ -80,6 +84,14 @@ def test_universal_sqs_validation_preserves_existing_schedule(emulator):
     invalid += [{'QueueUrl': url, 'MessageBody': 'body', **fields} for fields in [
         {'Unknown': True}, {'DelaySeconds': -1}, {'DelaySeconds': 901}, {'DelaySeconds': '1'},
         {'MessageGroupId': 3}, {'MessageDeduplicationId': 3}, {'MessageAttributes': []}]]
+    invalid += [{'QueueUrl': url, 'MessageBody': 'body', 'MessageSystemAttributes': attributes} for attributes in [
+        None, [], {'Unknown': {'DataType': 'String', 'StringValue': 'value'}},
+        {'AWSTraceHeader': None}, {'AWSTraceHeader': {}},
+        {'AWSTraceHeader': {'DataType': 'Number', 'StringValue': '1'}},
+        {'AWSTraceHeader': {'DataType': 'String.custom', 'StringValue': 'value'}},
+        {'AWSTraceHeader': {'DataType': 'String'}},
+        {'AWSTraceHeader': {'DataType': 'String', 'StringValue': 1}},
+        {'AWSTraceHeader': {'DataType': 'String', 'StringValue': 'value', 'BinaryValue': 'AA=='}}]]
     invalid += [{'QueueUrl': foreign, 'MessageBody': 'body'} for foreign in [
         'https://sqs.eu-west-1.amazonaws.com/000000000000/validation',
         'https://sqs.us-east-1.amazonaws.com/123456789012/validation',

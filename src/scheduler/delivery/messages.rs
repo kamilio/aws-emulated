@@ -13,7 +13,7 @@ pub(super) fn validate(ctx: &Context, kind: &str, target: &Value) -> Result<(), 
         .ok_or_else(|| invalid("Expected a message request object"))?;
     for key in fields.keys() {
         match (kind, key.as_str()) {
-            ("sqs", "QueueUrl" | "MessageBody" | "DelaySeconds")
+            ("sqs", "QueueUrl" | "MessageBody" | "DelaySeconds" | "MessageSystemAttributes")
             | ("sns", "TopicArn" | "Message" | "Subject" | "MessageStructure")
             | (_, "MessageAttributes" | "MessageGroupId" | "MessageDeduplicationId") => {}
             _ => return Err(invalid(format!("Unsupported {kind} request field {key}"))),
@@ -54,6 +54,20 @@ pub(super) fn validate(ctx: &Context, kind: &str, target: &Value) -> Result<(), 
                 || (!fifo && field == "MessageDeduplicationId"))
         {
             return Err(invalid(format!("Invalid {field}")));
+        }
+    }
+    if let Some(attributes) = input.get("MessageSystemAttributes") {
+        let attrs = attributes
+            .as_object()
+            .ok_or_else(|| invalid("MessageSystemAttributes must be an object"))?;
+        for (name, attr) in attrs {
+            if name != "AWSTraceHeader"
+                || required(attr, "DataType")? != "String"
+                || attr.get("BinaryValue").is_some()
+            {
+                return Err(invalid("Expected AWSTraceHeader with String data type"));
+            }
+            required(attr, "StringValue")?;
         }
     }
     if let Some(attributes) = input.get("MessageAttributes") {
