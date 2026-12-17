@@ -119,29 +119,43 @@ async fn validate_source(endpoint: &Value, target: &Value) -> Result<String, Err
     }
     let topology = source_command(endpoint, &["CLUSTER", "NODES"]).await?;
     let topology = String::from_utf8(topology).map_err(runtime_error)?;
-    let lines = topology.lines().collect::<Vec<_>>();
-    let fields = lines
-        .first()
-        .map(|s| s.split_whitespace().collect::<Vec<_>>())
-        .unwrap_or_default();
-    if lines.len() != 1
-        || fields.len() != 9
-        || fields[8] != "0-16383"
-        || fields[7] != "connected"
-        || !fields[2].split(',').any(|s| s == "master")
-        || fields[2]
-            .split(',')
-            .any(|s| matches!(s, "fail" | "fail?" | "handshake" | "noaddr"))
-    {
+    let nodes = topology
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let primary = nodes.iter().find(|fields| {
+        fields
+            .get(2)
+            .is_some_and(|flags| flags.split(',').any(|flag| flag == "myself"))
+    });
+    let valid = primary.is_some_and(|primary| {
+        primary.len() == 9
+            && primary[8] == "0-16383"
+            && primary[3] == "-"
+            && primary[2].split(',').any(|flag| flag == "master")
+            && nodes.iter().all(|node| {
+                node.len() >= 8
+                    && node[7] == "connected"
+                    && !node[2]
+                        .split(',')
+                        .any(|flag| matches!(flag, "fail" | "fail?" | "handshake" | "noaddr"))
+                    && (node[0] == primary[0]
+                        || (node.len() == 8
+                            && node[3] == primary[0]
+                            && node[2].split(',').any(|flag| flag == "slave")
+                            && !node[2].split(',').any(|flag| flag == "master")))
+            })
+    });
+    if !valid {
         return Err(Error::unsupported(
-            "Migration currently requires one healthy self-managed cluster primary covering slots 0-16383, without replicas or resharding",
+            "Migration requires the healthy self-managed cluster primary covering slots 0-16383; any other nodes must be connected replicas of that primary, without resharding",
         ));
     }
     let status = info(&source_command(endpoint, &["CLUSTER", "INFO"]).await?);
     if status.get("cluster_state").map(String::as_str) != Some("ok") {
         return Err(invalid("Source cluster is not healthy"));
     }
-    Ok(fields[0].into())
+    Ok(primary.expect("validated primary")[0].into())
 }
 
 pub(super) struct Proxy {
