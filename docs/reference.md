@@ -4487,9 +4487,10 @@ session must manage their own lifetime. Interrupted work is not rerun after an
 emulator restart. Use a separate database from a Docker or VM runtime.
 
 This mode uses the host filesystem and network and does not enforce task CPU or
-memory limits. It accepts one essential container per task. Use shared absolute
+memory limits. It accepts a linear chain of nonessential init programs with SUCCESS
+dependencies followed by one essential runtime, regardless of declaration order. Use shared absolute
 host paths for files. Container mounts, entrypoints naming another executable, health checks,
-container dependencies, secrets, port mappings, load balancers and service
+parallel programs, other dependency conditions, secrets, port mappings, load balancers and service
 discovery are rejected rather than simulated. Subnets and task roles can still
 be provisioned through Terraform, but this mode does not test VPC isolation,
 EFS/NFS mounts or EC2 guest boot. Do not run untrusted programs in this mode.

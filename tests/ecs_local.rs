@@ -84,6 +84,9 @@ impl Fixture {
         }
     }
     fn events(&self, task: &Value) -> Vec<Value> {
+        self.events_for(task, "main")
+    }
+    fn events_for(&self, task: &Value, name: &str) -> Vec<Value> {
         let id = task["taskArn"]
             .as_str()
             .unwrap()
@@ -94,7 +97,7 @@ impl Fixture {
             &self.store,
             &self.ctx,
             "GetLogEvents",
-            &json!({"logGroupName":"/aws/ecs/fixture","logStreamName":format!("ecs/main/{id}")}),
+            &json!({"logGroupName":"/aws/ecs/fixture","logStreamName":format!("ecs/{name}/{id}")}),
         )
         .unwrap()["events"]
             .as_array()
@@ -679,8 +682,8 @@ async fn scheduled_workflow_waits_for_local_cleanup_and_observes_failed_exit() {
             })).unwrap();
         }
         std::fs::write(fixture.root.join(format!("{job}.expired")), "expired data").unwrap();
-        let definition = fixture.definition("test:local", &format!(
-            "rm -f \"$JOB.expired\"; printf completed > \"$JOB.receipt\"; printf '%s\\n' \"$JOB\"; exit {exit_code}"
+        let definition = init_chain(&fixture, "echo prepared", "printf ready > cleanup-config; echo configured", &format!(
+            "test \"$(cat cleanup-config)\" = ready; rm -f \"$JOB.expired\"; printf completed > \"$JOB.receipt\"; printf '%s\\n' \"$JOB\"; exit {exit_code}"
         ));
         let machine = stepfunctions::handle(&fixture.store, &fixture.ctx, "CreateStateMachine", &json!({
             "name":"cleanup", "roleArn":"arn:aws:iam::123456789012:role/workflows",
@@ -726,6 +729,9 @@ async fn scheduled_workflow_waits_for_local_cleanup_and_observes_failed_exit() {
         let stopped = fixture.read(&task);
         assert_eq!(stopped["lastStatus"], "STOPPED");
         assert_eq!(stopped["containers"][0]["exitCode"], exit_code);
+        assert_eq!(stopped["containers"][1]["exitCode"], 0);
+        assert_eq!(stopped["containers"][2]["exitCode"], 0);
+        assert_eq!(fixture.events_for(&task,"configure")[0]["message"], "configured");
         assert!(!fixture.root.join(format!("{job}.expired")).exists());
         assert_eq!(std::fs::read_to_string(fixture.root.join(format!("{job}.receipt"))).unwrap(), "completed");
         assert_eq!(fixture.events(&task)[0]["message"], job);
@@ -857,4 +863,177 @@ async fn queue_alarms_follow_real_sqs_backlog_and_local_worker_counts() {
         fixture.stopped(&json!({"taskArn":arn})).await;
     }
     assert_eq!(std::fs::read_dir(fixture.root.join("state.sqlite.ecs-local")).unwrap().count(),0);
+}
+
+
+fn init_chain(fixture: &Fixture, prepare: &str, configure: &str, runtime: &str) -> Value {
+    ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&json!({"family":"fixture","networkMode":"host","containerDefinitions":[
+        {"name":"main","image":"test:local","essential":true,"entryPoint":["sh","-ec"],"command":[runtime],"stopTimeout":1,"dependsOn":[{"containerName":"configure","condition":"SUCCESS"}]},
+        {"name":"configure","image":"test:local","essential":false,"entryPoint":["sh","-ec"],"command":[configure],"stopTimeout":1,"dependsOn":[{"containerName":"prepare","condition":"SUCCESS"}]},
+        {"name":"prepare","image":"test:local","essential":false,"entryPoint":["sh","-ec"],"command":[prepare],"stopTimeout":1,"environment":[{"name":"VALUE","value":"installed"}]}
+    ]})).unwrap()["taskDefinition"]["taskDefinitionArn"].clone()
+}
+
+#[tokio::test]
+async fn local_init_success_chain_uses_dependencies_instead_of_declaration_order() {
+    let fixture = Fixture::new();
+    let task = fixture.run(init_chain(&fixture,
+        "printf '%s' \"$VALUE\" > prepared; echo prepare",
+        "test \"$(cat prepared)\" = override; cp prepared config; echo configure",
+        "test \"$(cat config)\" = override; echo runtime"),
+        json!({"overrides":{"containerOverrides":[{"name":"prepare","environment":[{"name":"VALUE","value":"override"}]}]}}));
+    let end = fixture.stopped(&task).await;
+    assert_eq!(end["stopCode"],"EssentialContainerExited");
+    for (name,message) in [("prepare","prepare"),("configure","configure"),("main","runtime")] {
+        let container = end["containers"].as_array().unwrap().iter().find(|v|v["name"]==name).unwrap();
+        assert_eq!(container["lastStatus"],"STOPPED");
+        assert_eq!(container["exitCode"],0);
+        assert_eq!(fixture.events_for(&task,name).iter().map(|v|v["message"].as_str().unwrap()).collect::<Vec<_>>(),vec![message]);
+    }
+    assert_eq!(std::fs::read_dir(fixture.root.join("state.sqlite.ecs-local")).unwrap().count(),0);
+}
+
+#[tokio::test]
+async fn local_init_failed_or_missing_preconditions_never_start_runtime() {
+    for stage in ["prepare", "configure", "missing-executable"] {
+        let fixture = Fixture::new();
+        let definition = init_chain(&fixture,
+            if stage == "prepare" { "echo failed; exit 9" } else { "echo prepared" },
+            if stage == "configure" { "echo failed; exit 9" } else { "touch configured" },
+            "touch must-not-run");
+        let definition = if stage == "missing-executable" {
+            let mut input = ecs::handle(&fixture.store,&fixture.ctx,"DescribeTaskDefinition",&json!({"taskDefinition":definition})).unwrap()["taskDefinition"].clone();
+            input["containerDefinitions"][2]["image"] = json!("missing:local");
+            input["containerDefinitions"][2]["entryPoint"] = Value::Null;
+            ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&input).unwrap()["taskDefinition"]["taskDefinitionArn"].clone()
+        } else { definition };
+        let task = fixture.run(definition,json!({}));
+        let end = fixture.stopped(&task).await;
+        assert_eq!(end["stopCode"],"TaskFailedToStart");
+        assert!(!fixture.root.join("must-not-run").exists());
+        assert!(end["containers"][0].get("exitCode").is_none());
+        if stage != "configure" { assert!(!fixture.root.join("configured").exists()); }
+        if stage != "missing-executable" {
+            assert_eq!(end["containers"][if stage == "prepare" {2} else {1}]["exitCode"],9);
+        }
+    }
+    let fixture = Fixture::new();
+    let base = init_chain(&fixture,"touch unexpected","true","true");
+    for kind in ["missing", "cycle", "parallel", "condition", "essential"] {
+        let mut input = ecs::handle(&fixture.store,&fixture.ctx,"DescribeTaskDefinition",&json!({"taskDefinition":base})).unwrap()["taskDefinition"].clone();
+        match kind {
+            "missing" => input["containerDefinitions"][1]["dependsOn"][0]["containerName"] = json!("missing"),
+            "cycle" => input["containerDefinitions"][2]["dependsOn"] = json!([{"containerName":"configure","condition":"SUCCESS"}]),
+            "parallel" => input["containerDefinitions"][0]["dependsOn"] = json!([{"containerName":"prepare","condition":"SUCCESS"}]),
+            "condition" => input["containerDefinitions"][0]["dependsOn"][0]["condition"] = json!("COMPLETE"),
+            "essential" => input["containerDefinitions"][2]["essential"] = json!(true),
+            _ => unreachable!(),
+        }
+        match ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&input) {
+            Ok(registered) => {
+                let definition = &registered["taskDefinition"]["taskDefinitionArn"];
+                assert!(fixture.tasks.handle(&fixture.ctx,"RunTask",&json!({"cluster":"local","taskDefinition":definition})).is_err(),"{kind}");
+            }
+            Err(error) => assert_eq!(error.code,"InvalidParameterException","{kind}: {error}"),
+        }
+    }
+    assert!(!fixture.root.join("unexpected").exists());
+}
+
+#[tokio::test]
+async fn local_init_logs_retry_each_stage_without_replaying_predecessors() {
+    let fixture = Fixture::new();
+    let task = fixture.run(init_chain(&fixture,"echo once >> prepared; echo first","echo once >> configured; printf second","touch ran; echo final"),json!({}));
+    let checkpoint = || {
+        let raw: String = fixture.store.lock().unwrap().query_row("SELECT internal FROM ecs_tasks WHERE arn=?1",[task["taskArn"].as_str().unwrap()],|r|r.get(0)).unwrap();
+        serde_json::from_str::<Value>(&raw).unwrap()
+    };
+    let deadline = Instant::now()+Duration::from_secs(5);
+    while checkpoint()["localContainer"] != 1 {
+        fixture.tasks.tick().await.unwrap();
+        assert!(Instant::now()<deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fixture.store.lock().unwrap().execute_batch("CREATE TRIGGER logs_unavailable BEFORE INSERT ON logs_events BEGIN SELECT RAISE(ABORT,'fixture unavailable'); END").unwrap();
+    while checkpoint()["localExit"] != 0 {
+        fixture.tasks.tick().await.unwrap();
+        assert!(Instant::now()<deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for _ in 0..3 { fixture.tasks.tick().await.unwrap(); }
+    assert!(!fixture.root.join("ran").exists());
+    assert_eq!(std::fs::read_to_string(fixture.root.join("prepared")).unwrap(),"once\n");
+    assert_eq!(std::fs::read_to_string(fixture.root.join("configured")).unwrap(),"once\n");
+    fixture.store.lock().unwrap().execute_batch("DROP TRIGGER logs_unavailable").unwrap();
+    let end = fixture.stopped(&task).await;
+    assert_eq!(end["containers"][0]["exitCode"],0);
+    for (name,message) in [("prepare","first"),("configure","second"),("main","final")] {
+        let events=fixture.events_for(&task,name);
+        assert_eq!(events.len(),1);
+        assert_eq!(events[0]["message"],message);
+    }
+}
+
+#[tokio::test]
+async fn local_init_cancellation_and_restart_do_not_run_later_stages() {
+    for mode in ["cancel", "cancel-between", "restart-running", "restart-between", "restart-receipt"] {
+        let mut fixture = Fixture::new();
+        let script = if mode=="restart-between" || mode=="restart-receipt" || mode=="cancel-between" { "echo once >> count; echo logged" } else { "echo once >> count; sleep 60" };
+        if mode=="restart-receipt" {
+            fixture.store.lock().unwrap().execute_batch("CREATE TRIGGER logs_unavailable BEFORE INSERT ON logs_events BEGIN SELECT RAISE(ABORT,'fixture unavailable'); END").unwrap();
+        }
+        let task=fixture.run(init_chain(&fixture,script,"touch must-not-configure","touch must-not-run"),json!({}));
+        let deadline=Instant::now()+Duration::from_secs(5);
+        loop {
+            fixture.tasks.tick().await.unwrap();
+            let raw:String=fixture.store.lock().unwrap().query_row("SELECT internal FROM ecs_tasks WHERE arn=?1",[task["taskArn"].as_str().unwrap()],|r|r.get(0)).unwrap();
+            let saved:Value=serde_json::from_str(&raw).unwrap();
+            if fixture.root.join("count").exists() && match mode {
+                "restart-between" | "cancel-between" => saved["localContainer"]==1,
+                "restart-receipt" => saved["localExit"]==0,
+                _ => true,
+            } { break; }
+            assert!(Instant::now()<deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if mode.starts_with("cancel") {
+            fixture.tasks.handle(&fixture.ctx,"StopTask",&json!({"cluster":"local","task":task["taskArn"],"reason":"cancel init"})).unwrap();
+        } else {
+            fixture.tasks=ecs::Tasks::new(fixture.store.clone(),"/nonexistent/docker".into(),&fixture.root.join("state.sqlite")).unwrap()
+                .local(&fixture.root.join("state.sqlite"),&fixture.root.join("images.json")).unwrap();
+        }
+        if mode=="restart-receipt" {
+            fixture.store.lock().unwrap().execute_batch("DROP TRIGGER logs_unavailable").unwrap();
+        }
+        let end=fixture.stopped(&task).await;
+        assert_eq!(end["stopCode"],if mode.starts_with("cancel") {"UserInitiated"} else {"TaskFailedToStart"});
+        assert_eq!(std::fs::read_to_string(fixture.root.join("count")).unwrap(),"once\n");
+        assert!(!fixture.root.join("must-not-configure").exists());
+        assert!(!fixture.root.join("must-not-run").exists());
+        assert!(end["containers"][0].get("exitCode").is_none());
+        if mode=="cancel-between" { assert!(end["containers"][1].get("exitCode").is_none()); }
+        assert_eq!(std::fs::read_dir(fixture.root.join("state.sqlite.ecs-local")).unwrap().count(),0);
+    }
+}
+
+#[tokio::test]
+async fn local_service_remains_pending_until_init_success() {
+    let fixture=Fixture::new();
+    let definition=init_chain(&fixture,"while test ! -f ready; do sleep .02; done","true","sleep 60");
+    fixture.tasks.handle(&fixture.ctx,"CreateService",&json!({"cluster":"local","serviceName":"workers","desiredCount":1,"taskDefinition":definition})).unwrap();
+    fixture.tasks.tick().await.unwrap();
+    let service=|| fixture.tasks.handle(&fixture.ctx,"DescribeServices",&json!({"cluster":"local","services":["workers"]})).unwrap()["services"][0].clone();
+    assert_eq!(service()["runningCount"],0);
+    assert_eq!(service()["pendingCount"],1);
+    let task=fixture.tasks.handle(&fixture.ctx,"ListTasks",&json!({"cluster":"local"})).unwrap()["taskArns"][0].clone();
+    assert_eq!(fixture.read(&json!({"taskArn":task}))["lastStatus"],"PENDING");
+    std::fs::write(fixture.root.join("ready"),"").unwrap();
+    let deadline=Instant::now()+Duration::from_secs(5);
+    while service()["runningCount"]!=1 {
+        fixture.tasks.tick().await.unwrap();
+        assert!(Instant::now()<deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fixture.tasks.handle(&fixture.ctx,"UpdateService",&json!({"cluster":"local","service":"workers","desiredCount":0})).unwrap();
+    fixture.stopped(&json!({"taskArn":task})).await;
 }

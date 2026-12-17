@@ -45,10 +45,54 @@ impl Image {
         Ok(Some(entry))
     }
 }
+fn order(definition: &Value) -> Result<Vec<usize>, Error> {
+    let containers = definition["containerDefinitions"].as_array().expect("validated containers");
+    let mut parents = Vec::new();
+    for container in containers {
+        let parent = match container.get("dependsOn").filter(|value| !value.is_null()) {
+            None => None,
+            Some(value) => {
+                let dependencies = value.as_array().ok_or_else(|| invalid("Local ECS dependsOn must be a list"))?;
+                match dependencies.as_slice() {
+                    [] => None,
+                    [dependency] if dependency["condition"] == "SUCCESS" => Some(required(dependency, "containerName")?),
+                    _ => return Err(Error::unsupported("Local ECS requires a linear chain of SUCCESS dependencies")),
+                }
+            }
+        };
+        if parent.is_some_and(|name| !containers.iter().any(|c| c["name"] == name)) {
+            return Err(invalid("Local ECS dependency names a missing container"));
+        }
+        parents.push(parent);
+    }
+    let roots = parents.iter().enumerate().filter(|(_,parent)| parent.is_none()).map(|(index,_)|index).collect::<Vec<_>>();
+    let &[mut current] = roots.as_slice() else {
+        return Err(Error::unsupported("Local ECS requires one sequential program chain"));
+    };
+    let mut order = Vec::new();
+    loop {
+        if order.contains(&current) { return Err(invalid("Local ECS dependency cycle")); }
+        order.push(current);
+        let next = parents.iter().enumerate().filter(|(_,parent)| **parent == containers[current]["name"].as_str()).map(|(index,_)|index).collect::<Vec<_>>();
+        match next.as_slice() {
+            [] => break,
+            [index] => current = *index,
+            _ => return Err(Error::unsupported("Local ECS parallel programs are unsupported")),
+        }
+    }
+    if order.len() != containers.len() { return Err(invalid("Local ECS dependencies do not form one chain")); }
+    for (position,index) in order.iter().enumerate() {
+        if (containers[*index]["essential"] != false) != (position + 1 == order.len()) {
+            return Err(Error::unsupported("Local ECS requires nonessential init programs followed by one essential runtime"));
+        }
+    }
+    Ok(order)
+}
 pub(super) struct Local {
     images: BTreeMap<String, Image>,
     root: PathBuf,
-    running: Mutex<BTreeMap<String, Process>>,
+    // Retain task ownership between init processes so restart never resumes a chain.
+    running: Mutex<(BTreeMap<String, Process>, BTreeSet<String>)>,
 }
 struct Process {
     child: Child,
@@ -126,63 +170,60 @@ impl Local {
         Ok(Self {
             images,
             root,
-            running: Mutex::new(BTreeMap::new()),
+            running: Mutex::new((BTreeMap::new(), BTreeSet::new())),
         })
     }
     pub(super) fn validate(&self, definition: &Value) -> Result<(), Error> {
         let containers = definition["containerDefinitions"]
             .as_array()
             .expect("validated containers");
-        if containers.len() != 1 || containers[0]["essential"] == false {
-            return Err(Error::unsupported(
-                "Local ECS requires one essential container",
-            ));
-        }
-        let c = &containers[0];
-        let image = self.images.get(required(c, "image")?).ok_or_else(|| invalid(
-            "ECS image is not registered in the local runtime manifest",
-        ))?;
-        image.entry_point(c)?;
-        if let Some(directory) = c.get("workingDirectory").filter(|v| !v.is_null()) {
-            let directory = Path::new(directory.as_str().ok_or_else(|| {
-                invalid("Local ECS workingDirectory must be an existing absolute directory")
-            })?);
-            if !directory.is_absolute() || !directory.is_dir() {
-                return Err(invalid(
-                    "Local ECS workingDirectory must be an existing absolute directory",
+        order(definition)?;
+        for c in containers {
+            let image = self.images.get(required(c, "image")?).ok_or_else(|| invalid(
+                "ECS image is not registered in the local runtime manifest",
+            ))?;
+            image.entry_point(c)?;
+            if let Some(directory) = c.get("workingDirectory").filter(|v| !v.is_null()) {
+                let directory = Path::new(directory.as_str().ok_or_else(|| {
+                    invalid("Local ECS workingDirectory must be an existing absolute directory")
+                })?);
+                if !directory.is_absolute() || !directory.is_dir() {
+                    return Err(invalid(
+                        "Local ECS workingDirectory must be an existing absolute directory",
+                    ));
+                }
+            }
+            for key in [
+                "user",
+                "healthCheck",
+                "restartPolicy",
+                "secrets",
+                "environmentFiles",
+                "mountPoints",
+                "volumesFrom",
+                "portMappings",
+            ] {
+                if c.get(key)
+                    .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+                {
+                    return Err(Error::unsupported(&format!(
+                        "Local ECS {key}; use the installed program and host paths"
+                    )));
+                }
+            }
+            if c["readonlyRootFilesystem"] == true {
+                return Err(Error::unsupported(
+                    "Local ECS filesystem isolation; use shared host paths",
                 ));
             }
-        }
-        for key in [
-            "user",
-            "healthCheck",
-            "restartPolicy",
-            "dependsOn",
-            "secrets",
-            "environmentFiles",
-            "mountPoints",
-            "volumesFrom",
-            "portMappings",
-        ] {
-            if c.get(key)
-                .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
-            {
-                return Err(Error::unsupported(&format!(
-                    "Local ECS {key}; use the installed program and host paths"
-                )));
-            }
-        }
-        if c["readonlyRootFilesystem"] == true {
-            return Err(Error::unsupported(
-                "Local ECS filesystem isolation; use shared host paths",
-            ));
         }
         Ok(())
     }
     pub(super) async fn tick(&self, tasks: &runtime::Tasks) -> Result<(), Error> {
         services::reconcile(tasks).await?;
         definitions::purge(&*tasks.store.lock()?)?;
-        let mut running = self.running.lock().await;
+        let mut state = self.running.lock().await;
+        let (running, known) = &mut *state;
         let rows = {
             let db = tasks.store.lock()?;
             let mut statement = db.prepare("SELECT document,internal FROM ecs_tasks WHERE json_extract(internal,'$.cleaned')=0 ORDER BY arn")?;
@@ -196,9 +237,18 @@ impl Local {
             let arn = required(&task, "taskArn")?.to_owned();
             let id = arn.rsplit('/').next().expect("task id");
             let directory = self.root.join(id);
-            let container = internal["definition"]["containerDefinitions"][0].clone();
+            let order = order(&internal["definition"])?;
+            let position = internal["localContainer"].as_u64().unwrap_or(0) as usize;
+            let index = *order.get(position).ok_or_else(|| Error::internal("Invalid local container checkpoint"))?;
+            let container = internal["definition"]["containerDefinitions"][index].clone();
+            let init = position + 1 < order.len();
+            let process_directory = if order.len() == 1 { directory.clone() } else { directory.join(format!("container-{index}")) };
             let mut exit = internal["localExit"].as_i64().map(|v| v as i32);
             let mut failed = internal["localFailure"].as_str().map(str::to_owned);
+            if internal["localTaskStarted"] == true && !known.contains(&arn)
+                && (internal["localStarted"] != true || (init && exit == Some(0))) && failed.is_none() {
+                failed = Some("Local ECS runtime restarted; task was interrupted".to_owned());
+            }
             if exit.is_none() && failed.is_none() && !running.contains_key(&arn) {
                 if internal["localStarted"] == true {
                     // Never replay accepted work after an emulator restart.
@@ -217,11 +267,13 @@ impl Local {
                     failed = Some("Local ECS runtime restarted; task was interrupted".to_owned());
                 } else if task["desiredStatus"] != "STOPPED" {
                     internal["localStarted"] = json!(true);
+                    internal["localTaskStarted"] = json!(true);
+                    known.insert(arn.clone());
                     tasks.store.lock()?.execute(
-                        "UPDATE ecs_tasks SET internal=json_set(internal,'$.localStarted',json('true')) WHERE arn=?1",
+                        "UPDATE ecs_tasks SET internal=json_set(internal,'$.localStarted',json('true'),'$.localTaskStarted',json('true')) WHERE arn=?1",
                         params![arn],
                     )?;
-                    match self.spawn(&task, &internal, &directory) {
+                    match self.spawn(&task, &internal, &container, &process_directory) {
                         Ok(process) => {
                             internal["localPid"] = json!(process.pid);
                             internal["localStartTime"] = json!(start_time(process.pid));
@@ -229,9 +281,11 @@ impl Local {
                                 "UPDATE ecs_tasks SET internal=json_set(internal,'$.localPid',?1,'$.localStartTime',?2) WHERE arn=?3",
                                 params![process.pid, internal["localStartTime"].as_str(), arn],
                             )?;
-                            task["lastStatus"] = json!("RUNNING");
-                            task["startedAt"] = json!(now());
-                            task["containers"][0]["lastStatus"] = json!("RUNNING");
+                            if !init {
+                                task["lastStatus"] = json!("RUNNING");
+                                task["startedAt"] = json!(now());
+                            }
+                            task["containers"][index]["lastStatus"] = json!("RUNNING");
                             running.insert(arn.clone(), process);
                         }
                         Err(error) => failed = Some(error.message),
@@ -258,37 +312,46 @@ impl Local {
                     running.remove(&arn);
                 }
             } else if exit.is_none() && failed.is_none() && task["desiredStatus"] == "STOPPED" {
-                exit = Some(137);
+                failed = Some("Local ECS program stopped before startup".into());
             }
-            let stopped = exit.is_some() || failed.is_some();
-            if stopped {
+            let completed = exit.is_some() || failed.is_some();
+            let advance = init && exit == Some(0) && failed.is_none() && task["desiredStatus"] != "STOPPED";
+            if init && exit.is_some_and(|code| code != 0) && failed.is_none() {
+                failed = Some(format!("Local ECS SUCCESS dependency {} failed", required(&container, "name")?));
+            }
+            let stopped = completed && !advance;
+            if completed {
                 internal["localExit"] = json!(exit);
                 internal["localFailure"] = json!(failed);
                 tasks.store.lock()?.execute(
                     "UPDATE ecs_tasks SET internal=json_set(internal,'$.localExit',json(?1),'$.localFailure',json(?2)) WHERE arn=?3",
                     params![internal["localExit"].to_string(), internal["localFailure"].to_string(), arn],
                 )?;
-                task["lastStatus"] = json!("STOPPED");
-                task["desiredStatus"] = json!("STOPPED");
-                task["stoppedAt"] = json!(now());
-                task["containers"][0]["lastStatus"] = json!("STOPPED");
-                if let Some(code) = exit {
-                    task["containers"][0]["exitCode"] = json!(code);
-                }
-                if task.get("stopCode").is_none() {
-                    task["stopCode"] = json!(if failed.is_some() {
-                        "TaskFailedToStart"
-                    } else {
-                        "EssentialContainerExited"
-                    });
-                    task["stoppedReason"] = json!(
-                        failed.unwrap_or_else(|| "Essential container in task exited".into())
-                    );
+                task["containers"][index]["lastStatus"] = json!("STOPPED");
+                if let Some(code) = exit { task["containers"][index]["exitCode"] = json!(code); }
+                if stopped {
+                    task["lastStatus"] = json!("STOPPED");
+                    task["desiredStatus"] = json!("STOPPED");
+                    task["stoppedAt"] = json!(now());
+                    for container in task["containers"].as_array_mut().expect("containers") {
+                        container["lastStatus"] = json!("STOPPED");
+                    }
+                    if task.get("stopCode").is_none() {
+                        task["stopCode"] = json!(if failed.is_some() { "TaskFailedToStart" } else { "EssentialContainerExited" });
+                        task["stoppedReason"] = json!(failed.unwrap_or_else(|| "Essential container in task exited".into()));
+                    }
                 }
             }
-            if let Err(error) = self.logs(tasks, &task, &container, &directory, &mut internal, stopped) {
+            if let Err(error) = self.logs(tasks, &task, &container, &process_directory, &mut internal, completed) {
                 tracing::warn!(%arn, %error, "Local ECS log delivery will retry");
                 continue;
+            }
+            if advance {
+                if process_directory.exists() { fs::remove_dir_all(&process_directory).map_err(io)?; }
+                internal["localContainer"] = json!(position + 1);
+                for key in ["localStarted", "localPid", "localStartTime", "localExit", "localFailure", "localLogOffset"] {
+                    internal[key] = Value::Null;
+                }
             }
             if stopped && directory.exists() {
                 fs::remove_dir_all(&directory).map_err(io)?;
@@ -318,6 +381,7 @@ impl Local {
                 }
             }
             if stopped {
+                known.remove(&arn);
                 credentials::revoke(&tx, &arn)?;
                 if internal["network"].is_object() {
                     network::release(&tx, &task, &internal["network"])?;
@@ -335,6 +399,8 @@ impl Local {
                 })?;
             let mut saved: Value = serde_json::from_str(&saved)?;
             for key in [
+                "localTaskStarted",
+                "localContainer",
                 "localStarted",
                 "localPid",
                 "localStartTime",
@@ -355,8 +421,7 @@ impl Local {
         }
         Ok(())
     }
-    fn spawn(&self, task: &Value, internal: &Value, directory: &Path) -> Result<Process, Error> {
-        let container = &internal["definition"]["containerDefinitions"][0];
+    fn spawn(&self, task: &Value, internal: &Value, container: &Value, directory: &Path) -> Result<Process, Error> {
         let image = self.images.get(required(container, "image")?).ok_or_else(|| {
             invalid("ECS image is not registered in the local runtime manifest")
         })?;
