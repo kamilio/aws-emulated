@@ -7,6 +7,7 @@ mod expressions;
 mod indexes;
 mod legacy;
 mod pitr;
+mod partiql;
 mod policy;
 mod query;
 pub mod streams;
@@ -144,7 +145,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "RestoreTableToPointInTime" => pitr::restore(&tx, ctx, input)?,
         "ExportTableToPointInTime" | "DescribeExport" | "ListExports" => exports::handle(&tx, ctx, action, input)?,
         "CreateBackup" | "DescribeBackup" | "ListBackups" | "DeleteBackup" | "RestoreTableFromBackup" => backups::handle(&tx, ctx, action, input)?,
-        "TransactGetItems" | "TransactWriteItems" => transactions::handle(&tx, ctx, action, input)?,
+        "TransactGetItems" | "TransactWriteItems" => transactions::handle(&tx, ctx, action, input, None)?,
+        "ExecuteStatement" | "BatchExecuteStatement" | "ExecuteTransaction" => partiql::handle(&tx,ctx,action,input)?,
         "ListTables" => {
             let limit = limit(input, "Limit", 100, 100)?;
             let start = input["ExclusiveStartTableName"]
@@ -274,7 +276,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     pitr::handle(&tx, &table, action, input)?
                 }
                 "Scan" => scan(&tx, &table, input)?,
-                "Query" => query::handle(&tx, &table, input)?,
+                "Query" => query::handle(&tx, &table, input, None)?,
                 "UpdateItem" => update::handle(&tx, &table, input)?,
                 "PutItem" | "GetItem" | "DeleteItem" => item_action(&tx, &table, action, input)?,
                 _ => return Err(Error::unsupported(action)),

@@ -15,6 +15,7 @@ pub(super) fn handle(
     ctx: &Context,
     action: &str,
     input: &Value,
+    statements: Option<&Value>,
 ) -> Result<Value, Error> {
     let write = action == "TransactWriteItems";
     let items = input["TransactItems"]
@@ -135,6 +136,7 @@ pub(super) fn handle(
         )));
     }
     let mut fingerprint = json!({"TransactItems": actions.iter().map(|(operation,args)| json!({operation:args})).collect::<Vec<_>>(), "ReturnConsumedCapacity":capacity,"ReturnItemCollectionMetrics":metrics});
+    if let Some(statements) = statements { fingerprint["PartiQLStatements"] = statements.clone(); }
     canonical_sets(&mut fingerprint);
     let fingerprint = format!(
         "{:x}",

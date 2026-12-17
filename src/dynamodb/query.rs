@@ -8,7 +8,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{cmp::Ordering, collections::BTreeSet};
 
-pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
+pub(super) fn handle(db: &Connection, table: &Table, input: &Value, partiql_filter: Option<&Condition>) -> Result<Value, Error> {
     let index = indexes::selected(table, input)?;
     let schema = index
         .map(|(index, _)| &index["KeySchema"])
@@ -26,14 +26,16 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
         .find(|field| field["KeyType"] == "RANGE")
         .and_then(|field| field["AttributeName"].as_str());
     let (condition, hash_value) = key_condition(table, input, hash, range)?;
-    let filter = expressions::parse(input, "FilterExpression")?
-        .or(super::legacy::conditions(input, "QueryFilter")?);
+    let filter = match partiql_filter {
+        Some(condition) => Some(condition.clone()),
+        None => expressions::parse(input, "FilterExpression")?.or(super::legacy::conditions(input, "QueryFilter")?),
+    };
     let mut filter_attributes = BTreeSet::new();
     if let Some(filter) = &filter {
         attributes(filter, &mut filter_attributes);
     }
-    if filter_attributes.contains(hash)
-        || range.is_some_and(|range| filter_attributes.contains(range))
+    if partiql_filter.is_none() && (filter_attributes.contains(hash)
+        || range.is_some_and(|range| filter_attributes.contains(range)))
     {
         return Err(invalid(
             "Query filters cannot reference primary key attributes",
