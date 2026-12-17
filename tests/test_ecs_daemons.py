@@ -1,5 +1,6 @@
 """Daemon telemetry executes installed local programs, never VMs or containers."""
 import json
+import sqlite3
 import sys
 import time
 
@@ -105,3 +106,26 @@ def test_daemon_guards_scope_ambiguous_provider_and_late_registration(emulator,t
 def test_daemon_scheduling_without_explicit_local_runtime_is_unsupported(emulator):
     _,url,_=emulator('--docker','/nonexistent/docker');api=client(url)
     error('NotImplemented',api.create_daemon,daemonName='telemetry',daemonTaskDefinitionArn='arn:aws:ecs:us-east-1:000000000000:daemon-task-definition/telemetry:1',capacityProviderArns=['arn:aws:ecs:us-east-1:000000000000:capacity-provider/workers'],critical=False)
+
+
+def test_failed_daemon_admission_isolated_per_instance(emulator, tmp_path):
+    _, _, db, api, cluster, provider, definition, _ = setup(emulator, tmp_path)
+    first, second = sorted(register(api, 'app')['containerInstanceArn'] for _ in range(2))
+    with sqlite3.connect(db) as connection:
+        connection.execute("""CREATE TRIGGER unavailable_instance BEFORE INSERT ON ecs_tasks
+            WHEN json_extract(NEW.document,'$.containerInstanceArn') = (SELECT min(arn) FROM ecs_container_instances)
+            BEGIN SELECT RAISE(ABORT,'instance unavailable'); END""")
+    td = definition('isolated')
+    daemon = api.create_daemon(daemonName='isolated', clusterArn=cluster, daemonTaskDefinitionArn=td,
+                               capacityProviderArns=[provider], critical=False)
+    healthy = wait(lambda: running(api, 1, td))[0]
+    assert healthy['containerInstanceArn'] == second
+    assert api.describe_daemon_deployments(
+        daemonDeploymentArns=[daemon['deploymentArn']])['daemonDeployments'][0]['status'] == 'IN_PROGRESS'
+    with sqlite3.connect(db) as connection:
+        connection.execute('DROP TRIGGER unavailable_instance')
+    recovered = wait(lambda: running(api, 2, td))
+    assert {r['containerInstanceArn'] for r in recovered} == {first, second}
+    assert healthy['taskArn'] in {r['taskArn'] for r in recovered}
+    api.delete_daemon(daemonArn=daemon['daemonArn'])
+    wait(lambda: not tasks(api))
