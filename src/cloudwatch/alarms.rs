@@ -370,11 +370,7 @@ pub(crate) fn handle(
             transition(db, ctx, &mut alarm, state, reason, reason_data)?;
             if composite::alarm_type(&alarm) == "CompositeAlarm" { return Ok(json!({})); }
             let (_, sample) = metric(db, ctx, &alarm)?;
-            let cadence = if super::math::alarm_period(&alarm, &ctx)? < 60 {
-                10
-            } else {
-                60
-            };
+            let cadence = cadence(&alarm, super::math::alarm_period(&alarm, &ctx)?);
             db.execute("UPDATE cloudwatch_alarms SET evaluated_boundary=?4,evaluated_sample=?5 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name,(now() as i64/cadence)*cadence,sample])?;
             Ok(json!({}))
         }
@@ -770,6 +766,13 @@ fn validate_window(input:&Value)->Result<(),Error> {
     Ok(())
 }
 
+fn cadence(alarm: &Value, period: i64) -> i64 {
+    if alarm["EvaluationWindow"].get("WallClockWindow").is_none()
+        && period * alarm["EvaluationPeriods"].as_i64().expect("periods") > 86400 {
+        3600
+    } else if period < 60 { 10 } else { 60 }
+}
+
 fn evaluate(
     db: &Connection,
     ctx: &Context,
@@ -782,7 +785,14 @@ fn evaluate(
     let n=alarm["EvaluationPeriods"].as_i64().expect("periods");
     let m=alarm["DatapointsToAlarm"].as_i64().unwrap_or(n);
     let wall=alarm["EvaluationWindow"].get("WallClockWindow").is_some();
-    let end=if wall {end/period*period}else{end};
+    let end=if wall {end/period*period}else if cadence(alarm,period)==3600 {end/3600*3600}else{end};
+    // DynamoDB metrics always retain state when data is missing, even when
+    // the caller explicitly configured another missing-data policy.
+    let dynamodb = spec["Namespace"] == "AWS/DynamoDB" || spec["Metrics"].as_array().is_some_and(|queries| {
+        queries.iter().any(|query| query["ReturnData"] != false
+            && query["MetricStat"]["Metric"]["Namespace"] == "AWS/DynamoDB")
+    });
+    let missing = if dynamodb { "ignore" } else { spec["TreatMissingData"].as_str().expect("missing policy") };
     let start=end-(n+if wall {0}else{2})*period;
     let statistic = if spec.get("Metrics").is_some() { "Value" } else { required(&spec,"Statistic")? };
     let mut raw = if let Some(queries) = spec.get("Metrics") {
@@ -835,7 +845,7 @@ fn evaluate(
     // Sparse metrics can breach without M real samples once the oldest breach
     // is M periods old and all newer observations also breach (or are missing).
     // A new isolated breach must first age; ignore/notBreaching do not use this rule.
-    let aged_breach = alarm["TreatMissingData"] == "missing"
+    let aged_breach = missing == "missing"
         && absent > 0
         && breaching > 0
         && not_breaching == 0
@@ -845,7 +855,7 @@ fn evaluate(
     } else if n - absent - breaching > n - m {
         "OK"
     } else {
-        match alarm["TreatMissingData"].as_str().expect("missing policy") {
+        match missing {
             "breaching" => {
                 if breaching + absent >= m {
                     "ALARM"
@@ -854,7 +864,7 @@ fn evaluate(
                 }
             }
             "notBreaching" => "OK",
-            "missing" | "ignore" if not_breaching > 0 => "OK",
+            "missing" if not_breaching > 0 => "OK",
             "missing" if aged_breach => "ALARM",
             "ignore" => return Ok(()),
             _ => "INSUFFICIENT_DATA",
@@ -875,6 +885,10 @@ fn evaluate(
 
 /// Evaluate due alarms and atomically transfer pending notifications into SNS's outbox.
 pub fn tick(store: &Store) -> Result<(), Error> {
+    tick_at(store, now() as i64)
+}
+
+fn tick_at(store: &Store, at: i64) -> Result<(), Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     // Release expired mutes before evaluation can admit a new state transition.
@@ -905,10 +919,10 @@ pub fn tick(store: &Store) -> Result<(), Error> {
         let mut alarm: Value = serde_json::from_str(&document)?;
         if composite::alarm_type(&alarm) == "CompositeAlarm" { continue; }
         let period = super::math::alarm_period(&alarm, &ctx)?;
-        let cadence = if period < 60 { 10 } else { 60 };
-        let boundary = (now() as i64 / cadence) * cadence;
+        let cadence = cadence(&alarm, period);
+        let boundary = (at / cadence) * cadence;
         let (id, sample) = metric(&tx, &ctx, &alarm)?;
-        if boundary != evaluated_boundary || sample != evaluated_sample {
+        if boundary != evaluated_boundary || (cadence != 3600 && sample != evaluated_sample) {
             let previous = alarm["StateValue"].clone();
             evaluate(&tx, &ctx, &mut alarm, id, boundary)?;
             if previous != alarm["StateValue"] {
@@ -1104,6 +1118,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dynamodb_missing_policy_and_multi_day_hourly_evaluation() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".work/cloudwatch-hourly-units").join(uuid::Uuid::new_v4().to_string());
+        let store = Store::open(&root.join("state.sqlite")).unwrap();
+        let ctx = Context { account:"000000000000".into(), region:"us-east-1".into(),
+            endpoint:String::new(), identity:None, access_key:String::new() };
+        let base = chrono::Utc::now().timestamp()/3600*3600;
+        {
+            let db = store.lock().unwrap();
+            for policy in ["missing","ignore","breaching","notBreaching"] {
+                for initial in ["OK","ALARM","INSUFFICIENT_DATA"] {
+                    for query in [false,true] {
+                        let name = format!("ddb-{policy}-{initial}-{query}");
+                        let mut input = json!({"AlarmName":name,"Namespace":"AWS/DynamoDB","MetricName":"ThrottledRequests","Statistic":"Sum","Period":60,"EvaluationPeriods":1,"Threshold":0,"ComparisonOperator":"GreaterThanThreshold","TreatMissingData":policy});
+                        if query {
+                            for field in ["Namespace","MetricName","Statistic","Period"] {input.as_object_mut().unwrap().remove(field);}
+                            input["Metrics"] = json!([{"Id":"m1","MetricStat":{"Metric":{"Namespace":"AWS/DynamoDB","MetricName":"ThrottledRequests"},"Period":60,"Stat":"Sum"},"ReturnData":true}]);
+                        }
+                        handle(&db,&ctx,"PutMetricAlarm",&input).unwrap();
+                        let mut alarm=load(&db,&ctx,&name).unwrap();
+                        alarm["StateValue"]=json!(initial);
+                        let (id,_) = metric(&db,&ctx,&alarm).unwrap();
+                        evaluate(&db,&ctx,&mut alarm,id,base).unwrap();
+                        assert_eq!(alarm["StateValue"],initial,"{name}");
+                        assert_eq!(alarm["TreatMissingData"],policy);
+                    }
+                }
+            }
+            // One real good sample cannot resolve a 2-of-3 alarm. DynamoDB
+            // retains the prior ALARM even with notBreaching configured.
+            handle(&db,&ctx,"PutMetricAlarm",&json!({"AlarmName":"ddb-mixed","Namespace":"AWS/DynamoDB","MetricName":"Mixed","Statistic":"Sum","Period":60,"EvaluationPeriods":3,"DatapointsToAlarm":2,"Threshold":0,"ComparisonOperator":"GreaterThanThreshold","TreatMissingData":"notBreaching"})).unwrap();
+            crate::cloudwatch::put(&db,&ctx,&json!({"Namespace":"AWS/DynamoDB","MetricData":[{"MetricName":"Mixed","Timestamp":base-30,"Value":0}]})).unwrap();
+            let mut mixed=load(&db,&ctx,"ddb-mixed").unwrap();
+            mixed["StateValue"]=json!("ALARM");
+            let (id,_)=metric(&db,&ctx,&mixed).unwrap();
+            evaluate(&db,&ctx,&mut mixed,id,base).unwrap();
+            assert_eq!(mixed["StateValue"],"ALARM");
+            for (name,period,count) in [("hourly",3600,25),("ordinary",60,1)] {
+                handle(&db,&ctx,"PutMetricAlarm",&json!({"AlarmName":name,"Namespace":"Hourly","MetricName":name,"Statistic":"Sum","Period":period,"EvaluationPeriods":count,"DatapointsToAlarm":1,"Threshold":0,"ComparisonOperator":"GreaterThanThreshold","TreatMissingData":"notBreaching"})).unwrap();
+            }
+            // A point in the incomplete hour must not affect the multi-day alarm.
+            crate::cloudwatch::put(&db,&ctx,&json!({"Namespace":"Hourly","MetricData":[{"MetricName":"hourly","Timestamp":base+60,"Value":1}]})).unwrap();
+        }
+        tick_at(&store,base+1800).unwrap();
+        {
+            let db=store.lock().unwrap();
+            assert_eq!(load(&db,&ctx,"hourly").unwrap()["StateValue"],"OK");
+            crate::cloudwatch::put(&db,&ctx,&json!({"Namespace":"Hourly","MetricData":[{"MetricName":"hourly","Timestamp":base-60,"Value":1},{"MetricName":"ordinary","Timestamp":base+1790,"Value":1}]})).unwrap();
+        }
+        tick_at(&store,base+1810).unwrap();
+        {
+            let db=store.lock().unwrap();
+            assert_eq!(load(&db,&ctx,"hourly").unwrap()["StateValue"],"OK","late points cannot trigger intra-hour evaluation");
+            assert_eq!(load(&db,&ctx,"ordinary").unwrap()["StateValue"],"ALARM","ordinary alarms still react to samples within a minute");
+        }
+        tick_at(&store,base+3600).unwrap();
+        {
+            let db=store.lock().unwrap();
+            assert_eq!(load(&db,&ctx,"hourly").unwrap()["StateValue"],"ALARM");
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn documented_sparse_data_decisions_and_breach_age() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(".work/cloudwatch-missing-units")
@@ -1128,8 +1207,8 @@ mod tests {
             (3, "--X--", ["ALARM", "ALARM", "ALARM", "OK"]),
             (2, "0-X-X", ["ALARM", "ALARM", "ALARM", "ALARM"]),
             (2, "00X0X", ["ALARM", "ALARM", "ALARM", "ALARM"]),
-            (2, "0-X--", ["OK", "OK", "ALARM", "OK"]),
-            (2, "----0", ["OK", "OK", "ALARM", "OK"]),
+            (2, "0-X--", ["OK", "ALARM", "ALARM", "OK"]),
+            (2, "----0", ["OK", "ALARM", "ALARM", "OK"]),
             (2, "---X-", ["ALARM", "ALARM", "ALARM", "OK"]),
             (3, "----X", ["INSUFFICIENT_DATA", "ALARM", "ALARM", "OK"]),
             (3, "---X-", ["INSUFFICIENT_DATA", "ALARM", "ALARM", "OK"]),
