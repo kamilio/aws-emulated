@@ -209,8 +209,20 @@ fn identities(tasks: &[Value]) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
+fn publish(db: &Connection, ctx: &Context, service: &str, slot: i64, input: &Value) -> Result<(), Error> {
+    let owner: String = db.query_row("SELECT owner FROM ecs_metric_checkpoints WHERE account=?1 AND region=?2 AND service=?3",params![ctx.account,ctx.region,service],|r|r.get(0))?;
+    if owner == "remote" {
+        db.execute("INSERT INTO ecs_metric_pending(id,account,region,service,slot,document) VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,service,slot,input.to_string()])?;
+    } else {
+        #[cfg(feature = "cloudwatch")]
+        crate::cloudwatch::put(db, ctx, input)?;
+    }
+    db.execute("INSERT INTO ecs_metric_checkpoints(account,region,service,slot) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,service) DO UPDATE SET slot=excluded.slot",params![ctx.account,ctx.region,service,slot])?;
+    Ok(())
+}
+
 impl Tasks {
-    /// Sample service containers and commit AWS/ECS metrics with a twenty-second checkpoint.
+    /// Publish container utilization or local Container Insights counts every twenty seconds.
     /// Remote batches remain queued through CloudWatch outages and missing discovery.
     pub async fn publish_metrics(&self) -> Result<(), Error> {
         let slot = now() as i64 / 20 * 20;
@@ -237,7 +249,7 @@ impl Tasks {
             };
             let service: Value = serde_json::from_str(&document)?;
             if let Err(error) = self.service_metrics(&ctx, &arn, &service).await {
-                tracing::warn!(%arn,%error,"ECS utilization metrics will retry");
+                tracing::warn!(%arn,%error,"ECS service metrics will retry");
             }
         }
         Ok(())
@@ -259,6 +271,29 @@ impl Tasks {
             #[cfg(not(feature = "discovery"))]
             let discovery = false;
             let enabled = bind(&tx, ctx, service, discovery)?;
+            if self.local.is_some() {
+                // Local processes have no container stats endpoint. Counts come
+                // from the same persisted service/task state as DescribeServices.
+                if !enabled { return Ok(()); }
+                let cluster = load_cluster(&tx, ctx, required(document, "clusterArn")?)?
+                    .ok_or_else(|| Error::internal("Missing ECS service cluster"))?;
+                if !cluster["settings"].as_array().into_iter().flatten().any(|setting|
+                    setting["name"] == "containerInsights" && matches!(setting["value"].as_str(), Some("enabled" | "enhanced"))) {
+                    return Ok(());
+                }
+                let sampled_at = now();
+                let slot = sampled_at as i64 / 20 * 20;
+                let previous: i64 = tx.query_row("SELECT slot FROM ecs_metric_checkpoints WHERE account=?1 AND region=?2 AND service=?3", params![ctx.account,ctx.region,service], |r|r.get(0))?;
+                if previous >= slot { return Ok(()); }
+                let (current, _) = services::load(&tx, ctx, required(document, "clusterArn")?, service)?;
+                let dimensions = json!([{"Name":"ClusterName","Value":cluster["clusterName"]},{"Name":"ServiceName","Value":current["serviceName"]}]);
+                let count: i64 = tx.query_row("SELECT COUNT(*) FROM ecs_tasks WHERE account=?1 AND region=?2 AND json_extract(internal,'$.serviceArn')=?3 AND json_extract(document,'$.lastStatus')='RUNNING'", params![ctx.account,ctx.region,service], |r|r.get(0))?;
+                let metrics = [("RunningTaskCount", json!(count)), ("DesiredTaskCount", current["desiredCount"].clone())]
+                    .map(|(name, value)| json!({"MetricName":name,"Dimensions":dimensions,"Unit":"Count","Timestamp":sampled_at,"StorageResolution":60,"Value":value}));
+                publish(&tx, ctx, service, slot, &json!({"Namespace":"ECS/ContainerInsights","MetricData":metrics}))?;
+                tx.commit()?;
+                return Ok(());
+            }
             let tasks = if enabled {
                 running(&tx, ctx, service)?
             } else {
@@ -389,14 +424,7 @@ impl Tasks {
             return Ok(());
         }
         let input = json!({"Namespace":"AWS/ECS","MetricData":metrics});
-        let owner: String = tx.query_row("SELECT owner FROM ecs_metric_checkpoints WHERE account=?1 AND region=?2 AND service=?3",params![ctx.account,ctx.region,service],|r|r.get(0))?;
-        if owner == "remote" {
-            tx.execute("INSERT INTO ecs_metric_pending(id,account,region,service,slot,document) VALUES(?1,?2,?3,?4,?5,?6)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,service,slot,input.to_string()])?;
-        } else {
-            #[cfg(feature = "cloudwatch")]
-            crate::cloudwatch::put(&tx, ctx, &input)?;
-        }
-        tx.execute("INSERT INTO ecs_metric_checkpoints(account,region,service,slot) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,service) DO UPDATE SET slot=excluded.slot",params![ctx.account,ctx.region,service,slot])?;
+        publish(&tx, ctx, service, slot, &input)?;
         tx.commit()?;
         Ok(())
     }

@@ -743,3 +743,118 @@ async fn scheduled_workflow_waits_for_local_cleanup_and_observes_failed_exit() {
         assert_eq!(stepfunctions::handle(&fixture.store, &fixture.ctx, "ListExecutions", &json!({"stateMachineArn":machine})).unwrap()["executions"].as_array().unwrap().len(), 1);
     }
 }
+
+#[cfg(feature = "cloudwatch")]
+#[tokio::test]
+async fn local_container_insights_reports_service_counts_without_container_sampling() {
+    let fixture = Fixture::new();
+    fixture.tasks.handle(&fixture.ctx, "CreateService", &json!({
+        "cluster":"local", "serviceName":"workers", "taskDefinition":fixture.definition("test:local", "sleep 60"), "desiredCount":1
+    })).unwrap();
+    let samples = || {
+        let db = fixture.store.lock().unwrap();
+        let mut query = db.prepare("SELECT m.name,s.sum FROM cloudwatch_samples s JOIN cloudwatch_metrics m ON m.id=s.metric WHERE m.namespace='ECS/ContainerInsights' ORDER BY s.id").unwrap();
+        query.query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, f64>(1)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap()
+    };
+    let setting = |value| {
+        ecs::handle(&fixture.store, &fixture.ctx, "UpdateClusterSettings", &json!({"cluster":"local", "settings":[{"name":"containerInsights","value":value}]})).unwrap();
+        // Advance only the publisher checkpoint, avoiding wall-clock sleeps.
+        fixture.store.lock().unwrap().execute("UPDATE ecs_metric_checkpoints SET slot=-1", []).unwrap();
+    };
+    fixture.tasks.publish_metrics().await.unwrap();
+    assert!(samples().is_empty(), "Container Insights is opt-in");
+    setting("enabled");
+    fixture.tasks.publish_metrics().await.unwrap();
+    assert_eq!(samples(), vec![("RunningTaskCount".into(),0.),("DesiredTaskCount".into(),1.)]);
+    fixture.tasks.publish_metrics().await.unwrap();
+    assert_eq!(samples().len(), 2, "same-slot publication is idempotent");
+    fixture.tasks.tick().await.unwrap();
+    setting("enhanced");
+    fixture.tasks.publish_metrics().await.unwrap();
+    assert_eq!(&samples()[2..], &[("RunningTaskCount".into(),1.),("DesiredTaskCount".into(),1.)]);
+    let metrics = aws_mock::cloudwatch::handle(&fixture.store,&fixture.ctx,"ListMetrics",&json!({"Namespace":"ECS/ContainerInsights"})).unwrap();
+    assert_eq!(metrics["Metrics"].as_array().unwrap().len(), 2);
+    for metric in metrics["Metrics"].as_array().unwrap() {
+        assert_eq!(metric["Dimensions"], json!([{"Name":"ClusterName","Value":"local"},{"Name":"ServiceName","Value":"workers"}]));
+    }
+    let other = Context { region:"eu-west-1".into(), ..fixture.ctx.clone() };
+    assert_eq!(aws_mock::cloudwatch::handle(&fixture.store,&other,"ListMetrics",&json!({"Namespace":"ECS/ContainerInsights"})).unwrap()["Metrics"], json!([]));
+    setting("disabled");
+    fixture.tasks.publish_metrics().await.unwrap();
+    assert_eq!(samples().len(), 4);
+    fixture.tasks.handle(&fixture.ctx,"UpdateService",&json!({"cluster":"local","service":"workers","desiredCount":0})).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        fixture.tasks.tick().await.unwrap();
+        let service = fixture.tasks.handle(&fixture.ctx,"DescribeServices",&json!({"cluster":"local","services":["workers"]})).unwrap();
+        if service["services"][0]["runningCount"] == 0 { break; }
+        assert!(Instant::now() < deadline, "service did not stop");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    setting("enabled");
+    fixture.tasks.publish_metrics().await.unwrap();
+    assert_eq!(&samples()[4..], &[("RunningTaskCount".into(),0.),("DesiredTaskCount".into(),0.)]);
+    assert_eq!(aws_mock::cloudwatch::handle(&fixture.store,&fixture.ctx,"ListMetrics",&json!({"Namespace":"AWS/ECS"})).unwrap()["Metrics"], json!([]), "local runtime does not invent container utilization");
+}
+
+#[cfg(all(feature = "cloudwatch", feature = "sqs"))]
+#[tokio::test]
+async fn queue_alarms_follow_real_sqs_backlog_and_local_worker_counts() {
+    use aws_mock::{cloudwatch, sqs};
+    let fixture = Fixture::new();
+    let notify = tokio::sync::Notify::new();
+    let call = |action: &'static str, input: Value| {
+        let fixture = &fixture;
+        let notify = &notify;
+        async move { sqs::handle(&fixture.store, notify, &fixture.ctx, action, input).await.unwrap() }
+    };
+    let queue = call("CreateQueue",json!({"QueueName":"jobs"})).await["QueueUrl"].clone();
+    call("SendMessage",json!({"QueueUrl":queue,"MessageBody":"queued cleanup"})).await;
+    ecs::handle(&fixture.store,&fixture.ctx,"UpdateClusterSettings",&json!({"cluster":"local","settings":[{"name":"containerInsights","value":"enabled"}]})).unwrap();
+    fixture.tasks.handle(&fixture.ctx,"CreateService",&json!({"cluster":"local","serviceName":"workers","desiredCount":1,"taskDefinition":fixture.definition("test:local","sleep 60")})).unwrap();
+    let metric = |id, namespace, name, dimensions| json!({"Id":id,"ReturnData":false,"MetricStat":{"Metric":{"Namespace":namespace,"MetricName":name,"Dimensions":dimensions},"Period":60,"Stat":"Average"}});
+    for (name, expression) in [
+        ("no-workers", "IF(visible > 0 AND FILL(running, 0) == 0, 1, 0)"),
+        ("pressure", "IF(visible > 0 AND running > 0, (visible + inflight) / (1 * running) > 0.8, 0)"),
+    ] {
+        cloudwatch::handle(&fixture.store,&fixture.ctx,"PutMetricAlarm",&json!({"AlarmName":name,"ComparisonOperator":"GreaterThanThreshold","Threshold":0,"EvaluationPeriods":1,"TreatMissingData":"notBreaching","Metrics":[
+            {"Id":"alarm","Expression":expression,"ReturnData":true},
+            metric("visible","AWS/SQS","ApproximateNumberOfMessagesVisible",json!([{"Name":"QueueName","Value":"jobs"}])),
+            metric("inflight","AWS/SQS","ApproximateNumberOfMessagesNotVisible",json!([{"Name":"QueueName","Value":"jobs"}])),
+            metric("running","ECS/ContainerInsights","RunningTaskCount",json!([{"Name":"ClusterName","Value":"local"},{"Name":"ServiceName","Value":"workers"}]))
+        ]})).unwrap();
+    }
+    for (stage, expected) in [(0,["ALARM","OK"]),(1,["OK","ALARM"]),(2,["OK","OK"])] {
+        if stage == 1 { fixture.tasks.tick().await.unwrap(); }
+        if stage == 2 {
+            let messages = call("ReceiveMessage",json!({"QueueUrl":queue})).await;
+            call("DeleteMessage",json!({"QueueUrl":queue,"ReceiptHandle":messages["Messages"][0]["ReceiptHandle"]})).await;
+        }
+        {
+            let db = fixture.store.lock().unwrap();
+            // Advance sampling windows without sleeping a minute. Values come
+            // exclusively from the publishers and real queue/process state.
+            db.execute("UPDATE cloudwatch_samples SET timestamp=timestamp-300",[]).unwrap();
+            db.execute("UPDATE ecs_metric_checkpoints SET slot=-1",[]).unwrap();
+            db.execute("DELETE FROM sqs_metric_clock",[]).unwrap();
+        }
+        fixture.tasks.publish_metrics().await.unwrap();
+        assert_eq!(sqs::publish_metrics(&fixture.store).unwrap(),1);
+        aws_mock::service_metrics::deliver(&fixture.store, #[cfg(feature = "discovery")] None).await.unwrap();
+        // Put fresh samples into a completed minute so the real alarm worker
+        // evaluates them without a minute-long wall-clock wait.
+        let timestamp = chrono::Utc::now().timestamp();
+        fixture.store.lock().unwrap().execute("UPDATE cloudwatch_samples SET timestamp=?1 WHERE timestamp>=?2",rusqlite::params![timestamp/60*60-1,timestamp-2]).unwrap();
+        cloudwatch::alarms::tick(&fixture.store).unwrap();
+        for (name, expected) in ["no-workers","pressure"].into_iter().zip(expected) {
+            let alarm = cloudwatch::handle(&fixture.store,&fixture.ctx,"DescribeAlarms",&json!({"AlarmNames":[name]})).unwrap();
+            assert_eq!(alarm["MetricAlarms"][0]["StateValue"],expected,"stage {stage}: {alarm}");
+        }
+    }
+    let tasks = fixture.tasks.handle(&fixture.ctx,"ListTasks",&json!({"cluster":"local"})).unwrap();
+    fixture.tasks.handle(&fixture.ctx,"UpdateService",&json!({"cluster":"local","service":"workers","desiredCount":0})).unwrap();
+    for arn in tasks["taskArns"].as_array().unwrap() {
+        fixture.stopped(&json!({"taskArn":arn})).await;
+    }
+    assert_eq!(std::fs::read_dir(fixture.root.join("state.sqlite.ecs-local")).unwrap().count(),0);
+}
