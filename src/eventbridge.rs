@@ -10,6 +10,7 @@ mod discovered;
 mod input;
 mod archives;
 mod partners;
+mod endpoints;
 pub mod managed;
 use crate::event_pattern as pattern;
 #[cfg(feature = "discovery")]
@@ -327,6 +328,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
 }
 fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     match action {
+        "CreateEndpoint"|"UpdateEndpoint"|"DeleteEndpoint"|"DescribeEndpoint"|"ListEndpoints"=>endpoints::handle(db,ctx,action,input),
         "CreatePartnerEventSource"|"DeletePartnerEventSource"|"DescribePartnerEventSource"|"ListPartnerEventSources"|"ListPartnerEventSourceAccounts"|"DescribeEventSource"|"ListEventSources"|"ActivateEventSource"|"DeactivateEventSource"=>partners::handle(db,ctx,action,input),
         "PutPartnerEvents"=>put_events_inner(db,ctx,input,0,false,true),
         "CreateArchive" | "DescribeArchive" | "ListArchives" | "UpdateArchive" | "DeleteArchive" | "StartReplay" | "DescribeReplay" | "ListReplays" | "CancelReplay" => archives::handle(db,ctx,action,input),
@@ -379,6 +381,7 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
             if count > 0 {
                 return Err(invalid("Delete all rules before deleting the event bus"));
             }
+            if endpoints::referenced(db,ctx,&selected)? {return Err(invalid("Delete endpoints referencing this bus before deleting the bus"));}
             partners::detached(db,ctx,&selected)?;
             db.execute(
                 "DELETE FROM eventbridge_buses WHERE account=?1 AND region=?2 AND name=?3",
@@ -721,7 +724,7 @@ pub(crate) fn put_events(
 }
 fn put_events_inner(db:&Connection,ctx:&Context,input:&Value,chain_depth:u32,from_pipes:bool,partner:bool)->Result<Value,Error> {
     if input.get("EndpointId").is_some() {
-        return Err(Error::unsupported("EventBridge global endpoints"));
+        return endpoints::publish(db,ctx,input,chain_depth,from_pipes);
     }
     let entries = input["Entries"]
         .as_array()

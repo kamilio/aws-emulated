@@ -352,13 +352,19 @@ pub(super) fn enqueue(
             let Some((source,owner))=binding else {continue};
             target["_V2"]=json!({"SourceArn":source,"Owner":owner,"RuleArn":rule["Arn"]});
         }
-        let target=target.to_string();
         // A forwarded event cannot be forwarded again. Filter before persisting immutable
         // target snapshots, so retries, rule edits and restarts cannot bypass this limit.
-        if forwarded && service(ctx, required(&serde_json::from_str(&target)?, "Arn")?)? == "events"
-        {
+        if forwarded && service(ctx, required(&target, "Arn")?)? == "events" {
             continue;
         }
+        let mut replicated;
+        let event=if let Some(endpoint)=target.get("_EndpointArn").filter(|_|rule["ManagedBy"]=="events.amazonaws.com") {
+            replicated=event.clone();
+            let resources=replicated["resources"].as_array_mut().ok_or_else(||invalid("Event resources must be an array"))?;
+            if !resources.contains(endpoint){resources.push(endpoint.clone());}
+            &replicated
+        } else {event};
+        let target=target.to_string();
         db.execute("INSERT INTO eventbridge_deliveries(account,region,rule,target,event,created,available,chain_depth) VALUES(?1,?2,?3,?4,?5,?6,?6,?7)",params![ctx.account,ctx.region,rule.to_string(),target,event.to_string(),created,chain_depth])?;
     }
     Ok(())
