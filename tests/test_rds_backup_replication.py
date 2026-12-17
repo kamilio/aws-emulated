@@ -9,7 +9,8 @@ import pytest
 from botocore.config import Config
 
 from test_rds import error
-from test_rds_instances import postgres, create as create_pg, sql as pg_sql
+from test_rds_instances import postgres, sql as pg_sql
+from test_rds_instance_backups import create as create_pg
 from test_rds_mysql import mysql, create as create_mysql, sql as mysql_sql
 
 
