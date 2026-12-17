@@ -609,7 +609,7 @@ pub(super) fn task_failure(
     runtime["outcome"] = json!({"error":{"code":error.code,"message":error.message}});
     Ok(clock)
 }
-#[cfg(feature = "cloudwatch")]
+#[cfg(any(feature = "cloudwatch", feature = "eventbridge"))]
 fn sdk_timestamp(value: &mut Value) {
     if let Some(text) = value.as_str()
         && let Ok(time) = chrono::DateTime::parse_from_rfc3339(text)
@@ -622,6 +622,7 @@ fn task(
     _db: &Connection,
     ctx: &Context,
     resource_arn: &str,
+    _doc: &Value,
     _trace: Option<&str>,
     input: &Value,
 ) -> Result<Value, Error> {
@@ -640,7 +641,7 @@ fn task(
     }
     #[allow(unused_mut, unused_variables)]
     let mut input = input.clone();
-    #[cfg(any(feature = "cloudwatch", feature = "dynamodb"))]
+    #[cfg(any(feature = "cloudwatch", feature = "dynamodb", feature = "eventbridge"))]
     let action = || format!("{}{}", _action[..1].to_ascii_uppercase(), &_action[1..]);
     let result = match service {
         #[cfg(feature = "sqs")]
@@ -659,6 +660,34 @@ fn task(
         }
         #[cfg(feature = "dynamodb")]
         "dynamodb" => crate::dynamodb::dispatch(_db, ctx, &action(), &input),
+        #[cfg(feature = "eventbridge")]
+        "events" | "eventbridge" => {
+            if let Some(entries) = input.get_mut("Entries").and_then(Value::as_array_mut) {
+                for entry in entries.iter_mut().filter(|e| e.is_object()) {
+                    if let Some(time) = entry.get_mut("Time") {
+                        sdk_timestamp(time);
+                    }
+                    if !_sdk {
+                        if let Some(detail) = entry.get_mut("Detail").filter(|v| !v.is_string()) {
+                            *detail = json!(detail.to_string());
+                        }
+                        if let Some(resources) = entry.as_object_mut().unwrap()
+                            .entry("Resources").or_insert_with(|| json!([])).as_array_mut()
+                        {
+                            resources.push(_doc["executionArn"].clone());
+                            resources.push(_doc["stateMachineArn"].clone());
+                        }
+                    }
+                }
+            }
+            for key in ["EventStartTime", "EventEndTime"] {
+                if let Some(value) = input.get_mut(key) {
+                    sdk_timestamp(value);
+                }
+            }
+            let action = if _sdk { action() } else { "PutEvents".to_owned() };
+            crate::eventbridge::dispatch(_db, ctx, &action, &input)
+        }
         #[cfg(feature = "cloudwatch")]
         "cloudwatch" => {
             for key in ["StartTime", "EndTime", "StartDate", "EndDate"] {
@@ -693,10 +722,11 @@ fn task(
                         ("dynamodb", false) => "DynamoDB",
                         ("sqs", true) => "Sqs",
                         ("sns", true) => "Sns",
+                        ("events" | "eventbridge", _) => "EventBridge",
                         ("cloudwatch", true) => "CloudWatch",
                         _ => "DynamoDb",
                     },
-                    if service == "cloudwatch" && !error.code.ends_with("Exception") {
+                    if matches!(service, "cloudwatch" | "eventbridge" | "events") && !error.code.ends_with("Exception") {
                         format!("{}Exception", error.code)
                     } else {
                         error.code
@@ -985,6 +1015,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
             let enabled = matches!(service, "states" | "sfn" | "activity")
                 || service == "sqs" && cfg!(feature = "sqs")
                 || service == "sns" && cfg!(feature = "sns")
+                || matches!(service, "events" | "eventbridge") && cfg!(feature = "eventbridge")
                 || service == "cloudwatch" && cfg!(feature = "cloudwatch")
                 || service == "dynamodb" && cfg!(feature = "dynamodb")
                 || service == "lambda" && cfg!(feature = "lambda")
@@ -1132,9 +1163,16 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                         clock + timeout as f64,
                     )
                 } else {
-                    task(db, ctx, resource, trace, &input).map(|value| (value, None))
+                    task(db, ctx, resource, doc, trace, &input).map(|value| (value, None))
                 };
+                // PutEvents accepts valid entries even if another entry failed.
+                // Retrying the optimized task submits the entire batch again.
+                let partial = service == "events" && result.as_ref().is_ok_and(|(response, _)|
+                    response["FailedEntryCount"].as_u64().unwrap_or_default() > 0);
                 let result = result.and_then(|(submitted, id)| {
+                    if partial {
+                        return Err(Error::new("EventBridge.FailedEntry", submitted.to_string()));
+                    }
                     if callbacks::is_callback(resource) {
                         let id = tasks::schedule(
                             db,
@@ -1156,7 +1194,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                         Ok((submitted, id))
                     }
                 });
-                if result.is_ok() {
+                if result.is_ok() || partial {
                     db.execute_batch("RELEASE workflow_task")?;
                 } else {
                     db.execute_batch("ROLLBACK TO workflow_task; RELEASE workflow_task")?;

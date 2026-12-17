@@ -352,13 +352,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    default_bus(&tx, ctx)?;
-    partners::expire(&tx,ctx)?;
     let result = dispatch(&tx, ctx, action, input)?;
     tx.commit()?;
     Ok(result)
 }
-fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+pub(crate) fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    default_bus(db, ctx)?;
+    partners::expire(db, ctx)?;
     match action {
         "CreateEndpoint"|"UpdateEndpoint"|"DeleteEndpoint"|"DescribeEndpoint"|"ListEndpoints"=>endpoints::handle(db,ctx,action,input),
         "CreatePartnerEventSource"|"DeletePartnerEventSource"|"DescribePartnerEventSource"|"ListPartnerEventSources"|"ListPartnerEventSourceAccounts"|"DescribeEventSource"|"ListEventSources"|"ActivateEventSource"|"DeactivateEventSource"=>partners::handle(db,ctx,action,input),

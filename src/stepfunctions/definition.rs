@@ -45,6 +45,29 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
             "Step Functions task integration pattern",
         ));
     }
+    if sdk && service == "eventbridge" && matches!(action,
+        "activateEventSource" | "cancelReplay" | "createArchive"
+        | "createEndpoint" | "createEventBus" | "createPartnerEventSource"
+        | "deactivateEventSource" | "deleteArchive" | "deleteEndpoint"
+        | "deleteEventBus" | "deletePartnerEventSource" | "deleteRule"
+        | "describeArchive" | "describeEndpoint" | "describeEventBus"
+        | "describeEventSource" | "describePartnerEventSource" | "describeReplay"
+        | "describeRule" | "disableRule" | "enableRule"
+        | "listArchives" | "listEndpoints" | "listEventBuses"
+        | "listEventSources" | "listPartnerEventSourceAccounts" | "listPartnerEventSources"
+        | "listReplays" | "listRuleNamesByTarget" | "listRules"
+        | "listTagsForResource" | "listTargetsByRule" | "putEvents"
+        | "putPartnerEvents" | "putPermission" | "putRule"
+        | "putTargets" | "removePermission" | "removeTargets"
+        | "startReplay" | "tagResource" | "testEventPattern"
+        | "untagResource" | "updateArchive" | "updateEndpoint"
+        | "updateEventBus"
+    ) {
+        return Ok((service, action, sdk));
+    }
+    if !sdk && service == "events" && matches!(action, "putEvents" | "putEvents.waitForTaskToken") {
+        return Ok((service, action, sdk));
+    }
     if sdk && service == "cloudwatch" && matches!(action,
         "createResourceMetricsConfiguration" | "deleteAlarmMuteRule" | "deleteAlarms"
         | "deleteAnomalyDetector" | "deleteDashboards" | "deleteInsightRules"

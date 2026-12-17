@@ -107,10 +107,10 @@ def test_bus_forwarding_in_eventbridge_only_build(emulator):
     api.put_targets(Rule='orders', Targets=[{'Id': 'bus', 'Arn': bus}])
     api.put_targets(Rule='orders', EventBusName='destination', Targets=[{'Id': 'queue', 'Arn': arn}])
     process.kill(); process.wait(timeout=10); process, _, _ = emulator(executable=binary)
-    eid = event(api)
+    eid = event(client(endpoint))
     pending(state_file, lambda rows: len(rows) == 1 and rows[0][2] and 'ServiceDisabled' in rows[0][2])
     process.kill(); process.wait(timeout=10); emulator()
-    assert json.loads(messages(sqs, url, wait=5)[0]['Body'])['id'] == eid
+    assert json.loads(messages(service(endpoint, "sqs"), url, wait=5)[0]['Body'])['id'] == eid
 
 
 def test_absent_bus_discards_and_invalid_transformed_event_dead_letters(emulator):

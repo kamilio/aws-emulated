@@ -35,6 +35,17 @@ def status_events(sqs, url, count, timeout=10):
     return result
 
 
+def event_target_role(endpoint, *machines):
+    iam = service(endpoint, 'iam')
+    role = iam.create_role(RoleName='events', AssumeRolePolicyDocument=json.dumps({
+        'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow', 'Action': 'sts:AssumeRole',
+        'Principal': {'Service': 'events.amazonaws.com'}}]}))['Role']['Arn']
+    iam.put_role_policy(RoleName='events', PolicyName='start', PolicyDocument=json.dumps({
+        'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow', 'Action': 'states:StartExecution',
+        'Resource': list(machines)}]}))
+    return role
+
+
 def test_eventbridge_targets_start_standard_and_express_versions_with_transformed_input(emulator):
     _, endpoint, database=emulator(executable=os.environ.get('AWS_MOCK_STEPFUNCTIONS_EVENTS_BINARY'))
     api, ev=client(endpoint),events(endpoint)
@@ -43,8 +54,9 @@ def test_eventbridge_targets_start_standard_and_express_versions_with_transforme
     express,version=created['stateMachineArn'],created['stateMachineVersionArn']
     alias=api.create_state_machine_alias(name='live',routingConfiguration=[{'stateMachineVersionArn':version,'weight':100}])['stateMachineAliasArn']
     rule(ev)
-    targets=[{'Id':'standard','Arn':standard,'RoleArn':ROLE,'InputPath':'$.detail'},
-        {'Id':'express','Arn':alias,'RoleArn':ROLE,'InputTransformer':{'InputPathsMap':{'order':'$.detail.order'},'InputTemplate':'{"order":<order>,"source":"event"}'}}]
+    role = event_target_role(endpoint, standard, express, alias)
+    targets=[{'Id':'standard','Arn':standard,'RoleArn':role,'InputPath':'$.detail'},
+        {'Id':'express','Arn':alias,'RoleArn':role,'InputTransformer':{'InputPathsMap':{'order':'$.detail.order'},'InputTemplate':'{"order":<order>,"source":"event"}'}}]
     assert ev.put_targets(Rule='orders',Targets=targets)['FailedEntryCount']==0
     event(ev,detail={'order':42})
     row=executions(api,standard)[0]
@@ -127,17 +139,18 @@ def test_target_validation_dead_letters_and_delivery_checkpoint_rollback(emulato
     api,ev,sqs=client(endpoint),events(endpoint),service(endpoint,'sqs')
     arn=machine(api)['stateMachineArn']
     rule(ev)
-    for target in [{'Id':'no-role','Arn':arn},{'Id':'foreign','Arn':arn.replace('us-east-1','us-west-2'),'RoleArn':ROLE}]:
+    role = event_target_role(endpoint, arn, arn+'-missing')
+    for target in [{'Id':'no-role','Arn':arn},{'Id':'foreign','Arn':arn.replace('us-east-1','us-west-2'),'RoleArn':role}]:
         assert ev.put_targets(Rule='orders',Targets=[target])['FailedEntryCount']==1
     url,qarn=queue(sqs,'dead-letter')
-    missing={'Id':'missing','Arn':arn+'-missing','RoleArn':ROLE,'DeadLetterConfig':{'Arn':qarn}}
+    missing={'Id':'missing','Arn':arn+'-missing','RoleArn':role,'DeadLetterConfig':{'Arn':qarn}}
     assert ev.put_targets(Rule='orders',Targets=[missing])['FailedEntryCount']==0
     event_id=event(ev)
     record=messages(sqs,url,wait=5)[0]
     assert json.loads(record['Body'])['id']==event_id
     assert record['MessageAttributes']['ERROR_CODE']['StringValue']=='NO_RESOURCE'
     ev.remove_targets(Rule='orders',Ids=['missing'])
-    assert ev.put_targets(Rule='orders',Targets=[{'Id':'work','Arn':arn,'RoleArn':ROLE}])['FailedEntryCount']==0
+    assert ev.put_targets(Rule='orders',Targets=[{'Id':'work','Arn':arn,'RoleArn':role}])['FailedEntryCount']==0
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER fail_event_ack BEFORE DELETE ON eventbridge_deliveries BEGIN SELECT RAISE(ABORT,'injected acknowledgement failure'); END")
     event(ev);time.sleep(.3)
@@ -196,7 +209,8 @@ def test_incoming_events_wait_for_stepfunctions_module_without_spending_retries(
     process,endpoint,database=emulator(executable=os.environ.get('AWS_MOCK_STEPFUNCTIONS_EVENTS_BINARY'))
     api,ev=client(endpoint),events(endpoint)
     arn=machine(api)['stateMachineArn'];rule(ev)
-    assert ev.put_targets(Rule='orders',Targets=[{'Id':'work','Arn':arn,'RoleArn':ROLE}])['FailedEntryCount']==0
+    role = event_target_role(endpoint, arn)
+    assert ev.put_targets(Rule='orders',Targets=[{'Id':'work','Arn':arn,'RoleArn':role}])['FailedEntryCount']==0
     process.kill();process.wait(timeout=10);process,_,_=emulator(executable=binary)
     event(ev,detail={'saved':True})
     rows=pending(database,lambda rows:bool(rows and rows[0][2]))
@@ -331,3 +345,87 @@ def test_sdk_put_events_returns_partial_failure_without_injecting_resources(emul
         assert delivered['detail']==json.loads(entries[index]['Detail'])
         assert delivered['resources']==entries[index].get('Resources',[])
     assert messages(sqs,url,wait=1)==[]
+
+
+def test_sdk_custom_bus_and_optimized_callback_survive_restart(emulator):
+    process, endpoint, _ = emulator()
+    api, ev, sqs = client(endpoint), events(endpoint), service(endpoint, 'sqs')
+    url, target = queue(sqs, 'cleanup')
+    sdk = 'arn:aws:states:::aws-sdk:eventbridge:'
+    states = {
+        'Bus': {'Type': 'Task', 'Resource': sdk + 'createEventBus',
+                'Parameters': {'Name': 'cleanup'}, 'Next': 'Route'},
+        'Route': {'Type': 'Task', 'Resource': sdk + 'putRule',
+                  'Parameters': {'Name': 'jobs', 'EventBusName': 'cleanup',
+                                 'EventPattern': json.dumps({'source': ['cleanup']})}, 'Next': 'Target'},
+        'Target': {'Type': 'Task', 'Resource': sdk + 'putTargets',
+                   'Parameters': {'Rule': 'jobs', 'EventBusName': 'cleanup',
+                                  'Targets': [{'Id': 'worker', 'Arn': target}]}, 'Next': 'Dispatch'},
+        'Dispatch': {'Type': 'Task', 'Resource': 'arn:aws:states:::events:putEvents.waitForTaskToken',
+                     'Parameters': {'Entries': [{'EventBusName': 'cleanup', 'Source': 'cleanup',
+                        'DetailType': 'Expired', 'Time.$': '$$.State.EnteredTime',
+                        'Detail': {'token.$': '$$.Task.Token', 'batch.$': '$$.Execution.Input.batch'}}]},
+                     'HeartbeatSeconds': 30, 'TimeoutSeconds': 60, 'End': True},
+    }
+    arn = machine(api, states)['stateMachineArn']
+    execution = start(api, arn, {'batch': 17})
+    item, = status_events(sqs, url, 1)
+    assert item['resources'] == [execution, arn]
+    assert item['detail']['batch'] == 17
+    assert api.describe_execution(executionArn=execution)['status'] == 'RUNNING'
+    token = item['detail']['token']
+    api.send_task_heartbeat(taskToken=token)
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    assert ev.describe_rule(Name='jobs', EventBusName='cleanup')['State'] == 'ENABLED'
+    api.send_task_success(taskToken=token, output='{"deleted": 17}')
+    assert json.loads(finished(api, execution)['output']) == {'deleted': 17}
+    assert messages(sqs, url, wait=1) == []
+
+
+def test_sdk_eventbridge_operation_names(emulator):
+    _, endpoint, _ = emulator()
+    states = {}
+    for op in events(endpoint).meta.service_model.operation_names:
+        if op.endswith(('Connection', 'Connections', 'ApiDestination', 'ApiDestinations')):
+            continue
+        if states:
+            states[next(reversed(states))]['Next'] = op
+        states[op] = {'Type': 'Task', 'Resource': 'arn:aws:states:::aws-sdk:eventbridge:' + op[0].lower() + op[1:]}
+    states[next(reversed(states))]['End'] = True
+    definition = json.dumps({'StartAt': next(iter(states)), 'States': states})
+    result = client(endpoint).validate_state_machine_definition(definition=definition)
+    assert result['result'] == 'OK', result
+
+
+def test_express_publication_and_standard_callback_checkpoint_rollback(emulator):
+    from test_scheduler import wait
+
+    _, endpoint, database = emulator()
+    api, ev, sqs = client(endpoint), events(endpoint), service(endpoint, 'sqs')
+    url = status_target(ev, sqs, 'report', pattern={'source': ['cleanup']})
+    task = {'Type': 'Task', 'Resource': 'arn:aws:states:::events:putEvents',
+            'Parameters': {'Entries': [{'Source': 'cleanup', 'DetailType': 'Completed',
+                                        'Detail': {'removed': 2}}]}, 'End': True}
+    arn = machine(api, {'Report': task}, type='EXPRESS')['stateMachineArn']
+    result = api.start_sync_execution(stateMachineArn=arn)
+    item, = status_events(sqs, url, 1)
+    assert item['resources'] == [result['executionArn'], arn]
+    assert item['id'] == json.loads(result['output'])['Entries'][0]['EventId']
+
+    task['Resource'] += '.waitForTaskToken'
+    task['Parameters']['Entries'][0]['Detail'] = {'token.$': '$$.Task.Token'}
+    arn = machine(api, {'Report': task}, name='callback')['stateMachineArn']
+    with sqlite3.connect(database) as db:
+        db.execute("""CREATE TRIGGER reject_token BEFORE INSERT ON stepfunctions_callbacks
+                      BEGIN SELECT RAISE(ABORT,'reject event callback'); END""")
+    execution = start(api, arn)
+    wait(lambda: 'reject event callback' in (database.parent / 'server.log').read_text())
+    assert messages(sqs, url, wait=1) == []
+    with sqlite3.connect(database) as db:
+        db.execute('DROP TRIGGER reject_token')
+    item, = status_events(sqs, url, 1)
+    api.send_task_success(taskToken=item['detail']['token'], output='true')
+    assert json.loads(finished(api, execution)['output']) is True
+    assert messages(sqs, url, wait=1) == []
