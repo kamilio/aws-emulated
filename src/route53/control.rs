@@ -101,6 +101,7 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             "ResourceRecords",
             "AliasTarget",
             "MultiValueAnswer",
+            "CidrRoutingConfig",
             "SetIdentifier",
             "Weight",
         ]
@@ -113,7 +114,18 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
         return Err(Error::unsupported("Route 53 multivalue routing"));
     }
     let mut doc = json!({"Name":name,"Type":kind});
-    if input.get("SetIdentifier").is_some() || input.get("Weight").is_some() {
+    if let Some(config) = input.get("CidrRoutingConfig") {
+        if input.get("Weight").is_some() || matches!(kind, "NS" | "SOA") {
+            return Err(fail("Invalid IP-based routing combination"));
+        }
+        let identifier = text(input, "SetIdentifier");
+        if identifier.is_empty() || identifier.chars().count() > 128 {
+            return Err(fail("IP-based records require a SetIdentifier of 1 to 128 characters"));
+        }
+        doc["SetIdentifier"] = json!(identifier);
+        doc["CidrRoutingConfig"] = json!({"CollectionId":required(config,"CollectionId")?,
+            "LocationName":required(config,"LocationName")?});
+    } else if input.get("SetIdentifier").is_some() || input.get("Weight").is_some() {
         let identifier = input["SetIdentifier"]
             .as_str()
             .filter(|v| !v.is_empty() && v.chars().count() <= 128)
@@ -209,6 +221,7 @@ fn equivalent(a: &Value, b: &Value) -> bool {
         || a["TTL"] != b["TTL"]
         || a["AliasTarget"] != b["AliasTarget"]
         || a["SetIdentifier"] != b["SetIdentifier"]
+        || a["CidrRoutingConfig"] != b["CidrRoutingConfig"]
         || a["Weight"] != b["Weight"]
     {
         return false;
@@ -309,6 +322,22 @@ pub(super) fn batch(
                     .iter()
                     .filter(|r| r["Name"] == record["Name"] && r["Type"] == record["Type"])
                     .collect::<Vec<_>>();
+                let routing = &record["CidrRoutingConfig"];
+                if siblings.iter().any(|r| {
+                    let other = &r["CidrRoutingConfig"];
+                    other["CollectionId"] != routing["CollectionId"]
+                        || (!routing.is_null() && other["LocationName"] == routing["LocationName"]
+                            && r["SetIdentifier"] != record["SetIdentifier"])
+                }) {
+                    return Err(Error::new("InvalidChangeBatch", "IP-based records require one collection and distinct locations"));
+                }
+                if !routing.is_null() {
+                    let (_, blocks) = cidr::load(db, ctx, text(routing, "CollectionId"))?;
+                    let location = text(routing, "LocationName");
+                    if zone["Config"]["PrivateZone"] == true || (location != "*" && !blocks.values().any(|v| v == location)) {
+                        return Err(Error::new("InvalidChangeBatch", "IP-based routing requires a public zone and valid location"));
+                    }
+                }
                 if siblings
                     .iter()
                     .any(|r| r.get("Weight").is_some() != record.get("Weight").is_some())

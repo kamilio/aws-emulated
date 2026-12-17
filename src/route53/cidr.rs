@@ -12,31 +12,47 @@ fn named(value: &str, max: usize) -> Result<(), Error> {
     Ok(())
 }
 fn block(value: &str) -> Result<String, Error> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    let (address, prefix) = value
-        .split_once('/')
-        .ok_or_else(|| invalid("Invalid CIDR block"))?;
-    let address: IpAddr = address
-        .parse()
-        .map_err(|_| invalid("Invalid CIDR address"))?;
-    let prefix: u32 = prefix.parse().map_err(|_| invalid("Invalid CIDR prefix"))?;
-    let address = match address {
-        IpAddr::V4(ip) if prefix <= 32 => IpAddr::V4(Ipv4Addr::from(
-            u32::from(ip) & u32::MAX.checked_shl(32 - prefix).unwrap_or(0),
-        )),
-        IpAddr::V6(ip) if prefix <= 128 => IpAddr::V6(Ipv6Addr::from(
-            u128::from(ip) & u128::MAX.checked_shl(128 - prefix).unwrap_or(0),
-        )),
-        _ => return Err(invalid("Invalid CIDR prefix")),
-    };
-    Ok(format!("{address}/{prefix}"))
+    let net = value
+        .parse::<ipnet::IpNet>()
+        .map_err(|_| invalid("Invalid CIDR block"))?;
+    let max = if net.addr().is_ipv4() { 24 } else { 48 };
+    if !(1..=max).contains(&net.prefix_len()) {
+        return Err(invalid(
+            "Route 53 CIDR prefixes must be /1 to /24 for IPv4 or /1 to /48 for IPv6",
+        ));
+    }
+    Ok(net.trunc().to_string())
 }
+
+pub(super) fn location(
+    db: &Connection,
+    account: &str,
+    id: &str,
+    subnet: ipnet::IpNet,
+) -> Result<Option<String>, Error> {
+    let blocks: String = db.query_row(
+        "SELECT blocks FROM route53_cidr_collections WHERE account=?1 AND id=?2",
+        params![account, id],
+        |row| row.get(0),
+    )?;
+    let mut blocks: BTreeMap<String, String> = serde_json::from_str(&blocks)?;
+    // Look up canonical prefixes from most to least specific, regardless of collection size.
+    let mut current = Some(subnet);
+    while let Some(net) = current {
+        if let Some(name) = blocks.remove(&net.to_string()) {
+            return Ok(Some(name));
+        }
+        current = net.supernet();
+    }
+    Ok(None)
+}
+
 fn missing(code: &str) -> Error {
     let mut error = Error::new(code, "CIDR resource does not exist");
     error.status = StatusCode::NOT_FOUND;
     error
 }
-fn load(
+pub(super) fn load(
     db: &Connection,
     ctx: &Context,
     identifier: &str,
@@ -199,7 +215,7 @@ pub(super) fn dispatch(
         }
         ("DELETE", ["cidrcollection", identifier]) => {
             let (_, blocks) = load(db, ctx, identifier)?;
-            if !blocks.is_empty() {
+            if !blocks.is_empty() || db.query_row("SELECT EXISTS(SELECT 1 FROM route53_records WHERE json_extract(document,'$.CidrRoutingConfig.CollectionId')=?1)", [identifier], |r|r.get::<_,bool>(0))? {
                 return Err(Error::new(
                     "CidrCollectionInUseException",
                     "Collection must be empty",

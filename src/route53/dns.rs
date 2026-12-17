@@ -51,6 +51,7 @@ struct Resolver<'a> {
     account: &'a str,
     vpc: Option<&'a (String, String)>,
     private_zones: bool,
+    subnet: Option<ipnet::IpNet>,
 }
 impl Resolver<'_> {
     fn zone(
@@ -71,8 +72,24 @@ impl Resolver<'_> {
         };
         let mut records = Vec::new();
         let mut weighted = BTreeMap::<(String, String), Vec<Value>>::new();
+        let mut locations = BTreeMap::new();
+        let mut routed = BTreeMap::new();
         for record in super::records(self.db, &id)? {
-            if record.get("Weight").is_some() {
+            if let Some(config) = record.get("CidrRoutingConfig") {
+                let collection = text(config, "CollectionId");
+                let location = match locations.entry(collection.to_owned()) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => e.insert(self.subnet
+                        .map(|net| cidr::location(self.db, self.account, collection, net)).transpose()?.flatten()),
+                };
+                let key = (text(&record, "Name").to_owned(), text(&record, "Type").to_owned());
+                let target = text(config, "LocationName");
+                if location.as_deref() == Some(target) {
+                    routed.insert(key, record);
+                } else if target == "*" {
+                    routed.entry(key).or_insert(record);
+                }
+            } else if record.get("Weight").is_some() {
                 weighted
                     .entry((
                         text(&record, "Name").to_owned(),
@@ -84,6 +101,7 @@ impl Resolver<'_> {
                 records.push(record);
             }
         }
+        records.extend(routed.into_values());
         // Pick one record set per name/type. All-zero groups fall back to equal weights.
         for group in weighted.into_values() {
             let total: u64 = group.iter().filter_map(|r| r["Weight"].as_u64()).sum();
@@ -349,13 +367,13 @@ pub(super) fn test_answer(db: &Connection, ctx: &Context, query: &Value) -> Resu
     if zone["Config"]["PrivateZone"] == true {
         return Err(invalid("TestDNSAnswer supports only public hosted zones"));
     }
-    if ["resolverip", "edns0clientsubnetip", "edns0clientsubnetmask"]
-        .iter()
-        .any(|key| query.get(key).is_some())
-    {
-        return Err(Error::unsupported(
-            "Resolver and EDNS client subnet simulation",
-        ));
+    let address = |key| required(query, key)?.parse::<std::net::IpAddr>()
+        .map_err(|_| invalid("Invalid DNS source address"));
+    let mut subnet = query.get("resolverip").map(|_| address("resolverip").map(ipnet::IpNet::from)).transpose()?;
+    if query.get("edns0clientsubnetip").is_some() || query.get("edns0clientsubnetmask").is_some() {
+        let ip = address("edns0clientsubnetip")?;
+        let mask = integer(query, "edns0clientsubnetmask", if ip.is_ipv4() {24} else {64}, 128)?;
+        subnet = Some(ipnet::IpNet::new(ip, mask as u8).map_err(|_| invalid("Invalid EDNS subnet mask"))?.trunc());
     }
     let name = dns_name(required(query, "recordname")?)?;
     let zone_name = required(&zone, "Name")?;
@@ -390,6 +408,7 @@ pub(super) fn test_answer(db: &Connection, ctx: &Context, query: &Value) -> Resu
         account: &ctx.account,
         vpc: None,
         private_zones: false,
+        subnet,
     };
     let mut response = Message::new(
         0,
@@ -422,8 +441,15 @@ pub(crate) fn lookup(
     request: &Message,
     response: &mut Message,
 ) -> Result<(), Error> {
+    use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
+    let subnet = match request.edns.as_ref().and_then(|edns| edns.option(EdnsCode::Subnet)) {
+        Some(EdnsOption::Subnet(client)) => Some(ipnet::IpNet::new(client.addr(), client.source_prefix())
+            .map_err(|_| invalid("Invalid DNS client subnet"))?.trunc()),
+        _ => None,
+    };
     let resolver = Resolver {
         db,
+        subnet,
         account,
         vpc,
         private_zones,

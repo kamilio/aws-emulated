@@ -61,4 +61,49 @@ def test_cidr_pagination_scope_and_validation(emulator):
     error('InvalidInput', api.list_cidr_collections, MaxResults='0')
     error('InvalidInput', api.create_cidr_collection, Name='invalid name', CallerReference='bad-name')
     error('InvalidInput', api.change_cidr_collection, Id=ids[0], Changes=[edit('*', '192.0.2.0/24')])
-    error('InvalidInput', api.change_cidr_collection, Id=ids[0], Changes=[edit('west', '2001:db8::/129')])
+    for block in ('0.0.0.0/0', '192.0.2.0/25', '::/0', '2001:db8::/49', '2001:db8::/129'):
+        error('InvalidInput', api.change_cidr_collection, Id=ids[0], Changes=[edit('west', block)])
+    api.change_cidr_collection(Id=ids[1], Changes=[edit('edge', '0.0.0.0/1', '::/1', '2001:db8::/48')])
+    assert len(api.list_cidr_blocks(CollectionId=ids[1])['CidrBlocks']) == 3
+
+
+def test_ip_based_answers_follow_live_collection_and_edns_prefixes(emulator):
+    import dns.edns
+    import dns.message
+    import dns.query
+    from test_route53 import change, record
+    from test_route53_dns import start, values
+
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='routing.test', CallerReference='zone')['HostedZone']['Id']
+    collection = api.create_cidr_collection(Name='sites', CallerReference='sites')['Collection']['Id']
+    api.change_cidr_collection(Id=collection, Changes=[
+        edit('wide', '192.0.0.0/16'), edit('office', '192.0.2.0/24', '2001:db8::/32')])
+    name = 'api.routing.test'
+    records = [dict(record(name, values=[f'198.51.100.{i}']), SetIdentifier=str(i),
+                    CidrRoutingConfig=dict(CollectionId=collection, LocationName=location))
+               for i, location in enumerate(['*', 'wide', 'office'], 1)]
+    change(api, zone, *(('CREATE', r) for r in records))
+    error('InvalidChangeBatch', lambda: change(api, zone, ('CREATE', dict(records[1], SetIdentifier='duplicate'))))
+    error('InvalidChangeBatch', lambda: change(api, zone, ('CREATE', record(name))))
+
+    def answer(**params):
+        return api.test_dns_answer(HostedZoneId=zone, RecordName=name, RecordType='A', **params)['RecordData']
+
+    assert answer(ResolverIP='192.0.2.44') == ['198.51.100.3']
+    assert answer(ResolverIP='203.0.113.8') == ['198.51.100.1']
+    assert answer(ResolverIP='192.0.2.44', EDNS0ClientSubnetIP='192.0.2.44',
+                  EDNS0ClientSubnetMask='16') == ['198.51.100.2']
+    assert answer(EDNS0ClientSubnetIP='2001:db8::1') == ['198.51.100.3']
+    assert answer(EDNS0ClientSubnetIP='2001:db8::1', EDNS0ClientSubnetMask='24') == ['198.51.100.1']
+    error('InvalidInput', answer, EDNS0ClientSubnetIP='192.0.2.44', EDNS0ClientSubnetMask='33')
+    error('InvalidInput', answer, ResolverIP='invalid')
+    for transport in (dns.query.udp, dns.query.tcp):
+        for mask, expected in [(24, 3), (16, 2), (8, 1)]:
+            msg = dns.message.make_query(name, 'A', options=[dns.edns.ECSOption('192.0.2.44', mask)])
+            assert values(transport(msg, host, port=port, timeout=5)) == {f'198.51.100.{expected}'}
+    api.change_cidr_collection(Id=collection, Changes=[
+        edit('office', '192.0.2.0/24', action='DELETE_IF_EXISTS')])
+    assert answer(ResolverIP='192.0.2.44') == ['198.51.100.2']
+    change(api, zone, *(('DELETE', r) for r in records))

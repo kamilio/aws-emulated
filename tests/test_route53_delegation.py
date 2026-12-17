@@ -112,4 +112,4 @@ def test_dns_answer_uses_local_zone_records_cname_alias_and_negative_answers(emu
     create_zone(api, 'answer.test', 'duplicate')
     assert api.test_dns_answer(HostedZoneId=zone, RecordName='www.answer.test', RecordType='A')['RecordData'] == ['192.0.2.33']
     error('InvalidInput', api.test_dns_answer, HostedZoneId=zone, RecordName='outside.test', RecordType='A')
-    error('NotImplemented', api.test_dns_answer, HostedZoneId=zone, RecordName='www.answer.test', RecordType='A', ResolverIP='192.0.2.1')
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName='www.answer.test', RecordType='A', ResolverIP='192.0.2.1')['RecordData'] == ['192.0.2.33']
