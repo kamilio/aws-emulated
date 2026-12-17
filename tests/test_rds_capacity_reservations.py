@@ -5,6 +5,7 @@ import sqlite3
 import pytest
 from test_rds import client, error
 from test_rds_instances import postgres, create as create_db, sql
+from test_rds_mysql import mysql, client as mysql_client, create as create_mysql, sql as mysql_sql
 
 
 def create(api, name='local', **changes):
@@ -126,3 +127,26 @@ def test_capacity_reservation_real_database_consumption_cancel_and_release(emula
     assert 'DBCapacityReservationIdentifier' not in current and current['DBInstanceStatus'] == 'available'
     assert sql(postgres, first, state, 'select 6 * 7') == '42'
     api.delete_db_instance(DBInstanceIdentifier=first['DBInstanceIdentifier'], SkipFinalSnapshot=True)
+
+
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_MYSQL') != '1', reason='Requires native MySQL')
+def test_mysql_reservation_accounts_for_each_zone_across_restart(emulator, mysql):
+    process, endpoint, state = emulator('--mysql-server', mysql[0], '--mysql-client', mysql[1])
+    api = mysql_client(endpoint)
+    reservation = create(api, Engine='mysql', AvailabilityZones=['us-east-1a', 'us-east-1b'])
+    identifier = reservation['DBCapacityReservationIdentifier']
+    db = create_mysql(api, AvailabilityZone='us-east-1b', DBCapacityReservationIdentifier=identifier)
+    assert db['AvailabilityZone'] == 'us-east-1b'
+    assert db['DBCapacityReservationIdentifier'] == identifier
+    mysql_sql(mysql, state, db['Endpoint'], 'CREATE TABLE jobs(id INT PRIMARY KEY); INSERT INTO jobs VALUES (7)')
+    process.terminate()
+    process.wait(timeout=30)
+    emulator()
+    def available():
+        return {z['AvailabilityZone']: z['AvailableCapacity']
+                for z in describe(api, identifier)['AvailableCapacityPerAvailabilityZoneList']}
+    assert available() == {'us-east-1a': 1, 'us-east-1b': 0}
+    current = api.describe_db_instances(DBInstanceIdentifier='application')['DBInstances'][0]
+    assert mysql_sql(mysql, state, current['Endpoint'], 'SELECT id FROM jobs') == '7'
+    api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
+    assert available() == {'us-east-1a': 1, 'us-east-1b': 1}
