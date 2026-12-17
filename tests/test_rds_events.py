@@ -7,7 +7,7 @@ import pytest
 
 from test_rds import client, error
 from test_rds_instances import postgres
-from test_rds_mysql import mysql
+from test_rds_mysql import mysql, proxy_subnets
 
 
 def events(api, **kwargs):
@@ -140,7 +140,7 @@ def test_proxy_events_keep_public_name_and_do_not_duplicate_on_restart(emulator,
     process, endpoint, _ = emulator('--postgres-bin', str(postgres))
     api = client(endpoint)
     proxy = api.create_db_proxy(DBProxyName='application-proxy', EngineFamily='POSTGRESQL',
-        RoleArn='arn:aws:iam::000000000000:role/local-proxy', VpcSubnetIds=['subnet-one', 'subnet-two'],
+        RoleArn='arn:aws:iam::000000000000:role/local-proxy', VpcSubnetIds=proxy_subnets(endpoint),
         Auth=[dict(AuthScheme='SECRETS', SecretArn='arn:aws:secretsmanager:us-east-1:000000000000:secret:local', IAMAuth='DISABLED')])['DBProxy']
     scope = dict(SourceType='db-proxy', SourceIdentifier='application-proxy')
     initial = events(api, **scope)
