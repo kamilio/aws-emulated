@@ -1378,7 +1378,14 @@ impl Store {
             CREATE TABLE IF NOT EXISTS dynamodb_replica_scaling (
                 table_id INTEGER NOT NULL REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
                 index_name TEXT NOT NULL DEFAULT '', dimension TEXT NOT NULL, document TEXT NOT NULL,
+                last_scaled REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY(table_id,index_name,dimension)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS dynamodb_scaling_usage (
+                table_id INTEGER NOT NULL REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
+                index_name TEXT NOT NULL DEFAULT '', dimension TEXT NOT NULL,
+                minute INTEGER NOT NULL, units REAL NOT NULL,
+                PRIMARY KEY(table_id,index_name,dimension,minute)
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS dynamodb_global_replicas (
                 table_id INTEGER PRIMARY KEY REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
