@@ -105,15 +105,35 @@ def test_dns_account_selection_ambiguous_zones_and_bad_questions(emulator):
 
 
 def test_dns_bind_failure_releases_the_other_transport(tmp_path):
+    import errno
     import json
+    import os
     import subprocess
     from pathlib import Path
-    target=Path(json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1']))['target_directory'])/'debug/aws-mock'
-    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
-        udp.bind(('127.0.0.1',0));port=udp.getsockname()[1]
-        result=subprocess.run([str(target),'--bind','127.0.0.1:0','--data',str(tmp_path/'failed.sqlite'),'--dns-bind',f'127.0.0.1:{port}'],capture_output=True,text=True,timeout=15)
-        assert result.returncode!=0 and 'Address already in use' in result.stderr
-        with socket.socket() as tcp:tcp.bind(('127.0.0.1',port))
+
+    target = os.environ.get('AWS_MOCK_BINARY')
+    if not target:
+        metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1']))
+        target = Path(metadata['target_directory']) / 'debug/aws-mock'
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        # DNS opens TCP first. Reserve a port available on both transports, then block only UDP.
+        for _ in range(10):
+            with socket.socket() as tcp:
+                tcp.bind(('127.0.0.1', 0))
+                address = tcp.getsockname()
+                try:
+                    udp.bind(address)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise
+        else:
+            raise AssertionError('No free TCP/UDP port pair')
+        result = subprocess.run([target, '--bind', '127.0.0.1:0', '--data', str(tmp_path/'failed.sqlite'),
+                                 '--dns-bind', f'127.0.0.1:{address[1]}'], capture_output=True, text=True, timeout=15)
+        assert result.returncode != 0 and 'Address already in use' in result.stderr
+        with socket.socket() as tcp:
+            tcp.bind(address)
 
 
 def test_dns_load_balancer_aliases_advertised_and_legacy_names(emulator):
