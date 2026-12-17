@@ -16,6 +16,7 @@ mod credentials;
 pub(crate) use credentials::PreparedRun;
 mod definitions;
 mod daemon_definitions;
+mod daemons;
 mod dependencies;
 mod deployments;
 mod discovery;
@@ -257,10 +258,11 @@ fn handle_checked(
             }
             update_cluster(&tx, ctx, &mut cluster, input)?;
             let in_use: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_services, json_each(ecs_services.document,'$.capacityProviderStrategy') AS strategy WHERE cluster=?1 AND json_extract(ecs_services.document,'$.status')!='INACTIVE' AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(strategy.value,'$.capacityProvider'))) OR EXISTS(SELECT 1 FROM ecs_services, json_each(ecs_services.document,'$.taskSets') AS taskset, json_each(taskset.value,'$.capacityProviderStrategy') AS strategy WHERE cluster=?1 AND json_extract(ecs_services.document,'$.status')!='INACTIVE' AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(strategy.value,'$.capacityProvider'))) OR EXISTS(SELECT 1 FROM ecs_tasks WHERE cluster=?1 AND json_extract(document,'$.lastStatus')!='STOPPED' AND json_extract(document,'$.capacityProviderName') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(ecs_tasks.document,'$.capacityProviderName')))",params![required(&cluster,"clusterArn")?,cluster["capacityProviders"].to_string()],|r|r.get(0))?;
-            if in_use {
+            let daemon_use:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_daemons d,json_each(d.internal,'$.providers') p WHERE d.cluster=?1 AND NOT EXISTS(SELECT 1 FROM json_each(?2) provider WHERE p.value=?3||provider.value))",params![required(&cluster,"clusterArn")?,cluster["capacityProviders"].to_string(),arn(ctx,"capacity-provider","")],|r|r.get(0))?;
+            if in_use || daemon_use {
                 return Err(Error::new(
                     "ClientException",
-                    "A removed capacity provider is still used by a service or task",
+                    "A removed capacity provider is still used by a service, daemon or task",
                 ));
             }
             save_cluster(&tx, ctx, &cluster)?;
@@ -268,6 +270,8 @@ fn handle_checked(
         }
         "DeleteCluster" => {
             let mut cluster = cluster(&tx, ctx, required(input, "cluster")?)?;
+            let daemons:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_daemons WHERE cluster=?1)",[required(&cluster,"clusterArn")?],|r|r.get(0))?;
+            if daemons{return Err(Error::new("ClusterContainsServicesException","Delete cluster daemons first"));}
             if cluster["registeredContainerInstancesCount"].as_u64().unwrap_or(0)>0 {
                 return Err(Error::new("ClusterContainsContainerInstancesException","Deregister container instances before deleting the cluster"));
             }
@@ -303,6 +307,8 @@ fn handle_checked(
         "ListServiceDeployments" | "DescribeServiceDeployments" | "DescribeServiceRevisions" => {
             deployments::handle(&tx, ctx, action, input)?
         }
+        "TagResource" | "UntagResource" | "ListTagsForResource" if input["resourceArn"].as_str().is_some_and(|s|s.contains(":daemon/")) => daemons::handle(&tx,ctx,action,input,None)?,
+        action if daemons::handles(action) => daemons::handle(&tx,ctx,action,input,None)?,
         "RegisterDaemonTaskDefinition" | "DescribeDaemonTaskDefinition" | "ListDaemonTaskDefinitions" | "DeleteDaemonTaskDefinition" => daemon_definitions::handle(&tx,ctx,action,input)?,
         "TagResource" | "UntagResource" | "ListTagsForResource" if input["resourceArn"].as_str().is_some_and(|s|s.contains(":daemon-task-definition/")) => daemon_definitions::handle(&tx,ctx,action,input)?,
         "RegisterTaskDefinition"

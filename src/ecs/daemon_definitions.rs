@@ -7,7 +7,7 @@ fn missing() -> Error {
         "Unable to describe daemon task definition",
     )
 }
-fn load(db: &Connection, ctx: &Context, reference: &str) -> Result<Value, Error> {
+pub(super) fn load(db: &Connection, ctx: &Context, reference: &str) -> Result<Value, Error> {
     let reference = if reference.starts_with("arn:") {
         reference
             .strip_prefix(&arn(ctx, "daemon-task-definition", ""))

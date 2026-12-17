@@ -175,6 +175,10 @@ impl Tasks {
         service: bool,
     ) -> Result<Value, Error> {
         if let Some(local) = &self.local { local.validate_service(&self.store, ctx, action, input)?; }
+        if daemons::handles(action){
+            let mut db=self.store.lock()?;let tx=db.transaction()?;
+            let result=daemons::handle(&tx,ctx,action,input,Some(self))?;tx.commit()?;return Ok(result);
+        }
         if !matches!(
             action,
             "RunTask" | "StartTask" | "DescribeTasks" | "ListTasks" | "StopTask"
@@ -204,6 +208,16 @@ impl Tasks {
     pub(crate) fn request_prepared(
         &self, tx: &Connection, ctx: &Context, action: &str, input: &Value,
         service: bool, prepared: Option<&credentials::PreparedRun>,
+    ) -> Result<Value, Error> {
+        self.request_admitted(tx,ctx,action,input,service,prepared,None)
+    }
+    pub(super) fn request_daemon(&self,tx:&Connection,ctx:&Context,input:&Value,definition:&Value)->Result<Value,Error>{
+        if self.local.is_none(){return Err(Error::unsupported("Daemon scheduling requires --ecs-local"));}
+        self.request_admitted(tx,ctx,"StartTask",input,false,None,Some(definition))
+    }
+    fn request_admitted(
+        &self, tx: &Connection, ctx: &Context, action: &str, input: &Value,
+        service: bool, prepared: Option<&credentials::PreparedRun>, daemon:Option<&Value>,
     ) -> Result<Value, Error> {
         if !input.is_object() { return Err(invalid("Expected a JSON object")) }
         let selector = input
@@ -290,10 +304,10 @@ impl Tasks {
                         return Err(invalid("The prepared task admission changed"));
                     }
                 }
-                let mut definition = definitions::load(tx, ctx, match prepared {
+                let mut definition = if let Some(definition)=daemon {definition.clone()}else{definitions::load(tx, ctx, match prepared {
                     Some(p) => &p.definition,
                     None => required(input,"taskDefinition")?,
-                })?;
+                })?};
                 if definition["status"] != "ACTIVE"
                     && !(service
                         && matches!(
@@ -327,7 +341,7 @@ impl Tasks {
                 }
                 validate_run(tx, ctx, &launch_request, &definition)?;
                 if let Some(local) = &self.local { local.validate(&definition, tx, count)?; }
-                secrets::validate_sources(tx, &definition, self.discovery_enabled())?;
+                if daemon.is_none(){secrets::validate_sources(tx, &definition, self.discovery_enabled())?;}
                 credentials::validate_source(tx, &definition, self.discovery_enabled())?;
                 let mut service_balancers = json!([]);
                 let mut balancer_source = json!("local");
@@ -475,7 +489,7 @@ impl Tasks {
                     if let Some(reference) = input.get("referenceId") {
                         internal["referenceId"] = reference.clone();
                     }
-                    internal["efsSource"] = json!(volumes::source(tx, &definition)?);
+                    internal["efsSource"] = if daemon.is_some(){json!("local")}else{json!(volumes::source(tx, &definition)?)};
                     internal["native"] = json!(self.docker.native());
                     internal["local"] = json!(self.local.is_some());
                     internal["agentToken"] = json!(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));

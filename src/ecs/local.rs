@@ -296,6 +296,7 @@ impl Local {
         Ok(())
     }
     pub(super) async fn tick(&self, tasks: &runtime::Tasks) -> Result<(), Error> {
+        daemons::reconcile(tasks)?;
         services::reconcile(tasks).await?;
         definitions::purge(&*tasks.store.lock()?)?;
         let mut state = self.running.lock().await;
