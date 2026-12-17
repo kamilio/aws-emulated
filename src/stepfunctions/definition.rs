@@ -57,6 +57,22 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     } else {
         action
     };
+    if sdk && service == "sns" && matches!(action,
+        "addPermission" | "confirmSubscription" | "createPlatformApplication"
+        | "createPlatformEndpoint" | "createSMSSandboxPhoneNumber" | "createTopic"
+        | "deleteEndpoint" | "deletePlatformApplication" | "deleteSMSSandboxPhoneNumber"
+        | "deleteTopic" | "getEndpointAttributes" | "getPlatformApplicationAttributes"
+        | "getSMSAttributes" | "getSMSSandboxAccountStatus" | "getSubscriptionAttributes"
+        | "getTopicAttributes" | "listEndpointsByPlatformApplication" | "listPlatformApplications"
+        | "listSMSSandboxPhoneNumbers" | "listSubscriptions" | "listSubscriptionsByTopic"
+        | "listTagsForResource" | "listTopics" | "publishBatch"
+        | "removePermission" | "setEndpointAttributes" | "setPlatformApplicationAttributes"
+        | "setSMSAttributes" | "setSubscriptionAttributes" | "setTopicAttributes"
+        | "subscribe" | "tagResource" | "unsubscribe"
+        | "untagResource" | "verifySMSSandboxPhoneNumber"
+    ) {
+        return Ok((service, action, sdk));
+    }
     if sdk && service == "sqs" && matches!(action,
         "addPermission" | "cancelMessageMoveTask" | "changeMessageVisibility"
         | "changeMessageVisibilityBatch" | "createQueue" | "deleteMessage"

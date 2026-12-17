@@ -642,7 +642,7 @@ fn task(
     }
     #[allow(unused_mut, unused_variables)]
     let mut input = input.clone();
-    #[cfg(any(feature = "cloudwatch", feature = "dynamodb", feature = "eventbridge", feature = "scheduler", feature = "sqs"))]
+    #[cfg(any(feature = "cloudwatch", feature = "dynamodb", feature = "eventbridge", feature = "scheduler", feature = "sqs", feature = "sns"))]
     let action = || format!("{}{}", _action[..1].to_ascii_uppercase(), &_action[1..]);
     let result = match service {
         #[cfg(feature = "sqs")]
@@ -665,7 +665,21 @@ fn task(
             if !_sdk && input.get("Message").is_some() && !input["Message"].is_string() {
                 input["Message"] = json!(input["Message"].to_string());
             }
-            crate::sns::publish(_db, ctx, &input, 0)
+            if _sdk {
+                if matches!(_action, "getSMSAttributes" | "setSMSAttributes")
+                    && let Some(attributes) = input.as_object_mut().unwrap().remove("Attributes")
+                {
+                    input["attributes"] = attributes;
+                }
+                if let Some(limit) = input.get_mut("MaxResults").filter(|v| v.is_u64()) {
+                    *limit = json!(limit.to_string());
+                }
+                // SNS distinguishes an account SDK request from an unsigned confirmation link.
+                let caller = Context { access_key: ctx.account.clone(), ..ctx.clone() };
+                crate::sns::dispatch(_db, &caller, &action(), &input)
+            } else {
+                crate::sns::publish(_db, ctx, &input, 0)
+            }
         }
         #[cfg(feature = "dynamodb")]
         "dynamodb" => crate::dynamodb::dispatch(_db, ctx, &action(), &input),
@@ -745,7 +759,7 @@ fn task(
                         ("cloudwatch", true) => "CloudWatch",
                         _ => "DynamoDb",
                     },
-                    if (matches!(service, "cloudwatch" | "eventbridge" | "events") || service == "sqs" && _sdk) && !error.code.ends_with("Exception") {
+                    if (matches!(service, "cloudwatch" | "eventbridge" | "events") || matches!(service, "sqs" | "sns") && _sdk) && !error.code.ends_with("Exception") {
                         format!("{}Exception", error.code)
                     } else {
                         error.code

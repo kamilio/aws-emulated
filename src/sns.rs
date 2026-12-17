@@ -91,10 +91,16 @@ pub(crate) fn publish_service(db: &Connection, ctx: &Context, input: &Value, dep
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    authorization::check(&tx, ctx, action, input)?;
+    let result = dispatch(&tx, ctx, action, input)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn dispatch(tx: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    authorization::check(tx, ctx, action, input)?;
     let result = match action {
-        action if sms::handles(action) => sms::handle(&tx,ctx,action,input)?,
-        action if platform::handles(action) => platform::handle(&tx,ctx,action,input)?,
+        action if sms::handles(action) => sms::handle(tx,ctx,action,input)?,
+        action if platform::handles(action) => platform::handle(tx,ctx,action,input)?,
         "CreateTopic" => {
             let name = required(input, "Name")?;
             let fifo = name.ends_with(".fifo");
@@ -151,7 +157,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "ListSubscriptions" | "ListSubscriptionsByTopic" => {
             let topic = if action == "ListSubscriptionsByTopic" {
                 let arn = required(input, "TopicArn")?;
-                load_topic(&tx, ctx, arn)?;
+                load_topic(tx, ctx, arn)?;
                 Some(arn)
             } else {
                 None
@@ -187,12 +193,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             } else {
                 ctx
             };
-            let loaded = load_subscription(&tx, ctx, arn);
+            let loaded = load_subscription(tx, ctx, arn);
             if action == "Unsubscribe" {
                 match loaded {
                     Ok(subscription) => {
                         if http::is_http(&subscription) || subscription["Protocol"] == "sqs" {
-                            confirmation::unsubscribe(&tx, ctx, &subscription)?;
+                            confirmation::unsubscribe(tx, ctx, &subscription)?;
                         } else {
                             tx.execute("DELETE FROM sns_subscriptions WHERE arn=?1", [arn])?;
                         }
@@ -215,7 +221,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         attributes[key] = subscription[key].clone();
                     }
                     if http::is_http(&subscription) {
-                        let topic = load_topic(&tx, ctx, required(&subscription, "TopicArn")?)?;
+                        let topic = load_topic(tx, ctx, required(&subscription, "TopicArn")?)?;
                         attributes["EffectiveDeliveryPolicy"] =
                             json!(http::effective(&topic, &subscription)?.to_string());
                     }
@@ -227,19 +233,19 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         input["AttributeValue"].as_str().unwrap_or_default(),
                     )?;
                     if http::is_http(&subscription) {
-                        let topic = load_topic(&tx, ctx, required(&subscription, "TopicArn")?)?;
+                        let topic = load_topic(tx, ctx, required(&subscription, "TopicArn")?)?;
                         http::effective(&topic, &subscription)?;
                     }
-                    save_subscription(&tx, &subscription)?;
+                    save_subscription(tx, &subscription)?;
                     json!({})
                 }
             }
         }
-        "ConfirmSubscription" => confirmation::confirm(&tx, ctx, input)?,
-        "Publish" => publish(&tx, ctx, input, 0)?,
+        "ConfirmSubscription" => confirmation::confirm(tx, ctx, input)?,
+        "Publish" => publish(tx, ctx, input, 0)?,
         "PublishBatch" => {
             let arn = required(input, "TopicArn")?;
-            load_topic(&tx, ctx, arn)?;
+            load_topic(tx, ctx, arn)?;
             let entries = members(input, "PublishBatchRequestEntries.member.")?;
             if entries.is_empty() || entries.len() > 10 {
                 return Err(Error::new(
@@ -280,7 +286,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             for mut entry in entries.into_values() {
                 entry["TopicArn"] = json!(arn);
                 tx.execute_batch("SAVEPOINT sns_batch")?;
-                match publish(&tx, ctx, &entry, 0) {
+                match publish(tx, ctx, &entry, 0) {
                     Ok(mut value) => {
                         tx.execute_batch("RELEASE sns_batch")?;
                         value["Id"] = entry["Id"].clone();
@@ -307,7 +313,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 },
             )?;
             if action == "DeleteTopic" {
-                match load_topic(&tx, ctx, arn) {
+                match load_topic(tx, ctx, arn) {
                     Ok(_) => {
                         tx.execute("DELETE FROM sns_topics WHERE arn=?1", [arn])?;
                     }
@@ -316,7 +322,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 };
                 json!({})
             } else {
-                let mut topic = load_topic(&tx, ctx, arn)?;
+                let mut topic = load_topic(tx, ctx, arn)?;
                 match action {
                     "GetTopicAttributes" => {
                         let count: i64 = tx.query_row(
@@ -345,7 +351,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                                 http::effective(&topic, &serde_json::from_str::<Value>(&row?)?)?;
                             }
                         }
-                        save_topic(&tx, &topic)?;
+                        save_topic(tx, &topic)?;
                         json!({})
                     }
                     "Subscribe" => {
@@ -353,7 +359,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         let endpoint = required(input, "Endpoint")?;
                         match protocol {
                             "application" => {
-                                platform::endpoint(&tx, ctx, endpoint)?;
+                                platform::endpoint(tx, ctx, endpoint)?;
                                 if topic["Attributes"]["FifoTopic"] == "true" {
                                     return Err(invalid("Mobile application subscriptions require a standard topic"));
                                 }
@@ -412,12 +418,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                                 return Err(error);
                             }
                         }
-                        save_subscription(&tx, &subscription)?;
+                        save_subscription(tx, &subscription)?;
                         if http::is_http(&subscription) {
                             http::effective(&topic, &subscription)?;
                         }
                         if http::is_http(&subscription) || (protocol == "sqs" && endpoint.split(':').nth(4) != Some(ctx.account.as_str())) {
-                            confirmation::subscribe(&tx, ctx, &topic, &mut subscription, new)?;
+                            confirmation::subscribe(tx, ctx, &topic, &mut subscription, new)?;
                         }
                         match input["ReturnSubscriptionArn"].as_str() {
                             None | Some("true" | "false") => {}
@@ -425,7 +431,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                                 return Err(invalid("ReturnSubscriptionArn must be true or false"));
                             }
                         }
-                        json!({"SubscriptionArn": if subscription["Attributes"]["PendingConfirmation"] == "true" && input["ReturnSubscriptionArn"] != "true" { json!("pending confirmation") } else { subscription["SubscriptionArn"].clone() }})
+                        json!({"SubscriptionArn": if subscription["Attributes"]["PendingConfirmation"] == "true" && input["ReturnSubscriptionArn"] != "true" && input["ReturnSubscriptionArn"] != true { json!("pending confirmation") } else { subscription["SubscriptionArn"].clone() }})
                     }
                     "TagResource" | "UntagResource" | "ListTagsForResource" => {
                         let mut current: BTreeMap<String, String> =
@@ -445,7 +451,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                             ));
                         }
                         topic["Tags"] = json!(current);
-                        save_topic(&tx, &topic)?;
+                        save_topic(tx, &topic)?;
                         if action == "ListTagsForResource" {
                             json!({"Tags":current.into_iter().map(|(key,value)|json!({"Key":key,"Value":value})).collect::<Vec<_>>()})
                         } else {
@@ -479,7 +485,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         }
                         policy::validate(&policy.to_string(), arn)?;
                         topic["Attributes"]["Policy"] = json!(policy.to_string());
-                        save_topic(&tx, &topic)?;
+                        save_topic(tx, &topic)?;
                         json!({})
                     }
                     _ => return Err(Error::unsupported(action)),
@@ -487,7 +493,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             }
         }
     };
-    tx.commit()?;
     Ok(result)
 }
 
@@ -1206,6 +1211,13 @@ fn attribute_values(attributes: &Value) -> Result<Value, Error> {
     Ok(json!(values))
 }
 fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error> {
+    if let Some(field) = prefix.strip_suffix(".member.")
+        && let Some(values) = input.get(field)
+    {
+        let values = values.as_array().filter(|items| items.iter().all(Value::is_object))
+            .ok_or_else(|| invalid(format!("{field} must be an array of objects")))?;
+        return Ok(values.iter().cloned().enumerate().collect());
+    }
     let mut result = BTreeMap::new();
     for (key, value) in input
         .as_object()
@@ -1229,6 +1241,12 @@ fn map(
     key: &str,
     value: &str,
 ) -> Result<BTreeMap<String, String>, Error> {
+    if let Some(field) = prefix.strip_suffix(".entry.")
+        && let Some(values) = input.get(field)
+    {
+        return serde_json::from_value(values.clone())
+            .map_err(|_| invalid(format!("{field} must be a map of strings")));
+    }
     members(input, prefix)?
         .into_values()
         .map(|member| {
@@ -1251,6 +1269,12 @@ fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
     Ok(tags)
 }
 fn list(input: &Value, prefix: &str) -> Result<Vec<String>, Error> {
+    if let Some(field) = prefix.strip_suffix(".member.")
+        && let Some(values) = input.get(field)
+    {
+        return serde_json::from_value(values.clone())
+            .map_err(|_| invalid(format!("{field} must be an array of strings")));
+    }
     input
         .as_object()
         .ok_or_else(|| invalid("Invalid Query parameters"))?
