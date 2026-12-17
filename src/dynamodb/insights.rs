@@ -303,6 +303,7 @@ pub(super) fn write(
     new: Option<&Value>,
     units: f64,
 ) -> Result<(), Error> {
+    super::replica_scaling::observe_write(db,table,old,new,units)?;
     #[cfg(feature = "cloudwatch")]
     {
         let mut q=db.prepare("SELECT index_name,document FROM dynamodb_contributor_insights WHERE table_id=?1 AND json_extract(document,'$.ContributorInsightsStatus')='ENABLED' AND json_extract(document,'$.ContributorInsightsMode')='ACCESSED_AND_THROTTLED_KEYS'")?;

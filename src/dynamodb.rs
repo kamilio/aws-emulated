@@ -15,6 +15,7 @@ mod kinesis;
 pub use kinesis::deliver_pending as deliver_kinesis_pending;
 mod legacy;
 mod global;
+mod replica_scaling;
 mod pitr;
 mod partiql;
 mod policy;
@@ -154,6 +155,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
+    replica_scaling::tick(&tx,ctx)?;
     let result = match action {
         // Published default provisioned quotas; these are totals, not unused capacity.
         // https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html
@@ -228,6 +230,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             if action != "DescribeTable" { table.available()?; }
             match action {
                 "DescribeTable" => json!({"Table":describe(&tx,&table)?}),
+                "DescribeTableReplicaAutoScaling" | "UpdateTableReplicaAutoScaling" => replica_scaling::handle(&tx,&table,action,input)?,
                 "DeleteTable" => {
                     if table.description["DeletionProtectionEnabled"] == true {
                         return Err(Error::new(
@@ -682,7 +685,7 @@ fn item_action(
             )?;
         }
     }
-    if action=="GetItem" {insights::read(db,table,"",&value,(old_size as f64/4096.0).ceil().max(1.0)*if input["ConsistentRead"]==true{1.0}else{0.5})?;}
+    if action=="GetItem" {replica_scaling::observe(db,table,"","read",(old_size as f64/4096.0).ceil().max(1.0)*if input["ConsistentRead"]==true{1.0}else{0.5})?;insights::read(db,table,"",&value,(old_size as f64/4096.0).ceil().max(1.0)*if input["ConsistentRead"]==true{1.0}else{0.5})?;}
     else if action=="DeleteItem" && old.is_none(){insights::read(db,table,"",&value,3.0)?;}
     else {insights::write(db,table,old.as_ref(),if action=="PutItem"{Some(&value)}else{None},(size.max(old_size) as f64/1024.0).ceil().max(1.0))?;}
     if capacity != "NONE" {
@@ -834,6 +837,7 @@ fn scan(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
     if select != "COUNT" {
         result["Items"] = json!(items);
     }
+    replica_scaling::observe(db,table,"","read",(size as f64/4096.0).ceil().max(1.0)*if input["ConsistentRead"]==true{1.0}else{0.5})?;
     match input["ReturnConsumedCapacity"].as_str().unwrap_or("NONE") {
         "NONE" => {}
         "TOTAL" | "INDEXES" => {

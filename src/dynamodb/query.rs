@@ -183,6 +183,7 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value, partiql_filt
             }
         }
     }
+    super::replica_scaling::observe(db,table,if index.is_some_and(|(_,global)|global){input["IndexName"].as_str().unwrap_or("")}else{""},"read",(size as f64/4096.0).ceil().max(1.0)*if input["ConsistentRead"]==true{1.0}else{0.5})?;
     super::insights::read(db,table,input["IndexName"].as_str().unwrap_or(""),&json!({hash:hash_value}),(size as f64/4096.0).ceil().max(1.0)*if input["ConsistentRead"]==true{1.0}else{0.5})?;
     result["Count"] = json!(matched);
     result["ScannedCount"] = json!(scanned);

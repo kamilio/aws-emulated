@@ -194,6 +194,10 @@ pub(super) fn replicate(
             .optional()?;
         let old = old.map(|v| serde_json::from_str::<Value>(&v)).transpose()?;
         streams::record(db, &replica, key, old.as_ref(), new, false)?;
+        if super::replica_scaling::tracks_writes(db,replica.id)? {
+            let old_size = old.as_ref().map(|item|values::item(&mut item.clone())).transpose()?.unwrap_or(0);
+            super::replica_scaling::observe_write(db,&replica,old.as_ref(),new,(size.unwrap_or(0).max(old_size) as f64/1024.0).ceil().max(1.0))?;
+        }
         if let Some(item) = new {
             let size = size.unwrap();
             db.execute("INSERT INTO dynamodb_items(table_id,key,item,size) VALUES(?1,?2,?3,?4) ON CONFLICT(table_id,key) DO UPDATE SET item=excluded.item,size=excluded.size",params![id,key,item.to_string(),size as i64])?;

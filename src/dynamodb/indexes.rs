@@ -502,6 +502,7 @@ pub(super) fn scan(
     if select != "COUNT" {
         result["Items"] = json!(items);
     }
+    super::replica_scaling::observe(db,table,if global{input["IndexName"].as_str().unwrap_or("")}else{""},"read",(size as f64/4096.0).ceil().max(1.0)*if input["ConsistentRead"]==true{1.0}else{0.5})?;
     match input["ReturnConsumedCapacity"].as_str().unwrap_or("NONE") {
         "NONE" => {}
         "TOTAL" | "INDEXES" => {

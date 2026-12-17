@@ -185,6 +185,7 @@ pub(super) fn handle(
             let mut old = stored(db, table, key)?;
             let old_size = old.as_mut().map(values::item).transpose()?.unwrap_or(0);
             if !write {
+                super::replica_scaling::observe(db,table,"","read",units(old_size,4096))?;
                 super::insights::read(db,table,"",&args["Key"],units(old_size,4096))?;
                 total_size += old_size;
                 let mut response = json!({});
@@ -217,7 +218,8 @@ pub(super) fn handle(
             let mut new = stored(db, table, key)?;
             let new_size = new.as_mut().map(values::item).transpose()?.unwrap_or(0);
             let size = old_size.max(new_size);
-            if operation=="ConditionCheck" {super::insights::read(db,table,"",&args["Key"],units(old_size,4096))?;}else{
+            if operation=="ConditionCheck" {super::replica_scaling::observe(db,table,"","read",units(old_size,4096))?;super::insights::read(db,table,"",&args["Key"],units(old_size,4096))?;}else{
+                super::replica_scaling::observe_write(db,table,old.as_ref(),new.as_ref(),units(size,1024)/2.0)?;
                 // The operation already recorded ordinary write capacity; a
                 // transactional write consumes one additional capacity unit set.
                 super::insights::read(db,table,"",new.as_ref().or(old.as_ref()).unwrap_or(&args["Key"]),units(size,1024)*1.5)?;
