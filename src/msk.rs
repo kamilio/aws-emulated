@@ -1091,7 +1091,13 @@ fn configuration_properties(
     // Kafka defaults tombstone retention to one day. Redpanda's null default
     // permanently disables retention on topics created while it is null, so
     // initialize this before admitting topics rather than materializing overrides.
-    let mut properties = json!({"enable_metrics_reporter":false,"group_initial_rebalance_delay":0,"tombstone_retention_ms":86400000});
+    // Local brokers share the development disk. Keep a 1 GiB reserve before rejecting writes.
+    let mut properties = json!({
+        "enable_metrics_reporter": false,
+        "group_initial_rebalance_delay": 0,
+        "tombstone_retention_ms": 86400000,
+        "storage_min_free_bytes": 1_073_741_824_u64
+    });
     if let Some(config) = config {
         let arn = required(config, "arn")?;
         configuration(db, ctx, arn)?;

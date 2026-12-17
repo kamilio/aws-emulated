@@ -4,6 +4,7 @@ import socket
 import sqlite3
 
 import pytest
+import requests
 from botocore.exceptions import ClientError
 from test_msk_lifecycle import client
 from test_msk_tls import active, settings, kafka_roundtrip
@@ -56,6 +57,9 @@ def test_native_version_update_configuration_records_and_restart(emulator):
     endpoints, restored = active(api, arn)
     assert restored['CurrentBrokerSoftwareInfo'] == current['CurrentBrokerSoftwareInfo']
     assert restored['CurrentVersion'] == current['CurrentVersion']
+    for broker in brokers:
+        response = requests.get(f'http://127.0.0.1:{broker["admin"]}/v1/cluster_config', timeout=3)
+        assert response.json()['storage_min_free_bytes'] == 1024 ** 3
     assert complete(api, operation)['TargetClusterInfo'] == result['TargetClusterInfo']
     assert messages(settings(endpoints['BootstrapBrokerString']), 'version-durable', 1) == [b'before']
     kafka_roundtrip(settings(endpoints['BootstrapBrokerString']), 'version-after', b'after')
