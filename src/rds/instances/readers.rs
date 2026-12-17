@@ -16,7 +16,7 @@ pub(super) fn document(cluster: &Value) -> Value {
     native(cluster, &cluster["Local"]["Reader"])
 }
 
-fn native(cluster: &Value, reader: &Value) -> Value {
+pub(super) fn native(cluster: &Value, reader: &Value) -> Value {
     json!({"Engine":cluster["Engine"],"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"StorageEncrypted":cluster["StorageEncrypted"],"Port":reader["Port"], "ReaderEndpoint":cluster["ReaderEndpoint"],
         "Local":{"Id":reader["Id"],"SeparateStandby":reader["Separate"],
             "StandbySource":cluster["Local"]["Id"],

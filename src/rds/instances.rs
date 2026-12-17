@@ -935,6 +935,9 @@ pub async fn dispatch_discovered(
     if clusters::is_action(action) {
         return clusters::dispatch(store, databases, ctx, action, input, #[cfg(feature = "discovery")] services).await;
     }
+    if matches!(action, "DescribeDBLogFiles" | "DownloadDBLogFilePortion") {
+        return logging::dispatch(store, databases, ctx, action, input);
+    }
     if action == "DescribeDBInstances" {
         let mut live = databases.children.try_lock().ok();
         return describe_instances(store, databases, ctx, action, input, live.as_deref_mut());

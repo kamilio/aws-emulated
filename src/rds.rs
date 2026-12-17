@@ -631,8 +631,8 @@ fn page(
         .map(|v| {
             v.parse::<usize>()
                 .ok()
-                .filter(|n| (20..=100).contains(n))
-                .ok_or_else(|| invalid("MaxRecords must be 20 to 100"))
+                .filter(|n| if action == "DescribeDBLogFiles" { *n > 0 } else { (20..=100).contains(n) })
+                .ok_or_else(|| invalid(if action == "DescribeDBLogFiles" { "MaxRecords must be positive" } else { "MaxRecords must be 20 to 100" }))
         })
         .transpose()?
         .unwrap_or(100);

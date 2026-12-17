@@ -165,6 +165,14 @@ def test_committed_postgres_output_reclaims_disk_without_losing_pending_logs(emu
     status = path.stat()
     assert status.st_size >= len(payload)
     assert status.st_blocks * 512 <= 1024 * 1024 + 65536 + 8192, status
+    retained = path.read_bytes().lstrip(b'\0')
+    listed = api.describe_db_log_files(DBInstanceIdentifier='application')['DescribeDBLogFiles']
+    assert listed[0]['Size'] == len(retained)
+    downloaded = api.download_db_log_file_portion(DBInstanceIdentifier='application',
+        LogFileName=listed[0]['LogFileName'], Marker='0')
+    assert downloaded['LogFileData'].encode() == retained
+    assert not downloaded['AdditionalDataPending']
+
     with path.open('rb') as output:
         output.seek(-65536, 2)
         assert output.read() == payload[-65536:]
