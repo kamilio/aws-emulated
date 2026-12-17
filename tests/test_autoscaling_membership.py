@@ -37,8 +37,10 @@ def seed(stack, state='running', zone='us-east-1a', vpc=None):
             'placement': {'availabilityZone': zone}, 'subnetId': resources[1],
             'vpcId': vpc or resources[0], 'tagSet': [{'key': 'Environment', 'value': 'old'}],
             'blockDeviceMapping': [], 'networkInterfaceSet': []}
-        db.execute("INSERT INTO ec2_resources(account,region,kind,id,document) VALUES(?,?,'instance',?,?)",
-            (account, region, iid, json.dumps(instance)))
+        # Use the externally managed EC2 inventory path. These records have no
+        # root disk and must never trigger a guest boot during emulator recovery.
+        db.execute("INSERT INTO ec2_resources(account,region,kind,id,document,attributes) VALUES(?,?,'instance',?,?,?)",
+            (account, region, iid, json.dumps(instance), json.dumps({'runtime': 'eks'})))
     return iid
 
 
