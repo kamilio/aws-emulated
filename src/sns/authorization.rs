@@ -113,6 +113,7 @@ pub(super) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value)
     let ctx = &caller;
     let subscription = matches!(action, "GetSubscriptionAttributes" | "SetSubscriptionAttributes" | "Unsubscribe");
     let arn = match action {
+        action if sms::handles(action) => "*".to_owned(),
         "ListTopics" | "ListSubscriptions" | "ListPlatformApplications" => "*".to_owned(),
         "CreatePlatformApplication" => format!("arn:{}:sns:{}:{}:app/{}/{}",ctx.partition(),ctx.region,ctx.account,required(input,"Platform")?,required(input,"Name")?),
         "CreatePlatformEndpoint" | "GetPlatformApplicationAttributes" | "SetPlatformApplicationAttributes" | "DeletePlatformApplication" | "ListEndpointsByPlatformApplication" => required(input,"PlatformApplicationArn")?.into(),

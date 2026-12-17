@@ -3,6 +3,7 @@ mod authorization;
 mod confirmation;
 mod policy;
 mod platform;
+mod sms;
 pub use platform::platform_messages;
 #[cfg(feature = "discovery")]
 mod discovered;
@@ -92,6 +93,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
+        action if sms::handles(action) => sms::handle(&tx,ctx,action,input)?,
         action if platform::handles(action) => platform::handle(&tx,ctx,action,input)?,
         "CreateTopic" => {
             let name = required(input, "Name")?;
