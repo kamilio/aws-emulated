@@ -193,7 +193,7 @@ fn handle_checked(
                                     "DRAINING",
                                 ),
                             ] {
-                                let count: i64 = tx.query_row(&format!("SELECT count(*) FROM {table} WHERE cluster=?1 AND json_extract(document,'$.{field}')=?2 AND coalesce(json_extract(document,'$.launchType'), CASE WHEN json_extract(document,'$.capacityProviderStrategy[0].capacityProvider') IN ('FARGATE','FARGATE_SPOT') THEN 'FARGATE' ELSE 'EC2' END)=?3"),params![required(&cluster,"clusterArn")?,status,launch],|r|r.get(0))?;
+                                let count: i64 = tx.query_row(&format!("SELECT count(*) FROM {table} WHERE cluster=?1 AND json_extract(document,'$.{field}')=?2 AND coalesce(json_extract(document,'$.launchType'), CASE WHEN json_extract(document,'$.capacityProviderStrategy[0].capacityProvider') IN ('FARGATE','FARGATE_SPOT') THEN 'FARGATE' WHEN EXISTS(SELECT 1 FROM ecs_capacity_providers cp WHERE cp.account={table}.account AND cp.region={table}.region AND json_extract(cp.document,'$.name')=json_extract({table}.document,'$.capacityProviderStrategy[0].capacityProvider') AND json_extract(cp.document,'$.type')='MANAGED_INSTANCES') THEN 'MANAGED_INSTANCES' ELSE 'EC2' END)=?3"),params![required(&cluster,"clusterArn")?,status,launch],|r|r.get(0))?;
                                 statistics.push(json!({"name":name,"value":count.to_string()}));
                             }
                             cluster["statistics"] = json!(statistics);
@@ -437,6 +437,7 @@ fn update_cluster(db: &Connection, ctx: &Context, cluster: &mut Value, input: &V
             if !seen.insert(provider.clone()) { return Err(invalid("Duplicate capacity provider")); }
             if !matches!(provider.as_str(), "FARGATE" | "FARGATE_SPOT") {
                 let found = capacity::load(db, ctx, &provider)?;
+                if found.get("cluster").is_some_and(|v|v!=&cluster["clusterArn"]) {return Err(invalid("Managed Instances provider belongs to another cluster"));}
                 if found["status"] != "ACTIVE" { return Err(invalid("Capacity provider is not active")); }
                 let associated: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_clusters,json_each(ecs_clusters.document,'$.capacityProviders') p WHERE account=?1 AND region=?2 AND arn!=?3 AND json_extract(ecs_clusters.document,'$.status')='ACTIVE' AND p.value=?4)",params![ctx.account,ctx.region,required(cluster,"clusterArn")?,provider],|r|r.get(0))?;
                 if associated { return Err(invalid("Capacity provider already belongs to another cluster")); }
@@ -462,7 +463,7 @@ fn update_cluster(db: &Connection, ctx: &Context, cluster: &mut Value, input: &V
             cluster[field] = value.clone();
         }
     }
-    capacity::validate(cluster, &cluster["defaultCapacityProviderStrategy"])?;
+    capacity::validate(db, ctx, cluster, &cluster["defaultCapacityProviderStrategy"])?;
     Ok(())
 }
 fn load_cluster(db: &Connection, ctx: &Context, name: &str) -> Result<Option<Value>, Error> {

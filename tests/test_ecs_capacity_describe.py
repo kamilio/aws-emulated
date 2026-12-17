@@ -41,4 +41,9 @@ def test_cluster_associations_filter_real_configuration_and_survive_restart(emul
     api.create_cluster(clusterName='empty')
     assert names(api.describe_capacity_providers(cluster='empty')) == []
     with pytest.raises(ClientError): api.describe_capacity_providers(cluster='missing')
-    with pytest.raises(ClientError): api.create_capacity_provider(name='custom', autoScalingGroupProvider={'autoScalingGroupArn': 'arn:aws:autoscaling:us-east-1:000000000000:autoScalingGroup:fixture:autoScalingGroupName/custom'})
+    provider = api.create_capacity_provider(name='custom', autoScalingGroupProvider={'autoScalingGroupArn': 'arn:aws:autoscaling:us-east-1:000000000000:autoScalingGroup:fixture:autoScalingGroupName/custom'})['capacityProvider']
+    assert provider['type'] == 'EC2_AUTOSCALING' and provider['status'] == 'ACTIVE'
+    assert names(api.describe_capacity_providers(cluster='empty')) == []
+    api.put_cluster_capacity_providers(cluster='empty', capacityProviders=['custom'], defaultCapacityProviderStrategy=[])
+    assert names(api.describe_capacity_providers(cluster='empty')) == ['custom']
+    assert names(api.describe_capacity_providers(cluster='jobs')) == ['FARGATE_SPOT']

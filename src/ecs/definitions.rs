@@ -210,7 +210,7 @@ fn missing() -> Error {
 pub(super) fn validate(value: &mut Value) -> Result<(), Error> {
     let network = value
         .get("networkMode")
-        .map_or(Ok("bridge"), |v| {
+        .map_or(Ok(if value["requiresCompatibilities"].as_array().is_some_and(|v|v.iter().any(|v|v=="MANAGED_INSTANCES")) {"awsvpc"} else {"bridge"}), |v| {
             v.as_str().ok_or_else(|| invalid("Invalid network mode"))
         })?
         .to_owned();
@@ -409,7 +409,7 @@ pub(super) fn validate(value: &mut Value) -> Result<(), Error> {
         .get("requiresCompatibilities")
         .map_or(Ok(vec![]), |v| strings(v, 3))?;
     for kind in &required_types {
-        if !matches!(kind.as_str(), "EC2" | "FARGATE" | "EXTERNAL") {
+        if !matches!(kind.as_str(), "EC2" | "FARGATE" | "EXTERNAL" | "MANAGED_INSTANCES") {
             return Err(invalid("Invalid launch compatibility"));
         }
         if kind == "FARGATE" && !fargate {
@@ -421,7 +421,9 @@ pub(super) fn validate(value: &mut Value) -> Result<(), Error> {
             return Err(invalid("EXTERNAL does not support awsvpc"));
         }
     }
+    if required_types.iter().any(|v|v=="MANAGED_INSTANCES") && !matches!(network.as_str(),"awsvpc"|"host") {return Err(invalid("Managed Instances requires awsvpc or host networking"));}
     let mut compatible = vec!["EC2"];
+    if required_types.iter().any(|v|v=="MANAGED_INSTANCES") {compatible.push("MANAGED_INSTANCES");}
     if fargate {
         compatible.push("FARGATE");
     }

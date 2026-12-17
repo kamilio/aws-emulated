@@ -255,7 +255,7 @@ impl Tasks {
                         return Ok(json!({"tasks":tasks,"failures":[]}));
                     }
                 }
-                let strategy = capacity::resolve(&cluster, input)?;
+                let strategy = capacity::resolve(tx, ctx, &cluster, input)?;
                 let strategy = strategy.as_array().expect("validated strategy");
                 let mut launch_request = input.clone();
                 launch_request["capacityProviderStrategy"] = json!(strategy);
@@ -299,7 +299,7 @@ impl Tasks {
                         "ECS awslogs requires the logs module or service discovery",
                     ));
                 }
-                validate_run(&launch_request, &definition)?;
+                validate_run(tx, ctx, &launch_request, &definition)?;
                 if let Some(local) = &self.local { local.validate(&definition, tx, count)?; }
                 secrets::validate_sources(tx, &definition, self.discovery_enabled())?;
                 credentials::validate_source(tx, &definition, self.discovery_enabled())?;
@@ -396,7 +396,7 @@ impl Tasks {
                             }
                         }
                     }
-                    let mut task = json!({"taskArn":task_arn,"clusterArn":cluster_arn,"taskDefinitionArn":definition["taskDefinitionArn"],"version":1,"createdAt":now(),"desiredStatus":"RUNNING","lastStatus":"PENDING","launchType":capacity::launch(&launch_request),"healthStatus":"UNKNOWN","enableExecuteCommand":false,"group":input.get("group").cloned().unwrap_or(json!(format!("family:{}",required(&definition,"family")?))),"overrides":input.get("overrides").cloned().unwrap_or(json!({"containerOverrides":[]})),"containers":containers,"tags":input.get("tags").map(tags).transpose()?.unwrap_or(json!([]))});
+                    let mut task = json!({"taskArn":task_arn,"clusterArn":cluster_arn,"taskDefinitionArn":definition["taskDefinitionArn"],"version":1,"createdAt":now(),"desiredStatus":"RUNNING","lastStatus":"PENDING","launchType":capacity::launch(tx, ctx, &launch_request)?,"healthStatus":"UNKNOWN","enableExecuteCommand":false,"group":input.get("group").cloned().unwrap_or(json!(format!("family:{}",required(&definition,"family")?))),"overrides":input.get("overrides").cloned().unwrap_or(json!({"containerOverrides":[]})),"containers":containers,"tags":input.get("tags").map(tags).transpose()?.unwrap_or(json!([]))});
                     if !strategy.is_empty() {
                         let selected = capacity::choose(strategy, &counts);
                         counts[selected] += 1;
@@ -1665,17 +1665,18 @@ pub(super) fn save_task(db: &Connection, task: &Value) -> Result<(), Error> {
     )?;
     Ok(())
 }
-pub(super) fn validate_launch(input: &Value, definition: &Value) -> Result<(), Error> {
-    let launch = capacity::launch(input);
+pub(super) fn validate_launch(db: &Connection, ctx: &Context, input: &Value, definition: &Value) -> Result<(), Error> {
+    let launch = capacity::launch(db, ctx, input)?;
     if input
         .get("launchType")
         .is_some_and(|v| v.as_str().is_none())
     {
         return Err(invalid("Invalid launchType"));
     }
-    if !matches!(launch, "EC2" | "FARGATE") {
+    if !matches!(launch, "EC2" | "FARGATE" | "MANAGED_INSTANCES") {
         return Err(Error::unsupported("ECS launch type"));
     }
+    if launch == "MANAGED_INSTANCES" && !definition["compatibilities"].as_array().is_some_and(|v|v.iter().any(|v|v=="MANAGED_INSTANCES")) {return Err(invalid("Task definition is not compatible with MANAGED_INSTANCES"));}
     if launch == "FARGATE"
         && !definition["compatibilities"]
             .as_array()
@@ -1685,7 +1686,7 @@ pub(super) fn validate_launch(input: &Value, definition: &Value) -> Result<(), E
     }
     if definition["networkMode"] == "awsvpc" {
         network::validate(input)?;
-        if launch == "EC2"
+        if launch != "FARGATE"
             && input["networkConfiguration"]["awsvpcConfiguration"]["assignPublicIp"] == "ENABLED"
         {
             return Err(invalid("Automatic public IP assignment requires FARGATE"));
@@ -1727,9 +1728,9 @@ pub(super) fn validate_launch(input: &Value, definition: &Value) -> Result<(), E
     Ok(())
 }
 
-pub(super) fn validate_run(input: &Value, definition: &Value) -> Result<(), Error> {
-    validate_launch(input, definition)?;
-    let launch = capacity::launch(input);
+pub(super) fn validate_run(db: &Connection, ctx: &Context, input: &Value, definition: &Value) -> Result<(), Error> {
+    validate_launch(db, ctx, input, definition)?;
+    let launch = capacity::launch(db, ctx, input)?;
     for field in [
         "pidMode",
         "ipcMode",

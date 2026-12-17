@@ -74,7 +74,12 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
     Ok(result)
 }
 
-pub(super) fn validate(cluster: &Value, value: &Value) -> Result<(), Error> {
+pub(super) fn validate(
+    db: &Connection,
+    ctx: &Context,
+    cluster: &Value,
+    value: &Value,
+) -> Result<(), Error> {
     let strategy = value
         .as_array()
         .filter(|v| v.len() <= 20)
@@ -82,16 +87,23 @@ pub(super) fn validate(cluster: &Value, value: &Value) -> Result<(), Error> {
     let mut seen = BTreeSet::new();
     let mut bases = 0;
     let mut weight = false;
+    let mut kind = None;
     for member in strategy {
         let name = required(member, "capacityProvider")?;
-        if strategy.iter().any(|v| {
-            matches!(
-                v["capacityProvider"].as_str(),
-                Some("FARGATE" | "FARGATE_SPOT")
-            ) != matches!(name, "FARGATE" | "FARGATE_SPOT")
-        }) {
-            return Err(invalid("Fargate and EC2 providers cannot share a strategy"));
+        let current = if matches!(name, "FARGATE" | "FARGATE_SPOT") {
+            "FARGATE"
+        } else if load(db, ctx, name)?["type"] == "MANAGED_INSTANCES" {
+            "MANAGED_INSTANCES"
+        } else {
+            "EC2"
+        };
+        if kind.is_some_and(|kind| kind != current) {
+            return Err(invalid(
+                "Capacity provider strategy cannot mix compute types",
+            ));
         }
+        kind = Some(current);
+
         if !cluster["capacityProviders"]
             .as_array()
             .is_some_and(|v| v.iter().any(|v| v == name))
@@ -120,9 +132,14 @@ pub(super) fn validate(cluster: &Value, value: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn resolve(cluster: &Value, input: &Value) -> Result<Value, Error> {
+pub(super) fn resolve(
+    db: &Connection,
+    ctx: &Context,
+    cluster: &Value,
+    input: &Value,
+) -> Result<Value, Error> {
     if let Some(strategy) = input.get("capacityProviderStrategy") {
-        validate(cluster, strategy)?;
+        validate(db, ctx, cluster, strategy)?;
         if strategy.as_array().is_some_and(|v| !v.is_empty()) {
             if input.get("launchType").is_some() {
                 return Err(invalid(
@@ -139,33 +156,29 @@ pub(super) fn resolve(cluster: &Value, input: &Value) -> Result<Value, Error> {
         .get("defaultCapacityProviderStrategy")
         .cloned()
         .unwrap_or(json!([]));
-    validate(cluster, &strategy)?;
+    validate(db, ctx, cluster, &strategy)?;
     Ok(strategy)
 }
 
-pub(super) fn launch(input: &Value) -> &str {
-    if input["capacityProviderStrategy"]
+pub(super) fn launch<'a>(
+    db: &Connection,
+    ctx: &Context,
+    input: &'a Value,
+) -> Result<&'a str, Error> {
+    if let Some(provider) = input["capacityProviderStrategy"]
         .as_array()
-        .is_some_and(|v| !v.is_empty())
+        .and_then(|v| v.first())
     {
-        if input["capacityProviderStrategy"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|v| {
-                matches!(
-                    v["capacityProvider"].as_str(),
-                    Some("FARGATE" | "FARGATE_SPOT")
-                )
-            })
-        {
+        let name = required(provider, "capacityProvider")?;
+        return Ok(if matches!(name, "FARGATE" | "FARGATE_SPOT") {
             "FARGATE"
+        } else if load(db, ctx, name)?["type"] == "MANAGED_INSTANCES" {
+            "MANAGED_INSTANCES"
         } else {
             "EC2"
-        }
-    } else {
-        input["launchType"].as_str().unwrap_or("EC2")
+        });
     }
+    Ok(input["launchType"].as_str().unwrap_or("EC2"))
 }
 
 pub(super) fn choose(strategy: &[Value], counts: &[u64]) -> usize {
@@ -344,6 +357,33 @@ pub(super) fn change(
     } else {
         load(db, ctx, reference)?
     };
+    let managed =
+        input.get("managedInstancesProvider").is_some() || doc["type"] == "MANAGED_INSTANCES";
+    let selected = input
+        .get("cluster")
+        .map(|_| cluster(db, ctx, required(input, "cluster")?))
+        .transpose()?;
+    if managed {
+        let cluster = selected
+            .as_ref()
+            .ok_or_else(|| invalid("Managed Instances requires cluster"))?;
+        if cluster["status"] != "ACTIVE" {
+            return Err(invalid("Managed Instances requires an active cluster"));
+        }
+        if doc
+            .get("cluster")
+            .is_some_and(|v| v != &cluster["clusterArn"])
+        {
+            return Err(invalid("Capacity provider belongs to another cluster"));
+        }
+        if input.get("autoScalingGroupProvider").is_some()
+            || (action != "CreateCapacityProvider" && doc["type"] != "MANAGED_INSTANCES")
+        {
+            return Err(invalid(
+                "Capacity provider type cannot be changed or combined",
+            ));
+        }
+    }
     if action == "DeleteCapacityProvider" {
         let associated: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_clusters,json_each(ecs_clusters.document,'$.capacityProviders') p WHERE account=?1 AND region=?2 AND json_extract(ecs_clusters.document,'$.status')='ACTIVE' AND p.value=?3)",params![ctx.account,ctx.region,name],|r|r.get(0))?;
         if associated {
@@ -358,36 +398,41 @@ pub(super) fn change(
         if doc["status"] != "ACTIVE" {
             return Err(invalid("Capacity provider is inactive"));
         }
-        if input.get("managedInstancesProvider").is_some() {
-            return Err(Error::unsupported(
-                "ECS Managed Instances capacity providers",
-            ));
+        if managed {
+            doc["managedInstancesProvider"] = managed_config(
+                input
+                    .get("managedInstancesProvider")
+                    .ok_or_else(|| invalid("managedInstancesProvider is required"))?,
+                doc.get("managedInstancesProvider"),
+            )?;
+            doc["type"] = json!("MANAGED_INSTANCES");
+            doc["cluster"] = selected.as_ref().unwrap()["clusterArn"].clone();
+        } else {
+            let config = input
+                .get("autoScalingGroupProvider")
+                .ok_or_else(|| invalid("autoScalingGroupProvider is required"))?;
+            doc["autoScalingGroupProvider"] = asg(config, doc.get("autoScalingGroupProvider"))?;
+            let group = required(&doc["autoScalingGroupProvider"], "autoScalingGroupArn")?;
+            let prefix = format!(
+                "arn:{}:autoscaling:{}:{}:autoScalingGroup:",
+                ctx.partition(),
+                ctx.region,
+                ctx.account
+            );
+            if group.starts_with("arn:")
+                && (!group.starts_with(&prefix) || !group.contains(":autoScalingGroupName/"))
+            {
+                return Err(invalid(
+                    "Auto Scaling group ARN must belong to this account and Region",
+                ));
+            }
+            let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_capacity_providers WHERE account=?1 AND region=?2 AND arn!=?3 AND json_extract(document,'$.status')!='INACTIVE' AND json_extract(document,'$.autoScalingGroupProvider.autoScalingGroupArn')=?4)",params![ctx.account,ctx.region,required(&doc,"capacityProviderArn")?,group],|r|r.get(0))?;
+            if used {
+                return Err(invalid(
+                    "Auto Scaling group already has a capacity provider",
+                ));
+            }
         }
-        let config = input
-            .get("autoScalingGroupProvider")
-            .ok_or_else(|| invalid("autoScalingGroupProvider is required"))?;
-        doc["autoScalingGroupProvider"] = asg(config, doc.get("autoScalingGroupProvider"))?;
-        let group = required(&doc["autoScalingGroupProvider"], "autoScalingGroupArn")?;
-        let prefix = format!(
-            "arn:{}:autoscaling:{}:{}:autoScalingGroup:",
-            ctx.partition(),
-            ctx.region,
-            ctx.account
-        );
-        if group.starts_with("arn:")
-            && (!group.starts_with(&prefix) || !group.contains(":autoScalingGroupName/"))
-        {
-            return Err(invalid(
-                "Auto Scaling group ARN must belong to this account and Region",
-            ));
-        }
-        let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_capacity_providers WHERE account=?1 AND region=?2 AND arn!=?3 AND json_extract(document,'$.status')!='INACTIVE' AND json_extract(document,'$.autoScalingGroupProvider.autoScalingGroupArn')=?4)",params![ctx.account,ctx.region,required(&doc,"capacityProviderArn")?,group],|r|r.get(0))?;
-        if used {
-            return Err(invalid(
-                "Auto Scaling group already has a capacity provider",
-            ));
-        }
-
         doc["updateStatus"] = json!(if action == "CreateCapacityProvider" {
             "CREATE_COMPLETE"
         } else {
@@ -395,5 +440,103 @@ pub(super) fn change(
         });
     }
     save(db, ctx, &doc)?;
+    if action == "CreateCapacityProvider" && managed {
+        let mut cluster = selected.unwrap();
+        let providers = cluster["capacityProviders"].as_array_mut().unwrap();
+        if !providers.iter().any(|v| v == name) {
+            if providers.len() >= 20 {
+                return Err(invalid(
+                    "At most 20 capacity providers can be associated with a cluster",
+                ));
+            }
+            providers.push(json!(name));
+        }
+        save_cluster(db, ctx, &cluster)?;
+    }
     Ok(json!({"capacityProvider":doc}))
+}
+
+fn managed_config(input: &Value, old: Option<&Value>) -> Result<Value, Error> {
+    let fields = input
+        .as_object()
+        .ok_or_else(|| invalid("managedInstancesProvider must be an object"))?;
+    required(input, "infrastructureRoleArn")?;
+    if !input["instanceLaunchTemplate"].is_object() {
+        return Err(invalid("instanceLaunchTemplate is required"));
+    }
+    let mut value = old.cloned().unwrap_or(json!({"propagateTags":"NONE"}));
+    for (key, field) in fields {
+        if key == "instanceLaunchTemplate" {
+            for (key, field) in field.as_object().expect("validated template") {
+                if key == "networkConfiguration" {
+                    let network = field
+                        .as_object()
+                        .ok_or_else(|| invalid("networkConfiguration must be an object"))?;
+                    for (key, field) in network {
+                        value["instanceLaunchTemplate"]["networkConfiguration"][key] =
+                            field.clone();
+                    }
+                } else {
+                    value["instanceLaunchTemplate"][key] = field.clone();
+                }
+            }
+        } else {
+            value[key] = field.clone();
+        }
+    }
+    required(&value, "infrastructureRoleArn")?;
+    let template = &value["instanceLaunchTemplate"];
+    required(template, "ec2InstanceProfileArn")?;
+    let network = &template["networkConfiguration"];
+    if !network.is_object() || strings(&network["subnets"], 16)?.is_empty() {
+        return Err(invalid("Managed Instances needs 1 to 16 subnets"));
+    }
+    if let Some(groups) = network.get("securityGroups") {
+        strings(groups, 5)?;
+    }
+    for (key, allowed) in [
+        ("monitoring", &["BASIC", "DETAILED"][..]),
+        ("capacityOptionType", &["ON_DEMAND", "SPOT", "RESERVED"][..]),
+    ] {
+        if template
+            .get(key)
+            .is_some_and(|v| !v.as_str().is_some_and(|v| allowed.contains(&v)))
+        {
+            return Err(invalid(format!("Invalid {key}")));
+        }
+    }
+    for key in [
+        "instanceMetadataTagsPropagation",
+        "fipsEnabled",
+        "nitroEnclavesEnabled",
+    ] {
+        if template.get(key).is_some_and(|v| !v.is_boolean()) {
+            return Err(invalid(format!("Invalid {key}")));
+        }
+    }
+    if !matches!(
+        value["propagateTags"].as_str(),
+        Some("NONE" | "CAPACITY_PROVIDER")
+    ) {
+        return Err(invalid("Invalid propagateTags"));
+    }
+    if let Some(opt) = value.get("infrastructureOptimization") {
+        if !opt.is_object()
+            || opt.get("scaleInAfter").is_some_and(|v| {
+                !v.is_null() && !v.as_i64().is_some_and(|v| (-1..=3600).contains(&v))
+            })
+        {
+            return Err(invalid("Invalid infrastructureOptimization"));
+        }
+    }
+    if let Some(repair) = value.get("autoRepairConfiguration") {
+        if !repair.is_object()
+            || repair
+                .get("actionsStatus")
+                .is_some_and(|v| !matches!(v.as_str(), Some("ENABLED" | "DISABLED")))
+        {
+            return Err(invalid("Invalid autoRepairConfiguration"));
+        }
+    }
+    Ok(value)
 }

@@ -81,8 +81,8 @@ pub(crate) fn handle(
                 return Err(invalid("desiredCount is required for REPLICA services"));
             }
             let mut settings = input.clone();
-            settings["capacityProviderStrategy"] = capacity::resolve(&cluster, input)?;
-            update(&mut doc, &settings, &definition)?;
+            settings["capacityProviderStrategy"] = capacity::resolve(db, ctx, &cluster, input)?;
+            update(db, ctx, &mut doc, &settings, &definition)?;
             secrets::validate_sources(db, &definition, discovered)?;
             credentials::validate_source(db, &definition, discovered)?;
             let network = network::checked(db, &definition, network)?;
@@ -138,9 +138,10 @@ pub(crate) fn handle(
             let mut values = vec![];
             for row in rows {
                 let doc: Value = serde_json::from_str(&row)?;
+                let launch = capacity::launch(db, ctx, &doc)?;
                 if input
                     .get("launchType")
-                    .is_some_and(|v| v.as_str() != Some(capacity::launch(&doc)))
+                    .is_some_and(|v| v.as_str() != Some(launch))
                     || input
                         .get("schedulingStrategy")
                         .is_some_and(|v| *v != doc["schedulingStrategy"])
@@ -175,9 +176,9 @@ pub(crate) fn handle(
             }
             let before = doc.clone();
             if let Some(strategy) = input.get("capacityProviderStrategy") {
-                capacity::validate(&cluster, strategy)?;
+                capacity::validate(db, ctx, &cluster, strategy)?;
             }
-            update(&mut doc, input, &definition)?;
+            update(db, ctx, &mut doc, input, &definition)?;
             if traffic::configured(&before) != traffic::configured(&doc) {
                 return Err(Error::unsupported("Changing between rolling and traffic shifting strategies on an existing service"));
             }
@@ -266,7 +267,7 @@ fn doc_count(input: &Value, doc: &Value) -> Result<Value, Error> {
     }
     Ok(value.clone())
 }
-fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Error> {
+fn update(db: &Connection, ctx: &Context, doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Error> {
     for field in [
         "placementConstraints",
         "placementStrategy",
@@ -341,7 +342,7 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
             .as_array()
             .is_some_and(|v| !v.is_empty())
         {
-            doc["launchType"] = json!(capacity::launch(doc));
+            doc["launchType"] = json!(capacity::launch(db, ctx, doc)?);
         }
         doc["capacityProviderStrategy"] = strategy.clone();
     }
@@ -385,9 +386,9 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
     if doc["desiredCount"] == 0 {
         // Retain task definitions without requiring runtime support until a
         // service is actually scaled up. Launch/network validation still applies.
-        runtime::validate_launch(&request(doc), definition)
+        runtime::validate_launch(db, ctx, &request(doc), definition)
     } else {
-        runtime::validate_run(&request(doc), definition)
+        runtime::validate_run(db, ctx, &request(doc), definition)
     }
 }
 fn request(doc: &Value) -> Value {
