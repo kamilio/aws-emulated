@@ -322,8 +322,11 @@ pub(super) fn observe_write(
 /// Read capacity is regional. Write capacity uses the busiest replica's observation.
 pub(super) fn tick(db: &Connection, ctx: &Context) -> Result<(), Error> {
     let minute = (now() / 60.0).floor() as i64;
-    db.execute("DELETE FROM dynamodb_scaling_usage WHERE minute<?1 AND table_id IN (SELECT id FROM dynamodb_tables WHERE account=?2)",params![minute-2,ctx.account])?;
-    let due:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM dynamodb_scaling_usage u JOIN dynamodb_tables t ON t.id=u.table_id WHERE u.minute=?1 AND t.account=?2)",params![minute-1,ctx.account],|r|r.get(0))?;
+    let due: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM dynamodb_scaling_usage u INDEXED BY dynamodb_scaling_due
+         JOIN dynamodb_tables t ON t.id=u.table_id WHERE u.minute < ?1 AND t.account=?2)",
+        params![minute, ctx.account], |r| r.get(0),
+    )?;
     if !due {
         return Ok(());
     }
@@ -415,6 +418,6 @@ pub(super) fn tick(db: &Connection, ctx: &Context) -> Result<(), Error> {
         save(db, &table)?;
         db.execute("UPDATE dynamodb_replica_scaling SET last_scaled=?4 WHERE table_id=?1 AND index_name=?2 AND dimension=?3",params![id,index,dimension,now()])?;
     }
-    db.execute("DELETE FROM dynamodb_scaling_usage WHERE minute=?1 AND table_id IN (SELECT id FROM dynamodb_tables WHERE account=?2)",params![minute-1,ctx.account])?;
+    db.execute("DELETE FROM dynamodb_scaling_usage WHERE minute<=?1 AND table_id IN (SELECT id FROM dynamodb_tables WHERE account=?2)",params![minute-1,ctx.account])?;
     Ok(())
 }

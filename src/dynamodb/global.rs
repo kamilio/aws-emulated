@@ -139,6 +139,13 @@ pub(super) fn update(
         streams::configure(db, &target, &mut replica, &stream)?;
         save(db, &replica)?;
         db.execute("INSERT INTO dynamodb_items(table_id,key,item,size) SELECT ?1,key,item,size FROM dynamodb_items WHERE table_id=?2",params![replica.id,table.id])?;
+        // Global write policies follow the table and GSIs. Usage is local to each replica.
+        db.execute(
+            "INSERT INTO dynamodb_replica_scaling(table_id,index_name,dimension,document,last_scaled)
+             SELECT ?1,index_name,dimension,document,last_scaled FROM dynamodb_replica_scaling
+             WHERE table_id=?2 AND dimension='write'",
+            params![replica.id, table.id],
+        )?;
         for id in [table.id, replica.id] {
             db.execute("INSERT OR IGNORE INTO dynamodb_global_replicas(table_id,account,name) VALUES(?1,?2,?3)",params![id,target.account,name])?;
         }
