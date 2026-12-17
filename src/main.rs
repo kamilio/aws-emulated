@@ -570,6 +570,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
+                if let Err(error) = rds::deliver_events(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "RDS event notification delivery will retry");
+                }
                 if let Err(error) = app.databases.delete_pending(&app.store).await {
                     tracing::warn!(%error, "RDS deletion reconciliation failed");
                 }

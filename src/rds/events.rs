@@ -125,6 +125,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
                 VALUES({row}.account,{row}.region,'{source}',{name},COALESCE(json_extract({row}.document,'$.{arn}'),''),CAST(unixepoch('subsec')*1000 AS INTEGER),{category},'{source} ' || {name} || ' ' || {state}); END;", trigger_kind=kind.replace('-',"_")))?;
         }
     }
+    super::subscriptions::initialize(db)?;
     Ok(())
 }
 

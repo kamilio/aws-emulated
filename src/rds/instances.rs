@@ -899,6 +899,12 @@ pub async fn dispatch_discovered(
     if databases.encrypted.exists() || clusters::boolean(input,"StorageEncrypted",false)? {
         databases.encrypted.ensure().await?;
     }
+    if subscriptions::is_action(action) {
+        #[cfg(feature = "discovery")]
+        return subscriptions::dispatch(store, ctx, action, input, services).await;
+        #[cfg(not(feature = "discovery"))]
+        return subscriptions::handle(store, ctx, action, input);
+    }
     if action.contains("DBProx") {
         return proxies::dispatch(store, databases, ctx, action, input, #[cfg(feature = "discovery")] services).await;
     }

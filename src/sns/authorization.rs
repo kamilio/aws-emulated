@@ -71,6 +71,8 @@ pub(super) fn service_source(ctx: &Context, input: &Value) -> Result<(), Error> 
             "s3" => !parts[3].is_empty() || !parts[4].is_empty() || parts[5].is_empty() || parts[5].contains('/'),
             "cloudwatch" | "events" => parts[3]!=ctx.region || parts[4]!=ctx.account
                 || !parts[5].strip_prefix(if service=="events" {"rule/"} else {"alarm:"}).is_some_and(|v|!v.is_empty()),
+            "rds" => parts[3]!=ctx.region || parts[4]!=ctx.account
+                || !parts[5].strip_prefix("es:").is_some_and(|v| !v.is_empty()),
             "scheduler" => parts[3]!=ctx.region || parts[4]!=ctx.account || !input["RoleArn"].is_string()
                 || !parts[5].strip_prefix("schedule-group/").is_some_and(|v|!v.is_empty() && !v.contains('/')),
             _ => true,

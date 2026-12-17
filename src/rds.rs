@@ -6,6 +6,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod subscriptions;
+pub use subscriptions::deliver as deliver_events;
 mod instances;
 pub(crate) mod events;
 mod network;
@@ -26,6 +28,7 @@ pub(crate) fn secret_connection(instance: &Value) -> Value {
 
 /// Handle an RDS Query action. Input keys retain the AWS form field names.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    if subscriptions::is_action(action) { return subscriptions::handle(store, ctx, action, input); }
     handle_checked(store, ctx, action, input, None)
 }
 
@@ -38,6 +41,7 @@ pub async fn handle_discovered(
     input: &Value,
     services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    if subscriptions::is_action(action) { return subscriptions::dispatch(store, ctx, action, input, services).await; }
     let prepared = if matches!(action, "CreateDBSubnetGroup" | "ModifyDBSubnetGroup") {
         network::prepare(store, ctx, action, input, services).await?
     } else {
@@ -384,7 +388,9 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
     let document: Option<String> = db.query_row("SELECT document FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;
     let document = document.ok_or_else(|| {
         let mut error = Error::new(
-            if matches!(kind, "pg" | "cluster-pg") {
+            if kind == "es" {
+                "SubscriptionNotFound"
+            } else if matches!(kind, "pg" | "cluster-pg") {
                 "DBParameterGroupNotFound"
             } else if kind == "cluster-auto-backup" || kind == "cluster-restore" {
                 "DBClusterAutomatedBackupNotFoundFault"
@@ -515,7 +521,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup") || name.is_empty() {
+    if !matches!(kind, "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
@@ -589,6 +595,8 @@ fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
 fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error> {
     let member = match prefix {
         "Tags" => "Tag",
+        "EventCategories" => "EventCategory",
+        "SourceIds" => "SourceId",
         "Filters" => "Filter",
         "Values" => "Value",
         "Parameters" => "Parameter",
