@@ -40,6 +40,7 @@ fn member(parent: &str, key: &str) -> Option<&'static str> {
         "KeyGroupConfig" => "PublicKey",
         "KeyValueStoreAssociations" => "KeyValueStoreAssociation",
         "DistributionList" => "DistributionSummary",
+        "DistributionIdList" => "DistributionId",
         "RealtimeLogConfigs" => "RealtimeLogConfig",
         "InvalidationList" => "InvalidationSummary",
         "CachePolicyList" => "CachePolicySummary",

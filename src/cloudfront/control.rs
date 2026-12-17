@@ -334,7 +334,7 @@ pub(super) fn page(rows: Vec<Value>, query: &Value) -> Result<Value, Error> {
         0
     } else {
         rows.iter()
-            .position(|r| text(r, "Id") == marker)
+            .position(|r| r.as_str().unwrap_or_else(|| text(r, "Id")) == marker)
             .ok_or_else(|| invalid("Invalid marker"))?
             + 1
     };
@@ -345,7 +345,10 @@ pub(super) fn page(rows: Vec<Value>, query: &Value) -> Result<Value, Error> {
         out["Items"] = json!(rows[start..end]);
     }
     if end < rows.len() {
-        out["NextMarker"] = rows[end - 1]["Id"].clone();
+        out["NextMarker"] = rows[end - 1]
+            .as_str()
+            .map(|id| json!(id))
+            .unwrap_or_else(|| rows[end - 1]["Id"].clone());
     }
     Ok(out)
 }
@@ -506,6 +509,76 @@ pub(super) fn dispatch(
         return super::realtime_logs::dispatch(db,ctx,method,segments[0],query,input);
     }
     match (method.as_str(), segments.as_slice()) {
+        ("GET", [kind, id])
+            if matches!(
+                *kind,
+                "distributionsByCachePolicyId"
+                    | "distributionsByOriginRequestPolicyId"
+                    | "distributionsByResponseHeadersPolicyId"
+                    | "distributionsByAnycastIpListId"
+            ) =>
+        {
+            let (field, policy) = match *kind {
+                "distributionsByCachePolicyId" => ("CachePolicyId", Some("cache-policy")),
+                "distributionsByOriginRequestPolicyId" => {
+                    ("OriginRequestPolicyId", Some("origin-request-policy"))
+                }
+                "distributionsByResponseHeadersPolicyId" => {
+                    ("ResponseHeadersPolicyId", Some("response-headers-policy"))
+                }
+                _ => ("AnycastIpListId", None),
+            };
+            if id.is_empty() {
+                return Err(invalid("Resource ID is required"));
+            }
+            if let Some(policy) = policy {
+                policies::load(db, ctx, policy, id)?;
+            }
+            let direct = if policy.is_some() {
+                format!("$.DistributionConfig.DefaultCacheBehavior.{field}")
+            } else {
+                format!("$.DistributionConfig.{field}")
+            };
+            let mut statement = db.prepare("SELECT CASE WHEN ?5 THEN id ELSE document END FROM cloudfront_distributions WHERE partition=?1 AND account=?2 AND (json_extract(document,?3)=?4 OR (?5 AND EXISTS(SELECT 1 FROM json_each(document,'$.DistributionConfig.CacheBehaviors.Items') behavior WHERE json_extract(behavior.value,?6)=?4))) ORDER BY id")?;
+            let rows = statement
+                .query_map(
+                    params![
+                        ctx.partition(),
+                        ctx.account,
+                        direct,
+                        id,
+                        policy.is_some(),
+                        format!("$.{field}")
+                    ],
+                    |r| r.get::<_, String>(0),
+                )?
+                .map(|row| {
+                    let row = row?;
+                    Ok(if policy.is_some() {
+                        json!(row)
+                    } else {
+                        summary(serde_json::from_str(&row)?)
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            // Anycast allocation is not emulated; existing bindings are the known IDs.
+            if policy.is_none() && rows.is_empty() {
+                return Err(error(
+                    "EntityNotFound",
+                    "No distribution references this Anycast IP list",
+                    StatusCode::NOT_FOUND,
+                ));
+            }
+            let result = page(rows, query)?;
+            Ok(Output::new(
+                if policy.is_some() {
+                    "DistributionIdList"
+                } else {
+                    "DistributionList"
+                },
+                result,
+            ))
+        }
         ("GET", ["distribution"]) => Ok(Output::new(
             "DistributionList",
             page(all(db, ctx)?.into_iter().map(summary).collect(), query)?,
