@@ -453,6 +453,7 @@ impl Store {
         #[cfg(feature = "cloudfront")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS cloudfront_distributions(partition TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,etag TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(partition,account,id),UNIQUE(partition,account,reference));
             CREATE TABLE IF NOT EXISTS cloudfront_policies(partition TEXT NOT NULL,account TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,etag TEXT NOT NULL,PRIMARY KEY(partition,account,kind,id),UNIQUE(partition,account,kind,name));
+            CREATE TABLE IF NOT EXISTS cloudfront_continuous_deployment_policies(partition TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,etag TEXT NOT NULL,PRIMARY KEY(partition,account,id));
             CREATE TABLE IF NOT EXISTS cloudfront_viewer(id INTEGER PRIMARY KEY CHECK(id=1),port INTEGER NOT NULL,material TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS cloudfront_invalidations(partition TEXT NOT NULL,account TEXT NOT NULL,distribution TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(partition,account,distribution,id));")?;
         #[cfg(feature = "cloudfront")]
@@ -465,6 +466,8 @@ impl Store {
         crate::cloudfront::realtime_logs::migrate(&connection)?;
         #[cfg(feature = "route53")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
+            CREATE TABLE IF NOT EXISTS route53_delegation_sets(account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,id),UNIQUE(account,reference));
+            CREATE INDEX IF NOT EXISTS route53_zone_delegation ON route53_zones(account,json_extract(internal,'$.DelegationSet.Id')) WHERE json_extract(internal,'$.DelegationSet.Id') IS NOT NULL;
             CREATE TABLE IF NOT EXISTS route53_health_checks(account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,id),UNIQUE(account,reference));
             CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,identifier TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,PRIMARY KEY(zone,name,kind,identifier));
             CREATE TABLE IF NOT EXISTS route53_traffic_policies(
@@ -1360,6 +1363,11 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS dynamodb_global_replicas (
+                table_id INTEGER PRIMARY KEY REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
+                account TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL DEFAULT '2019.11.21'
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_global_members ON dynamodb_global_replicas(account,name);
             CREATE TABLE IF NOT EXISTS dynamodb_contributor_insights (
                 table_id INTEGER NOT NULL REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
                 index_name TEXT NOT NULL DEFAULT '', document TEXT NOT NULL,
