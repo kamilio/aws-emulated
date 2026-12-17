@@ -25,6 +25,28 @@ def secondary(client, global_id='world', name='secondary', engine='aurora-postgr
     return client.create_db_cluster(DBClusterIdentifier=name,Engine=engine,GlobalClusterIdentifier=global_id,BackupRetentionPeriod=0)['DBCluster']
 
 
+def test_postgres_cross_region_replica_requires_global_database(emulator, postgres):
+    _, endpoint, state = emulator('--postgres-bin', str(postgres))
+    east, west = api(endpoint), api(endpoint, 'eu-west-1')
+    primary = create(east)
+    sql(postgres, primary, state, 'CREATE TABLE saved(value integer); INSERT INTO saved VALUES(17)')
+    error('NotImplemented', west.create_db_cluster, DBClusterIdentifier='secondary',
+          Engine='aurora-postgresql', ReplicationSourceIdentifier=primary['DBClusterArn'],
+          BackupRetentionPeriod=0)
+    assert west.describe_db_clusters()['DBClusters'] == []
+    assert east.describe_db_clusters()['DBClusters'] == [primary]
+
+    east.create_global_cluster(GlobalClusterIdentifier='world', SourceDBClusterIdentifier=primary['DBClusterArn'])
+    replica = secondary(west)
+    until(lambda: sql(postgres, replica, state, 'SELECT sum(value) FROM saved') == '17')
+    error('InvalidDBClusterStateFault', west.promote_read_replica_db_cluster, DBClusterIdentifier='secondary')
+    assert 'read-only' in sql(postgres, replica, state, 'INSERT INTO saved VALUES(100)', success=False)
+    west.remove_from_global_cluster(GlobalClusterIdentifier='world', DbClusterIdentifier=replica['DBClusterArn'])
+    sql(postgres, replica, state, 'INSERT INTO saved VALUES(5)')
+    assert sql(postgres, replica, state, 'SELECT sum(value) FROM saved') == '22'
+    assert sql(postgres, primary, state, 'SELECT sum(value) FROM saved') == '17'
+
+
 def test_global_catalog_arn_regions_rename_protection_and_errors(emulator,postgres):
     process,endpoint,_=emulator('--postgres-bin',str(postgres));east=api(endpoint);west=api(endpoint,'eu-west-1')
     global_doc=east.create_global_cluster(GlobalClusterIdentifier='World',Engine='aurora-postgresql',EngineVersion='16',DeletionProtection=True,Tags=[{'Key':'team','Value':'local'}])['GlobalCluster']

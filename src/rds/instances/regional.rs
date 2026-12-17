@@ -21,9 +21,11 @@ pub(super) fn prepare(
         ));
     }
     let source = load(db, &region, "cluster", &name)?;
+    // Aurora PostgreSQL supports cross-Region replicas through global databases,
+    // not the Aurora MySQL ReplicationSourceIdentifier workflow.
     if source["Engine"] != "aurora-mysql" || input["Engine"] != "aurora-mysql" {
         return Err(Error::unsupported(
-            "Regional cluster replicas require Aurora MySQL",
+            "Regional cluster replicas require Aurora MySQL; use Aurora Global Database for Aurora PostgreSQL",
         ));
     }
     if source["Status"] != "available" {
