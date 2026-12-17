@@ -1,4 +1,5 @@
 use super::*;
+mod tasks;
 
 const WINDOW_FIELDS: &[&str] = &[
     "Name",
@@ -18,7 +19,7 @@ const TARGET_FIELDS: &[&str] = &["Targets", "OwnerInformation", "Name", "Descrip
 fn missing() -> Error {
     Error::new(
         "DoesNotExistException",
-        "Maintenance window or target does not exist",
+        "Maintenance window, target or task does not exist",
     )
 }
 fn timestamp() -> f64 {
@@ -101,11 +102,13 @@ fn validate(action: &str, input: &Value) -> Result<(), Error> {
             return Err(invalid("Invalid WindowId"));
         }
     }
-    if let Some(v) = input.get("WindowTargetId") {
-        if v.as_str()
-            .is_none_or(|s| s.len() != 36 || uuid::Uuid::parse_str(s).is_err())
-        {
-            return Err(invalid("Invalid WindowTargetId"));
+    for key in ["WindowTargetId", "WindowTaskId"] {
+        if let Some(v) = input.get(key) {
+            if v.as_str()
+                .is_none_or(|s| s.len() != 36 || uuid::Uuid::parse_str(s).is_err())
+            {
+                return Err(invalid(format!("Invalid {key}")));
+            }
         }
     }
     if matches!(
@@ -249,7 +252,9 @@ pub(super) fn handle(
     validate(action, input)?;
     let token = if matches!(
         action,
-        "CreateMaintenanceWindow" | "RegisterTargetWithMaintenanceWindow"
+        "CreateMaintenanceWindow"
+            | "RegisterTargetWithMaintenanceWindow"
+            | "RegisterTaskWithMaintenanceWindow"
     ) {
         input.get("ClientToken").and_then(Value::as_str)
     } else {
@@ -351,6 +356,7 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
             } else {
                 for key in [
                     "_Targets",
+                    "_Tasks",
                     "Tags",
                     "CreatedDate",
                     "ModifiedDate",
@@ -379,9 +385,13 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
         return Ok(json!({"WindowId":id}));
     }
     let mut doc = load(db, ctx, id)?;
+    if tasks::is_action(action) {
+        return tasks::handle(db, ctx, action, input, &mut doc);
+    }
     match action {
         "GetMaintenanceWindow" => {
             doc.as_object_mut().expect("document").remove("_Targets");
+            doc.as_object_mut().expect("document").remove("_Tasks");
             doc.as_object_mut().expect("document").remove("Tags");
             Ok(doc)
         }
@@ -434,6 +444,15 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
         }
         "DeregisterTargetFromMaintenanceWindow" | "UpdateMaintenanceWindowTarget" => {
             let target_id = required(input, "WindowTargetId")?;
+            if action == "DeregisterTargetFromMaintenanceWindow"
+                && input["Safe"] == true
+                && tasks::references(&doc, target_id)
+            {
+                return Err(Error::new(
+                    "TargetInUseException",
+                    "Target is referenced by a maintenance window task",
+                ));
+            }
             let targets = doc["_Targets"].as_array_mut().expect("targets");
             let index = targets
                 .iter()
