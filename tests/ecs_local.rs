@@ -1198,7 +1198,6 @@ async fn local_volume_path_arguments_workdir_and_unsupported_semantics() {
     for (volume,mounts,args) in [
         (json!({"name":"configuration","host":{"sourcePath":"/var/data"}}),mounts.clone(),json!(["true"])),
         (json!({"name":"configuration","dockerVolumeConfiguration":{"scope":"task"}}),mounts.clone(),json!(["true"])),
-        (json!({"name":"configuration"}),json!([{"sourceVolume":"configuration","containerPath":"/run/config","readOnly":true}]),json!(["true"])),
         (json!({"name":"configuration"}),json!([{"sourceVolume":"configuration","containerPath":"/run/config"},{"sourceVolume":"configuration","containerPath":"/run/config/nested"}]),json!(["true"])),
         (json!({"name":"configuration"}),mounts.clone(),json!(["cat /run/config/file"])),
         (json!({"name":"configuration"}),mounts.clone(),json!(["true","/run/config/../elsewhere"]))
@@ -1396,4 +1395,44 @@ sys.exit(75 if attempt == 1 else 0)
     assert_eq!(effects,vec![1,2,3,4,5]);
     assert_eq!(db.query_row("SELECT count(*) FROM batches",[],|r|r.get::<_,i64>(0)).unwrap(),4);
     assert_eq!(std::fs::read_dir(fixture.root.join("state.sqlite.ecs-local")).unwrap().count(),0);
+}
+
+#[tokio::test]
+async fn local_readonly_and_numeric_user_are_host_metadata() {
+    let fixture=Fixture::new();
+    let definition=ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&json!({
+        "family":"fixture","networkMode":"host","volumes":[{"name":"configuration"}],
+        "containerDefinitions":[{"name":"main","image":"test:local","user":"1000:1000","readonlyRootFilesystem":true,
+            "mountPoints":[{"sourceVolume":"configuration","containerPath":"/run/config","readOnly":true}],
+            "environment":[{"name":"CONFIG","value":"/run/config/file"}],
+            "command":["-ec","id -u > actual-uid; printf best-effort > \"$CONFIG\"; cat \"$CONFIG\""],"stopTimeout":1}]
+    })).unwrap()["taskDefinition"]["taskDefinitionArn"].clone();
+    let task=fixture.run(definition,json!({}));
+    assert_eq!(fixture.stopped(&task).await["containers"][0]["exitCode"],0);
+    assert_eq!(fixture.events(&task)[0]["message"],"best-effort");
+    assert_eq!(std::fs::read(fixture.root.join("actual-uid")).unwrap(),std::process::Command::new("id").arg("-u").output().unwrap().stdout);
+    let unsupported=ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&json!({"family":"named-user","networkMode":"host","containerDefinitions":[{"name":"main","image":"test:local","user":"app","command":["true"]}]})).unwrap()["taskDefinition"]["taskDefinitionArn"].clone();
+    assert!(fixture.tasks.handle(&fixture.ctx,"RunTask",&json!({"cluster":"local","taskDefinition":unsupported})).unwrap_err().message.contains("numeric UID"));
+}
+
+#[cfg(feature="ssm")]
+#[tokio::test]
+async fn local_missing_secret_module_does_not_block_other_tasks() {
+    let fixture=Fixture::new();
+    let blocked=ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&json!({
+        "family":"waiting-secret","networkMode":"host","containerDefinitions":[{"name":"main","image":"test:local",
+            "secrets":[{"name":"DUMMY","valueFrom":"/local/unavailable"}],"command":["-ec","touch must-not-start"]}]
+    })).unwrap()["taskDefinition"]["taskDefinitionArn"].clone();
+    let waiting=fixture.run(blocked.clone(),json!({}));
+    // The module becomes unavailable after admission; no external endpoint exists.
+    fixture.store.lock().unwrap().execute("UPDATE ecs_task_definitions SET secret_sources=?1 WHERE arn=?2",
+        rusqlite::params!["{\"ssm\":true}",blocked.as_str().unwrap()]).unwrap();
+    let runnable=fixture.run(fixture.definition("test:local","echo unrelated-completed"),json!({}));
+    let result=fixture.stopped(&runnable).await;
+    assert_eq!(result["containers"][0]["exitCode"],0);
+    assert_eq!(fixture.events(&runnable)[0]["message"],"unrelated-completed");
+    assert_ne!(fixture.read(&waiting)["lastStatus"],"STOPPED");
+    assert!(!fixture.root.join("must-not-start").exists());
+    fixture.tasks.handle(&fixture.ctx,"StopTask",&json!({"cluster":"local","task":waiting["taskArn"]})).unwrap();
+    assert_eq!(fixture.stopped(&waiting).await["lastStatus"],"STOPPED");
 }

@@ -1,5 +1,7 @@
 //! Trusted local development: image names select installed programs, not containers.
 //! No filesystem, network or resource isolation is claimed by this runtime.
+//! Numeric user, readonlyRootFilesystem and readOnly mounts are best-effort
+//! metadata only. Processes retain the emulator host UID/GID and permissions.
 use super::*;
 mod mounts;
 mod checks;
@@ -271,9 +273,7 @@ impl Local {
                 }
             }
             for key in [
-                "user",
                 "restartPolicy",
-                "secrets",
                 "environmentFiles",
                 "volumesFrom",
             ] {
@@ -285,10 +285,12 @@ impl Local {
                     )));
                 }
             }
-            if c["readonlyRootFilesystem"] == true {
-                return Err(Error::unsupported(
-                    "Local ECS filesystem isolation; use shared host paths",
-                ));
+            if let Some(user)=c.get("user").filter(|v|!v.is_null()) {
+                let user=user.as_str().ok_or_else(||invalid("Local ECS user must be numeric UID or UID:GID"))?;
+                let parts=user.split(':').collect::<Vec<_>>();
+                if !(1..=2).contains(&parts.len()) || parts.iter().any(|v|v.is_empty() || !v.bytes().all(|b|b.is_ascii_digit()) || v.parse::<u32>().is_err()) {
+                    return Err(Error::unsupported("Local ECS user supports numeric UID or UID:GID metadata only"));
+                }
             }
         }
         Ok(())
@@ -346,31 +348,42 @@ impl Local {
                     }
                     failed = Some("Local ECS runtime restarted; task was interrupted".to_owned());
                 } else if task["desiredStatus"] != "STOPPED" {
-                    internal["localStarted"] = json!(true);
-                    internal["localTaskStarted"] = json!(true);
-                    known.insert(arn.clone());
-                    tasks.store.lock()?.execute(
-                        "UPDATE ecs_tasks SET internal=json_set(internal,'$.localStarted',json('true'),'$.localTaskStarted',json('true')) WHERE arn=?1",
-                        params![arn],
-                    )?;
-                    match self.spawn(tasks, &task, &internal, &container, &process_directory) {
-                        Ok(process) => {
-                            internal["localPid"] = json!(process.pid);
-                            internal["localStartTime"] = json!(start_time(process.pid));
-                            tasks.store.lock()?.execute(
-                                "UPDATE ecs_tasks SET internal=json_set(internal,'$.localPid',?1,'$.localStartTime',?2) WHERE arn=?3",
-                                params![process.pid, internal["localStartTime"].as_str(), arn],
-                            )?;
-                            if !init {
-                                task["lastStatus"] = json!("RUNNING");
-                                task["startedAt"] = json!(now());
-                            }
-                            task["containers"][index]["lastStatus"] = json!("RUNNING");
-                            task["containers"][index]["networkBindings"] = json!(container["portMappings"].as_array().into_iter().flatten()
-                                .map(|port| json!({"bindIP":"127.0.0.1","hostPort":port["hostPort"],"containerPort":port["containerPort"],"protocol":"tcp"})).collect::<Vec<_>>());
-                            running.insert(arn.clone(), process);
+                    let values=match secrets::resolve(tasks,&task,&container,&mut BTreeMap::new()).await {
+                        Ok(values)=>Some(values),
+                        Err(error) if error.code=="TaskSecretModuleUnavailable"=>{
+                            tracing::warn!(task=%arn,%error,"Local ECS task is waiting for its secret module");
+                            continue;
                         }
-                        Err(error) => failed = Some(error.message),
+                        Err(error) if error.code=="InternalError"=>return Err(error),
+                        Err(error)=>{failed=Some(error.message);None},
+                    };
+                    if let Some(values)=values {
+                        internal["localStarted"] = json!(true);
+                        internal["localTaskStarted"] = json!(true);
+                        known.insert(arn.clone());
+                        tasks.store.lock()?.execute(
+                            "UPDATE ecs_tasks SET internal=json_set(internal,'$.localStarted',json('true'),'$.localTaskStarted',json('true')) WHERE arn=?1",
+                            params![arn],
+                        )?;
+                        match self.spawn(tasks, &task, &internal, &container, &process_directory, &values) {
+                            Ok(process) => {
+                                internal["localPid"] = json!(process.pid);
+                                internal["localStartTime"] = json!(start_time(process.pid));
+                                tasks.store.lock()?.execute(
+                                    "UPDATE ecs_tasks SET internal=json_set(internal,'$.localPid',?1,'$.localStartTime',?2) WHERE arn=?3",
+                                    params![process.pid, internal["localStartTime"].as_str(), arn],
+                                )?;
+                                if !init {
+                                    task["lastStatus"] = json!("RUNNING");
+                                    task["startedAt"] = json!(now());
+                                }
+                                task["containers"][index]["lastStatus"] = json!("RUNNING");
+                                task["containers"][index]["networkBindings"] = json!(container["portMappings"].as_array().into_iter().flatten()
+                                    .map(|port| json!({"bindIP":"127.0.0.1","hostPort":port["hostPort"],"containerPort":port["containerPort"],"protocol":"tcp"})).collect::<Vec<_>>());
+                                running.insert(arn.clone(), process);
+                            }
+                            Err(error) => failed = Some(error.message),
+                        }
                     }
                 }
             }
@@ -528,7 +541,7 @@ impl Local {
         }
         Ok(())
     }
-    fn spawn(&self, tasks: &runtime::Tasks, task: &Value, internal: &Value, container: &Value, directory: &Path) -> Result<Process, Error> {
+    fn spawn(&self, tasks: &runtime::Tasks, task: &Value, internal: &Value, container: &Value, directory: &Path, secret_values: &[(String,String)]) -> Result<Process, Error> {
         let image = self.images.get(required(container, "image")?).ok_or_else(|| {
             invalid("ECS image is not registered in the local runtime manifest")
         })?;
@@ -611,6 +624,10 @@ impl Local {
                         .ok_or_else(|| invalid("Invalid environment value"))?, &task_directory)?,
                 );
             }
+        }
+        for (name,value) in secret_values {command.env(name,value);}
+        if container.get("user").is_some() || container["readonlyRootFilesystem"]==true || container["mountPoints"].as_array().into_iter().flatten().any(|m|m["readOnly"]==true) {
+            tracing::info!(container=%required(container,"name")?, "Local ECS uses host UID/GID and permissions; user and read-only settings are best-effort metadata, without isolation");
         }
         let arn = required(task, "taskArn")?;
         let region = arn.split(':').nth(3).expect("region");

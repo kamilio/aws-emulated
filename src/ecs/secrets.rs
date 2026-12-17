@@ -124,6 +124,7 @@ pub(super) async fn resolve(
     container: &Value,
     cache: &mut std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<(String, String)>, Error> {
+    if container["secrets"].as_array().is_none_or(Vec::is_empty) { return Ok(Vec::new()); }
     let arn = required(task, "taskArn")?;
     let owners = owners(&*tasks.store.lock()?, required(task, "taskDefinitionArn")?)?;
     let mut values = Vec::new();

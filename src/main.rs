@@ -149,6 +149,7 @@ struct Args {
     #[arg(long, env = "AWS_MOCK_ECS_NATIVE")]
     ecs_native: bool,
     /// JSON mapping of ECS image names to installed local entryPoint/workingDirectory.
+    /// Runs as the host user. Task user and read-only flags are metadata only.
     #[cfg(feature = "ecs")]
     #[arg(long, env = "AWS_MOCK_ECS_LOCAL", conflicts_with = "ecs_native")]
     ecs_local: Option<PathBuf>,

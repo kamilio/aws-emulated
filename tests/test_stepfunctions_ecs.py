@@ -8,7 +8,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from test_ecs import definition
-from test_scheduler import config, execute, records, wait
+from test_scheduler import config, execute, execution_role, records, wait
 from test_sns import client as service, queue, messages
 from test_stepfunctions import client, machine, start, finished, history, wait_for_history
 
@@ -143,19 +143,26 @@ def test_checkpoint_failure_does_not_launch_uncommitted_work(stack):
 
 def test_map_bounds_concurrency_and_catches_failed_cleanup(stack):
     _, _, database, api, _ = stack
-    state = task(Catch=[{'ErrorEquals':['States.TaskFailed'],'ResultPath':'$.failure','Next':'Caught'}])
+    state = task(ResultPath='$.task',Catch=[{'ErrorEquals':['States.TaskFailed'],'ResultPath':'$.failure','Next':'Caught'}])
+    state['Parameters']['StartedBy.$']='$.item'
     state.pop('End'); state['Next']='Caught'
     arn = machine(api, {'Batch':{'Type':'Map','MaxConcurrency':2,'Iterator':{'StartAt':'Cleanup','States':{'Cleanup':state,'Caught':{'Type':'Pass','End':True}}},'End':True}})['stateMachineArn']
-    execution = start(api,arn,[{}, {}, {}])
+    execution = start(api,arn,[{'item':name} for name in ['first','second','third']])
     wait(lambda:len(admitted(database))==2)
     time.sleep(.3)
     assert len(admitted(database))==2
-    observe_stop(database,admitted(database)[0]['taskArn'],exit_code=1)
+    initial={value['startedBy']:value for value in admitted(database)}
+    assert set(initial)=={'first','second'}
+    observe_stop(database,initial['first']['taskArn'],exit_code=1)
     wait(lambda:len(admitted(database))==3)
-    for value in admitted(database)[1:]: observe_stop(database,value['taskArn'])
+    assert {value['startedBy'] for value in admitted(database)}=={'first','second','third'}
+    for value in admitted(database):
+        if value['startedBy']!='first':observe_stop(database,value['taskArn'])
     output=json.loads(finished(api,execution)['output'])
+    assert [value['item'] for value in output]==['first','second','third']
     assert output[0]['failure']['Error']=='States.TaskFailed'
-    assert all(v['LastStatus']=='STOPPED' for v in output[1:])
+    assert json.loads(output[0]['failure']['Cause'])['TaskArn']==initial['first']['taskArn']
+    assert all(value['task']['LastStatus']=='STOPPED' and value['task']['StartedBy']==value['item'] for value in output[1:])
 
 
 def statistics(cw, namespace, name, dimensions):
@@ -168,6 +175,7 @@ def statistics(cw, namespace, name, dimensions):
 def test_scheduled_execution_metrics_failure_deadline_and_missing_completion_alarms(stack):
     _, endpoint, database, api, _ = stack
     scheduler,cw,sns,sqs=[service(endpoint,s) for s in ['scheduler','cloudwatch','sns','sqs']]
+    execution_role(endpoint)
     arn=machine(api,{'Cleanup':task(TimeoutSeconds=1)})['stateMachineArn']
     request=config('cleanup',target=arn)
     scheduler.create_schedule(**request)

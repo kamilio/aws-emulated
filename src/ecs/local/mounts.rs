@@ -1,4 +1,5 @@
 //! Anonymous task volumes exposed through explicit path-valued process inputs.
+//! readOnly is retained as metadata: host execution does not alter permissions.
 use super::*;
 
 pub(super) fn validate(definition: &Value) -> Result<(), Error> {
@@ -20,9 +21,6 @@ pub(super) fn validate(definition: &Value) -> Result<(), Error> {
         let mounts = container["mountPoints"].as_array().expect("validated mount points");
         for (index, mount) in mounts.iter().enumerate() {
             let destination = required(mount, "containerPath")?;
-            if mount["readOnly"] == true {
-                return Err(Error::unsupported("Local ECS readOnly mounts cannot be enforced for installed programs"));
-            }
             if !clean(destination) || mounts[..index].iter().any(|other| {
                 let other = other["containerPath"].as_str().unwrap();
                 Path::new(destination).starts_with(other) || Path::new(other).starts_with(destination)

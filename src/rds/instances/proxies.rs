@@ -592,6 +592,13 @@ pub(super) async fn dispatch(
                 if mysql::engine(&selected) != (doc["EngineFamily"] == "MYSQL") {
                     return Err(invalid("Proxy engine family must match the database engine"));
                 }
+                // AWS supports provisioned Aurora and Serverless v2, but not v1.
+                if kind == "cluster" && selected["EngineMode"] == "serverless" {
+                    return Err(Error::new("InvalidDBClusterStateFault", "RDS Proxy does not support Aurora Serverless v1 targets"));
+                }
+                if kind == "db" && read_replicas::is_replica(&selected) {
+                    return Err(Error::new("InvalidDBInstanceState", "RDS Proxy requires a writer DB instance, not a read replica"));
+                }
                 if selected.get("DBClusterIdentifier").is_some() && kind == "db" {
                     return Err(invalid("Register Aurora using DBClusterIdentifiers"));
                 }
