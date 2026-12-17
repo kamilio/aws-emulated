@@ -51,7 +51,7 @@ def test_document_lists_pages_filters_and_scope(emulator):
     assert versions['DocumentVersions'][0]['IsDefaultVersion'] is True
     assert api.list_document_versions(Name='alpha-fixture', NextToken=versions['NextToken'])['DocumentVersions'][0]['DocumentVersion'] == '2'
     assert len(api.list_documents(Filters=[{'Key': 'Name', 'Values': ['alpha']}])['DocumentIdentifiers']) == 1
-    assert len(api.list_documents(DocumentFilterList=[{'Key': 'Owner', 'Value': 'Self'}])['DocumentIdentifiers']) == 2
+    assert len(api.list_documents(DocumentFilterList=[{'key': 'Owner', 'value': 'Self'}])['DocumentIdentifiers']) == 2
     error('InvalidFilterKey', api.list_documents, Filters=[{'Key': 'Unknown', 'Values': ['x']}])
     for other in [client(endpoint, region='us-west-2'), client(endpoint, account='111111111111')]:
         assert other.list_documents()['DocumentIdentifiers'] == []

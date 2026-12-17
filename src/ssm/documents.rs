@@ -71,33 +71,32 @@ pub(super) fn handle(
         return Err(Error::unsupported("Document attachments and dependencies"));
     }
     if action == "ListDocuments" {
-        let filters = input
-            .get("Filters")
-            .or_else(|| input.get("DocumentFilterList"))
-            .map(|v| {
-                v.as_array()
-                    .ok_or_else(|| invalid("Invalid document filters"))
-            })
-            .transpose()?;
-        for f in filters.into_iter().flatten() {
-            if !matches!(
-                required(f, "Key")?,
-                "Name" | "Owner" | "DocumentType" | "PlatformTypes"
-            ) {
-                return Err(Error::new(
-                    "InvalidFilterKey",
-                    "Unsupported document filter",
-                ));
-            }
-            if f.get("Values").is_some()
-                && !f["Values"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
+        let mut filters = Vec::new();
+        for field in ["Filters", "DocumentFilterList"] {
+            let Some(rows) = input.get(field) else {
+                continue;
+            };
+            for row in rows
+                .as_array()
+                .ok_or_else(|| invalid("Invalid document filters"))?
             {
-                return Err(invalid("Invalid filter values"));
-            }
-            if f.get("Values").is_none() {
-                required(f, "Value")?;
+                let (key, values) = if field == "DocumentFilterList" {
+                    required(row, "value")?;
+                    (required(row, "key")?, std::slice::from_ref(&row["value"]))
+                } else {
+                    let values = row["Values"]
+                        .as_array()
+                        .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
+                        .ok_or_else(|| invalid("Invalid filter values"))?;
+                    (required(row, "Key")?, values.as_slice())
+                };
+                if !matches!(key, "Name" | "Owner" | "DocumentType" | "PlatformTypes") {
+                    return Err(Error::new(
+                        "InvalidFilterKey",
+                        "Unsupported document filter",
+                    ));
+                }
+                filters.push((key, values));
             }
         }
         let mut statement = db.prepare(
@@ -110,12 +109,7 @@ pub(super) fn handle(
         for row in rows {
             let doc: Value = serde_json::from_str(&row)?;
             let version = select(&doc, &json!({}))?;
-            if !filters.into_iter().flatten().all(|f| {
-                let key = f["Key"].as_str().expect("key");
-                let expected = f["Values"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_else(|| vec![f["Value"].clone()]);
+            if !filters.iter().all(|&(key, expected)| {
                 expected.iter().any(|v| match key {
                     "Name" => version["Name"]
                         .as_str()
@@ -198,7 +192,11 @@ pub(super) fn handle(
             };
             let versions = doc["Versions"].as_array().expect("versions");
             if action == "UpdateDocument" {
-                if select(&doc, input)?["DocumentVersion"] != doc["LatestVersion"] {
+                // VersionName labels the new version, not the update source.
+                if let Some(base) = input.get("DocumentVersion")
+                    && base != "$LATEST"
+                    && base != &doc["LatestVersion"]
+                {
                     return Err(Error::new(
                         "InvalidDocumentVersion",
                         "Updates require the latest version",
