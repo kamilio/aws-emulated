@@ -67,7 +67,9 @@ def test_copy_validation_is_atomic_and_scoped(emulator, postgres):
         error('NotImplemented', api.copy_db_snapshot, **base, **{key:value})
     for name in ['bad_name','a--b','a-','0first','x'*256]:
         error('InvalidParameterValue', api.copy_db_snapshot, **dict(base,TargetDBSnapshotIdentifier=name))
-    for arn in [original['DBSnapshotArn'].replace('000000000000','111111111111'), original['DBSnapshotArn'].replace('arn:aws:','arn:aws-cn:'),original['DBSnapshotArn'].replace(':snapshot:',':db:')]:
+    foreign = original['DBSnapshotArn'].replace('000000000000','111111111111')
+    error('DBSnapshotNotFound', api.copy_db_snapshot, **dict(base,SourceDBSnapshotIdentifier=foreign))
+    for arn in [original['DBSnapshotArn'].replace('arn:aws:','arn:aws-cn:'),original['DBSnapshotArn'].replace(':snapshot:',':db:')]:
         error('InvalidParameterValue', api.copy_db_snapshot, **dict(base,SourceDBSnapshotIdentifier=arn))
     for isolated in [client(endpoint, region='eu-west-1'),client(endpoint, account='111111111111')]:
         error('DBSnapshotNotFound', isolated.copy_db_snapshot, **base)

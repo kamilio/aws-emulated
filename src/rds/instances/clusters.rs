@@ -752,8 +752,8 @@ pub(super) async fn dispatch(
             let input = point_restore.as_ref().map(|(_,fields)|fields).unwrap_or(input);
             let snapshot = if action == "RestoreDBClusterFromSnapshot" {
                 let db = store.lock()?;
-                let name = crate::rds::snapshots::identifier(ctx, required(input, "SnapshotIdentifier")?, "cluster-snapshot")?;
-                let snapshot = load(&db, ctx, "cluster-snapshot", &name)?;
+                let (owner,snapshot) = crate::rds::snapshots::readable(&db,ctx,required(input,"SnapshotIdentifier")?,"cluster-snapshot")?;
+                snapshots::reject_encrypted_shared(ctx,&owner,&snapshot)?;
                 if snapshot["Status"] != "available" {
                     return Err(Error::new("InvalidDBClusterSnapshotStateFault", "Snapshot must be available"));
                 }
@@ -815,7 +815,7 @@ pub(super) async fn dispatch(
                     if action == "RestoreDBClusterToPointInTime" {
                         backups::recheck(&tx,ctx,previous)?;
                     } else {
-                        let current = load(&tx,ctx,"cluster-snapshot",required(previous,"DBClusterSnapshotIdentifier")?)?;
+                        let (_,current) = crate::rds::snapshots::readable(&tx,ctx,required(previous,"DBClusterSnapshotArn")?,"cluster-snapshot")?;
                         if current["Status"] != "available" || current["Local"]["Id"] != previous["Local"]["Id"] {
                             return Err(Error::new("InvalidDBClusterSnapshotStateFault", "Original restore snapshot is no longer available"));
                         }

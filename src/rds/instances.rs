@@ -985,7 +985,7 @@ pub async fn dispatch_discovered(
     }
     if matches!(
         action,
-        "DescribeEvents" | "DescribeEventCategories" | "DescribeDBClusterEndpoints" | "DescribeDBClusterAutomatedBackups" | "DescribeDBInstanceAutomatedBackups" | "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
+        "ModifyDBSnapshotAttribute" | "ModifyDBClusterSnapshotAttribute" | "DescribeEvents" | "DescribeEventCategories" | "DescribeDBClusterEndpoints" | "DescribeDBClusterAutomatedBackups" | "DescribeDBInstanceAutomatedBackups" | "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
     ) {
         return handle(store, ctx, action, input);
     }
@@ -1016,6 +1016,7 @@ pub async fn dispatch_discovered(
             Ok(json!({"DBInstance":public(document)}))
         }
         "DeleteDBClusterAutomatedBackup" | "DeleteDBInstanceAutomatedBackup" => backups::delete(store, databases, ctx, input, action == "DeleteDBClusterAutomatedBackup"),
+        "ModifyDBSnapshot" => snapshots::modify(store, databases, ctx, input).await,
         "CreateDBSnapshot" | "DeleteDBSnapshot" | "CopyDBSnapshot" | "CreateDBClusterSnapshot" | "DeleteDBClusterSnapshot" | "CopyDBClusterSnapshot" => {
             snapshots::dispatch(store, databases, ctx, action, input).await
         }

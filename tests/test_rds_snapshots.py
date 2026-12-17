@@ -111,7 +111,10 @@ def test_snapshot_validation_tags_filters_pagination_and_scope(emulator, postgre
     api.remove_tags_from_resource(ResourceName=doc['DBSnapshotArn'], TagKeys=['snapshot'])
     assert api.list_tags_for_resource(ResourceName=doc['DBSnapshotArn'])['TagList'] == [{'Key':'owner','Value':'snapshot'}]
     assert api.describe_db_snapshot_attributes(DBSnapshotIdentifier='backup-00')['DBSnapshotAttributesResult']['DBSnapshotAttributes'] == [{'AttributeName':'restore','AttributeValues':[]}]
-    error('NotImplemented', api.modify_db_snapshot_attribute, DBSnapshotIdentifier='backup-00', AttributeName='restore', ValuesToAdd=['all'])
+    shared = api.modify_db_snapshot_attribute(DBSnapshotIdentifier='backup-00', AttributeName='restore', ValuesToAdd=['all'])
+    assert shared['DBSnapshotAttributesResult']['DBSnapshotAttributes'] == [{'AttributeName':'restore','AttributeValues':['all']}]
+    private = api.modify_db_snapshot_attribute(DBSnapshotIdentifier='backup-00', AttributeName='restore', ValuesToRemove=['all'])
+    assert private['DBSnapshotAttributesResult']['DBSnapshotAttributes'] == [{'AttributeName':'restore','AttributeValues':[]}]
     error('DBSnapshotAlreadyExists', api.create_db_snapshot, DBSnapshotIdentifier='BACKUP-00', DBInstanceIdentifier='application')
     error('DBSnapshotNotFound', api.describe_db_snapshots, DBSnapshotIdentifier='missing')
     error('DBSnapshotNotFound', api.delete_db_snapshot, DBSnapshotIdentifier='missing')

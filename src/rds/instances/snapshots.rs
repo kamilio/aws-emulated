@@ -60,12 +60,7 @@ pub(super) async fn dispatch(
         ) {
             return Err(Error::new(state_error, "Snapshot is still being created"));
         }
-        if list(&*store.lock()?, ctx, if cluster { "cluster" } else { "db" })?
-            .iter()
-            .any(|db| {
-                db["Local"]["RestoreSnapshotId"] == doc["Local"]["Id"]
-                    || db["Local"]["FinalSnapshot"]["Id"] == doc["Local"]["Id"]
-            })
+        if store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM rds_resources WHERE kind IN ('db','cluster') AND (json_extract(document,'$.Local.RestoreSnapshotId')=?1 OR json_extract(document,'$.Local.FinalSnapshot.Id')=?1))", [required(&doc["Local"], "Id")?], |row|row.get::<_,bool>(0))?
         {
             return Err(Error::new(
                 state_error,
@@ -77,8 +72,8 @@ pub(super) async fn dispatch(
             let mut db = store.lock()?;
             let tx = db.transaction()?;
             tx.execute(
-                "UPDATE rds_resources SET document=json_set(document,'$.Status','failed') WHERE account=?1 AND kind=?2 AND json_extract(document,'$.Status')='copying' AND json_extract(document,'$.Local.CopySnapshotId')=?3",
-                params![ctx.account, kind, required(&doc["Local"], "Id")?],
+                "UPDATE rds_resources SET document=json_set(document,'$.Status','failed') WHERE kind=?1 AND json_extract(document,'$.Status')='copying' AND json_extract(document,'$.Local.CopySnapshotId')=?2",
+                params![kind, required(&doc["Local"], "Id")?],
             )?;
             save(&tx, ctx, kind, &name, &doc)?;
             tx.commit()?;
@@ -382,11 +377,10 @@ fn copy(store: &Store, ctx: &Context, input: &Value, cluster: bool) -> Result<Va
             || parts[1] != ctx.partition()
             || parts[2] != "rds"
             || parts[3].is_empty()
-            || parts[4] != ctx.account
             || parts[5] != kind
         {
             return Err(invalid(
-                "Source snapshot ARN must belong to this account and partition",
+                "Source snapshot ARN must belong to this partition",
             ));
         }
         source_ctx.region = parts[3].into();
@@ -403,7 +397,6 @@ fn copy(store: &Store, ctx: &Context, input: &Value, cluster: bool) -> Result<Va
     if input.get("PreSignedUrl").is_some() && ctx.partition() == "aws-us-gov" {
         return Err(Error::unsupported("GovCloud presigned snapshot copies"));
     }
-    let source_name = snapshot_identifier(&source_ctx, requested, kind)?;
     let inherit = match text(input, "CopyTags") {
         None | Some("false") => false,
         Some("true") => true,
@@ -413,7 +406,9 @@ fn copy(store: &Store, ctx: &Context, input: &Value, cluster: bool) -> Result<Va
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     absent(&tx, ctx, kind, &name)?;
-    let mut doc = load(&tx, &source_ctx, kind, &source_name)?;
+    let (source_ctx,mut doc) = crate::rds::snapshots::readable(&tx,&source_ctx,requested,kind)?;
+    reject_encrypted_shared(ctx,&source_ctx,&doc)?;
+    let source_name = required(&doc,id_key)?.to_owned();
     if doc["Status"] != "available" {
         return Err(Error::new(
             if cluster {
@@ -433,6 +428,8 @@ fn copy(store: &Store, ctx: &Context, input: &Value, cluster: bool) -> Result<Va
     if tags.len() > 50 {
         return Err(invalid("A resource can have at most 50 tags"));
     }
+    doc["Local"].as_object_mut().unwrap().remove("RestoreAttributes");
+    doc["Local"]["CopySourceAccount"] = json!(source_ctx.account);
     doc["Local"]["CopySnapshotId"] = doc["Local"]["Id"].clone();
     doc["Local"]["CopySourceName"] = json!(source_name);
     doc["Local"]["Id"] = json!(uuid::Uuid::new_v4().to_string());
@@ -471,7 +468,7 @@ fn copy(store: &Store, ctx: &Context, input: &Value, cluster: bool) -> Result<Va
 pub(super) async fn copy_pending(store: &Store, runtime: &Databases) -> Result<(), Error> {
     let rows = {
         let db = store.lock()?;
-        let mut statement = db.prepare("SELECT account,region,name,kind FROM rds_resources WHERE kind IN ('snapshot','cluster-snapshot') AND (json_extract(document,'$.Status')='copying' OR (kind='cluster-snapshot' AND json_extract(document,'$.Status')='creating'))")?;
+        let mut statement = db.prepare("SELECT account,region,name,kind FROM rds_resources WHERE kind IN ('snapshot','cluster-snapshot') AND (json_extract(document,'$.Status') IN ('copying','modifying') OR (kind='cluster-snapshot' AND json_extract(document,'$.Status')='creating'))")?;
         statement
             .query_map([], |r| {
                 Ok((
@@ -508,6 +505,12 @@ pub(super) async fn copy_pending(store: &Store, runtime: &Databases) -> Result<(
         {
             continue;
         }
+        if doc["Status"]=="modifying" {
+            if let Err(error)=finish_modification(store,runtime,&ctx,&mut doc).await {
+                tracing::warn!(%error,"Snapshot version modification failed");
+            }
+            continue;
+        }
         if matches!(text(&doc, "Status"), Some("copying" | "creating"))
             && let Err(error) = finish(store, runtime, &ctx, &mut doc).await
         {
@@ -540,6 +543,7 @@ async fn capture_copy(
         },
     )?
     .into();
+    if let Some(account)=text(&doc["Local"],"CopySourceAccount") {source_ctx.account=account.to_owned();}
     let source = load(
         &*store.lock()?,
         &source_ctx,
@@ -852,12 +856,8 @@ pub(super) fn restore_source(
                 "DBSnapshotIdentifier is required",
             )
         })?;
-    let snapshot = load(
-        db,
-        ctx,
-        "snapshot",
-        &snapshot_identifier(ctx, name, "snapshot")?,
-    )?;
+    let (owner,snapshot) = crate::rds::snapshots::readable(db,ctx,name,"snapshot")?;
+    reject_encrypted_shared(ctx,&owner,&snapshot)?;
     if snapshot["Status"] != "available" {
         return Err(Error::new(
             "InvalidDBSnapshotState",
@@ -954,4 +954,129 @@ pub(super) async fn verify(runtime: &Databases, archive: &Path) -> Result<(), Er
         tokio::task::spawn_blocking(move ||mysql::backups::verify(&archive)).await.map_err(runtime_error)?
     }
     else { output(runtime.command("pg_verifybackup").arg(archive)).await.map(|_| ()) }
+}
+
+/// Encrypted cross-account copies require KMS grants and re-encryption not provided by the native backup runtime.
+pub(super) fn reject_encrypted_shared(
+    ctx: &Context,
+    owner: &Context,
+    doc: &Value,
+) -> Result<(), Error> {
+    if ctx.account != owner.account && (doc["Encrypted"] == true || doc["StorageEncrypted"] == true)
+    {
+        return Err(Error::unsupported(
+            "Cross-account encrypted snapshot restore and copy",
+        ));
+    }
+    Ok(())
+}
+
+/// Physical backups are compatible across patch releases, but native major migrations require a real upgrader.
+pub(super) async fn modify(
+    store: &Store,
+    runtime: &Databases,
+    ctx: &Context,
+    input: &Value,
+) -> Result<Value, Error> {
+    for key in input
+        .as_object()
+        .ok_or_else(|| invalid("Expected Query fields"))?
+        .keys()
+    {
+        if !matches!(
+            key.as_str(),
+            "Action" | "Version" | "DBSnapshotIdentifier" | "EngineVersion"
+        ) {
+            return Err(Error::unsupported(&format!("ModifyDBSnapshot {key}")));
+        }
+    }
+    let name = snapshot_identifier(ctx, required(input, "DBSnapshotIdentifier")?, "snapshot")?;
+    let previous = load(&*store.lock()?, ctx, "snapshot", &name)?;
+    let engine = required(&previous, "Engine")?;
+    if !matches!(engine, "postgres" | "mysql") {
+        return Err(Error::unsupported("Snapshot engine modification"));
+    }
+    let installed = runtime.version_for(engine).await?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let mut doc = load(&tx, ctx, "snapshot", &name)?;
+    if doc["Local"]["Id"] != previous["Local"]["Id"] {
+        return Err(Error::new("InvalidDBSnapshotState", "Snapshot changed during version validation"));
+    }
+    if doc["Status"] != "available" || doc["SnapshotType"] != "manual" {
+        return Err(Error::new(
+            "InvalidDBSnapshotState",
+            "Only available manual snapshots can be modified",
+        ));
+    }
+    if doc["Local"]["RestoreAttributes"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err(Error::new(
+            "InvalidDBSnapshotState",
+            "Shared snapshots cannot be modified",
+        ));
+    }
+    let target = text(input, "EngineVersion").unwrap_or(&installed);
+    if target != installed {
+        return Err(Error::unsupported(
+            "Snapshot upgrades require the requested native engine version to be installed",
+        ));
+    }
+    let current = required(&doc, "EngineVersion")?;
+    let parse = |value: &str| {
+        value
+            .split('.')
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let old = parse(current).map_err(|_| invalid("Invalid snapshot engine version"))?;
+    let new = parse(target).map_err(|_| invalid("Invalid target engine version"))?;
+    let branch = if engine == "mysql" { 2 } else { 1 };
+    if old.len() < branch || new.len() < branch || old[..branch] != new[..branch] {
+        return Err(Error::unsupported(
+            "Native snapshot major or MySQL release-branch upgrades",
+        ));
+    }
+    if new < old {
+        return Err(invalid("Snapshot engine version cannot be downgraded"));
+    }
+    if current == target {
+        return Ok(json!({"DBSnapshot":public(doc)}));
+    }
+    doc["Status"] = json!("modifying");
+    doc["Local"]["TargetEngineVersion"] = json!(target);
+    save(&tx, ctx, "snapshot", &name, &doc)?;
+    tx.commit()?;
+    Ok(json!({"DBSnapshot":public(doc)}))
+}
+
+async fn finish_modification(
+    store: &Store,
+    runtime: &Databases,
+    ctx: &Context,
+    doc: &mut Value,
+) -> Result<(), Error> {
+    let result = async {
+        let target = required(&doc["Local"], "TargetEngineVersion")?;
+        if runtime.version_for(required(doc, "Engine")?).await? != target {
+            return Err(Error::unsupported(
+                "Snapshot upgrade runtime version changed",
+            ));
+        }
+        verify(runtime, &runtime.directory(doc)?.join("backup")).await
+    }
+    .await;
+    let db = store.lock()?;
+    let name = required(doc,"DBSnapshotIdentifier")?.to_owned();
+    let mut latest = load(&db,ctx,"snapshot",&name)?;
+    if result.is_ok() {
+        latest["EngineVersion"] = doc["Local"]["TargetEngineVersion"].clone();
+    }
+    latest["Status"] = json!(if result.is_ok() { "available" } else { "failed" });
+    latest["Local"].as_object_mut().unwrap().remove("TargetEngineVersion");
+    save(&db,ctx,"snapshot",&name,&latest)?;
+    *doc=latest;
+    result
 }

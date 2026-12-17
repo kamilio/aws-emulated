@@ -130,6 +130,7 @@ fn handle_checked(
         "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" => {
             snapshots::describe(&tx, ctx, action, input)?
         }
+        "ModifyDBSnapshotAttribute" | "ModifyDBClusterSnapshotAttribute" => snapshots::modify_attributes(&tx,ctx,action,input)?,
         "CreateOptionGroup" | "CopyOptionGroup" | "ModifyOptionGroup" | "DeleteOptionGroup" | "DescribeOptionGroups" | "DescribeOptionGroupOptions" => options::handle(&tx,ctx,action,input)?,
         "CreateDBSubnetGroup" | "ModifyDBSubnetGroup" => {
             let name = name(input, "DBSubnetGroupName")?;
@@ -613,6 +614,7 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         "SourceIds" => "SourceId",
         "Filters" => "Filter",
         "Values" => "Value",
+        "ValuesToAdd" | "ValuesToRemove" => "AttributeValue",
         "Parameters" => "Parameter",
         "OptionsToInclude" => "OptionConfiguration",
         "OptionSettings" => "OptionSetting",
