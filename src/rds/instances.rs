@@ -1429,6 +1429,7 @@ pub async fn dispatch_discovered(
             }
             snapshots::guard_source(&*store.lock()?, ctx, &document)?;
             if action == "DeleteDBInstance" {
+                guard_integration_source(&*store.lock()?, ctx, required(&document,"DBInstanceArn")?, "InvalidDBInstanceState")?;
                 if document["DeletionProtection"] == true {
                     return Err(invalid("Deletion protection is enabled"));
                 }
@@ -2349,6 +2350,19 @@ fn describe_instances(
         "DBInstances",
         documents.into_iter().map(public).collect(),
     )
+}
+
+fn guard_integration_source(db: &Connection, ctx: &Context, source: &str, code: &'static str) -> Result<(), Error> {
+    let attached: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rds_resources WHERE account=?1 AND region=?2
+         AND kind='integration' AND json_extract(document,'$.SourceArn')=?3)",
+        params![ctx.account, ctx.region, source],
+        |row| row.get(0),
+    )?;
+    if attached {
+        return Err(Error::new(code, "Delete the zero-ETL integration before deleting its source"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

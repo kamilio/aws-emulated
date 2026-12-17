@@ -3,12 +3,14 @@ use super::*;
 const KIND: &str = "integration";
 
 fn view(mut doc: Value) -> Value {
-    doc["Tags"] = json!(doc["Tags"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .map(|(key, value)| json!({"Key":key,"Value":value}))
-        .collect::<Vec<_>>());
+    doc["Tags"] = json!(
+        doc["Tags"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| json!({"Key":key,"Value":value}))
+            .collect::<Vec<_>>()
+    );
     doc
 }
 
@@ -37,9 +39,11 @@ fn identifier<'a>(ctx: &Context, value: &'a str) -> Result<&'a str, Error> {
         return Err(invalid("Invalid IntegrationIdentifier"));
     }
     if value.starts_with("arn:") {
-        value
-            .strip_prefix(&arn(ctx, KIND, ""))
-            .ok_or_else(|| Error::new("IntegrationNotFoundFault", "Integration not found"))
+        value.strip_prefix(&arn(ctx, KIND, "")).ok_or_else(|| {
+            let mut error = Error::new("IntegrationNotFoundFault", "Integration not found");
+            error.status = StatusCode::NOT_FOUND;
+            error
+        })
     } else {
         Ok(value)
     }
@@ -51,18 +55,12 @@ pub(super) fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    let mut docs = list(db, ctx, KIND)?;
     if action == "DescribeIntegrations" {
-        if let Some(value) = text(input, "IntegrationIdentifier") {
-            let id = identifier(ctx, value)?;
-            docs.retain(|d| d["IntegrationArn"] == arn(ctx, KIND, id));
-            if docs.is_empty() {
-                return Err(Error::new(
-                    "IntegrationNotFoundFault",
-                    "Integration not found",
-                ));
-            }
-        }
+        let mut docs = if let Some(value) = text(input, "IntegrationIdentifier") {
+            vec![load(db, ctx, KIND, identifier(ctx, value)?)?]
+        } else {
+            list(db, ctx, KIND)?
+        };
         // AWS exposes Filters without documenting names; these are local exact-match filters.
         for filter in members(input, "Filters")?.into_values() {
             let field = match required(&filter, "Name")? {
@@ -156,24 +154,7 @@ pub(super) fn handle(
             doc["KMSKeyId"] = json!(kms);
         }
         let mut context = BTreeMap::new();
-        let mut entries = BTreeMap::<usize, Value>::new();
-        for (key, value) in input.as_object().unwrap() {
-            if let Some(tail) = key.strip_prefix("AdditionalEncryptionContext.entry.") {
-                let (index, field) = tail
-                    .split_once('.')
-                    .ok_or_else(|| invalid("Invalid encryption context entry"))?;
-                let index = index
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|i| *i > 0)
-                    .ok_or_else(|| invalid("Invalid encryption context index"))?;
-                if !matches!(field, "key" | "value") {
-                    return Err(invalid("Invalid encryption context field"));
-                }
-                entries.entry(index).or_insert_with(|| json!({}))[field] = value.clone();
-            }
-        }
-        for entry in entries.into_values() {
+        for entry in members(input, "AdditionalEncryptionContext")?.into_values() {
             let key =
                 text(&entry, "key").ok_or_else(|| invalid("Encryption context key is required"))?;
             let value = text(&entry, "value")
@@ -188,17 +169,15 @@ pub(super) fn handle(
         }
         doc
     } else {
-        docs.iter()
-            .find(|d| d["IntegrationArn"] == arn(ctx, KIND, &id))
-            .cloned()
-            .ok_or_else(|| Error::new("IntegrationNotFoundFault", "Integration not found"))?
+        load(db, ctx, KIND, &id)?
     };
     if create || action == "ModifyIntegration" {
         if create || text(input, "IntegrationName").is_some() {
             let name = integration_name(input)?;
-            if docs.iter().any(|d| {
-                d["IntegrationName"] == name && d["IntegrationArn"] != doc["IntegrationArn"]
-            }) {
+            let duplicate:bool=db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name<>?4 AND json_extract(document,'$.IntegrationName')=?5)",
+                params![ctx.account,ctx.region,KIND,id,name],|row|row.get(0))?;
+            if duplicate {
                 return Err(Error::new(
                     if create {
                         "IntegrationAlreadyExistsFault"

@@ -918,6 +918,9 @@ pub(super) async fn dispatch(
         if matches!(action,"DeleteDBCluster"|"StopDBCluster"|"StartDBCluster"|"FailoverDBCluster"|"ModifyDBCluster"|"RebootDBCluster") {
             let current=load(&*store.lock()?,ctx,"cluster",&cluster_name(ctx,required(input,"DBClusterIdentifier")?)?)?;
             regional::guard(&current, action)?;
+            if action == "DeleteDBCluster" {
+                guard_integration_source(&*store.lock()?, ctx, required(&current,"DBClusterArn")?, "InvalidDBClusterStateFault")?;
+            }
             if matches!(action,"DeleteDBCluster"|"StopDBCluster") {
                 crate::rds::shard_groups::guard(&*store.lock()?,ctx,required(&current,"DBClusterIdentifier")?)?;
             }

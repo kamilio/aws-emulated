@@ -6,7 +6,7 @@ from datetime import datetime
 
 import pytest
 from test_rds import client, error
-from test_rds_mysql import client as mysql_client, create as create_mysql, mysql, sql
+from test_rds_mysql import PASSWORD, client as mysql_client, create as create_mysql, mysql, sql
 
 
 TARGET = 'arn:aws:redshift:us-east-1:000000000000:namespace:11111111-2222-3333-4444-555555555555'
@@ -81,7 +81,8 @@ def test_native_integration_metadata_tags_restart_and_scope(emulator, mysql):
     deleted = api.delete_integration(IntegrationIdentifier=arn)
     assert deleted['IntegrationArn'] == arn and deleted['Status'] == 'deleting'
     for operation in [api.describe_integrations, api.modify_integration, api.delete_integration]:
-        error('IntegrationNotFoundFault', operation, IntegrationIdentifier=identifier)
+        failure = error('IntegrationNotFoundFault', operation, IntegrationIdentifier=identifier)
+        assert failure['ResponseMetadata']['HTTPStatusCode'] == 404
     api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
 
 
@@ -124,7 +125,7 @@ def test_integration_validation_does_not_admit_metadata(emulator):
                     dict(SourceArn=arn.replace('us-east-1', 'us-west-2'))]:
         error('InvalidParameterValue', create, api=api, arn=arn, **changes)
     error('DBClusterNotFoundFault', create, api=api, arn=arn + '-missing')
-    error('DBInstanceNotFoundFault', create, api=api,
+    error('DBInstanceNotFound', create, api=api,
           arn='arn:aws:rds:us-east-1:000000000000:db:missing')
     for changes in [dict(Status='stopped'), dict(Engine='postgres')]:
         source(state, **changes)
@@ -142,3 +143,42 @@ def test_integration_aurora_source_and_serverless_target(emulator, engine):
     stored = describe(api, created['IntegrationArn'])
     assert stored['SourceArn'] == arn and stored['TargetArn'] == target
     assert stored['Status'] == 'needs_attention' and stored['Errors']
+
+
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_MYSQL') != '1', reason='Requires native MySQL 8 and client tools')
+def test_aurora_source_survives_integration_deletion(emulator, mysql):
+    _, endpoint, state = emulator('--mysql-server', mysql[0], '--mysql-client', mysql[1])
+    api = mysql_client(endpoint)
+    cluster = api.create_db_cluster(
+        DBClusterIdentifier='warehouse-source', Engine='aurora-mysql',
+        EngineVersion='8.0.mysql_aurora.3.08.2', MasterUsername='developer',
+        MasterUserPassword=PASSWORD, DatabaseName='app', BackupRetentionPeriod=0,
+    )['DBCluster']
+    api.create_db_instance(DBInstanceIdentifier='writer', DBClusterIdentifier='warehouse-source',
+                           Engine='aurora-mysql', EngineVersion='8.0', DBInstanceClass='db.r6g.large')
+    writer = dict(Address=cluster['Endpoint'], Port=cluster['Port'])
+    sql(mysql, state, writer, 'CREATE TABLE jobs(id INT PRIMARY KEY); INSERT INTO jobs VALUES(71)')
+    integration = create(api, cluster['DBClusterArn'])
+    assert integration['Status'] == 'needs_attention'
+    api.delete_integration(IntegrationIdentifier=integration['IntegrationArn'])
+    assert sql(mysql, state, writer, 'SELECT id FROM jobs') == '71'
+    integration = create(api, cluster['DBClusterArn'])
+    api.delete_db_instance(DBInstanceIdentifier='writer')
+    blocked = error('InvalidDBClusterStateFault', api.delete_db_cluster,
+                    DBClusterIdentifier='warehouse-source', SkipFinalSnapshot=True)
+    assert 'integration' in blocked['Error']['Message']
+    api.delete_integration(IntegrationIdentifier=integration['IntegrationArn'])
+    api.delete_db_cluster(DBClusterIdentifier='warehouse-source', SkipFinalSnapshot=True)
+
+
+def test_empty_query_requests_reach_integration_handlers(emulator):
+    import boto3
+    from botocore.config import Config
+
+    _, endpoint, _ = emulator()
+    api = boto3.client('rds', endpoint_url=endpoint, region_name='us-east-1',
+                       aws_access_key_id='test', aws_secret_access_key='test',
+                       config=Config(parameter_validation=False, retries={'max_attempts': 0}))
+    assert api.describe_integrations()['Integrations'] == []
+    for operation in (api.create_integration, api.modify_integration, api.delete_integration):
+        error('InvalidParameterValue', operation)

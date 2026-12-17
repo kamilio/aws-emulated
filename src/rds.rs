@@ -22,6 +22,7 @@ mod maintenance;
 mod capacity_reservations;
 mod shard_groups;
 mod exports;
+mod integrations;
 pub use protocol::{respond, router};
 
 #[cfg(any(feature = "discovery", all(feature = "secretsmanager", feature = "kms")))]
@@ -68,6 +69,7 @@ fn handle_checked(
     network::recheck(&tx, ctx, prepared)?;
     capacity_reservations::refresh(&tx, ctx)?;
     let result = match action {
+        "CreateIntegration" | "DeleteIntegration" | "ModifyIntegration" | "DescribeIntegrations" => integrations::handle(&tx, ctx, action, input)?,
         "StartExportTask" | "CancelExportTask" | "DescribeExportTasks" => exports::handle(&tx, ctx, action, input)?,
         "CreateDBShardGroup" | "DescribeDBShardGroups" | "ModifyDBShardGroup" | "DeleteDBShardGroup" | "RebootDBShardGroup" => shard_groups::handle(&tx, ctx, action, input)?,
         "CreateDBCapacityReservation" | "DescribeDBCapacityReservations" | "ModifyDBCapacityReservation" | "CancelDBCapacityReservation" => capacity_reservations::handle(&tx, ctx, action, input)?,
@@ -390,7 +392,9 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
     let document: Option<String> = db.query_row("SELECT document FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;
     let document = document.ok_or_else(|| {
         let mut error = Error::new(
-            if kind == "shard-group" {
+            if kind == "integration" {
+                "IntegrationNotFoundFault"
+            } else if kind == "shard-group" {
                 "DBShardGroupNotFoundFault"
             } else if kind == "og" {
                 "OptionGroupNotFoundFault"
@@ -550,7 +554,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "shard-group" | "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup" | "ri" | "blue-green-deployment") || name.is_empty() {
+    if !matches!(kind, "integration" | "shard-group" | "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup" | "ri" | "blue-green-deployment") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
@@ -624,6 +628,7 @@ fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
 fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error> {
     let member = match prefix {
         "Tags" => "Tag",
+        "AdditionalEncryptionContext" => "entry",
         "EventCategories" => "EventCategory",
         "SourceIds" => "SourceId",
         "Filters" => "Filter",

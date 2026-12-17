@@ -139,11 +139,22 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "OptionSettings" => "OptionSetting",
                 "OptionGroupOptionSettings" => "OptionGroupOptionSetting",
                 "OptionGroupMemberships" => "OptionGroupMembership",
-                "TagList" => "Tag",
+                "TagList" | "Tags" => "Tag",
+                "Integrations" => "Integration",
+                "Errors" => "IntegrationError",
                 _ => "member",
             };
             for value in values {
                 write(out, item, value);
+            }
+        }
+        Value::Object(map) if key == "AdditionalEncryptionContext" => {
+            for (name, value) in map {
+                out.push_str("<entry><key>");
+                out.push_str(&escape(name));
+                out.push_str("</key>");
+                write(out, "value", value);
+                out.push_str("</entry>");
             }
         }
         Value::Object(map) => {
