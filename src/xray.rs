@@ -2,6 +2,7 @@
 mod filter;
 mod graph;
 mod groups;
+mod indexing;
 mod sampling;
 mod statistics;
 mod traces;
@@ -83,6 +84,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "GetIndexingRules" | "UpdateIndexingRule" => indexing::handle(&tx, ctx, action, input),
         "CreateGroup" | "DeleteGroup" | "GetGroup" | "GetGroups" | "UpdateGroup" => {
             groups::handle(&tx, ctx, action, input)
         }
@@ -143,6 +145,8 @@ pub fn http(
             return Err(Error::unsupported("X-Ray HTTP method"));
         }
         let action = match uri.path() {
+            "/GetIndexingRules" => "GetIndexingRules",
+            "/UpdateIndexingRule" => "UpdateIndexingRule",
             "/CreateGroup" => "CreateGroup",
             "/DeleteGroup" => "DeleteGroup",
             "/GetGroup" => "GetGroup",
