@@ -134,3 +134,30 @@ def test_failover_crud_pagination_exact_delete_and_batch_rollback(emulator):
     assert values(query(host, port, name)) == {'192.0.2.2'}
     change(api, zone, ('DELETE', secondary))
     api.delete_hosted_zone(Id=zone)
+
+
+def test_failover_wildcard_ipv6_and_cname_follow_health(emulator):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='dual.test', CallerReference='dual')['HostedZone']['Id']
+    alarm(cloudwatch(endpoint))
+    check = create(api, Disabled=True, Inverted=True)['Id']
+    rows = []
+    for role, number in [('PRIMARY', 1), ('SECONDARY', 2)]:
+        target = f'node{number}.dual.test.'
+        rows.append(record(target, values=[f'192.0.2.{number}']))
+        for name, kind, data in [('*.pool.dual.test', 'AAAA', [f'2001:db8::{number}', f'2001:db8::{number}0']),
+                                 ('app.dual.test', 'CNAME', [target])]:
+            row = dict(record(name, kind, data), Failover=role, SetIdentifier=role)
+            if role == 'PRIMARY':
+                row['HealthCheckId'] = check
+            rows.append(row)
+    change(api, zone, *(('CREATE', row) for row in rows))
+    for number in [2, 1]:
+        if number == 1:
+            api.update_health_check(HealthCheckId=check, Inverted=False)
+        for tcp in [False, True]:
+            assert values(query(host, port, 'node.pool.dual.test', 'AAAA', tcp=tcp)) == {
+                f'2001:db8::{number}', f'2001:db8::{number}0'}
+            assert values(query(host, port, 'app.dual.test', tcp=tcp)) == {
+                f'node{number}.dual.test.', f'192.0.2.{number}'}

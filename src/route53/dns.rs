@@ -55,6 +55,63 @@ struct Resolver<'a> {
     subnet: Option<ipnet::IpNet>,
 }
 impl Resolver<'_> {
+    fn healthy(
+        &self,
+        record: &Value,
+        zone: &str,
+        checks: &mut BTreeMap<String, bool>,
+        depth: u8,
+    ) -> Result<bool, Error> {
+        if let Some(check) = record["HealthCheckId"].as_str() {
+            if !checks.contains_key(check) {
+                let ctx = Context {
+                    account: self.account.into(),
+                    region: String::new(),
+                    endpoint: String::new(),
+                    identity: None,
+                    access_key: String::new(),
+                };
+                let healthy = match health::healthy(self.db, &ctx, check) {
+                    Ok(value) => value,
+                    // AWS permits deleting a check while records still reference it.
+                    Err(error) if error.code == "NoSuchHealthCheck" => true,
+                    Err(error) => return Err(error),
+                };
+                checks.insert(check.to_owned(), healthy);
+            }
+            if !checks[check] {
+                return Ok(false);
+            }
+        }
+        let target = &record["AliasTarget"];
+        if target["EvaluateTargetHealth"] != true || target["HostedZoneId"] != zone {
+            return Ok(true);
+        }
+        if depth >= 16 {
+            return Ok(false);
+        }
+        // Evaluate the target group before its own fail-open choice can hide an outage.
+        let name = required(target, "DNSName")?;
+        let kind = required(record, "Type")?;
+        let key = format!("alias:{kind}:{name}");
+        if let Some(ok) = checks.get(&key) {
+            return Ok(*ok);
+        }
+        checks.insert(key.clone(), false);
+        let mut stmt = self.db.prepare_cached(
+            "SELECT document FROM route53_records WHERE zone=?1 AND name=?2 AND kind=?3",
+        )?;
+        let mut rows = stmt.query(params![zone, name, kind])?;
+        while let Some(row) = rows.next()? {
+            let child = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            if self.healthy(&child, zone, checks, depth + 1)? {
+                checks.insert(key, true);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn zone(
         &self,
         name: &str,
@@ -72,7 +129,7 @@ impl Resolver<'_> {
             return Ok(None);
         };
         let mut records = Vec::new();
-        let mut weighted = BTreeMap::<(String, String), Vec<Value>>::new();
+        let mut groups = BTreeMap::<(String, String), Vec<Value>>::new();
         let mut locations = BTreeMap::new();
         let mut routed = BTreeMap::new();
         let rows = super::records(self.db, &id)?;
@@ -91,8 +148,8 @@ impl Resolver<'_> {
                 } else if target == "*" {
                     routed.entry(key).or_insert(record);
                 }
-            } else if record.get("Weight").is_some() {
-                weighted
+            } else if record.get("Weight").is_some() || record.get("Failover").is_some() {
+                groups
                     .entry((
                         text(&record, "Name").to_owned(),
                         text(&record, "Type").to_owned(),
@@ -106,42 +163,24 @@ impl Resolver<'_> {
         records.extend(routed.into_values());
         // Pick one record set per name/type. All-zero groups fall back to equal weights.
         let mut checks = BTreeMap::new();
-        let context = std::cell::OnceCell::new();
-        for ((owner, _), mut group) in weighted {
+        for ((owner, _), mut group) in groups {
             if owner == name || owner.starts_with("*.") && name.ends_with(&owner[1..]) {
-                // Partition in place. If every check fails, Route 53 uses the original weights.
+                // If every check fails, fall back to the original group.
                 let mut eligible = 0;
                 for index in 0..group.len() {
-                    if let Some(check) = group[index]["HealthCheckId"].as_str() {
-                        let ctx = context.get_or_init(|| Context {
-                            account: self.account.into(),
-                            region: String::new(),
-                            endpoint: String::new(),
-                            identity: None,
-                            access_key: String::new(),
-                        });
-                        let ok = match checks.entry(check.to_owned()) {
-                            std::collections::btree_map::Entry::Occupied(e) => *e.get(),
-                            std::collections::btree_map::Entry::Vacant(e) => {
-                                let healthy = match health::healthy(self.db, ctx, check) {
-                                    Ok(value) => value,
-                                    // AWS permits deleting a check while records still reference it.
-                                    Err(error) if error.code == "NoSuchHealthCheck" => true,
-                                    Err(error) => return Err(error),
-                                };
-                                *e.insert(healthy)
-                            }
-                        };
-                        if !ok {
-                            continue;
-                        }
+                    if self.healthy(&group[index], &id, &mut checks, 0)? {
+                        group.swap(index, eligible);
+                        eligible += 1;
                     }
-                    group.swap(index, eligible);
-                    eligible += 1;
                 }
                 if eligible > 0 {
                     group.truncate(eligible);
                 }
+            }
+            if group[0].get("Failover").is_some() {
+                let primary = group.iter().position(|r| r["Failover"] == "PRIMARY");
+                records.push(group.swap_remove(primary.unwrap_or(0)));
+                continue;
             }
             let total: u64 = group.iter().filter_map(|r| r["Weight"].as_u64()).sum();
             let mut ticket = (uuid::Uuid::new_v4().as_u128()
