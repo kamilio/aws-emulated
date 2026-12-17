@@ -23,6 +23,8 @@ pub(super) fn put(
     let entries = entries(db, stream, action, input)?;
     let kms_key = encryption::key(db, ctx, stream)?;
     let mut result = vec![];
+    let monitoring = metrics::enabled(stream);
+    let mut observations = std::collections::BTreeMap::<String,(usize,usize)>::new();
     for (key, data, shard) in entries {
         // Reserve the sequence without ever writing plaintext for an encrypted record.
         let stored = if kms_key.is_some() {
@@ -48,8 +50,15 @@ pub(super) fn put(
                 params![encrypted, seq],
             )?;
         }
+        if monitoring {
+            let totals = observations.entry(shard.clone()).or_default();
+            totals.0 += 1;
+            totals.1 += data.len();
+        }
         result.push(json!({"ShardId":shard,"SequenceNumber":sequence(seq)}));
     }
+    metrics::publish(db,ctx,stream,observations.into_iter().flat_map(|(shard,(count,bytes))|
+        [(shard.clone(),"IncomingRecords",count as f64),(shard,"IncomingBytes",bytes as f64)]))?;
     if action == "PutRecord" {
         let mut value = result.remove(0);
         value["EncryptionType"] = stream.doc["EncryptionType"].clone();
@@ -267,6 +276,7 @@ pub(super) fn get(
     } else {
         json!(token(db, ctx, "iterator", saved)?)
     };
+    metrics::read(db,ctx,&stream,&shard,&result,true)?;
     Ok(result)
 }
 

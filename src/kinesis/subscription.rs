@@ -207,6 +207,7 @@ impl Subscription {
             1024 * 1024,
             prepared,
         )?;
+        metrics::read(&tx,&self.ctx,&consumer.stream,&self.shard,&event,false)?;
         tx.commit()?;
         self.after = after;
         self.ended = event.get("ChildShards").is_some();

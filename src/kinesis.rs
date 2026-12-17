@@ -7,6 +7,7 @@ pub(crate) mod encryption;
 #[cfg(feature = "discovery")]
 pub use discovered::handle as handle_discovered;
 mod records;
+mod metrics;
 mod source;
 pub use source::handle as service_source;
 #[cfg(feature = "discovery")]
@@ -625,13 +626,7 @@ fn handle_prepared(
                     }
                     json!({"Tags":tags,"HasMoreTags":more})
                 }
-                "EnableEnhancedMonitoring" | "DisableEnhancedMonitoring" => {
-                    // Accept clearing monitoring; enabling it would require actual per-shard metrics.
-                    if action == "EnableEnhancedMonitoring" {
-                        return Err(Error::unsupported("Kinesis enhanced monitoring"));
-                    }
-                    json!({"StreamName":stream.doc["StreamName"],"StreamARN":stream.doc["StreamARN"],"CurrentShardLevelMetrics":[],"DesiredShardLevelMetrics":[]})
-                }
+                "EnableEnhancedMonitoring" | "DisableEnhancedMonitoring" => metrics::configure(&tx, &mut stream, input, action == "EnableEnhancedMonitoring")?,
                 _ => return Err(Error::unsupported(&format!("Kinesis {action}"))),
             }
         }
