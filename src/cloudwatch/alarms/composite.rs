@@ -258,6 +258,7 @@ pub(in crate::cloudwatch) fn put(
         alarm["StateTransitionedTimestamp"] = alarm["StateUpdatedTimestamp"].clone();
     }
     db.execute("INSERT INTO cloudwatch_alarms(account,region,name,document,tags,remote_sns) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,name,alarm.to_string(),serde_json::to_string(&tags)?,discovery && !cfg!(feature="sns")])?;
+    if existing.is_none() { mute::reconcile(db,ctx)?; }
     suppression::configure(db,ctx,&alarm,existing)?;
     history(
         db,

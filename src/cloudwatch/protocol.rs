@@ -159,7 +159,7 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
                 || parts.contains(&"Counts");
         let value = if matches!(
             leaf,
-            "Timestamp" | "StartTime" | "EndTime" | "StartDate" | "EndDate"
+            "Timestamp" | "StartTime" | "EndTime" | "StartDate" | "EndDate" | "ExpireDate"
         ) {
             let time = chrono::DateTime::parse_from_rfc3339(value)
                 .map_err(|_| invalid(format!("Invalid {leaf}")))?;
@@ -236,7 +236,7 @@ pub fn query_timestamps(mut value: Value) -> Value {
                     if key.ends_with("Timestamp")
                         || matches!(
                             key.as_str(),
-                            "LastModified" | "CreationDate" | "LastUpdateDate"
+                            "LastModified" | "CreationDate" | "LastUpdateDate" | "StartDate" | "ExpireDate"
                         )
                     {
                         timestamp(value);

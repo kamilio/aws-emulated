@@ -1921,6 +1921,15 @@ impl Store {
                 evaluated_sample INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS cloudwatch_mute_rules (
+                account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,
+                PRIMARY KEY(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS cloudwatch_muted_alarms (
+                account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
+                PRIMARY KEY(account,region,name),
+                FOREIGN KEY(account,region,name) REFERENCES cloudwatch_alarms(account,region,name) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS cloudwatch_alarm_suppression (
                 account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
                 phase TEXT,started REAL,transitioned REAL,pending_old TEXT,

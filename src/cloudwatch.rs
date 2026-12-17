@@ -137,6 +137,7 @@ pub fn handle_discovered(
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    if action != "PutMetricStream" { alarms::mute::reconcile(&tx, ctx)?; }
     let value = match action {
         "PutMetricAlarm" => alarms::put_bound(&tx, ctx, input, services.is_some()),
         "PutCompositeAlarm" => alarms::composite::put(&tx, ctx, input, services.is_some()),
@@ -153,6 +154,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "PutAlarmMuteRule" | "GetAlarmMuteRule" | "ListAlarmMuteRules" | "DeleteAlarmMuteRule" => alarms::mute::handle(&tx, ctx, action, input),
+        "TagResource" | "UntagResource" | "ListTagsForResource"
+            if input["ResourceARN"].as_str().is_some_and(|v| v.contains(":alarm-mute-rule:")) => alarms::mute::handle(&tx,ctx,action,input),
         "PutMetricData" => put(&tx, ctx, input),
         "ListMetrics" => list(&tx, ctx, input),
         "GetMetricStatistics" => statistics(&tx, ctx, input),

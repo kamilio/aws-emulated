@@ -10,6 +10,7 @@ mod scaling;
 mod scaling_policy;
 mod rule;
 mod suppression;
+pub(super) mod mute;
 pub(super) mod composite;
 mod tracking;
 pub use tracking::handle as service_tracking;
@@ -293,6 +294,9 @@ pub(crate) fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if matches!(action, "PutMetricAlarm" | "PutCompositeAlarm" | "SetAlarmState" | "DeleteAlarms" | "EnableAlarmActions" | "DisableAlarmActions") {
+        mute::reconcile(db, ctx)?;
+    }
     match action {
         "PutMetricAlarm" => put_bound(db, ctx, input, false),
         "PutCompositeAlarm" => composite::put(db, ctx, input, false),
@@ -664,7 +668,7 @@ fn enqueue(
     let name = required(alarm, "AlarmName")?;
     let state = required(alarm, "StateValue")?;
     let reason = alarm["StateReason"].as_str().expect("state reason");
-    if alarm["ActionsEnabled"] != true {
+    if alarm["ActionsEnabled"] != true || mute::muted(db, ctx, name)? {
         return Ok(());
     }
     let field = match state {
@@ -873,6 +877,8 @@ fn evaluate(
 pub fn tick(store: &Store) -> Result<(), Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    // Release expired mutes before evaluation can admit a new state transition.
+    mute::tick(&tx)?;
     let rows = {
         let mut statement=tx.prepare("SELECT account,region,document,evaluated_boundary,evaluated_sample FROM cloudwatch_alarms ORDER BY account,region,name")?;
         statement
