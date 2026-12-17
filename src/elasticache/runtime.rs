@@ -465,7 +465,8 @@ impl Caches {
         let mut live = self.children.lock().await;
         self.refresh(store, &mut live).await?;
         super::replication::reconcile(store, self, &mut live).await?;
-        super::snapshots::reconcile(store, self).await
+        super::snapshots::reconcile(store, self).await?;
+        super::updates::tick(store)
     }
     pub(super) async fn refresh(
         &self,

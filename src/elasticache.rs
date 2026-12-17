@@ -25,6 +25,7 @@ mod resharding;
 mod serverless;
 mod snapshots;
 mod transport;
+mod updates;
 pub use runtime::{Caches, dispatch, dispatch_discovered};
 mod protocol;
 pub use protocol::{respond, router};
@@ -62,6 +63,7 @@ fn handle_checked(
     let tx = db.transaction()?;
     network::recheck(&tx, ctx, prepared)?;
     let result = match action {
+        "DescribeServiceUpdates" | "DescribeUpdateActions" | "BatchApplyUpdateAction" | "BatchStopUpdateAction" => updates::handle(&tx,ctx,action,input)?,
         "DescribeEvents" => events::describe(&tx, ctx, input)?,
         "ListAllowedNodeTypeModifications" => node_types::describe(&tx, ctx, input)?,
         "DescribeSnapshots" => snapshots::describe(&tx, ctx, input)?,

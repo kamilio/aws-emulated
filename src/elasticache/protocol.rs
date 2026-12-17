@@ -86,6 +86,13 @@ fn write(out: &mut String, key: &str, value: &Value) {
     match value {
         Value::Array(values) => {
             let item = match key {
+                "ServiceUpdates" => "ServiceUpdate",
+                "UpdateActions" => "UpdateAction",
+                "ProcessedUpdateActions" => "ProcessedUpdateAction",
+                "UnprocessedUpdateActions" => "UnprocessedUpdateAction",
+                "NodeGroupUpdateStatus" => "NodeGroupUpdateStatus",
+                "NodeGroupMemberUpdateStatus" => "NodeGroupMemberUpdateStatus",
+                "CacheNodeUpdateStatus" => "CacheNodeUpdateStatus",
                 "Events" => "Event",
                 "Snapshots" => "Snapshot",
                 "NodeSnapshots" => "NodeSnapshot",
