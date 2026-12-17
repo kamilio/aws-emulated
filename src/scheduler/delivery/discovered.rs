@@ -164,7 +164,7 @@ async fn send(
     match source {
         "sqs" => {
             let mut input = service_input(ctx, document, request)?;
-            input["QueueArn"] = target["Arn"].clone();
+            input["QueueArn"] = json!(queue::arn(ctx, required(request, "QueueUrl")?)?);
             services.json(ctx, "sqs", "AwsEmulatedSqs.SendServiceMessage", &input).await?;
         }
         "sns" => {

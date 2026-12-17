@@ -136,3 +136,21 @@ def test_templated_sqs_preserves_application_body(emulator):
     request['Target']['Input'] = body
     scheduler.create_schedule(**request)
     assert messages(sqs, url, wait=5)[0]['Body'] == body
+
+
+@pytest.mark.parametrize('region,partition,suffix', [
+    ('us-east-1', 'aws', 'amazonaws.com'),
+    ('cn-north-1', 'aws-cn', 'amazonaws.com.cn'),
+])
+def test_aws_queue_url_resolves_to_local_queue(emulator, region, partition, suffix):
+    from test_scheduler import execution_role
+
+    _, endpoint, _ = boot(emulator)
+    scheduler = client(endpoint, 'scheduler', region=region)
+    sqs = client(endpoint, 'sqs', region=region)
+    local, _ = queue(sqs, 'regional')
+    request = universal('regional', f'https://sqs.{region}.{suffix}/000000000000/regional')
+    request['Target']['Arn'] = f'arn:{partition}:scheduler:::aws-sdk:sqs:sendMessage'
+    request['Target']['RoleArn'] = execution_role(endpoint, region=region)
+    scheduler.create_schedule(**request)
+    assert messages(sqs, local, wait=5)[0]['Body'] == 'scheduled'

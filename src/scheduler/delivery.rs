@@ -1,16 +1,23 @@
 #[cfg(feature = "discovery")]
 mod discovered;
+mod queue;
+mod messages;
 
 use super::*;
 use chrono::{DateTime, SecondsFormat, Utc};
 
 // AWS documents the SDK identifier as sfn, rather than the API endpoint prefix.
-fn universal_states(ctx: &Context, arn: &str) -> bool {
-    arn == format!("arn:{}:scheduler:::aws-sdk:sfn:startExecution",ctx.partition())
+fn universal(ctx: &Context, arn: &str) -> Option<&'static str> {
+    match arn.strip_prefix(&format!("arn:{}:scheduler:::aws-sdk:", ctx.partition()))? {
+        "sfn:startExecution" => Some("states"),
+        "sqs:sendMessage" => Some("sqs"),
+        "sns:publish" => Some("sns"),
+        _ => None,
+    }
 }
 
 fn service<'a>(ctx: &Context, arn: &'a str) -> Result<&'a str, Error> {
-    if universal_states(ctx,arn) { return Ok("states"); }
+    if let Some(service) = universal(ctx, arn) { return Ok(service); }
     let parts: Vec<_> = arn.split(':').collect();
     if arn.len() > 1600
         || parts.len() < 6
@@ -58,14 +65,16 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
     }
     let arn = required(target, "Arn")?;
     let service = service(ctx, arn)?;
-    if universal_states(ctx,arn) {
+    if matches!(universal(ctx, arn), Some("sqs" | "sns")) {
+        messages::validate(ctx, service, target)?;
+    } else if universal(ctx, arn) == Some("states") {
         let input: Value=serde_json::from_str(required(target,"Input")?).map_err(|_|invalid("Universal target Input must be a JSON request object"))?;
         let fields=input.as_object().ok_or_else(||invalid("Universal target Input must be a JSON request object"))?;
         if fields.keys().any(|key|!matches!(key.as_str(),"StateMachineArn"|"Name"|"Input"|"TraceHeader")) {
             return Err(invalid("Unsupported StartExecution request field"));
         }
         let machine=required(&input,"StateMachineArn")?;
-        if universal_states(ctx,machine) || self::service(ctx,machine)? != "states" {
+        if universal(ctx,machine).is_some() || self::service(ctx,machine)? != "states" {
             return Err(invalid("StateMachineArn must identify a local state machine"));
         }
         for (field,limit) in [("Name",80),("TraceHeader",256)] {
@@ -237,7 +246,7 @@ pub(super) fn sources(
 }
 
 fn service_for_queue(ctx: &Context, arn: &str) -> Result<(), Error> {
-    if service(ctx, arn)? != "sqs" {
+    if universal(ctx, arn).is_some() || service(ctx, arn)? != "sqs" {
         return Err(invalid("Expected SQS queue ARN"));
     }
     Ok(())
@@ -267,10 +276,11 @@ fn payload(
             ("<aws.scheduler.attempt-number>", &attempt),
         ];
         let mut expanded=substitute(input,&context);
-        if universal_states(ctx,required(&schedule["Target"],"Arn")?) {
+        if let Some(kind) = universal(ctx, required(&schedule["Target"], "Arn")?) {
             let mut request: Value=serde_json::from_str(&expanded)?;
-            if let Some(nested)=request["Input"].as_str() {
-                request["Input"]=json!(substitute(nested,&context));
+            let field = match kind { "sqs" => "MessageBody", "sns" => "Message", _ => "Input" };
+            if let Some(nested) = request[field].as_str() {
+                request[field] = json!(substitute(nested, &context));
             }
             expanded=request.to_string();
         }
@@ -327,6 +337,7 @@ fn substitute(input: &str, context: &[(&str, &str)]) -> String {
 fn request(ctx: &Context, target: &Value, payload: &str) -> Result<Value, Error> {
     let arn = required(target, "Arn")?;
     Ok(match service(ctx, arn)? {
+        "sqs" | "sns" if universal(ctx, arn).is_some() => serde_json::from_str(payload)?,
         "ecs" => super::ecs::request(target, payload)?,
         "sqs" => {
             let name = arn.rsplit(':').next().expect("ARN");
@@ -342,7 +353,7 @@ fn request(ctx: &Context, target: &Value, payload: &str) -> Result<Value, Error>
             request
         }
         "sns" => json!({"TopicArn":arn,"Message":payload}),
-        "states" if universal_states(ctx,arn) => {
+        "states" if universal(ctx, arn).is_some() => {
             let input: Value=serde_json::from_str(payload)?;
             let mut request=json!({"stateMachineArn":input["StateMachineArn"]});
             for (source,target) in [("Input","input"),("Name","name"),("TraceHeader","traceHeader")] {
@@ -391,7 +402,7 @@ fn send(
         #[cfg(feature = "sqs")]
         "sqs" => {
             let mut input = service_input(ctx, document, _request)?;
-            input["QueueArn"] = target["Arn"].clone();
+            input["QueueArn"] = json!(queue::arn(ctx, required(_request, "QueueUrl")?)?);
             crate::sqs::service::send(_db, ctx, &input)?;
             Ok(())
         }
@@ -653,7 +664,7 @@ fn deliver_one(
                                 #[cfg(feature = "sns")]
                                 PreparedDelivery::Sns(caller) => crate::sns::publish_service(&tx, &caller, &service_input(&ctx, &document, &request)?, 0).map(|_| ()),
                                 #[cfg(feature = "sqs")]
-                                PreparedDelivery::Sqs(p) => p.send(&tx, required(target, "Arn")?, &request).map(|_| ()),
+                                PreparedDelivery::Sqs(p) => p.send(&tx, &queue::arn(&ctx, required(&request, "QueueUrl")?)?, &request).map(|_| ()),
                                 #[cfg(feature = "kinesis")]
                                 PreparedDelivery::Kinesis(p) => p.commit(&tx, &ctx).map(|_| ()),
                                 #[cfg(feature = "ecs")]
@@ -814,7 +825,7 @@ pub async fn tick_discovered(
                         #[cfg(feature = "sqs")]
                         "sqs" => {
                             let mut input = service_input(&ctx, &document, &request)?;
-                            input["QueueArn"] = target["Arn"].clone();
+                            input["QueueArn"] = json!(queue::arn(&ctx, required(&request, "QueueUrl")?)?);
                             crate::sqs::service::prepare(store, &ctx, &input, services).await.map(|p| Some(PreparedDelivery::Sqs(p)))
                         },
                         #[cfg(feature = "sns")]

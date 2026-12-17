@@ -33,9 +33,15 @@ pub(super) fn arn(ctx: &Context, url: &str) -> Result<String, Error> {
         || !account.bytes().all(|byte| byte.is_ascii_digit())
         || stem.is_empty()
         || name.len() > 80
-        || !stem.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        || !stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
         return Err(bad());
     }
-    Ok(format!("arn:{}:sqs:{}:{account}:{name}", ctx.partition(), ctx.region))
+    Ok(format!(
+        "arn:{}:sqs:{}:{account}:{name}",
+        ctx.partition(),
+        ctx.region
+    ))
 }
