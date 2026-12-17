@@ -30,7 +30,7 @@ mod vectors;
 use crate::{Context, Error, Store};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(feature = "discovery")]
 pub async fn handle_discovered(store: &Store, ctx: &Context, service: &str, action: &str,
@@ -718,11 +718,20 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
             "Cannot combine expression and legacy projections in a batch",
         ));
     }
+    let capacity = input["ReturnConsumedCapacity"].as_str().unwrap_or("NONE");
+    if !matches!(capacity, "NONE" | "TOTAL" | "INDEXES") {
+        return Err(invalid("Invalid ReturnConsumedCapacity"));
+    }
     let mut count = 0;
     let mut seen = BTreeSet::new();
     let mut responses = Map::new();
+    let mut unprocessed = Map::new();
+    let mut consumed = Vec::new();
+    let mut response_size = 0;
+    let mut partition_sizes = BTreeMap::new();
     for (name, request) in requests {
         let table = load(db, ctx, name)?;
+        table.available()?;
         let entries = if action == "BatchGetItem" {
             request["Keys"].as_array()
         } else {
@@ -731,6 +740,12 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
         .filter(|entries| !entries.is_empty())
         .ok_or_else(|| invalid("Batch entries must be a nonempty array"))?;
         let mut items = Vec::new();
+        let mut pending = Vec::new();
+        let mut units = 0.0;
+        if action == "BatchGetItem" {
+            expressions::projection_paths(request)?;
+            expressions::validate_bindings(request, &["ProjectionExpression"])?;
+        }
         for entry in entries {
             count += 1;
             if count > if action == "BatchGetItem" { 100 } else { 25 } {
@@ -760,8 +775,24 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
             };
             values::item(&mut arguments[field])?;
             let key = key(&table, &arguments[field], operation != "PutItem")?;
-            if !seen.insert((table.id, key)) {
+            if !seen.insert((table.id, key.clone())) {
                 return Err(invalid("Duplicate item keys in batch"));
+            }
+            if action == "BatchGetItem" {
+                let mut item = stored(db, &table, &key)?;
+                let size = item.as_mut().map(values::item).transpose()?.unwrap_or(0);
+                let hash = table.description["KeySchema"].as_array().expect("schema")
+                    .iter().find(|field| field["KeyType"] == "HASH").expect("HASH")
+                    ["AttributeName"].as_str().expect("name");
+                let partition_size = partition_sizes.entry((table.id, arguments["Key"][hash].to_string())).or_insert(0);
+                if response_size + size > 16 * 1024 * 1024 || *partition_size + size > 1024 * 1024 {
+                    pending.push(entry.clone());
+                    continue;
+                }
+                response_size += size;
+                *partition_size += size;
+                units += (size as f64 / 4096.0).ceil().max(1.0)
+                    * if request["ConsistentRead"] == true { 1.0 } else { 0.5 };
             }
             let result = item_action(db, &table, operation, &arguments)?;
             if let Some(item) = result.get("Item") {
@@ -770,10 +801,26 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
         }
         if action == "BatchGetItem" {
             responses.insert(name.into(), json!(items));
+            if !pending.is_empty() {
+                let mut request = request.clone();
+                request["Keys"] = json!(pending);
+                unprocessed.insert(name.into(), request);
+            }
+            if capacity != "NONE" {
+                let mut charge = json!({"TableName":table.description["TableName"],"CapacityUnits":units,"ReadCapacityUnits":units});
+                if capacity == "INDEXES" {
+                    charge["Table"] = json!({"CapacityUnits":units,"ReadCapacityUnits":units});
+                }
+                consumed.push(charge);
+            }
         }
     }
     if action == "BatchGetItem" {
-        Ok(json!({"Responses":responses,"UnprocessedKeys":{}}))
+        let mut result = json!({"Responses":responses,"UnprocessedKeys":unprocessed});
+        if capacity != "NONE" {
+            result["ConsumedCapacity"] = json!(consumed);
+        }
+        Ok(result)
     } else {
         Ok(json!({"UnprocessedItems":{}}))
     }
