@@ -50,8 +50,8 @@ def test_gateway_response_runtime_validation_precedence_reset_and_5xx(emulator):
     assert requests.get(url, timeout=5).status_code == 422
     api.delete_gateway_response(restApiId=aid, responseType='DEFAULT_4XX')
     assert requests.get(url, timeout=5).status_code == 400
-    # A MOCK template that produces invalid JSON fails inside the integration.
-    api.update_integration(restApiId=aid, resourceId=rid, httpMethod='ANY', patchOperations=[{'op': 'replace', 'path': '/requestTemplates/application~1json', 'value': 'invalid json'}])
+    # An incomplete VTL directive fails during integration request rendering.
+    api.update_integration(restApiId=aid, resourceId=rid, httpMethod='ANY', patchOperations=[{'op': 'replace', 'path': '/requestTemplates/application~1json', 'value': '#if('}])
     deploy(api, aid)
     api.put_gateway_response(restApiId=aid, responseType='DEFAULT_5XX', statusCode='503', responseTemplates={'application/json': '{"failed":true}'})
     response = requests.get(url + '?required=yes', timeout=5)
