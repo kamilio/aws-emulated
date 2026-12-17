@@ -112,7 +112,8 @@ fn prepare_launch(
         request[format!("TagSpecification.{tag_index}.Tag.{}.Value", index + 1)] =
             tag["Value"].clone();
     }
-    let slot = group["Instances"].as_array().map_or(0, Vec::len) as i64 + 1;
+    let slot = group["Instances"].as_array().into_iter().flatten()
+        .filter(|m| m["LifecycleState"] != "Standby").count() as i64 + 1;
     let warmup = internal["stepLaunches"]
         .as_array()
         .into_iter()
@@ -152,7 +153,7 @@ fn health_replacement(
     if internal["deleting"] == true
         || desired == 0
         || desired < pair["desired"].as_u64().unwrap_or(desired)
-        || (!pair.is_object() && members.len() as u64 > desired)
+        || (!pair.is_object() && members.iter().filter(|m|m["LifecycleState"] != "Standby").count() as u64 > desired)
         || recovered
         || !launch_before_terminate(db, ctx)?
     {
@@ -418,11 +419,11 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                     removed.insert(id.to_owned());
                 }
                 Ok(instance) => {
-                    let target_unhealthy = group["HealthCheckType"] == "ELB"
+                    let target_unhealthy = member["LifecycleState"] != "Standby" && group["HealthCheckType"] == "ELB"
                         && now - health_start(&internal, id)
                             >= group["HealthCheckGracePeriod"].as_i64().unwrap_or(0)
                         && targets::unhealthy(&tx, &ctx, &group, id, &checked)?;
-                    if instance["instanceState"]["name"] == "stopped" || target_unhealthy {
+                    if member["LifecycleState"] != "Standby" && (instance["instanceState"]["name"] == "stopped" || target_unhealthy) {
                         member["HealthStatus"] = json!("Unhealthy");
                     }
                     member["InstanceType"] = instance["instanceType"].clone();
@@ -454,8 +455,9 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             }
         }
         group["Instances"] = json!(members);
+        let active_count = members.iter().filter(|m| m["LifecycleState"] != "Standby").count();
         if let Some(launches) = internal["stepLaunches"].as_array_mut() {
-            launches.retain(|l| l["to"].as_i64().is_some_and(|to| to > members.len() as i64));
+            launches.retain(|l| l["to"].as_i64().is_some_and(|to| to > active_count as i64));
         }
         targets::reconcile(&tx, &ctx, &group, &mut internal, &checked)?;
         if let Some(task) = internal.get("targetTask").cloned() {
@@ -495,7 +497,7 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         } else if !suspended(&group, "Terminate") {
             if unhealthy.is_some() && !suspended(&group, "ReplaceUnhealthy") {
                 unhealthy
-            } else if members.len() > desired {
+            } else if active_count > desired {
                 let newest = group["TerminationPolicies"]
                     .as_array()
                     .and_then(|policies| policies.first())
@@ -576,7 +578,7 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                 }
             }
             Some(json!({"kind":"terminate","id":id,"instance":iid,"request":{"InstanceId.1":iid}}))
-        } else if members.len() < desired && !suspended(&group, "Launch") {
+        } else if active_count < desired && !suspended(&group, "Launch") {
             match prepare_launch(&tx, &ctx, &group, &internal, &id, now, &checked) {
                 Ok(task) => Some(task),
                 Err(error) => {

@@ -3,6 +3,7 @@ mod catalog;
 mod lifecycle;
 mod notifications;
 mod metrics;
+mod membership;
 mod policies;
 mod refreshes;
 pub(crate) mod role;
@@ -483,6 +484,10 @@ pub(crate) async fn handle(
             | "UpdateAutoScalingGroup"
             | "AttachLoadBalancerTargetGroups"
             | "DetachLoadBalancerTargetGroups"
+            | "EnterStandby"
+            | "ExitStandby"
+            | "DetachInstances"
+            | "AttachInstances"
     ) {
         Some(app.store.autoscaling_targets.lock().await)
     } else {
@@ -558,6 +563,7 @@ fn handle_checked(
     }
     protect_managed(&tx, ctx, action, input)?;
     let result = match action {
+        "EnterStandby" | "ExitStandby" | "DetachInstances" | "AttachInstances" => membership::handle(&tx,ctx,action,input)?,
         "PutNotificationConfiguration" | "DeleteNotificationConfiguration" | "DescribeNotificationConfigurations" | "DescribeAutoScalingNotificationTypes" => notifications::handle(&tx,ctx,action,input)?,
         "PutLifecycleHook"
         | "DeleteLifecycleHook"
