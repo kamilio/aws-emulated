@@ -72,7 +72,7 @@ def test_consumer_pagination_timestamp_and_expiry(catalog):
             StreamCreationTimestamp=stream['StreamCreationTimestamp'],
         )
     with sqlite3.connect(database) as db:
-        db.execute('UPDATE kinesis_tokens SET expires=0 WHERE token=?', (first['NextToken'],))
+        db.execute('UPDATE kinesis_tokens SET expires=expires-301 WHERE token=?', (first['NextToken'],))
     with pytest.raises(ClientError, match='ExpiredNextTokenException'):
         api.list_stream_consumers(StreamARN=arn, NextToken=first['NextToken'])
 
