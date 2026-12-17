@@ -273,8 +273,10 @@ impl Caches {
         {
             let topology = load(&*store.lock()?, &ctx, "replicationgroup", replication)?;
             let primary = required(&topology["Local"], "Primary")?;
-            if doc["CacheClusterId"] != primary {
-                let source = load(&*store.lock()?, &ctx, "cluster", primary)?;
+            let source = if doc["CacheClusterId"] != primary {
+                Some(load(&*store.lock()?, &ctx, "cluster", primary)?)
+            } else { super::global::source(&*store.lock()?, &ctx, &topology)? };
+            if let Some(source) = source {
                 config.push_str(&format!(
                     "replicaof {} {}\n",
                     required(&source["CacheNodes"][0]["Endpoint"], "Address")?,
@@ -996,6 +998,15 @@ async fn dispatch_checked(
     input: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    let inherited;
+    let input = if action == "CreateReplicationGroup" && input.get("GlobalReplicationGroupId").is_some() {
+        inherited = super::global::prepare(&*store.lock()?, ctx, input)?;
+        &inherited
+    } else {input};
+    if matches!(action,"ModifyReplicationGroup"|"DeleteReplicationGroup"|"TestFailover"|"ModifyReplicationGroupShardConfiguration") {
+        let group=load(&*store.lock()?,ctx,"replicationgroup",required(input,"ReplicationGroupId")?)?;
+        if super::global::owns(&group) { return Err(Error::new("InvalidReplicationGroupState","Manage or disassociate the global datastore before changing this member")); }
+    }
     if caches.encrypted.exists() || boolean(input, "AtRestEncryptionEnabled", false)? {
         caches.encrypted.ensure().await.map_err(runtime_error)?;
     }
@@ -1046,6 +1057,9 @@ async fn dispatch_checked(
             return Err(error);
         }
         tracing::warn!(%error, "Cache parameter application remains pending");
+    }
+    if action.contains("GlobalReplicationGroup") {
+        return super::global::dispatch(store,caches,&mut live,ctx,action,input).await;
     }
     let mut updated;
     let input = if matches!(action, "ModifyCacheCluster" | "ModifyReplicationGroup")

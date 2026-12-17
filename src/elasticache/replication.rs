@@ -31,7 +31,7 @@ pub(super) fn cluster_names(group: &Value) -> Result<Vec<String>, Error> {
         })
         .collect()
 }
-async fn info(caches: &Caches, doc: &Value) -> Result<BTreeMap<String, String>, Error> {
+pub(super) async fn info(caches: &Caches, doc: &Value) -> Result<BTreeMap<String, String>, Error> {
     let data = command(caches, doc, &["INFO".into(), "replication".into()]).await?;
     Ok(String::from_utf8_lossy(&data)
         .lines()
@@ -348,18 +348,23 @@ async fn reconcile_group(
         save_cluster(store, &primary)?;
     }
     let observed = info(caches, &primary).await?;
-    if observed.get("role").is_none_or(|v| v != "master") {
-        command(
-            caches,
-            &primary,
-            &["REPLICAOF".into(), "NO".into(), "ONE".into()],
-        )
-        .await?;
+    let global_source=super::global::source(&*store.lock()?,&ctx,&group)?;
+    let mut global_ready=true;
+    if let Some(source)=global_source {
+        let endpoint=&source["CacheNodes"][0]["Endpoint"];
+        let host=required(endpoint,"Address")?;
+        let port=endpoint["Port"].to_string();
+        if observed.get("master_host").is_none_or(|value|value!=host) || observed.get("master_port").is_none_or(|value|value!=&port) {
+            command(caches,&primary,&["REPLICAOF".into(),host.into(),port]).await?;
+            global_ready=false;
+        } else { global_ready=synced(&observed); }
+    } else if observed.get("role").is_none_or(|v| v != "master") {
+        command(caches,&primary,&["REPLICAOF".into(),"NO".into(),"ONE".into()]).await?;
     }
     let address = &primary["CacheNodes"][0]["Endpoint"];
     let primary_target = super::endpoints::address(address)?;
     let mut readers = vec![];
-    let mut ready = true;
+    let mut ready = global_ready;
     for name in &names {
         if name == &selected {
             continue;
@@ -459,6 +464,7 @@ pub(super) async fn dispatch(
                 let tx = db.transaction()?;
                 let (mut group, mut clusters) = create(&tx, ctx, input, prepared)?;
                 super::rbac::create(&tx, ctx, &mut group, &mut clusters, input)?;
+                super::global::attach(&tx, ctx, input, &mut group)?;
                 if remote_role {
                     #[cfg(feature = "discovery")]
                     role::prepare(&tx, ctx, &mut group)?;
@@ -720,6 +726,7 @@ pub(super) fn create(
             | "Version"
             | "ReplicationGroupId"
             | "ReplicationGroupDescription"
+            | "GlobalReplicationGroupId"
             | "NumCacheClusters"
             | "AutomaticFailoverEnabled"
             | "MultiAZEnabled" => {}
@@ -821,7 +828,7 @@ pub(super) fn create(
         documents,
     ))
 }
-fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let id = required(input, "ReplicationGroupId")?.to_lowercase();
     let mut group = load(db, ctx, "replicationgroup", &id)?;
     if group["Status"] != "available" {

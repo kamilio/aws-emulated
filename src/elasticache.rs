@@ -17,6 +17,7 @@ mod network;
 mod node_types;
 mod rbac;
 mod replication;
+mod global;
 #[cfg(feature = "discovery")]
 mod role;
 mod runtime;
@@ -207,6 +208,8 @@ fn handle_checked(
         )?,
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" => {
             let (kind, name) = resource(ctx, required(input, "ResourceName")?)?;
+            let global_owner;
+            let ctx = if kind == "globalreplicationgroup" { global_owner=global::find(&tx,ctx,name)?.0; &global_owner } else {ctx};
             let mut doc = if kind == "serverlesscachesnapshot" {
                 snapshots::serverless_snapshot(&tx,ctx,name)?
             } else { load(&tx,ctx,kind,name)? };
@@ -451,6 +454,7 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
                 "usergroup" => "UserGroupNotFound",
                 "cluster" => "CacheClusterNotFound",
                 "replicationgroup" => "ReplicationGroupNotFoundFault",
+                "globalreplicationgroup" => "GlobalReplicationGroupNotFoundFault",
                 "parametergroup" => "CacheParameterGroupNotFound",
                 _ => "CacheSubnetGroupNotFoundFault",
             },
@@ -522,6 +526,9 @@ fn arn(ctx: &Context, kind: &str, name: &str) -> String {
     )
 }
 fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Error> {
+    let global = format!("arn:{}:elasticache::{}:globalreplicationgroup:",ctx.partition(),ctx.account);
+    if let Some(name)=value.strip_prefix(&global).filter(|name|!name.is_empty()) { return Ok(("globalreplicationgroup",name)); }
+
     let prefix = format!(
         "arn:{}:elasticache:{}:{}:",
         ctx.partition(),
