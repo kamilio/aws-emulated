@@ -1200,3 +1200,101 @@ async fn local_volume_path_arguments_workdir_and_unsupported_semantics() {
     }
     assert_eq!(std::fs::read_dir(fixture.root.join("state.sqlite.ecs-local")).unwrap().count(),0);
 }
+
+#[tokio::test]
+async fn local_health_shell_start_period_retries_and_recovery() {
+    let fixture=Fixture::new();
+    let definition=ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&json!({"family":"fixture","networkMode":"host","containerDefinitions":[{
+        "name":"main","image":"test:local","command":["-ec","sleep 60"],"stopTimeout":1,
+        "environment":[{"name":"VALUE","value":"original"}],
+        "healthCheck":{"command":["CMD-SHELL","printf x >> checked; test \"$VALUE\" = override && test -f ready"],"interval":5,"timeout":2,"retries":2,"startPeriod":30}
+    }]})).unwrap()["taskDefinition"]["taskDefinitionArn"].clone();
+    let task=fixture.run(definition,json!({"overrides":{"containerOverrides":[{"name":"main","environment":[{"name":"VALUE","value":"override"}]}]}}));
+    let started=Instant::now();
+    let deadline=started+Duration::from_secs(35);
+    while started.elapsed()<Duration::from_secs(6) {
+        fixture.tasks.tick().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(std::fs::read_to_string(fixture.root.join("checked")).unwrap(),"x");
+    assert_eq!(fixture.read(&task)["healthStatus"],"UNKNOWN","failure during start period is ignored");
+    for (ready,status) in [(true,"HEALTHY"),(false,"UNHEALTHY"),(true,"HEALTHY")] {
+        if ready { std::fs::write(fixture.root.join("ready"),"").unwrap(); } else {std::fs::remove_file(fixture.root.join("ready")).unwrap();}
+        loop {
+            fixture.tasks.tick().await.unwrap();
+            let current=fixture.read(&task);
+            if current["healthStatus"]==status {
+                assert_eq!(current["containers"][0]["healthStatus"],status);
+                break;
+            }
+            assert!(Instant::now()<deadline,"health never became {status}: {current}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if status=="UNHEALTHY" {
+            assert!(started.elapsed()<Duration::from_secs(30),"first success must end start-period grace");
+            assert!(std::fs::read_to_string(fixture.root.join("checked")).unwrap().len()>=4,"retries must count two failures");
+        }
+    }
+    fixture.tasks.handle(&fixture.ctx,"StopTask",&json!({"cluster":"local","task":task["taskArn"]})).unwrap();
+    fixture.stopped(&task).await;
+}
+
+#[tokio::test]
+async fn local_health_cmd_timeout_stop_and_restart_clean_probe_children() {
+    for mode in ["timeout","stop","restart"] {
+        let mut fixture=Fixture::new();
+        let definition=ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&json!({"family":"fixture","networkMode":"host","containerDefinitions":[{
+            "name":"main","image":"test:local","command":["-ec","sleep 60"],"stopTimeout":1,
+            "healthCheck":{"command":["CMD","/bin/sh","-ec","sleep 60 & echo $! > probe-child; wait"],"interval":5,"timeout":2,"retries":1}
+        }]})).unwrap()["taskDefinition"]["taskDefinitionArn"].clone();
+        let task=fixture.run(definition,json!({}));
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while !fixture.root.join("probe-child").exists() {
+            fixture.tasks.tick().await.unwrap();
+            assert!(Instant::now()<deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid=std::fs::read_to_string(fixture.root.join("probe-child")).unwrap().trim().parse::<i32>().unwrap();
+        let other=fixture.run(fixture.definition("test:local","echo independent"),json!({}));
+        assert_eq!(fixture.stopped(&other).await["containers"][0]["exitCode"],0);
+        let mut previous=None;
+        if mode=="timeout" {
+            while fixture.read(&task)["healthStatus"]!="UNHEALTHY" {
+                fixture.tasks.tick().await.unwrap();
+                assert!(Instant::now()<deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(fixture.read(&task)["lastStatus"],"RUNNING","failed standalone health does not stop runtime");
+        } else if mode=="restart" {
+            let replacement=ecs::Tasks::new(fixture.store.clone(),"/nonexistent/docker".into(),&fixture.root.join("state.sqlite")).unwrap()
+                .local(&fixture.root.join("state.sqlite"),&fixture.root.join("images.json")).unwrap();
+            previous=Some(std::mem::replace(&mut fixture.tasks,replacement));
+        }
+        if mode!="restart" { fixture.tasks.handle(&fixture.ctx,"StopTask",&json!({"cluster":"local","task":task["taskArn"]})).unwrap(); }
+        fixture.stopped(&task).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let state=std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|value|value.rsplit_once(") ").map(|(_,rest)|rest.split_whitespace().next().unwrap().to_owned()));
+        let _=nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid),nix::sys::signal::Signal::SIGKILL);
+        assert!(state.is_none_or(|value|value=="Z"),"probe child survived {mode}");
+        drop(previous);
+        assert_eq!(std::fs::read_dir(fixture.root.join("state.sqlite.ecs-local")).unwrap().count(),0);
+    }
+}
+
+#[tokio::test]
+async fn local_completed_health_probe_stays_successful_when_task_tick_is_delayed() {
+    let fixture=Fixture::new();
+    let definition=ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&json!({"family":"fixture","networkMode":"host","containerDefinitions":[{
+        "name":"main","image":"test:local","command":["-ec","sleep 60"],"stopTimeout":1,
+        "healthCheck":{"command":["CMD","/bin/true"],"interval":5,"timeout":2,"retries":1}
+    }]})).unwrap()["taskDefinition"]["taskDefinitionArn"].clone();
+    let task=fixture.run(definition,json!({}));
+    fixture.tasks.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    fixture.tasks.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    fixture.tasks.tick().await.unwrap();
+    assert_eq!(fixture.read(&task)["healthStatus"],"HEALTHY");
+    fixture.tasks.handle(&fixture.ctx,"StopTask",&json!({"cluster":"local","task":task["taskArn"]})).unwrap();
+    fixture.stopped(&task).await;
+}

@@ -92,3 +92,56 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()
     ecs.delete_service(cluster='local', service='http')
     assert not ecs.list_tasks(cluster='local')['taskArns']
     session.close()
+
+
+def test_local_tcp_nlb_routes_http_and_checks_distinct_ready_endpoint(emulator, tmp_path):
+    script = tmp_path / 'server.py'
+    script.write_text('''import http.server,sys
+from pathlib import Path
+class Handler(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  body=b'tcp-routed-runtime'
+  if self.path=='/ready':Path('ready-checked').touch()
+  status=200 if self.path!='/ready' or Path('ready').exists() else 503
+  self.send_response(status);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+ def log_message(self,*args):pass
+http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()
+''')
+    manifest = tmp_path / 'images.json'
+    manifest.write_text(json.dumps({'http:local': {'entryPoint': [sys.executable, str(script)], 'workingDirectory': str(tmp_path)}}))
+    _, endpoint, _ = emulator('--ecs-local', str(manifest), '--docker', '/nonexistent/docker')
+    def client(service):
+        return boto3.client(service, endpoint_url=endpoint, region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
+    ecs, ec2, elb = [client(name) for name in ['ecs', 'ec2', 'elbv2']]
+    vpc, subnets = network(ec2)
+    backend_port, listener_port = free_port(), free_port()
+    lb = elb.create_load_balancer(Name='native-nlb', Type='network', Subnets=subnets)['LoadBalancers'][0]
+    group = elb.create_target_group(Name='native-nlb', Protocol='TCP', Port=backend_port, VpcId=vpc, TargetType='ip',
+        HealthCheckProtocol='HTTP', HealthCheckPath='/ready', Matcher={'HttpCode': '200'}, HealthCheckIntervalSeconds=5,
+        HealthCheckTimeoutSeconds=2, HealthyThresholdCount=2, UnhealthyThresholdCount=2)['TargetGroups'][0]['TargetGroupArn']
+    elb.modify_target_group_attributes(TargetGroupArn=group, Attributes=[{'Key': 'deregistration_delay.timeout_seconds', 'Value': '0'}])
+    elb.create_listener(LoadBalancerArn=lb['LoadBalancerArn'], Protocol='TCP', Port=listener_port, DefaultActions=[{'Type': 'forward', 'TargetGroupArn': group}])
+    ecs.create_cluster(clusterName='local')
+    definition = ecs.register_task_definition(family='http', networkMode='awsvpc', cpu='256', memory='512', requiresCompatibilities=['FARGATE'],
+        containerDefinitions=[{'name': 'runtime', 'image': 'http:local', 'command': [str(backend_port)], 'portMappings': [{'containerPort': backend_port}], 'stopTimeout': 2}])['taskDefinition']['taskDefinitionArn']
+    ecs.create_service(cluster='local', serviceName='http', desiredCount=1, taskDefinition=definition, launchType='FARGATE',
+        networkConfiguration={'awsvpcConfiguration': {'subnets': [subnets[0]]}},
+        healthCheckGracePeriodSeconds=120, loadBalancers=[{'targetGroupArn': group, 'containerName': 'runtime', 'containerPort': backend_port}])
+    state = lambda: elb.describe_target_health(TargetGroupArn=group)['TargetHealthDescriptions']
+    until(lambda: any(row['TargetHealth']['State'] == 'unhealthy' for row in state()))
+    assert (tmp_path / 'ready-checked').exists()
+    session = requests.Session(); session.trust_env = False
+    url = f"http://{lb['DNSName']}:{listener_port}"
+    # NLB fail-open still carries application HTTP, while /ready alone marks target health.
+    assert session.get(url + '/application', timeout=3).text == 'tcp-routed-runtime'
+    (tmp_path / 'ready').touch()
+    until(lambda: any(row['TargetHealth']['State'] == 'healthy' for row in state()))
+    assert session.get(url + '/application', timeout=3).text == 'tcp-routed-runtime'
+    (tmp_path / 'ready').unlink()
+    until(lambda: any(row['TargetHealth']['State'] == 'unhealthy' for row in state()))
+    ecs.update_service(cluster='local', service='http', desiredCount=0)
+    until(lambda: not ecs.list_tasks(cluster='local')['taskArns'])
+    until(lambda: not state())
+    with pytest.raises(requests.ConnectionError):
+        session.get(f'http://127.0.0.1:{backend_port}/application', timeout=1)
+    session.close()

@@ -2,6 +2,7 @@
 //! No filesystem, network or resource isolation is claimed by this runtime.
 use super::*;
 mod mounts;
+mod checks;
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::{Pid, getpgid, getsid},
@@ -99,6 +100,7 @@ struct Process {
     child: Child,
     pid: u32,
     stopping: Option<Instant>,
+    health: Option<checks::Check>,
 }
 impl Drop for Process {
     fn drop(&mut self) {
@@ -129,6 +131,24 @@ fn kill_session(session: u32) {
     }
     for group in groups {
         let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+    }
+}
+fn session(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let parent = nix::unistd::getpid();
+        // Only async-signal-safe operations run between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                nix::unistd::setsid().map_err(std::io::Error::from)?;
+                nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)
+                    .map_err(std::io::Error::from)?;
+                if nix::unistd::getppid() != parent {
+                    return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
+                }
+                Ok(())
+            });
+        }
     }
 }
 fn io(error: std::io::Error) -> Error {
@@ -252,7 +272,6 @@ impl Local {
             }
             for key in [
                 "user",
-                "healthCheck",
                 "restartPolicy",
                 "secrets",
                 "environmentFiles",
@@ -297,6 +316,11 @@ impl Local {
             let index = *order.get(position).ok_or_else(|| Error::internal("Invalid local container checkpoint"))?;
             let container = internal["definition"]["containerDefinitions"][index].clone();
             let init = position + 1 < order.len();
+            if internal["localTaskStarted"] == true && !known.contains(&arn) {
+                if let (Some(pid),Some(saved))=(internal["localHealthPid"].as_u64(),internal["localHealthStartTime"].as_str()) {
+                    if start_time(pid as u32).as_deref()==Some(saved) || !Path::new(&format!("/proc/{pid}")).exists() { kill_session(pid as u32); }
+                }
+            }
             let process_directory = if order.len() == 1 { directory.clone() } else { directory.join(format!("container-{index}")) };
             let draining = balancers::drain(tasks, &task, &internal)?;
             let mut exit = internal["localExit"].as_i64().map(|v| v as i32);
@@ -351,6 +375,18 @@ impl Local {
                 }
             }
             if let Some(process) = running.get_mut(&arn) {
+                if task["desiredStatus"] == "STOPPED" { process.health=None; }
+                if let Some(check)=&mut process.health {
+                    task["containers"][index]["healthStatus"]=json!(check.tick());
+                    let pid=check.pid();
+                    if internal["localHealthPid"] != json!(pid) {
+                        internal["localHealthPid"]=json!(pid);
+                        internal["localHealthStartTime"]=json!(check.start_time());
+                        tasks.store.lock()?.execute("UPDATE ecs_tasks SET internal=json_set(internal,'$.localHealthPid',?1,'$.localHealthStartTime',?2) WHERE arn=?3",
+                            params![pid,internal["localHealthStartTime"].as_str(),arn])?;
+                    }
+                }
+                task["healthStatus"]=json!(health::task_status(internal["definition"]["containerDefinitions"].as_array().expect("containers"),task["containers"].as_array().expect("containers")));
                 if task["desiredStatus"] == "STOPPED" && !draining && process.stopping.is_none() {
                     let _ = killpg(Pid::from_raw(process.pid as i32), Signal::SIGTERM);
                     process.stopping = Some(Instant::now());
@@ -407,7 +443,7 @@ impl Local {
             if advance {
                 if process_directory.exists() { fs::remove_dir_all(&process_directory).map_err(io)?; }
                 internal["localContainer"] = json!(position + 1);
-                for key in ["localStarted", "localPid", "localStartTime", "localExit", "localFailure", "localLogOffset"] {
+                for key in ["localStarted", "localPid", "localStartTime", "localExit", "localFailure", "localLogOffset", "localHealthPid", "localHealthStartTime"] {
                     internal[key] = Value::Null;
                 }
             }
@@ -476,6 +512,8 @@ impl Local {
                 "localExit",
                 "localFailure",
                 "localLogOffset",
+                "localHealthPid",
+                "localHealthStartTime",
                 "cleaned",
             ] {
                 if let Some(value) = internal.get(key) {
@@ -599,22 +637,8 @@ impl Local {
                 );
             }
         }
-        #[cfg(target_os = "linux")]
-        {
-            let parent = nix::unistd::getpid();
-            // Only async-signal-safe operations run between fork and exec.
-            unsafe {
-                command.pre_exec(move || {
-                    nix::unistd::setsid().map_err(std::io::Error::from)?;
-                    nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)
-                        .map_err(std::io::Error::from)?;
-                    if nix::unistd::getppid() != parent {
-                        return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
-                    }
-                    Ok(())
-                });
-            }
-        }
+        let health = checks::Check::new(container, &command, &task_directory)?;
+        session(&mut command);
         let child = command.spawn().map_err(io)?;
         let pid = child
             .id()
@@ -623,6 +647,7 @@ impl Local {
             child,
             pid,
             stopping: None,
+            health,
         })
     }
     fn logs(

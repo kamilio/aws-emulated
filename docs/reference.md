@@ -4491,8 +4491,9 @@ memory limits. It accepts a linear chain of nonessential init programs with SUCC
 dependencies followed by one essential runtime, regardless of declaration order. Anonymous
 task volumes share files across these programs through complete path arguments, environment
 values and working directories. Read-only mounts and paths embedded in code are unsupported.
-Entrypoints naming another executable, health checks, parallel programs, other dependency
-conditions and secrets are rejected. Fixed matching TCP host/container ports on the essential
+Entrypoints naming another executable, parallel programs, other dependency conditions and
+secrets are rejected. Container health checks run CMD or CMD-SHELL programs with the task
+environment and working directory. Fixed matching TCP host/container ports on the essential
 runtime support local ELB forwarding and local Cloud Map discovery with loopback addresses.
 The installed program must listen on loopback; mappings do not create listeners.
 Dynamic ports, port translation, UDP, port ranges, remote ELB ownership and remote Cloud Map
