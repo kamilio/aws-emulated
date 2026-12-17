@@ -1,7 +1,11 @@
 //! Persistent Kinesis streams and ordered shard records.
 pub mod cbor;
-mod consumers;
 mod capacity;
+mod channels;
+mod consumers;
+mod queues;
+#[cfg(feature = "s3")]
+pub use channels::deliver_channels;
 #[cfg(feature = "discovery")]
 pub(crate) mod discovered;
 pub(crate) mod encryption;
@@ -260,6 +264,8 @@ struct Stream {
 }
 fn load(db: &Connection, ctx: &Context, input: &Value) -> Result<Stream, Error> {
     capacity::settle(db,ctx)?;
+    queues::settle(db)?;
+    channels::settle(db)?;
     if input.get("StreamId").is_some() {
         return Err(Error::unsupported("Kinesis StreamId addressing"));
     }
@@ -290,7 +296,7 @@ fn load(db: &Connection, ctx: &Context, input: &Value) -> Result<Stream, Error> 
         row.ok_or_else(|| Error::new("ResourceNotFoundException", "Stream not found"))?;
     let mut doc: Value = serde_json::from_str(&doc)?;
     doc["ConsumerCount"] = json!(db.query_row(
-        "SELECT count(*) FROM kinesis_consumers WHERE stream=?1",
+        "SELECT (SELECT count(*) FROM kinesis_consumers WHERE stream=?1)+(SELECT count(*) FROM kinesis_queues WHERE stream=?1)",
         [id],
         |r| r.get::<_, i64>(0)
     )?);
@@ -404,6 +410,8 @@ fn handle_prepared(
     )?;
     capacity::settle(&tx,ctx)?;
     let result = match action {
+        action if channels::handles(action, input) => channels::handle(&tx, ctx, action, input)?,
+        action if queues::handles(action, input) => queues::handle(&tx, ctx, action, input)?,
         "CreateStream" => {
             let name = required(input, "StreamName")?;
             if !valid_name(name) {
@@ -553,6 +561,7 @@ fn handle_prepared(
                     json!({"StreamDescription":stream.doc})
                 }
                 "DeleteStream" => {
+                    attached(&tx, stream.id)?;
                     if input
                         .get("EnforceConsumerDeletion")
                         .is_some_and(|v| !v.is_boolean())
@@ -615,6 +624,9 @@ fn handle_prepared(
                 "UpdateStreamMode" => {
                     required(&input["StreamModeDetails"], "StreamMode")?;
                     let mode=stream_mode(input)?;
+                    if mode == "PROVISIONED" {
+                        attached(&tx, stream.id)?;
+                    }
                     if mode=="PROVISIONED" && stream.doc["RecordDistributionStrategy"]=="AUTO" {
                         return Err(invalid("Switch to USER_PARTITION_KEY before provisioned mode"));
                     }
@@ -834,4 +846,15 @@ pub async fn http_discovered(
             respond(Err(error))
         }
     })
+}
+
+fn attached(db: &Connection, stream: i64) -> Result<(), Error> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM kinesis_queues WHERE stream=?1) OR EXISTS(SELECT 1 FROM kinesis_channels WHERE stream=?1)",
+        [stream],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(Error::new("ResourceInUseException", "Delete attached queues and channels first"));
+    }
+    Ok(())
 }

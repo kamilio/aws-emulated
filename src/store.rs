@@ -343,6 +343,31 @@ impl Store {
             CREATE INDEX IF NOT EXISTS kinesis_records_stream_shard ON kinesis_records(stream,shard,seq);
             CREATE INDEX IF NOT EXISTS kinesis_records_stream_seq ON kinesis_records(stream,seq);
             CREATE INDEX IF NOT EXISTS kinesis_records_retention ON kinesis_records(stream,arrival);
+            CREATE TABLE IF NOT EXISTS kinesis_channels(
+                arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
+                stream INTEGER NOT NULL REFERENCES kinesis_streams(id) ON DELETE CASCADE,
+                document TEXT NOT NULL, tags TEXT NOT NULL, cursor INTEGER NOT NULL,
+                ready REAL NOT NULL, next_delivery REAL NOT NULL, UNIQUE(account,region,name)
+            );
+            CREATE INDEX IF NOT EXISTS kinesis_channels_due ON kinesis_channels(next_delivery);
+            CREATE INDEX IF NOT EXISTS kinesis_channels_stream ON kinesis_channels(stream);
+            CREATE TABLE IF NOT EXISTS kinesis_queues(
+                arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
+                stream INTEGER NOT NULL REFERENCES kinesis_streams(id) ON DELETE CASCADE,
+                document TEXT NOT NULL, tags TEXT NOT NULL, start_seq INTEGER NOT NULL,
+                start_time REAL NOT NULL, ready REAL NOT NULL, UNIQUE(account,region,name)
+            );
+            CREATE INDEX IF NOT EXISTS kinesis_queues_stream ON kinesis_queues(stream);
+            CREATE TABLE IF NOT EXISTS kinesis_queue_records(
+                queue TEXT NOT NULL REFERENCES kinesis_queues(arn) ON DELETE CASCADE,
+                seq INTEGER NOT NULL REFERENCES kinesis_records(seq) ON DELETE CASCADE,
+                receipt TEXT, visible REAL NOT NULL DEFAULT 0, received INTEGER NOT NULL DEFAULT 0,
+                first_received REAL, dead INTEGER NOT NULL DEFAULT 0, acknowledged INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(queue,seq)
+            );
+            CREATE INDEX IF NOT EXISTS kinesis_queue_receipts ON kinesis_queue_records(queue,receipt) WHERE receipt IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS kinesis_queue_records_seq ON kinesis_queue_records(seq);
+            CREATE INDEX IF NOT EXISTS kinesis_queue_visible ON kinesis_queue_records(queue,acknowledged,dead,visible,seq);
             CREATE TABLE IF NOT EXISTS kinesis_tokens (token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,document TEXT NOT NULL,expires REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS kinesis_tokens_expiry ON kinesis_tokens(expires);
             CREATE TABLE IF NOT EXISTS kinesis_consumers(id INTEGER PRIMARY KEY AUTOINCREMENT,stream INTEGER NOT NULL REFERENCES kinesis_streams(id) ON DELETE CASCADE,name TEXT NOT NULL,arn TEXT NOT NULL UNIQUE,document TEXT NOT NULL,tags TEXT NOT NULL,UNIQUE(stream,name));
@@ -916,6 +941,15 @@ impl Store {
                 message TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS logs_event_order ON logs_events(stream_id,timestamp,ingested,id);
+            CREATE TABLE IF NOT EXISTS logs_transformers (
+                group_id TEXT PRIMARY KEY REFERENCES logs_groups(id) ON DELETE CASCADE,
+                created INTEGER NOT NULL, modified INTEGER NOT NULL, document TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS logs_transformed_events (
+                event_id INTEGER PRIMARY KEY REFERENCES logs_events(id) ON DELETE CASCADE,
+                message TEXT NOT NULL, kms_key TEXT, ciphertext BLOB, encryption_id TEXT,
+                message_bytes INTEGER, kms_remote INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS logs_destinations (
                 id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
                 document TEXT NOT NULL,tags TEXT NOT NULL,remote INTEGER NOT NULL DEFAULT 0,
@@ -1199,6 +1233,11 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS dynamodb_contributor_insights (
+                table_id INTEGER NOT NULL REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
+                index_name TEXT NOT NULL DEFAULT '', document TEXT NOT NULL,
+                PRIMARY KEY(table_id,index_name)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS dynamodb_kinesis_destinations (
                 table_id INTEGER PRIMARY KEY REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
                 stream_arn TEXT NOT NULL, stream_id INTEGER NOT NULL, status TEXT NOT NULL, precision TEXT NOT NULL,

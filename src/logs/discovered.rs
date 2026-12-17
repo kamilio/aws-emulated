@@ -165,7 +165,22 @@ async fn put(
                 remote: true,
             });
         }
-        if !records.is_empty() {
+        for ((timestamp,_),message) in pending.accepted.iter().zip(&pending.transformed) {
+            if let Some(message)=message {
+                let id=uuid::Uuid::new_v4().to_string();
+                records.push(json!({"KeyId":key,"Plaintext":STANDARD.encode(message.as_bytes()),"EncryptionContext":encryption::context(required(&pending.group,"logGroupArn")?, &pending.stream, &id, *timestamp, pending.now)}));
+                stored.push(Stored{key:Some(key.to_owned()),ciphertext:None,id:Some(id),bytes:Some(message.len() as u32),remote:true});
+            }
+        }
+        let mut offset=0;
+        while offset<records.len() {
+            let mut end=offset;let mut bytes=0;
+            while end<records.len() && end-offset<10000 {
+                let size=records[end]["Plaintext"].as_str().expect("encoded message").len();
+                if end>offset && bytes+size>4*1024*1024 {break;}
+                bytes+=size;end+=1;
+            }
+            let records=&records[offset..end];let stored=&mut stored[offset..end];offset=end;
             let response = services
                 .ok_or_else(unavailable)?
                 .json(
@@ -191,12 +206,14 @@ async fn put(
                 );
             }
         }
+        let mut extra=stored.split_off(pending.accepted.len()).into_iter();
+        let transformed_stored=pending.transformed.iter().map(|message|message.as_ref().map(|_|extra.next().expect("encrypted transformed record"))).collect();
         let result = {
             let mut db = store.lock()?;
             let tx = db.transaction()?;
             authorization::check(&tx, ctx, "PutLogEvents", input)?;
             expire_events(&tx, ctx)?;
-            let result = events::commit_put(&tx, ctx, input, pending, stored);
+            let result = events::commit_put(&tx, ctx, input, pending, stored, transformed_stored);
             if result.is_ok() {
                 tx.commit()?;
             }

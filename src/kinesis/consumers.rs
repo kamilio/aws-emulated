@@ -85,10 +85,11 @@ pub(super) fn handle(
                     "Consumer is already registered",
                 ));
             }
-            if stream.doc["ConsumerCount"].as_u64().unwrap_or(0) >= 20 {
+            let limit = if capacity::account(db, ctx)?["Status"] == "DISABLED" { 20 } else { 50 };
+            if stream.doc["ConsumerCount"].as_u64().unwrap_or(0) >= limit {
                 return Err(Error::new(
                     "LimitExceededException",
-                    "A stream supports at most 20 registered consumers",
+                    "Stream registered-consumer limit reached",
                 ));
             }
             let tags = match input.get("Tags") {

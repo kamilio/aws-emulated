@@ -24,6 +24,7 @@ pub async fn handle(
 ) -> Result<Value, Error> {
     validate_request(input)?;
     match action {
+        "ReceiveQueueRecords" | "ReceiveDeadLetterQueueRecords" => queues::receive(store,ctx,action,input).await,
         "StartStreamEncryption" | "StopStreamEncryption" => {
             configure(store, ctx, action, input, services).await
         }

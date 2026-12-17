@@ -185,6 +185,7 @@ pub(super) fn handle(
             let mut old = stored(db, table, key)?;
             let old_size = old.as_mut().map(values::item).transpose()?.unwrap_or(0);
             if !write {
+                super::insights::read(db,table,"",&args["Key"],units(old_size,4096))?;
                 total_size += old_size;
                 let mut response = json!({});
                 if let Some(old) = old {
@@ -216,6 +217,11 @@ pub(super) fn handle(
             let mut new = stored(db, table, key)?;
             let new_size = new.as_mut().map(values::item).transpose()?.unwrap_or(0);
             let size = old_size.max(new_size);
+            if operation=="ConditionCheck" {super::insights::read(db,table,"",&args["Key"],units(old_size,4096))?;}else{
+                // The operation already recorded ordinary write capacity; a
+                // transactional write consumes one additional capacity unit set.
+                super::insights::read(db,table,"",new.as_ref().or(old.as_ref()).unwrap_or(&args["Key"]),units(size,1024)*1.5)?;
+            }
             charge(&mut replay_charges, table, units(size, 4096), 0.0, capacity);
             if operation == "ConditionCheck" {
                 charge(&mut charges, table, units(old_size, 4096), 0.0, capacity);

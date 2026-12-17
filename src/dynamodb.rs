@@ -3,6 +3,7 @@ pub(crate) mod authorization;
 mod backups;
 mod exports;
 mod imports;
+mod insights;
 pub use imports::import_pending;
 pub use exports::export_pending;
 mod expressions;
@@ -157,6 +158,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "CreateTable" => create(&tx, ctx, input)?,
         "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => policy::handle(&tx, ctx, action, input)?,
         "RestoreTableToPointInTime" => pitr::restore(&tx, ctx, input)?,
+        "UpdateContributorInsights" | "DescribeContributorInsights" | "ListContributorInsights" => insights::handle(&tx,ctx,action,input)?,
         "ImportTable" | "DescribeImport" | "ListImports" => imports::handle(&tx,ctx,action,input)?,
         "ExportTableToPointInTime" | "DescribeExport" | "ListExports" => exports::handle(&tx, ctx, action, input)?,
         "CreateBackup" | "DescribeBackup" | "ListBackups" | "DeleteBackup" | "RestoreTableFromBackup" => backups::handle(&tx, ctx, action, input)?,
@@ -229,6 +231,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     }
                     let mut description = describe(&tx, &table)?;
                     streams::close(&tx, &table)?;
+                    insights::remove(&tx,&table)?;
                     tx.execute("DELETE FROM dynamodb_tables WHERE id=?1", [table.id])?;
                     description["TableStatus"] = json!("DELETING");
                     json!({"TableDescription":description})
@@ -281,6 +284,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         }
                     }
                     indexes::update(&mut table, input)?;
+                    insights::prune(&tx,&table)?;
                     streams::configure(&tx, ctx, &mut table, input)?;
                     save(&tx, &table)?;
                     json!({"TableDescription":describe(&tx,&table)?})
@@ -649,8 +653,8 @@ fn item_action(
     let mut result = json!({});
     if action == "GetItem" {
         projection(input, json!({}))?;
-        if let Some(old) = old {
-            result["Item"] = projection(input, old)?;
+        if let Some(old) = &old {
+            result["Item"] = projection(input, old.clone())?;
         }
     } else {
         condition(input, old.as_ref())?;
@@ -671,6 +675,9 @@ fn item_action(
             )?;
         }
     }
+    if action=="GetItem" {insights::read(db,table,"",&value,(old_size as f64/4096.0).ceil().max(1.0)*if input["ConsistentRead"]==true{1.0}else{0.5})?;}
+    else if action=="DeleteItem" && old.is_none(){insights::read(db,table,"",&value,3.0)?;}
+    else {insights::write(db,table,old.as_ref(),if action=="PutItem"{Some(&value)}else{None},(size.max(old_size) as f64/1024.0).ceil().max(1.0))?;}
     if capacity != "NONE" {
         result["ConsumedCapacity"] = json!({"TableName":table.description["TableName"],"CapacityUnits":if action=="GetItem"{(old_size as f64/4096.0).ceil().max(1.0) * if input["ConsistentRead"]==true{1.0}else{0.5}}else{(size.max(old_size) as f64/1024.0).ceil().max(1.0)}});
     }

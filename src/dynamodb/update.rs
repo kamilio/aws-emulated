@@ -181,6 +181,7 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
     condition(input, old.as_ref())?;
     db.execute("INSERT INTO dynamodb_items(table_id,key,item,size) VALUES(?1,?2,?3,?4) ON CONFLICT(table_id,key) DO UPDATE SET item=excluded.item,size=excluded.size",params![table.id,key,item.to_string(),size as i64])?;
     super::streams::emit(db, table, &key, old.as_ref(), Some(&item), false)?;
+    super::insights::write(db,table,old.as_ref(),Some(&item),(size.max(old_size) as f64/1024.0).ceil().max(1.0))?;
     let mut result = json!({});
     let returned = match return_values {
         "ALL_OLD" => old,

@@ -429,6 +429,7 @@ pub(crate) fn ingest(
     ctx: &Context,
     group: &str,
     events: &[(i64, &str)],
+    transformed_metrics: &[(i64, &str)],
 ) -> Result<(), Error> {
     if events.is_empty() {
         return Ok(());
@@ -442,6 +443,9 @@ pub(crate) fn ingest(
     let mut rules = Vec::new();
     for (id, document) in saved {
         let document: Value = serde_json::from_str(&document)?;
+        if document["ManagedRule"] == true {
+            continue;
+        }
         let definition: Value = serde_json::from_str(
             document["Definition"]
                 .as_str()
@@ -449,31 +453,49 @@ pub(crate) fn ingest(
         )?;
         let rule = Rule::parse(&definition)?;
         if rule.applies(ctx, group) {
-            rules.push((id, rule));
+            rules.push((id, rule, document["ApplyOnTransformedLogs"] == true));
         }
     }
     if rules.is_empty() {
         return Ok(());
     }
     super::expire(db)?;
-    let json_needed = rules.iter().any(|(_, rule)| !rule.clf);
-    let clf_needed = rules.iter().any(|(_, rule)| rule.clf);
+    let json_needed = rules.iter().any(|(_, rule, _)| !rule.clf);
+    let clf_needed = rules.iter().any(|(_, rule, _)| rule.clf);
     let mut insert=db.prepare("INSERT INTO cloudwatch_contributor_events(rule_id,timestamp,keys,value) VALUES(?1,?2,?3,?4)")?;
-    for (timestamp, message) in events {
-        let json = if json_needed {
-            serde_json::from_str::<Value>(message).ok()
-        } else {
-            None
-        };
-        let common = if clf_needed { clf(message) } else { None };
-        for (id, rule) in &rules {
-            let event = if rule.clf {
-                common.as_ref()
+    for (transformed, events) in [
+        (false, events),
+        (
+            true,
+            if transformed_metrics.is_empty() {
+                events
             } else {
-                json.as_ref()
+                transformed_metrics
+            },
+        ),
+    ] {
+        if !rules.iter().any(|(_, _, mode)| *mode == transformed) {
+            continue;
+        }
+        for (timestamp, message) in events {
+            let json = if json_needed {
+                serde_json::from_str::<Value>(message).ok()
+            } else {
+                None
             };
-            if let Some((keys, value)) = event.and_then(|event| rule.contribution(event)) {
-                insert.execute(params![id, *timestamp as f64 / 1000.0, keys, value])?;
+            let common = if clf_needed { clf(message) } else { None };
+            for (id, rule, mode) in &rules {
+                if *mode != transformed {
+                    continue;
+                }
+                let event = if rule.clf {
+                    common.as_ref()
+                } else {
+                    json.as_ref()
+                };
+                if let Some((keys, value)) = event.and_then(|event| rule.contribution(event)) {
+                    insert.execute(params![id, *timestamp as f64 / 1000.0, keys, value])?;
+                }
             }
         }
     }

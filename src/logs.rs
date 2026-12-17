@@ -12,6 +12,7 @@ mod destinations;
 mod discovered;
 mod encryption;
 mod events;
+mod transformers;
 mod exports;
 pub use exports::start_worker as start_export_worker;
 mod emf;
@@ -442,6 +443,7 @@ fn dispatch_prepared(
         }
         "DescribeLogStreams" => describe_streams(db, ctx, input)?,
         "PutLogEvents" => events::put(db, ctx, input)?,
+        "PutTransformer" | "GetTransformer" | "DeleteTransformer" | "TestTransformer" => transformers::handle(db,ctx,action,input)?,
         "TestMetricFilter" => filter::test(input)?,
         "PutMetricFilter" | "DescribeMetricFilters" | "DeleteMetricFilter" => {
             metrics::handle(db, ctx, action, input)?

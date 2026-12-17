@@ -100,3 +100,21 @@ def test_clf_contributors_aliases_quotes_numeric_values_and_arn_scope(emulator,n
         '127.0.0.1 - user [10/Oct/2000:13:55:36 -0700] "GET /unterminated 200 999'])
     assert contributions(cw,name)=={('127.0.0.1',):400}
     assert contributions(cw,name+'-count')=={('127.0.0.1',):4}
+
+
+def test_contributors_choose_transformed_or_original_ingestion_and_restart(emulator,name):
+    process,endpoint,_=emulator();logs=client(endpoint);cw=service(endpoint,'cloudwatch');setup(logs,name)
+    logs.put_transformer(logGroupIdentifier=name,transformerConfig=[{'parseJSON':{}},{'upperCaseString':{'withKeys':['client']}}])
+    for transformed in [False,True]:
+        cw.put_insight_rule(RuleName=name+str(transformed),RuleDefinition=json.dumps(definition(name)),ApplyOnTransformedLogs=transformed)
+    put(logs,name,[{'client':'mixed'}])
+    assert contributions(cw,name+'False')=={('mixed',):1}
+    assert contributions(cw,name+'True')=={('MIXED',):1}
+    process.kill();process.wait(timeout=10);emulator()
+    put(logs,name,[{'client':'mixed'}])
+    assert contributions(cw,name+'False')=={('mixed',):2}
+    assert contributions(cw,name+'True')=={('MIXED',):2}
+    logs.delete_transformer(logGroupIdentifier=name)
+    put(logs,name,[{'client':'fallback'}])
+    assert contributions(cw,name+'False')=={('mixed',):2,('fallback',):1}
+    assert contributions(cw,name+'True')=={('MIXED',):2,('fallback',):1}

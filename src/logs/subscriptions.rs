@@ -127,7 +127,7 @@ fn handle_validated(
         optional(input, "filterPattern")?.ok_or_else(|| invalid("filterPattern is required"))?;
     filter::Pattern::parse(pattern)?;
     if boolean(input, "applyOnTransformedLogs", false)? {
-        return Err(Error::unsupported("Log transformers"));
+        transformers::require(db,&group_id)?;
     }
     for key in ["emitSystemFields", "fieldSelectionCriteria"] {
         if input.get(key).is_some() {
@@ -219,7 +219,7 @@ fn handle_validated(
         doc["roleArn"] = json!(role);
     }
     if input.get("applyOnTransformedLogs").is_some() {
-        doc["applyOnTransformedLogs"] = json!(false);
+        doc["applyOnTransformedLogs"] = input["applyOnTransformedLogs"].clone();
     }
     db.execute("INSERT INTO logs_subscription_filters(group_id,name,document,remote,revision,destination_id) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(group_id,name) DO UPDATE SET document=excluded.document,remote=excluded.remote,revision=excluded.revision,destination_id=excluded.destination_id,disabled_until=0,last_error=NULL",params![group_id,name,doc.to_string(),remote,uuid::Uuid::new_v4().to_string(),resolved.as_ref().map(|v| &v.0)])?;
     Ok(json!({}))
@@ -232,6 +232,7 @@ pub(super) fn ingest(
     group_name: &str,
     stream: &str,
     events: &[Value],
+    transformed: &[Value],
 ) -> Result<(), Error> {
     if events.is_empty() {
         return Ok(());
@@ -267,7 +268,8 @@ pub(super) fn ingest(
         let pattern = filter::Pattern::parse(
             optional(&config, "filterPattern")?.ok_or_else(|| invalid("Missing filterPattern"))?,
         )?;
-        let matched = events
+        let selected=if config["applyOnTransformedLogs"]==true&&!transformed.is_empty(){transformed}else{events};
+        let matched = selected
             .iter()
             .filter(|v| pattern.matches(v["message"].as_str().expect("log message")))
             .cloned()

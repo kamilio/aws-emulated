@@ -89,7 +89,7 @@ pub(super) fn describe(
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut total = 0_u64;
     loop {
-        let response = events::read(db, ctx, "FilterLogEvents", &query, prepared)?;
+        let response = events::read(db, ctx, "GetLogGroupFields", &query, prepared)?;
         for event in response["events"].as_array().expect("events") {
             total += 1;
             let mut names: BTreeSet<String> = [

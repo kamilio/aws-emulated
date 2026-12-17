@@ -50,6 +50,7 @@ pub(super) fn handle(
 fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let name = required(input, "RuleName")?;
     valid_name(name)?;
+    if let Ok((_,doc))=load(db,ctx,name){if doc["ManagedRule"]==true{return Err(invalid("Provider rules must be changed through their owning service"));}}
     let raw = required(input, "RuleDefinition")?;
     if raw.len() > 8192 || !raw.is_ascii() {
         return Err(invalid(
@@ -238,4 +239,46 @@ fn tags(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
     }
     db.execute("UPDATE cloudwatch_contributor_rules SET tags=?4 WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name,serde_json::to_string(&tags)?])?;
     Ok(json!({}))
+}
+
+/// Native service providers share the rule catalog and report engine, without
+/// pretending their observations originated from CloudWatch Logs.
+pub(crate) fn create_provider(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    definition: &Value,
+) -> Result<String, Error> {
+    valid_name(name)?;
+    if load(db, ctx, name).is_ok() {
+        return Err(invalid("Contributor rule already exists"));
+    }
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM cloudwatch_contributor_rules WHERE account=?1 AND region=?2",
+        params![ctx.account, ctx.region],
+        |r| r.get(0),
+    )?;
+    if count >= 100 {
+        return Err(Error::new(
+            "LimitExceeded",
+            "Contributor Insights rule quota exceeded",
+        ));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let doc = json!({"Name":name,"State":"ENABLED","Schema":"DynamoDBContributorInsightsRule/1","Definition":definition.to_string(),"ManagedRule":true,"ApplyOnTransformedLogs":false});
+    db.execute("INSERT INTO cloudwatch_contributor_rules(id,account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5,'{}')",params![id,ctx.account,ctx.region,name,doc.to_string()])?;
+    Ok(id)
+}
+pub(crate) fn delete_provider(db: &Connection, id: &str) -> Result<(), Error> {
+    db.execute("DELETE FROM cloudwatch_contributor_rules WHERE id=?1 AND json_extract(document,'$.ManagedRule')=1",[id])?;
+    Ok(())
+}
+pub(crate) fn observe_provider(
+    db: &Connection,
+    id: &str,
+    keys: &[String],
+    value: f64,
+) -> Result<(), Error> {
+    db.execute("INSERT INTO cloudwatch_contributor_events(rule_id,timestamp,keys,value) SELECT id,?2,?3,?4 FROM cloudwatch_contributor_rules WHERE id=?1 AND json_extract(document,'$.ManagedRule')=1 AND json_extract(document,'$.State')='ENABLED'",params![id,now(),serde_json::to_string(keys)?,value])?;
+    Ok(())
 }

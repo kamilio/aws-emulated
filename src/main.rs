@@ -1152,7 +1152,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tracing::error!(%error,"S3 lifecycle expiration failed");
                 }
                 let inventory_app = app.clone();
-                match tokio::task::spawn_blocking(move || aws_mock::s3::inventory_tick(&inventory_app.store)).await {
+                match tokio::task::spawn_blocking(move || {
+                    #[cfg(feature = "kinesis")]
+                    if let Err(error) = aws_mock::kinesis::deliver_channels(&inventory_app.store) {
+                        tracing::error!(%error,"Kinesis channel delivery failed; will retry");
+                    }
+                    aws_mock::s3::inventory_tick(&inventory_app.store)
+                }).await {
                     Ok(Ok(_)) => {},
                     Ok(Err(error)) => tracing::error!(%error,"S3 inventory progress failed; will retry"),
                     Err(error) => tracing::error!(%error,"S3 inventory worker failed"),

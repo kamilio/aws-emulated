@@ -246,3 +246,60 @@ def test_disable_drains_a_thousand_accepted_batch_writes(emulator):
     assert {event['dynamodb']['Keys']['pk']['S'] for event in events} == expected
     assert all(event['eventName'] == 'INSERT' for event in events)
     assert scalar(state, 'SELECT count(*) FROM dynamodb_kinesis_records') == 0
+
+
+def test_thousand_changes_fan_out_to_queue_and_gzip_s3_after_restart(emulator):
+    import gzip
+    from test_kinesis_queues_channels import stream, queue, channel, receive
+
+    process, endpoint, state = emulator()
+    ddb, kds, s3 = client(endpoint), service(endpoint, 'kinesis'), service(endpoint, 's3')
+    description = table(ddb)
+    source = stream(kds)
+    s3.create_bucket(Bucket='archive-records')
+    work = queue(kds, source)
+    channel(kds, source, compression='GZIP', kind='JSON')
+    ddb.enable_kinesis_streaming_destination(TableName=description['TableArn'], StreamArn=source)
+    destination(ddb)
+    expected = {f'item-{index:04}' for index in range(1000)}
+    for batch in range(40):
+        result = ddb.batch_write_item(RequestItems={'records': [
+            {'PutRequest': {'Item': {'pk': {'S': f'item-{index:04}'}}}}
+            for index in range(batch * 25, (batch + 1) * 25)
+        ]})
+        assert result['UnprocessedItems'] == {}
+    process.kill(); process.wait(timeout=10); emulator()
+
+    queued, record_ids = [], []
+    deadline = time.monotonic() + 30
+    while len(queued) < 1000:
+        assert time.monotonic() < deadline, len(queued)
+        batch = receive(kds, work, Limit=10)
+        if not batch:
+            continue
+        queued.extend(json.loads(record['Data']) for record in batch)
+        record_ids.extend(record['RecordId'] for record in batch)
+        result = kds.acknowledge_queue_records(QueueARN=work, Entries=[
+            {'ReceiptHandle': record['ReceiptHandle']} for record in batch
+        ])
+        assert result['Failed'] == [] and len(result['Successful']) == len(batch)
+    assert len(queued) == len(set(record_ids)) == 1000
+    assert receive(kds, work) == []
+
+    def archived():
+        events = []
+        for page in s3.get_paginator('list_objects_v2').paginate(Bucket='archive-records'):
+            for obj in page.get('Contents', []):
+                assert not obj['Key'].startswith('errors/'), obj['Key']
+                body = s3.get_object(Bucket='archive-records', Key=obj['Key'])['Body'].read()
+                events.extend(json.loads(line) for line in gzip.decompress(body).splitlines())
+        return events if len(events) >= 1000 else None
+
+    stored = until(archived)
+    source_events = [json.loads(record['Data']) for record in delivered(kds, 1000)]
+    for events in [source_events, queued, stored]:
+        assert len(events) == len({event['eventID'] for event in events}) == 1000
+        assert {event['dynamodb']['Keys']['pk']['S'] for event in events} == expected
+        assert all(event['eventName'] == 'INSERT' for event in events)
+    assert {event['eventID'] for event in source_events} == {event['eventID'] for event in queued} == {event['eventID'] for event in stored}
+    assert scalar(state, 'SELECT count(*) FROM dynamodb_kinesis_records') == 0

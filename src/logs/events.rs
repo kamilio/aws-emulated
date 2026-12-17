@@ -8,6 +8,8 @@ pub(super) struct Put<'a> {
     pub now: i64,
     pub accepted: Vec<(i64, &'a str)>,
     pub binding: (bool, String),
+    pub transformer: Option<String>,
+    pub transformed: Vec<Option<String>>,
     rejected: Value,
 }
 
@@ -70,6 +72,12 @@ pub(super) fn prepare_put<'a>(
     {
         return Err(invalid("Valid log events cannot span more than 24 hours"));
     }
+    let transformer=transformers::load(db,&group_id)?;
+    let pipeline=transformer.as_deref().map(serde_json::from_str::<Value>).transpose()?.as_ref().map(transformers::Pipeline::new).transpose()?;
+    let transformed=if let Some(pipeline)=pipeline {
+        let metadata=json!({"@logGroupName":group["logGroupName"],"@logStreamName":input["logStreamName"],"@aws.account":ctx.account,"@aws.region":ctx.region});
+        accepted.iter().map(|(_,message)|pipeline.apply(message,&metadata).ok()).collect()
+    }else{Vec::new()};
     let binding = encryption::binding(db, &group_id)?;
     Ok(Put {
         group_id,
@@ -78,6 +86,8 @@ pub(super) fn prepare_put<'a>(
         now,
         accepted,
         binding,
+        transformer,
+        transformed,
         rejected,
     })
 }
@@ -102,7 +112,8 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    commit_put(db, ctx, input, pending, stored)
+    let transformed=pending.accepted.iter().zip(&pending.transformed).map(|((time,_),message)|message.as_deref().map(|message|encryption::encrypt(db,ctx,&pending.group,&pending.stream,*time,pending.now,message)).transpose()).collect::<Result<Vec<_>,_>>()?;
+    commit_put(db, ctx, input, pending, stored, transformed)
 }
 
 pub(super) fn commit_put(
@@ -111,6 +122,7 @@ pub(super) fn commit_put(
     input: &Value,
     pending: Put<'_>,
     stored: Vec<encryption::Stored>,
+    transformed_stored: Vec<Option<encryption::Stored>>,
 ) -> Result<Value, Error> {
     let (current_id, current) = group(db, ctx, required(input, "logGroupName")?)?;
     let (id, mut metadata) = stream(db, &current_id, required(input, "logStreamName")?)?;
@@ -119,10 +131,11 @@ pub(super) fn commit_put(
         || encryption::binding(db, &current_id)? != pending.binding
         || current["retentionInDays"] != pending.group["retentionInDays"]
         || current["kmsKeyId"] != pending.group["kmsKeyId"]
+        || (pending.binding.0 && transformers::load(db,&current_id)? != pending.transformer)
     {
         return Err(encryption::changed());
     }
-    if stored.len() != pending.accepted.len() {
+    if stored.len() != pending.accepted.len() || transformed_stored.len() != pending.transformed.len() {
         return Err(Error::internal("Invalid encrypted Logs batch"));
     }
     let Put {
@@ -131,13 +144,18 @@ pub(super) fn commit_put(
         now,
         accepted,
         rejected,
+        transformed,
         ..
     } = pending;
     let mut subscription_events = Vec::with_capacity(accepted.len());
+    let mut transformed_events = Vec::with_capacity(transformed.len());
+    let mut transformed_stored = transformed_stored.into_iter();
     let mut insert = db.prepare(
         "INSERT INTO logs_events(stream_id,timestamp,ingested,message,kms_key,ciphertext,encryption_id,message_bytes,kms_remote) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
     )?;
-    for ((time, message), stored) in accepted.iter().zip(stored) {
+    for (index, ((time, message), stored)) in accepted.iter().zip(stored).enumerate() {
+        let transformed_message=transformed.get(index).and_then(Option::as_deref);
+        let transformed_stored=transformed_stored.next().flatten();
         insert.execute(params![
             id,
             time,
@@ -149,9 +167,12 @@ pub(super) fn commit_put(
             stored.bytes,
             stored.remote
         ])?;
-        subscription_events.push(
-            json!({"id":db.last_insert_rowid().to_string(),"timestamp":time,"message":message}),
-        );
+        let event_id=db.last_insert_rowid();
+        subscription_events.push(json!({"id":event_id.to_string(),"timestamp":time,"message":message}));
+        if !transformed.is_empty() {transformed_events.push(json!({"id":event_id.to_string(),"timestamp":time,"message":transformed_message.unwrap_or(message)}));}
+        if let (Some(message),Some(stored))=(transformed_message,transformed_stored){
+            db.execute("INSERT INTO logs_transformed_events(event_id,message,kms_key,ciphertext,encryption_id,message_bytes,kms_remote) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![event_id,if stored.key.is_some(){""}else{message},stored.key,stored.ciphertext,stored.id,stored.bytes,stored.remote])?;
+        }
     }
     super::subscriptions::ingest(
         db,
@@ -160,6 +181,7 @@ pub(super) fn commit_put(
         required(&group, "logGroupName")?,
         required(input, "logStreamName")?,
         &subscription_events,
+        &transformed_events,
     )?;
     if let (Some(first), Some(last)) = (accepted.first(), accepted.last()) {
         metadata["firstEventTimestamp"] = json!(
@@ -174,7 +196,8 @@ pub(super) fn commit_put(
         );
         metadata["lastIngestionTime"] = json!(now);
     }
-    super::metrics::ingest(db, ctx, &group_id, &accepted)?;
+    let transformed_metrics=accepted.iter().zip(&transformed).map(|((time,message),transformed)|(*time,transformed.as_deref().unwrap_or(message))).collect::<Vec<_>>();
+    super::metrics::ingest(db, ctx, &group_id, &accepted, &transformed_metrics)?;
     super::emf::ingest(db, ctx, &accepted)?;
     #[cfg(feature = "cloudwatch")]
     crate::cloudwatch::contributors::ingest::ingest(
@@ -182,6 +205,7 @@ pub(super) fn commit_put(
         ctx,
         required(&group, "logGroupName")?,
         &accepted,
+        &transformed_metrics,
     )?;
     let sequence = uuid::Uuid::new_v4().simple().to_string();
     metadata["uploadSequenceToken"] = json!(sequence);
@@ -254,7 +278,8 @@ pub(super) fn prepare_read(
     action: &str,
     input: &Value,
 ) -> Result<Read, Error> {
-    let filter = action == "FilterLogEvents";
+    let transformed = action == "GetLogGroupFields";
+    let filter = action == "FilterLogEvents" || transformed;
     let (group_id, group) = selected_group(db, ctx, input)?;
     if boolean(input, "unmask", false)? {
         return Err(Error::unsupported("Unmasked log events"));
@@ -299,6 +324,9 @@ pub(super) fn prepare_read(
         ));
     }
     let mut sql="SELECT e.id,e.timestamp,e.ingested,e.message,s.name,e.kms_key,e.ciphertext,e.encryption_id,e.message_bytes,e.kms_remote,s.id FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=? AND e.timestamp>=? AND e.timestamp".to_owned();
+    if transformed {
+        sql="SELECT e.id,e.timestamp,e.ingested,coalesce(t.message,e.message),s.name,coalesce(t.kms_key,e.kms_key),coalesce(t.ciphertext,e.ciphertext),coalesce(t.encryption_id,e.encryption_id),coalesce(t.message_bytes,e.message_bytes),coalesce(t.kms_remote,e.kms_remote),s.id FROM logs_events e LEFT JOIN logs_transformed_events t ON t.event_id=e.id JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=? AND e.timestamp>=? AND e.timestamp".to_owned();
+    }
     sql.push_str(if filter { "<=?" } else { "<?" });
     let mut args: Vec<rusqlite::types::Value> = vec![group_id.into(), start.into(), end.into()];
     if let Some(id) = &stream_id {

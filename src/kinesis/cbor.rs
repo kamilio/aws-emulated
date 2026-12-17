@@ -134,7 +134,7 @@ pub fn respond(action: &str, result: Result<Value, Error>) -> Response {
     };
     let result = (|| {
         let mut bytes = Vec::new();
-        ciborium::ser::into_writer(&encode(value, "", action == "GetRecords")?, &mut bytes)
+        ciborium::ser::into_writer(&encode(value, "", matches!(action,"GetRecords"|"ReceiveQueueRecords"|"ReceiveDeadLetterQueueRecords"))?, &mut bytes)
             .map_err(|_| Error::internal("Cannot encode CBOR response"))?;
         Ok::<_, Error>(bytes)
     })();

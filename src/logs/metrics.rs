@@ -190,7 +190,7 @@ pub(super) fn handle_bound(
         return Ok(json!({}));
     }
     if boolean(input, "applyOnTransformedLogs", false)? {
-        return Err(Error::unsupported("Log transformers"));
+        transformers::require(db,&id)?;
     }
     if let Some(criteria) = optional(input, "fieldSelectionCriteria")? {
         selection::selects(criteria, ctx)?;
@@ -258,7 +258,7 @@ pub(super) fn handle_bound(
     };
     let mut document = json!({"filterName":name,"logGroupName":required(input,"logGroupName")?,"filterPattern":source,"metricTransformations":[transformation],"creationTime":creation});
     if input.get("applyOnTransformedLogs").is_some() {
-        document["applyOnTransformedLogs"] = json!(false);
+        document["applyOnTransformedLogs"] = input["applyOnTransformedLogs"].clone();
     }
     for field in ["emitSystemFieldDimensions", "fieldSelectionCriteria"] {
         if let Some(value) = input.get(field) {
@@ -275,6 +275,7 @@ pub(super) fn ingest(
     ctx: &Context,
     group: &str,
     events: &[(i64, &str)],
+    transformed: &[(i64, &str)],
 ) -> Result<(), Error> {
     let mut stmt = db.prepare(
         "SELECT document,remote FROM logs_metric_filters WHERE group_id=?1 ORDER BY name",
@@ -301,7 +302,8 @@ pub(super) fn ingest(
         let expression = required(t, "metricValue")?;
         let literal = numeric(expression);
         let default = t["defaultValue"].as_f64();
-        for (timestamp, message) in events {
+        let selected=if config["applyOnTransformedLogs"]==true&&!transformed.is_empty(){transformed}else{events};
+        for (timestamp, message) in selected {
             let matched = pattern.matches(message);
             let extracted = if matched && literal.is_none() {
                 pattern.value(message, expression)
