@@ -1,4 +1,4 @@
-//! Stored document content and version metadata; documents are never executed.
+//! Stored document content and version metadata.
 use super::*;
 use sha2::{Digest, Sha256};
 

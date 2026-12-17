@@ -8,6 +8,7 @@ pub mod events;
 mod public;
 mod settings;
 mod documents;
+mod automation;
 mod inventory;
 mod instances;
 pub mod maintenance_windows;
@@ -84,6 +85,8 @@ fn handle_inner(
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
+        "StartAutomationExecution" | "StopAutomationExecution" | "SendAutomationSignal"
+        | "GetAutomationExecution" | "DescribeAutomationExecutions" | "DescribeAutomationStepExecutions" => automation::handle(&tx, ctx, action, input)?,
         "GetMaintenanceWindowExecution" | "GetMaintenanceWindowExecutionTask"
         | "GetMaintenanceWindowExecutionTaskInvocation" | "DescribeMaintenanceWindowExecutions"
         | "DescribeMaintenanceWindowExecutionTasks" | "DescribeMaintenanceWindowExecutionTaskInvocations"

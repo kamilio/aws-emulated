@@ -6,7 +6,7 @@ import pytest
 
 from test_launch_templates import error
 from test_ssm import client
-from test_ssm_automation_actions import complete, execution, start, update
+from test_ssm_automation_actions import complete, execution, start, update, wait_status
 
 
 def test_start_client_token_replays_and_rejects_changed_parameters(emulator):
@@ -33,7 +33,7 @@ def test_pause_requires_resume_signal_before_next_step(emulator):
         {'name': 'pause', 'action': 'aws:pause', 'inputs': {}},
         update('after', 'resumed'),
     ], {'result': {'type': 'String', 'default': 'before'}})
-    paused = execution(api, run)
+    paused = wait_status(api, run, "Waiting")
     assert paused['AutomationExecutionStatus'] == 'Waiting'
     assert paused['Variables']['result'] == ['before']
     api.send_automation_signal(AutomationExecutionId=run, SignalType='Resume', Payload={'StepName': ['pause']})
@@ -52,16 +52,16 @@ def test_interactive_start_step_runs_only_selected_step(emulator):
         'mainSteps': [update('first', 'first'), update('second', 'second')],
     }))
     run = api.start_automation_execution(DocumentName='interactive-control', Mode='Interactive')['AutomationExecutionId']
-    initial = execution(api, run)
+    initial = wait_status(api, run, "Waiting")
     assert initial['AutomationExecutionStatus'] == 'Waiting'
     assert initial['Variables']['result'] == ['initial']
     api.send_automation_signal(AutomationExecutionId=run, SignalType='StartStep', Payload={'StepName': ['first']})
-    first = execution(api, run)
+    first = wait_status(api, run, "Waiting")
     assert first['AutomationExecutionStatus'] == 'Waiting'
     assert first['Variables']['result'] == ['first']
     assert not any(s['StepName'] == 'second' and s['StepStatus'] == 'Success' for s in first['StepExecutions'])
     api.send_automation_signal(AutomationExecutionId=run, SignalType='StartStep', Payload={'StepName': ['second']})
-    second = execution(api, run)
+    second = wait_status(api, run, "Waiting")
     assert second['Variables']['result'] == ['second']
     assert [s['StepStatus'] for s in second['StepExecutions']] == ['Success', 'Success']
     api.stop_automation_execution(AutomationExecutionId=run, Type='Complete')
@@ -75,7 +75,7 @@ def test_cancel_sleep_prevents_later_steps(emulator):
         {'name': 'wait', 'action': 'aws:sleep', 'inputs': {'Duration': 'PT1H'}},
         update('after', 'unexpected'),
     ], {'result': {'type': 'String', 'default': 'initial'}})
-    assert execution(api, run)['AutomationExecutionStatus'] == 'InProgress'
+    wait_status(api, run, 'InProgress')
     api.stop_automation_execution(AutomationExecutionId=run, Type='Cancel')
     result = complete(api, run)
     assert result['AutomationExecutionStatus'] == 'Cancelled'
@@ -112,3 +112,14 @@ def test_unsupported_action_fails_or_continues_explicitly(emulator, continue_on_
     assert result['StepExecutions'][0]['FailureMessage']
     assert result['AutomationExecutionStatus'] == ('Success' if continue_on_failure else 'Failed')
     assert result['Variables']['result'] == ['continued' if continue_on_failure else 'initial']
+
+
+def test_cancelled_pause_cannot_resume(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    run = start(api, 'cancel-pause', [{'name': 'pause', 'action': 'aws:pause'}])
+    wait_status(api, run, 'Waiting')
+    api.stop_automation_execution(AutomationExecutionId=run)
+    error('InvalidAutomationSignalException', api.send_automation_signal,
+          AutomationExecutionId=run, SignalType='Resume', Payload={'StepName': ['pause']})
+    assert execution(api, run)['AutomationExecutionStatus'] == 'Cancelled'

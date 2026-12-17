@@ -68,3 +68,31 @@ def test_automation_stop_and_timeout_cancel_state_machine(emulator, cancel):
     result = complete(api, run)
     assert result['AutomationExecutionStatus'] == ('Cancelled' if cancel else 'TimedOut')
     assert workflows.describe_execution(executionArn=child)['status'] == 'ABORTED'
+
+
+def test_runbook_exports_and_reuses_child_outputs(emulator):
+    _, endpoint, _ = emulator()
+    api, workflows = client(endpoint), workflow_client(endpoint)
+    arn = machine(workflows)['stateMachineArn']
+    api.create_document(Name='reuse-output', DocumentType='Automation', Content=json.dumps({
+        'schemaVersion': '0.3', 'outputs': ['workflow.output', 'workflow.name'],
+        'variables': {'child': {'type': 'String', 'default': 'pending'}},
+        'mainSteps': [workflow_step(arn), {
+            'name': 'remember', 'action': 'aws:updateVariable',
+            'inputs': {'Name': 'variable:child', 'Value': '{{ workflow.name }}'},
+        }],
+    }))
+    run = api.start_automation_execution(DocumentName='reuse-output')['AutomationExecutionId']
+    result = complete(api, run)
+    assert result['AutomationExecutionStatus'] == 'Success'
+    assert result['Outputs']['workflow.name'] == result['Variables']['child'] == ['automation-child']
+    assert json.loads(result['Outputs']['workflow.output'][0]) == {'hello': 'world'}
+
+
+def test_express_fails_before_launch(emulator):
+    _, endpoint, _ = emulator()
+    api, workflows = client(endpoint), workflow_client(endpoint)
+    arn = machine(workflows, type='EXPRESS')['stateMachineArn']
+    result = complete(api, start(api, 'unsupported-express', [workflow_step(arn)]))
+    assert result['AutomationExecutionStatus'] == 'Failed'
+    assert 'Express' in result['FailureMessage']

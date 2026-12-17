@@ -30,7 +30,7 @@ fn missing() -> Error {
         "Maintenance window, target or task does not exist",
     )
 }
-fn timestamp() -> f64 {
+pub(super) fn timestamp() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")

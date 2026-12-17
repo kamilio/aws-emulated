@@ -19,6 +19,16 @@ def execution(api, run):
     return api.get_automation_execution(AutomationExecutionId=run)['AutomationExecution']
 
 
+def wait_status(api, run, expected):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        result = execution(api, run)
+        if result['AutomationExecutionStatus'] == expected:
+            return result
+        time.sleep(0.05)
+    raise AssertionError(result)
+
+
 def complete(api, run):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -80,8 +90,7 @@ def test_sleep_waits_then_resumes_and_past_timestamp_finishes(emulator):
         {'name': 'wait', 'action': 'aws:sleep', 'inputs': {'Duration': 'PT1S'}},
         {'name': 'past', 'action': 'aws:sleep', 'inputs': {'Timestamp': '2020-01-01T00:00:00Z'}},
     ])
-    result = execution(api, run)
-    assert result['AutomationExecutionStatus'] in ('InProgress', 'Waiting')
+    wait_status(api, run, 'InProgress')
     result = complete(api, run)
     assert result['AutomationExecutionStatus'] == 'Success'
     assert all(s['StepStatus'] == 'Success' for s in result['StepExecutions'])

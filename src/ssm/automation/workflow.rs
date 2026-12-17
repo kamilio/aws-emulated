@@ -16,6 +16,15 @@ pub(super) fn execute(
                 request[key] = value.clone();
             }
         }
+        let machine = crate::stepfunctions::request(
+            db,
+            ctx,
+            "DescribeStateMachine",
+            &json!({"stateMachineArn":request["stateMachineArn"]}),
+        )?;
+        if machine["type"] == "EXPRESS" {
+            return Err(Error::unsupported("Automation Express workflows"));
+        }
         let started = crate::stepfunctions::request(db, ctx, "StartExecution", &request)?;
         run["_Child"] = started["executionArn"].clone();
     }
@@ -32,6 +41,7 @@ pub(super) fn execute(
     let mut outputs = json!({});
     for key in [
         "executionArn",
+        "name",
         "status",
         "startDate",
         "stopDate",
