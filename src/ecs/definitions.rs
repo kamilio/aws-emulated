@@ -165,7 +165,10 @@ pub(super) fn purge(db: &Connection) -> Result<(), Error> {
             AND json_extract(ecs_tasks.document,'$.lastStatus')!='STOPPED')
         AND NOT EXISTS(SELECT 1 FROM ecs_services, json_each(ecs_services.document,'$.deployments') AS deployment
             WHERE json_extract(ecs_services.document,'$.status')!='INACTIVE'
-            AND json_extract(deployment.value,'$.taskDefinition')=ecs_task_definitions.arn)", [])?;
+            AND json_extract(deployment.value,'$.taskDefinition')=ecs_task_definitions.arn)
+        AND NOT EXISTS(SELECT 1 FROM ecs_services, json_each(ecs_services.document,'$.taskSets') AS taskset
+            WHERE json_extract(ecs_services.document,'$.status')!='INACTIVE'
+            AND json_extract(taskset.value,'$.taskDefinition')=ecs_task_definitions.arn)", [])?;
     Ok(())
 }
 

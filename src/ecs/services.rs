@@ -11,6 +11,7 @@ pub(crate) fn handle(
     network: Option<&Value>,
     balancers: Option<&Value>,
 ) -> Result<Value, Error> {
+    if action == "CreateService" && tasksets::external(input) { return tasksets::create_service(db, ctx, input); }
     if matches!(action, "CreateService" | "UpdateService")
         && input["deploymentConfiguration"]["alarms"]["enable"] == true
         && !cfg!(feature = "cloudwatch") && !discovered
@@ -120,6 +121,7 @@ pub(crate) fn handle(
                         observed_counts(db, ctx, &mut doc)?;
                         if !include.contains(&"TAGS") {
                             doc.as_object_mut().expect("service").remove("tags");
+                            if let Some(sets) = doc["taskSets"].as_array_mut() { for set in sets { set.as_object_mut().expect("set").remove("tags"); } }
                         }
                         docs.push(doc);
                     }
@@ -160,6 +162,7 @@ pub(crate) fn handle(
                     "Service is not active",
                 ));
             }
+            if tasksets::external(&doc) { return tasksets::update_service(db, ctx, &mut doc, &mut internal, input); }
             let definition = definitions::load(
                 db,
                 ctx,
@@ -391,7 +394,7 @@ fn update(db: &Connection, ctx: &Context, doc: &mut Value, input: &Value, defini
         runtime::validate_run(db, ctx, &request(doc), definition)
     }
 }
-fn request(doc: &Value) -> Value {
+pub(super) fn request(doc: &Value) -> Value {
     let mut input = json!({"cluster":doc["clusterArn"],"taskDefinition":doc["taskDefinition"],"group":format!("service:{}",doc["serviceName"].as_str().unwrap_or_default())});
     for field in [
         "launchType",
@@ -435,6 +438,7 @@ fn deploy(doc: &mut Value) {
     event(doc, "Started a new deployment");
 }
 fn observed_counts(db: &Connection, ctx: &Context, doc: &mut Value) -> Result<(), Error> {
+    if tasksets::external(doc) { return tasksets::observe(db, ctx, doc); }
     let mut statement = db.prepare("SELECT json_extract(document,'$.startedBy'), json_extract(document,'$.lastStatus'), count(*) FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(internal,'$.serviceArn')=?4 GROUP BY 1,2")?;
     let rows = statement
         .query_map(
@@ -558,6 +562,11 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
         let mut db = tasks.store.lock()?;
         let tx = db.transaction()?;
         let (mut doc, mut internal) = load(&tx, ctx, cluster, arn)?;
+        if tasksets::external(&doc) {
+            let pending = tasksets::prepare(&tx, ctx, &mut doc, &mut internal)?;
+            tx.commit()?;
+            pending
+        } else {
         if !cfg!(any(feature = "cloudwatch", feature = "discovery"))
             && doc["deploymentConfiguration"]["alarms"]["enable"] == true
             && doc["status"] == "ACTIVE"
@@ -967,6 +976,7 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
             drop(stmt);
             tx.commit()?;
             pending
+        }
         }
     };
     if !pending.is_object() {

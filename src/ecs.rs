@@ -40,6 +40,7 @@ mod secrets;
 pub(crate) mod services;
 mod volumes;
 mod traffic;
+mod tasksets;
 pub use runtime::Tasks;
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
@@ -60,6 +61,13 @@ pub async fn handle_discovered(
     let _traffic_operation = if matches!(action, "DeleteService" | "ContinueServiceDeployment" | "StopServiceDeployment") {
         Some(store.ecs_balancers.lock().await)
     } else { None };
+    let external_service = if action == "CreateService" { tasksets::external(input) }
+        else if action == "UpdateService" {
+            let db = store.lock()?;
+            let cluster = cluster(&db, ctx, input["cluster"].as_str().unwrap_or("default"))?;
+            services::load_optional(&db, ctx, required(&cluster, "clusterArn")?, required(input, "service")?)?.is_some_and(|(doc,_)| tasksets::external(&doc))
+        } else { false };
+    if external_service { return handle_checked(store, ctx, action, input, &[], services.is_some(), None, None, None); }
     let zones = discovery::check(store, ctx, action, input, services).await?;
     let network = network::check(store, ctx, action, input, services).await?;
     let balancers = balancers::discovered::check(store, ctx, action, input, network.as_ref(), services).await?;
@@ -244,7 +252,7 @@ fn handle_checked(
                 ));
             }
             update_cluster(&tx, ctx, &mut cluster, input)?;
-            let in_use: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_services, json_each(ecs_services.document,'$.capacityProviderStrategy') AS strategy WHERE cluster=?1 AND json_extract(ecs_services.document,'$.status')!='INACTIVE' AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(strategy.value,'$.capacityProvider'))) OR EXISTS(SELECT 1 FROM ecs_tasks WHERE cluster=?1 AND json_extract(document,'$.lastStatus')!='STOPPED' AND json_extract(document,'$.capacityProviderName') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(ecs_tasks.document,'$.capacityProviderName')))",params![required(&cluster,"clusterArn")?,cluster["capacityProviders"].to_string()],|r|r.get(0))?;
+            let in_use: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_services, json_each(ecs_services.document,'$.capacityProviderStrategy') AS strategy WHERE cluster=?1 AND json_extract(ecs_services.document,'$.status')!='INACTIVE' AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(strategy.value,'$.capacityProvider'))) OR EXISTS(SELECT 1 FROM ecs_services, json_each(ecs_services.document,'$.taskSets') AS taskset, json_each(taskset.value,'$.capacityProviderStrategy') AS strategy WHERE cluster=?1 AND json_extract(ecs_services.document,'$.status')!='INACTIVE' AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(strategy.value,'$.capacityProvider'))) OR EXISTS(SELECT 1 FROM ecs_tasks WHERE cluster=?1 AND json_extract(document,'$.lastStatus')!='STOPPED' AND json_extract(document,'$.capacityProviderName') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(ecs_tasks.document,'$.capacityProviderName')))",params![required(&cluster,"clusterArn")?,cluster["capacityProviders"].to_string()],|r|r.get(0))?;
             if in_use {
                 return Err(Error::new(
                     "ClientException",
@@ -279,6 +287,7 @@ fn handle_checked(
             tx.execute("UPDATE ecs_clusters SET role_token=NULL WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,required(&cluster,"clusterArn")?])?;
             json!({"cluster":cluster})
         }
+        "CreateTaskSet" | "DescribeTaskSets" | "UpdateTaskSet" | "DeleteTaskSet" | "UpdateServicePrimaryTaskSet" => tasksets::handle(&tx, ctx, action, input, discovery, network)?,
         "UpdateTaskProtection" | "GetTaskProtection" => protection::handle(&tx, ctx, action, input)?,
         "CreateService" | "DescribeServices" | "ListServices" | "UpdateService"
         | "DeleteService" => services::handle(&tx, ctx, action, input, zones, discovery, network, balancers)?,
@@ -301,10 +310,14 @@ fn handle_checked(
             let is_provider = resource_name(ctx, "capacity-provider", resource).is_some();
             let is_task = resource_name(ctx, "task", resource).is_some();
             let is_service = resource_name(ctx, "service", resource).is_some();
+            let is_task_set = resource_name(ctx, "task-set", resource).is_some();
             let mut value = if is_cluster {
                 cluster(&tx, ctx, resource)?
             } else if is_provider {
                 capacity::load(&tx,ctx,resource)?
+            } else if is_task_set {
+                let (doc, _, i) = tasksets::resource(&tx, ctx, resource)?;
+                doc["taskSets"][i].clone()
             } else if is_service {
                 let saved:Option<String>=tx.query_row("SELECT document FROM ecs_services WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,resource],|r|r.get(0)).optional()?;
                 serde_json::from_str(
@@ -366,6 +379,10 @@ fn handle_checked(
                     save_cluster(&tx, ctx, &value)?;
                 } else if is_provider {
                     capacity::save(&tx,ctx,&value)?;
+                } else if is_task_set {
+                    let (mut doc, private, i) = tasksets::resource(&tx, ctx, resource)?;
+                    doc["taskSets"][i] = value;
+                    services::save(&tx, ctx, &doc, &private)?;
                 } else if is_service {
                     tx.execute(
                         "UPDATE ecs_services SET document=?1 WHERE arn=?2",

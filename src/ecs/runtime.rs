@@ -332,10 +332,17 @@ impl Tasks {
                     service_balancers = traffic::task_bindings(&doc, &private, &input["startedBy"]);
                     service_registries = doc["serviceRegistries"].clone();
                     registry_source=json!(private["registrySource"].as_str().unwrap_or("local"));
-                    if doc["status"] != "ACTIVE"
-                        || doc["desiredCount"] == 0
-                        || (doc["deployments"][0]["id"] != input["startedBy"]
-                            && !(traffic::retain_source(&doc, &private) && private["traffic"]["source"]["deployments"][0]["id"] == input["startedBy"]))
+                    let admitted_deployment = if tasksets::external(&doc) {
+                        doc["taskSets"].as_array().is_some_and(|sets| sets.iter().any(|set| {
+                            set["id"] == input["startedBy"] && set["status"] != "DRAINING"
+                                && set["computedDesiredCount"].as_u64().unwrap_or(0) > 0
+                        }))
+                    } else {
+                        doc["deployments"][0]["id"] == input["startedBy"]
+                            || (traffic::retain_source(&doc, &private)
+                                && private["traffic"]["source"]["deployments"][0]["id"] == input["startedBy"])
+                    };
+                    if doc["status"] != "ACTIVE" || doc["desiredCount"] == 0 || !admitted_deployment
                     {
                         return Err(Error::new(
                             "ServiceNotActiveException",
