@@ -165,6 +165,7 @@ pub(super) fn http(
             validate(kind, &v)?;
             let tags = tag_map(input.get("Tags").unwrap_or(&json!({})))?;
             db.execute("INSERT INTO appconfig_resources(account,region,path,parent,kind,document,tags) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,path(kind,parent,&id),if parent.is_empty(){None}else{Some(parent)},kind,v.to_string(),tags.to_string()])?;
+            if matches!(kind,"configurationprofile"|"environment") { settings::created(db,ctx,&path(kind,parent,&id))?; }
             if kind == "configurationprofile" { super::validators::bind(db, ctx, &path(kind, parent, &id), &v)?; }
             Ok(json_response(201, v))
         }

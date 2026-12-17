@@ -2,6 +2,7 @@
 mod deployments;
 mod feature_flags;
 mod resources;
+mod settings;
 mod retrieval;
 mod versions;
 mod validators;
@@ -277,6 +278,7 @@ fn dispatch(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, Error> {
+    if p == ["settings"] { return settings::http(db,ctx,method,&input(body)?); }
     if p.first() == Some(&"tags") {
         return resources::tags(db, ctx, method, p, q, &input(body)?);
     }
@@ -313,6 +315,9 @@ fn dispatch(
     }
     let app = resolve(db, ctx, "application", "", p[1])?;
     let app_path = path("application", "", id(&app));
+    if *method == Method::DELETE && p.len()==4 && matches!(p[2],"configurationprofiles"|"environments") {
+        settings::check(db,ctx,if p[2]=="environments" {"environment"} else {"configurationprofile"},&app_path,p[3],headers)?;
+    }
     match p[2] {
         "configurationprofiles" if p.len() <= 4 => resources::http(
             db,

@@ -85,6 +85,7 @@ pub(super) fn legacy(
             .parse()
             .map_err(|_| Error::internal("Invalid stored version"))?,
     );
+    settings::accessed(db,ctx,&env_path,&profile_path)?;
     Ok(response)
 }
 
@@ -145,6 +146,7 @@ pub(super) fn data(
         required(input, "ConfigurationProfileId")?,
     );
     let profile = get(db, ctx, &profile_path)?;
+    settings::accessed(db,ctx,&env,&profile_path)?;
     let version:Option<String>=db.query_row("SELECT version FROM appconfig_active WHERE account=?1 AND region=?2 AND environment=?3 AND profile=?4",params![ctx.account,ctx.region,env,profile_path],|r|r.get(0)).optional()?;
     let mut result = json!({"Owner":owner,"Version":null,"Content":"","ContentType":"application/octet-stream","VersionLabel":""});
     if let Some(version) = version {
