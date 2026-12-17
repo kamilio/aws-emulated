@@ -15,6 +15,7 @@ mod credentials;
 #[cfg(all(feature = "scheduler", feature = "discovery"))]
 pub(crate) use credentials::PreparedRun;
 mod definitions;
+mod daemon_definitions;
 mod dependencies;
 mod deployments;
 mod discovery;
@@ -302,6 +303,8 @@ fn handle_checked(
         "ListServiceDeployments" | "DescribeServiceDeployments" | "DescribeServiceRevisions" => {
             deployments::handle(&tx, ctx, action, input)?
         }
+        "RegisterDaemonTaskDefinition" | "DescribeDaemonTaskDefinition" | "ListDaemonTaskDefinitions" | "DeleteDaemonTaskDefinition" => daemon_definitions::handle(&tx,ctx,action,input)?,
+        "TagResource" | "UntagResource" | "ListTagsForResource" if input["resourceArn"].as_str().is_some_and(|s|s.contains(":daemon-task-definition/")) => daemon_definitions::handle(&tx,ctx,action,input)?,
         "RegisterTaskDefinition"
         | "DescribeTaskDefinition"
         | "ListTaskDefinitions"
