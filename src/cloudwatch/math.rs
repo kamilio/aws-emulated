@@ -23,6 +23,7 @@ pub(super) struct Evaluated {
     pub points: Vec<Value>,
     pub ambiguous_units: bool,
     scalar: Option<f64>,
+    list: Option<Vec<BTreeMap<i64, f64>>>,
 }
 impl Plan {
     pub(super) fn new(queries: &Value, ctx: &Context, alarm: bool) -> Result<Self, Error> {
@@ -161,7 +162,10 @@ impl Plan {
                 Source::Metric(_) => Kind::Series,
                 Source::Math(expression) => expression.kind(&kinds, &metrics)?,
             };
-            if kind == Kind::List || (query.returns && kind != Kind::Series) {
+            if query.returns && kind == Kind::List && !alarm {
+                return Err(Error::unsupported("Returning metric math series lists"));
+            }
+            if query.returns && kind != Kind::Series {
                 return Err(invalid(
                     "Returned metric queries must produce one time series",
                 ));
@@ -259,7 +263,7 @@ impl Plan {
                         .iter()
                         .map(|p| p["Unit"].as_str().unwrap_or("None"))
                         .collect::<HashSet<_>>();
-                    Evaluated {ambiguous_units:units.len()>1,scalar:None,points:raw.iter().map(|p|json!({"Timestamp":p["Timestamp"],"Value":p[statistic],"Unit":p["Unit"],"SampleCount":p["SampleCount"]})).collect()}
+                    Evaluated {ambiguous_units:units.len()>1,scalar:None,list:None,points:raw.iter().map(|p|json!({"Timestamp":p["Timestamp"],"Value":p[statistic],"Unit":p["Unit"],"SampleCount":p["SampleCount"]})).collect()}
                 }
                 Source::Math(expression) => {
                     if query
@@ -276,7 +280,7 @@ impl Plan {
                         match expression.evaluate(&self.queries,&output,start,end.ceil() as i64,query.period,&mut remaining)? {
                             Values::Scalar(value)=>Evaluated {scalar:Some(value),..Evaluated::default()},
                             Values::Series(points)=>Evaluated {points:points.into_iter().map(|(at,value)|json!({"Timestamp":at,"Value":value,"SampleCount":1,"Unit":"None"})).collect(),..Evaluated::default()},
-                            Values::List(_)=>unreachable!("validated query output"),
+                            Values::List(values)=>Evaluated {list:Some(values.into_iter().map(|v| match v { Values::Series(points)=>points, _=>unreachable!("validated series list") }).collect()),..Evaluated::default()},
                         }
                     }
                 }

@@ -68,10 +68,11 @@ impl Expression {
                 .copied()
                 .ok_or_else(|| invalid("Unknown metric query reference")),
             Self::Fill(value, _) => {
-                if value.kind(kinds, metrics)? != Kind::Series {
+                let kind = value.kind(kinds, metrics)?;
+                if kind == Kind::Scalar {
                     return Err(invalid("Invalid arguments to FILL"));
                 }
-                Ok(Kind::Series)
+                Ok(kind)
             }
             Self::Negate(value) => {
                 let kind = value.kind(kinds, metrics)?;
@@ -110,7 +111,7 @@ impl Expression {
                     "IF" => {
                         (2..=3).contains(&types.len()) && types.iter().all(|t| *t != Kind::List)
                     }
-                    "FILL" => matches!(types.as_slice(), [Kind::Series, Kind::Scalar | Kind::Series]),
+                    "FILL" => matches!(types.as_slice(), [Kind::Series | Kind::List, Kind::Scalar | Kind::Series]),
                     "TIME_SERIES" => types == [Kind::Scalar],
                     "PERIOD" => {
                         types == [Kind::Series]
@@ -127,6 +128,7 @@ impl Expression {
                 }
                 Ok(match name.as_str() {
                     "TIME_SERIES" => Kind::Series,
+                    "FILL" => types[0],
                     "PERIOD" => Kind::Scalar,
                     "SUM" | "AVG" | "MIN" | "MAX" => {
                         if types[0] == Kind::List {
@@ -319,6 +321,24 @@ pub(super) enum Values {
     List(Vec<Self>),
 }
 impl Values {
+    fn fill(self, start: i64, end: i64, period: i64, remaining: &mut usize,
+        mut operation: impl FnMut(&mut BTreeMap<i64, f64>)) -> Result<Self, Error> {
+        let (list, mut values) = match self {
+            Self::List(values) => (true, values),
+            value => (false, vec![value]),
+        };
+        let count = (end.saturating_sub(start) as u64).div_ceil(period as u64);
+        if count.saturating_mul(values.len() as u64) > *remaining as u64 {
+            return Err(invalid("Metric math exceeds one million evaluated points"));
+        }
+        for value in &mut values {
+            let Self::Series(points) = value else { unreachable!("validated FILL input") };
+            operation(points);
+            *remaining = remaining.checked_sub(points.len())
+                .ok_or_else(|| invalid("Metric math exceeds one million evaluated points"))?;
+        }
+        Ok(if list { Self::List(values) } else { values.pop().unwrap() })
+    }
     fn at(&self, at: i64) -> f64 {
         match self {
             Self::Scalar(v) => *v,
@@ -387,7 +407,9 @@ impl Expression {
                     .iter()
                     .position(|q| q.id == *id)
                     .expect("validated reference");
-                if let Some(value) = points[index].scalar {
+                if let Some(series) = &points[index].list {
+                    Values::List(series.iter().cloned().map(Values::Series).collect())
+                } else if let Some(value) = points[index].scalar {
                     Values::Scalar(value)
                 } else {
                     Values::Series(
@@ -405,33 +427,31 @@ impl Expression {
                 }
             }
             Self::Fill(value, mode) => {
-                let Values::Series(mut points) = evaluate(value)? else { unreachable!("validated FILL input") };
-                if (end.saturating_sub(start) as u64).div_ceil(period as u64) > *remaining as u64 {
-                    return Err(invalid("Metric math exceeds one million evaluated points"));
-                }
-                // Only actual observations bound gaps. Leading gaps have no
-                // previous value, and LINEAR also requires a following value.
-                let mut observations = points.iter().peekable();
-                let mut previous = None;
-                let mut generated = Vec::new();
-                for at in (start..end).step_by(period as usize) {
-                    while observations.peek().is_some_and(|(time, _)| **time <= at) {
-                        previous = observations.next().map(|(time, value)| (*time, *value));
-                    }
-                    let Some((time, value)) = previous else { continue };
-                    if time == at { continue; }
-                    let value = match mode {
-                        FillMode::Repeat => value,
-                        FillMode::Linear => {
-                            let Some((next_time, next_value)) = observations.peek() else { continue };
-                            let fraction = (at - time) as f64 / (**next_time - time) as f64;
-                            value * (1.0 - fraction) + **next_value * fraction
+                let value = evaluate(value)?;
+                return value.fill(start, end, period, remaining, |points| {
+                    // Only actual observations bound gaps. Leading gaps have no
+                    // previous value, and LINEAR also requires a following value.
+                    let mut observations = points.iter().peekable();
+                    let mut previous = None;
+                    let mut generated = Vec::new();
+                    for at in (start..end).step_by(period as usize) {
+                        while observations.peek().is_some_and(|(time, _)| **time <= at) {
+                            previous = observations.next().map(|(time, value)| (*time, *value));
                         }
-                    };
-                    if value.is_finite() { generated.push((at, value)); }
-                }
-                points.extend(generated);
-                Values::Series(points)
+                        let Some((time, value)) = previous else { continue };
+                        if time == at { continue; }
+                        let value = match mode {
+                            FillMode::Repeat => value,
+                            FillMode::Linear => {
+                                let Some((next_time, next_value)) = observations.peek() else { continue };
+                                let fraction = (at - time) as f64 / (**next_time - time) as f64;
+                                value * (1.0 - fraction) + **next_value * fraction
+                            }
+                        };
+                        if value.is_finite() { generated.push((at, value)); }
+                    }
+                    points.extend(generated);
+                });
             }
             Self::Negate(value) => Values::map(&[evaluate(value)?], |v| -v[0]),
             Self::Binary(operator, left, right) => {
@@ -486,33 +506,26 @@ impl Expression {
                         }
                     }),
                     "TIME_SERIES" | "FILL" => {
-                        if (end.saturating_sub(start) as u64).div_ceil(period as u64)
-                            > *remaining as u64
-                        {
-                            return Err(invalid(
-                                "Metric math exceeds one million evaluated points",
-                            ));
-                        }
                         let mut args = values.into_iter();
-                        let (mut points, fill) = match args.next().unwrap() {
-                            Values::Scalar(value) => (BTreeMap::new(), Values::Scalar(value)),
-                            Values::Series(points) => (points, args.next().unwrap()),
-                            Values::List(_) => unreachable!(),
+                        let (value, fill) = match args.next().unwrap() {
+                            Values::Scalar(value) => (Values::Series(BTreeMap::new()), Values::Scalar(value)),
+                            value => (value, args.next().unwrap()),
                         };
-                        for t in (start..end).step_by(period as usize) {
-                            let value = match &fill {
-                                Values::Scalar(value) => *value,
-                                Values::Series(other) => match other.get(&t) {
-                                    Some(value) => *value,
-                                    None => continue,
-                                },
-                                Values::List(_) => unreachable!(),
-                            };
-                            if value.is_finite() {
-                                points.entry(t).or_insert(value);
+                        return value.fill(start, end, period, remaining, |points| {
+                            for t in (start..end).step_by(period as usize) {
+                                let value = match &fill {
+                                    Values::Scalar(value) => *value,
+                                    Values::Series(other) => match other.get(&t) {
+                                        Some(value) => *value,
+                                        None => continue,
+                                    },
+                                    Values::List(_) => unreachable!(),
+                                };
+                                if value.is_finite() {
+                                    points.entry(t).or_insert(value);
+                                }
                             }
-                        }
-                        Values::Series(points)
+                        });
                     }
                     "SUM" | "AVG" | "MIN" | "MAX" => match values.into_iter().next().unwrap() {
                         Values::Series(points) => {
@@ -535,6 +548,7 @@ impl Expression {
         };
         let size = match &result {
             Values::Series(points) => points.len(),
+            Values::List(values) if matches!(self, Self::Reference(_)) => values.iter().map(|v| match v { Values::Series(points) => points.len(), _ => 0 }).sum(),
             _ => 0,
         };
         *remaining = remaining
@@ -547,6 +561,20 @@ impl Expression {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn list_fill_shares_the_evaluation_budget() {
+        for fill in ["0", "TIME_SERIES(3)", "REPEAT", "LINEAR"] {
+            let expression = Expression::parse(&format!("SUM(FILL([TIME_SERIES(1), TIME_SERIES(2)], {fill}))")).unwrap();
+            let budget = if fill == "TIME_SERIES(3)" { 36 } else { 30 };
+            assert!(expression.evaluate(&[], &[], 0, 360, 60, &mut (budget - 1)).is_err());
+            let mut remaining = budget;
+            let Values::Series(points) = expression.evaluate(&[], &[], 0, 360, 60, &mut remaining).unwrap() else { panic!("expected series") };
+            assert_eq!(points.len(), 6);
+            assert!(points.values().all(|v| *v == 3.));
+        }
+        assert!(Expression::parse("SUM(FILL([TIME_SERIES(1), TIME_SERIES(2)], 0))").unwrap()
+            .evaluate(&[], &[], 0, i64::MAX, 1, &mut 100).is_err());
+    }
     #[test]
     fn generated_series_share_the_budget_across_nested_calls() {
         let expression = Expression::parse("SUM([TIME_SERIES(1), TIME_SERIES(2)])").unwrap();

@@ -508,3 +508,74 @@ fn failed_alarm_writes_and_notification_admission_roll_back_state_and_history() 
         1
     );
 }
+
+
+#[test]
+fn fill_lists_apply_each_replacement_to_each_series() {
+    let f = Fixture::new();
+    f.put("Errors", 3, -2.);
+    f.put("Errors", 1, 2.);
+    f.put("Requests", 2, 10.);
+    for (replacement, expected) in [
+        ("0", json!([-2., 10., 2.])),
+        ("5", json!([3., 15., 7.])),
+        ("errors", json!([-4., 10., 4.])),
+        ("REPEAT", json!([-2., 8., 12.])),
+        ("LINEAR", json!([-2., 10., 2.])),
+    ] {
+        let expression = format!("SUM(FILL([errors, requests], {replacement}))");
+        assert_eq!(f.get(queries(&expression))["MetricDataResults"][0]["Values"], expected, "{replacement}");
+    }
+    assert_eq!(f.get(queries("AVG(FILL(FILL([errors, requests], LINEAR), REPEAT))"))["MetricDataResults"][0]["Values"], json!([-1., 5., 6.]));
+    assert_eq!(f.get(queries("MAX(FILL([errors, requests], 5))"))["MetricDataResults"][0]["Values"], json!([5., 10., 5.]));
+    assert_eq!(f.get(queries("MIN(FILL([errors, requests], 5))"))["MetricDataResults"][0]["Values"], json!([-2., 5., 2.]));
+}
+
+#[test]
+fn intermediate_list_queries_support_reductions_alarms_and_stable_pages() {
+    let f = Fixture::new();
+    f.put("Errors", 3, 2.);
+    f.put("Errors", 1, 6.);
+    f.put("Requests", 2, 10.);
+    let mut input = queries("SUM(filled)");
+    input.as_array_mut().unwrap().extend([
+        json!({"Id":"filled","Expression":"FILL(source, REPEAT)","ReturnData":false}),
+        json!({"Id":"source","Expression":"[errors, requests]","ReturnData":false}),
+    ]);
+    f.call("PutMetricAlarm", alarm(input.clone()));
+    f.tick();
+    assert_eq!(f.alarm()["StateValue"], "ALARM");
+    let mut request = f.request(input.clone());
+    request["MaxDatapoints"] = json!(1);
+    for (page, expected) in [2., 12., 16.].into_iter().enumerate() {
+        let result = f.call("GetMetricData", request.clone());
+        assert_eq!(result["MetricDataResults"][0]["Values"], json!([expected]));
+        if page == 0 { f.put("Errors", 1, 4.); }
+        request["NextToken"] = result["NextToken"].clone();
+        if page == 2 { assert!(result.get("NextToken").is_none()); }
+    }
+    assert_eq!(f.get(input)["MetricDataResults"][0]["Values"], json!([2., 12., 20.]));
+}
+
+#[test]
+fn list_fills_preserve_empty_series_and_missing_boundaries() {
+    let f = Fixture::new();
+    for mode in ["REPEAT", "LINEAR"] {
+        assert_eq!(f.get(queries(&format!("SUM(FILL([errors, requests], {mode}))")))["MetricDataResults"][0]["Values"], json!([]));
+    }
+    assert_eq!(f.get(queries("SUM(FILL([errors, requests], 3))"))["MetricDataResults"][0]["Values"], json!([6., 6., 6.]));
+    assert_eq!(f.get(queries("SUM(FILL([errors, requests], errors))"))["MetricDataResults"][0]["Values"], json!([]));
+    f.put("Errors", 2, 0.);
+    assert_eq!(f.get(queries("SUM(FILL([errors, requests], REPEAT))"))["MetricDataResults"][0]["Values"], json!([0., 0.]));
+    assert_eq!(f.get(queries("SUM(FILL([errors, requests], LINEAR))"))["MetricDataResults"][0]["Values"], json!([0.]));
+}
+
+
+#[test]
+fn direct_list_outputs_remain_explicitly_unsupported() {
+    let f = Fixture::new();
+    for expression in ["[errors, requests]", "FILL([errors, requests], 0)", "FILL([errors], REPEAT)"] {
+        let error = aws_mock::cloudwatch::handle(f.store.as_ref().unwrap(), &f.ctx, "GetMetricData", &f.request(queries(expression))).unwrap_err();
+        assert_eq!(error.code, "NotImplemented");
+    }
+}
