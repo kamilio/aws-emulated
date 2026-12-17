@@ -6,6 +6,14 @@ fn missing() -> Error {
     error.status = StatusCode::NOT_FOUND;
     error
 }
+pub(super) fn exists(db: &Connection, account: &str, identifier: &str) -> Result<bool, Error> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM route53_health_checks WHERE account=?1 AND id=?2)",
+        params![account, identifier],
+        |row| row.get(0),
+    )?)
+}
+
 fn load(db: &Connection, ctx: &Context, identifier: &str) -> Result<(Value, Value), Error> {
     let row: Option<(String, String)> = db
         .query_row(

@@ -1,6 +1,7 @@
 import datetime as dt
 import time
 
+from test_launch_templates import error
 from test_route53 import change, client
 from test_route53_dns import query, start, values
 from test_route53_health import alarm, cloudwatch, create, healthy
@@ -73,4 +74,55 @@ def test_weighted_metric_health_zero_fallback_fail_open_recovery_and_restart(emu
     change(api, zone, *[('CREATE', row) for row in stored])
     assert [r for r in api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
             if r['Name'] == name + '.'] == stored
+    answers('192.0.2.1')
+
+
+def test_checked_weighted_batch_scope_exact_delete_and_orphan_cleanup(emulator):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    alarm(cloudwatch(endpoint))
+    check = create(api, Disabled=True, Inverted=True)['Id']
+    name = 'app.health-scope.test'
+    checked = dict(weighted(name, 'primary', 5, '192.0.2.5'), HealthCheckId=check)
+    backup = weighted(name, 'backup', 0, '192.0.2.6')
+    for owner in [api, client(endpoint, key='222222222222')]:
+        zone = owner.create_hosted_zone(Name='health-scope.test', CallerReference='scope')['HostedZone']['Id']
+        invalid = dict(checked, HealthCheckId='missing') if owner is api else checked
+        error('InvalidChangeBatch', lambda: change(owner, zone, ('CREATE', backup), ('CREATE', invalid)))
+        assert not any(row['Name'] == name + '.' for row in
+                       owner.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'])
+        if owner is api:
+            local = zone
+    change(api, local, ('CREATE', checked), ('CREATE', backup))
+    assert values(query(host, port, name)) == {'192.0.2.6'}
+    error('InvalidChangeBatch', lambda: change(api, local, ('DELETE', dict(checked, HealthCheckId='wrong'))))
+    error('InvalidChangeBatch', lambda: change(api, local, ('UPSERT', dict(checked, HealthCheckId='missing'))))
+    assert values(query(host, port, name)) == {'192.0.2.6'}
+    api.delete_health_check(HealthCheckId=check)
+    # AWS leaves dangling status unspecified. Local DNS treats the missing check as healthy.
+    assert values(query(host, port, name)) == {'192.0.2.5'}
+    change(api, local, ('DELETE', checked))
+    assert values(query(host, port, name)) == {'192.0.2.6'}
+
+
+def test_all_zero_wildcard_health_and_alias_reselection(emulator):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='health-alias.test', CallerReference='alias')['HostedZone']['Id']
+    alarm(cloudwatch(endpoint))
+    check = create(api, Disabled=True, Inverted=True)['Id']
+    wildcard = '*.pool.health-alias.test'
+    first = weighted(wildcard, 'first', 0, '192.0.2.1')
+    second = weighted(wildcard, 'second', 0, '192.0.2.2')
+    alias = dict(Name='app.health-alias.test', Type='A', AliasTarget=dict(
+        HostedZoneId=zone.split('/')[-1], DNSName='worker.pool.health-alias.test', EvaluateTargetHealth=False))
+    change(api, zone, ('CREATE', dict(first, HealthCheckId=check)), ('CREATE', second), ('CREATE', alias))
+
+    def answers(address):
+        for name in [alias['Name'], alias['AliasTarget']['DNSName']]:
+            for _ in range(12):
+                assert values(query(host, port, name)) == {address}
+
+    answers('192.0.2.2')
+    change(api, zone, ('UPSERT', first), ('UPSERT', dict(second, HealthCheckId=check)))
     answers('192.0.2.1')

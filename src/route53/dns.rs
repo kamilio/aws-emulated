@@ -60,7 +60,7 @@ impl Resolver<'_> {
         name: &str,
         forced: Option<&str>,
     ) -> Result<Option<(String, Vec<Value>)>, Error> {
-        let Some((id, name, _)) = selected_zone(
+        let Some((id, zone_name, _)) = selected_zone(
             self.db,
             self.account,
             self.vpc,
@@ -105,7 +105,44 @@ impl Resolver<'_> {
         }
         records.extend(routed.into_values());
         // Pick one record set per name/type. All-zero groups fall back to equal weights.
-        for group in weighted.into_values() {
+        let mut checks = BTreeMap::new();
+        let context = std::cell::OnceCell::new();
+        for ((owner, _), mut group) in weighted {
+            if owner == name || owner.starts_with("*.") && name.ends_with(&owner[1..]) {
+                // Partition in place. If every check fails, Route 53 uses the original weights.
+                let mut eligible = 0;
+                for index in 0..group.len() {
+                    if let Some(check) = group[index]["HealthCheckId"].as_str() {
+                        let ctx = context.get_or_init(|| Context {
+                            account: self.account.into(),
+                            region: String::new(),
+                            endpoint: String::new(),
+                            identity: None,
+                            access_key: String::new(),
+                        });
+                        let ok = match checks.entry(check.to_owned()) {
+                            std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                let healthy = match health::healthy(self.db, ctx, check) {
+                                    Ok(value) => value,
+                                    // AWS permits deleting a check while records still reference it.
+                                    Err(error) if error.code == "NoSuchHealthCheck" => true,
+                                    Err(error) => return Err(error),
+                                };
+                                *e.insert(healthy)
+                            }
+                        };
+                        if !ok {
+                            continue;
+                        }
+                    }
+                    group.swap(index, eligible);
+                    eligible += 1;
+                }
+                if eligible > 0 {
+                    group.truncate(eligible);
+                }
+            }
             let total: u64 = group.iter().filter_map(|r| r["Weight"].as_u64()).sum();
             let mut ticket = (uuid::Uuid::new_v4().as_u128()
                 % if total == 0 {
@@ -147,7 +184,7 @@ impl Resolver<'_> {
             records.extend(selected.into_iter().map(|v| v["record"].clone()));
         }
         let _ = self.first_zone.set(id);
-        Ok(Some((name, records)))
+        Ok(Some((zone_name, records)))
     }
     fn negative(&self, zone: &str, records: &[Value], response: &mut Message) -> Result<(), Error> {
         if let Some(soa) = records
