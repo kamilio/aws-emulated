@@ -17,8 +17,8 @@ CONFIGURATION = [{'Type': 'AWS::EC2::CapacityReservationPool'},
         {'Name': 'allowed-resource-types', 'Values': ['AWS::EC2::CapacityReservation']}]}]
 
 
-def statuses(endpoint, **input):
-    # The distro botocore predates this operation; exercise the documented REST API.
+def raw_statuses(endpoint, **input):
+    # Bypass SDK validation only to test malformed request payloads.
     request = AWSRequest(method='POST', url=endpoint + '/list-grouping-statuses',
         data=json.dumps(input), headers={'Content-Type': 'application/json'})
     SigV4Auth(Credentials('123456789012', 'test'), 'resource-groups', 'us-east-1').add_auth(request)
@@ -53,26 +53,29 @@ def test_grouping_statuses_real_results_filters_pagination_and_restart(emulator)
     missing = 'arn:aws:ec2:us-east-1:123456789012:capacity-reservation/cr-00000000000000000'
     result = api.group_resources(Group=arn, ResourceArns=[*resources, missing])
     assert set(result['Succeeded']) == set(resources) and len(result['Failed']) == 1
-    page = statuses(endpoint, Group=arn, MaxResults=1).json()
+    page = api.list_grouping_statuses(Group=arn, MaxResults=1)
     assert page['Group'] == arn and len(page['GroupingStatuses']) == 1
-    remaining = statuses(endpoint, Group='pool', NextToken=page['NextToken']).json()
+    remaining = api.list_grouping_statuses(Group='pool', NextToken=page['NextToken'])
     assert len(remaining['GroupingStatuses']) == 2
-    failed = statuses(endpoint, Group='pool', Filters=[{'Name': 'status', 'Values': ['FAILED']}]).json()['GroupingStatuses']
+    failed = api.list_grouping_statuses(Group='pool', Filters=[{'Name': 'status', 'Values': ['FAILED']}])['GroupingStatuses']
     assert len(failed) == 1 and failed[0]['ResourceArn'] == missing
     assert failed[0]['Action'] == 'GROUP' and failed[0]['ErrorCode'] == result['Failed'][0]['ErrorCode']
-    assert failed[0]['UpdatedAt'] > 0
-    assert statuses(endpoint, Group='pool', NextToken=page['NextToken'], Filters=[{'Name': 'status', 'Values': ['SUCCESS']}]).status_code == 400
-    for filters in [[{'Name': 'bad', 'Values': ['SUCCESS']}], [{'Name': 'status', 'Values': ['bad']}], [{'Name': 'status', 'Values': []}]]:
-        assert statuses(endpoint, Group='pool', Filters=filters).status_code == 400
+    assert failed[0]['UpdatedAt'].timestamp() > 0
+    with pytest.raises(ClientError, match='BadRequestException'):
+        api.list_grouping_statuses(Group='pool', NextToken=page['NextToken'], Filters=[{'Name': 'status', 'Values': ['SUCCESS']}])
+    for filters in [[{'Name': 'bad', 'Values': ['SUCCESS']}], [{'Name': 'status', 'Values': ['bad']}]]:
+        with pytest.raises(ClientError, match='BadRequestException'):
+            api.list_grouping_statuses(Group='pool', Filters=filters)
+    assert raw_statuses(endpoint, Group='pool', Filters=[{'Name': 'status', 'Values': []}]).status_code == 400
     api.ungroup_resources(Group=arn, ResourceArns=[resources[0]])
-    before = statuses(endpoint, Group='pool').json()['GroupingStatuses']
+    before = api.list_grouping_statuses(Group='pool')['GroupingStatuses']
     removed = next(r for r in before if r['ResourceArn'] == resources[0])
     assert removed['Action'] == 'UNGROUP' and removed['Status'] == 'SUCCESS'
     assert [r['ResourceArn'] for r in api.list_group_resources(Group='pool')['ResourceIdentifiers']] == [resources[1]]
     process.kill(); process.wait(timeout=15); emulator()
-    assert statuses(endpoint, Group='pool').json()['GroupingStatuses'] == before
+    assert api.list_grouping_statuses(Group='pool')['GroupingStatuses'] == before
     api.delete_group(Group='pool'); api.create_group(Name='pool', Configuration=CONFIGURATION)
-    assert statuses(endpoint, Group='pool').json()['GroupingStatuses'] == []
+    assert api.list_grouping_statuses(Group='pool')['GroupingStatuses'] == []
 
 
 def collect(sqs, url, check):
