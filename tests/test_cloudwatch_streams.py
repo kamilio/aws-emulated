@@ -144,3 +144,17 @@ def test_stream_query_round_trip_timestamps_filters_and_boolean(emulator):
     assert [node.text for node in second.iter() if node.tag.endswith('}Name')] == ['second']
     query('StopMetricStreams', **{'Names.member.1': 'query'})
     assert api.get_metric_stream(Name='query')['State'] == 'stopped'
+
+
+def test_stream_filter_limit_counts_metric_and_namespace_names(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    filters = [{'Namespace': f'Service{index}', 'MetricNames': [f'Metric{n}' for n in range(99)]}
+               for index in range(10)]
+    put(api, IncludeFilters=filters)
+    for invalid in [filters + [{'Namespace': 'extra'}],
+                    [{'Namespace': ':invalid'}], [{'Namespace': 'métrics'}],
+                    [{'Namespace': 'Valid', 'MetricNames': ['   ']}],
+                    [{'Namespace': 'Valid', 'MetricNames': ['a\nb']}]]:
+        code('InvalidParameterValue', put, api=api, ExcludeFilters=invalid)
+    assert api.get_metric_stream(Name='application')['IncludeFilters'] == filters

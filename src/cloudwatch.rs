@@ -17,6 +17,7 @@ mod math;
 mod anomaly;
 mod service_metrics;
 mod resource_metrics;
+mod enrichment;
 #[doc(hidden)]
 pub use logs::publish as publish_log_sample;
 #[doc(hidden)]
@@ -203,6 +204,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "PutMetricDataQueryDefinition" | "GetMetricDataQueryDefinition" | "ListMetricDataQueryDefinitions" | "DeleteMetricDataQueryDefinition" => query_definitions::handle(&tx,ctx,action,input),
         "TagResource" | "UntagResource" | "ListTagsForResource" if input["ResourceARN"].as_str().is_some_and(|v|v.contains(":metric-query-definition/")) => query_definitions::handle(&tx,ctx,action,input),
         "CreateResourceMetricsConfiguration" | "GetResourceMetricsConfiguration" | "UpdateResourceMetricsConfiguration" | "DeleteResourceMetricsConfiguration" => resource_metrics::handle(&tx,ctx,action,input),
+        "GetOTelEnrichment" | "StartOTelEnrichment" | "UpdateOTelEnrichment" | "StopOTelEnrichment" => {
+            enrichment::handle(&tx, ctx, action, input)
+        }
         "PutMetricData" => put(&tx, ctx, input),
         "ListMetrics" => list(&tx, ctx, input),
         "GetMetricStatistics" => statistics(&tx, ctx, input),

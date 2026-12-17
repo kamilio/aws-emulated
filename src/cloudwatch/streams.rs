@@ -47,7 +47,11 @@ fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Option<Value>, Err
         .map(|v| serde_json::from_str(&v).map_err(Error::from))
         .transpose()
 }
-fn filters(input: &Value, field: &str) -> Result<Value, Error> {
+fn valid_filter_name(name: &str) -> bool {
+    name.len() <= 255 && !name.trim().is_empty() && name.bytes().all(|b| (32..=126).contains(&b))
+}
+
+pub(super) fn filters(input: &Value, field: &str) -> Result<Value, Error> {
     let Some(value) = input.get(field) else {
         return Ok(json!([]));
     };
@@ -55,16 +59,16 @@ fn filters(input: &Value, field: &str) -> Result<Value, Error> {
         .as_array()
         .ok_or_else(|| invalid(format!("{field} must be a list")))?
     {
-        required(filter, "Namespace")?;
+        let namespace = required(filter, "Namespace")?;
+        if namespace.starts_with(':') || !valid_filter_name(namespace) {
+            return Err(invalid("Invalid filter namespace"));
+        }
         if let Some(names) = filter.get("MetricNames") {
             for metric in names
                 .as_array()
                 .ok_or_else(|| invalid("MetricNames must be a list"))?
             {
-                if !metric
-                    .as_str()
-                    .is_some_and(|v| !v.is_empty() && v.len() <= 255)
-                {
+                if !metric.as_str().is_some_and(valid_filter_name) {
                     return Err(invalid("Invalid MetricNames entry"));
                 }
             }
@@ -129,6 +133,14 @@ pub(super) fn put_bound(
             "InvalidParameterCombination",
             "IncludeFilters and ExcludeFilters cannot both be specified",
         ));
+    }
+    let total_names: usize = [&include, &exclude]
+        .into_iter()
+        .flat_map(|list| list.as_array().expect("validated filters"))
+        .map(|filter| 1 + filter["MetricNames"].as_array().map_or(0, Vec::len))
+        .sum();
+    if total_names > 1000 {
+        return Err(invalid("Metric stream filters allow 1000 namespace and metric names combined"));
     }
     let statistics = statistics(input, format)?;
     let linked = input
