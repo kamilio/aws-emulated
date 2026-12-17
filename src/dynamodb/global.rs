@@ -33,7 +33,7 @@ pub(super) fn update(
     table: &mut Table,
     input: &Value,
 ) -> Result<(), Error> {
-    if input.get("GlobalSecondaryIndexUpdates").is_some() {
+    if input.get("GlobalSecondaryIndexUpdates").is_some() || input.get("VectorIndexUpdates").is_some() {
         let member: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM dynamodb_global_replicas WHERE table_id=?1)",
             [table.id],
@@ -114,7 +114,7 @@ pub(super) fn update(
         }
         let mut description = table.description.clone();
         description["TableArn"] = json!(arn(&target, &name));
-        for field in ["GlobalSecondaryIndexes", "LocalSecondaryIndexes"] {
+        for field in ["GlobalSecondaryIndexes", "LocalSecondaryIndexes", "VectorIndexes"] {
             if let Some(indexes) = description.get_mut(field).and_then(Value::as_array_mut) {
                 for index in indexes {
                     index["IndexArn"] = json!(format!(

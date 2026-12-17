@@ -53,6 +53,11 @@ pub(super) fn declare(
 ) -> Result<(), Error> {
     let primary_names = schema(&description["KeySchema"])?;
     let mut required_names = primary_names.clone();
+    for index in description["VectorIndexes"].as_array().into_iter().flatten() {
+        for field in index["SearchSchema"].as_array().into_iter().flatten() {
+            required_names.insert(required(field,"AttributeName")?.to_owned());
+        }
+    }
     let mut index_names = BTreeSet::new();
     let mut projected = 0;
     let billing = description["BillingModeSummary"]["BillingMode"]
@@ -334,6 +339,7 @@ pub(super) fn validate_item(table: &Table, item: &Value) -> Result<(), Error> {
             }
         }
     }
+    super::vectors::validate_item(table,item)?;
     Ok(())
 }
 pub(super) fn projected(table: &Table, index: &Value, item: &Value) -> Option<Value> {

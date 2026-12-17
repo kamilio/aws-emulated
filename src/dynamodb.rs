@@ -26,6 +26,7 @@ mod ttl;
 pub use ttl::expire;
 mod update;
 mod values;
+mod vectors;
 use crate::{Context, Error, Store};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -251,6 +252,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         "KeySchema",
                         "GlobalSecondaryIndexes",
                         "LocalSecondaryIndexes",
+                        "VectorIndexes",
                     ] {
                         if input.get(field).is_some() {
                             return Err(Error::unsupported(field));
@@ -291,7 +293,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                             }
                         }
                     }
+                    vectors::update(&mut table,input)?;
                     indexes::update(&mut table, input)?;
+                    vectors::declare(&mut table.description,&json!({}))?;
                     insights::prune(&tx,&table)?;
                     streams::configure(&tx, ctx, &mut table, input)?;
                     global::update(&tx,ctx,&mut table,input)?;
@@ -305,6 +309,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     pitr::handle(&tx, &table, action, input)?
                 }
                 "EnableKinesisStreamingDestination" | "DescribeKinesisStreamingDestination" | "UpdateKinesisStreamingDestination" | "DisableKinesisStreamingDestination" => kinesis::handle(&tx, &table, action, input)?,
+                "SearchVectors" => vectors::search(&tx,&table,input)?,
                 "Scan" => scan(&tx, &table, input)?,
                 "Query" => query::handle(&tx, &table, input, None)?,
                 "UpdateItem" => update::handle(&tx, &table, input)?,
@@ -386,6 +391,7 @@ fn describe(db: &Connection, table: &Table) -> Result<Value, Error> {
     )?;
     let mut value = table.description.clone();
     global::describe(db,table,&mut value)?;
+    vectors::describe(db,table,&mut value)?;
     value["ItemCount"] = json!(count);
     value["TableSizeBytes"] = json!(size);
     for collection in ["GlobalSecondaryIndexes", "LocalSecondaryIndexes"] {
@@ -510,7 +516,9 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut description = json!({"TableName":name,"TableArn":arn(ctx,name),"TableId":uuid::Uuid::new_v4().to_string(),"TableStatus":"ACTIVE","CreationDateTime":now(),"AttributeDefinitions":definitions,"KeySchema":keys,"ProvisionedThroughput":throughput,"BillingModeSummary":{"BillingMode":billing},"DeletionProtectionEnabled":protected,"TableClassSummary":table_class(input.get("TableClass").unwrap_or(&json!("STANDARD")))?});
+    vectors::declare(&mut description,input)?;
     indexes::declare(&mut description, input, false)?;
+    vectors::declare(&mut description,&json!({}))?;
     match load(db, ctx, name) {
         Ok(_) => return Err(Error::new("ResourceInUseException", "Table already exists")),
         Err(error) if error.code == "ResourceNotFoundException" => {}
