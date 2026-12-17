@@ -1,5 +1,6 @@
 //! Stored document content and version metadata; documents are never executed.
 use super::*;
+use sha2::{Digest, Sha256};
 
 fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {
     let value: Option<String> = db
@@ -42,6 +43,24 @@ fn select<'a>(doc: &'a Value, input: &Value) -> Result<&'a Value, Error> {
 fn description(doc: &Value, version: &Value) -> Value {
     let mut result = version.clone();
     result.as_object_mut().expect("version").remove("Content");
+    if let Some(reviews) = result.as_object_mut().unwrap().remove("Reviews") {
+        result["ReviewInformation"]=json!(reviews.as_array().unwrap().iter().map(|r|
+            json!({"ReviewedTime":r["UpdatedTime"],"Status":r["ReviewStatus"],"Reviewer":r["Reviewer"]})).collect::<Vec<_>>());
+        for (key, status) in [
+            ("ApprovedVersion", "APPROVED"),
+            ("PendingReviewVersion", "PENDING"),
+        ] {
+            if let Some(v) = doc["Versions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|v| v["ReviewStatus"] == status)
+            {
+                result[key] = v["DocumentVersion"].clone();
+            }
+        }
+    }
     result["DefaultVersion"] = doc["DefaultVersion"].clone();
     result["LatestVersion"] = doc["LatestVersion"].clone();
     result
@@ -180,16 +199,7 @@ pub(super) fn handle(
                 ));
             }
             let format = input["DocumentFormat"].as_str().unwrap_or("JSON");
-            let parsed = match format {
-                "Text" => json!({}),
-                "JSON" => serde_json::from_str::<Value>(content)
-                    .map_err(|_| Error::new("InvalidDocumentContent", "Invalid JSON content"))?,
-                _ => {
-                    return Err(Error::unsupported(
-                        "Document format; supported formats are JSON and Text",
-                    ));
-                }
-            };
+            let parsed = parse(content, format)?;
             let versions = doc["Versions"].as_array().expect("versions");
             if action == "UpdateDocument" {
                 // VersionName labels the new version, not the update source.
@@ -248,6 +258,14 @@ pub(super) fn handle(
             }
             version["DocumentVersion"] = json!(number.to_string());
             version["Content"] = json!(content);
+            version["HashType"] = json!("Sha256");
+            version["Hash"] = json!(format!("{:x}", Sha256::digest(content.as_bytes())));
+            version["Parameters"] = parameters(&parsed);
+            if version["DocumentType"] == "Automation.ChangeTemplate" {
+                version["ReviewStatus"] = json!("NOT_REVIEWED");
+                version["Author"] = json!(ctx.account);
+                version["Reviews"] = json!([]);
+            }
             version["DocumentFormat"] = json!(format);
             version["CreatedDate"] = json!(
                 std::time::SystemTime::now()
@@ -273,14 +291,67 @@ pub(super) fn handle(
             save(db, ctx, name, &doc)?;
             Ok(json!({"DocumentDescription":description(&doc,&version)}))
         }
+        "ListDocumentMetadataHistory" | "UpdateDocumentMetadata" => {
+            let selected = select(&doc, input)?;
+            if selected["DocumentType"] != "Automation.ChangeTemplate" {
+                return Err(Error::new(
+                    "InvalidDocumentOperation",
+                    "Reviews require a change template",
+                ));
+            }
+            if action == "ListDocumentMetadataHistory" {
+                if required(input, "Metadata")? != "DocumentReviews" {
+                    return Err(invalid("Unknown document metadata"));
+                }
+                let mut result = page(
+                    ctx,
+                    action,
+                    input,
+                    selected["Reviews"].as_array().cloned().unwrap_or_default(),
+                    "ReviewerResponse",
+                )?;
+                let records = result
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("ReviewerResponse")
+                    .unwrap();
+                result["Metadata"] = json!({"ReviewerResponse":records});
+                result["Name"] = json!(name);
+                result["DocumentVersion"] = selected["DocumentVersion"].clone();
+                result["Author"] = selected["Author"].clone();
+                return Ok(result);
+            }
+            let number = selected["DocumentVersion"].clone();
+            let version = doc["Versions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|v| v["DocumentVersion"] == number)
+                .unwrap();
+            review(ctx, version, &input["DocumentReviews"])?;
+            save(db, ctx, name, &doc)?;
+            Ok(json!({}))
+        }
         "DescribeDocument" => Ok(json!({"Document":description(&doc,select(&doc,input)?)})),
         "GetDocument" => {
             let mut version = select(&doc, input)?.clone();
-            if input
-                .get("DocumentFormat")
-                .is_some_and(|f| f != &version["DocumentFormat"])
-            {
-                return Err(Error::unsupported("Document format conversion"));
+            let original = required(&version, "DocumentFormat")?;
+            let requested = input["DocumentFormat"]
+                .as_str()
+                .unwrap_or(if original == "Text" { "Text" } else { "JSON" });
+            if original != requested {
+                if original == "Text" || requested == "Text" {
+                    return Err(Error::unsupported("Plain text document conversion"));
+                }
+                let parsed = parse(required(&version, "Content")?, original)?;
+                let rendered = match requested {
+                    "JSON" => serde_json::to_string(&parsed)?,
+                    "YAML" => serde_yaml_ng::to_string(&parsed)
+                        .map_err(|_| invalid("Cannot render YAML"))?,
+                    _ => return Err(invalid("Unknown document format")),
+                };
+                version["Content"] = json!(rendered);
+                version["DocumentFormat"] = json!(requested);
             }
             version.as_object_mut().expect("version").retain(|k, _| {
                 matches!(
@@ -326,6 +397,7 @@ pub(super) fn handle(
                                 | "CreatedDate"
                                 | "DocumentFormat"
                                 | "Status"
+                                | "ReviewStatus"
                         )
                     });
                     value["IsDefaultVersion"] =
@@ -365,4 +437,100 @@ pub(super) fn handle(
         }
         _ => Err(Error::unsupported(action)),
     }
+}
+
+fn parse(content: &str, format: &str) -> Result<Value, Error> {
+    let bad = || Error::new("InvalidDocumentContent", "Invalid document content");
+    let doc = match format {
+        "Text" => json!({}),
+        "JSON" => serde_json::from_str(content).map_err(|_| bad())?,
+        "YAML" => serde_yaml_ng::from_str(content).map_err(|_| bad())?,
+        _ => return Err(invalid("Invalid DocumentFormat")),
+    };
+    Ok(doc)
+}
+
+fn parameters(doc: &Value) -> Value {
+    let mut params = vec![];
+    if let Some(fields) = doc["parameters"].as_object() {
+        for (name, field) in fields {
+            let mut value = json!({"Name":name,"Type":field["type"]});
+            if let Some(description) = field.get("description") {
+                value["Description"] = description.clone();
+            }
+            if let Some(default) = field.get("default") {
+                value["DefaultValue"] = if default.is_string() {
+                    default.clone()
+                } else {
+                    json!(default.to_string())
+                };
+            }
+            params.push(value);
+        }
+    }
+    Value::Array(params)
+}
+
+pub(super) fn tags(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let name = required(input, "ResourceId")?;
+    let mut doc = load(db, ctx, name)?;
+    let mut tags = parse_tags(&doc["Versions"][0]["Tags"])?;
+    match action {
+        "ListTagsForResource" => return Ok(json!({"TagList":tag_values(tags)})),
+        "AddTagsToResource" => tags.extend(parse_tags(&input["Tags"])?),
+        "RemoveTagsFromResource" => {
+            for key in names(input, "TagKeys", 50)? {
+                tags.remove(&key);
+            }
+        }
+        _ => unreachable!(),
+    }
+    if tags.len() > 50 {
+        return Err(Error::new("TooManyTagsError", "At most 50 document tags"));
+    }
+    let tags = tag_values(tags);
+    for version in doc["Versions"].as_array_mut().unwrap() {
+        version["Tags"] = tags.clone();
+    }
+    save(db, ctx, name, &doc)?;
+    Ok(json!({}))
+}
+
+fn review(ctx: &Context, version: &mut Value, input: &Value) -> Result<(), Error> {
+    let action = required(input, "Action")?;
+    let current = version["ReviewStatus"].as_str().unwrap_or("NOT_REVIEWED");
+    let status = match (current, action) {
+        ("NOT_REVIEWED" | "REJECTED", "SendForReview") | ("PENDING", "UpdateReview") => "PENDING",
+        ("PENDING", "Approve") => "APPROVED",
+        ("PENDING", "Reject") => "REJECTED",
+        _ => {
+            return Err(Error::new(
+                "InvalidDocumentOperation",
+                "Invalid review transition",
+            ));
+        }
+    };
+    let comments = input.get("Comment").cloned().unwrap_or(json!([]));
+    for comment in comments
+        .as_array()
+        .filter(|v| v.len() <= 1)
+        .ok_or_else(|| invalid("At most one comment"))?
+    {
+        let text = required(comment, "Content")?;
+        if text.trim().is_empty()
+            || text.chars().count() > 1024
+            || comment.get("Type").is_some_and(|t| t != "Comment")
+        {
+            return Err(invalid("Invalid review comment"));
+        }
+    }
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.;
+    version["ReviewStatus"] = json!(status);
+    version.as_object_mut().unwrap().entry("Reviews").or_insert_with(||json!([])).as_array_mut().unwrap().push(json!({"Reviewer":ctx.account,"ReviewStatus":status,"CreateTime":now,"UpdatedTime":now,"Comment":comments}));
+    Ok(())
 }
