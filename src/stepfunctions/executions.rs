@@ -625,6 +625,7 @@ fn task(
     _doc: &Value,
     _trace: Option<&str>,
     input: &Value,
+    _wait: &mut i64,
 ) -> Result<Value, Error> {
     let (service, _action, _sdk) = definition::task(resource_arn)?;
     if resource_arn.split(':').nth(1) != Some(ctx.partition()) {
@@ -641,7 +642,7 @@ fn task(
     }
     #[allow(unused_mut, unused_variables)]
     let mut input = input.clone();
-    #[cfg(any(feature = "cloudwatch", feature = "dynamodb", feature = "eventbridge", feature = "scheduler"))]
+    #[cfg(any(feature = "cloudwatch", feature = "dynamodb", feature = "eventbridge", feature = "scheduler", feature = "sqs"))]
     let action = || format!("{}{}", _action[..1].to_ascii_uppercase(), &_action[1..]);
     let result = match service {
         #[cfg(feature = "sqs")]
@@ -649,7 +650,15 @@ fn task(
             if !_sdk && input.get("MessageBody").is_some() && !input["MessageBody"].is_string() {
                 input["MessageBody"] = json!(input["MessageBody"].to_string());
             }
-            crate::sqs::workflow_send(_db, ctx, &input, _trace)
+            if _action == "receiveMessage" {
+                crate::sqs::workflow_receive(_db, ctx, &input).map(|(result, wait)| {
+                    *_wait = wait;
+                    result
+                })
+            } else {
+                let name = if _sdk { action() } else { "SendMessage".to_owned() };
+                crate::sqs::dispatch(_db, ctx, &name, &input, _trace)
+            }
         }
         #[cfg(feature = "sns")]
         "sns" => {
@@ -736,7 +745,7 @@ fn task(
                         ("cloudwatch", true) => "CloudWatch",
                         _ => "DynamoDb",
                     },
-                    if matches!(service, "cloudwatch" | "eventbridge" | "events") && !error.code.ends_with("Exception") {
+                    if (matches!(service, "cloudwatch" | "eventbridge" | "events") || service == "sqs" && _sdk) && !error.code.ends_with("Exception") {
                         format!("{}Exception", error.code)
                     } else {
                         error.code
@@ -864,7 +873,9 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
     let filtered = data::filter(state.get("InputPath"), &original, &context, &variables)?;
     size(&filtered)?;
     if !jsonata { test_state::record(&mut inspection, "afterInputPath", &filtered); }
-    let input = if let Some(task) = runtime["task"].as_str() {
+    let input = if let Some(poll) = runtime.get("sqsPoll") {
+        poll["input"].clone()
+    } else if let Some(task) = runtime["task"].as_str() {
         tasks::input(db, task)?
     } else if jsonata && state.get("Arguments").is_some() {
         jsonata::evaluate(&state["Arguments"], &bindings, &variables)?
@@ -1092,19 +1103,22 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                     )?;
                     return task_failure(db, doc, runtime, state, &error, clock, &context, budget);
                 }
-                let mut scheduled =
-                    json!({"parameters":input.to_string(),"timeoutInSeconds":timeout});
-                if let Some(heartbeat) = heartbeat {
-                    scheduled["heartbeatInSeconds"] = json!(heartbeat);
+                let poll = runtime.as_object_mut().expect("runtime").remove("sqsPoll");
+                if poll.is_none() {
+                    let mut scheduled =
+                        json!({"parameters":input.to_string(),"timeoutInSeconds":timeout});
+                    if let Some(heartbeat) = heartbeat {
+                        scheduled["heartbeatInSeconds"] = json!(heartbeat);
+                    }
+                    task_history(
+                        db,
+                        required(doc, "executionArn")?,
+                        resource,
+                        "Scheduled",
+                        scheduled,
+                        ctx,
+                    )?;
                 }
-                task_history(
-                    db,
-                    required(doc, "executionArn")?,
-                    resource,
-                    "Scheduled",
-                    scheduled,
-                    ctx,
-                )?;
                 if service == "activity" {
                     // Activity task and heartbeat clocks begin when a worker claims the task.
                     let deadline = clock + 31536000.0;
@@ -1151,18 +1165,27 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                     runtime["task"] = json!(id);
                     return Ok(deadline);
                 }
-                task_history(
-                    db,
-                    required(doc, "executionArn")?,
-                    resource,
-                    "Started",
-                    json!({}),
-                    ctx,
-                )?;
+                if poll.is_none() {
+                    task_history(
+                        db,
+                        required(doc, "executionArn")?,
+                        resource,
+                        "Started",
+                        json!({}),
+                        ctx,
+                    )?;
+                }
+                let mut wait = 0;
                 db.execute_batch("SAVEPOINT workflow_task")?;
                 let trace = doc["traceHeader"].as_str()
                     .filter(|_| snapshot["tracingConfiguration"]["enabled"] == true);
-                let result = if matches!(service, "states" | "sfn") {
+                let result = if let Some(poll) = &poll && clock >= poll["until"].as_f64().expect("poll deadline") {
+                    if poll["timeout"] == true {
+                        Err(Error::new("States.Timeout", "Task exceeded its timeout"))
+                    } else {
+                        Ok((json!({}), None))
+                    }
+                } else if matches!(service, "states" | "sfn") {
                     nested::invoke(
                         db,
                         ctx,
@@ -1174,8 +1197,18 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                         clock + timeout as f64,
                     )
                 } else {
-                    task(db, ctx, resource, doc, trace, &input).map(|value| (value, None))
+                    task(db, ctx, resource, doc, trace, &input, &mut wait).map(|value| (value, None))
                 };
+                if wait > 0 {
+                    db.execute_batch("RELEASE workflow_task")?;
+                    let poll = poll.unwrap_or_else(|| json!({
+                        "input":input, "until":clock + wait.min(timeout as i64) as f64,
+                        "timeout":timeout <= wait as u64
+                    }));
+                    let until = poll["until"].as_f64().expect("poll deadline");
+                    runtime["sqsPoll"] = poll;
+                    return Ok((clock + 0.1).min(until));
+                }
                 // PutEvents accepts valid entries even if another entry failed.
                 // Retrying the optimized task submits the entire batch again.
                 let partial = service == "events" && result.as_ref().is_ok_and(|(response, _)|

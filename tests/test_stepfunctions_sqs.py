@@ -139,3 +139,119 @@ def test_sqs_sdk_fifo_order_and_deduplication(emulator):
     for entry in received:
         sqs.delete_message(QueueUrl=url, ReceiptHandle=entry['ReceiptHandle'])
     assert not sqs.receive_message(QueueUrl=url, WaitTimeSeconds=0).get('Messages')
+
+
+def test_receive_waits_across_restart_and_acknowledges_once(emulator):
+    from test_stepfunctions import history, wait_for_history
+
+    process, endpoint, _ = emulator()
+    api, sqs = client(endpoint), service(endpoint, 'sqs')
+    url = sqs.create_queue(QueueName='work', Attributes={'ReceiveMessageWaitTimeSeconds': '15'})['QueueUrl']
+    arn = machine(api, {
+        'Poll': task('receiveMessage', {'QueueUrl': url}, Next='Ack'),
+        'Ack': task('deleteMessage', {'QueueUrl': url, 'ReceiptHandle.$': '$.Messages[0].ReceiptHandle'},
+                    ResultPath=None, End=True),
+    })['stateMachineArn']
+    execution = start(api, arn)
+    wait_for_history(api, execution, 'TaskStarted')
+    assert api.describe_execution(executionArn=execution)['status'] == 'RUNNING'
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    sender = machine(api, {'Send': task('sendMessage', {'QueueUrl': url, 'MessageBody': 'cleanup'},
+                                       End=True)}, name='sender')['stateMachineArn']
+    sent = json.loads(finished(api, start(api, sender))['output'])
+    message, = json.loads(finished(api, execution)['output'])['Messages']
+    assert message['MessageId'] == sent['MessageId'] and message['Body'] == 'cleanup'
+    for kind in ['TaskScheduled', 'TaskStarted', 'TaskSucceeded']:
+        assert sum(e['type'] == kind for e in history(api, execution)) == 2
+    counts = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=['All'])['Attributes']
+    assert counts['ApproximateNumberOfMessagesNotVisible'] == counts['ApproximateNumberOfMessages'] == '0'
+
+
+def test_receive_expiration_timeout_and_cancellation(emulator):
+    import time
+    from test_stepfunctions import wait_for_history
+
+    _, endpoint, _ = emulator()
+    api, sqs = client(endpoint), service(endpoint, 'sqs')
+    url, _ = queue(sqs, 'work')
+    arn = machine(api, {'Poll': task('receiveMessage', {'QueueUrl': url, 'WaitTimeSeconds': 1},
+                                     End=True)}, type='EXPRESS')['stateMachineArn']
+    before = time.monotonic()
+    result = api.start_sync_execution(stateMachineArn=arn)
+    assert time.monotonic() - before >= 0.95
+    assert json.loads(result['output']) == {}
+    arn = machine(api, {'Poll': task('receiveMessage', {'QueueUrl': url, 'WaitTimeSeconds': 20},
+                                     TimeoutSeconds=1, End=True)}, name='timeout')['stateMachineArn']
+    assert finished(api, start(api, arn), 'FAILED')['error'] == 'States.Timeout'
+    execution = start(api, arn)
+    wait_for_history(api, execution, 'TaskStarted')
+    api.stop_execution(executionArn=execution)
+    sqs.send_message(QueueUrl=url, MessageBody='still visible')
+    time.sleep(.3)
+    assert sqs.receive_message(QueueUrl=url)['Messages'][0]['Body'] == 'still visible'
+
+
+def test_receipt_and_workflow_checkpoint_roll_back_together(emulator):
+    import sqlite3
+    from test_scheduler import wait
+
+    _, endpoint, database = emulator()
+    api, sqs = client(endpoint), service(endpoint, 'sqs')
+    url, _ = queue(sqs, 'work')
+    sqs.send_message(QueueUrl=url, MessageBody='recover')
+    arn = machine(api, {'Read': task('receiveMessage', {
+        'QueueUrl': url, 'MessageSystemAttributeNames': ['ApproximateReceiveCount']}, End=True)
+    })['stateMachineArn']
+    with sqlite3.connect(database) as db:
+        db.execute("""CREATE TRIGGER reject_read BEFORE INSERT ON stepfunctions_history
+            WHEN json_extract(NEW.document,'$.type')='TaskSucceeded'
+            BEGIN SELECT RAISE(ABORT,'reject read checkpoint'); END""")
+    execution = start(api, arn)
+    wait(lambda: 'reject read checkpoint' in (database.parent / 'server.log').read_text())
+    counts = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=['All'])['Attributes']
+    assert counts['ApproximateNumberOfMessages'] == '1'
+    with sqlite3.connect(database) as db:
+        db.execute('DROP TRIGGER reject_read')
+    message, = json.loads(finished(api, execution)['output'])['Messages']
+    assert message['Attributes']['ApproximateReceiveCount'] == '1'
+
+
+def test_sdk_model_and_missing_queue_error(emulator):
+    _, endpoint, _ = emulator()
+    api, sqs = client(endpoint), service(endpoint, 'sqs')
+    states = {}
+    for name in sqs.meta.service_model.operation_names:
+        if states:
+            states[next(reversed(states))]['Next'] = name
+        states[name] = task(name[0].lower() + name[1:], {})
+    states[next(reversed(states))]['End'] = True
+    definition = json.dumps({'StartAt': next(iter(states)), 'States': states})
+    assert api.validate_state_machine_definition(definition=definition)['result'] == 'OK'
+    arn = machine(api, {
+        'Lookup': task('getQueueUrl', {'QueueName': 'missing'}, Next='Unexpected',
+                       Catch=[{'ErrorEquals': ['Sqs.QueueDoesNotExistException'], 'Next': 'Missing'}]),
+        'Unexpected': {'Type': 'Fail'},
+        'Missing': {'Type': 'Pass', 'End': True},
+    })['stateMachineArn']
+    assert json.loads(finished(api, start(api, arn))['output'])['Error'] == 'Sqs.QueueDoesNotExistException'
+
+
+def test_parallel_sender_unblocks_poll_without_history_growth(emulator):
+    from test_stepfunctions import history
+
+    _, endpoint, _ = emulator()
+    api, sqs = client(endpoint), service(endpoint, 'sqs')
+    url, _ = queue(sqs, 'parallel')
+    arn = machine(api, {'Work': {'Type': 'Parallel', 'End': True, 'Branches': [
+        {'StartAt': 'Read', 'States': {'Read': task('receiveMessage',
+            {'QueueUrl': url, 'WaitTimeSeconds': 15}, End=True)}},
+        {'StartAt': 'Delay', 'States': {
+            'Delay': {'Type': 'Wait', 'Seconds': 1, 'Next': 'Write'},
+            'Write': task('sendMessage', {'QueueUrl': url, 'MessageBody': 'ready'}, End=True)}},
+    ]}})['stateMachineArn']
+    execution = start(api, arn)
+    read, sent = json.loads(finished(api, execution)['output'])
+    assert read['Messages'][0]['MessageId'] == sent['MessageId']
+    assert sum(e['type'] == 'TaskScheduled' for e in history(api, execution)) == 2

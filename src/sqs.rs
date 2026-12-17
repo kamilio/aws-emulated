@@ -289,14 +289,22 @@ pub async fn handle(
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    authorization::check(&tx, ctx, action, &input)?;
+    let result = dispatch(&tx, ctx, action, &input, crate::request_metadata::trace_header().as_deref())?;
+    tx.commit()?;
+    drop(db);
+    messages.notify_waiters();
+    Ok(result)
+}
+
+pub(crate) fn dispatch(tx: &Connection, ctx: &Context, action: &str, input: &Value, trace: Option<&str>) -> Result<Value, Error> {
+    authorization::check(tx, ctx, action, input)?;
     let result = match action {
-        "CreateQueue" => create_queue(&tx, ctx, &input),
-        "StartMessageMoveTask" => redrive::start(&tx, ctx, &input),
-        "ListMessageMoveTasks" => redrive::list(&tx, ctx, &input),
-        "CancelMessageMoveTask" => redrive::cancel(&tx, ctx, &input),
+        "CreateQueue" => create_queue(tx, ctx, input),
+        "StartMessageMoveTask" => redrive::start(tx, ctx, input),
+        "ListMessageMoveTasks" => redrive::list(tx, ctx, input),
+        "CancelMessageMoveTask" => redrive::cancel(tx, ctx, input),
         "GetQueueUrl" => {
-            let name = required(&input, "QueueName")?;
+            let name = required(input, "QueueName")?;
             let mut owner = Context {
                 identity: None,
                 access_key: String::new(),
@@ -307,7 +315,7 @@ pub async fn handle(
             if let Some(account) = input.get("QueueOwnerAWSAccountId").and_then(Value::as_str) {
                 owner.account = account.into();
             }
-            let queue = queue_by_name(&tx, &owner, name)?;
+            let queue = queue_by_name(tx, &owner, name)?;
             Ok(json!({"QueueUrl":queue_url(&owner, &queue.name)}))
         }
         "ListQueues" => {
@@ -315,14 +323,14 @@ pub async fn handle(
                 .get("QueueNamePrefix")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let last = page_after(ctx, action, prefix, &input)?;
+            let last = page_after(ctx, action, prefix, input)?;
             if !last.is_empty() && !last.starts_with(prefix) {
                 return Err(Error::new(
                     "InvalidParameterValue",
                     "Invalid pagination token",
                 ));
             }
-            let max = integer(&input, "MaxResults", 1000, 1, 1000)?;
+            let max = integer(input, "MaxResults", 1000, 1, 1000)?;
             // Queue names are ASCII. The DEL suffix bounds a literal prefix using the
             // existing account/region/name index, including underscores and empty prefixes.
             let end = format!("{prefix}\x7f");
@@ -344,25 +352,25 @@ pub async fn handle(
             Ok(result)
         }
         _ => {
-            let queue = find_queue(&tx, ctx, required(&input, "QueueUrl")?)?;
+            let queue = find_queue(tx, ctx, required(input, "QueueUrl")?)?;
             match action {
                 "DeleteQueue" => {
                     #[cfg(any(feature = "kms", feature = "discovery"))]
                     tx.execute("DELETE FROM sqs_cache.data_keys WHERE scope=?1",[&queue.identity])?;
-                    redrive::deleting(&tx, queue.id)?;
+                    redrive::deleting(tx, queue.id)?;
                     tx.execute("DELETE FROM queues WHERE id=?1", [queue.id])?;
                     Ok(json!({}))
                 }
-                "GetQueueAttributes" => get_attributes(&tx, ctx, &queue, &input),
+                "GetQueueAttributes" => get_attributes(tx, ctx, &queue, input),
                 "AddPermission" | "RemovePermission" => {
-                    permissions::update(&tx, ctx, &queue, action, &input)
+                    permissions::update(tx, ctx, &queue, action, input)
                 }
                 "ListDeadLetterSourceQueues" => {
                     let owner = Context { account: queue.account.clone(), ..ctx.clone() };
                     let ctx = &owner;
                     let arn = queue_arn(ctx, &queue.account, &queue.name);
-                    let last = page_after(ctx, action, &arn, &input)?;
-                    let max = integer(&input, "MaxResults", 1000, 1, 1000)?;
+                    let last = page_after(ctx, action, &arn, input)?;
+                    let max = integer(input, "MaxResults", 1000, 1, 1000)?;
                     let mut statement = tx.prepare("SELECT name FROM queues WHERE account=?1 AND region=?2 AND name>?3 AND json_extract(NULLIF(json_extract(attributes,'$.RedrivePolicy'),''),'$.deadLetterTargetArn')=?4 ORDER BY name LIMIT ?5")?;
                     let mut names = statement
                         .query_map(
@@ -394,7 +402,7 @@ pub async fn handle(
                     }
                     attributes.extend(changes.clone());
                     validate_attributes(
-                        &tx,
+                        tx,
                         ctx,
                         &queue.name,
                         &attributes,
@@ -439,7 +447,7 @@ pub async fn handle(
                     }
                     tx.execute(
                         "UPDATE queues SET attributes=?1, modified=?2,kms_remote=COALESCE(kms_remote,?4) WHERE id=?3",
-                        params![serde_json::to_string(&attributes)?, now() / 1000, queue.id,encryption::binding(&tx,&attributes)?],
+                        params![serde_json::to_string(&attributes)?, now() / 1000, queue.id,encryption::binding(tx,&attributes)?],
                     )?;
                     Ok(json!({}))
                 }
@@ -455,7 +463,7 @@ pub async fn handle(
                 }
                 "UntagQueue" => {
                     let mut tags = queue.tags.clone();
-                    for key in array_strings(&input, "TagKeys")? {
+                    for key in array_strings(input, "TagKeys")? {
                         tags.remove(&key);
                     }
                     tx.execute(
@@ -469,20 +477,17 @@ pub async fn handle(
                     tx.execute("DELETE FROM messages WHERE queue=?1", [queue.id])?;
                     Ok(json!({}))
                 }
-                "SendMessage" => send(&tx, ctx, &queue, &input),
-                "DeleteMessage" => delete(&tx, &queue, &input),
-                "ChangeMessageVisibility" => visibility(&tx, &queue, &input),
+                "SendMessage" => send_prepared(tx, ctx, &queue, input, None, trace),
+                "DeleteMessage" => delete(tx, &queue, input),
+                "ChangeMessageVisibility" => visibility(tx, &queue, input),
                 "SendMessageBatch" | "DeleteMessageBatch" | "ChangeMessageVisibilityBatch" => {
-                    batch(&tx, ctx, &queue, action, &input)
+                    batch(tx, ctx, &queue, action, input)
                 }
                 _ => Err(Error::unsupported(action)),
             }
         }
     }?;
-    encryption::cleanup(&tx)?;
-    tx.commit()?;
-    drop(db);
-    messages.notify_waiters();
+    encryption::cleanup(tx)?;
     Ok(result)
 }
 
@@ -1540,13 +1545,26 @@ fn receive_matching_prepared(
     store: &Store,
     ctx: &Context,
     input: &Value,
-    mut accept: impl FnMut(&Value) -> bool,
+    accept: impl FnMut(&Value) -> bool,
     prepared: Option<&encryption::Decryption>,
     identity: Option<&str>,
 ) -> Result<Value, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    authorization::check(&tx, ctx, "ReceiveMessage", input)?;
+    let (result, _) = receive_in_tx(&tx, ctx, input, accept, prepared, identity)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn receive_in_tx(
+    tx: &Connection,
+    ctx: &Context,
+    input: &Value,
+    mut accept: impl FnMut(&Value) -> bool,
+    prepared: Option<&encryption::Decryption>,
+    identity: Option<&str>,
+) -> Result<(Value, i64), Error> {
+    authorization::check(tx, ctx, "ReceiveMessage", input)?;
     let Selection {
         queue,
         max,
@@ -1555,7 +1573,8 @@ fn receive_matching_prepared(
         token,
         replay,
         rows,
-    } = selection(&tx, ctx, input)?;
+    } = selection(tx, ctx, input)?;
+    let wait = integer(input, "WaitTimeSeconds", attr_int(&queue, "ReceiveMessageWaitTimeSeconds"), 0, 20)?;
     lambda::check_identity(&queue, identity)?;
     tx.execute(
         "DELETE FROM messages WHERE queue=?1 AND expires<=?2",
@@ -1609,7 +1628,7 @@ fn receive_matching_prepared(
             )),
         )?;
         if replay.is_none() {
-            if let Some(dlq) = dead_letter(&tx, ctx, &queue, queue_receives)? {
+            if let Some(dlq) = dead_letter(tx, ctx, &queue, queue_receives)? {
                 // Standard DLQs retain the original enqueue age; FIFO retention starts
                 // at the move. SentTimestamp and delivery history stay with the message.
                 let retention = if fifo(&dlq) { time } else { sent };
@@ -1624,7 +1643,7 @@ fn receive_matching_prepared(
             .map(|value| serde_json::from_str(&value))
             .transpose()?;
         let body =
-            encryption::decrypt_prepared(&tx, ctx, &id, &body, encryption.as_ref(), prepared)?;
+            encryption::decrypt_prepared(tx, ctx, &id, &body, encryption.as_ref(), prepared)?;
         let receipt = replay
             .as_ref()
             .and_then(|replay| replay.get(&sequence))
@@ -1704,12 +1723,11 @@ fn receive_matching_prepared(
     if let Some(token) = token.filter(|_| replay.is_none() && !delivered.is_empty()) {
         tx.execute("INSERT INTO sqs_receive_attempts(queue,token,messages,expires) VALUES(?1,?2,?3,?4) ON CONFLICT(queue,token) DO UPDATE SET messages=excluded.messages,expires=excluded.expires,invalid=0", params![queue.id,token,serde_json::to_string(&delivered)?,time+300000])?;
     }
-    encryption::cleanup(&tx)?;
-    tx.commit()?;
+    encryption::cleanup(tx)?;
     if messages.is_empty() {
-        Ok(json!({}))
+        Ok((json!({}), wait))
     } else {
-        Ok(json!({"Messages":messages}))
+        Ok((json!({"Messages":messages}), 0))
     }
 }
 
@@ -1825,9 +1843,7 @@ pub(crate) fn settle_lambda_batch(
     Ok(())
 }
 
-/// Publish a workflow task inside the workflow checkpoint transaction.
 #[cfg(feature = "stepfunctions")]
-pub(crate) fn workflow_send(db: &Connection, ctx: &Context, input: &Value, trace: Option<&str>) -> Result<Value, Error> {
-    let queue = find_queue(db, ctx, required(input, "QueueUrl")?)?;
-    send_prepared(db, ctx, &queue, input, None, trace)
+pub(crate) fn workflow_receive(db: &Connection, ctx: &Context, input: &Value) -> Result<(Value, i64), Error> {
+    receive_in_tx(db, ctx, input, |_| true, None, None)
 }

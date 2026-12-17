@@ -57,6 +57,16 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     } else {
         action
     };
+    if sdk && service == "sqs" && matches!(action,
+        "addPermission" | "cancelMessageMoveTask" | "changeMessageVisibility"
+        | "changeMessageVisibilityBatch" | "createQueue" | "deleteMessage"
+        | "deleteMessageBatch" | "deleteQueue" | "getQueueAttributes" | "getQueueUrl"
+        | "listDeadLetterSourceQueues" | "listMessageMoveTasks" | "listQueueTags" | "listQueues"
+        | "purgeQueue" | "receiveMessage" | "removePermission" | "sendMessageBatch"
+        | "setQueueAttributes" | "startMessageMoveTask" | "tagQueue" | "untagQueue"
+    ) {
+        return Ok((service, action, sdk));
+    }
     if sdk && service == "scheduler" && matches!(action,
         "createSchedule" | "updateSchedule" | "deleteSchedule" | "getSchedule" | "listSchedules"
         | "createScheduleGroup" | "deleteScheduleGroup" | "getScheduleGroup" | "listScheduleGroups"
