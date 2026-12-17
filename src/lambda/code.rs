@@ -175,7 +175,7 @@ pub(super) async fn prepare_s3(
     #[cfg(feature = "s3")]
     if owner == "local" {
         let bytes =
-            crate::s3::deployment_object_discovered(store, ctx, bucket, key, version, services)
+            crate::s3::source_object_discovered(store, ctx, bucket, key, version, usize::MAX, services)
                 .await
                 .map_err(s3_error)?;
         return Ok(Some((bytes, expected)));
@@ -195,7 +195,7 @@ fn s3_code(
     key: &str,
     version: Option<&str>,
 ) -> Result<Vec<u8>, Error> {
-    crate::s3::deployment_object(db, ctx, bucket, key, version).map_err(s3_error)
+    crate::s3::source_object(db, ctx, bucket, key, version, usize::MAX).map_err(s3_error)
 }
 
 #[cfg(not(feature = "s3"))]

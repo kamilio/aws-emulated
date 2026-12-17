@@ -757,7 +757,7 @@ fn load_object(
     .transpose()
 }
 
-#[cfg(any(feature = "cloudtrail", feature = "msk", feature = "firehose", feature = "lambda", feature = "logs", feature = "dynamodb", feature = "elasticache"))]
+#[cfg(any(feature = "cloudtrail", feature = "msk", feature = "firehose", feature = "lambda", feature = "logs", feature = "dynamodb", feature = "elasticache", feature = "stepfunctions"))]
 pub(crate) fn destination_bucket(
     db: &Connection,
     ctx: &Context,
@@ -821,7 +821,7 @@ pub(crate) fn put_lambda_failure(
     Ok(())
 }
 
-#[cfg(any(feature = "cloudtrail", feature = "firehose", feature = "msk", feature = "logs", feature = "dynamodb", feature = "elasticache"))]
+#[cfg(any(feature = "cloudtrail", feature = "firehose", feature = "msk", feature = "logs", feature = "dynamodb", feature = "elasticache", feature = "stepfunctions"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put_delivery_object(
     db: &Connection,
@@ -861,6 +861,7 @@ pub(crate) fn put_delivery_object(
     feature = "logs",
     feature = "dynamodb",
     feature = "elasticache",
+    feature = "stepfunctions",
     all(feature = "lambda", feature = "discovery")
 ))]
 fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderMap, Error> {
@@ -962,15 +963,16 @@ pub fn put_msk_logs_prepared(
     )
 }
 
-// Lambda copies the selected object into its own deployment storage. Reuse the
-// object reader so versions, delete markers and KMS decryption stay consistent.
-#[cfg(feature = "lambda")]
-pub(crate) fn deployment_object(
+// Service consumers reuse the native reader so versions, storage classes and
+// KMS decryption remain consistent with ordinary S3 reads.
+#[cfg(any(feature = "lambda", feature = "stepfunctions"))]
+pub(crate) fn source_object(
     db: &Connection,
     ctx: &Context,
     bucket: &str,
     key: &str,
     version: Option<&str>,
+    maximum: usize,
 ) -> Result<Vec<u8>, Error> {
     let (owner, region): (String, String) = db
         .query_row(
@@ -997,10 +999,16 @@ pub(crate) fn deployment_object(
         return Err(s3_error(
             StatusCode::BAD_REQUEST,
             "InvalidRequest",
-            "The deployment bucket must be in the function's region",
+            "The source bucket must be in the caller's region",
         ));
     }
-    let object = load_object(db, bucket, key, version, true, None)?
+    source_bytes(db, bucket, key, version, maximum, None)
+}
+
+#[cfg(any(feature = "lambda", feature = "stepfunctions"))]
+fn source_bytes(db: &Connection, bucket: &str, key: &str, version: Option<&str>, maximum: usize,
+    prepared: Option<&encryption::Prepared>) -> Result<Vec<u8>, Error> {
+    let object = load_object(db, bucket, key, version, maximum == usize::MAX, prepared)?
         .filter(|object| !object.deleted)
         .ok_or_else(|| {
             s3_error(
@@ -1010,19 +1018,25 @@ pub(crate) fn deployment_object(
                 } else {
                     "NoSuchKey"
                 },
-                "The deployment object does not exist or is a delete marker",
+                "The source object does not exist or is a delete marker",
             )
         })?;
-    Ok(object.body)
+    if maximum == usize::MAX { return Ok(object.body); }
+    if object.size > maximum {
+        return Err(s3_error(StatusCode::BAD_REQUEST, "EntityTooLarge", "The source object exceeds the local reader limit"));
+    }
+    Ok(load_object(db,bucket,key,Some(&object.version),true,prepared)?
+        .ok_or_else(|| Error::internal("Source object disappeared during read"))?.body)
 }
 
 #[cfg(all(feature = "lambda", feature = "discovery"))]
-pub(crate) async fn deployment_object_discovered(
+pub(crate) async fn source_object_discovered(
     store: &Store,
     ctx: &Context,
     bucket: &str,
     key: &str,
     version: Option<&str>,
+    maximum: usize,
     services: &crate::discovery::Discovery,
 ) -> Result<Vec<u8>, Error> {
     let mut uri = url::Url::parse("http://localhost/").expect("local origin");
@@ -1037,7 +1051,7 @@ pub(crate) async fn deployment_object_discovered(
     let uri: Uri = uri
         .as_str()
         .parse()
-        .map_err(|_| invalid("Invalid deployment source"))?;
+        .map_err(|_| invalid("Invalid object source"))?;
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-amz-expected-bucket-owner",
@@ -1056,20 +1070,7 @@ pub(crate) async fn deployment_object_discovered(
     let db = store.lock()?;
     prepared.check(&db)?;
     destination_bucket(&db, ctx, bucket)?;
-    let object = load_object(&db, bucket, key, version, true, Some(&prepared))?
-        .filter(|object| !object.deleted)
-        .ok_or_else(|| {
-            s3_error(
-                StatusCode::NOT_FOUND,
-                if version.is_some() {
-                    "NoSuchVersion"
-                } else {
-                    "NoSuchKey"
-                },
-                "The deployment object does not exist or is a delete marker",
-            )
-        })?;
-    Ok(object.body)
+    source_bytes(&db,bucket,key,version,maximum,Some(&prepared))
 }
 
 #[allow(clippy::too_many_arguments)]
