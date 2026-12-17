@@ -1,6 +1,7 @@
 import time
 
 import boto3
+import pytest
 from botocore.config import Config
 from test_launch_templates import error
 from test_instances import AMI,ec2_client
@@ -105,27 +106,34 @@ def test_autoscaling_failed_launch_is_reported_and_does_not_leak_resources(emula
     ec2.delete_launch_template(LaunchTemplateId=template);ec2.delete_subnet(SubnetId=subnet);ec2.delete_vpc(VpcId=vpc)
 
 
-def test_autoscaling_state_survives_disabled_module_and_standalone_build(emulator):
+@pytest.mark.parametrize("use_configuration", [False, True])
+def test_autoscaling_state_survives_disabled_module_and_standalone_build(emulator, use_configuration):
     import os
-    import pytest
     ec2_binary=os.environ.get('AWS_MOCK_EC2_ONLY_BINARY')
     asg_binary=os.environ.get('AWS_MOCK_AUTOSCALING_ONLY_BINARY')
     if not ec2_binary or not asg_binary:pytest.skip('Set standalone EC2 and Auto Scaling binary paths')
     process,endpoint,_=emulator();ec2=ec2_client(endpoint);api=client(endpoint)
     vpc,subnet,template=network(ec2)
-    api.create_auto_scaling_group(AutoScalingGroupName='modular-group',MinSize=0,MaxSize=1,DesiredCapacity=0,VPCZoneIdentifier=subnet,LaunchTemplate={'LaunchTemplateId':template})
+    source = {'LaunchTemplate': {'LaunchTemplateId': template}}
+    if use_configuration:
+        api.create_launch_configuration(LaunchConfigurationName='local', ImageId=AMI, InstanceType='t3.micro')
+        source = {'LaunchConfigurationName': 'local'}
+    api.create_auto_scaling_group(AutoScalingGroupName='modular-group',MinSize=0,MaxSize=1,DesiredCapacity=0,VPCZoneIdentifier=subnet,**source)
     api.suspend_processes(AutoScalingGroupName='modular-group',ScalingProcesses=['Launch'])
     api.set_desired_capacity(AutoScalingGroupName='modular-group',DesiredCapacity=1)
     process.kill();process.wait(timeout=10);process,_,_=emulator(executable=ec2_binary)
     error('NotImplemented',api.describe_auto_scaling_groups)
     assert ec2.describe_launch_templates()['LaunchTemplates'][0]['LaunchTemplateId']==template
-    process.kill();process.wait(timeout=10);emulator(executable=asg_binary)
+    process.kill();process.wait(timeout=10);process,_,_=emulator(executable=asg_binary)
     group=api.describe_auto_scaling_groups()['AutoScalingGroups'][0]
     assert group['DesiredCapacity']==1 and group['SuspendedProcesses'][0]['ProcessName']=='Launch'
     api.resume_processes(AutoScalingGroupName='modular-group')
     wait_for(lambda:api.describe_scaling_activities(AutoScalingGroupName='modular-group')['Activities'],lambda rows:rows and rows[0]['StatusCode']=='Failed')
     api.delete_auto_scaling_group(AutoScalingGroupName='modular-group',ForceDelete=True)
     wait_for(lambda:api.describe_auto_scaling_groups()['AutoScalingGroups'],lambda rows:not rows)
+    if use_configuration:
+        api.delete_launch_configuration(LaunchConfigurationName='local')
+    process.kill();process.wait(timeout=10);emulator(executable=ec2_binary)
     ec2.delete_launch_template(LaunchTemplateId=template);ec2.delete_subnet(SubnetId=subnet);ec2.delete_vpc(VpcId=vpc)
 
 

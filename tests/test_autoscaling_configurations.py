@@ -14,7 +14,7 @@ def test_launch_configurations_fields_pagination_counts_isolation_and_restart(em
         'InstanceType': 't3.micro',
         'KeyName': 'workers',
         'SecurityGroups': ['sg-00000000000000001', 'sg-00000000000000002'],
-        'UserData': base64.b64encode(b'#!/bin/sh\necho worker').decode(),
+        'UserData': 'echo worker',
         'IamInstanceProfile': 'worker-profile',
         'AssociatePublicIpAddress': False,
         'EbsOptimized': True,
@@ -31,7 +31,7 @@ def test_launch_configurations_fields_pagination_counts_isolation_and_restart(em
     for name in ['second', 'third']:
         api.create_launch_configuration(LaunchConfigurationName=name, ImageId=AMI, InstanceType='t3.small')
     first = api.describe_launch_configurations(LaunchConfigurationNames=['first'])['LaunchConfigurations'][0]
-    assert {key: first[key] for key in data} == data
+    assert {key: first[key] for key in data} == {**data, 'UserData': base64.b64encode(data['UserData'].encode()).decode()}
     assert first['LaunchConfigurationName'] == 'first'
     assert first['LaunchConfigurationARN'].startswith('arn:aws:autoscaling:us-east-1:')
     assert first['LaunchConfigurationARN'].endswith(':launchConfigurationName/first')
@@ -99,3 +99,50 @@ def test_launch_configuration_group_reference_update_and_in_use_protection(emula
     assert ec2.describe_instances()['Reservations'] == []
     ec2.delete_subnet(SubnetId=subnet)
     ec2.delete_vpc(VpcId=vpc)
+
+
+def test_switch_launch_sources_and_report_unmapped_image(emulator):
+    from test_autoscaling import network
+
+    _, endpoint, _ = emulator()
+    api, ec2 = client(endpoint), ec2_client(endpoint)
+    _, subnet, template = network(ec2)
+    api.create_launch_configuration(LaunchConfigurationName='local', ImageId=AMI, InstanceType='t3.micro')
+    group = dict(AutoScalingGroupName='switch')
+    source = dict(LaunchConfigurationName='local')
+    launch = dict(LaunchTemplate={'LaunchTemplateId': template})
+    params = dict(MinSize=0, MaxSize=1, VPCZoneIdentifier=subnet)
+    error('ValidationError', api.create_auto_scaling_group, **group, **params, **source, **launch)
+    api.create_auto_scaling_group(**group, **params, **source)
+    api.update_auto_scaling_group(**group, **launch)
+    row = api.describe_auto_scaling_groups()['AutoScalingGroups'][0]
+    assert row['LaunchTemplate']['LaunchTemplateId'] == template
+    assert 'LaunchConfigurationName' not in row
+    api.update_auto_scaling_group(**group, **source)
+    row = api.describe_auto_scaling_groups()['AutoScalingGroups'][0]
+    assert row['LaunchConfigurationName'] == 'local'
+    assert 'LaunchTemplate' not in row
+    ec2.delete_launch_template(LaunchTemplateId=template)
+    api.set_desired_capacity(**group, DesiredCapacity=1)
+    activities = wait_for(lambda: api.describe_scaling_activities(**group)['Activities'],
+                          lambda rows: rows and rows[0]['StatusCode'] == 'Failed')
+    assert 'AMI' in activities[0]['StatusMessage']
+    assert ec2.describe_instances()['Reservations'] == []
+    assert ec2.describe_network_interfaces()['NetworkInterfaces'] == []
+
+
+def test_launch_configuration_limit_and_reuse(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    limit = api.describe_account_limits()['MaxNumberOfLaunchConfigurations']
+    params = dict(ImageId=AMI, InstanceType='t3.micro')
+    for i in range(limit):
+        api.create_launch_configuration(LaunchConfigurationName=f'config-{i}', **params)
+    error('LimitExceeded', api.create_launch_configuration, LaunchConfigurationName='next', **params)
+    assert api.describe_account_limits()['NumberOfLaunchConfigurations'] == limit
+    pages = api.get_paginator('describe_launch_configurations').paginate()
+    rows = [row for page in pages for row in page['LaunchConfigurations']]
+    assert len({row['LaunchConfigurationARN'] for row in rows}) == limit
+    api.delete_launch_configuration(LaunchConfigurationName='config-0')
+    api.create_launch_configuration(LaunchConfigurationName='next', **params)
+    assert api.describe_account_limits()['NumberOfLaunchConfigurations'] == limit

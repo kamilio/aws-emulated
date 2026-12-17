@@ -21,6 +21,9 @@ pub(super) fn selector(group: &Value) -> Value {
 }
 fn proposed(group: &Value, input: &Value, prefix: &str) -> Value {
     let mut group = group.clone();
+    if input.get("LaunchConfigurationName").is_some() {
+        group.as_object_mut().expect("group").remove("LaunchTemplate");
+    }
     let mut template = json!({});
     for field in ["LaunchTemplateId", "LaunchTemplateName", "Version"] {
         if let Some(value) = input.get(format!("{prefix}{field}")) {
@@ -239,6 +242,10 @@ pub(super) fn template(
     group: &Value,
     checked: &Value,
 ) -> Result<(Value, Value), Error> {
+    if let Some(name) = group["LaunchConfigurationName"].as_str() {
+        let config = configurations::get(db, ctx, name)?;
+        return Ok((launch_request::request(&config)?, Value::Null));
+    }
     let input = selector(group);
     if checked["remote"] == true {
         let row = checked["templates"]

@@ -76,8 +76,10 @@ fn prepare_launch(
     request["MinCount"] = json!("1");
     request["MaxCount"] = json!("1");
     request["ClientToken"] = json!(format!("asg-{id}"));
-    request["LaunchTemplate.LaunchTemplateId"] = template["launchTemplateId"].clone();
-    request["LaunchTemplate.Version"] = template["version"].clone();
+    if template.is_object() {
+        request["LaunchTemplate.LaunchTemplateId"] = template["launchTemplateId"].clone();
+        request["LaunchTemplate.Version"] = template["version"].clone();
+    }
     if request
         .as_object()
         .expect("request")
@@ -125,7 +127,7 @@ fn prepare_launch(
         .and_then(|l| l["warmup"].as_i64())
         .or(group["DefaultInstanceWarmup"].as_i64());
     Ok(
-        json!({"kind":"launch","id":id,"warmup":warmup,"request":request,"template":{"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]},"subnet":subnet,"protected":group["NewInstancesProtectedFromScaleIn"]}),
+        json!({"kind":"launch","id":id,"warmup":warmup,"request":request,"configuration":group["LaunchConfigurationName"],"template":{"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]},"subnet":subnet,"protected":group["NewInstancesProtectedFromScaleIn"]}),
     )
 }
 // Keep the original member until its replacement is ready. The pair is saved
@@ -343,7 +345,12 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         }
         let remote = catalog::remote(&tx, &internal)?;
         let owner = required(&group, "AutoScalingGroupARN")?.to_owned();
-        if !remote && !cfg!(feature = "ec2") {
+        // Preserve local members and in-flight work until EC2 returns. Empty
+        // groups can still report launch failures and finish deletion.
+        if !remote && !cfg!(feature = "ec2")
+            && (internal.get("task").is_some()
+                || group["Instances"].as_array().is_some_and(|rows| !rows.is_empty()))
+        {
             continue;
         }
         let ec2_restarted = checked["remote"] == true
@@ -534,7 +541,8 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             match text(&intent, "kind") {
                 "launch" => {
                     let mut selected = group.clone();
-                    if intent.get("template").is_some() {
+                    if intent["template"]["LaunchTemplateId"].is_string() {
+                        selected.as_object_mut().expect("group").remove("LaunchConfigurationName");
                         selected["LaunchTemplate"] = intent["template"].clone();
                     }
                     match prepare_launch(&tx, &ctx, &selected, &internal, &id, now, &checked) {
@@ -773,7 +781,13 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                     tags.push(json!({"key":"aws:autoscaling:groupName","value":job.name}));
                     ec2::save(&tx, &job.ctx, "instance", id, &persisted)?;
                 }
-                group["Instances"].as_array_mut().expect("instances").push(json!({"InstanceId":id,"InstanceType":instance["instanceType"],"AvailabilityZone":instance["placement"]["availabilityZone"],"LifecycleState":"InService","HealthStatus":if instance["instanceState"]["name"]=="running"{"Healthy"}else{"Unhealthy"},"ProtectedFromScaleIn":job.task["protected"],"LaunchTemplate":job.task["template"]}));
+                let mut member = json!({"InstanceId":id,"InstanceType":instance["instanceType"],"AvailabilityZone":instance["placement"]["availabilityZone"],"LifecycleState":"InService","HealthStatus":if instance["instanceState"]["name"]=="running"{"Healthy"}else{"Unhealthy"},"ProtectedFromScaleIn":job.task["protected"]});
+                if job.task["configuration"].is_string() {
+                    member["LaunchConfigurationName"] = job.task["configuration"].clone();
+                } else {
+                    member["LaunchTemplate"] = job.task["template"].clone();
+                }
+                group["Instances"].as_array_mut().expect("instances").push(member);
                 internal["memberTimes"][id] = json!(now);
                 lifecycle::begin(
                     &tx,

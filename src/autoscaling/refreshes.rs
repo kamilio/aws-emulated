@@ -191,6 +191,7 @@ pub(super) fn handle(
         }
     }
     if desired.get("LaunchTemplate").is_some() {
+        selected.as_object_mut().expect("group").remove("LaunchConfigurationName");
         selected["LaunchTemplate"] = desired["LaunchTemplate"].clone();
     }
     let (request, template) = catalog::template(db, ctx, &selected, checked)?;
@@ -243,6 +244,8 @@ fn members_to_replace(
             false
         };
         if !matching_type
+            || (template["LaunchTemplateId"].is_null()
+                && member["LaunchConfigurationName"] != group["LaunchConfigurationName"])
             || member["LaunchTemplate"]["LaunchTemplateId"] != template["LaunchTemplateId"]
             || member["LaunchTemplate"]["Version"] != template["Version"]
         {
@@ -334,6 +337,7 @@ pub(super) fn plan(
         )
     {
         let mut selected = group.clone();
+        selected.as_object_mut().expect("group").remove("LaunchConfigurationName");
         selected["LaunchTemplate"] = configuration;
         let (request, template) = match catalog::template(db, ctx, &selected, checked) {
             Ok(value) => value,
@@ -542,6 +546,7 @@ pub(super) fn plan(
             doc["StatusReason"] = json!("Waiting for the configured bake time");
         } else {
             if let Some(configuration) = doc.get("DesiredConfiguration") {
+                group.as_object_mut().expect("group").remove("LaunchConfigurationName");
                 group["LaunchTemplate"] = configuration["LaunchTemplate"].clone();
             }
             terminal(

@@ -1,5 +1,7 @@
 mod alarms;
 mod catalog;
+mod configurations;
+mod launch_request;
 mod lifecycle;
 mod notifications;
 mod metrics;
@@ -196,7 +198,6 @@ fn configure(
         }
         if [
             "MixedInstancesPolicy.",
-            "LaunchConfigurationName",
             "InstanceId",
             "LoadBalancerNames.",
             "TrafficSources.",
@@ -312,6 +313,10 @@ fn configure(
     if checked["internal"]["eks"].is_object() {
         return Ok(());
     }
+    if let Some(name) = input.get("LaunchConfigurationName") {
+        group.as_object_mut().expect("group").remove("LaunchTemplate");
+        group["LaunchConfigurationName"] = name.clone();
+    }
     let mut template = json!({});
     for field in ["LaunchTemplateId", "LaunchTemplateName", "Version"] {
         if let Some(value) = input.get(format!("LaunchTemplate.{field}")) {
@@ -319,6 +324,10 @@ fn configure(
         }
     }
     if !template.as_object().expect("template").is_empty() {
+        if input.get("LaunchConfigurationName").is_some() {
+            return Err(invalid("Specify either a launch configuration or a launch template"));
+        }
+        group.as_object_mut().expect("group").remove("LaunchConfigurationName");
         if template.get("LaunchTemplateId").is_some()
             && template.get("LaunchTemplateName").is_some()
         {
@@ -334,8 +343,10 @@ fn configure(
     if managed_image && !db.query_row("SELECT EXISTS(SELECT 1 FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3 AND json_extract(internal,'$.eks') IS NOT NULL)",params![ctx.account,ctx.region,group["AutoScalingGroupName"].as_str()],|r|r.get::<_,bool>(0))? {
         return Err(Error::unsupported("Managed EKS images cannot launch ordinary Auto Scaling instances"));
     }
-    group["LaunchTemplate"]["LaunchTemplateId"] = selected["launchTemplateId"].clone();
-    group["LaunchTemplate"]["LaunchTemplateName"] = selected["launchTemplateName"].clone();
+    if selected.is_object() {
+        group["LaunchTemplate"]["LaunchTemplateId"] = selected["launchTemplateId"].clone();
+        group["LaunchTemplate"]["LaunchTemplateName"] = selected["launchTemplateName"].clone();
+    }
     if let Some(subnets) = input["VPCZoneIdentifier"].as_str() {
         group["VPCZoneIdentifier"] = json!(
             subnets
@@ -624,13 +635,15 @@ fn handle_checked(
         | "DescribeLifecycleHookTypes"
         | "CompleteLifecycleAction"
         | "RecordLifecycleActionHeartbeat" => lifecycle::handle(&tx, ctx, action, input)?,
+        "CreateLaunchConfiguration" | "DescribeLaunchConfigurations" | "DeleteLaunchConfiguration" =>
+            configurations::handle(&tx, ctx, action, input)?,
         "DescribeAccountLimits" => {
             let count: i64 = tx.query_row(
                 "SELECT count(*) FROM autoscaling_groups WHERE account=?1 AND region=?2",
                 params![ctx.account, ctx.region],
                 |r| r.get(0),
             )?;
-            json!({"MaxNumberOfAutoScalingGroups":500,"MaxNumberOfLaunchConfigurations":200,"NumberOfAutoScalingGroups":count,"NumberOfLaunchConfigurations":0})
+            json!({"MaxNumberOfAutoScalingGroups":500,"MaxNumberOfLaunchConfigurations":200,"NumberOfAutoScalingGroups":count,"NumberOfLaunchConfigurations":configurations::count(&tx,ctx)?})
         }
         "DescribeAccountSettings" | "PutAccountSetting" => {
             if input.get("Name").is_some() && text(input, "Name") != "launchBeforeTerminate" {
