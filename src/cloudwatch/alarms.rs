@@ -864,7 +864,7 @@ fn evaluate(
                 }
             }
             "notBreaching" => "OK",
-            "missing" if not_breaching > 0 => "OK",
+            "missing" | "ignore" if not_breaching > 0 => "OK",
             "missing" if aged_breach => "ALARM",
             "ignore" => return Ok(()),
             _ => "INSUFFICIENT_DATA",
@@ -1146,15 +1146,15 @@ mod tests {
                     }
                 }
             }
-            // One real good sample cannot resolve a 2-of-3 alarm. DynamoDB
-            // retains the prior ALARM even with notBreaching configured.
+            // The documented ignore policy resolves to OK when the sparse
+            // evaluation includes a real good sample. DynamoDB uses that policy.
             handle(&db,&ctx,"PutMetricAlarm",&json!({"AlarmName":"ddb-mixed","Namespace":"AWS/DynamoDB","MetricName":"Mixed","Statistic":"Sum","Period":60,"EvaluationPeriods":3,"DatapointsToAlarm":2,"Threshold":0,"ComparisonOperator":"GreaterThanThreshold","TreatMissingData":"notBreaching"})).unwrap();
             crate::cloudwatch::put(&db,&ctx,&json!({"Namespace":"AWS/DynamoDB","MetricData":[{"MetricName":"Mixed","Timestamp":base-30,"Value":0}]})).unwrap();
             let mut mixed=load(&db,&ctx,"ddb-mixed").unwrap();
             mixed["StateValue"]=json!("ALARM");
             let (id,_)=metric(&db,&ctx,&mixed).unwrap();
             evaluate(&db,&ctx,&mut mixed,id,base).unwrap();
-            assert_eq!(mixed["StateValue"],"ALARM");
+            assert_eq!(mixed["StateValue"],"OK");
             for (name,period,count) in [("hourly",3600,25),("ordinary",60,1)] {
                 handle(&db,&ctx,"PutMetricAlarm",&json!({"AlarmName":name,"Namespace":"Hourly","MetricName":name,"Statistic":"Sum","Period":period,"EvaluationPeriods":count,"DatapointsToAlarm":1,"Threshold":0,"ComparisonOperator":"GreaterThanThreshold","TreatMissingData":"notBreaching"})).unwrap();
             }
@@ -1207,8 +1207,8 @@ mod tests {
             (3, "--X--", ["ALARM", "ALARM", "ALARM", "OK"]),
             (2, "0-X-X", ["ALARM", "ALARM", "ALARM", "ALARM"]),
             (2, "00X0X", ["ALARM", "ALARM", "ALARM", "ALARM"]),
-            (2, "0-X--", ["OK", "ALARM", "ALARM", "OK"]),
-            (2, "----0", ["OK", "ALARM", "ALARM", "OK"]),
+            (2, "0-X--", ["OK", "OK", "ALARM", "OK"]),
+            (2, "----0", ["OK", "OK", "ALARM", "OK"]),
             (2, "---X-", ["ALARM", "ALARM", "ALARM", "OK"]),
             (3, "----X", ["INSUFFICIENT_DATA", "ALARM", "ALARM", "OK"]),
             (3, "---X-", ["INSUFFICIENT_DATA", "ALARM", "ALARM", "OK"]),
