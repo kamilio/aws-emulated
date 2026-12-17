@@ -547,8 +547,8 @@ fn write_xml(out: &mut String, key: &str, value: &Value, action: &str, wrapped_l
             out.push_str(&format!("</{key}>"));
         }
     } else if let Some(map) = value.as_object() {
-        if key == "Attributes" && wrapped_lists {
-            out.push_str("<Attributes>");
+        if matches!(key, "Attributes" | "attributes") && wrapped_lists {
+            out.push_str(&format!("<{key}>"));
             for (name, value) in map {
                 out.push_str(&format!(
                     "<entry><key>{}</key><value>{}</value></entry>",
@@ -556,7 +556,7 @@ fn write_xml(out: &mut String, key: &str, value: &Value, action: &str, wrapped_l
                     escape(value.as_str().unwrap_or_default())
                 ));
             }
-            out.push_str("</Attributes>");
+            out.push_str(&format!("</{key}>"));
         } else if key == "Attributes" || key == "Tags" {
             let item = if key == "Attributes" {
                 "Attribute"

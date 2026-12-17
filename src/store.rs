@@ -1948,6 +1948,15 @@ impl Store {
                 document TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS sns_sms_attributes (
+                partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL,
+                document TEXT NOT NULL, PRIMARY KEY(partition,account,region)
+            );
+            CREATE TABLE IF NOT EXISTS sns_sms_sandbox_numbers (
+                partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL,
+                phone TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL,
+                otp_created INTEGER NOT NULL, PRIMARY KEY(partition,account,region,phone)
+            );
             CREATE TABLE IF NOT EXISTS sns_platform_applications (
                 arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL,
                 name TEXT NOT NULL, platform TEXT NOT NULL, attributes TEXT NOT NULL,
