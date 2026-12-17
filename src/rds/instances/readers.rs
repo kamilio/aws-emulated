@@ -168,7 +168,7 @@ pub(super) async fn start_reader(
     }
     // The postmaster's cwd is its own data directory. /proc/self/cwd keeps
     // Unix socket names short even in deeply nested test/worktree paths.
-    let socket = if read_replicas::is_replica(reader) {
+    let socket = if read_replicas::is_replica(reader) || global::secondary(reader) {
         format!("/proc/self/cwd/../../{}/pgdata", required(&cluster["Local"],"Id")?)
     } else { "/proc/self/cwd/../../pgdata".to_owned() };
     let conninfo = format!("host={socket} port={} user=rdsadmin application_name={slot}",native_port(cluster)?);
@@ -395,7 +395,7 @@ pub(super) async fn endpoint(runtime: &Databases, cluster: &Value) -> Result<(),
                 .iter()
                 .any(|member| member["IsClusterWriter"] == false)
         });
-    let targets = if has_readers {
+    let targets = if has_readers && !global::secondary(cluster) {
         let relays = runtime.relays.lock().map_err(runtime_error)?;
         let mut ports = cluster["Local"]["Readers"]
             .as_object()

@@ -16,6 +16,7 @@ mod parameters;
 mod options;
 mod protocol;
 mod snapshots;
+mod global;
 mod backups;
 pub use protocol::{respond, router};
 
@@ -108,24 +109,7 @@ fn handle_checked(
             }
             page(ctx, action, input, "DBClusterEndpoints", endpoints)?
         }
-        "DescribeGlobalClusters" => {
-            // Regional clusters have no global membership. Global cluster creation
-            // remains unsupported; Terraform reads this catalog for ordinary clusters.
-            if let Some(limit) = text(input, "MaxRecords").filter(|s| !s.trim().is_empty())
-                && !limit.trim().parse::<usize>().is_ok_and(|n| (20..=100).contains(&n))
-            {
-                return Err(invalid("MaxRecords must be 20 to 100"));
-            }
-            if let Some(id) = text(input, "GlobalClusterIdentifier").filter(|s| !s.trim().is_empty()) {
-                let mut error = Error::new("GlobalClusterNotFoundFault", format!("Global cluster '{id}' not found"));
-                error.status = StatusCode::NOT_FOUND;
-                return Err(error);
-            }
-            if text(input, "Marker").is_some_and(|s| !s.trim().is_empty()) {
-                return Err(invalid("The request token is invalid."));
-            }
-            json!({"GlobalClusters":[]})
-        }
+        "DescribeGlobalClusters" => global::describe(&tx,ctx,input)?,
         "DescribeDBClusterAutomatedBackups" | "DescribeDBInstanceAutomatedBackups" => backups::describe(&tx, ctx, input, action == "DescribeDBClusterAutomatedBackups")?,
         "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" => {
             snapshots::describe(&tx, ctx, action, input)?
@@ -257,7 +241,11 @@ fn handle_checked(
         }
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" => {
             no_filters(input)?;
-            let (kind, name) = resource(ctx, required(input, "ResourceName")?)?;
+            let resource_name=required(input,"ResourceName")?;
+            let global_name;
+            let (kind,name)=if resource_name.contains(":global-cluster:"){global_name=global::identifier(ctx,resource_name)?;("global-cluster",global_name.as_str())}else{resource(ctx,resource_name)?};
+            let global_context;
+            let ctx=if kind=="global-cluster"{global_context=global::context(ctx);&global_context}else{ctx};
             let normalized;
             let name = if matches!(kind, "auto-backup" | "cluster-auto-backup") {
                 normalized = name.to_lowercase();
@@ -409,6 +397,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
                 "DBSnapshotNotFound"
             } else if kind == "cluster-endpoint" {
                 "DBClusterEndpointNotFoundFault"
+            } else if kind == "global-cluster" {
+                "GlobalClusterNotFoundFault"
             } else if kind == "cluster" {
                 "DBClusterNotFoundFault"
             } else if kind == "db" {
@@ -449,6 +439,8 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
                 "DBSnapshotAlreadyExists"
             } else if kind == "cluster-endpoint" {
                 "DBClusterEndpointAlreadyExistsFault"
+            } else if kind == "global-cluster" {
+                "GlobalClusterAlreadyExistsFault"
             } else if kind == "cluster" {
                 "DBClusterAlreadyExistsFault"
             } else if kind == "db" {

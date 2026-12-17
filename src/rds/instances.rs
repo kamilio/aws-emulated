@@ -28,6 +28,7 @@ mod platform;
 pub(crate) use platform::VERSION as SERVERLESS_V2_PLATFORM_VERSION;
 mod mysql;
 mod clusters;
+mod global;
 mod custom_endpoints;
 mod members;
 mod transport;
@@ -155,7 +156,7 @@ impl Databases {
             self.encrypted.path()?
         } else { &self.root };
         if let Some(source) = text(&document["Local"], "StandbySource")
-            && !read_replicas::is_replica(document) {
+            && !read_replicas::is_replica(document) && !global::secondary(document) {
             uuid::Uuid::parse_str(source).map_err(runtime_error)?;
             Ok(root.join(source).join(if document["Local"]["SeparateStandby"] == true {
                 format!("reader-{id}")
@@ -313,6 +314,7 @@ impl Databases {
                 save_database(store, &ctx, &document)?;
             }
         }
+        global::recover(self, store, &mut live).await?;
         clusters::recover(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, true).await?;
         proxies::reconcile(store, self).await?;
@@ -446,6 +448,7 @@ impl Databases {
         };
         let mut live = self.children.lock().await;
         multi_az::reconcile(self,store,&mut live).await?;
+        global::recover(self, store, &mut live).await?;
         clusters::delete_pending(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, false).await?;
         backups::cleanup(store, self)?;
@@ -973,6 +976,7 @@ pub async fn dispatch_discovered(
     if action == "DescribeDBEngineVersions" {
         return engines::describe(databases, ctx, input).await;
     }
+    if global::is_action(action) {return global::dispatch(store,databases,ctx,action,input).await;}
     if clusters::is_action(action) {
         return clusters::dispatch(store, databases, ctx, action, input, #[cfg(feature = "discovery")] services).await;
     }

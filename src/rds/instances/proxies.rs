@@ -116,6 +116,7 @@ fn targets(db: &Connection, ctx: &Context, doc: &Value) -> Result<Vec<Value>, Er
         result["TrackedClusterId"] = selected["Name"].clone();
     }
     if let Some(target) = target {
+        if global::secondary(&target) {result["Role"]=json!("READ_ONLY");}
         result["Endpoint"] = if cluster {
             target["Endpoint"].clone()
         } else {

@@ -54,7 +54,7 @@ pub(super) fn handles(
     .is_some())
 }
 pub(super) fn target_port(cluster: &Value, member: &Value) -> Result<u16, Error> {
-    if readers::writer(cluster, member) {
+    if readers::writer(cluster, member) || global::secondary(cluster) {
         Ok(native_port(cluster)? as u16)
     } else {
         readers::selected(cluster, member).and_then(|reader| reader["Port"].as_u64())
@@ -192,6 +192,7 @@ fn membership(db: &Connection, ctx: &Context, doc: &Value, deleting: bool) -> Re
     let mut cluster = parent(db, ctx, doc)?;
     let name = required(doc, "DBInstanceIdentifier")?;
     if deleting { custom_endpoints::remove_member(db, ctx, &cluster["Local"]["Id"], name)?; }
+    let secondary = global::secondary(&cluster);
     let values = cluster["DBClusterMembers"]
         .as_array_mut()
         .ok_or_else(|| runtime_error("Invalid cluster membership"))?;
@@ -216,6 +217,7 @@ fn membership(db: &Connection, ctx: &Context, doc: &Value, deleting: bool) -> Re
         }
         values[preferred.expect("nonempty members").0]["IsClusterWriter"] = json!(true);
     }
+    if secondary {for member in values.iter_mut(){member["IsClusterWriter"]=json!(false);}}
     if deleting {
         // Persist retirement with membership removal so recreating a name cannot
         // reattach its old physical standby after interrupted cleanup.
@@ -470,7 +472,7 @@ pub(super) async fn finish(
         readers::reload(runtime, &cluster).await?;
         doc["Local"]["CertificateReady"] = json!(true);
     }
-    let port = if readers::writer(&cluster, doc) {
+    let port = if readers::writer(&cluster, doc) || global::secondary(&cluster) {
         native_port(&cluster)? as u16
     } else {
         readers::start(runtime, store, ctx, live, &mut cluster, doc).await?
