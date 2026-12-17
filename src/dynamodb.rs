@@ -1,5 +1,6 @@
 //! Persistent DynamoDB tables and typed items, selectable independently of other services.
 pub(crate) mod authorization;
+mod backups;
 mod expressions;
 mod indexes;
 mod legacy;
@@ -139,6 +140,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "CreateTable" => create(&tx, ctx, input)?,
         "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => policy::handle(&tx, ctx, action, input)?,
         "RestoreTableToPointInTime" => pitr::restore(&tx, ctx, input)?,
+        "CreateBackup" | "DescribeBackup" | "ListBackups" | "DeleteBackup" | "RestoreTableFromBackup" => backups::handle(&tx, ctx, action, input)?,
         "TransactGetItems" | "TransactWriteItems" => transactions::handle(&tx, ctx, action, input)?,
         "ListTables" => {
             let limit = limit(input, "Limit", 100, 100)?;

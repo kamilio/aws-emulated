@@ -156,6 +156,20 @@ pub(super) fn restore(db: &Connection, ctx: &Context, input: &Value) -> Result<V
     }
     let description: String = db.query_row("SELECT description FROM dynamodb_pitr_descriptions WHERE table_id=?1 AND created<=?2 ORDER BY seq DESC LIMIT 1", params![table.id,at], |r|r.get(0))?;
     let description: Value = serde_json::from_str(&description)?;
+    let mut restored = restored_table(db, ctx, input, &description)?;
+    db.execute("INSERT INTO dynamodb_items(table_id,key,item,size) SELECT ?3,key,item,size FROM dynamodb_pitr_items WHERE seq IN (SELECT max(seq) FROM dynamodb_pitr_items WHERE table_id=?1 AND created<=?2 GROUP BY key) AND item IS NOT NULL", params![table.id,at,restored.id])?;
+    restored.description["RestoreSummary"] = json!({"SourceTableArn":table.description["TableArn"],"RestoreDateTime":at,"RestoreInProgress":false});
+    save(db, &restored)?;
+    Ok(json!({"TableDescription":describe(db,&restored)?}))
+}
+
+// Share schema/index and restore override validation with on-demand backups.
+pub(super) fn restored_table(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    description: &Value,
+) -> Result<Table, Error> {
     let billing = input
         .get("BillingModeOverride")
         .unwrap_or(&description["BillingModeSummary"]["BillingMode"]);
@@ -182,7 +196,9 @@ pub(super) fn restore(db: &Connection, ctx: &Context, input: &Value) -> Result<V
         ("GlobalSecondaryIndexes", "GlobalSecondaryIndexOverride"),
         ("LocalSecondaryIndexes", "LocalSecondaryIndexOverride"),
     ] {
-        let indexes = input.get(override_field).or_else(|| description.get(field));
+        let indexes = input
+            .get(override_field)
+            .or_else(|| description.get(field).filter(|value| !value.is_null()));
         if let Some(indexes) = indexes {
             let indexes = indexes
                 .as_array()
@@ -240,9 +256,5 @@ pub(super) fn restore(db: &Connection, ctx: &Context, input: &Value) -> Result<V
                 .is_some_and(|name| names.contains(name))
         });
     create(db, ctx, &config)?;
-    let mut restored = load(db, ctx, required(input, "TargetTableName")?)?;
-    db.execute("INSERT INTO dynamodb_items(table_id,key,item,size) SELECT ?3,key,item,size FROM dynamodb_pitr_items WHERE seq IN (SELECT max(seq) FROM dynamodb_pitr_items WHERE table_id=?1 AND created<=?2 GROUP BY key) AND item IS NOT NULL", params![table.id,at,restored.id])?;
-    restored.description["RestoreSummary"] = json!({"SourceTableArn":table.description["TableArn"],"RestoreDateTime":at,"RestoreInProgress":false});
-    save(db, &restored)?;
-    Ok(json!({"TableDescription":describe(db,&restored)?}))
+    load(db, ctx, required(input, "TargetTableName")?)
 }

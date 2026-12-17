@@ -1143,6 +1143,17 @@ impl Store {
                 size INTEGER NOT NULL,
                 PRIMARY KEY(table_id,key)
             );
+            CREATE TABLE IF NOT EXISTS dynamodb_backups (
+                id INTEGER PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL,
+                arn TEXT NOT NULL UNIQUE, table_name TEXT NOT NULL, created REAL NOT NULL,
+                description TEXT NOT NULL, source_description TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_backups_listing ON dynamodb_backups(account,region,arn);
+            CREATE TABLE IF NOT EXISTS dynamodb_backup_items (
+                backup_id INTEGER NOT NULL REFERENCES dynamodb_backups(id) ON DELETE CASCADE,
+                key TEXT NOT NULL, item TEXT NOT NULL, size INTEGER NOT NULL,
+                PRIMARY KEY(backup_id,key)
+            );
             CREATE TABLE IF NOT EXISTS dynamodb_pitr (
                 table_id INTEGER PRIMARY KEY REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
                 earliest REAL NOT NULL, days INTEGER NOT NULL, pruned REAL NOT NULL
