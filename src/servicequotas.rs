@@ -1,6 +1,7 @@
 //! Service Quotas catalogs, request history, applied values and native local outcomes.
 mod requests;
 mod tags;
+mod templates;
 use crate::{Context, Error, Store};
 use base64::{
     Engine,
@@ -50,7 +51,9 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
             CREATE INDEX IF NOT EXISTS servicequotas_history ON servicequotas_requests(account,region,service,seq);
             CREATE INDEX IF NOT EXISTS servicequotas_history_all ON servicequotas_requests(account,region,seq);
             CREATE UNIQUE INDEX IF NOT EXISTS servicequotas_open_request ON servicequotas_requests(account,region,service,quota) WHERE json_extract(document,'$.Status') IN ('PENDING','CASE_OPENED');
-            CREATE TABLE IF NOT EXISTS servicequotas_quotas(account TEXT NOT NULL,region TEXT NOT NULL,service TEXT NOT NULL,quota TEXT NOT NULL,value REAL,tags TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(account,region,service,quota));")?;
+            CREATE TABLE IF NOT EXISTS servicequotas_quotas(account TEXT NOT NULL,region TEXT NOT NULL,service TEXT NOT NULL,quota TEXT NOT NULL,value REAL,tags TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(account,region,service,quota));
+            CREATE TABLE IF NOT EXISTS servicequotas_template_associations(account TEXT PRIMARY KEY,associated INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS servicequotas_templates(account TEXT NOT NULL,service TEXT NOT NULL,quota TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,service,quota,region));")?;
         if legacy {
             db.execute_batch("INSERT INTO servicequotas_requests(account,region,id,service,quota,document) SELECT account,region,id,service,quota,document FROM servicequotas_requests_legacy ORDER BY rowid; DROP TABLE servicequotas_requests_legacy;")?;
         }
@@ -379,9 +382,7 @@ pub fn handle(
         | "GetServiceQuotaIncreaseRequestFromTemplate"
         | "DeleteServiceQuotaIncreaseRequestFromTemplate"
         | "ListServiceQuotaIncreaseRequestsInTemplate" => {
-            return Err(Error::unsupported(
-                "Organization quota template application",
-            ));
+            templates::handle(&tx, ctx, action, input, standard_vcpus)?
         }
         "StartAutoManagement"
         | "StopAutoManagement"
