@@ -151,3 +151,89 @@ def test_missing_instance_route_targets_preserve_existing_routes(emulator):
     before = routes(ec2, table)
     failure('InvalidInstanceID.NotFound', ec2.replace_route, **destination, InstanceId='i-00000000000000000')
     assert routes(ec2, table) == before
+
+
+def test_subnet_and_main_association_replacement_is_atomic_and_durable(emulator):
+    process, endpoint, database = emulator()
+    ec2 = ec2_client(endpoint)
+    vpc = ec2.create_vpc(CidrBlock='10.94.0.0/16')['Vpc']['VpcId']
+    subnet = ec2.create_subnet(VpcId=vpc, CidrBlock='10.94.0.0/24')['Subnet']['SubnetId']
+    other = ec2.create_vpc(CidrBlock='10.95.0.0/16')['Vpc']['VpcId']
+
+    def tables(key, value):
+        return ec2.describe_route_tables(Filters=[{'Name': key, 'Values': [value]}])['RouteTables']
+
+    main = tables('vpc-id', vpc)[0]
+    original = main['Associations'][0]['RouteTableAssociationId']
+    first, second, foreign = [ec2.create_route_table(VpcId=vid)['RouteTable']['RouteTableId']
+                              for vid in (vpc, vpc, other)]
+    associated = ec2.associate_route_table(SubnetId=subnet, RouteTableId=first)
+    assert associated['AssociationState']['State'] == 'associated'
+    old = associated['AssociationId']
+    failure('Resource.AlreadyAssociated', ec2.associate_route_table, SubnetId=subnet, RouteTableId=second)
+    failure('InvalidParameterValue', ec2.replace_route_table_association, AssociationId=old, RouteTableId=foreign)
+    assert tables('association.subnet-id', subnet)[0]['RouteTableId'] == first
+    with sqlite3.connect(database) as db:
+        db.execute(f"""CREATE TRIGGER reject_replacement BEFORE UPDATE ON ec2_resources
+            WHEN NEW.kind='route-table' AND NEW.id='{second}'
+            BEGIN SELECT RAISE(ABORT,'route association checkpoint'); END""")
+    failure('InternalError', ec2.replace_route_table_association, AssociationId=old, RouteTableId=second)
+    with sqlite3.connect(database) as db:
+        db.execute('DROP TRIGGER reject_replacement')
+    assert tables('association.route-table-association-id', old)[0]['RouteTableId'] == first
+    moved = ec2.replace_route_table_association(AssociationId=old, RouteTableId=second)
+    assert moved['AssociationState']['State'] == 'associated' and moved['NewAssociationId'] != old
+    assert tables('association.route-table-association-id', old) == []
+    failure('InvalidAssociationID.NotFound', ec2.disassociate_route_table, AssociationId=old)
+    new_main = ec2.replace_route_table_association(AssociationId=original, RouteTableId=first)['NewAssociationId']
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    assert tables('association.subnet-id', subnet)[0]['RouteTableId'] == second
+    assert [t['RouteTableId'] for t in tables('vpc-id', vpc)
+            if any(a['Main'] for a in t['Associations'])] == [first]
+    failure('InvalidParameterValue', ec2.disassociate_route_table, AssociationId=new_main)
+    ec2.disassociate_route_table(AssociationId=moved['NewAssociationId'])
+    assert tables('association.subnet-id', subnet) == []
+    ec2.delete_route_table(RouteTableId=second)
+    assert second not in [t['RouteTableId'] for t in tables('vpc-id', vpc)]
+
+
+def test_internet_gateway_route_and_tag_lifecycle(emulator):
+    process, endpoint, _ = emulator()
+    ec2 = ec2_client(endpoint)
+    vpc, subnet, interface, table = setup(ec2)
+    gateway = ec2.create_internet_gateway()['InternetGateway']['InternetGatewayId']
+    args = dict(InternetGatewayId=gateway, VpcId=vpc)
+    ec2.attach_internet_gateway(**args)
+    failure('Resource.AlreadyAssociated', ec2.attach_internet_gateway, **args)
+    failure('DependencyViolation', ec2.delete_internet_gateway, InternetGatewayId=gateway)
+    resources = [vpc, subnet, interface, table, gateway]
+    ec2.create_tags(Resources=resources, Tags=[{'Key': 'project', 'Value': 'gateway'}])
+    route = dict(RouteTableId=table, DestinationCidrBlock='0.0.0.0/0')
+    assert ec2.create_route(**route, GatewayId=gateway)['Return']
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    found = ec2.describe_internet_gateways(Filters=[{'Name': 'attachment.vpc-id', 'Values': [vpc]}])
+    assert [g['InternetGatewayId'] for g in found['InternetGateways']] == [gateway]
+    assert found['InternetGateways'][0]['Attachments'] == [{'VpcId': vpc, 'State': 'available'}]
+    filters = [{'Name': 'key', 'Values': ['project']}, {'Name': 'value', 'Values': ['gateway']}]
+    assert {t['ResourceId'] for t in ec2.describe_tags(Filters=filters)['Tags']} == set(resources)
+    ec2.delete_tags(Resources=resources, Tags=[{'Key': 'project'}])
+    assert not ec2.describe_tags(Filters=filters)['Tags']
+    ec2.delete_route(**route)
+    routes = ec2.describe_route_tables(RouteTableIds=[table])['RouteTables'][0]['Routes']
+    assert all(r.get('DestinationCidrBlock') != '0.0.0.0/0' for r in routes)
+    ec2.detach_internet_gateway(**args)
+    assert not ec2.describe_internet_gateways(InternetGatewayIds=[gateway])['InternetGateways'][0]['Attachments']
+    failure('Gateway.NotAttached', ec2.detach_internet_gateway, **args)
+    ec2.delete_internet_gateway(InternetGatewayId=gateway)
+    failure('InvalidInternetGatewayID.NotFound', ec2.describe_internet_gateways, InternetGatewayIds=[gateway])
+    ec2.delete_network_interface(NetworkInterfaceId=interface)
+    failure('InvalidNetworkInterfaceID.NotFound', ec2.describe_network_interfaces, NetworkInterfaceIds=[interface])
+    ec2.delete_route_table(RouteTableId=table)
+    ec2.delete_subnet(SubnetId=subnet)
+    assert not ec2.describe_subnets(Filters=[{'Name': 'vpc-id', 'Values': [vpc]}])['Subnets']
+    ec2.delete_vpc(VpcId=vpc)
+    assert vpc not in [v['VpcId'] for v in ec2.describe_vpcs()['Vpcs']]
