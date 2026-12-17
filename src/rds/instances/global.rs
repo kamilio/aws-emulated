@@ -52,6 +52,7 @@ pub(super) async fn dispatch(
     input: &Value,
 ) -> Result<Value, Error> {
     let mut live = runtime.children.lock().await;
+    blue_green::guarded(store,ctx,action,input)?;
     if action == "CreateGlobalCluster" {
         validate_fields(
             input,

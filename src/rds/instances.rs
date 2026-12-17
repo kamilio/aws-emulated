@@ -32,6 +32,7 @@ mod mysql;
 mod clusters;
 mod capacity;
 mod backtrack;
+mod blue_green;
 mod global;
 mod custom_endpoints;
 mod members;
@@ -225,7 +226,7 @@ impl Databases {
         };
         for (account, region, document) in rows {
             let mut document: Value = serde_json::from_str(&document)?;
-            if read_replicas::is_replica(&document) { continue; }
+            if read_replicas::is_replica(&document) || document["Local"].get("BlueGreenSource").is_some() || document["Local"]["BlueGreenFrozen"]==true { continue; }
             let ctx = Context {
                 account,
                 region,
@@ -329,6 +330,7 @@ impl Databases {
         }
         global::recover(self, store, &mut live).await?;
         clusters::recover(self, store, &mut live).await?;
+        blue_green::recover(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, true).await?;
         proxies::reconcile(store, self).await?;
         custom_endpoints::reconcile(store, self).await?;
@@ -441,7 +443,8 @@ impl Databases {
         if self.encrypted.exists() { self.encrypted.ensure().await?; }
         snapshots::copy_pending(store, self).await?;
         let mut live = self.children.lock().await;
-        read_replicas::recover(self, store, &mut live, false).await
+        read_replicas::recover(self, store, &mut live, false).await?;
+        blue_green::recover(self, store, &mut live).await
     }
     /// Finish accepted instance/cluster deletions and cluster restores, including final backups.
     pub async fn delete_pending(&self, store: &Store) -> Result<(), Error> {
@@ -932,6 +935,8 @@ pub async fn dispatch_discovered(
     input: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    if action.contains("BlueGreenDeployment") { return blue_green::dispatch(store,databases,ctx,action,input).await; }
+    blue_green::guarded(store,ctx,action,input)?;
     if databases.encrypted.exists() || clusters::boolean(input,"StorageEncrypted",false)? {
         databases.encrypted.ensure().await?;
     }
@@ -1019,6 +1024,7 @@ pub async fn dispatch_discovered(
         return handle(store, ctx, action, input);
     }
     let mut live = databases.children.lock().await;
+    blue_green::guarded(store,ctx,action,input)?;
     let member = members::handles(&*store.lock()?, ctx, action, input)?;
     if member { return members::dispatch(store, databases, ctx, &mut live, action, input).await; }
     #[cfg(feature = "discovery")]

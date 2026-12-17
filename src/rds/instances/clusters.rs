@@ -464,6 +464,9 @@ pub(super) async fn finish(
     live: &mut HashMap<String, Child>,
     doc: &mut Value,
 ) -> Result<(), Error> {
+    if doc["Local"].get("BlueGreenSource").is_some() && matches!(text(doc,"Status"),Some("available"|"creating"|"starting"|"rebooting"|"failed")) {
+        return blue_green::start_green(runtime,store,ctx,live,doc).await;
+    }
     if doc["Local"].get("GlobalTransition").is_some(){return Err(crate::rds::global::state("Global topology change is still in progress"));}
     if global::secondary(doc)&&matches!(text(doc,"Status"),Some("creating"|"starting"|"available"|"failed"|"rebooting")) {
         return global::finish_secondary(runtime,store,ctx,live,doc).await;
@@ -599,6 +602,7 @@ pub(super) async fn recover(
             access_key: String::new(),
         };
         let mut doc: Value = serde_json::from_str(&raw)?;
+        if doc["Local"].get("BlueGreenSource").is_some() || doc["Local"]["BlueGreenFrozen"]==true {continue;}
         if doc["Local"]["DisableManagedSecret"] != true {
             match fs::remove_file(runtime.directory(&doc)?.join("unmanaged-password.sql")) {
                 Ok(()) => {}, Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
@@ -765,6 +769,7 @@ pub(super) async fn dispatch(
         return Err(Error::unsupported("Native clusters require PostgreSQL"));
     }
     let mut live = runtime.children.lock().await;
+    blue_green::guarded(store,ctx,action,input)?;
     let result = async {
         if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime") {
             let version = runtime.version_for(text(input,"Engine").unwrap_or("aurora-postgresql")).await?;

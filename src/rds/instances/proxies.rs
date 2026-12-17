@@ -321,6 +321,7 @@ pub(super) async fn dispatch(
 ) -> Result<Value, Error> {
     no_filters(input)?;
     let _live = runtime.children.lock().await;
+    blue_green::guarded(store,ctx,action,input)?;
     if action.ends_with("DBProxyEndpoint") || action == "DescribeDBProxyEndpoints" {
         return endpoints::dispatch(
             store,

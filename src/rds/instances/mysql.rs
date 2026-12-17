@@ -334,6 +334,9 @@ pub(super) async fn start(
         }
         let options_prepared=options::prepare(runtime,document).await?;
         // Publish application sessions only after bootstrap or binlog recovery.
+        if document["Local"]["BlueGreenFrozen"]==true || document["Local"]["BlueGreenOld"]==true {
+            sql(runtime,&directory,"SET GLOBAL super_read_only=ON").await?;
+        }
         sql(runtime, &directory, "SET GLOBAL offline_mode=OFF").await?;
         Ok(options_prepared)
     })

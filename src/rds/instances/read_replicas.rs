@@ -26,6 +26,7 @@ pub(super) async fn create_replica(
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     let mut live = runtime.children.lock().await;
+    blue_green::guarded(store,ctx,"CreateDBInstanceReadReplica",input)?;
     let source_name = instance_name(ctx, required(input, "SourceDBInstanceIdentifier")?)?;
     let mut source = load(&*store.lock()?, ctx, "db", &source_name)?;
     if !matches!(text(&source, "Engine"), Some("postgres" | "mysql"))

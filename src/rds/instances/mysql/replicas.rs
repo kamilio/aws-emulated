@@ -38,7 +38,10 @@ pub(in crate::rds::instances) async fn start(
     let secret =
         fs::read_to_string(source.join("mysql-replication-password")).map_err(runtime_error)?;
 
-    sql(runtime,&directory,&format!("STOP REPLICA; CHANGE REPLICATION SOURCE TO SOURCE_HOST={}, SOURCE_PORT={}, SOURCE_USER='aws_emulated_replica', SOURCE_PASSWORD={}, SOURCE_AUTO_POSITION=1, SOURCE_SSL=1, SOURCE_SSL_CA={}, SOURCE_SSL_VERIFY_SERVER_CERT=1, SOURCE_CONNECT_RETRY=1; SET GLOBAL super_read_only=ON; START REPLICA;",
+    if sql(runtime,&directory,"SELECT count(*) FROM performance_schema.replication_connection_configuration").await?.trim()!="0" {
+        sql(runtime,&directory,"STOP REPLICA").await?;
+    }
+    sql(runtime,&directory,&format!("CHANGE REPLICATION SOURCE TO SOURCE_HOST={}, SOURCE_PORT={}, SOURCE_USER='aws_emulated_replica', SOURCE_PASSWORD={}, SOURCE_AUTO_POSITION=1, SOURCE_SSL=1, SOURCE_SSL_CA={}, SOURCE_SSL_VERIFY_SERVER_CERT=1, SOURCE_CONNECT_RETRY=1; SET GLOBAL super_read_only=ON; START REPLICA;",
         literal(&address),native_port(cluster)?,literal(&secret),literal(&runtime.root.join("ca.crt").to_string_lossy()))).await?;
     catch_up(runtime, cluster, reader).await?;
     Ok(native_port(reader)? as u16)
