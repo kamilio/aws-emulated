@@ -2231,6 +2231,10 @@ impl Store {
             );
             DROP INDEX IF EXISTS cloudwatch_stream_records_due;
             CREATE INDEX IF NOT EXISTS cloudwatch_stream_records_stream_due ON cloudwatch_stream_records(account,region,name,available,id);
+            CREATE TABLE IF NOT EXISTS cloudwatch_resource_metrics (
+                account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,identity TEXT NOT NULL,
+                PRIMARY KEY(account,region,arn)
+            );
             CREATE TABLE IF NOT EXISTS cloudwatch_query_definitions (
                 account TEXT NOT NULL, region TEXT NOT NULL, id TEXT NOT NULL, path TEXT NOT NULL,
                 document TEXT NOT NULL, tags TEXT NOT NULL,

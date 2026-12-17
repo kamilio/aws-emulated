@@ -198,7 +198,7 @@ def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulat
         'cloudwatch_alarms', 'cloudwatch_anomaly_detectors', 'cloudwatch_dashboards', 'cloudwatch_deleted_scaling_policies',
         'cloudwatch_contributor_rules', 'cloudwatch_contributor_events',
         'cloudwatch_log_samples', 'cloudwatch_metric_receipts', 'cloudwatch_metric_streams',
-        'cloudwatch_metrics', 'cloudwatch_mute_rules', 'cloudwatch_muted_alarms', 'cloudwatch_query_definitions',
+        'cloudwatch_metrics', 'cloudwatch_mute_rules', 'cloudwatch_muted_alarms', 'cloudwatch_query_definitions', 'cloudwatch_resource_metrics',
         'cloudwatch_remote_tracking_alarms', 'cloudwatch_samples', 'cloudwatch_scaling_firings',
         'cloudwatch_stream_records', 'cloudwatch_tracking_updates', 'discovered_credentials',
         'sqlite_sequence',
