@@ -8,6 +8,7 @@ pub mod events;
 mod public;
 mod settings;
 mod documents;
+mod inventory;
 mod maintenance_windows;
 mod ops_metadata;
 mod ops_items;
@@ -84,6 +85,7 @@ fn handle_inner(
     let result = match action {
         "CreateMaintenanceWindow" | "GetMaintenanceWindow" | "UpdateMaintenanceWindow" | "DeleteMaintenanceWindow" | "DescribeMaintenanceWindows" | "DescribeMaintenanceWindowsForTarget" | "RegisterTargetWithMaintenanceWindow" | "DeregisterTargetFromMaintenanceWindow" | "UpdateMaintenanceWindowTarget" | "DescribeMaintenanceWindowTargets" => maintenance_windows::handle(&tx, ctx, action, input)?,
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" if input["ResourceType"] == "MaintenanceWindow" => maintenance_windows::handle(&tx, ctx, action, input)?,
+        "PutInventory" | "GetInventory" | "GetInventorySchema" | "ListInventoryEntries" | "DeleteInventory" | "DescribeInventoryDeletions" => inventory::handle(&tx, ctx, action, input)?,
         "CreateDocument" | "UpdateDocument" | "DeleteDocument" | "DescribeDocument" | "GetDocument" | "ListDocuments" | "ListDocumentVersions" | "UpdateDocumentDefaultVersion" => documents::handle(&tx, ctx, action, input)?,
         "CreateOpsItem" | "GetOpsItem" | "UpdateOpsItem" | "DeleteOpsItem" | "DescribeOpsItems" | "AssociateOpsItemRelatedItem" | "DisassociateOpsItemRelatedItem" | "ListOpsItemRelatedItems" => {
             ops_items::handle(&tx, ctx, action, input)?
