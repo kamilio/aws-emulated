@@ -3,12 +3,15 @@ import json
 import sqlite3
 import sys
 
+import pytest
+
 from test_scheduler import config, execution_role, wait
 from test_sns import client as service
 from test_stepfunctions import client, finished, history, machine
 
 
-def test_scheduled_cleanup_retries_committed_batch_after_restart(emulator, tmp_path):
+@pytest.mark.parametrize("target", ["templated", "universal"])
+def test_scheduled_cleanup_retries_committed_batch_after_restart(emulator, tmp_path, target):
     data = tmp_path / 'cleanup.sqlite'
     with sqlite3.connect(data) as db:
         db.executescript('''
@@ -61,6 +64,9 @@ sys.exit(75 if attempt == 1 else 0)
     }}, name='bounded-cleanup')['stateMachineArn']
     schedule = config('bounded-cleanup', target=arn)
     schedule['Target']['Input'] = json.dumps({'cutoff':'100'})
+    if target == 'universal':
+        schedule['Target']['Arn'] = 'arn:aws:scheduler:::aws-sdk:sfn:startExecution'
+        schedule['Target']['Input'] = json.dumps({'StateMachineArn':arn, 'Input':schedule['Target']['Input']})
     scheduler.create_schedule(**schedule)
     execution = wait(lambda: api.list_executions(stateMachineArn=arn)['executions'])[0]['executionArn']
     wait(lambda: any(event['type']=='TaskFailed' for event in history(api, execution)))
