@@ -8,7 +8,9 @@ fn reason(
     snapshot: &Value,
     clock: f64,
 ) -> Result<Option<String>, Error> {
-    let reason = if !matches!(
+    let reason = if doc.get("mapRunArn").is_some() {
+        Some("Distributed Map child redrive is not implemented locally".into())
+    } else if !matches!(
         doc["status"].as_str(),
         Some("FAILED" | "ABORTED" | "TIMED_OUT")
     ) {

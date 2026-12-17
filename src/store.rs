@@ -2065,6 +2065,9 @@ impl Store {
                 status TEXT NOT NULL, available REAL NOT NULL, created REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS stepfunctions_executions_due ON stepfunctions_executions(status,available);
+            CREATE TABLE IF NOT EXISTS stepfunctions_map_runs(arn TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,parent TEXT NOT NULL,document TEXT NOT NULL,runtime TEXT NOT NULL,created REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS stepfunctions_map_parent ON stepfunctions_map_runs(account,region,parent);
+            CREATE TABLE IF NOT EXISTS stepfunctions_map_children(map_run TEXT NOT NULL REFERENCES stepfunctions_map_runs(arn) ON DELETE CASCADE,item INTEGER NOT NULL,execution TEXT NOT NULL REFERENCES stepfunctions_executions(arn) ON DELETE CASCADE,PRIMARY KEY(map_run,item));
             CREATE TABLE IF NOT EXISTS stepfunctions_events (
                 id INTEGER PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL
             );

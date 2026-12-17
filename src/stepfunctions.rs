@@ -11,6 +11,7 @@ pub(crate) mod service;
 #[cfg(feature = "discovery")]
 pub use service::start_discovered as start_service_discovered;
 mod branches;
+mod map_runs;
 mod callbacks;
 mod data;
 mod definition;
@@ -438,6 +439,7 @@ pub(crate) fn request(
         "SendTaskSuccess" | "SendTaskFailure" | "SendTaskHeartbeat" => {
             callbacks::handle(db, ctx, action, input)
         }
+        "DescribeMapRun" | "ListMapRuns" | "UpdateMapRun" => map_runs::handle(db,ctx,action,input),
         "StartExecution"
         | "RedriveExecution"
         | "DescribeExecution"

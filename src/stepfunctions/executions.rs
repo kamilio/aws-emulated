@@ -264,6 +264,7 @@ pub(super) fn handle(
         events::emit(db, &doc)?;
         return Ok(json!({"executionArn":execution_arn,"startDate":clock}));
     }
+    if action == "ListExecutions" && input.get("mapRunArn").is_some() {return super::map_runs::handle(db,ctx,action,input);}
     if action == "ListExecutions" {
         if let Some(status) = input.get("statusFilter")
             && !matches!(status.as_str(), Some("SUCCEEDED" | "TIMED_OUT" | "PENDING_REDRIVE" | "ABORTED" | "FAILED" | "RUNNING"))

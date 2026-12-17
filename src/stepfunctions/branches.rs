@@ -22,6 +22,7 @@ fn iteration(
     )
 }
 pub(super) fn cancel(db: &Connection, execution: &str, runtime: &Value) -> Result<(), Error> {
+    if let Some(id)=runtime["mapRun"].as_str(){map_runs::cancel(db,id)?;}
     if let Some(task) = runtime["task"].as_str() {
         tasks::cancel(db, task)?;
     }
@@ -80,6 +81,17 @@ pub(super) fn run(
     clock: f64,
     budget: &mut executions::Budget,
 ) -> Result<Option<Value>, Error> {
+    if map_runs::distributed(state) {
+        return match map_runs::run(db,ctx,doc,snapshot,runtime,state,input,context,clock,budget) {
+            Err(error) if !error.status.is_server_error() && error.code!="ServiceDisabled" => {
+                map_runs::fail(db,ctx,runtime,&error)?;
+                executions::history(db,required(doc,"executionArn")?,"MapStateFailed",Value::Null)?;
+                let available=executions::task_failure(db,doc,runtime,state,&error,clock,context,budget)?;
+                runtime["available"]=json!(available);Ok(None)
+            }
+            result=>result,
+        };
+    }
     let execution = required(doc, "executionArn")?;
     let map = state["Type"] == "Map";
     let jsonata = state["QueryLanguage"] == "JSONata";

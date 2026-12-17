@@ -206,6 +206,7 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
                             | "ItemSelector"
                             | "MaxConcurrency"
                             | "MaxConcurrencyPath"
+                            | "Label" | "ToleratedFailureCount" | "ToleratedFailureCountPath" | "ToleratedFailurePercentage" | "ToleratedFailurePercentagePath"
                     )
                 || kind == "Task"
                     && matches!(
@@ -447,6 +448,17 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
                 }
             }
             "Map" => {
+                let distributed=state.get("ItemProcessor").is_some_and(|v|v["ProcessorConfig"]["Mode"]=="DISTRIBUTED");
+                if distributed && (express || jsonata) {return Err(Error::unsupported("Distributed Map requires a Standard JSONPath parent"));}
+                for (key,max,integer) in [("ToleratedFailureCount",u64::MAX as f64,true),("ToleratedFailurePercentage",100.0,false)] {
+                    let path_key=format!("{key}Path");
+                    if !distributed && (state.contains_key(key) || state.contains_key(&path_key)){return Err(bad("Failure thresholds require Distributed Map"));}
+                    if state.contains_key(key) && state.contains_key(&path_key){return Err(bad("Failure threshold value and path are mutually exclusive"));}
+                    if let Some(value)=state.get(key) {if value.as_f64().is_none_or(|v|v<0.0 || v>max) || integer && value.as_u64().is_none(){return Err(bad("Invalid failure threshold"));}}
+                    if let Some(path)=state.get(&path_key){data::validate_reference(path.as_str().ok_or_else(||bad("Invalid failure threshold path"))?).map_err(|e|bad(e.message))?;}
+                }
+                if let Some(label)=state.get("Label") {if !distributed || label.as_str().is_none_or(|v|v.is_empty() || v.len()>40 || !v.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'_'|b'-'))){return Err(bad("Invalid Distributed Map label"));}}
+
                 if state.contains_key("Iterator") == state.contains_key("ItemProcessor") {
                     return Err(bad("Map requires exactly one of Iterator or ItemProcessor"));
                 }
@@ -461,9 +473,9 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
                 }
                 if state
                     .get("MaxConcurrency")
-                    .is_some_and(|v| !(v.as_u64().is_some_and(|v| v <= 40) || jsonata && super::jsonata::expression(v)))
+                    .is_some_and(|v| !(v.as_u64().is_some_and(|v| v <= if distributed {10000}else{40}) || jsonata && super::jsonata::expression(v)))
                 {
-                    return Err(bad("Inline Map MaxConcurrency must be between 0 and 40"));
+                    return Err(bad("Map MaxConcurrency exceeds the processor limit"));
                 }
                 for key in ["ItemsPath", "MaxConcurrencyPath"] {
                     if let Some(path) = state.get(key) {
@@ -483,12 +495,10 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
                     if !state.contains_key("ItemProcessor") {
                         return Err(bad("Iterator cannot contain ProcessorConfig"));
                     }
-                    if config
-                        .as_object()
-                        .is_none_or(|fields| fields.keys().any(|key| key != "Mode"))
-                        || config.get("Mode").is_some_and(|mode| mode != "INLINE")
-                    {
-                        return Err(Error::unsupported("Distributed Map processing"));
+                    if distributed {
+                        if config["ExecutionType"]!="STANDARD" || config.as_object().is_none_or(|fields|fields.keys().any(|key|!matches!(key.as_str(),"Mode"|"ExecutionType"))) {return Err(Error::unsupported("Distributed Map requires STANDARD child executions"));}
+                    } else if config.as_object().is_none_or(|fields| fields.keys().any(|key| key != "Mode")) || config.get("Mode").is_some_and(|mode| mode != "INLINE") {
+                        return Err(Error::unsupported("Map processor configuration"));
                     }
                 }
                 graph(&Value::Object(processor), depth + 1, express, root_jsonata, &scope)?;
