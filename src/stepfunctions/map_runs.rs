@@ -516,8 +516,9 @@ pub(super) fn redrive_reason(
     parent: &Value,
     runtime: &Value,
 ) -> Result<Option<String>, Error> {
+    // AWS starts a new Map Run after output overflow rather than redriving the old children.
     if parent["error"] == "States.DataLimitExceeded" {
-        return Ok(Some("Distributed Map redrive after States.DataLimitExceeded requires rerunning all children and is not implemented locally".into()));
+        return Ok(None);
     }
     if parent["status"] == "FAILED" && parent["error"] != "States.ExceedToleratedFailureThreshold" {
         return Ok(Some(
@@ -542,6 +543,10 @@ pub(super) fn redrive_reason(
     Ok(None)
 }
 pub(super) fn redrive(db: &Connection, parent: &Value, runtime: &mut Value) -> Result<(), Error> {
+    if parent["error"] == "States.DataLimitExceeded" {
+        runtime.as_object_mut().expect("runtime").remove("mapRun");
+        return Ok(());
+    }
     let (mut doc, internal) = previous_run(db, parent, runtime)?
         .ok_or_else(|| Error::new("ExecutionNotRedrivable", "Map Run no longer exists"))?;
     let id = required(&doc, "mapRunArn")?.to_owned();

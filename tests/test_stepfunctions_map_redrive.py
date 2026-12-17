@@ -53,13 +53,29 @@ def test_parent_redrive_preserves_completed_child_and_task_effects_across_restar
     assert sum(e['type'] == 'ExecutionRedriven' for e in history(api, failed_child['executionArn'])) == 1
 
 
-def test_map_output_limit_redrive_is_explicitly_rejected(emulator):
+def test_map_output_limit_starts_new_run_only_after_explicit_redrive(emulator):
     _, endpoint, _ = emulator(executable=os.environ.get('AWS_MOCK_BINARY'))
     api = client(endpoint)
     arn = machine(api, {'Map': {'Type': 'Map', 'ItemProcessor': processor({'Large': {'Type': 'Pass', 'Result': 'x' * 140000, 'End': True}}), 'End': True}})['stateMachineArn']
     execution = start(api, arn, [1, 2])
-    assert finished(api, execution, status='FAILED')['redriveStatus'] == 'NOT_REDRIVABLE'
-    with pytest.raises(ClientError, match='rerunning all children'): api.redrive_execution(executionArn=execution)
+    assert finished(api, execution, status='FAILED')['redriveStatus'] == 'REDRIVABLE'
+    original = wait_run(api, execution)
+    children = api.list_executions(mapRunArn=original['mapRunArn'])['executions']
+    assert len(children) == 2 and all(c['status'] == 'SUCCEEDED' for c in children)
+    time.sleep(.15)
+    assert len(api.list_map_runs(executionArn=execution)['mapRuns']) == 1
+    assert api.describe_execution(executionArn=execution)['redriveCount'] == 0
+    api.redrive_execution(executionArn=execution)
+    assert finished(api, execution, status='FAILED')['error'] == 'States.DataLimitExceeded'
+    runs = api.list_map_runs(executionArn=execution)['mapRuns']
+    assert len(runs) == 2
+    new = next(r for r in runs if r['mapRunArn'] != original['mapRunArn'])
+    new_children = api.list_executions(mapRunArn=new['mapRunArn'])['executions']
+    assert len(new_children) == 2 and all(c['status'] == 'SUCCEEDED' for c in new_children)
+    assert not ({c['executionArn'] for c in children} & {c['executionArn'] for c in new_children})
+    assert all(api.describe_execution(executionArn=c['executionArn'])['redriveCount'] == 0 for c in children + new_children)
+    assert api.describe_map_run(mapRunArn=original['mapRunArn'])['redriveCount'] == 0
+    assert api.describe_map_run(mapRunArn=new['mapRunArn'])['redriveCount'] == 0
 
 
 def test_parent_timeout_redrive_resets_deadline_and_reuses_child_execution(emulator):
