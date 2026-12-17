@@ -1,6 +1,64 @@
 //! Membership changes over existing local EC2 inventory; the normal reconciler owns scaling.
 use super::*;
 
+pub(super) fn terminate(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    if !strings(input, "InstanceIds").is_empty() {
+        return Err(Error::unsupported("Batch instance termination"));
+    }
+    let iid = required(input, "InstanceId")?;
+    required(input, "ShouldDecrementDesiredCapacity")?;
+    let decrement = boolean(input, "ShouldDecrementDesiredCapacity", false)?;
+    let group = groups(db, ctx)?
+        .into_iter()
+        .find(|group| group["Instances"].as_array().into_iter().flatten().any(|m| m["InstanceId"] == iid))
+        .ok_or_else(|| invalid("Instance is not part of an Auto Scaling group"))?;
+    let name = required(&group, "AutoScalingGroupName")?;
+    if input.get("AutoScalingGroupName").is_some() && input["AutoScalingGroupName"] != name {
+        return Err(invalid("Instance does not belong to this group"));
+    }
+    let (mut group, mut internal) = load(db, ctx, name)?;
+    let name = name.to_owned();
+    if catalog::remote(db, &internal)? || internal["elbv2Owner"] == "remote" {
+        return Err(Error::unsupported("Instance termination requires local EC2 and target-group ownership"));
+    }
+    if internal["deleting"] == true
+        || internal.get("task").is_some()
+        || internal.get("targetTask").is_some()
+        || internal.get("healthReplacement").is_some()
+        || refreshes::active(db, ctx, &name)?.is_some()
+        || lifecycle::waiting(&internal, iid)
+    {
+        return Err(Error::new("ResourceContention", "Wait for the active group operation before terminating an instance"));
+    }
+    let member = group["Instances"].as_array_mut().unwrap().iter_mut()
+        .find(|m| m["InstanceId"] == iid).unwrap();
+    if !matches!(text(member, "LifecycleState"), "InService" | "Standby") {
+        return Err(invalid("Instance lifecycle state does not allow termination"));
+    }
+    member["LifecycleState"] = json!("Terminating");
+    let desired = group["DesiredCapacity"].as_i64().unwrap() - i64::from(decrement);
+    if desired < group["MinSize"].as_i64().unwrap() {
+        return Err(invalid("Resulting desired capacity is below the group minimum"));
+    }
+    group["DesiredCapacity"] = json!(desired);
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now();
+    targets::reconcile(db, ctx, &group, &mut internal, &Value::Null)?;
+    let ready = targets::termination_deadline(db, ctx, &group, &internal, iid, &Value::Null)?;
+    lifecycle::begin(db, ctx, &mut group, &mut internal, iid, false, &id, now.timestamp())?;
+    let activity = json!({"ActivityId":id,"AutoScalingGroupName":name,"Description":format!("Terminating EC2 instance: {iid}"),"Cause":"User requested instance termination","StartTime":now.to_rfc3339(),"StatusCode":"InProgress","Progress":0,"Details":"{}"});
+    runtime::activity(db, ctx, &name, &id, &activity)?;
+    internal["task"] = json!({"kind":"terminate","id":id,"instance":iid,"request":{"InstanceId.1":iid},"readyAt":ready});
+    internal["nextAttempt"] = json!(0);
+    if decrement {
+        for key in ["stepLaunches", "stepDecision"] {
+            internal.as_object_mut().unwrap().remove(key);
+        }
+    }
+    save(db, ctx, &group, &internal)?;
+    Ok(json!({"Activity":activity}))
+}
+
 pub(super) fn handle(
     db: &Connection,
     ctx: &Context,

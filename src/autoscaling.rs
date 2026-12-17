@@ -615,6 +615,7 @@ fn handle_checked(
     }
     protect_managed(&tx, ctx, action, input)?;
     let result = match action {
+        "TerminateInstanceInAutoScalingGroup" => membership::terminate(&tx, ctx, input)?,
         "EnterStandby" | "ExitStandby" | "DetachInstances" | "AttachInstances" => membership::handle(&tx,ctx,action,input)?,
         "PutNotificationConfiguration" | "DeleteNotificationConfiguration" | "DescribeNotificationConfigurations" | "DescribeAutoScalingNotificationTypes" => notifications::handle(&tx,ctx,action,input)?,
         "PutLifecycleHook"

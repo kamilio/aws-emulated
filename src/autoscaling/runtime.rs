@@ -18,7 +18,7 @@ pub(super) fn suspended(group: &Value, process: &str) -> bool {
         .flatten()
         .any(|v| v["ProcessName"] == process)
 }
-fn activity(
+pub(super) fn activity(
     db: &Connection,
     ctx: &Context,
     name: &str,
