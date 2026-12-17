@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 mod discovered;
 mod input;
 mod archives;
+mod partners;
 pub mod managed;
 use crate::event_pattern as pattern;
 #[cfg(feature = "discovery")]
@@ -191,7 +192,7 @@ fn bus_name(ctx: &Context, value: Option<&Value>) -> Result<String, Error> {
     } else {
         raw
     };
-    name(selected, 256)?;
+    if selected.starts_with("aws.partner/") {partners::valid_name(selected)?;} else {name(selected, 256)?;}
     Ok(selected.into())
 }
 fn default_bus(db: &Connection, ctx: &Context) -> Result<(), Error> {
@@ -302,7 +303,6 @@ fn description(input: &Value, result: &mut Value) -> Result<(), Error> {
 }
 fn unsupported_bus_fields(input: &Value) -> Result<(), Error> {
     for field in [
-        "EventSourceName",
         "KmsKeyIdentifier",
         "DeadLetterConfig",
         "LogConfig",
@@ -320,18 +320,21 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     default_bus(&tx, ctx)?;
+    partners::expire(&tx,ctx)?;
     let result = dispatch(&tx, ctx, action, input)?;
     tx.commit()?;
     Ok(result)
 }
 fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     match action {
+        "CreatePartnerEventSource"|"DeletePartnerEventSource"|"DescribePartnerEventSource"|"ListPartnerEventSources"|"ListPartnerEventSourceAccounts"|"DescribeEventSource"|"ListEventSources"|"ActivateEventSource"|"DeactivateEventSource"=>partners::handle(db,ctx,action,input),
+        "PutPartnerEvents"=>put_events_inner(db,ctx,input,0,false,true),
         "CreateArchive" | "DescribeArchive" | "ListArchives" | "UpdateArchive" | "DeleteArchive" | "StartReplay" | "DescribeReplay" | "ListReplays" | "CancelReplay" => archives::handle(db,ctx,action,input),
         "CreateEventBus" | "UpdateEventBus" => {
             unsupported_bus_fields(input)?;
             let selected = if action == "CreateEventBus" {
                 let n = required(input, "Name")?;
-                name(n, 256)?;
+                if input.get("EventSourceName").is_some() {partners::valid_name(n)?;} else {name(n, 256)?;}
                 n.to_owned()
             } else {
                 bus_name(ctx, input.get("Name"))?
@@ -347,6 +350,7 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
             } else {
                 bus(db, ctx, &selected)?
             };
+            if action=="CreateEventBus" && input.get("EventSourceName").is_some() {partners::associate(db,ctx,input)?;}
             description(input, &mut document)?;
             document["LastModifiedTime"] = json!(now());
             let initial_tags = tags(input.get("Tags"))?;
@@ -375,6 +379,7 @@ fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
             if count > 0 {
                 return Err(invalid("Delete all rules before deleting the event bus"));
             }
+            partners::detached(db,ctx,&selected)?;
             db.execute(
                 "DELETE FROM eventbridge_buses WHERE account=?1 AND region=?2 AND name=?3",
                 params![ctx.account, ctx.region, selected],
@@ -712,13 +717,19 @@ pub(crate) fn put_events(
     chain_depth: u32,
     from_pipes: bool,
 ) -> Result<Value, Error> {
+    put_events_inner(db,ctx,input,chain_depth,from_pipes,false)
+}
+fn put_events_inner(db:&Connection,ctx:&Context,input:&Value,chain_depth:u32,from_pipes:bool,partner:bool)->Result<Value,Error> {
     if input.get("EndpointId").is_some() {
         return Err(Error::unsupported("EventBridge global endpoints"));
     }
     let entries = input["Entries"]
         .as_array()
-        .filter(|v| !v.is_empty() && v.len() <= 10)
-        .ok_or_else(|| invalid("Supply 1 to 10 event entries"))?;
+        .filter(|v| !v.is_empty() && v.len() <= if partner {20} else {10})
+        .ok_or_else(|| invalid("Invalid event entry count"))?;
+    if partner && !entries.iter().any(|entry| ["Source","DetailType","Detail"].iter().all(|key|entry[*key].as_str().is_some_and(|v|!v.is_empty()))) {
+        return Err(invalid("At least one event must include Source, DetailType and Detail"));
+    }
     let size: usize = entries
         .iter()
         .map(|e| {
@@ -742,7 +753,7 @@ pub(crate) fn put_events(
         let prepared = (|| {
             let source = required(entry, "Source")
                 .map_err(|_| Error::new("InvalidArgument", "Source is required"))?;
-            if source.starts_with("aws.") && !(from_pipes && source == "aws.pipes") {
+            if source.starts_with("aws.") && !partner && !(from_pipes && source == "aws.pipes") {
                 return Err(Error::new(
                     "NotAuthorizedForSourceException",
                     "Custom events cannot use AWS service sources",
@@ -750,6 +761,7 @@ pub(crate) fn put_events(
             }
             let kind = required(entry, "DetailType")
                 .map_err(|_| Error::new("InvalidArgument", "DetailType is required"))?;
+            if partner && kind.len()>128 {return Err(Error::new("InvalidArgument","DetailType exceeds 128 characters"));}
             let detail: Value = serde_json::from_str(
                 required(entry, "Detail")
                     .map_err(|_| Error::new("InvalidArgument", "Detail is required"))?,
@@ -779,14 +791,21 @@ pub(crate) fn put_events(
                 .unwrap_or(now());
             let time = chrono::DateTime::from_timestamp_millis((time * 1000.0) as i64)
                 .ok_or_else(|| Error::new("InvalidArgument", "Invalid Time"))?;
-            let bus = bus_name(ctx, entry.get("EventBusName"))?;
+            let (destination, deliver, bus) = if partner {
+                let (destination,active)=partners::destination(db,ctx,source)?;
+                (destination,active,source.to_owned())
+            } else {
+                let bus=bus_name(ctx,entry.get("EventBusName"))?;
+                if bus.starts_with("aws.partner/") {return Err(Error::new("NotAuthorizedForSourceException","Use PutPartnerEvents for partner buses"));}
+                (ctx.clone(),true,bus)
+            };
             let id = uuid::Uuid::new_v4().to_string();
-            let event = json!({"version":"0","id":id,"source":source,"account":ctx.account,"time":time.to_rfc3339_opts(chrono::SecondsFormat::Secs,true),"region":ctx.region,"resources":resources,"detail-type":kind,"detail":detail});
-            Ok::<_, Error>((bus, id, event))
+            let event = json!({"version":"0","id":id,"source":source,"account":destination.account,"time":time.to_rfc3339_opts(chrono::SecondsFormat::Secs,true),"region":ctx.region,"resources":resources,"detail-type":kind,"detail":detail});
+            Ok::<_, Error>((destination, deliver, bus, id, event))
         })();
         match prepared {
-            Ok((selected, id, event)) => {
-                targets::route(db, ctx, &selected, &event, false, chain_depth)?;
+            Ok((destination, deliver, selected, id, event)) => {
+                if deliver {targets::route(db, &destination, &selected, &event, false, chain_depth)?;}
                 results.push(json!({"EventId":id}));
             }
             Err(error) => {

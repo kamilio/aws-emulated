@@ -1868,6 +1868,16 @@ impl Store {
                 document TEXT NOT NULL, tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS eventbridge_partner_sources (
+                region TEXT NOT NULL, name TEXT NOT NULL, owner TEXT NOT NULL,
+                account TEXT NOT NULL, document TEXT NOT NULL,
+                PRIMARY KEY(region,name)
+            );
+            CREATE INDEX IF NOT EXISTS eventbridge_partner_source_customer ON eventbridge_partner_sources(account,region,name);
+            CREATE INDEX IF NOT EXISTS eventbridge_partner_source_owner ON eventbridge_partner_sources(owner,region,name);
+            CREATE INDEX IF NOT EXISTS eventbridge_partner_source_expiry
+                ON eventbridge_partner_sources(region,json_extract(document,'$.ExpirationTime'))
+                WHERE json_extract(document,'$.State')='PENDING';
             CREATE TABLE IF NOT EXISTS eventbridge_rules (
                 account TEXT NOT NULL, region TEXT NOT NULL, bus TEXT NOT NULL, name TEXT NOT NULL,
                 document TEXT NOT NULL, tags TEXT NOT NULL,
