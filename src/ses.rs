@@ -7,6 +7,8 @@ mod suppression;
 mod endpoints;
 mod contacts;
 mod destinations;
+#[cfg(any(feature="eventbridge",feature="cloudwatch",feature="firehose"))]
+mod publishing;
 pub use cognito::deliver as deliver_cognito_email;
 use crate::{Context, Error, Store};
 use base64::{
@@ -1032,7 +1034,7 @@ fn send_local(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Re
     let config = input["ConfigurationSetName"]
         .as_str()
         .or_else(|| identity["ConfigurationSetName"].as_str());
-    if let Some(n) = config {
+    let configuration = if let Some(n) = config {
         let v = load(db, ctx, "configuration-set", n).map_err(|mut e| {
             if e.code == "NotFoundException" {
                 e.code = "ConfigurationSetDoesNotExist".into();
@@ -1046,7 +1048,8 @@ fn send_local(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Re
             ));
         }
         record["ConfigurationSetName"] = json!(n);
-    }
+        Some(v)
+    } else { None };
     let tenant=tenants::sending(db,ctx,input,&identity_name,config)?;
     if let Some(tenant)=tenant.as_ref(){record["TenantName"]=tenant["TenantName"].clone();record["TenantId"]=tenant["TenantId"].clone();}
     suppression::apply(db,ctx,tenant.as_ref(),config,&destination,&mut record)?;
@@ -1073,5 +1076,11 @@ fn send_local(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Re
         params![id, ctx.account, ctx.region, encoded],
     )?;
     db.execute("INSERT INTO ses_send_stats(account,region,period,recipients) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,period) DO UPDATE SET recipients=recipients+excluded.recipients",params![ctx.account,ctx.region,(now() as i64/900)*900,recipients])?;
+    #[cfg(any(feature="eventbridge",feature="cloudwatch",feature="firehose"))]
+    if let Some(destinations) = configuration.as_ref().and_then(|set| set["EventDestinations"].as_array()) {
+        publishing::emit(db,ctx,&record,destinations)?;
+    }
+    #[cfg(not(any(feature="eventbridge",feature="cloudwatch",feature="firehose")))]
+    let _ = configuration;
     Ok(json!({"MessageId":id}))
 }
