@@ -168,3 +168,15 @@ def test_default_empty_prefix_and_input_contract(emulator,name):
     api.create_log_group(logGroupName=name+'-ia',logGroupClass='INFREQUENT_ACCESS')
     with pytest.raises(ClientError,match='InvalidParameterException'):
         create(api,name+'-ia',name,at,at+1000)
+
+
+def test_export_object_key_byte_boundary(emulator,name):
+    _,endpoint,_=emulator();api=client(endpoint);s3=s3client(endpoint)
+    setup(api,name);s3.create_bucket(Bucket=name)
+    at=int(time.time()*1000)+100
+    put(api,name,'app',[{'timestamp':at,'message':'maximum key'}])
+    id=create(api,name,name,at,at,destinationPrefix='a'*926);wait(api,id)
+    keys=[o['Key'] for o in objects(s3,name)]
+    assert len(keys)==1 and len(keys[0].encode())==1024
+    with pytest.raises(ClientError,match='InvalidParameterException'):
+        create(api,name,name,at,at,destinationPrefix='a'*927)

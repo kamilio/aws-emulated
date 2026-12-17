@@ -145,7 +145,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             .ok_or_else(|| invalid("Invalid destinationPrefix"))?,
     };
     // Task/stream UUIDs and the event cursor form the remaining object key.
-    if prefix.len() + 96 > 1024 {
+    if prefix.len() + 98 > 1024 {
         return Err(invalid(
             "destinationPrefix leaves no room for exported object keys",
         ));
