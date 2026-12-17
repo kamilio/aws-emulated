@@ -78,7 +78,7 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
             return Err(invalid("StateMachineArn must identify a local state machine"));
         }
         for (field,limit) in [("Name",80),("TraceHeader",256)] {
-            if input.get(field).is_some_and(|value|value.as_str().is_none_or(|value|field=="Name" && value.is_empty() || value.chars().count()>limit)) {
+            if input.get(field).is_some_and(|value|value.as_str().is_none_or(|value|field=="Name" && value.is_empty() || field=="TraceHeader" && !value.is_ascii() || value.chars().count()>limit)) {
                 return Err(invalid(format!("Invalid StartExecution {field}")));
             }
         }

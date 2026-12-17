@@ -163,6 +163,16 @@ impl Request {
                     "cognito-identity" => crate::cognitoidentity::parse_input(body)?,
                     #[cfg(feature = "servicequotas")]
                     "servicequotas" => crate::servicequotas::parse_input(body)?,
+                    #[cfg(feature = "stepfunctions")]
+                    "states" if matches!(action, "StartExecution" | "StartSyncExecution") => {
+                        let mut input: Value = serde_json::from_slice(body)?;
+                        if let Some(header) = headers.get("x-amzn-trace-id").and_then(|h| h.to_str().ok())
+                            && let Some(fields) = input.as_object_mut()
+                        {
+                            fields.insert("traceHeader".into(), json!(header));
+                        }
+                        input
+                    }
                     _ => serde_json::from_slice(body)?,
                 },
                 query: false,

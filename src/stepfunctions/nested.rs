@@ -26,6 +26,7 @@ pub(super) fn invoke(
     resource: &str,
     input: &Value,
     parameters: &Value,
+    trace: Option<&str>,
     deadline: f64,
 ) -> Result<(Value, Option<String>), Error> {
     let (service, action, sdk) = definition::task(resource)?;
@@ -100,7 +101,9 @@ pub(super) fn invoke(
         }
         request["name"] = name.clone();
     }
-    if let Some(trace) = input.get("TraceHeader") {
+    if let Some(header) = trace {
+        request["traceHeader"] = json!(header);
+    } else if let Some(trace) = input.get("TraceHeader") {
         request["traceHeader"] = trace.clone();
     }
     if action == "startSyncExecution" {
@@ -153,6 +156,7 @@ fn envelope(doc: &Value, json_payloads: bool) -> Result<Value, Error> {
         "redriveCount",
         "redriveStatus",
         "redriveStatusReason",
+        "traceHeader",
     ] {
         if let Some(value) = doc.get(field) {
             output[format!("{}{}", field[..1].to_ascii_uppercase(), &field[1..])] = value.clone();

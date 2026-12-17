@@ -179,6 +179,11 @@ pub(super) fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     if matches!(action, "StartExecution" | "StartSyncExecution") {
+        if let Some(trace) = input.get("traceHeader")
+            && trace.as_str().is_none_or(|s| !s.is_ascii() || s.len() > 256)
+        {
+            return Err(invalid("traceHeader must contain at most 256 ASCII characters"));
+        }
         let resource_arn = required(input, "stateMachineArn")?;
         let (snapshot, version, alias) = versions::resolve(db, ctx, resource_arn, true)?;
         let express = snapshot["type"] == "EXPRESS";
@@ -608,6 +613,7 @@ fn task(
     _db: &Connection,
     ctx: &Context,
     resource_arn: &str,
+    _trace: Option<&str>,
     input: &Value,
 ) -> Result<Value, Error> {
     let (service, _action, _sdk) = definition::task(resource_arn)?;
@@ -631,7 +637,7 @@ fn task(
             if !_sdk && input.get("MessageBody").is_some() && !input["MessageBody"].is_string() {
                 input["MessageBody"] = json!(input["MessageBody"].to_string());
             }
-            crate::sqs::workflow_send(_db, ctx, &input)
+            crate::sqs::workflow_send(_db, ctx, &input, _trace)
         }
         #[cfg(feature = "sns")]
         "sns" => {
@@ -1089,6 +1095,8 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                     ctx,
                 )?;
                 db.execute_batch("SAVEPOINT workflow_task")?;
+                let trace = doc["traceHeader"].as_str()
+                    .filter(|_| snapshot["tracingConfiguration"]["enabled"] == true);
                 let result = if matches!(service, "states" | "sfn") {
                     nested::invoke(
                         db,
@@ -1097,10 +1105,11 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                         resource,
                         &input,
                         &state["Parameters"],
+                        trace,
                         clock + timeout as f64,
                     )
                 } else {
-                    task(db, ctx, resource, &input).map(|value| (value, None))
+                    task(db, ctx, resource, trace, &input).map(|value| (value, None))
                 };
                 let result = result.and_then(|(submitted, id)| {
                     if callbacks::is_callback(resource) {

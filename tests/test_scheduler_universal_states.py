@@ -48,7 +48,7 @@ def test_universal_workflow_name_nested_context_defaults_and_restart(emulator):
 def test_universal_workflow_validation_does_not_create_schedules(emulator):
     _,endpoint,_=boot(emulator);scheduler=client(endpoint,'scheduler')
     arn='arn:aws:states:us-east-1:000000000000:stateMachine:workflow'
-    invalid=[[],None,{}, {'StateMachineArn':3},{'StateMachineArn':TARGET}, {'StateMachineArn':'arn:aws:sqs:us-east-1:000000000000:q'}, {'StateMachineArn':arn,'Name':3}, {'StateMachineArn':arn,'Name':''}, {'StateMachineArn':arn,'Name':'x'*81}, {'StateMachineArn':arn,'Input':{}}, {'StateMachineArn':arn,'Input':'broken'}, {'StateMachineArn':arn,'TraceHeader':True}, {'StateMachineArn':arn,'unknown':True}, {'stateMachineArn':arn}]
+    invalid=[[],None,{}, {'StateMachineArn':3},{'StateMachineArn':TARGET}, {'StateMachineArn':'arn:aws:sqs:us-east-1:000000000000:q'}, {'StateMachineArn':arn,'Name':3}, {'StateMachineArn':arn,'Name':''}, {'StateMachineArn':arn,'Name':'x'*81}, {'StateMachineArn':arn,'Input':{}}, {'StateMachineArn':arn,'Input':'broken'}, {'StateMachineArn':arn,'TraceHeader':True}, {'StateMachineArn':arn,'TraceHeader':'Root=é'}, {'StateMachineArn':arn,'unknown':True}, {'stateMachineArn':arn}]
     for fields in invalid:
         request=universal('invalid',arn);request['State']='DISABLED';request['Target']['Input']=json.dumps(fields)
         with pytest.raises(ClientError):scheduler.create_schedule(**request)

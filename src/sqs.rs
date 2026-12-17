@@ -1172,7 +1172,7 @@ fn message(queue: &Queue, input: &Value) -> Result<Message, Error> {
 }
 
 fn send(db: &Connection, ctx: &Context, queue: &Queue, input: &Value) -> Result<Value, Error> {
-    send_prepared(db, ctx, queue, input, None)
+    send_prepared(db, ctx, queue, input, None, crate::request_metadata::trace_header().as_deref())
 }
 
 fn send_prepared(
@@ -1181,6 +1181,7 @@ fn send_prepared(
     queue: &Queue,
     input: &Value,
     prepared: Option<&encryption::PreparedSend>,
+    trace: Option<&str>,
 ) -> Result<Value, Error> {
     let Message {
         body,
@@ -1200,9 +1201,9 @@ fn send_prepared(
     }
     let trace_header = if let Some(value) = input["MessageSystemAttributes"]["AWSTraceHeader"]["StringValue"].as_str() {
         result["MD5OfMessageSystemAttributes"] = json!(attribute_digest(&input["MessageSystemAttributes"])?);
-        Some(value.to_owned())
+        Some(value)
     } else {
-        crate::request_metadata::trace_header().filter(|v| valid_trace(v))
+        trace.filter(|v| valid_trace(v))
     };
     let scope = queue
         .attributes
@@ -1826,7 +1827,7 @@ pub(crate) fn settle_lambda_batch(
 
 /// Publish a workflow task inside the workflow checkpoint transaction.
 #[cfg(feature = "stepfunctions")]
-pub(crate) fn workflow_send(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(crate) fn workflow_send(db: &Connection, ctx: &Context, input: &Value, trace: Option<&str>) -> Result<Value, Error> {
     let queue = find_queue(db, ctx, required(input, "QueueUrl")?)?;
-    send(db, ctx, &queue, input)
+    send_prepared(db, ctx, &queue, input, None, trace)
 }

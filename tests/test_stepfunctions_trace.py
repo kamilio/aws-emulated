@@ -107,3 +107,20 @@ def test_sync_express_returns_selected_trace_on_success_and_failure(emulator, fa
         assert 'output' not in result
     else:
         assert json.loads(result['output']) == {'value': 1}
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_child_trace_follows_parent_configuration(emulator, enabled):
+    from test_stepfunctions_nested import nested
+
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    child = machine(api, name='child')['stateMachineArn']
+    task = nested(child)
+    task['Parameters']['TraceHeader'] = BODY_TRACE
+    parent = machine(api, {'Child': task}, tracingConfiguration={'enabled': enabled})['stateMachineArn']
+    execution = api.start_execution(stateMachineArn=parent, traceHeader=HTTP_TRACE)
+    result = json.loads(finished(api, execution['executionArn'])['output'])
+    expected = HTTP_TRACE if enabled else BODY_TRACE
+    assert result['TraceHeader'] == expected
+    assert finished(api, result['ExecutionArn'])['traceHeader'] == expected

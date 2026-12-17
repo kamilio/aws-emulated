@@ -90,7 +90,7 @@ impl PreparedDelivery {
             request["QueueUrl"] = json!(queue_url(&ctx, &current.name));
             authorization::check(db, caller, "SendMessage", &request)?;
         }
-        send_prepared(db, caller, &current, input, self.encrypted.as_ref())
+        send_prepared(db, caller, &current, input, self.encrypted.as_ref(), crate::request_metadata::trace_header().as_deref())
     }
 }
 
@@ -197,7 +197,7 @@ pub async fn handle(
         for (entry, prepared) in entries.iter().zip(&prepared) {
             tx.execute_batch("SAVEPOINT batch_entry")?;
             let result = match prepared {
-                Ok(prepared) => send_prepared(&tx, ctx, &current, entry, prepared.as_ref()),
+                Ok(prepared) => send_prepared(&tx, ctx, &current, entry, prepared.as_ref(), crate::request_metadata::trace_header().as_deref()),
                 Err(error) => Err(copy_error(error)),
             };
             match result {

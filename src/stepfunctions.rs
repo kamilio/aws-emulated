@@ -216,10 +216,8 @@ fn configuration(ctx: &Context, input: &Value, document: &mut Value) -> Result<(
             })
             .transpose()?
             .unwrap_or(false);
-        if enabled {
-            return Err(Error::unsupported("Step Functions X-Ray tracing"));
-        }
-        document["tracingConfiguration"] = json!({"enabled": false});
+        // Propagate trace context locally. No X-Ray segments are exported.
+        document["tracingConfiguration"] = json!({"enabled": enabled});
     }
     if let Some(encryption) = input.get("encryptionConfiguration") {
         if encryption["type"] != "AWS_OWNED_KEY" {
