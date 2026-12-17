@@ -218,3 +218,75 @@ def test_nested_branch_history_stops_at_the_execution_limit(emulator):
         assert db.execute('SELECT COUNT(*) FROM stepfunctions_history WHERE execution=?', (execution,)).fetchone()[0] == 25000
         event = json.loads(db.execute('SELECT document FROM stepfunctions_history WHERE execution=? ORDER BY id DESC LIMIT 1', (execution,)).fetchone()[0])
         assert event['type'] == 'ExecutionFailed'
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_redrive_resumes_failed_map_item_and_preserves_completed_effects(emulator, nested):
+    process, endpoint, _ = emulator()
+    api, sqs = client(endpoint), service(endpoint, 'sqs')
+    audit, _ = queue(sqs, 'audit')
+    ready, _ = queue(sqs, 'ready')
+    missing = ready.rsplit('/', 1)[0] + '/missing'
+    items = [{'id': 'first', 'queue': ready}, {'id': 'second', 'queue': missing},
+             {'id': 'third', 'queue': ready}]
+    processor = workflow({
+        'Audit': {'Type': 'Task', 'Resource': 'arn:aws:states:::sqs:sendMessage',
+                  'Parameters': {'QueueUrl': audit, 'MessageBody.$': '$.id'},
+                  'ResultPath': None, 'Next': 'Deliver'},
+        'Deliver': {'Type': 'Task', 'Resource': 'arn:aws:states:::sqs:sendMessage',
+                    'Parameters': {'QueueUrl.$': '$.queue', 'MessageBody.$': '$.id'},
+                    'ResultPath': None, 'End': True}})
+    state = {'Type': 'Map', 'ItemProcessor': processor, 'MaxConcurrency': 1, 'End': True}
+    if nested:
+        sibling = workflow({'Notify': dict(send(audit, 'sibling'), ResultPath=None)})
+        state = {'Type': 'Parallel', 'Branches': [sibling, workflow({'Batch': state})], 'End': True}
+    arn = machine(api, {'Work': state})['stateMachineArn']
+    execution = start(api, arn, items)
+    assert finished(api, execution, status='FAILED')['redriveStatus'] == 'REDRIVABLE'
+    api.redrive_execution(executionArn=execution)
+    assert finished(api, execution, status='FAILED')['redriveCount'] == 1
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    queue(sqs, 'missing')
+    api.redrive_execution(executionArn=execution)
+    result = finished(api, execution)
+    assert result['redriveCount'] == 2
+    assert json.loads(result['output']) == ([items, items] if nested else items)
+    expected = ['first', 'second', 'third'] + (['sibling'] if nested else [])
+    assert sorted(m['Body'] for m in messages(sqs, audit, count=10, wait=1)) == sorted(expected)
+    assert sorted(m['Body'] for m in messages(sqs, ready, count=10, wait=1)) == ['first', 'third']
+    assert [m['Body'] for m in messages(sqs, missing, count=10, wait=1)] == ['second']
+    events = history(api, execution)
+    assert [e['mapIterationStartedEventDetails']['index'] for e in events
+            if e['type'] == 'MapIterationStarted'] == [0, 1, 1, 1, 2]
+
+
+def test_redrive_parallel_data_limit_replays_every_branch(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    branches = [workflow({name: {'Type': 'Pass', 'Result': 'x' * 140000, 'End': True}})
+                for name in ('First', 'Second')]
+    arn = machine(api, {'Together': {'Type': 'Parallel', 'Branches': branches, 'End': True}})['stateMachineArn']
+    execution = start(api, arn)
+    assert finished(api, execution, status='FAILED')['error'] == 'States.DataLimitExceeded'
+    api.redrive_execution(executionArn=execution)
+    assert finished(api, execution, status='FAILED')['error'] == 'States.DataLimitExceeded'
+    assert sum(e['type'] == 'PassStateExited' for e in history(api, execution)) == 4
+
+
+def test_redrive_stopped_parallel_keeps_null_result_and_restarts_wait(emulator):
+    _, endpoint, _ = emulator()
+    api, sqs = client(endpoint), service(endpoint, 'sqs')
+    audit, _ = queue(sqs, 'completed')
+    complete = workflow({'Notify': dict(send(audit, 'done'), ResultPath=None)})
+    arn = machine(api, {'Batch': {'Type': 'Parallel', 'Branches': [complete, waiting(2, 'later')],
+                                  'End': True}})['stateMachineArn']
+    execution = api.start_execution(stateMachineArn=arn, input='null')['executionArn']
+    wait_for_history(api, execution, 'TaskSucceeded')
+    api.stop_execution(executionArn=execution)
+    assert finished(api, execution, 'ABORTED')['redriveStatus'] == 'REDRIVABLE'
+    api.redrive_execution(executionArn=execution)
+    assert json.loads(finished(api, execution)['output']) == [None, 'later']
+    assert [m['Body'] for m in messages(sqs, audit, count=10, wait=1)] == ['done']
+    assert sum(e['type'] == 'WaitStateEntered' for e in history(api, execution)) == 2

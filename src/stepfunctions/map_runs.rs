@@ -98,24 +98,6 @@ pub(super) fn handle(
         if input.get("stateMachineArn").is_some() {
             return Err(invalid("Specify mapRunArn or stateMachineArn, not both"));
         }
-        if input.get("redriveFilter").is_some() {
-            return Err(Error::unsupported("Distributed Map redrive filters"));
-        }
-        if input.get("statusFilter").is_some_and(|v| {
-            !matches!(
-                v.as_str(),
-                Some(
-                    "RUNNING"
-                        | "SUCCEEDED"
-                        | "FAILED"
-                        | "TIMED_OUT"
-                        | "ABORTED"
-                        | "PENDING_REDRIVE"
-                )
-            )
-        }) {
-            return Err(invalid("Invalid statusFilter"));
-        }
         return list(db, ctx, action, input, id);
     }
     if action == "UpdateMapRun" {
@@ -548,12 +530,15 @@ fn list(
     };
     let (sql, field) = if action == "ListMapRuns" {
         (
-            "SELECT json_object('mapRunArn',arn,'executionArn',parent,'stateMachineArn',json_extract(document,'$.stateMachineArn'),'startDate',created,'stopDate',json_extract(document,'$.stopDate')) FROM stepfunctions_map_runs WHERE parent=?1 AND ?2 IS NULL ORDER BY created DESC,arn LIMIT ?3 OFFSET ?4",
+            "SELECT json_object('mapRunArn',arn,'executionArn',parent,'stateMachineArn',json_extract(document,'$.stateMachineArn'),'startDate',created,'stopDate',json_extract(document,'$.stopDate')) FROM stepfunctions_map_runs WHERE parent=?1 ORDER BY created DESC,arn LIMIT ?4 OFFSET ?5",
             "mapRuns",
         )
     } else {
         (
-            "SELECT json_object('executionArn',e.arn,'stateMachineArn',e.machine,'name',e.name,'status',e.status,'startDate',e.created,'stopDate',json_extract(e.document,'$.stopDate'),'mapRunArn',c.map_run,'redriveCount',json_extract(e.document,'$.redriveCount'),'itemCount',COALESCE(json_extract(e.document,'$.itemCount'),1)) FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND (?2 IS NULL OR e.status=?2) ORDER BY e.created DESC,c.item LIMIT ?3 OFFSET ?4",
+            "SELECT json_object('executionArn',e.arn,'stateMachineArn',e.machine,'name',e.name,'status',e.status,'startDate',e.created,'stopDate',json_extract(e.document,'$.stopDate'),'mapRunArn',c.map_run,'redriveCount',json_extract(e.document,'$.redriveCount'),
+                    'redriveDate',json_extract(e.document,'$.redriveDate'),'itemCount',COALESCE(json_extract(e.document,'$.itemCount'),1)) FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND (?2 IS NULL OR e.status=?2)
+               AND (?3 IS NULL OR (COALESCE(json_extract(e.document,'$.redriveCount'),0)>0)=?3)
+             ORDER BY e.created DESC,c.item LIMIT ?4 OFFSET ?5",
             "executions",
         )
     };
@@ -563,6 +548,7 @@ fn list(
         params![
             owner,
             input["statusFilter"].as_str(),
+            input["redriveFilter"].as_str().map(|filter| filter == "REDRIVEN"),
             limit as i64 + 1,
             offset
         ],

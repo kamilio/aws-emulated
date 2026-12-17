@@ -264,7 +264,6 @@ pub(super) fn handle(
         events::emit(db, &doc)?;
         return Ok(json!({"executionArn":execution_arn,"startDate":clock}));
     }
-    if action == "ListExecutions" && input.get("mapRunArn").is_some() {return super::map_runs::handle(db,ctx,action,input);}
     if action == "ListExecutions" {
         if let Some(status) = input.get("statusFilter")
             && !matches!(status.as_str(), Some("SUCCEEDED" | "TIMED_OUT" | "PENDING_REDRIVE" | "ABORTED" | "FAILED" | "RUNNING"))
@@ -274,6 +273,12 @@ pub(super) fn handle(
         }
         if input.get("redriveFilter").is_some_and(|value| !matches!(value.as_str(), Some("REDRIVEN" | "NOT_REDRIVEN"))) {
             return Err(invalid("redriveFilter must be REDRIVEN or NOT_REDRIVEN"));
+        }
+        if input.get("mapRunArn").is_some() {
+            return super::map_runs::handle(db,ctx,action,input);
+        }
+        if input["statusFilter"] == "PENDING_REDRIVE" {
+            return Err(invalid("PENDING_REDRIVE requires mapRunArn"));
         }
         let resource_arn = required(input, "stateMachineArn")?;
         let selected = resource(ctx, resource_arn, "stateMachine")?;

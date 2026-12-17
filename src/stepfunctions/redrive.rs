@@ -38,10 +38,11 @@ fn reason(
         } else if matches!(
             definition["States"][required(runtime, "state")?]["Type"].as_str(),
             Some("Map" | "Parallel")
-        ) {
-            Some(
-                "Redrive of unsuccessful Map and Parallel states is not implemented locally".into(),
-            )
+        ) && runtime.get("group").is_none()
+            && runtime.get("failedGroup").is_none()
+            && doc["error"] != "States.DataLimitExceeded"
+        {
+            Some("No saved branch progress for this execution".into())
         } else {
             None
         }
@@ -143,19 +144,7 @@ fn resume(db: &Connection, doc: &mut Value, input: &Value, map_child:bool) -> Re
         tokens.drain(..tokens.len() - 10);
     }
     runtime["redriveTokens"] = json!(tokens);
-    for key in [
-        "outcome",
-        "task",
-        "token",
-        "waitUntil",
-        "enteredAt",
-        "available",
-    ] {
-        runtime.as_object_mut().expect("runtime").remove(key);
-    }
-    runtime["entered"] = json!(false);
-    runtime["attempts"] = json!({});
-    runtime["retryCount"] = json!(0);
+    reset_state(&mut runtime, clock);
     for key in ["stopDate", "output", "outputDetails", "error", "cause"] {
         doc.as_object_mut().expect("execution").remove(key);
     }
@@ -174,4 +163,32 @@ fn resume(db: &Connection, doc: &mut Value, input: &Value, map_child:bool) -> Re
     metrics::emit(db, doc)?;
     events::emit(db, doc)?;
     Ok(json!({"redriveDate":clock}))
+}
+
+// Keep completed outputs and the next item cursor. Only failed or interrupted
+// child states receive a fresh retry budget and a new task on redrive.
+fn reset_state(runtime: &mut Value, clock: f64) {
+    for key in [
+        "outcome",
+        "task",
+        "token",
+        "waitUntil",
+        "enteredAt",
+        "available",
+    ] {
+        runtime.as_object_mut().expect("runtime").remove(key);
+    }
+    runtime["entered"] = json!(false);
+    runtime["attempts"] = json!({});
+    runtime["retryCount"] = json!(0);
+    if let Some(group) = runtime.as_object_mut().unwrap().remove("failedGroup") {
+        runtime["group"] = group;
+    }
+    if let Some(group) = runtime.get_mut("group") {
+        group["resuming"] = json!(true);
+        for child in group["active"].as_array_mut().expect("active branches") {
+            reset_state(&mut child["runtime"], clock);
+            child["available"] = json!(clock);
+        }
+    }
 }

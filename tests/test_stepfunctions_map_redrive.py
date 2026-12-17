@@ -45,6 +45,19 @@ def test_parent_redrive_preserves_completed_child_and_task_effects_across_restar
     assert restored['redriveCount'] == 1 and restored['status'] == 'SUCCEEDED'
     assert restored['executionCounts']['succeeded'] == 3 and restored['executionCounts']['pendingRedrive'] == 0
     assert len(api.list_map_runs(executionArn=execution)['mapRuns']) == 1
+    args = dict(mapRunArn=run['mapRunArn'], statusFilter='SUCCEEDED')
+    redriven = api.list_executions(**args, redriveFilter='REDRIVEN')['executions']
+    assert [row['executionArn'] for row in redriven] == [failed_child['executionArn']]
+    assert redriven[0]['redriveCount'] == 1 and redriven[0]['redriveDate'] == resumed['redriveDate']
+    page = api.list_executions(**args, redriveFilter='NOT_REDRIVEN', maxResults=1)
+    with pytest.raises(ClientError, match='InvalidToken'):
+        api.list_executions(**args, redriveFilter='REDRIVEN', nextToken=page['nextToken'])
+    with pytest.raises(ClientError, match='ValidationException'):
+        api.list_executions(**args, redriveFilter='bogus')
+    rest = api.list_executions(**args, redriveFilter='NOT_REDRIVEN', nextToken=page['nextToken'])
+    untouched = page['executions'] + rest['executions']
+    assert len({row['executionArn'] for row in untouched}) == 2
+    assert all(row['redriveCount'] == 0 and 'redriveDate' not in row for row in untouched)
     assert api.describe_execution(executionArn=succeeded['executionArn'])['redriveCount'] == 0
     assert sorted(m['Body'] for m in messages(sqs, audit, count=10, wait=1)) == ['first', 'second', 'third']
     assert sorted(m['Body'] for m in messages(sqs, ready, count=10, wait=1)) == ['first', 'third']

@@ -336,7 +336,9 @@ def test_execution_status_filters_validate_and_follow_transitions_after_restart(
         assert caught.value.response['Error']['Code'] == 'ValidationException'
         assert caught.value.response['ResponseMetadata']['HTTPStatusCode'] == 400
     assert {e['executionArn'] for e in api.list_executions(stateMachineArn=arn)['executions']} == set(executions)
-    for status in ['SUCCEEDED', 'TIMED_OUT', 'PENDING_REDRIVE', 'FAILED']:
+    with pytest.raises(ClientError, match='ValidationException'):
+        api.list_executions(stateMachineArn=arn, statusFilter='PENDING_REDRIVE')
+    for status in ['SUCCEEDED', 'TIMED_OUT', 'FAILED']:
         assert api.list_executions(stateMachineArn=arn, statusFilter=status)['executions'] == []
     process.kill(); process.wait(timeout=10); emulator(executable=binary)
     rest = api.list_executions(**arguments, nextToken=page['nextToken'])

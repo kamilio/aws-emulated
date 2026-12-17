@@ -97,7 +97,8 @@ pub(super) fn run(
     let jsonata = state["QueryLanguage"] == "JSONata";
     let variables = variables::visible(runtime);
     let kind = required(state, "Type")?;
-    if runtime.get("group").is_none() {
+    let starting = runtime.get("group").is_none();
+    if starting {
         let items = if map {
             (if jsonata { state.get("Items").cloned().unwrap_or_else(|| input.clone()) }
              else { data::select(state["ItemsPath"].as_str().unwrap_or("$"), input, context, &variables)? })
@@ -129,6 +130,9 @@ pub(super) fn run(
             count
         };
         runtime["group"] = json!({"kind":kind,"items":items,"input":input,"next":0,"limit":limit,"results":vec![Value::Null;count],"active":[]});
+    }
+    if starting || runtime["group"].get("resuming").is_some() {
+        let count = runtime["group"]["results"].as_array().unwrap().len();
         executions::history(
             db,
             execution,
@@ -141,6 +145,11 @@ pub(super) fn run(
         )?;
     }
     let mut group = runtime["group"].clone();
+    if group.as_object_mut().unwrap().remove("resuming").is_some() && map {
+        for child in group["active"].as_array().expect("active branches") {
+            iteration(db, execution, &runtime["state"], child["index"].as_u64().unwrap() as usize, "Started")?;
+        }
+    }
     let count = group["results"].as_array().expect("results").len();
     let mut cursor = group["next"].as_u64().expect("cursor") as usize;
     let limit = group["limit"].as_u64().expect("limit") as usize;
@@ -247,6 +256,12 @@ pub(super) fn run(
         runtime.as_object_mut().expect("runtime").remove("group");
         executions::history(db, execution, &format!("{kind}StateFailed"), Value::Null)?;
         let available = executions::task_failure(db, doc, runtime, state, &error, clock, context, budget)?;
+        // Retry/Catch start fresh. Only an uncaught failure needs branch checkpoints.
+        if runtime["outcome"].get("error").is_some() && error.code != "States.DataLimitExceeded" {
+            active.retain(|child| child["runtime"]["outcome"].get("output").is_none());
+            group["active"] = Value::Array(active);
+            runtime["failedGroup"] = group;
+        }
         runtime["available"] = json!(available);
         return Ok(None);
     }
