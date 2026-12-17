@@ -1,6 +1,9 @@
 //! Persistent AppConfig applications, hosted configurations and deployments.
 mod deployments;
+mod experiments;
+mod exposure;
 mod feature_flags;
+mod runs;
 mod resources;
 mod settings;
 mod retrieval;
@@ -135,7 +138,7 @@ fn page(
             v[key].as_str().unwrap_or_default().to_owned()
         }
     };
-    let descending = key == "DeploymentNumber";
+    let descending = matches!(key, "DeploymentNumber" | "Run");
     rows.sort_by_key(&cursor);
     if descending {
         rows.reverse();
@@ -279,6 +282,14 @@ fn dispatch(
     body: &[u8],
 ) -> Result<Response, Error> {
     if p == ["settings"] { return settings::http(db,ctx,method,&input(body)?); }
+    match p {
+        ["experimentdefinitions"] | ["applications", _, "experimentdefinitions"]
+        | ["applications", _, "experimentdefinitions", _] =>
+            return experiments::http(db, ctx, method, p, q, body),
+        ["applications", _, "experimentdefinitions", _, "experimentruns", ..] =>
+            return runs::http(db, ctx, method, p, q, body),
+        _ => {}
+    }
     if p.first() == Some(&"tags") {
         return resources::tags(db, ctx, method, p, q, &input(body)?);
     }

@@ -123,6 +123,20 @@ pub(super) fn http(
             let n = number
                 .parse::<i64>()
                 .map_err(|_| invalid("Invalid version number"))?;
+            let in_use: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM appconfig_active a JOIN appconfig_runs r
+                 ON r.account=a.account AND r.region=a.region
+                 AND json_extract(r.document,'$.Status')='RUNNING'
+                 AND json_extract(r.document,'$.ExperimentDefinitionSnapshot.ApplicationId')=?5
+                 AND json_extract(r.document,'$.ExperimentDefinitionSnapshot.ConfigurationProfileId')=?6
+                 AND a.environment=?7 || '/environment/' || json_extract(r.document,'$.ExperimentDefinitionSnapshot.EnvironmentId')
+                 WHERE a.account=?1 AND a.region=?2 AND a.profile=?3 AND a.version=?4)",
+                params![ctx.account, ctx.region, profile_path, n.to_string(), profile["ApplicationId"].as_str(), id(profile), app],
+                |row| row.get(0),
+            )?;
+            if in_use {
+                return Err(conflict("Stop active experiments before deleting the deployed version"));
+            }
             db.execute("DELETE FROM appconfig_versions WHERE account=?1 AND region=?2 AND profile=?3 AND number=?4",params![ctx.account,ctx.region,profile_path,n])?;
             Ok(empty())
         }

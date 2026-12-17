@@ -96,10 +96,10 @@ def test_configuration_data_reads_persist_protection_but_sessions_alone_do_not(e
     api.delete_configuration_profile(ApplicationId=ids[0],ConfigurationProfileId=ids[2])
 
 
-def test_missing_creation_metadata_and_experiments_are_explicit(emulator):
+def test_missing_creation_metadata_preserves_protection(emulator):
     _,address,database=emulator();api=client(address);app,env,profile,_=active(api)
     with sqlite3.connect(database) as db:db.execute('DELETE FROM appconfig_resource_activity')
     retrieve(api,app,env,profile)['Content'].read()
     api.update_account_settings(DeletionProtection={'Enabled':True})
     with pytest.raises(ClientError,match='BadRequestException'):api.delete_environment(ApplicationId=app,EnvironmentId=env)
-    with pytest.raises(ClientError,match='NotImplemented'):api.list_experiment_definitions(ApplicationIdentifier=app)
+    assert api.list_experiment_definitions(ApplicationIdentifier=app)['Items']==[]

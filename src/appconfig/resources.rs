@@ -206,6 +206,20 @@ pub(super) fn http(
                 Err(e) if e.code == "ResourceNotFoundException" => return Ok(empty()),
                 Err(e) => return Err(e),
             };
+            if matches!(kind, "application" | "environment" | "configurationprofile") {
+                let app = v["ApplicationId"].as_str().unwrap_or_else(|| id(&v));
+                let active: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM appconfig_runs
+                     WHERE account=?1 AND region=?2 AND json_extract(document,'$.Status')='RUNNING'
+                     AND json_extract(document,'$.ExperimentDefinitionSnapshot.ApplicationId')=?3
+                     AND (?4 IS NULL OR json_extract(document,'$.ExperimentDefinitionSnapshot.EnvironmentId')=?4)
+                     AND (?5 IS NULL OR json_extract(document,'$.ExperimentDefinitionSnapshot.ConfigurationProfileId')=?5))",
+                    params![ctx.account, ctx.region, app, (kind == "environment").then(|| id(&v)),
+                        (kind == "configurationprofile").then(|| id(&v))], |row| row.get(0))?;
+                if active {
+                    return Err(conflict("Stop the active experiment before deleting its resources"));
+                }
+            }
             db.execute(
                 "DELETE FROM appconfig_resources WHERE account=?1 AND region=?2 AND path=?3",
                 params![ctx.account, ctx.region, path(kind, parent, id(&v))],
@@ -232,8 +246,12 @@ pub(super) fn tags(
     );
     let key = arn.strip_prefix(&prefix).ok_or_else(missing)?;
     let deployment = key.rsplit_once("/deployment/");
+    let run = key.rsplit_once("/experimentrun/");
     let raw: String = if let Some((environment, number)) = deployment {
         db.query_row("SELECT tags FROM appconfig_deployments WHERE account=?1 AND region=?2 AND environment=?3 AND number=?4",params![ctx.account,ctx.region,environment,number],|r|r.get(0)).optional()?.ok_or_else(missing)?
+    } else if let Some((definition, number)) = run {
+        db.query_row("SELECT tags FROM appconfig_runs WHERE account=?1 AND region=?2 AND definition=?3 AND run=?4",
+            params![ctx.account,ctx.region,definition,number],|r|r.get(0)).optional()?.ok_or_else(missing)?
     } else {
         get(db, ctx, key)?;
         db.query_row(
@@ -269,6 +287,9 @@ pub(super) fn tags(
     }
     if let Some((environment, number)) = deployment {
         db.execute("UPDATE appconfig_deployments SET tags=?5 WHERE account=?1 AND region=?2 AND environment=?3 AND number=?4",params![ctx.account,ctx.region,environment,number,tags.to_string()])?;
+    } else if let Some((definition, number)) = run {
+        db.execute("UPDATE appconfig_runs SET tags=?5 WHERE account=?1 AND region=?2 AND definition=?3 AND run=?4",
+            params![ctx.account,ctx.region,definition,number,tags.to_string()])?;
     } else {
         db.execute(
             "UPDATE appconfig_resources SET tags=?4 WHERE account=?1 AND region=?2 AND path=?3",

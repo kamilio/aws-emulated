@@ -38,6 +38,30 @@ fn active(v: &Value) -> bool {
         Some("BAKING" | "COMPLETE" | "DEPLOYING")
     )
 }
+// Reject incompatible deployments before they can break an Agent's next poll.
+pub(super) fn validate_exposure(
+    db: &Connection, ctx: &Context, env: &str, profile: &str, version: &str,
+) -> Result<(), Error> {
+    let runs = exposure::active(db, ctx, env, profile)?;
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let (_, bytes) = versions::read(db, ctx, profile, version)?;
+    let hosted: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| invalid("Active experiments require a feature flag document"))?;
+    for run in &runs {
+        let snapshot = &run["ExperimentDefinitionSnapshot"];
+        experiments::validate_flag(snapshot, &hosted)?;
+        if !hosted["values"][required(snapshot, "FlagKey")?].is_object() {
+            return Err(invalid("Missing deployed value for an active experiment"));
+        }
+    }
+    let variants = exposure::variants(&runs)?;
+    if !variants.is_empty() && feature_flags::encode_experiments(&hosted, &variants).is_none() {
+        return Err(invalid("Cannot encode the active experiments with these feature flag rules"));
+    }
+    Ok(())
+}
 pub(super) fn validate_input(input: &Value) -> Result<Value, Error> {
     if input.get("KmsKeyIdentifier").is_some() {
         return Err(Error::unsupported("AppConfig KMS encryption"));
@@ -83,6 +107,9 @@ pub(super) fn http(
             } else {
                 requested.to_owned()
             };
+            if profile["Type"] == "AWS.AppConfig.FeatureFlags" {
+                validate_exposure(db, ctx, &env_path, &profile_path, &version)?;
+            }
             let strategy = resolve(
                 db,
                 ctx,
@@ -169,6 +196,9 @@ pub(super) fn http(
                     app,
                     v["ConfigurationProfileId"].as_str().unwrap(),
                 );
+                if !exposure::active(db, ctx, &env_path, &profile_path)?.is_empty() {
+                    return Err(conflict("Stop active experiments before reverting this deployment"));
+                }
                 if let Some(previous) = available.iter().rev().nth(1) {
                     let version = required(previous, "ConfigurationVersion")?;
                     if previous["ConfigurationLocationUri"] == "hosted" {

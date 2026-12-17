@@ -143,6 +143,18 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_resources(
             account TEXT NOT NULL,region TEXT NOT NULL,path TEXT NOT NULL,parent TEXT,kind TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,sequence INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(account,region,path),FOREIGN KEY(account,region,parent) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS appconfig_runs(
+                account TEXT NOT NULL,region TEXT NOT NULL,definition TEXT NOT NULL,run INTEGER NOT NULL,
+                document TEXT NOT NULL,events TEXT NOT NULL,tags TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY(account,region,definition,run),
+                FOREIGN KEY(account,region,definition) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS appconfig_active_experiment_flags ON appconfig_runs(
+                account,region,json_extract(document,'$.ExperimentDefinitionSnapshot.ApplicationId'),
+                json_extract(document,'$.ExperimentDefinitionSnapshot.ConfigurationProfileId'),
+                json_extract(document,'$.ExperimentDefinitionSnapshot.EnvironmentId'),
+                json_extract(document,'$.ExperimentDefinitionSnapshot.FlagKey')
+            ) WHERE json_extract(document,'$.Status')='RUNNING';
             CREATE TABLE IF NOT EXISTS appconfig_account_settings(
                 account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region)
             );

@@ -121,26 +121,66 @@ fn variant_json(v: &Value, name: &str) -> Option<String> {
     }
     Some(out.to_string())
 }
-fn equality(rule: &str) -> Option<(&str, String)> {
-    let expression = rule.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
-    let rest = expression.strip_prefix("eq")?;
-    if !rest.starts_with(char::is_whitespace) {
+fn tokens(source: &str) -> Option<Vec<String>> {
+    if source.len() > 16384 {
         return None;
     }
-    let (attribute, quoted) = rest.trim_start().split_once(char::is_whitespace)?;
-    let name = attribute.strip_prefix('$')?;
-    let mut chars = name.chars();
-    if !chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return None;
+    let bytes = source.as_bytes();
+    let mut pos = 0;
+    let mut out = Vec::new();
+    while pos < bytes.len() {
+        if bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+        let start = pos;
+        match bytes[pos] {
+            b'(' | b')' | b'[' | b']' => pos += 1,
+            b':' if bytes.get(pos + 1) == Some(&b':') => pos += 2,
+            b'"' => {
+                pos += 1;
+                let mut closed = false;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\\' {
+                        pos += 2;
+                        continue;
+                    }
+                    if bytes[pos] == b'"' {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            _ => {
+                while pos < bytes.len()
+                    && !bytes[pos].is_ascii_whitespace()
+                    && !b"()[]:\"".contains(&bytes[pos])
+                {
+                    pos += 1;
+                }
+                if pos == start {
+                    return None;
+                }
+            }
+        }
+        out.push(source[start..pos].to_owned());
+        if out.len() > 4096 {
+            return None;
+        }
     }
-    Some((
-        attribute,
-        serde_json::from_str::<String>(quoted.trim()).ok()?,
-    ))
+    Some(out)
+}
+pub(super) fn valid_rule(source: &str) -> bool {
+    Encoder {
+        symbols: std::collections::BTreeMap::new(),
+    }
+    .rule(source)
+    .is_some()
 }
 struct Encoder {
     symbols: std::collections::BTreeMap<String, usize>,
@@ -154,26 +194,174 @@ impl Encoder {
         self.symbols.insert(s.to_owned(), sid);
         sid
     }
-    fn flag(&mut self, name: &str, flag: &Value) -> Option<Vec<u8>> {
+    fn expression(&mut self, tokens: &[String], pos: &mut usize, depth: usize) -> Option<Vec<u8>> {
+        if depth > 64 {
+            return None;
+        }
+        let token = tokens.get(*pos)?;
+        *pos += 1;
+        if tokens.get(*pos).is_some_and(|s| s == "::") {
+            if !matches!(token.as_str(), "by" | "pct" | "seed") {
+                return None;
+            }
+            *pos += 1;
+            let sid = self.intern(token);
+            let child = self.expression(tokens, pos, depth + 1)?;
+            return Some(annotated(sid, child));
+        }
+        if token == "(" {
+            let op = tokens.get(*pos)?;
+            *pos += 1;
+            if !matches!(
+                op.as_str(),
+                "eq" | "ne"
+                    | "lt"
+                    | "lte"
+                    | "gt"
+                    | "gte"
+                    | "and"
+                    | "or"
+                    | "not"
+                    | "in"
+                    | "contains"
+                    | "split"
+            ) {
+                return None;
+            }
+            if op == "split" {
+                let sid = self.intern(op);
+                let mut body = integer(0x70, sid);
+                let mut fields = std::collections::BTreeSet::new();
+                while tokens.get(*pos)? != ")" {
+                    let key = tokens.get(*pos)?;
+                    let raw = tokens.get(*pos + 2)?;
+                    if tokens.get(*pos + 1)? != "::" || !fields.insert(key.as_str()) {
+                        return None;
+                    }
+                    match key.as_str() {
+                        "by" if raw.starts_with('$') => {}
+                        "pct"
+                            if raw
+                                .parse::<f64>()
+                                .is_ok_and(|n| n.is_finite() && (0.0..=100.0).contains(&n)) => {}
+                        "seed" if raw.starts_with('"') => {}
+                        _ => return None,
+                    }
+                    body.extend(self.expression(tokens, pos, depth + 1)?);
+                }
+                *pos += 1;
+                if !fields.contains("by") || !fields.contains("pct") {
+                    return None;
+                }
+                return Some(value(0xc0, body));
+            }
+            let sid = if op == "eq" || op == "ne" {
+                13
+            } else {
+                self.intern(op)
+            };
+            let mut body = integer(0x70, sid);
+            let mut count = 0;
+            while tokens.get(*pos)? != ")" {
+                if matches!(op.as_str(), "and" | "or" | "not")
+                    && !matches!(tokens.get(*pos)?.as_str(), "(" | "true" | "false")
+                {
+                    return None;
+                }
+                if op == "in" && count == 1 && tokens.get(*pos)? != "[" {
+                    return None;
+                }
+                body.extend(self.expression(tokens, pos, depth + 1)?);
+                count += 1;
+            }
+            *pos += 1;
+            if match op.as_str() {
+                "not" => count != 1,
+                "and" | "or" => count == 0,
+                "split" => !(2..=3).contains(&count),
+                _ => count != 2,
+            } {
+                return None;
+            }
+            let expression = value(0xc0, body);
+            if op == "ne" {
+                let mut inverse = integer(0x70, self.intern("not"));
+                inverse.extend(expression);
+                return Some(value(0xc0, inverse));
+            }
+            return Some(expression);
+        }
+        if token == "[" {
+            let mut body = Vec::new();
+            while tokens.get(*pos)? != "]" {
+                body.extend(self.expression(tokens, pos, depth + 1)?);
+            }
+            *pos += 1;
+            return Some(value(0xb0, body));
+        }
+        if token.starts_with('"') {
+            return Some(string(&serde_json::from_str::<String>(token).ok()?));
+        }
+        if matches!(token.as_str(), "true" | "false") {
+            return Some(vec![if token == "true" { 0x11 } else { 0x10 }]);
+        }
+        if let Some(attr) = token.strip_prefix('$') {
+            if !attr.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                || !attr
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return None;
+            }
+            return Some(integer(0x70, self.intern(token)));
+        }
+        if let Ok(n) = token.parse::<i64>() {
+            return Some(integer(
+                if n < 0 { 0x30 } else { 0x20 },
+                n.unsigned_abs() as usize,
+            ));
+        }
+        let n = token.parse::<f64>().ok()?;
+        if !n.is_finite() {
+            return None;
+        }
+        Some(value(0x40, n.to_be_bytes().to_vec()))
+    }
+    fn rule(&mut self, source: &str) -> Option<Vec<u8>> {
+        let tokens = tokens(source)?;
+        if !matches!(tokens.first()?.as_str(), "(" | "true" | "false") {
+            return None;
+        }
+        let mut pos = 0;
+        let result = self.expression(&tokens, &mut pos, 0)?;
+        (pos == tokens.len()).then_some(result)
+    }
+    fn variant(&mut self, variant: &Value) -> Option<Vec<u8>> {
+        let name = variant["name"].as_str()?;
+        let name_sid = self.intern(name);
+        let mut body = self.rule(variant["rule"].as_str()?)?;
+        body.extend(string(&variant_json(variant, name)?));
+        Some(annotated(name_sid, value(0xb0, body)))
+    }
+    fn flag(&mut self, name: &str, flag: &Value, extra: &[Value]) -> Option<Vec<u8>> {
         let key = self.intern(name);
-        let Some(variants) = flag["_variants"].as_array().filter(|v| !v.is_empty()) else {
-            return Some(annotated(key, string(&basic(flag)?.to_string())));
-        };
         let mut items = Vec::new();
+        for variant in extra {
+            items.extend(self.variant(variant)?);
+        }
+        let Some(variants) = flag["_variants"].as_array().filter(|v| !v.is_empty()) else {
+            let baseline = string(&basic(flag)?.to_string());
+            if extra.is_empty() {
+                return Some(annotated(key, baseline));
+            }
+            items.extend(baseline);
+            return Some(annotated(key, value(0xb0, items)));
+        };
         let mut default = None;
         for variant in variants {
             variant["enabled"].as_bool()?;
             if variant.get("rule").is_some_and(|v| !v.is_null()) {
-                let name = variant["name"].as_str()?;
-                let (attribute, expected) = equality(variant["rule"].as_str()?)?;
-                let name_sid = self.intern(name);
-                let attribute_sid = self.intern(attribute);
-                let mut rule = integer(0x70, 13);
-                rule.extend(integer(0x70, attribute_sid));
-                rule.extend(string(&expected));
-                let mut variant_body = value(0xc0, rule);
-                variant_body.extend(string(&variant_json(variant, name)?));
-                items.extend(annotated(name_sid, value(0xb0, variant_body)));
+                items.extend(self.variant(variant)?);
             } else {
                 default = Some(variant_json(
                     variant,
@@ -200,10 +388,17 @@ impl Encoder {
     }
 }
 pub(super) fn encode(document: &Value) -> Option<Vec<u8>> {
+    encode_experiments(document, &std::collections::BTreeMap::new())
+}
+pub(super) fn encode_experiments(
+    document: &Value,
+    extra: &std::collections::BTreeMap<String, Vec<Value>>,
+) -> Option<Vec<u8>> {
     let values = document["values"].as_object()?;
-    if !values
-        .values()
-        .any(|v| v["_variants"].as_array().is_some_and(|v| !v.is_empty()))
+    if extra.is_empty()
+        && !values
+            .values()
+            .any(|v| v["_variants"].as_array().is_some_and(|v| !v.is_empty()))
     {
         return None;
     }
@@ -212,7 +407,7 @@ pub(super) fn encode(document: &Value) -> Option<Vec<u8>> {
     };
     let mut flags = Vec::new();
     for (key, flag) in values {
-        flags.extend(encoder.flag(key, flag)?);
+        flags.extend(encoder.flag(key, flag, extra.get(key).map(Vec::as_slice).unwrap_or(&[]))?);
     }
     let mut out = vec![0xe0, 0x01, 0x00, 0xea];
     out.extend(encoder.table());

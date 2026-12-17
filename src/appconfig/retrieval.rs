@@ -4,17 +4,44 @@ fn content(
     bytes: Vec<u8>,
     content_type: &str,
     accept: Option<&str>,
-) -> (Vec<u8>, String) {
-    let unchanged = |bytes| (bytes, content_type.to_owned());
+    runs: &[Value],
+) -> Result<(Vec<u8>, String), Error> {
+    let unchanged = |bytes| Ok((bytes, content_type.to_owned()));
     if profile["Type"] != "AWS.AppConfig.FeatureFlags" {
         return unchanged(bytes);
     }
-    let Ok(document) = serde_json::from_slice::<Value>(&bytes) else {
+    let Ok(mut document) = serde_json::from_slice::<Value>(&bytes) else {
         return unchanged(bytes);
     };
+    let extra = exposure::variants(runs)?;
+    if !extra.is_empty() {
+        if feature_flags::accepts(accept) {
+            let ion = feature_flags::encode_experiments(&document, &extra).ok_or_else(|| {
+                invalid("The deployed feature flag rules cannot be encoded for this experiment")
+            })?;
+            return Ok((ion, feature_flags::CONTENT_TYPE.to_owned()));
+        }
+        for (key, mut variants) in extra {
+            let original = &document["values"][&key];
+            if let Some(existing) = original["_variants"].as_array() {
+                variants.extend(existing.clone());
+            } else {
+                let mut attrs = feature_flags::basic(original)
+                    .ok_or_else(|| invalid("Experiment feature flag is unavailable"))?;
+                let enabled = attrs
+                    .as_object_mut()
+                    .expect("flag")
+                    .remove("enabled")
+                    .expect("enabled");
+                variants.push(json!({"name":"default","enabled":enabled,"attributeValues":attrs}));
+            }
+            document["values"][key] = json!({"_variants":variants});
+        }
+        return unchanged(document.to_string().into_bytes());
+    }
     if feature_flags::accepts(accept) {
         if let Some(ion) = feature_flags::encode(&document) {
-            return (ion, feature_flags::CONTENT_TYPE.to_owned());
+            return Ok((ion, feature_flags::CONTENT_TYPE.to_owned()));
         }
     }
     let Some(values) = document["values"].as_object() else {
@@ -65,11 +92,18 @@ pub(super) fn legacy(
     let version:Option<String>=db.query_row("SELECT version FROM appconfig_active WHERE account=?1 AND region=?2 AND environment=?3 AND profile=?4",params![ctx.account,ctx.region,env_path,profile_path],|r|r.get(0)).optional()?;
     let version = version.ok_or_else(|| invalid("No configuration is deployed"))?;
     let (metadata, bytes) = versions::read(db, ctx, &profile_path, &version)?;
-    let mut response = if cached == Some(version.as_str()) {
+    let runs = exposure::active(db, ctx, &env_path, &profile_path)?;
+    let revision = exposure::revision(&version, &runs);
+    let mut response = if cached == Some(revision.as_str()) {
         empty()
     } else {
-        let (bytes, content_type) =
-            content(&profile, bytes, required(&metadata, "ContentType")?, accept);
+        let (bytes, content_type) = content(
+            &profile,
+            bytes,
+            required(&metadata, "ContentType")?,
+            accept,
+            &runs,
+        )?;
         let mut response = bytes.into_response();
         response.headers_mut().insert(
             "content-type",
@@ -81,11 +115,11 @@ pub(super) fn legacy(
     };
     response.headers_mut().insert(
         "configuration-version",
-        version
+        revision
             .parse()
             .map_err(|_| Error::internal("Invalid stored version"))?,
     );
-    settings::accessed(db,ctx,&env_path,&profile_path)?;
+    settings::accessed(db, ctx, &env_path, &profile_path)?;
     Ok(response)
 }
 
@@ -146,11 +180,13 @@ pub(super) fn data(
         required(input, "ConfigurationProfileId")?,
     );
     let profile = get(db, ctx, &profile_path)?;
-    settings::accessed(db,ctx,&env,&profile_path)?;
+    settings::accessed(db, ctx, &env, &profile_path)?;
     let version:Option<String>=db.query_row("SELECT version FROM appconfig_active WHERE account=?1 AND region=?2 AND environment=?3 AND profile=?4",params![ctx.account,ctx.region,env,profile_path],|r|r.get(0)).optional()?;
     let mut result = json!({"Owner":owner,"Version":null,"Content":"","ContentType":"application/octet-stream","VersionLabel":""});
     if let Some(version) = version {
-        if input["LastVersion"].as_str() == Some(version.as_str()) {
+        let runs = exposure::active(db, ctx, &env, &profile_path)?;
+        let revision = exposure::revision(&version, &runs);
+        if input["LastVersion"].as_str() == Some(revision.as_str()) {
             return Ok(result);
         }
         let (metadata, bytes) = match versions::read(db, ctx, &profile_path, &version) {
@@ -158,13 +194,14 @@ pub(super) fn data(
             Err(e) if e.code == "ResourceNotFoundException" => return Ok(result),
             Err(e) => return Err(e),
         };
-        result["Version"] = json!(version);
+        result["Version"] = json!(revision);
         let (bytes, content_type) = content(
             &profile,
             bytes,
             required(&metadata, "ContentType")?,
             input["Accept"].as_str(),
-        );
+            &runs,
+        )?;
         result["ContentType"] = json!(content_type);
         result["VersionLabel"] = metadata
             .get("VersionLabel")
