@@ -7,10 +7,12 @@ pub mod cloudfront;
 pub(crate) mod cloudfront_logs;
 pub(crate) mod control;
 mod cors;
+mod metrics;
 mod encryption;
 #[cfg(any(
     feature = "cloudtrail",
     feature = "msk",
+    feature = "logs",
     all(any(feature = "firehose", feature = "lambda"), feature = "discovery")
 ))]
 pub use encryption::Prepared as PreparedEncryption;
@@ -344,6 +346,7 @@ fn dispatch(
         )?
     } else {
         let (region, config) = bucket_configuration(&tx, ctx, bucket, headers)?;
+        let before=metrics::before_delete(&tx,method,bucket,key,&query,&config)?;
         let operation = if method == Method::OPTIONS {
             cors::preflight(&config, headers)
         } else if key.is_empty() {
@@ -361,10 +364,21 @@ fn dispatch(
                 tx.rollback()?;
                 let mut response = error_response(error);
                 cors::apply(&config, if post { &Method::POST } else { method }, headers, &mut response)?;
+                if metrics::enabled(&config) {
+                    let metric_tx=db.transaction()?;
+                    metrics::record(&metric_tx,ctx,if post {&Method::POST}else{method},bucket,&region,key,&query,&config,body,&response,before.as_deref())?;
+                    metric_tx.commit()?;
+                }
                 return Ok(response);
             }
         };
         cors::apply(&config, if post { &Method::POST } else { method }, headers, &mut response)?;
+        metrics::record(&tx,ctx,if post {&Method::POST}else{method},bucket,&region,key,&query,&config,body,&response,before.as_deref())?;
+        if method==Method::PUT && !key.is_empty() && response.status().is_success()
+            && !header(headers,"x-amz-copy-source").is_empty()
+            && query.keys().all(|key|auth_query(key) || matches!(key.as_str(),"uploadId"|"partNumber")) {
+            metrics::copied(&tx,ctx,headers)?;
+        }
         response
     };
     #[cfg(feature = "discovery")]
@@ -387,6 +401,7 @@ fn bucket_operation(
     config: &Value,
     body: &[u8],
 ) -> Result<Response, Error> {
+    if query.contains_key("metrics") {return metrics::configuration(db,method,bucket,query,config,body);}
     if query.contains_key("lifecycle") {
         return lifecycle::configuration(db, method, bucket, headers, config, body);
     }
@@ -740,7 +755,7 @@ fn load_object(
     .transpose()
 }
 
-#[cfg(any(feature = "cloudtrail", feature = "msk", feature = "firehose", feature = "lambda"))]
+#[cfg(any(feature = "cloudtrail", feature = "msk", feature = "firehose", feature = "lambda", feature = "logs"))]
 pub(crate) fn destination_bucket(
     db: &Connection,
     ctx: &Context,
@@ -804,7 +819,7 @@ pub(crate) fn put_lambda_failure(
     Ok(())
 }
 
-#[cfg(any(feature = "cloudtrail", feature = "firehose", feature = "msk"))]
+#[cfg(any(feature = "cloudtrail", feature = "firehose", feature = "msk", feature = "logs"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put_delivery_object(
     db: &Connection,
@@ -821,7 +836,7 @@ pub(crate) fn put_delivery_object(
     if let Some(prepared) = prepared {
         prepared.check(db)?;
     }
-    object_operation(
+    let response=object_operation(
         db,
         &Method::PUT,
         bucket,
@@ -833,6 +848,7 @@ pub(crate) fn put_delivery_object(
         prepared,
         false,
     )?;
+    metrics::record(db,ctx,&Method::PUT,bucket,&ctx.region,key,&BTreeMap::new(),&config,body,&response,None)?;
     Ok(())
 }
 
@@ -840,6 +856,7 @@ pub(crate) fn put_delivery_object(
     feature = "cloudtrail",
     feature = "firehose",
     feature = "msk",
+    feature = "logs",
     all(feature = "lambda", feature = "discovery")
 ))]
 fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderMap, Error> {
@@ -876,7 +893,7 @@ fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderM
 
 /// Prepare encryption for a local S3 delivery before starting its checkpoint transaction.
 #[cfg(all(
-    any(feature = "cloudtrail", feature = "firehose", feature = "lambda", feature = "msk"),
+    any(feature = "cloudtrail", feature = "firehose", feature = "lambda", feature = "msk", feature = "logs"),
     feature = "discovery"
 ))]
 pub async fn prepare_delivery_object(
