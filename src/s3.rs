@@ -3,6 +3,7 @@ mod audit;
 mod acl;
 mod annotations;
 mod storage;
+mod torrent;
 mod chunked;
 pub mod cloudfront;
 pub(crate) mod cloudfront_logs;
@@ -1118,6 +1119,7 @@ fn object_operation(
                 | "max-annotation-results"
                 | "continuation-token"
                 | "attributes"
+                | "torrent"
                 | "retention"
                 | "legal-hold"
                 | "uploads"
@@ -1133,6 +1135,14 @@ fn object_operation(
             && !key.starts_with("response-")
     }) {
         return Err(Error::unsupported("S3 object subresource"));
+    }
+    if query.contains_key("torrent") {
+        if method != Method::GET {
+            return Err(s3_error(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "Object torrents require GET"));
+        }
+        if headers.contains_key("range") || query.keys().any(|key| !matches!(key.as_str(), "torrent" | "x-id") && !auth_query(key)) {
+            return Err(s3_error(StatusCode::BAD_REQUEST, "InvalidRequest", "Torrent requests cannot select versions, ranges, or other subresources"));
+        }
     }
     if query.contains_key("annotation") {return annotations::handle(db,method,bucket,key,query,headers,body,prepared);}
     if query.contains_key("restore") {
@@ -1366,7 +1376,8 @@ fn object_operation(
     }
     let read_data = method == Method::GET
         && !query.contains_key("tagging")
-        && !query.contains_key("attributes");
+        && !query.contains_key("attributes")
+        && !query.contains_key("torrent");
     let ranged = requested_part.is_some() || !header(headers, "range").is_empty();
     let mut object =
         load_object(db, bucket, key, version, read_data && !ranged, prepared)?.ok_or_else(|| {
@@ -1413,6 +1424,9 @@ fn object_operation(
                 .map_err(|_| invalid("Invalid version"))?,
         );
         return Ok(response);
+    }
+    if query.contains_key("torrent") {
+        return torrent::get(db, bucket, key, &object, headers, prepared);
     }
     if query.contains_key("tagging") {
         if method == Method::GET {
