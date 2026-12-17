@@ -17,6 +17,8 @@ pub use exports::start_worker as start_export_worker;
 mod emf;
 mod filter;
 mod fields;
+mod live;
+pub use live::start as start_live_tail;
 mod insights;
 mod metrics;
 mod policies;
@@ -149,7 +151,7 @@ fn router_bound(
                             if input["Service"] != "logs" { return Err(Error::unsupported("Logs catalog request")); }
                             let mut ctx = Context::from_request(&headers, &uri, "");
                             ctx.resolve_credentials_discovered(&store, services.as_ref(), &headers, &uri).await?;
-                            return crate::tagging_catalog::handle(&store, &ctx, action, &input, services.as_ref()).await;
+                            return crate::tagging_catalog::handle(&store, &ctx, action, &input, services.as_ref()).await.map(|value| axum::Json(value).into_response());
                         }
                         let action = headers
                             .get("x-amz-target")
@@ -171,23 +173,27 @@ fn router_bound(
                                 &uri,
                             )
                             .await?;
-                            handle_discovered(&store, services.as_ref(), &ctx, action, &input).await
+                            if action == "StartLiveTail" { return start_live_tail(store.clone(), &ctx, &input, services.as_ref()).await; }
+                            handle_discovered(&store, services.as_ref(), &ctx, action, &input).await.map(|value| axum::Json(value).into_response())
                         }
                         #[cfg(not(feature = "discovery"))]
                         {
                             ctx.resolve_credentials(&store, &headers, &uri)?;
-                            handle(&store, &ctx, action, &input)
+                            if action == "StartLiveTail" { return start_live_tail(store.clone(), &ctx, &input).await; }
+                            handle(&store, &ctx, action, &input).map(|value| axum::Json(value).into_response())
                         }
                     }
                     .await;
                     let mut response = match result {
-                        Ok(value) => axum::Json(value).into_response(),
+                        Ok(response) => response,
                         Err(error) => error.json_response(),
                     };
+                    if response.headers().get("content-type").is_none_or(|v| v != "application/vnd.amazon.eventstream") {
                     response.headers_mut().insert(
                         "content-type",
                         "application/x-amz-json-1.1".parse().expect("content type"),
                     );
+                    }
                     response.headers_mut().insert(
                         "x-amzn-requestid",
                         crate::request_metadata::id()

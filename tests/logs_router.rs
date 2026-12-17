@@ -389,3 +389,41 @@ async fn grouped_queries_resume_and_persist_source_counts_across_scan_batches() 
     }
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[cfg(feature = "discovery")]
+#[tokio::test]
+async fn embedded_live_tail_preserves_stream_headers_and_request_id() {
+    let directory = std::env::current_dir().unwrap().join(".work").join(format!("logs-live-{}",uuid::Uuid::new_v4()));
+    let router = aws_mock::logs::router(&directory.join("state.sqlite")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {axum::serve(listener,router).await.unwrap()});
+    request(address,"CreateLogGroup",json!({"logGroupName":"live"})).await;
+    let group=request(address,"DescribeLogGroups",json!({})).await["logGroups"][0]["logGroupArn"].clone();
+    let mut response=reqwest::Client::new().post(format!("http://{address}/"))
+        .header("x-amz-target","Logs_20140328.StartLiveTail")
+        .json(&json!({"logGroupIdentifiers":[group]})).send().await.unwrap();
+    assert_eq!(response.headers()["content-type"],"application/vnd.amazon.eventstream");
+    let request_id=response.headers()["x-amzn-requestid"].to_str().unwrap().to_owned();
+    let frames=tokio::time::timeout(std::time::Duration::from_secs(3),async {
+        let mut bytes=Vec::new();let mut frames=Vec::new();
+        while frames.len()<3 {
+            bytes.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+            while bytes.len()>=12 {
+                let length=u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+                if bytes.len()<length {break;}
+                let headers=u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+                frames.push(serde_json::from_slice::<Value>(&bytes[12+headers..length-4]).unwrap());
+                bytes.drain(..length);
+            }
+        }
+        frames
+    }).await.unwrap();
+    assert_eq!(frames[0],json!({}));
+    assert_eq!(frames[1]["requestId"],request_id);
+    assert!(frames[1]["sessionId"].is_string());
+    assert_eq!(frames[2],json!({"sessionMetadata":{"sampled":false},"sessionResults":[]}));
+    drop(response);
+    server.abort();let _=server.await;
+    std::fs::remove_dir_all(directory).unwrap();
+}

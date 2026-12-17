@@ -2375,6 +2375,10 @@ async fn dispatch(
     if let Err(error) = credentials {
         return respond(Err(error));
     }
+    #[cfg(feature = "logs")]
+    if request.service == "logs" && request.action == "StartLiveTail" {
+        return logs::start_live_tail(app.store.clone(), &context, &request.input, app.services.as_ref()).await.unwrap_or_else(|error| error.json_response());
+    }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
     let result = match request.service.as_str() {
         #[cfg(feature = "logs")]

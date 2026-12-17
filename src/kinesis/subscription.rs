@@ -219,35 +219,6 @@ impl Subscription {
 }
 
 fn frame(kind: &str, exception: bool, value: Value, binary: bool) -> Result<Vec<u8>, Error> {
-    let mut headers = Vec::new();
-    for (name, value) in [
-        (
-            ":message-type",
-            if exception { "exception" } else { "event" },
-        ),
-        (
-            if exception {
-                ":exception-type"
-            } else {
-                ":event-type"
-            },
-            kind,
-        ),
-        (
-            ":content-type",
-            if binary {
-                "application/cbor"
-            } else {
-                "application/json"
-            },
-        ),
-    ] {
-        headers.push(name.len() as u8);
-        headers.extend_from_slice(name.as_bytes());
-        headers.push(7);
-        headers.extend_from_slice(&(value.len() as u16).to_be_bytes());
-        headers.extend_from_slice(value.as_bytes());
-    }
     let payload = if binary {
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&cbor::encode(value, "", true)?, &mut bytes)
@@ -256,13 +227,5 @@ fn frame(kind: &str, exception: bool, value: Value, binary: bool) -> Result<Vec<
     } else {
         serde_json::to_vec(&value)?
     };
-    let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
-    let mut bytes = Vec::with_capacity(16 + headers.len() + payload.len());
-    bytes.extend_from_slice(&((16 + headers.len() + payload.len()) as u32).to_be_bytes());
-    bytes.extend_from_slice(&(headers.len() as u32).to_be_bytes());
-    bytes.extend_from_slice(&crc.checksum(&bytes).to_be_bytes());
-    bytes.extend(headers);
-    bytes.extend(payload);
-    bytes.extend_from_slice(&crc.checksum(&bytes).to_be_bytes());
-    Ok(bytes)
+    Ok(crate::eventstream::frame(kind, exception, if binary { "application/cbor" } else { "application/json" }, &payload))
 }
