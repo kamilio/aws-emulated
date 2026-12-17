@@ -104,6 +104,7 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             "CidrRoutingConfig",
             "SetIdentifier",
             "Weight",
+            "Failover",
             "HealthCheckId",
         ]
         .contains(&key.as_str())
@@ -116,7 +117,10 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
     }
     let mut doc = json!({"Name":name,"Type":kind});
     if let Some(config) = input.get("CidrRoutingConfig") {
-        if input.get("Weight").is_some() || matches!(kind, "NS" | "SOA") {
+        if input.get("Weight").is_some()
+            || input.get("Failover").is_some()
+            || matches!(kind, "NS" | "SOA")
+        {
             return Err(fail("Invalid IP-based routing combination"));
         }
         let identifier = text(input, "SetIdentifier");
@@ -126,6 +130,22 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
         doc["SetIdentifier"] = json!(identifier);
         doc["CidrRoutingConfig"] = json!({"CollectionId":required(config,"CollectionId")?,
             "LocationName":required(config,"LocationName")?});
+    } else if let Some(role) = input.get("Failover") {
+        if input.get("Weight").is_some() || matches!(kind, "NS" | "SOA") {
+            return Err(fail("Invalid failover routing combination"));
+        }
+        let role = role
+            .as_str()
+            .filter(|v| matches!(*v, "PRIMARY" | "SECONDARY"))
+            .ok_or_else(|| fail("Failover must be PRIMARY or SECONDARY"))?;
+        let identifier = input["SetIdentifier"]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.chars().count() <= 128)
+            .ok_or_else(|| {
+                fail("Failover records require a SetIdentifier of 1 to 128 characters")
+            })?;
+        doc["SetIdentifier"] = json!(identifier);
+        doc["Failover"] = json!(role);
     } else if input.get("SetIdentifier").is_some() || input.get("Weight").is_some() {
         let identifier = input["SetIdentifier"]
             .as_str()
@@ -146,8 +166,10 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
         );
     }
     if let Some(check) = input.get("HealthCheckId") {
-        if doc.get("Weight").is_none() {
-            return Err(Error::unsupported("Route 53 health checks on non-weighted records"));
+        if matches!(kind, "NS" | "SOA") || doc.get("CidrRoutingConfig").is_some() {
+            return Err(Error::unsupported(
+                "Route 53 health checks on NS, SOA or IP-based records",
+            ));
         }
         let identifier = check
             .as_str()
@@ -233,6 +255,7 @@ fn equivalent(a: &Value, b: &Value) -> bool {
         || a["AliasTarget"] != b["AliasTarget"]
         || a["SetIdentifier"] != b["SetIdentifier"]
         || a["CidrRoutingConfig"] != b["CidrRoutingConfig"]
+        || a["Failover"] != b["Failover"]
         || a["Weight"] != b["Weight"]
         || a["HealthCheckId"] != b["HealthCheckId"]
     {
@@ -322,6 +345,28 @@ pub(super) fn batch(
                         ));
                     }
                 }
+                if record.get("Failover").is_some() {
+                    if let Some(target) = record.get("AliasTarget") {
+                        if text(target, "HostedZoneId") != id(identifier) {
+                            return Err(Error::unsupported(
+                                "Route 53 external failover alias targets",
+                            ));
+                        }
+                        if target["EvaluateTargetHealth"] != true {
+                            return Err(Error::new(
+                                "InvalidChangeBatch",
+                                "Failover aliases require EvaluateTargetHealth=true",
+                            ));
+                        }
+                        let target_name = text(target, "DNSName");
+                        if target_name != name && !target_name.ends_with(&format!(".{name}")) {
+                            return Err(Error::new(
+                                "InvalidChangeBatch",
+                                "Failover alias target must be in the same hosted zone",
+                            ));
+                        }
+                    }
+                }
                 if change["Action"] == "CREATE" && previous.is_some() {
                     return Err(Error::new(
                         "InvalidChangeBatch",
@@ -358,13 +403,24 @@ pub(super) fn batch(
                         return Err(Error::new("InvalidChangeBatch", "IP-based routing requires a public zone and valid location"));
                     }
                 }
-                if siblings
-                    .iter()
-                    .any(|r| r.get("Weight").is_some() != record.get("Weight").is_some())
+                if siblings.iter().any(|r| {
+                    r.get("Weight").is_some() != record.get("Weight").is_some()
+                        || r.get("Failover").is_some() != record.get("Failover").is_some()
+                }) {
+                    return Err(Error::new(
+                        "InvalidChangeBatch",
+                        "Different routing policies cannot share a name and type",
+                    ));
+                }
+                if record.get("Failover").is_some()
+                    && siblings.iter().any(|r| {
+                        r["Failover"] == record["Failover"]
+                            && r["SetIdentifier"] != record["SetIdentifier"]
+                    })
                 {
                     return Err(Error::new(
                         "InvalidChangeBatch",
-                        "Simple and weighted records cannot share a name and type",
+                        "Failover records require distinct PRIMARY and SECONDARY roles",
                     ));
                 }
                 if record.get("Weight").is_some() && previous.is_none() && siblings.len() >= 100 {
