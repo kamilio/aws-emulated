@@ -469,6 +469,11 @@ fn save(
     Ok(())
 }
 fn public(mut document: Value) -> Value {
+    if let Some(window) = document["BacktrackWindow"].as_i64().filter(|window| *window > 0)
+        && let Ok(earliest) = backups::time(&document["Local"]["BacktrackEarliest"])
+    {
+        document["EarliestBacktrackTime"] = json!(earliest.max(chrono::Utc::now() - chrono::Duration::seconds(window)).to_rfc3339());
+    }
     if document.get("DBClusterArn").is_some()
         && text(&document, "Engine").is_some_and(|engine| engine.starts_with("aurora-"))
         && document.get("ServerlessV2ScalingConfiguration").is_some()

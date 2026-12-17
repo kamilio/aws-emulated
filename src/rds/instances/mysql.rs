@@ -220,7 +220,7 @@ pub(super) async fn start(
         ))
         .arg(format!(
             "--binlog-expire-logs-seconds={}",
-            if document["BackupRetentionPeriod"].as_u64().unwrap_or(0) > 0 {
+            if document["BackupRetentionPeriod"].as_u64().unwrap_or(0) > 0 || document["BacktrackWindow"].as_u64().unwrap_or(0) > 0 {
                 0
             } else {
                 86400
@@ -384,7 +384,7 @@ pub(super) async fn reload(runtime: &Databases, document: &Value) -> Result<(), 
     runtime.certificate(document).await?;
     let mut statements = format!(
         "ALTER INSTANCE RELOAD TLS;\nSET GLOBAL binlog_expire_logs_seconds={};\n",
-        if document["BackupRetentionPeriod"].as_u64().unwrap_or(0) > 0 {
+        if document["BackupRetentionPeriod"].as_u64().unwrap_or(0) > 0 || document["BacktrackWindow"].as_u64().unwrap_or(0) > 0 {
             0
         } else {
             86400

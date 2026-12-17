@@ -195,7 +195,7 @@ pub(super) async fn checkpoint(
     document: &mut Value,
 ) -> Result<(), Error> {
     if runtime.pglite.is_some()
-        || document["BackupRetentionPeriod"].as_u64().unwrap_or(0) == 0
+        || (document["BackupRetentionPeriod"].as_u64().unwrap_or(0) == 0 && document["BacktrackWindow"].as_u64().unwrap_or(0) == 0)
         || entries(document).is_empty()
     {
         return Ok(());
@@ -242,7 +242,7 @@ pub(super) async fn reconcile(runtime: &Databases, store: &Store) -> Result<(), 
     }
     let rows = {
         let db = store.lock()?;
-        let mut query = db.prepare("SELECT account,region,document FROM rds_resources WHERE kind IN ('db','cluster') AND (kind='cluster' OR json_extract(document,'$.DBClusterIdentifier') IS NULL) AND COALESCE(json_extract(document,'$.DBInstanceStatus'),json_extract(document,'$.Status'))='available' AND (json_extract(document,'$.Local.RestoreTime') IS NOT NULL OR (json_extract(document,'$.BackupRetentionPeriod')>0 AND (json_extract(document,'$.Local.History[#-1].Time') IS NULL OR julianday(json_extract(document,'$.Local.History[#-1].Time'))<=julianday(?1) OR json_extract(document,'$.Local.HistoryLatestTime') IS NULL OR julianday(json_extract(document,'$.Local.HistoryLatestTime'))<=julianday(?2))) OR (json_extract(document,'$.BackupRetentionPeriod')=0 AND json_extract(document,'$.Local.History') IS NOT NULL))")?;
+        let mut query = db.prepare("SELECT account,region,document FROM rds_resources WHERE kind IN ('db','cluster') AND (kind='cluster' OR json_extract(document,'$.DBClusterIdentifier') IS NULL) AND COALESCE(json_extract(document,'$.DBInstanceStatus'),json_extract(document,'$.Status'))='available' AND (json_extract(document,'$.Local.RestoreTime') IS NOT NULL OR ((json_extract(document,'$.BackupRetentionPeriod')>0 OR COALESCE(json_extract(document,'$.BacktrackWindow'),0)>0) AND (json_extract(document,'$.Local.History[#-1].Time') IS NULL OR julianday(json_extract(document,'$.Local.History[#-1].Time'))<=julianday(?1) OR json_extract(document,'$.Local.HistoryLatestTime') IS NULL OR julianday(json_extract(document,'$.Local.HistoryLatestTime'))<=julianday(?2))) OR (json_extract(document,'$.BackupRetentionPeriod')=0 AND COALESCE(json_extract(document,'$.BacktrackWindow'),0)=0 AND json_extract(document,'$.Local.History') IS NOT NULL))")?;
         query
             .query_map(
                 [

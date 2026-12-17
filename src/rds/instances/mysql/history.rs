@@ -65,7 +65,7 @@ pub(in crate::rds::instances) async fn maintain(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    if document["BackupRetentionPeriod"].as_u64().unwrap_or(0) == 0 {
+    if document["BackupRetentionPeriod"].as_u64().unwrap_or(0) == 0 && document["BacktrackWindow"].as_u64().unwrap_or(0) == 0 {
         document["Local"]["History"] = json!([]);
         save_database(store, ctx, document)?;
         document["Local"]
@@ -87,6 +87,7 @@ pub(in crate::rds::instances) async fn maintain(
             .unwrap()
             .remove("HistoryBinlogEnd");
         save_database(store, ctx, document)?;
+        if document.get("BacktrackWindow").is_some() { super::super::backtrack::prune(runtime, store, ctx, document).await?; }
         return Ok(());
     }
     if history.is_empty() {
@@ -131,7 +132,11 @@ pub(in crate::rds::instances) async fn maintain(
         document["Local"]["History"] = json!(history);
         save_database(store, ctx, document)?;
     }
-    let cutoff = catalog::cutoff(document, now)?;
+    if document.get("BacktrackWindow").is_some() && document["Local"].get("BacktrackEarliest").is_none() {
+        document["Local"]["BacktrackEarliest"] = history[0]["Time"].clone();
+        save_database(store, ctx, document)?;
+    }
+    let cutoff = catalog::cutoff(document, now)?.min(now - chrono::Duration::seconds(document["BacktrackWindow"].as_i64().unwrap_or(0)));
     let keep = history
         .iter()
         .rposition(|entry| catalog::time(&entry["Time"]).is_ok_and(|time| time <= cutoff))
@@ -176,6 +181,9 @@ pub(in crate::rds::instances) async fn maintain(
             &format!("PURGE BINARY LOGS TO {}", literal(start)),
         )
         .await?;
+    }
+    if document.get("BacktrackWindow").is_some() && document["Local"].get("Backtrack").is_none() {
+        super::super::backtrack::prune(runtime, store, ctx, document).await?;
     }
     Ok(())
 }

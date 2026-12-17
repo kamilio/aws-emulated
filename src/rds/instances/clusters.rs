@@ -10,6 +10,8 @@ pub(super) fn is_action(action: &str) -> bool {
             | "DescribeDBClusters"
             | "ModifyDBCluster"
             | "ModifyCurrentDBClusterCapacity"
+            | "BacktrackDBCluster"
+            | "DescribeDBClusterBacktracks"
             | "DeleteDBCluster"
             | "StopDBCluster"
             | "StartDBCluster"
@@ -159,6 +161,7 @@ fn create(
             | "PreferredMaintenanceWindow" => {}
             "EngineMode" if value == "provisioned" || value == "serverless" => {}
             "BackupRetentionPeriod" => { crate::rds::backups::retention(input, 1)?; }
+            "BacktrackWindow" => {}
             "StorageEncrypted" => { boolean(input,"StorageEncrypted",false)?; }
             "EnableIAMDatabaseAuthentication"
             | "EnableGlobalWriteForwarding"
@@ -252,6 +255,7 @@ fn create(
     if encrypted && text(input,"StorageEncrypted") == Some("false") { return Err(invalid("An encrypted snapshot cannot be restored without encryption")); }
     doc["StorageEncrypted"] = json!(boolean(input,"StorageEncrypted",encrypted)?);
     capacity::configure(input,&mut doc)?;
+    backtrack::configure(input, &mut doc, true)?;
     if let Some(scaling) = scaling(input, None)? { doc["ServerlessV2ScalingConfiguration"] = scaling; }
     if input.get("DatabaseName").is_none() && origin.is_none_or(|doc| doc["Local"]["DatabaseName"].is_null()&&doc["DatabaseName"].is_null()) && global_catalog.as_ref().is_none_or(|doc|doc.get("DatabaseName").is_none()) {
         doc.as_object_mut().unwrap().remove("DatabaseName");
@@ -467,6 +471,7 @@ pub(super) async fn finish(
     if doc["Local"].get("Failover").is_some() {
         return finish_failover(runtime, store, ctx, live, doc).await;
     }
+    backtrack::resume(runtime, store, ctx, live, doc).await?;
     let status = required(doc, "Status")?.to_owned();
     let id = required(&doc["Local"], "Id")?.to_owned();
     if status == "deleting" {
@@ -505,6 +510,7 @@ pub(super) async fn finish(
         for source in std::iter::once(doc.clone()).chain(readers::documents(doc, true)) {
             logging::archive(runtime, store, ctx, doc, &source)?;
         }
+        backtrack::remove(runtime, store, ctx, doc).await?;
         runtime.remove(doc).await?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;
@@ -562,6 +568,7 @@ pub(super) async fn finish(
         readers::endpoint(runtime, &current).await?;
         custom_endpoints::reconcile_cluster(store, runtime, ctx, &current).await?;
         global::endpoint(runtime,store,ctx,&current).await?;
+        backtrack::complete(runtime, store, ctx, doc).await?;
     }
     Ok(())
 }
@@ -749,6 +756,7 @@ pub(super) async fn dispatch(
     input: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
+    if action == "DescribeDBClusterBacktracks" { return backtrack::describe(store, ctx, input); }
     if action == "DescribeDBClusters" {
         let mut live = runtime.children.try_lock().ok();
         return describe(store, ctx, input, live.as_deref_mut());
@@ -906,6 +914,7 @@ pub(super) async fn dispatch(
                         "DeleteDBCluster" | "StopDBCluster" | "StartDBCluster" | "RebootDBCluster" | "FailoverDBCluster",
                         "DBClusterIdentifier",
                     ) => {}
+                    ("BacktrackDBCluster", "DBClusterIdentifier" | "BacktrackTo" | "Force" | "UseEarliestTimeOnPointInTimeUnavailable") => {},
                     ("ModifyCurrentDBClusterCapacity", "DBClusterIdentifier" | "Capacity" | "SecondsBeforeTimeout" | "TimeoutAction") => {},
                     ("FailoverDBCluster", "TargetDBInstanceIdentifier") => {}
                     ("DeleteDBCluster", "SkipFinalSnapshot" | "FinalDBSnapshotIdentifier") => {}
@@ -934,6 +943,11 @@ pub(super) async fn dispatch(
             }
             e
         })?;
+        if action == "BacktrackDBCluster" {
+            let id = backtrack::prepare(runtime, store, ctx, input, &mut doc).await?;
+            finish(runtime, store, ctx, &mut live, &mut doc).await?;
+            return Ok(public(load(&*store.lock()?, ctx, "cluster-backtrack", &id)?));
+        }
         if action=="ModifyCurrentDBClusterCapacity" {
             let result=capacity::modify(input,&mut doc)?;
             persist(store,ctx,&doc)?;
@@ -1030,6 +1044,7 @@ pub(super) async fn dispatch(
                     "PreferredBackupWindow" | "PreferredMaintenanceWindow" => {
                         doc[key] = json!(required(input, key)?)
                     }
+                    "BacktrackWindow" => { backtrack::configure(input, &mut doc, false)?; }
                     "BackupRetentionPeriod" => { doc[key] = json!(crate::rds::backups::retention(input,1)?); }
                     "EngineVersion"
                         if *value == doc["EngineVersion"]
@@ -1089,13 +1104,15 @@ pub(super) async fn dispatch(
                 persist(store, ctx, &doc)?;
             }
             network::modify_groups(store, ctx, input, &mut doc, prepared.as_ref())?;
-            if input.get("BackupRetentionPeriod").is_some() {
+            if input.get("BackupRetentionPeriod").is_some() || input.get("BacktrackWindow").is_some() {
                 if doc["Status"] == "available" {
                     runtime.reload(&doc).await?;
                     readers::reload(runtime, &doc).await?;
                     history::maintain(runtime, store, ctx, &mut doc).await?;
-                } else if doc["BackupRetentionPeriod"] == 0 {
+                } else if doc["BackupRetentionPeriod"] == 0 && doc["BacktrackWindow"].as_u64().unwrap_or(0) == 0 {
                     history::maintain(runtime, store, ctx, &mut doc).await?;
+                } else if input.get("BacktrackWindow").is_some() {
+                    backtrack::prune(runtime, store, ctx, &doc).await?;
                 }
             }
             return Ok(json!({"DBCluster":public(doc)}));
@@ -1104,6 +1121,7 @@ pub(super) async fn dispatch(
             snapshots::guard_source(&*store.lock()?, ctx, &doc)?;
         }
         if action == "DeleteDBCluster" {
+            if doc["Local"].get("Backtrack").is_some() { return Err(state_error("Cluster backtrack is still in progress")); }
             if doc["Local"].get("Failover").is_some() {
                 return Err(state_error("Cluster failover is still in progress"));
             }

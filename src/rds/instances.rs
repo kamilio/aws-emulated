@@ -31,6 +31,7 @@ pub(crate) use platform::VERSION as SERVERLESS_V2_PLATFORM_VERSION;
 mod mysql;
 mod clusters;
 mod capacity;
+mod backtrack;
 mod global;
 mod custom_endpoints;
 mod members;
