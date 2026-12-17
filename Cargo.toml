@@ -78,13 +78,14 @@ cloudwatch = ["dep:chrono-tz", "dep:croner", "dep:prost", "dep:base64", "dep:chr
 
 eventbridge = ["dep:croner", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision"]
 
-stepfunctions = ["dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision", "dep:seuil", "dep:bumpalo", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde_json_path"]
+stepfunctions = ["dep:csv", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision", "dep:seuil", "dep:bumpalo", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde_json_path"]
 
 apigateway = ["serde_json/arbitrary_precision", "dep:sha2", "dep:flate2", "dep:quick-xml", "dep:velocity", "dep:java-compat", "dep:serde_json_path", "dep:jsonschema", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:regex", "dep:ring"]
 
 apigatewayv2 = ["serde_json/arbitrary_precision", "dep:sha2", "dep:base64", "dep:chrono", "dep:percent-encoding", "dep:reqwest", "dep:serde_yaml_ng", "dep:ring"]
 
 [dependencies]
+csv = { version = "1.4", optional = true }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"], optional = true }
 webpki-roots = { version = "1", optional = true }
 velocity = { package = "velocity-rs", version = "0.1.0", optional = true }

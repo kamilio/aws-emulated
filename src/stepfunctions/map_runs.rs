@@ -61,6 +61,11 @@ fn refresh(db: &Connection, doc: &mut Value, runtime: &Value) -> Result<(), Erro
     )?;
     doc["itemCounts"] = items;
     doc["executionCounts"] = executions;
+    if let Some(writer) = runtime.get("resultWriter") {
+        doc["itemCounts"]["resultsWritten"] = json!(writer["itemsWritten"].as_u64().unwrap_or(0));
+        doc["executionCounts"]["resultsWritten"] =
+            json!(writer["executionsWritten"].as_u64().unwrap_or(0));
+    }
     Ok(())
 }
 pub(super) fn handle(
@@ -203,7 +208,11 @@ pub(super) fn cancel(db: &Connection, id: &str) -> Result<(), Error> {
         return Ok(());
     }
     abort_children(db, id, required(&doc, "executionArn")?)?;
-    finish(db, &mut doc, &runtime, "ABORTED", None)
+    finish(db, &mut doc, &runtime, "ABORTED", None)?;
+    if runtime["resultWriter"]["Bucket"].is_string() && runtime["resultWriter"]["complete"] != true {
+        db.execute("INSERT OR IGNORE INTO stepfunctions_map_exports(map_run,created,available) VALUES(?1,?2,?2)",params![id,now()])?;
+    }
+    Ok(())
 }
 fn abort_children(db: &Connection, id: &str, parent: &str) -> Result<(), Error> {
     loop {
@@ -236,12 +245,19 @@ pub(super) fn run(
 ) -> Result<Option<Value>, Error> {
     if runtime.get("mapRun").is_none() {
         let variables = variables::visible(runtime);
-        let items = data::select(
-            state["ItemsPath"].as_str().unwrap_or("$"),
-            input,
-            context,
-            &variables,
-        )?;
+        let (items, source) = if let Some(reader) = state.get("ItemReader") {
+            item_reader::read(db, ctx, reader, input, context, &variables)?
+        } else {
+            (
+                data::select(
+                    state["ItemsPath"].as_str().unwrap_or("$"),
+                    input,
+                    context,
+                    &variables,
+                )?,
+                "STATE_DATA".into(),
+            )
+        };
         let items = items.as_array().ok_or_else(|| {
             Error::new("States.Runtime", "Distributed Map items must be an array")
         })?;
@@ -265,7 +281,7 @@ pub(super) fn run(
                 return Err(Error::new("States.Runtime", format!("Invalid {key}")));
             }
         }
-        let mut internal = json!({"state":runtime["state"],"items":items,"next":0,"input":input,"has_toleratedFailureCount":state.get("ToleratedFailureCount").or_else(||state.get("ToleratedFailureCountPath")).is_some(),"has_toleratedFailurePercentage":state.get("ToleratedFailurePercentage").or_else(||state.get("ToleratedFailurePercentagePath")).is_some()});
+        let mut internal = json!({"source":source,"state":runtime["state"],"items":items,"next":0,"input":input,"has_toleratedFailureCount":state.get("ToleratedFailureCount").or_else(||state.get("ToleratedFailureCountPath")).is_some(),"has_toleratedFailurePercentage":state.get("ToleratedFailurePercentage").or_else(||state.get("ToleratedFailurePercentagePath")).is_some()});
         if let Some(batcher) = state.get("ItemBatcher") {
             let max_items = setting(
                 batcher,
@@ -297,6 +313,10 @@ pub(super) fn run(
                     data::template(batch_input, input, context, &variables)?;
             }
         }
+        if let Some(writer) = state.get("ResultWriter") {
+            internal["resultWriter"] =
+                result_writer::configure(writer, input, context, &variables)?;
+        }
         refresh(db, &mut doc, &internal)?;
         db.execute("INSERT INTO stepfunctions_map_runs(arn,account,region,parent,document,runtime,created) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![run_arn,ctx.account,ctx.region,required(parent,"executionArn")?,doc.to_string(),internal.to_string(),clock])?;
         executions::history(
@@ -323,7 +343,10 @@ pub(super) fn run(
     let total = count["total"].as_u64().unwrap();
     let has_count = internal["has_toleratedFailureCount"] == true;
     let has_percent = internal["has_toleratedFailurePercentage"] == true;
-    if failed > 0
+    let active = doc["executionCounts"]["running"].as_u64().unwrap() as usize;
+    let pending_redrive = count["pendingRedrive"].as_u64().unwrap();
+    if internal.get("failure").is_none()
+        && failed > 0
         && ((!has_count && !has_percent)
             || has_count && failed > doc["toleratedFailureCount"].as_u64().unwrap()
             || has_percent
@@ -331,29 +354,46 @@ pub(super) fn run(
                     > doc["toleratedFailurePercentage"].as_f64().unwrap())
     {
         abort_children(db, &id, required(parent, "executionArn")?)?;
-        finish(db, &mut doc, &internal, "FAILED", None)?;
-        runtime.as_object_mut().unwrap().remove("mapRun");
-        return Err(Error::new(
-            "States.ExceedToleratedFailureThreshold",
-            "Distributed Map failure threshold exceeded",
-        ));
+        internal["failure"] = json!({"error":"States.ExceedToleratedFailureThreshold","cause":"Distributed Map failure threshold exceeded"});
     }
     let mut next = internal["next"].as_u64().unwrap() as usize;
-    let active = doc["executionCounts"]["running"].as_u64().unwrap() as usize;
-    if next == total as usize && active == 0 && count["pendingRedrive"] == 0 {
-        let mut outputs = Vec::new();
-        let mut bytes = 2usize;
-        let mut stmt=db.prepare("SELECT json_extract(e.document,'$.output') FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND e.status='SUCCEEDED' ORDER BY c.item")?;
-        for row in stmt.query_map([&id], |r| r.get::<_, String>(0))? {
-            let raw = row?;
-            bytes += raw.len() + usize::from(!outputs.is_empty());
-            if bytes > 262144 {
-                return Err(Error::new(
-                    "States.DataLimitExceeded",
-                    "Distributed Map output exceeds 256 KiB",
-                ));
+    if internal.get("failure").is_some()
+        || next == total as usize && active == 0 && pending_redrive == 0
+    {
+        let output = if internal.get("resultWriter").is_some() {
+            match result_writer::write(db, ctx, &mut doc, &mut internal)? {
+                Some(output) => output,
+                None => {
+                    refresh(db, &mut doc, &internal)?;
+                    save(db, &doc, &internal)?;
+                    runtime["available"] = json!(clock + 0.05);
+                    return Ok(None);
+                }
             }
-            outputs.push(serde_json::from_str::<Value>(&raw)?);
+        } else if internal.get("failure").is_some() {
+            Value::Null
+        } else {
+            let mut outputs = Vec::new();
+            let mut bytes = 2usize;
+            let mut stmt=db.prepare("SELECT json_extract(e.document,'$.output') FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND e.status='SUCCEEDED' ORDER BY c.item")?;
+            for row in stmt.query_map([&id], |r| r.get::<_, String>(0))? {
+                let raw = row?;
+                bytes += raw.len() + usize::from(!outputs.is_empty());
+                if bytes > 262144 {
+                    return Err(Error::new(
+                        "States.DataLimitExceeded",
+                        "Distributed Map output exceeds 256 KiB",
+                    ));
+                }
+                outputs.push(serde_json::from_str::<Value>(&raw)?);
+            }
+            Value::Array(outputs)
+        };
+        if let Some(failure) = internal.get("failure") {
+            let error = Error::new(required(failure, "error")?, required(failure, "cause")?);
+            finish(db, &mut doc, &internal, "FAILED", Some(&error))?;
+            runtime.as_object_mut().unwrap().remove("mapRun");
+            return Err(error);
         }
         finish(db, &mut doc, &internal, "SUCCEEDED", None)?;
         executions::history(
@@ -363,7 +403,7 @@ pub(super) fn run(
             Value::Null,
         )?;
         runtime.as_object_mut().unwrap().remove("mapRun");
-        return Ok(Some(Value::Array(outputs)));
+        return Ok(Some(output));
     }
     let max = doc["maxConcurrency"].as_u64().unwrap() as usize;
     let limit = if max == 0 { 10000 } else { max };
@@ -563,10 +603,18 @@ pub(super) fn redrive_reason(
     runtime: &Value,
 ) -> Result<Option<String>, Error> {
     // AWS starts a new Map Run after output overflow rather than redriving the old children.
-    if parent["error"] == "States.DataLimitExceeded" {
+    if matches!(
+        parent["error"].as_str(),
+        Some("States.DataLimitExceeded" | "States.ItemReaderFailed")
+    ) {
         return Ok(None);
     }
-    if parent["status"] == "FAILED" && parent["error"] != "States.ExceedToleratedFailureThreshold" {
+    if parent["status"] == "FAILED"
+        && !matches!(
+            parent["error"].as_str(),
+            Some("States.ExceedToleratedFailureThreshold" | "States.ResultWriterFailed")
+        )
+    {
         return Ok(Some(
             "Redrive of this Distributed Map failure is not implemented locally".into(),
         ));
@@ -589,11 +637,14 @@ pub(super) fn redrive_reason(
     Ok(None)
 }
 pub(super) fn redrive(db: &Connection, parent: &Value, runtime: &mut Value) -> Result<(), Error> {
-    if parent["error"] == "States.DataLimitExceeded" {
+    if matches!(
+        parent["error"].as_str(),
+        Some("States.DataLimitExceeded" | "States.ItemReaderFailed")
+    ) {
         runtime.as_object_mut().expect("runtime").remove("mapRun");
         return Ok(());
     }
-    let (mut doc, internal) = previous_run(db, parent, runtime)?
+    let (mut doc, mut internal) = previous_run(db, parent, runtime)?
         .ok_or_else(|| Error::new("ExecutionNotRedrivable", "Map Run no longer exists"))?;
     let id = required(&doc, "mapRunArn")?.to_owned();
     db.execute("UPDATE stepfunctions_executions SET status='PENDING_REDRIVE',document=json_set(document,'$.status','PENDING_REDRIVE') WHERE arn IN (SELECT execution FROM stepfunctions_map_children WHERE map_run=?1) AND status!='SUCCEEDED'",[&id])?;
@@ -601,6 +652,11 @@ pub(super) fn redrive(db: &Connection, parent: &Value, runtime: &mut Value) -> R
     doc.as_object_mut().unwrap().remove("stopDate");
     doc["redriveCount"] = json!(doc["redriveCount"].as_u64().unwrap_or(0) + 1);
     doc["redriveDate"] = json!(now());
+    internal
+        .as_object_mut()
+        .expect("map runtime")
+        .remove("failure");
+    result_writer::reset(&mut internal);
     refresh(db, &mut doc, &internal)?;
     save(db, &doc, &internal)?;
     runtime["mapRun"] = json!(id);
@@ -672,7 +728,7 @@ fn selected_item(
         .get("ItemSelector")
         .or_else(|| state.get("Parameters"))
     {
-        context["Map"] = json!({"Item":{"Index":index,"Value":item,"Source":"STATE_DATA"}});
+        context["Map"] = json!({"Item":{"Index":index,"Value":item,"Source":internal.get("source").cloned().unwrap_or(json!("STATE_DATA"))}});
         data::template(selector, &internal["input"], context, variables)
     } else {
         Ok(item.clone())

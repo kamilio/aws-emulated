@@ -205,6 +205,8 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
                             | "ItemProcessor"
                             | "ItemSelector"
                             | "ItemBatcher"
+                            | "ItemReader"
+                            | "ResultWriter"
                             | "MaxConcurrency"
                             | "MaxConcurrencyPath"
                             | "Label" | "ToleratedFailureCount" | "ToleratedFailureCountPath" | "ToleratedFailurePercentage" | "ToleratedFailurePercentagePath"
@@ -452,6 +454,8 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
                 let distributed=state.get("ItemProcessor").is_some_and(|v|v["ProcessorConfig"]["Mode"]=="DISTRIBUTED");
                 if distributed && (express || jsonata) {return Err(Error::unsupported("Distributed Map requires a Standard JSONPath parent"));}
                 if let Some(batcher)=state.get("ItemBatcher") {if !distributed{return Err(Error::unsupported("ItemBatcher requires Distributed Map"));}super::map_runs::validate_batcher(batcher)?;}
+                if let Some(reader)=state.get("ItemReader") {if !distributed{return Err(Error::unsupported("ItemReader requires Distributed Map"));}if state.contains_key("ItemsPath"){return Err(Error::unsupported("Use ReaderConfig.ItemsPointer for S3 JSON selection"));}super::item_reader::validate(reader)?;}
+                if let Some(writer)=state.get("ResultWriter") {if !distributed{return Err(Error::unsupported("ResultWriter requires Distributed Map"));}super::result_writer::validate(writer)?;}
                 for (key,max,integer) in [("ToleratedFailureCount",u64::MAX as f64,true),("ToleratedFailurePercentage",100.0,false)] {
                     let path_key=format!("{key}Path");
                     if !distributed && (state.contains_key(key) || state.contains_key(&path_key)){return Err(bad("Failure thresholds require Distributed Map"));}
