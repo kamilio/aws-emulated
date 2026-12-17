@@ -654,6 +654,10 @@ impl Store {
             );
             UPDATE s3_buckets SET region='eu-west-1' WHERE region='EU';
             UPDATE s3_buckets SET configuration=json_set(configuration,'$.identity',lower(hex(randomblob(16)))) WHERE json_type(configuration,'$.identity') IS NULL;
+            CREATE TABLE IF NOT EXISTS s3_inventory(bucket TEXT NOT NULL REFERENCES s3_buckets(name) ON DELETE CASCADE,id TEXT NOT NULL,document TEXT NOT NULL,next_run INTEGER NOT NULL,last_run INTEGER,last_error TEXT,PRIMARY KEY(bucket,id));
+            CREATE INDEX IF NOT EXISTS s3_inventory_due ON s3_inventory(next_run,bucket,id);
+            CREATE TABLE IF NOT EXISTS s3_inventory_reports(bucket TEXT NOT NULL,configuration_id TEXT NOT NULL,run TEXT NOT NULL,created INTEGER NOT NULL,document TEXT NOT NULL,cursor INTEGER NOT NULL DEFAULT 0,part INTEGER NOT NULL DEFAULT 0,files TEXT NOT NULL DEFAULT '[]',PRIMARY KEY(bucket,configuration_id),FOREIGN KEY(bucket,configuration_id) REFERENCES s3_inventory(bucket,id) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS s3_inventory_report_items(bucket TEXT NOT NULL,configuration_id TEXT NOT NULL,seq INTEGER NOT NULL,row TEXT NOT NULL,PRIMARY KEY(bucket,configuration_id,seq),FOREIGN KEY(bucket,configuration_id) REFERENCES s3_inventory_reports(bucket,configuration_id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS s3_objects (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 bucket TEXT NOT NULL REFERENCES s3_buckets(name) ON DELETE CASCADE,

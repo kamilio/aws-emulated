@@ -8,6 +8,8 @@ pub(crate) mod cloudfront_logs;
 pub(crate) mod control;
 mod cors;
 mod metrics;
+mod inventory;
+pub use inventory::report::tick as inventory_tick;
 mod encryption;
 #[cfg(any(
     feature = "cloudtrail",
@@ -403,6 +405,7 @@ fn bucket_operation(
     config: &Value,
     body: &[u8],
 ) -> Result<Response, Error> {
+    if query.contains_key("inventory") {return inventory::configuration(db,ctx,method,bucket,query,config,body);}
     if query.contains_key("metrics") {return metrics::configuration(db,method,bucket,query,config,body);}
     if query.contains_key("lifecycle") {
         return lifecycle::configuration(db, method, bucket, headers, config, body);
@@ -757,7 +760,6 @@ fn load_object(
     .transpose()
 }
 
-#[cfg(any(feature = "cloudtrail", feature = "msk", feature = "firehose", feature = "lambda", feature = "logs", feature = "dynamodb", feature = "elasticache", feature = "stepfunctions"))]
 pub(crate) fn destination_bucket(
     db: &Connection,
     ctx: &Context,
@@ -821,7 +823,6 @@ pub(crate) fn put_lambda_failure(
     Ok(())
 }
 
-#[cfg(any(feature = "cloudtrail", feature = "firehose", feature = "msk", feature = "logs", feature = "dynamodb", feature = "elasticache", feature = "stepfunctions"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put_delivery_object(
     db: &Connection,
@@ -833,8 +834,21 @@ pub(crate) fn put_delivery_object(
     kms: Option<&str>,
     prepared: Option<&encryption::Prepared>,
 ) -> Result<(), Error> {
-    let config = destination_bucket(db, ctx, bucket)?;
     let headers = delivery_headers(encoding, kms)?;
+    put_delivery_object_with_headers(db,ctx,bucket,key,body,&headers,prepared)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn put_delivery_object_with_headers(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+    key: &str,
+    body: &[u8],
+    headers: &HeaderMap,
+    prepared: Option<&encryption::Prepared>,
+) -> Result<(), Error> {
+    let config = destination_bucket(db, ctx, bucket)?;
     if let Some(prepared) = prepared {
         prepared.check(db)?;
     }
@@ -844,7 +858,7 @@ pub(crate) fn put_delivery_object(
         bucket,
         key,
         &BTreeMap::new(),
-        &headers,
+        headers,
         &config,
         body,
         prepared,
@@ -854,16 +868,6 @@ pub(crate) fn put_delivery_object(
     Ok(())
 }
 
-#[cfg(any(
-    feature = "cloudtrail",
-    feature = "firehose",
-    feature = "msk",
-    feature = "logs",
-    feature = "dynamodb",
-    feature = "elasticache",
-    feature = "stepfunctions",
-    all(feature = "lambda", feature = "discovery")
-))]
 fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderMap, Error> {
     let mut headers = HeaderMap::new();
     headers.insert(

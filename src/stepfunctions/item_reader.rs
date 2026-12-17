@@ -3,6 +3,8 @@ use super::*;
 #[cfg(feature = "s3")]
 mod compression;
 #[cfg(feature = "s3")]
+mod inventory;
+#[cfg(feature = "s3")]
 const MAX_OBJECT: usize = 16 * 1024 * 1024;
 #[cfg(feature = "s3")]
 const MAX_LOCAL_ITEMS: usize = 100_000;
@@ -85,6 +87,7 @@ pub(super) fn validate(reader: &Value) -> Result<(), Error> {
         !matches!(
             k.as_str(),
             "InputType"
+                | "ManifestType"
                 | "Transformation"
                 | "MaxItems"
                 | "MaxItemsPath"
@@ -100,7 +103,28 @@ pub(super) fn validate(reader: &Value) -> Result<(), Error> {
         .get("InputType")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !(list && transformation == "NONE" && !config.contains_key("InputType"))
+    let inventory =
+        kind == "MANIFEST" || config.get("ManifestType") == Some(&json!("S3_INVENTORY"));
+    if let Some(manifest) = config.get("ManifestType") {
+        if manifest != "S3_INVENTORY" {
+            return Err(Error::unsupported(
+                "Only S3_INVENTORY manifests are implemented",
+            ));
+        }
+        if config.contains_key("InputType") {
+            return Err(bad("S3_INVENTORY requires InputType to be omitted"));
+        }
+    }
+    if inventory && list {
+        return Err(bad("S3 Inventory requires s3:getObject"));
+    }
+    if inventory && config.keys().any(|k| k.starts_with("CSV")) {
+        return Err(Error::unsupported(
+            "S3 Inventory uses CSV headers from its fileSchema",
+        ));
+    }
+    if !inventory
+        && !(list && transformation == "NONE" && !config.contains_key("InputType"))
         && !matches!(kind, "JSON" | "JSONL" | "CSV")
     {
         return Err(Error::unsupported(
@@ -264,44 +288,68 @@ pub(super) fn read(
             }
             return Ok((Value::Array(items), json!(format!("S3://{bucket}"))));
         }
-        // Persist one source range per nonempty object rather than repeat its URI
-        // for every row. ItemSelector resolves the original source even in batches.
-        let mut ranges = Vec::new();
-        let mut expanded_bytes = 0;
-        for object in objects {
-            if items.len() == limit {
-                break;
-            }
-            let key = required(&object, "Key")?;
-            let bytes = crate::s3::source_object(db, ctx, bucket, key, None, MAX_OBJECT)
-                .map_err(source_error)?;
-            let start = items.len();
-            parse(
-                &bytes,
-                config,
-                limit - start,
-                &mut items,
-                &mut decoded_bytes,
-                &mut expanded_bytes,
-            )?;
-            if items.len() != start {
-                let source = format!("S3://{bucket}/{key}");
-                decoded_bytes += source.len() + 32;
-                if decoded_bytes > MAX_OBJECT {
-                    return Err(failed("Local ItemReader decoded dataset exceeds 16 MiB"));
-                }
-                ranges.push(json!({"start":start,"source":source}));
-            }
-        }
-        return Ok((Value::Array(items), json!({"ranges":ranges})));
+        return read_files(
+            db,
+            ctx,
+            bucket,
+            objects.iter().map(|object| required(object, "Key")),
+            config,
+            limit,
+            0,
+        );
     }
     let key = required(&parameters, "Key")?;
     let bytes = crate::s3::source_object(db, ctx, bucket, key, version, MAX_OBJECT)
         .map_err(source_error)?;
+    if config["InputType"] == "MANIFEST" || config["ManifestType"] == "S3_INVENTORY" {
+        return inventory::read(db, ctx, bucket, &bytes, limit);
+    }
     let source = format!("S3://{bucket}/{key}");
     let mut items = Vec::new();
     parse(&bytes, config, limit, &mut items, &mut 2, &mut 0)?;
     Ok((Value::Array(items), json!(source)))
+}
+#[cfg(feature = "s3")]
+fn read_files<'a>(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+    keys: impl IntoIterator<Item = Result<&'a str, Error>>,
+    config: &Value,
+    limit: usize,
+    mut expanded_bytes: usize,
+) -> Result<(Value, Value), Error> {
+    let mut items = Vec::new();
+    let mut decoded_bytes = 2;
+    // Persist one source range per nonempty object rather than repeat its URI
+    // for every row. ItemSelector resolves the original source even in batches.
+    let mut ranges = Vec::new();
+    for key in keys {
+        if items.len() == limit {
+            break;
+        }
+        let key = key?;
+        let bytes = crate::s3::source_object(db, ctx, bucket, key, None, MAX_OBJECT)
+            .map_err(source_error)?;
+        let start = items.len();
+        parse(
+            &bytes,
+            config,
+            limit - start,
+            &mut items,
+            &mut decoded_bytes,
+            &mut expanded_bytes,
+        )?;
+        if items.len() != start {
+            let source = format!("S3://{bucket}/{key}");
+            decoded_bytes += source.len() + 32;
+            if decoded_bytes > MAX_OBJECT {
+                return Err(failed("Local ItemReader decoded dataset exceeds 16 MiB"));
+            }
+            ranges.push(json!({"start":start,"source":source}));
+        }
+    }
+    Ok((Value::Array(items), json!({"ranges":ranges})))
 }
 #[cfg(feature = "s3")]
 fn source_error(error: Error) -> Error {
