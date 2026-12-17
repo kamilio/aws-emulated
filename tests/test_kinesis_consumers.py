@@ -41,8 +41,8 @@ def test_consumer_catalog_scope_tags_pagination_and_restart(emulator):
     first=api.list_stream_consumers(StreamARN=arn,MaxResults=2)
     created=api.describe_stream_summary(StreamARN=arn)['StreamDescriptionSummary']['StreamCreationTimestamp']
     scoped=api.list_stream_consumers(StreamARN=arn,MaxResults=1,StreamCreationTimestamp=created)
-    assert api.list_stream_consumers(StreamARN=arn,NextToken=scoped['NextToken'],StreamCreationTimestamp=created)['Consumers']==consumers[1:]
-    with pytest.raises(ClientError,match='InvalidArgumentException'):api.list_stream_consumers(StreamARN=arn,NextToken=scoped['NextToken'])
+    assert api.list_stream_consumers(StreamARN=arn,NextToken=scoped['NextToken'])['Consumers']==consumers[1:]
+    with pytest.raises(ClientError,match='InvalidArgumentException'):api.list_stream_consumers(StreamARN=arn,NextToken=scoped['NextToken'],StreamCreationTimestamp=created)
     with pytest.raises(ClientError,match='ResourceNotFoundException'):api.list_stream_consumers(StreamARN=arn,StreamCreationTimestamp=created-datetime.timedelta(seconds=1))
     assert first['Consumers']==consumers[:2]
     for params in [{'ConsumerARN':consumers[0]['ConsumerARN']},{'StreamARN':arn,'ConsumerName':'reader-0'}]:

@@ -112,7 +112,11 @@ pub(super) fn handle(
             Ok(json!({"Consumer":doc}))
         }
         "ListStreamConsumers" => {
-            let limit = number(input, "MaxResults", 100, 1, 100)? as usize;
+            let limit = number(input, "MaxResults", 100, 1, 10000)?.min(100) as usize;
+            required(input, "StreamARN")?;
+            if input.get("NextToken").is_some() && input.get("StreamCreationTimestamp").is_some() {
+                return Err(invalid("StreamCreationTimestamp cannot be used with NextToken"));
+            }
             let stream = load(db, ctx, input)?;
             if let Some(timestamp) = input.get("StreamCreationTimestamp") {
                 let timestamp = timestamp
@@ -133,14 +137,8 @@ pub(super) fn handle(
             }
             let start = if input.get("NextToken").is_some() {
                 let saved = untoken(db, ctx, "consumers", required(input, "NextToken")?)?;
-                if saved["id"] != stream.id
-                    || saved["timestamp"]
-                        != input
-                            .get("StreamCreationTimestamp")
-                            .cloned()
-                            .unwrap_or(Value::Null)
-                {
-                    return Err(invalid("Token does not match stream or creation timestamp"));
+                if saved["id"] != stream.id {
+                    return Err(invalid("Token does not match stream"));
                 }
                 saved["after"]
                     .as_i64()
@@ -165,7 +163,7 @@ pub(super) fn handle(
                     db,
                     ctx,
                     "consumers",
-                    json!({"id":stream.id,"after":rows[limit-1].0,"timestamp":input.get("StreamCreationTimestamp")})
+                    json!({"id":stream.id,"after":rows[limit-1].0})
                 )?);
             }
             Ok(result)
