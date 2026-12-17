@@ -1,5 +1,10 @@
 use super::*;
+pub(crate) mod history;
+mod runtime;
 mod tasks;
+mod timing;
+pub use runtime::tick;
+pub(crate) use timing::next;
 
 const WINDOW_FIELDS: &[&str] = &[
     "Name",
@@ -300,6 +305,7 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
         if doc["Cutoff"].as_u64() >= doc["Duration"].as_u64() {
             return Err(invalid("Cutoff must be less than Duration"));
         }
+        next(&doc, timestamp())?;
         save(db, ctx, &doc)?;
         return Ok(json!({"WindowId":id}));
     }
@@ -354,6 +360,10 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
                     values.push(project(&doc, &["WindowId", "Name"]));
                 }
             } else {
+                timing::annotate(&mut doc)?;
+                doc.as_object_mut()
+                    .expect("document")
+                    .retain(|k, _| !k.starts_with('_'));
                 for key in [
                     "_Targets",
                     "_Tasks",
@@ -389,7 +399,12 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
         return tasks::handle(db, ctx, action, input, &mut doc);
     }
     match action {
+        "DescribeMaintenanceWindowSchedule" => timing::describe(ctx, input, &doc),
         "GetMaintenanceWindow" => {
+            timing::annotate(&mut doc)?;
+            doc.as_object_mut()
+                .expect("document")
+                .retain(|k, _| !k.starts_with('_'));
             doc.as_object_mut().expect("document").remove("_Targets");
             doc.as_object_mut().expect("document").remove("_Tasks");
             doc.as_object_mut().expect("document").remove("Tags");
@@ -408,7 +423,22 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
             if doc["Cutoff"].as_u64() >= doc["Duration"].as_u64() {
                 return Err(invalid("Cutoff must be less than Duration"));
             }
+            next(&doc, timestamp())?;
             doc["ModifiedDate"] = json!(timestamp());
+            if replace
+                || [
+                    "Schedule",
+                    "ScheduleOffset",
+                    "ScheduleTimezone",
+                    "Enabled",
+                    "StartDate",
+                    "EndDate",
+                ]
+                .iter()
+                .any(|key| input.get(key).is_some())
+            {
+                doc.as_object_mut().expect("document").remove("_Due");
+            }
             save(db, ctx, &doc)?;
             let mut result = project(&doc, WINDOW_FIELDS);
             result["WindowId"] = json!(id);

@@ -235,7 +235,8 @@ pub mod applicationautoscaling;
     feature = "eventbridge",
     feature = "applicationautoscaling",
     feature = "scheduler",
-    feature = "logs"
+    feature = "logs",
+    feature = "ssm"
 ))]
 mod aws_schedule;
 
