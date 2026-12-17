@@ -44,6 +44,7 @@ mod proxies;
 mod pglite;
 mod snapshots;
 mod backups;
+mod backup_replication;
 mod history;
 
 /// Native database runtime settings and owned child processes.
@@ -338,6 +339,7 @@ impl Databases {
         snapshots::recover(store, self).await?;
         backups::cleanup(store, self)?;
         history::reconcile(self, store).await?;
+        backup_replication::reconcile(store, self, None, None, false).await?;
         Ok(())
     }
     async fn complete_creation(
@@ -469,6 +471,7 @@ impl Databases {
         members::reconcile(self, store, &mut live, false).await?;
         backups::cleanup(store, self)?;
         history::reconcile(self, store).await?;
+        backup_replication::reconcile(store, self, None, None, false).await?;
         for (account, region, name) in rows {
             let ctx = Context {
                 account,
@@ -1022,6 +1025,11 @@ pub async fn dispatch_discovered(
         let mut live = databases.children.try_lock().ok();
         return describe_instances(store, databases, ctx, action, input, live.as_deref_mut());
     }
+    if action == "DescribeDBInstanceAutomatedBackups" {
+        let _live = databases.children.lock().await;
+        backup_replication::reconcile(store, databases, Some(ctx), None, true).await?;
+        return handle(store, ctx, action, input);
+    }
     if matches!(
         action,
         "ModifyDBSnapshotAttribute" | "ModifyDBClusterSnapshotAttribute" | "DescribeEvents" | "DescribeEventCategories" | "DescribeDBClusterEndpoints" | "DescribeDBClusterAutomatedBackups" | "DescribeDBInstanceAutomatedBackups" | "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" | "ListTagsForResource" | "DescribeGlobalClusters"
@@ -1037,6 +1045,7 @@ pub async fn dispatch_discovered(
     #[cfg(not(feature = "discovery"))]
     let prepared: Option<network::Prepared> = None;
     let result = match action {
+        "StartDBInstanceAutomatedBackupsReplication" | "StopDBInstanceAutomatedBackupsReplication" => backup_replication::dispatch(store, databases, ctx, action, input).await,
         "ModifyOptionGroup" => {
             let result=handle(store,ctx,action,input)?;
             if clusters::boolean(input,"ApplyImmediately",false)? {
@@ -1255,7 +1264,11 @@ pub async fn dispatch_discovered(
                     "MasterUserSecretKmsKeyId" => {}
                     "RotateMasterUserPassword" if value == "true" || value == "false" => {}
                     "AllowMajorVersionUpgrade" if value == "true" || value == "false" => {}
-                    "BackupRetentionPeriod" => { document[key] = json!(crate::rds::backups::retention(input,0)?); }
+                    "BackupRetentionPeriod" => {
+                        let retention = crate::rds::backups::retention(input,0)?;
+                        backup_replication::validate_retention(store, ctx, &document, retention)?;
+                        document[key] = json!(retention);
+                    }
                     "MultiAZ" => {
                         if clusters::boolean(input,"MultiAZ",false)? && document["Local"]["Options"].as_array().is_some_and(|v|!v.is_empty()) { return Err(Error::unsupported("MEMCACHED with Multi-AZ")); }
                         if document["DBInstanceStatus"] != "available" {
@@ -1444,6 +1457,7 @@ pub async fn dispatch_discovered(
                         "Instance is already being deleted",
                     ));
                 }
+                backup_replication::reconcile(store, databases, None, Some((ctx, &name)), true).await?;
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 let retained = backups::prepare(&tx,ctx,&mut document,input)?;

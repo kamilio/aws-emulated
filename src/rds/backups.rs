@@ -125,7 +125,7 @@ pub(super) fn describe(
     )?
     .into_iter()
     .filter(|d| {
-        d["Status"] == "retained"
+        (d["Status"] == "retained" || d["Status"] == "active" && d["Local"]["Replicated"] == true)
             && !expired(d)
             && !live
                 .iter()
@@ -266,7 +266,7 @@ pub(super) fn document(ctx: &Context, source: &Value) -> Result<Value, Error> {
         doc["Port"] = source["Endpoint"]["Port"].clone();
         doc["Local"]["DBName"] = source["DBName"].clone();
         doc["Local"]["DBInstanceClass"] = source["DBInstanceClass"].clone();
-        doc["DBInstanceAutomatedBackupsReplications"] = json!([]);
+        doc["DBInstanceAutomatedBackupsReplications"] = source.get("DBInstanceAutomatedBackupsReplications").cloned().unwrap_or_else(||json!([]));
     }
     Ok(doc)
 }

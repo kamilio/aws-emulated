@@ -229,10 +229,17 @@ fn remove(
     if directory.exists() {
         fs::remove_dir_all(directory).map_err(runtime_error)?;
     }
-    store.lock()?.execute(
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    tx.execute(
         "DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
         params![ctx.account, ctx.region, kind, name],
     )?;
+    if kind == "auto-backup" && backup["Local"]["Replicated"] == true {
+        tx.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='backup-replication' AND name=?3", params![ctx.account,ctx.region,name])?;
+        backup_replication::source_links(&tx, ctx, &json!({"SourceDBInstanceArn":backup["DBInstanceArn"]}))?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -374,7 +381,7 @@ pub(super) async fn restore_source(
             }
         }
     };
-    if retained && (source["Status"] != "retained" || catalog::expired(&source)) {
+    if retained && ((source["Status"] != "retained" && !(source["Status"] == "active" && source["Local"]["Replicated"] == true)) || catalog::expired(&source)) {
         return Err(catalog::missing(cluster));
     }
     if text(input, "Engine").is_some_and(|engine| source["Engine"] != engine) {
@@ -501,7 +508,7 @@ pub(super) fn recheck(db: &Connection, ctx: &Context, backup: &Value) -> Result<
         )
     };
     let current = load(db, ctx, kind, &name)?;
-    if current["Status"] != "retained" || current["Local"]["Id"] != backup["Local"]["Id"] {
+    if (current["Status"] != "retained" && !(current["Status"] == "active" && current["Local"]["Replicated"] == true)) || current["Local"]["Id"] != backup["Local"]["Id"] {
         return Err(state_error(
             cluster,
             "Original backup is no longer available",
