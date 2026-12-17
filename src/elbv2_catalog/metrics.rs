@@ -1,4 +1,4 @@
-//! Durable counts of routed ALB requests, published after each complete minute.
+//! Load balancer reservation metrics and durable per-target ALB request counts.
 use crate::{Context, Error, Store};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -79,6 +79,51 @@ fn enabled(owner: Option<&str>) -> bool {
     owner == Some("remote") || (cfg!(feature = "cloudwatch") && owner == Some("local"))
 }
 
+// ReservedLCUs is a per-minute billing sample, independent of request traffic.
+// Claim each observed minute atomically with publication, including across restarts.
+#[cfg(feature = "cloudwatch")]
+fn reserved_capacity(db: &Connection, slot: i64) -> Result<(), Error> {
+    let mut stmt = db.prepare(
+        "UPDATE elbv2_resources SET internal=json_set(internal,'$.reservationSlot',?1)
+         WHERE kind='loadbalancer' AND json_extract(internal,'$.capacity.units')>0
+           AND COALESCE(json_extract(internal,'$.metricsOwner'),'local')='local'
+           AND COALESCE(json_extract(internal,'$.reservationSlot'),0)<?1
+         RETURNING account,region,arn,json_extract(document,'$.Type'),json_extract(internal,'$.capacity.units')"
+    )?;
+    let mut rows = stmt.query([slot])?;
+    while let Some(row) = rows.next()? {
+        let ctx = Context {
+            account: row.get(0)?,
+            region: row.get(1)?,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        let arn: String = row.get(2)?;
+        let name = arn
+            .split_once(":loadbalancer/")
+            .ok_or_else(|| Error::internal("Invalid load balancer ARN"))?
+            .1;
+        let namespace = if row.get::<_, String>(3)? == "network" {
+            "AWS/NetworkELB"
+        } else {
+            "AWS/ApplicationELB"
+        };
+        let units: i64 = row.get(4)?;
+        crate::cloudwatch::put(
+            db,
+            &ctx,
+            &json!({
+                "Namespace":namespace, "MetricData":[{
+                    "MetricName":"ReservedLCUs", "Dimensions":[{"Name":"LoadBalancer","Value":name}],
+                    "Unit":"Count","Timestamp":slot,"StorageResolution":60,"Value":units as f64 / 60.0
+                }]
+            }),
+        )?;
+    }
+    Ok(())
+}
+
 /// Publication and removal of pending counts commit together, so retries and
 /// process crashes cannot duplicate samples. Active attachments record idle zeroes.
 pub fn publish(store: &Store) -> Result<(), Error> {
@@ -92,6 +137,10 @@ fn collect(store: &Store, discovery: bool) -> Result<(), Error> {
     let tx = db.transaction()?;
     if let Some(owner) = default_owner(&tx, discovery)? {
         tx.execute("UPDATE elbv2_resources SET internal=json_set(internal,'$.metricsOwner',?1) WHERE kind='loadbalancer' AND json_extract(document,'$.Type')='application' AND json_extract(internal,'$.metricsOwner') IS NULL",[owner])?;
+        #[cfg(feature = "cloudwatch")]
+        if owner == "local" {
+            reserved_capacity(&tx, slot)?;
+        }
     }
     // Stage this minute while the collector is running, including idle zeroes.
     // Never fill downtime: only an observed current minute gets a new bucket.

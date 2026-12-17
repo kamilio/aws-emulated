@@ -1,5 +1,6 @@
 pub(crate) mod autoscaling;
 pub(crate) mod ecs;
+mod capacity;
 mod control;
 pub(crate) mod role;
 mod forwarding;

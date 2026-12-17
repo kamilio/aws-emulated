@@ -855,6 +855,9 @@ pub(super) fn handle(
                     }
                 } else {
                     network(&tx, ctx, input, &mut lb, checked)?;
+                    if let Some(units) = private["capacity"]["units"].as_i64() {
+                        super::capacity::validate(&lb, units)?;
+                    }
                     if checked["network"].is_object() {
                         private["network"] = checked["network"]["token"].clone();
                     }
@@ -890,14 +893,8 @@ pub(super) fn handle(
                 }
                 response
             }
-            "DescribeCapacityReservation" => {
-                load(
-                    &tx,
-                    ctx,
-                    "loadbalancer",
-                    required(input, "LoadBalancerArn")?,
-                )?;
-                json!({"DecreaseRequestsRemaining":0,"CapacityReservationState":[]})
+            "DescribeCapacityReservation" | "ModifyCapacityReservation" => {
+                super::capacity::reservation(&tx, ctx, input, action == "ModifyCapacityReservation")?
             }
             "CreateTargetGroup" => {
                 let name = name(input)?;
@@ -1058,7 +1055,7 @@ pub(super) fn handle(
                 let old_port = listener["Port"].clone();
                 let old_protocol = listener["Protocol"].clone();
                 let lb_id = required(&listener, "LoadBalancerArn")?;
-                let (lb, _) = load(&tx, ctx, "loadbalancer", lb_id)?;
+                let (lb, lb_private) = load(&tx, ctx, "loadbalancer", lb_id)?;
                 if input.get("MutualAuthentication").is_some() {
                     return Err(Error::unsupported("MutualAuthentication"));
                 }
@@ -1072,6 +1069,9 @@ pub(super) fn handle(
                         return Err(Error::unsupported(
                             "Listener protocol for this load balancer type",
                         ));
+                    }
+                    if protocol == "TLS" && lb_private["capacity"]["units"].as_i64().unwrap_or(0) > 0 {
+                        return Err(Error::new("InvalidConfigurationRequest", "Network capacity reservations cannot be combined with TLS listeners"));
                     }
                     listener["Protocol"] = json!(protocol);
                 }
