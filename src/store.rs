@@ -203,6 +203,11 @@ impl Store {
             CREATE TABLE IF NOT EXISTS eks_compute_owners(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS eks_networks(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS eks_remote_principals(arn TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS eks_fargate_profiles(
+                account TEXT NOT NULL, region TEXT NOT NULL, cluster TEXT NOT NULL, name TEXT NOT NULL,
+                document TEXT NOT NULL, internal TEXT NOT NULL, PRIMARY KEY(account,region,cluster,name),
+                FOREIGN KEY(account,region,cluster) REFERENCES eks_clusters(account,region,name) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS eks_clusters(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,name));
             CREATE TABLE IF NOT EXISTS eks_updates(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,id TEXT NOT NULL,token TEXT,request TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,cluster,id),UNIQUE(account,region,cluster,token),FOREIGN KEY(account,region,cluster) REFERENCES eks_clusters(account,region,name) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS eks_nodegroups(account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,cluster,name),FOREIGN KEY(account,region,cluster) REFERENCES eks_clusters(account,region,name) ON DELETE CASCADE);
@@ -491,6 +496,11 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS cloudfront_distributions(partition TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,etag TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(partition,account,id),UNIQUE(partition,account,reference));
             CREATE TABLE IF NOT EXISTS cloudfront_policies(partition TEXT NOT NULL,account TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,etag TEXT NOT NULL,PRIMARY KEY(partition,account,kind,id),UNIQUE(partition,account,kind,name));
             CREATE TABLE IF NOT EXISTS cloudfront_continuous_deployment_policies(partition TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,etag TEXT NOT NULL,PRIMARY KEY(partition,account,id));
+            CREATE TABLE IF NOT EXISTS cloudfront_monitoring_subscriptions(
+                partition TEXT NOT NULL, account TEXT NOT NULL, distribution TEXT NOT NULL, document TEXT NOT NULL,
+                PRIMARY KEY(partition,account,distribution),
+                FOREIGN KEY(partition,account,distribution) REFERENCES cloudfront_distributions(partition,account,id) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS cloudfront_deployment_sessions(
                 partition TEXT NOT NULL, account TEXT NOT NULL, policy TEXT NOT NULL, token TEXT NOT NULL,
                 created INTEGER NOT NULL, last_seen INTEGER NOT NULL, staging INTEGER NOT NULL,
@@ -808,6 +818,7 @@ impl Store {
             account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL,
             PRIMARY KEY(account,region,name)
         );
+        CREATE INDEX IF NOT EXISTS apigateway_domain_hosts ON apigateway_domains(name COLLATE NOCASE);
         CREATE TABLE IF NOT EXISTS apigateway_api_mappings(
             account TEXT NOT NULL, region TEXT NOT NULL, domain TEXT NOT NULL, id TEXT NOT NULL,
             api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE, document TEXT NOT NULL,
@@ -2112,6 +2123,14 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS ssm_iam_sources(account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,identity_id));
             CREATE TABLE IF NOT EXISTS ssm_ops_items(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
             CREATE TABLE IF NOT EXISTS ssm_ops_metadata(account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
+            CREATE TABLE IF NOT EXISTS ssm_maintenance_windows(
+                account TEXT NOT NULL, region TEXT NOT NULL, window_id TEXT NOT NULL, document TEXT NOT NULL,
+                PRIMARY KEY(account,region,window_id)
+            );
+            CREATE TABLE IF NOT EXISTS ssm_maintenance_window_tokens(
+                account TEXT NOT NULL, region TEXT NOT NULL, action TEXT NOT NULL, token TEXT NOT NULL,
+                request TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(account,region,action,token)
+            );
             CREATE TABLE IF NOT EXISTS ssm_documents(
                 account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL,
                 PRIMARY KEY(account,region,name)
