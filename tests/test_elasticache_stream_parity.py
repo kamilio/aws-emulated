@@ -1,0 +1,102 @@
+"""Native stream metadata is durable; Pub/Sub notifications are ephemeral."""
+import pytest
+import redis
+
+from test_elasticache_replication import primary, ready
+from test_elasticache_snapshots import snapshot
+from test_elasticache_streams import streams
+from test_elasticache_tls import TOKEN
+
+
+@pytest.mark.parametrize('streams', ['single', 'replicated', 'cluster'], indirect=True)
+def test_snapshot_preserves_groups_tombstones_and_delivery_counts(streams):
+    api = streams['api']
+    source = streams['connect']()
+    key = '{jobs}:snapshot-metadata'
+    ids = [source.xadd(key, {'payload': bytes([index, 0, 255])}, id=f'{index + 1}-0')
+           for index in range(4)]
+    for group in ['billing', 'analytics']:
+        source.xgroup_create(key, group, id='0')
+        source.xreadgroup(group, 'original', {key: '>'}, count=3)
+    source.xclaim(key, 'billing', 'replacement', min_idle_time=0, message_ids=[ids[0]])
+    source.xack(key, 'analytics', ids[0])
+    # Deleting a payload retains its pending reference in both groups.
+    source.xdel(key, ids[1])
+    groups = source.xinfo_groups(key)
+    pending = {group: source.xpending_range(key, group, '-', '+', 10)
+               for group in ['billing', 'analytics']}
+    api.create_snapshot(SnapshotName='stream-metadata', ReplicationGroupId='streams')
+    snapshot(api, 'stream-metadata')
+    source.delete(key)
+    api.create_replication_group(
+        ReplicationGroupId='restored', ReplicationGroupDescription='Stream metadata restore',
+        Engine='valkey', CacheNodeType='cache.t3.micro', TransitEncryptionEnabled=True,
+        UserGroupIds=['workers'], SnapshotRetentionLimit=0, SnapshotName='stream-metadata',
+        AutomaticFailoverEnabled=False)
+    try:
+        document = ready(api, 'restored')
+        address = (document['ConfigurationEndpoint'] if streams['kind'] == 'cluster'
+                   else document['NodeGroups'][0]['PrimaryEndpoint'])
+        factory = redis.RedisCluster if streams['kind'] == 'cluster' else redis.Redis
+        with factory(host=address['Address'], port=address['Port'], password=TOKEN,
+                     ssl=True, ssl_ca_certs=str(streams['state'].with_suffix('.elasticache') / 'tls' / 'ca.crt'),
+                     socket_timeout=5) as restored:
+            assert restored.xinfo_groups(key) == groups
+            assert restored.xrange(key) == [(ids[i], {b'payload': bytes([i, 0, 255])}) for i in [0, 2, 3]]
+            for group in ['billing', 'analytics']:
+                actual = restored.xpending_range(key, group, '-', '+', 10)
+                # Idle time advances while capturing/restoring; delivery identity and count must not.
+                for entries in [actual, pending[group]]:
+                    for entry in entries:
+                        entry.pop('time_since_delivered')
+                assert actual == pending[group]
+                claimed = restored.xautoclaim(key, group, 'recovered', min_idle_time=0)
+                assert claimed[2] == [ids[1]]
+                expected = [ids[0], ids[2]] if group == 'billing' else [ids[2]]
+                assert [entry[0] for entry in claimed[1]] == expected
+                assert restored.xack(key, group, *expected) == len(expected)
+                assert restored.xreadgroup(group, 'recovered', {key: '>'}) == [
+                    [key.encode(), [(ids[3], {b'payload': bytes([3, 0, 255])})]]]
+            assert source.exists(key) == 0
+    finally:
+        api.delete_replication_group(ReplicationGroupId='restored')
+        api.delete_snapshot(SnapshotName='stream-metadata')
+
+
+@pytest.mark.parametrize('streams', ['replicated'], indirect=True)
+def test_pubsub_scale_out_and_failover_reconnect_keeps_only_stream_backlog(streams):
+    api = streams['api']
+    connection = streams['connect']()
+    key, channel = '{jobs}:durable', '{jobs}:notifications'
+    connection.xgroup_create(key, 'workers', id='0', mkstream=True)
+    reader_address = streams['document']['NodeGroups'][0]['ReaderEndpoint']
+    with redis.Redis(host=reader_address['Address'], port=reader_address['Port'], password=TOKEN,
+                     ssl=True, ssl_ca_certs=str(streams['state'].with_suffix('.elasticache') / 'tls' / 'ca.crt'),
+                     socket_timeout=5) as reader, reader.pubsub() as subscription:
+        subscription.subscribe(channel)
+        assert subscription.get_message(timeout=5)['type'] == 'subscribe'
+        api.increase_replica_count(ReplicationGroupId='streams', NewReplicaCount=2, ApplyImmediately=True)
+        before = ready(api, 'streams')
+        first = connection.xadd(key, {'payload': 'before-failover'})
+        connection.publish(channel, first)
+        assert subscription.get_message(ignore_subscribe_messages=True, timeout=5)['data'] == first
+        connection.xreadgroup('workers', 'lost', {key: '>'})
+        assert connection.wait(2, 5000) == 2
+    api.test_failover(ReplicationGroupId='streams', NodeGroupId='0001')
+    after = ready(api, 'streams', previous=primary(before))
+    assert after['NodeGroups'][0]['PrimaryEndpoint'] == before['NodeGroups'][0]['PrimaryEndpoint']
+    recovered = streams['connect']()
+    missed = recovered.xadd(key, {'payload': 'while-disconnected'})
+    recovered.publish(channel, missed)
+    with recovered.pubsub() as subscription:
+        subscription.subscribe(channel)
+        assert subscription.get_message(timeout=5)['type'] == 'subscribe'
+        assert subscription.get_message(ignore_subscribe_messages=True, timeout=.1) is None
+        claimed = recovered.xautoclaim(key, 'workers', 'replacement', min_idle_time=0)
+        assert claimed[1] == [(first, {b'payload': b'before-failover'})]
+        assert recovered.xack(key, 'workers', first) == 1
+        assert recovered.xreadgroup('workers', 'replacement', {key: '>'}) == [
+            [key.encode(), [(missed, {b'payload': b'while-disconnected'})]]]
+        last = recovered.xadd(key, {'payload': 'after-reconnect'})
+        recovered.publish(channel, last)
+        assert subscription.get_message(ignore_subscribe_messages=True, timeout=5)['data'] == last
