@@ -390,7 +390,12 @@ async fn promote(
 ) -> Result<(), Error> {
     runtime.start_native(live, doc).await?;
     if mysql::engine(doc) {
-        runtime.admin_sql(doc,"STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF").await?;
+        // RESET REPLICA survives a failed catalog commit. Recovery must not
+        // stop a channel that was already removed, or reconnect the old source.
+        if runtime.admin_sql(doc,"SELECT count(*) FROM performance_schema.replication_connection_configuration").await?.trim() != "0" {
+            runtime.admin_sql(doc,"STOP REPLICA; RESET REPLICA ALL").await?;
+        }
+        runtime.admin_sql(doc,"SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF").await?;
     } else {
         if runtime
             .admin_sql(doc, "SELECT pg_is_in_recovery()")
