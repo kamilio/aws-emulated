@@ -401,6 +401,9 @@ pub(crate) fn dispatch(
     if method == Method::GET && parts == ["testdnsanswer"] {
         return Ok((StatusCode::OK, "TestDNSAnswer", dns::test_answer(db, ctx, query)?));
     }
+    if parts.first() == Some(&"cidrcollection") {
+        return cidr::dispatch(db, ctx, method, &parts, query, input);
+    }
     let mut status = StatusCode::OK;
     let (action, result) = match (method.as_str(), parts.as_slice()) {
         ("POST", ["hostedzone"]) => {

@@ -10,6 +10,7 @@ pub use cloudmap::{apply as apply_cloudmap, get_zone as get_cloudmap_zone};
 mod traffic;
 mod health;
 mod delegation;
+mod cidr;
 pub(crate) use health::healthy;
 pub mod dns;
 use crate::{Context, Error, Store};
@@ -143,6 +144,8 @@ fn member(key: &str) -> Option<&'static str> {
         "TrafficPolicySummaries" => Some("TrafficPolicySummary"),
         "TrafficPolicyInstances" => Some("TrafficPolicyInstance"),
         "Changes" => Some("Change"),
+        "CidrList" => Some("Cidr"),
+        "CidrCollections" | "CidrLocations" | "CidrBlocks" => Some("member"),
         "ResourceRecords" => Some("ResourceRecord"),
         "ResourceRecordSets" => Some("ResourceRecordSet"),
         "HostedZones" => Some("HostedZone"),
@@ -179,6 +182,9 @@ fn node_value(node: roxmltree::Node<'_, '_>, depth: usize) -> Result<Value, Erro
         .filter(roxmltree::Node::is_element)
         .collect::<Vec<_>>();
     if let Some(expected) = member(node.tag_name().name()) {
+        let expected = if node.tag_name().name() == "Changes"
+            && node.parent_element().is_some_and(|p| p.tag_name().name() == "ChangeCidrCollectionRequest")
+        { "member" } else { expected };
         if children.iter().any(|n| n.tag_name().name() != expected) {
             return Err(invalid("Invalid XML list member"));
         }
@@ -334,7 +340,9 @@ pub fn respond(result: Result<(StatusCode, &'static str, Value), Error>) -> Resp
         );
     }
     if status == StatusCode::CREATED {
-        let location = if let Some(check) = output.get("HealthCheck") {
+        let location = if let Some(collection) = output.get("Collection") {
+            Some(format!("/2013-04-01/cidrcollection/{}", text(collection, "Id")))
+        } else if let Some(check) = output.get("HealthCheck") {
             Some(format!("/2013-04-01/healthcheck/{}", text(check, "Id")))
         } else if root == "CreateReusableDelegationSetResponse" {
             Some(format!("/2013-04-01{}", text(&output["DelegationSet"], "Id")))
