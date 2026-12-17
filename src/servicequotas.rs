@@ -1,4 +1,5 @@
 //! Service Quotas catalogs, request history, applied values and native local outcomes.
+mod reports;
 mod requests;
 mod tags;
 mod templates;
@@ -52,6 +53,8 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
             CREATE INDEX IF NOT EXISTS servicequotas_history_all ON servicequotas_requests(account,region,seq);
             CREATE UNIQUE INDEX IF NOT EXISTS servicequotas_open_request ON servicequotas_requests(account,region,service,quota) WHERE json_extract(document,'$.Status') IN ('PENDING','CASE_OPENED');
             CREATE TABLE IF NOT EXISTS servicequotas_quotas(account TEXT NOT NULL,region TEXT NOT NULL,service TEXT NOT NULL,quota TEXT NOT NULL,value REAL,tags TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(account,region,service,quota));
+            CREATE TABLE IF NOT EXISTS servicequotas_reports(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,generated INTEGER NOT NULL,quotas TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS servicequotas_expiry ON servicequotas_reports(generated);
             CREATE TABLE IF NOT EXISTS servicequotas_template_associations(account TEXT PRIMARY KEY,associated INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS servicequotas_templates(account TEXT NOT NULL,service TEXT NOT NULL,quota TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,service,quota,region));")?;
         if legacy {
@@ -138,6 +141,27 @@ fn quota(ctx: &Context, service: &str, code: &str, title: &str, value: f64, glob
         "QuotaCode":code,"QuotaName":title,"Value":value,"Unit":"None","Adjustable":true,
         "GlobalQuota":global,"QuotaAppliedAtLevel":"ACCOUNT"})
 }
+fn apply_limit(
+    tx: &Connection,
+    ctx: &Context,
+    service: &str,
+    quota: &mut Value,
+) -> Result<(), Error> {
+    let region = if quota["GlobalQuota"] == true {
+        "*"
+    } else {
+        &ctx.region
+    };
+    let value = tx.query_row(
+        "SELECT value FROM servicequotas_quotas WHERE account=?1 AND region=?2 AND service=?3 AND quota=?4",
+        params![ctx.account,region,service,required(quota,"QuotaCode")?],
+        |r|r.get::<_,Option<f64>>(0),
+    ).optional()?.flatten();
+    if let Some(value) = value {
+        quota["Value"] = json!(value.max(quota["Value"].as_f64().unwrap()));
+    }
+    Ok(())
+}
 fn catalog(ctx: &Context, service: &str, applied: bool, standard_vcpus: u32) -> Vec<Value> {
     let definitions: &[(&str, &str, f64, bool)] = match service {
         "codebuild" => &[("L-2DC20C30", "Concurrently running builds", 5000.0, false)],
@@ -150,6 +174,8 @@ fn catalog(ctx: &Context, service: &str, applied: bool, standard_vcpus: u32) -> 
             false,
         )],
         "vpc" => &[
+            ("L-F678F1CE", "VPCs per Region", 5.0, false),
+            ("L-407747CB", "Subnets per VPC", 200.0, false),
             (
                 "L-FE5A380F",
                 "NAT gateways per Availability Zone",
@@ -293,15 +319,7 @@ pub fn handle(
             let mut quotas = catalog(ctx, &service, applied, standard_vcpus);
             if applied {
                 for quota in &mut quotas {
-                    let region = if quota["GlobalQuota"] == true {
-                        "*"
-                    } else {
-                        &ctx.region
-                    };
-                    let value:Option<f64>=tx.query_row("SELECT value FROM servicequotas_quotas WHERE account=?1 AND region=?2 AND service=?3 AND quota=?4",params![ctx.account,region,service,required(quota,"QuotaCode")?],|r|r.get::<_,Option<f64>>(0)).optional()?.flatten();
-                    if let Some(value) = value {
-                        quota["Value"] = json!(value.max(quota["Value"].as_f64().unwrap()));
-                    }
+                    apply_limit(&tx, ctx, &service, quota)?;
                 }
             }
             if matches!(action, "ListServiceQuotas" | "ListAWSDefaultServiceQuotas") {
@@ -392,11 +410,8 @@ pub fn handle(
                 "Service Quotas utilization monitoring and User Notifications",
             ));
         }
-        "StartQuotaUtilizationReport" | "GetQuotaUtilizationReport" => {
-            return Err(Error::unsupported(
-                "Service Quotas utilization collection across services",
-            ));
-        }
+        "StartQuotaUtilizationReport" => reports::start(&tx, ctx, standard_vcpus)?,
+        "GetQuotaUtilizationReport" => reports::get(&tx, ctx, input)?,
         _ => {
             return Err(Error::new(
                 "UnknownOperationException",
