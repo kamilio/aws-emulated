@@ -289,16 +289,21 @@ def test_logs_metric_filter_samples_are_exported(emulator):
     objects(s3, 'cloudwatch-log-stream')
     record, = records(s3, 'cloudwatch-log-stream')
     assert record['metric_name'] == 'Errors' and record['dimensions'] == {}
-    assert record['value'] == dict(count=1, sum=1, min=1, max=1)
-    # Late matching events replace a default that was already persisted in another batch.
+    # Recorded AWS defaults contribute per nonmatching event, including mixed batches.
+    assert record['value'] == dict(count=2, sum=1, min=0, max=1)
+    assert record['timestamp'] == at
+    # Later matching events retain the default already exported in a separate batch.
     logs.put_log_events(logGroupName='application', logStreamName='app',
         logEvents=[{'timestamp': at + 60000, 'message': 'INFO default'}])
     wait_until(lambda: len(records(s3, 'cloudwatch-log-stream')) == 2)
+    default, = [r for r in records(s3, 'cloudwatch-log-stream') if r['timestamp'] == at + 60000]
+    assert default['value'] == dict(count=1, sum=0, min=0, max=0)
     logs.put_log_events(logGroupName='application', logStreamName='app',
         logEvents=[{'timestamp': at + 60001, 'message': 'ERROR first'}, {'timestamp': at + 60002, 'message': 'ERROR second'}])
     wait_until(lambda: len(records(s3, 'cloudwatch-log-stream')) == 3)
-    revised, = [r for r in records(s3, 'cloudwatch-log-stream') if r['value']['count'] == 2]
-    assert revised['value'] == dict(count=2, sum=2, min=1, max=1)
+    later = [r for r in records(s3, 'cloudwatch-log-stream') if r['timestamp'] == at + 60000]
+    assert sorted((r['value'] for r in later), key=lambda value: value['count']) == [
+        dict(count=1, sum=0, min=0, max=0), dict(count=3, sum=2, min=0, max=1)]
 
 
 
