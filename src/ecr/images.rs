@@ -79,12 +79,63 @@ pub(super) fn image_id(db: &Connection, repository: i64, value: &Value) -> Resul
     }
     Ok(resolved)
 }
+fn archived(db: &Connection, repository: i64, digest: &str) -> Result<bool, Error> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM ecr_storage WHERE repository=?1 AND digest=?2 AND activated IS NULL)",params![repository,digest],|r|r.get(0))?)
+}
+
+pub(super) fn transition(
+    db: &Connection,
+    repository: i64,
+    digest: &str,
+    target: &str,
+) -> Result<(), Error> {
+    if !matches!(target, "STANDARD" | "ARCHIVE") {
+        return Err(invalid("Invalid targetStorageClass"));
+    }
+    if archived(db, repository, digest)? == (target == "ARCHIVE") {
+        return Err(Error::new(
+            "ImageStorageClassUpdateNotSupportedException",
+            "Image is already in the requested storage class",
+        ));
+    }
+    if target == "ARCHIVE" {
+        let referenced:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM ecr_images i,json_each(json_extract(i.manifest,'$.manifests')) refs
+          WHERE i.repository=?1 AND json_extract(refs.value,'$.digest')=?2 AND NOT EXISTS(
+          SELECT 1 FROM ecr_storage s WHERE s.repository=i.repository AND s.digest=i.digest AND s.activated IS NULL))",
+          params![repository,digest],|r|r.get(0))?;
+        if referenced {
+            return Err(Error::new(
+                "ImageStorageClassUpdateNotSupportedException",
+                "Image is referenced by an active manifest index",
+            ));
+        }
+        archive(db, repository, digest)?;
+    } else {
+        db.execute(
+            "UPDATE ecr_storage SET activated=?3 WHERE repository=?1 AND digest=?2",
+            params![repository, digest, now()],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn archive(db: &Connection, repository: i64, digest: &str) -> Result<(), Error> {
+    db.execute("INSERT INTO ecr_storage(repository,digest,archived) VALUES(?1,?2,?3) ON CONFLICT(repository,digest) DO UPDATE SET archived=excluded.archived,activated=NULL",params![repository,digest,now()])?;
+    Ok(())
+}
+
 pub(super) fn read(
     db: &Connection,
     repository: i64,
     reference: &str,
 ) -> Result<(String, String, String), Error> {
     let digest = resolve(db, repository, reference)?;
+    if archived(db, repository, &digest)? {
+        return Err(Error::new(
+            "ImageInaccessible",
+            "Restore the archived image before pulling it",
+        ));
+    }
     let (media, manifest): (String, String) = db.query_row(
         "SELECT media_type,manifest FROM ecr_images WHERE repository=?1 AND digest=?2",
         params![repository, digest],
@@ -226,6 +277,14 @@ pub(super) fn remove_local(db: &Connection, repository: i64, digest: &str) -> Re
             "Image is referenced by a manifest index",
         ));
     }
+    delete_unreferenced(db, repository, digest)
+}
+
+pub(super) fn delete_unreferenced(
+    db: &Connection,
+    repository: i64,
+    digest: &str,
+) -> Result<(), Error> {
     db.execute(
         "DELETE FROM ecr_images WHERE repository=?1 AND digest=?2",
         params![repository, digest],
@@ -239,10 +298,10 @@ fn detail(
     name: &str,
     digest: &str,
 ) -> Result<Value, Error> {
-    let (media, size, pushed): (String, i64, f64) = db.query_row(
-        "SELECT media_type,size,pushed FROM ecr_images WHERE repository=?1 AND digest=?2",
+    let (media,size,pushed,archived,activated):(String,i64,f64,Option<f64>,Option<f64>)=db.query_row(
+        "SELECT media_type,size,pushed,archived,activated FROM ecr_images LEFT JOIN ecr_storage USING(repository,digest) WHERE repository=?1 AND digest=?2",
         params![repository, digest],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?,r.get(4)?)),
     )?;
     let mut statement = db
         .prepare("SELECT tag FROM ecr_image_tags WHERE repository=?1 AND digest=?2 ORDER BY tag")?;
@@ -250,11 +309,30 @@ fn detail(
         .query_map(params![repository, digest], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     let mut result = json!({"registryId":ctx.account,"repositoryName":name,"imageDigest":digest,"imageTags":tags,"imageSizeInBytes":size,"imagePushedAt":pushed,"imageManifestMediaType":media});
-    let pulled: Option<f64> = db.query_row("SELECT pulled FROM ecr_image_pulls WHERE repository=?1 AND digest=?2", params![repository,digest], |r| r.get(0)).optional()?;
-    if let Some(pulled) = pulled { result["lastRecordedPullTime"] = json!(pulled); }
+    result["imageStatus"] = json!(if archived.is_some() && activated.is_none() {
+        "ARCHIVED"
+    } else {
+        "ACTIVE"
+    });
+    if let Some(at) = archived {
+        result["lastArchivedAt"] = json!(at);
+    }
+    if let Some(at) = activated {
+        result["lastActivatedAt"] = json!(at);
+    }
+    let pulled: Option<f64> = db
+        .query_row(
+            "SELECT pulled FROM ecr_image_pulls WHERE repository=?1 AND digest=?2",
+            params![repository, digest],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(pulled) = pulled {
+        result["lastRecordedPullTime"] = json!(pulled);
+    }
     Ok(result)
 }
-fn ids(input: &Value) -> Result<&Vec<Value>, Error> {
+pub(super) fn ids(input: &Value) -> Result<&Vec<Value>, Error> {
     input["imageIds"]
         .as_array()
         .filter(|ids| !ids.is_empty() && ids.len() <= 100)
@@ -280,12 +358,34 @@ pub(super) fn api(
             | "DescribeImages"
             | "ListImages"
             | "ListImageReferrers"
+            | "UpdateImageStorageClass"
     ) {
         return Err(Error::unsupported(&format!("ECR {action}")));
     }
     let name = required(input, "repositoryName")?;
     let (id, repository) = repository(db, ctx, name)?;
     Ok(match action {
+        "UpdateImageStorageClass" => {
+            let digest = image_id(db, id, &input["imageId"])?;
+            let target = required(input, "targetStorageClass")?;
+            transition(db, id, &digest, target)?;
+            if target == "STANDARD" {
+                let mut stmt =
+                    db.prepare("SELECT tag FROM ecr_image_tags WHERE repository=?1 AND digest=?2")?;
+                let tags = stmt
+                    .query_map(params![id, digest], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if tags.is_empty() {
+                    replication::push(db, ctx, name, id, &digest, None)?;
+                }
+                for tag in tags {
+                    replication::push(db, ctx, name, id, &digest, Some(&tag))?;
+                }
+            }
+            let mut identifier = input["imageId"].clone();
+            identifier["imageDigest"] = json!(digest);
+            json!({"registryId":ctx.account,"repositoryName":name,"imageId":identifier,"imageStatus":if target=="ARCHIVE"{"ARCHIVED"}else{"ACTIVE"}})
+        }
         "InitiateLayerUpload" => {
             json!({"uploadId":blobs::initiate(db,id)?,"partSize":blobs::PART_SIZE})
         }
@@ -480,7 +580,12 @@ pub(super) fn api(
                 .collect::<Result<Vec<_>, _>>()?;
             let mut referrers = vec![];
             for (digest, media, manifest, size) in rows {
-                if !matches!(status, "ACTIVE" | "ANY") {
+                let state = if archived(db, id, &digest)? {
+                    "ARCHIVED"
+                } else {
+                    "ACTIVE"
+                };
+                if status != "ANY" && status != state {
                     continue;
                 }
                 let document: Value = serde_json::from_str(&manifest)?;
@@ -492,7 +597,8 @@ pub(super) fn api(
                 }) {
                     continue;
                 }
-                let mut referrer = json!({"digest":digest,"mediaType":media,"size":size,"artifactStatus":"ACTIVE"});
+                let mut referrer =
+                    json!({"digest":digest,"mediaType":media,"size":size,"artifactStatus":state});
                 if let Some(kind) = artifact_type {
                     referrer["artifactType"] = kind.clone();
                 }
@@ -545,6 +651,13 @@ pub(super) fn api(
             let status = input["filter"]["tagStatus"].as_str().unwrap_or("ANY");
             if !matches!(status, "ANY" | "TAGGED" | "UNTAGGED") {
                 return Err(invalid("Invalid tagStatus filter"));
+            }
+            let state = input["filter"]["imageStatus"].as_str().unwrap_or("ACTIVE");
+            if !matches!(state, "ANY" | "ACTIVE" | "ARCHIVED" | "ACTIVATING") {
+                return Err(invalid("Invalid imageStatus filter"));
+            }
+            if input.get("imageIds").is_none() && state != "ANY" {
+                details.retain(|d| d["imageStatus"] == state);
             }
             details.retain(|detail| match status {
                 "TAGGED" => !detail["imageTags"].as_array().expect("tags").is_empty(),

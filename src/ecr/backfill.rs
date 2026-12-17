@@ -45,7 +45,7 @@ fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> 
     )?;
     let mut queue=db.prepare("INSERT INTO ecr_backfill_images(job,source,name,digest,tag)
       SELECT ?1,i.repository,?2,i.digest,t.tag FROM ecr_images i LEFT JOIN ecr_image_tags t
-      ON i.repository=t.repository AND i.digest=t.digest WHERE i.repository=?3 ORDER BY i.pushed,i.digest,t.tag")?;
+      ON i.repository=t.repository AND i.digest=t.digest WHERE i.repository=?3 AND NOT EXISTS(SELECT 1 FROM ecr_storage s WHERE s.repository=i.repository AND s.digest=i.digest AND s.activated IS NULL) ORDER BY i.pushed,i.digest,t.tag")?;
     for row in repos.query_map(params![ctx.account, ctx.region], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
     })? {

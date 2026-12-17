@@ -38,7 +38,7 @@ fn fail(code: &str, message: impl Into<String>, status: StatusCode) -> Error {
 fn error(error: Error) -> Response {
     let (code, status) = match error.code.as_str() {
         "RepositoryNotFoundException" => ("NAME_UNKNOWN", StatusCode::NOT_FOUND),
-        "ImageNotFoundException" => ("MANIFEST_UNKNOWN", StatusCode::NOT_FOUND),
+        "ImageNotFoundException" | "ImageInaccessible" => ("MANIFEST_UNKNOWN", StatusCode::NOT_FOUND),
         "UploadNotFoundException" => ("BLOB_UPLOAD_UNKNOWN", StatusCode::NOT_FOUND),
         "InvalidLayerPartException" => ("RANGE_INVALID", StatusCode::RANGE_NOT_SATISFIABLE),
         "InvalidLayerException" | "ImageDigestDoesNotMatchException" => {
@@ -636,7 +636,7 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
         ("tags", "GET") => {
             let db = store.lock()?;
             let mut statement =
-                db.prepare("SELECT tag FROM ecr_image_tags WHERE repository=?1 ORDER BY tag")?;
+                db.prepare("SELECT tag FROM ecr_image_tags t WHERE repository=?1 AND NOT EXISTS(SELECT 1 FROM ecr_storage s WHERE s.repository=t.repository AND s.digest=t.digest AND s.activated IS NULL) ORDER BY tag")?;
             let tags = statement
                 .query_map([repo], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;

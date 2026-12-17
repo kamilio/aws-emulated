@@ -556,6 +556,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             json!({"registryId":ctx.account,"repositoryName":document["repositoryName"],(field):text})
         }
         "GetAccountSetting" | "PutAccountSetting" | "RegisterPullTimeUpdateExclusion" | "DeregisterPullTimeUpdateExclusion" | "ListPullTimeUpdateExclusions" => settings::api(&tx, ctx, action, input)?,
+        "StartLifecyclePolicyPreview" | "GetLifecyclePolicyPreview" => lifecycle::preview(&tx,ctx,action,input)?,
         "PutLifecyclePolicy" | "GetLifecyclePolicy" | "DeleteLifecyclePolicy" => {
             lifecycle::api(&tx, ctx, action, input)?
         }

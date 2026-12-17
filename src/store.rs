@@ -222,6 +222,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecr_repositories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
             document TEXT NOT NULL,tags TEXT NOT NULL,policy TEXT,UNIQUE(account,region,name));
+            CREATE TABLE IF NOT EXISTS ecr_previews(repository INTEGER PRIMARY KEY REFERENCES ecr_repositories(id) ON DELETE CASCADE,policy TEXT NOT NULL,started REAL NOT NULL,results TEXT);
+            CREATE TABLE IF NOT EXISTS ecr_storage(repository INTEGER NOT NULL,digest TEXT NOT NULL,archived REAL NOT NULL,activated REAL,PRIMARY KEY(repository,digest),FOREIGN KEY(repository,digest) REFERENCES ecr_images(repository,digest) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS ecr_lifecycle (repository INTEGER PRIMARY KEY REFERENCES ecr_repositories(id) ON DELETE CASCADE,document TEXT NOT NULL,evaluated REAL NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS ecr_authorizations (token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,expires REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS ecr_uploads (id TEXT PRIMARY KEY,repository INTEGER NOT NULL REFERENCES ecr_repositories(id) ON DELETE CASCADE,size INTEGER NOT NULL DEFAULT 0,created REAL NOT NULL);
