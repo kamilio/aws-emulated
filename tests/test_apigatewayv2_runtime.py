@@ -316,3 +316,25 @@ def test_delete_route_settings_restores_default_throttle_without_redeployment(em
     other = client(endpoint, 'apigatewayv2', account='111222333444')
     error('NotFoundException', other.delete_route_settings, ApiId=aid, StageName='$default', RouteKey=key)
     error('BadRequestException', api.update_stage, ApiId=aid, StageName='$default', DefaultRouteSettings={'ThrottlingRateLimit': -1.0})
+
+
+def test_route_bursts_are_shared_by_concurrent_path_parameters(emulator, backend):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _, endpoint, _ = emulator()
+    api = client(endpoint, 'apigatewayv2')
+    created, integration, _ = setup(api, backend + '/burst')
+    aid, url = created['ApiId'], created['ApiEndpoint']
+    for name in ('orders', 'jobs'):
+        api.create_route(ApiId=aid, RouteKey='GET /' + name + '/{id}',
+                         Target='integrations/' + integration['IntegrationId'])
+    api.create_stage(ApiId=aid, StageName='$default', AutoDeploy=True,
+                     DefaultRouteSettings={'ThrottlingBurstLimit': 3, 'ThrottlingRateLimit': 0.0})
+
+    def invoke(i):
+        return requests.get(f'{url}/orders/{i}', timeout=5).status_code
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert sorted(pool.map(invoke, range(16))) == [201] * 3 + [429] * 13
+    assert requests.get(url + '/jobs/1', timeout=5).status_code == 201
+    assert invoke(42) == 429
