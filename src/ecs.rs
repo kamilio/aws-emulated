@@ -90,6 +90,7 @@ fn handle_checked(
     let tx = db.transaction()?;
     let result = match action {
         "DescribeCapacityProviders" => capacity::describe(&tx,ctx,input)?,
+        "CreateCapacityProvider" | "UpdateCapacityProvider" | "DeleteCapacityProvider" => capacity::change(&tx,ctx,action,input)?,
         "PutAccountSetting" | "PutAccountSettingDefault" | "DeleteAccountSetting" | "ListAccountSettings" => settings::handle(&tx,ctx,action,input)?,
         "CreateCluster" => {
             let name = cluster_name(input)?;
@@ -107,7 +108,7 @@ fn handle_checked(
                 }
                 json!({"cluster":existing})
             } else {
-                let mut cluster = new_cluster(ctx, input)?;
+                let mut cluster = new_cluster(&tx, ctx, input)?;
                 settings::cluster_defaults(&tx,ctx,&mut cluster)?;
                 save_cluster(&tx, ctx, &cluster)?;
                 tx.execute("UPDATE ecs_clusters SET role_token=?1 WHERE account=?2 AND region=?3 AND arn=?4",params![role_token,ctx.account,ctx.region,arn])?;
@@ -192,7 +193,7 @@ fn handle_checked(
                                     "DRAINING",
                                 ),
                             ] {
-                                let count: i64 = tx.query_row(&format!("SELECT count(*) FROM {table} WHERE cluster=?1 AND json_extract(document,'$.{field}')=?2 AND coalesce(json_extract(document,'$.launchType'), CASE WHEN json_array_length(document,'$.capacityProviderStrategy')>0 THEN 'FARGATE' ELSE 'EC2' END)=?3"),params![required(&cluster,"clusterArn")?,status,launch],|r|r.get(0))?;
+                                let count: i64 = tx.query_row(&format!("SELECT count(*) FROM {table} WHERE cluster=?1 AND json_extract(document,'$.{field}')=?2 AND coalesce(json_extract(document,'$.launchType'), CASE WHEN json_extract(document,'$.capacityProviderStrategy[0].capacityProvider') IN ('FARGATE','FARGATE_SPOT') THEN 'FARGATE' ELSE 'EC2' END)=?3"),params![required(&cluster,"clusterArn")?,status,launch],|r|r.get(0))?;
                                 statistics.push(json!({"name":name,"value":count.to_string()}));
                             }
                             cluster["statistics"] = json!(statistics);
@@ -242,7 +243,7 @@ fn handle_checked(
                     "capacityProviders and defaultCapacityProviderStrategy are required",
                 ));
             }
-            update_cluster(&mut cluster, input)?;
+            update_cluster(&tx, ctx, &mut cluster, input)?;
             let in_use: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_services, json_each(ecs_services.document,'$.capacityProviderStrategy') AS strategy WHERE cluster=?1 AND json_extract(ecs_services.document,'$.status')!='INACTIVE' AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(strategy.value,'$.capacityProvider'))) OR EXISTS(SELECT 1 FROM ecs_tasks WHERE cluster=?1 AND json_extract(document,'$.lastStatus')!='STOPPED' AND json_extract(document,'$.capacityProviderName') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE value=json_extract(ecs_tasks.document,'$.capacityProviderName')))",params![required(&cluster,"clusterArn")?,cluster["capacityProviders"].to_string()],|r|r.get(0))?;
             if in_use {
                 return Err(Error::new(
@@ -297,10 +298,13 @@ fn handle_checked(
                 return Err(invalid("resourceArn must be an ARN"));
             }
             let is_cluster = resource_name(ctx, "cluster", resource).is_some();
+            let is_provider = resource_name(ctx, "capacity-provider", resource).is_some();
             let is_task = resource_name(ctx, "task", resource).is_some();
             let is_service = resource_name(ctx, "service", resource).is_some();
             let mut value = if is_cluster {
                 cluster(&tx, ctx, resource)?
+            } else if is_provider {
+                capacity::load(&tx,ctx,resource)?
             } else if is_service {
                 let saved:Option<String>=tx.query_row("SELECT document FROM ecs_services WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,resource],|r|r.get(0)).optional()?;
                 serde_json::from_str(
@@ -360,6 +364,8 @@ fn handle_checked(
             } else {
                 if is_cluster {
                     save_cluster(&tx, ctx, &value)?;
+                } else if is_provider {
+                    capacity::save(&tx,ctx,&value)?;
                 } else if is_service {
                     tx.execute(
                         "UPDATE ecs_services SET document=?1 WHERE arn=?2",
@@ -397,16 +403,16 @@ fn cluster_name(input: &Value) -> Result<&str, Error> {
     valid_name(name, 255)?;
     Ok(name)
 }
-fn new_cluster(ctx: &Context, input: &Value) -> Result<Value, Error> {
+fn new_cluster(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let name=cluster_name(input)?;
     let mut cluster=json!({"clusterArn":arn(ctx,"cluster",name),"clusterName":name,"status":"ACTIVE",
         "registeredContainerInstancesCount":0,"runningTasksCount":0,"pendingTasksCount":0,"activeServicesCount":0,
         "settings":[],"capacityProviders":[],"defaultCapacityProviderStrategy":[],"tags":[]});
-    update_cluster(&mut cluster,input)?;
+    update_cluster(db, ctx, &mut cluster,input)?;
     if let Some(value)=input.get("tags") { cluster["tags"]=tags(value)?; }
     Ok(cluster)
 }
-fn update_cluster(cluster: &mut Value, input: &Value) -> Result<(), Error> {
+fn update_cluster(db: &Connection, ctx: &Context, cluster: &mut Value, input: &Value) -> Result<(), Error> {
     if let Some(settings) = input.get("settings") {
         let settings = settings
             .as_array()
@@ -425,9 +431,16 @@ fn update_cluster(cluster: &mut Value, input: &Value) -> Result<(), Error> {
         }
     }
     if let Some(providers) = input.get("capacityProviders") {
+        let mut seen = BTreeSet::new();
         for provider in strings(providers, 20)? {
+            valid_name(&provider, 255)?;
+            if !seen.insert(provider.clone()) { return Err(invalid("Duplicate capacity provider")); }
             if !matches!(provider.as_str(), "FARGATE" | "FARGATE_SPOT") {
-                return Err(Error::unsupported("Custom ECS capacity providers"));
+                let found = capacity::load(db, ctx, &provider)?;
+                if found["status"] != "ACTIVE" { return Err(invalid("Capacity provider is not active")); }
+                let associated: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_clusters,json_each(ecs_clusters.document,'$.capacityProviders') p WHERE account=?1 AND region=?2 AND arn!=?3 AND json_extract(ecs_clusters.document,'$.status')='ACTIVE' AND p.value=?4)",params![ctx.account,ctx.region,required(cluster,"clusterArn")?,provider],|r|r.get(0))?;
+                if associated { return Err(invalid("Capacity provider already belongs to another cluster")); }
+
             }
         }
     }

@@ -341,7 +341,7 @@ fn update(doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Erro
             .as_array()
             .is_some_and(|v| !v.is_empty())
         {
-            doc["launchType"] = json!("FARGATE");
+            doc["launchType"] = json!(capacity::launch(doc));
         }
         doc["capacityProviderStrategy"] = strategy.clone();
     }

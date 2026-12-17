@@ -11,12 +11,18 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
         .get("cluster")
         .map(|_| cluster(db, ctx, required(input, "cluster")?))
         .transpose()?;
+    let mut defaults = vec!["FARGATE".to_owned(), "FARGATE_SPOT".to_owned()];
+    let mut stmt = db.prepare("SELECT document FROM ecs_capacity_providers WHERE account=?1 AND region=?2 AND json_extract(document,'$.status')='ACTIVE'")?;
+    for raw in stmt.query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))? {
+        let doc: Value = serde_json::from_str(&raw?)?;
+        defaults.push(required(&doc, "name")?.to_owned());
+    }
     let requested = input
         .get("capacityProviders")
         .map(|v| strings(v, 100))
         .transpose()?
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| vec!["FARGATE".into(), "FARGATE_SPOT".into()]);
+        .unwrap_or(defaults);
     let mut providers = Vec::new();
     let mut failures = Vec::new();
     let mut seen = BTreeSet::new();
@@ -26,12 +32,20 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
         } else {
             &reference
         };
-        if !matches!(name, "FARGATE" | "FARGATE_SPOT") {
-            if seen.insert(reference.clone()) {
-                failures.push(json!({"arn":reference,"reason":"MISSING"}));
+        let mut provider = if matches!(name, "FARGATE" | "FARGATE_SPOT") {
+            json!({"capacityProviderArn":arn(ctx,"capacity-provider",name),"name":name,"status":"ACTIVE","type":name,"tags":[]})
+        } else {
+            match load(db, ctx, &reference) {
+                Ok(value) => value,
+                Err(error) if error.code == "ClientException" => {
+                    if seen.insert(reference.clone()) {
+                        failures.push(json!({"arn":reference,"reason":"MISSING"}));
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
             }
-            continue;
-        }
+        };
         if !seen.insert(name.to_owned())
             || selected_cluster.as_ref().is_some_and(|cluster| {
                 !cluster["capacityProviders"]
@@ -41,9 +55,8 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
         {
             continue;
         }
-        let mut provider = json!({"capacityProviderArn":arn(ctx,"capacity-provider",name),"name":name,"status":"ACTIVE","type":name});
-        if include.contains(&"TAGS") {
-            provider["tags"] = json!([]);
+        if !include.contains(&"TAGS") {
+            provider.as_object_mut().unwrap().remove("tags");
         }
         providers.push(provider);
     }
@@ -71,8 +84,13 @@ pub(super) fn validate(cluster: &Value, value: &Value) -> Result<(), Error> {
     let mut weight = false;
     for member in strategy {
         let name = required(member, "capacityProvider")?;
-        if !matches!(name, "FARGATE" | "FARGATE_SPOT") {
-            return Err(Error::unsupported("Custom ECS capacity providers"));
+        if strategy.iter().any(|v| {
+            matches!(
+                v["capacityProvider"].as_str(),
+                Some("FARGATE" | "FARGATE_SPOT")
+            ) != matches!(name, "FARGATE" | "FARGATE_SPOT")
+        }) {
+            return Err(invalid("Fargate and EC2 providers cannot share a strategy"));
         }
         if !cluster["capacityProviders"]
             .as_array()
@@ -130,7 +148,21 @@ pub(super) fn launch(input: &Value) -> &str {
         .as_array()
         .is_some_and(|v| !v.is_empty())
     {
-        "FARGATE"
+        if input["capacityProviderStrategy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| {
+                matches!(
+                    v["capacityProvider"].as_str(),
+                    Some("FARGATE" | "FARGATE_SPOT")
+                )
+            })
+        {
+            "FARGATE"
+        } else {
+            "EC2"
+        }
     } else {
         input["launchType"].as_str().unwrap_or("EC2")
     }
@@ -186,4 +218,182 @@ mod tests {
         assert_eq!(choose(&strategy, &[1, 4]), 0);
         assert_eq!(choose(&strategy, &[2, 4]), 1);
     }
+}
+
+pub(super) fn load(db: &Connection, ctx: &Context, reference: &str) -> Result<Value, Error> {
+    let id = if reference.starts_with("arn:") {
+        reference.to_owned()
+    } else {
+        arn(ctx, "capacity-provider", reference)
+    };
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT document FROM ecs_capacity_providers WHERE account=?1 AND region=?2 AND arn=?3",
+            params![ctx.account, ctx.region, id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(serde_json::from_str(&raw.ok_or_else(|| {
+        Error::new("ClientException", "Capacity provider not found")
+    })?)?)
+}
+pub(super) fn save(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
+    db.execute("INSERT INTO ecs_capacity_providers(account,region,arn,document) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,arn) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,required(doc,"capacityProviderArn")?,doc.to_string()])?;
+    Ok(())
+}
+fn asg(config: &Value, old: Option<&Value>) -> Result<Value, Error> {
+    if !config.is_object() {
+        return Err(invalid("autoScalingGroupProvider must be an object"));
+    }
+    let mut out = old.cloned().unwrap_or(json!({"managedScaling":{"status":"DISABLED","targetCapacity":100,"minimumScalingStepSize":1,"maximumScalingStepSize":10000,"instanceWarmupPeriod":300},"managedTerminationProtection":"DISABLED","managedDraining":"ENABLED"}));
+    for (key, value) in config.as_object().unwrap() {
+        if key == "managedScaling" {
+            let fields = value
+                .as_object()
+                .ok_or_else(|| invalid("managedScaling must be an object"))?;
+            for (key, value) in fields {
+                out["managedScaling"][key] = value.clone();
+            }
+        } else {
+            out[key] = value.clone();
+        }
+    }
+    required(&out, "autoScalingGroupArn")?;
+    if old.is_some() && config.get("autoScalingGroupArn").is_some() {
+        return Err(invalid("Auto Scaling group cannot be changed"));
+    }
+    for (value, field) in [
+        (&out, "managedTerminationProtection"),
+        (&out, "managedDraining"),
+        (&out["managedScaling"], "status"),
+    ] {
+        if !matches!(value[field].as_str(), Some("ENABLED" | "DISABLED")) {
+            return Err(invalid(format!("Invalid {field}")));
+        }
+    }
+    for (key, min, max) in [
+        ("targetCapacity", 1, 100),
+        ("minimumScalingStepSize", 1, 10000),
+        ("maximumScalingStepSize", 1, 10000),
+        ("instanceWarmupPeriod", 0, 10000),
+    ] {
+        if !out["managedScaling"][key]
+            .as_u64()
+            .is_some_and(|v| v >= min && v <= max)
+        {
+            return Err(invalid(format!("Invalid {key}")));
+        }
+    }
+    if out["managedScaling"]["minimumScalingStepSize"].as_u64()
+        > out["managedScaling"]["maximumScalingStepSize"].as_u64()
+    {
+        return Err(invalid("Minimum scaling step exceeds maximum"));
+    }
+    if out["managedTerminationProtection"] == "ENABLED"
+        && out["managedScaling"]["status"] != "ENABLED"
+    {
+        return Err(invalid(
+            "Managed termination protection requires managed scaling",
+        ));
+    }
+    Ok(out)
+}
+pub(super) fn change(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let reference = required(
+        input,
+        if action == "DeleteCapacityProvider" {
+            "capacityProvider"
+        } else {
+            "name"
+        },
+    )?;
+    let name = if reference.starts_with("arn:") {
+        resource_name(ctx, "capacity-provider", reference)
+            .ok_or_else(|| invalid("Invalid capacity provider ARN"))?
+    } else {
+        reference
+    };
+    if matches!(name, "FARGATE" | "FARGATE_SPOT") {
+        return Err(invalid("Built-in capacity providers cannot be modified"));
+    }
+    let mut doc = if action == "CreateCapacityProvider" {
+        valid_name(name, 255)?;
+        if ["aws", "ecs", "fargate"]
+            .iter()
+            .any(|prefix| name.to_ascii_lowercase().starts_with(prefix))
+        {
+            return Err(invalid("Reserved capacity provider name prefix"));
+        }
+        let existing = match load(db, ctx, name) {
+            Ok(value) => Some(value),
+            Err(error) if error.code == "ClientException" => None,
+            Err(error) => return Err(error),
+        };
+        if existing.is_some_and(|v| v["status"] != "INACTIVE") {
+            return Err(Error::new(
+                "ClientException",
+                "Capacity provider already exists",
+            ));
+        }
+        json!({"name":name,"capacityProviderArn":arn(ctx,"capacity-provider",name),"status":"ACTIVE","type":"EC2_AUTOSCALING","tags":input.get("tags").map(tags).transpose()?.unwrap_or(json!([]))})
+    } else {
+        load(db, ctx, reference)?
+    };
+    if action == "DeleteCapacityProvider" {
+        let associated: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_clusters,json_each(ecs_clusters.document,'$.capacityProviders') p WHERE account=?1 AND region=?2 AND json_extract(ecs_clusters.document,'$.status')='ACTIVE' AND p.value=?3)",params![ctx.account,ctx.region,name],|r|r.get(0))?;
+        if associated {
+            return Err(Error::new(
+                "ResourceInUseException",
+                "Disassociate the capacity provider from clusters before deleting it",
+            ));
+        }
+        doc["status"] = json!("INACTIVE");
+        doc["updateStatus"] = json!("DELETE_COMPLETE");
+    } else {
+        if doc["status"] != "ACTIVE" {
+            return Err(invalid("Capacity provider is inactive"));
+        }
+        if input.get("managedInstancesProvider").is_some() {
+            return Err(Error::unsupported(
+                "ECS Managed Instances capacity providers",
+            ));
+        }
+        let config = input
+            .get("autoScalingGroupProvider")
+            .ok_or_else(|| invalid("autoScalingGroupProvider is required"))?;
+        doc["autoScalingGroupProvider"] = asg(config, doc.get("autoScalingGroupProvider"))?;
+        let group = required(&doc["autoScalingGroupProvider"], "autoScalingGroupArn")?;
+        let prefix = format!(
+            "arn:{}:autoscaling:{}:{}:autoScalingGroup:",
+            ctx.partition(),
+            ctx.region,
+            ctx.account
+        );
+        if group.starts_with("arn:")
+            && (!group.starts_with(&prefix) || !group.contains(":autoScalingGroupName/"))
+        {
+            return Err(invalid(
+                "Auto Scaling group ARN must belong to this account and Region",
+            ));
+        }
+        let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_capacity_providers WHERE account=?1 AND region=?2 AND arn!=?3 AND json_extract(document,'$.status')!='INACTIVE' AND json_extract(document,'$.autoScalingGroupProvider.autoScalingGroupArn')=?4)",params![ctx.account,ctx.region,required(&doc,"capacityProviderArn")?,group],|r|r.get(0))?;
+        if used {
+            return Err(invalid(
+                "Auto Scaling group already has a capacity provider",
+            ));
+        }
+
+        doc["updateStatus"] = json!(if action == "CreateCapacityProvider" {
+            "CREATE_COMPLETE"
+        } else {
+            "UPDATE_COMPLETE"
+        });
+    }
+    save(db, ctx, &doc)?;
+    Ok(json!({"capacityProvider":doc}))
 }

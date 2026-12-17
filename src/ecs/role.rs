@@ -103,7 +103,7 @@ pub(super) async fn create(
             if ready { None } else { Some(token) }
         } else if selected(&tx, services)? {
             if existing.is_none() {
-                new_cluster(ctx, input)?;
+                new_cluster(&tx, ctx, input)?;
             }
             let token = journal(&tx, ctx, &owner)?;
             if existing.is_some() {
