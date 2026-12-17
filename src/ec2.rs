@@ -37,6 +37,7 @@ mod prefix_lists;
 mod reservations;
 mod placement;
 mod event_windows;
+mod hosts;
 mod subnet_reservations;
 mod fleets;
 pub(crate) mod templates;
@@ -329,6 +330,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let tx = db.transaction()?;
     let result = match action {
         action if placement::handles(action) => placement::control(&tx, ctx, action, input),
+        action if hosts::handles(action) => hosts::control(&tx, ctx, action, input),
         action if event_windows::handles(action) => event_windows::control(&tx, ctx, action, input),
         "CreateSubnetCidrReservation" | "DeleteSubnetCidrReservation" | "GetSubnetCidrReservations" =>
             subnet_reservations::control(&tx, ctx, action, input),

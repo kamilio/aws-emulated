@@ -1137,6 +1137,7 @@ pub fn kind_for_id(id: &str) -> Result<&'static str, Error> {
         ("i-", "instance"),
         ("pg-", "placement-group"),
         ("iew-", "instance-event-window"),
+        ("h-", "host"),
         ("scr-", "subnet-cidr-reservation"),
         ("cr-", "capacity-reservation"),
         ("fleet-", "fleet"),

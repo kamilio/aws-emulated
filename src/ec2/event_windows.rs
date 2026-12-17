@@ -216,7 +216,10 @@ pub(super) fn control(
                             ));
                         }
                     } else if key == "dedicatedHostIdSet" {
-                        load(db, ctx, "host", target.as_str().unwrap())?;
+                        let host = load(db, ctx, "host", target.as_str().unwrap())?;
+                        if host["state"] != "available" {
+                            return Err(Error::new("IncorrectState", "Host must be available"));
+                        }
                     }
                 }
                 for other in list(db, ctx, KIND)? {
