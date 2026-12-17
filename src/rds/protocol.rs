@@ -97,6 +97,8 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "ReadReplicaDBClusterIdentifiers" => "ReadReplicaDBClusterIdentifier",
                 "DescribeDBLogFiles" => "DescribeDBLogFilesDetails",
                 "DBEngineVersions" => "DBEngineVersion",
+                "DBMajorEngineVersions" => "DBMajorEngineVersion",
+                "SupportedEngineLifecycles" => "SupportedEngineLifecycle",
                 "DBClusters" => "DBCluster",
                 "DBClusterEndpoints" => "DBClusterEndpointList",
                 "DBClusterAutomatedBackups" => "DBClusterAutomatedBackup",

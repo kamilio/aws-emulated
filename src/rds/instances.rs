@@ -958,6 +958,9 @@ pub async fn dispatch_discovered(
     if matches!(action, "CreateDBClusterEndpoint" | "ModifyDBClusterEndpoint" | "DeleteDBClusterEndpoint") {
         return custom_endpoints::dispatch(store, databases, ctx, action, input).await;
     }
+    if action == "DescribeDBMajorEngineVersions" {
+        return engines::major_versions(databases, ctx, input).await;
+    }
     if action == "DescribeDBEngineVersions" {
         return engines::describe(databases, ctx, input).await;
     }

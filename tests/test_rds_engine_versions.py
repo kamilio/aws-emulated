@@ -50,5 +50,5 @@ def test_missing_native_runtime_explains_manual_dependency_configuration(service
     api = client(endpoint)
     response = error('InternalError', api.describe_db_engine_versions, Engine='postgres')
     message = response['Error']['Message']
-    assert 'install PostgreSQL 16 or 17' in message and 'AWS_MOCK_POSTGRES_BIN' in message
+    assert 'install PostgreSQL' in message and 'client tools' in message and 'AWS_MOCK_POSTGRES_BIN' in message
     assert api.describe_db_clusters()['DBClusters'] == []
