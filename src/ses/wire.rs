@@ -261,6 +261,24 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
                 _ => return Err(Error::unsupported("SES identity setting")),
             }
         }
+        ("POST", ["update-configuration-sets"]) => "UpdateConfigurationSet",
+        (method, ["configuration-sets", name, "event-destinations"]) => {
+            input["ConfigurationSetName"] = json!(name);
+            match method {
+                "POST" => "CreateConfigurationSetEventDestination",
+                "GET" => "GetConfigurationSetEventDestinations",
+                _ => return Err(Error::unsupported("SES event destination method")),
+            }
+        }
+        (method, ["configuration-sets", name, "event-destinations", destination]) => {
+            input["ConfigurationSetName"] = json!(name);
+            input["EventDestinationName"] = json!(destination);
+            match method {
+                "PUT" => "UpdateConfigurationSetEventDestination",
+                "DELETE" => "DeleteConfigurationSetEventDestination",
+                _ => return Err(Error::unsupported("SES event destination method")),
+            }
+        }
         ("POST", ["configuration-sets"]) => "CreateConfigurationSet",
         ("POST", ["list-configuration-sets"]) => "ListConfigurationSets",
         (method, ["configuration-sets", name]) => {

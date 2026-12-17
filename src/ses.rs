@@ -6,6 +6,7 @@ mod tenants;
 mod suppression;
 mod endpoints;
 mod contacts;
+mod destinations;
 pub use cognito::deliver as deliver_cognito_email;
 use crate::{Context, Error, Store};
 use base64::{
@@ -452,6 +453,17 @@ pub fn dispatch(
             save(db, ctx, "identity", id, &v)?;
             Ok(json!({}))
         }
+        "CreateConfigurationSetEventDestination" | "UpdateConfigurationSetEventDestination"
+        | "DeleteConfigurationSetEventDestination" | "GetConfigurationSetEventDestinations" => {
+            destinations::handle(db, ctx, action, input)
+        }
+        "UpdateConfigurationSet" => {
+            load(db, ctx, "configuration-set", required(input, "ConfigurationSetName")?)?;
+            if input.get("MessageSecurityOptions").is_some() {
+                return Err(Error::unsupported("SES MessageSecurityOptions"));
+            }
+            Ok(json!({}))
+        }
         "CreateConfigurationSet" => {
             let n = input["ConfigurationSet"]["Name"]
                 .as_str()
@@ -471,7 +483,7 @@ pub fn dispatch(
                 }
             }
             if let Some(options)=input.get("SuppressionOptions"){v["SuppressionOptions"]=suppression::attributes(options,false)?;}
-            for key in ["VdmOptions", "ArchivingOptions"] {
+            for key in ["VdmOptions", "ArchivingOptions", "MessageSecurityOptions"] {
                 if input.get(key).is_some() {
                     return Err(Error::unsupported(&format!("SES {key}")));
                 }
@@ -486,6 +498,9 @@ pub fn dispatch(
                 "configuration-set",
                 required(input, "ConfigurationSetName")?,
             )?;
+            if action == "GetConfigurationSet" {
+                v.as_object_mut().unwrap().remove("EventDestinations");
+            }
             if action == "DescribeConfigurationSet" {
                 let n = v
                     .as_object_mut()
@@ -549,6 +564,17 @@ pub fn dispatch(
                         .and_then(Value::as_bool)
                         .ok_or_else(|| invalid("Expected boolean"))?
                 );
+            } else if matches!(action, "PutConfigurationSetDeliveryOptions" | "PutConfigurationSetTrackingOptions") {
+                let keys: &[&str] = if field == "DeliveryOptions" {
+                    &["TlsPolicy", "SendingPoolName", "MaxDeliverySeconds"]
+                } else { &["CustomRedirectDomain", "HttpsPolicy"] };
+                let mut options = json!({});
+                for key in keys {
+                    if let Some(value) = input.get(*key) { options[*key] = value.clone(); }
+                }
+                if options.as_object().unwrap().is_empty() {
+                    v.as_object_mut().unwrap().remove(field);
+                } else { v[field] = options; }
             } else if let Some(value) = value {
                 v[field] = json!({key:value});
             } else {
@@ -723,6 +749,9 @@ fn configuration_option(field: &str, value: &Value) -> Result<(), Error> {
                 if v.as_str().is_some_and(|s| {
                     ["Require", "Optional", "REQUIRE", "OPTIONAL"].contains(&s)
                 }) => {}
+            ("DeliveryOptions", "SendingPoolName") if v.as_str().is_some_and(|s| !s.is_empty()) => {}
+            ("DeliveryOptions", "MaxDeliverySeconds") if v.as_u64().is_some_and(|n| (300..=50400).contains(&n)) => {}
+            ("TrackingOptions", "HttpsPolicy") if v.as_str().is_some_and(|s| ["REQUIRE", "REQUIRE_OPEN_ONLY", "OPTIONAL"].contains(&s)) => {}
             ("TrackingOptions", "CustomRedirectDomain") if v.as_str().is_some_and(domain) => {}
             _ => return Err(invalid(format!("Unsupported or invalid {field}.{key}"))),
         }
