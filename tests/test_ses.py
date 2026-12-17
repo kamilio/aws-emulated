@@ -86,7 +86,10 @@ def test_simple_raw_and_templated_mail_capture_and_sending_controls(emulator):
     assert inbox(endpoint, id=first) == [records[0]]
     args = dict(Source='sender@example.test', Destination={'ToAddresses': ['reader@example.org']}, Message={'Subject': {'Data': 'blocked'}, 'Body': {'Text': {'Data': 'blocked'}}})
     api.update_configuration_set_sending_enabled(ConfigurationSetName='local', Enabled=False)
-    assert not api.describe_configuration_set(ConfigurationSetName='local')['ReputationOptions']['SendingEnabled']
+    assert 'ReputationOptions' not in api.describe_configuration_set(ConfigurationSetName='local')
+    options = api.describe_configuration_set(ConfigurationSetName='local',
+                                             ConfigurationSetAttributeNames=['reputationOptions'])
+    assert not options['ReputationOptions']['SendingEnabled']
     error('ConfigurationSetSendingPausedException', api.send_email, **args, ConfigurationSetName='local')
     error('SendingPausedException', v2.send_email, FromEmailAddress='sender@example.test', Destination=args['Destination'], Content={'Simple': args['Message']}, ConfigurationSetName='local')
     error('ConfigurationSetDoesNotExist', api.send_email, **args, ConfigurationSetName='missing')
