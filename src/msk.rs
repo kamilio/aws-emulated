@@ -721,7 +721,7 @@ pub async fn handle(
             scram::batch(app, ctx, action, &input).await
         }
         "ListScramSecrets" => scram::list(app, ctx, &input),
-        "UpdateClusterConfiguration" | "UpdateBrokerType" | "RebootBroker" => operations::update(app, ctx, action, &input),
+        "UpdateClusterConfiguration" | "UpdateClusterKafkaVersion" | "UpdateBrokerType" | "RebootBroker" => operations::update(app, ctx, action, &input),
         "UpdateBrokerCount" => operations::scale(app, ctx, &input),
         "UpdateMonitoring" => logging::update(app, ctx, &input).await,
         "UpdateSecurity" => security::update(app, ctx, &input),
@@ -1070,6 +1070,19 @@ fn revision(db: &Connection, arn: &str, revision: i64) -> Result<Value, Error> {
         .ok_or_else(missing)?;
     Ok(serde_json::from_str(&value)?)
 }
+// The local catalog models Kafka API compatibility, not Redpanda binary releases.
+// Existing clusters may carry older version metadata accepted by CreateCluster.
+fn compatible_kafka_versions(source: &str) -> Vec<&'static str> {
+    let parts: Vec<_> = source.split('.').collect();
+    if parts.len() != 3 || !(parts[2] == "x" || parts[2].parse::<u32>().is_ok()) {
+        return Vec::new();
+    }
+    match (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+        (Ok(major), Ok(minor)) if major > 0 && (major, minor) < (3, 9) => vec!["3.9.x"],
+        _ => Vec::new(),
+    }
+}
+
 fn configuration_properties(
     db: &Connection,
     ctx: &Context,
@@ -1649,6 +1662,16 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         }
         "UpdateBrokerStorage" | "UpdateStorage" => {
             aws_mock::msk_storage::update(&tx, ctx, action, input)
+        }
+        "GetCompatibleKafkaVersions" => {
+            let source = if let Some(arn) = input.get("clusterArn") {
+                let info = cluster(&tx, ctx, arn.as_str().filter(|v| !v.is_empty()).ok_or_else(|| bad("Invalid clusterArn"))?)?;
+                serverless::provisioned(&info)?;
+                required(&info["currentBrokerSoftwareInfo"], "kafkaVersion")?.to_owned()
+            } else {
+                "3.9.x".to_owned()
+            };
+            Ok(json!({"compatibleKafkaVersions":[{"sourceVersion":source,"targetVersions":compatible_kafka_versions(&source)}]}))
         }
         "ListKafkaVersions" => {
             if let Some(value) = input.get("maxResults") {

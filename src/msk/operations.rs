@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub(super) fn update(app: &Arc<App>, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let arn = required(input, "clusterArn")?;
     let broker_type=action=="UpdateBrokerType";
+    let kafka_version = action == "UpdateClusterKafkaVersion";
     let reboot = if action == "RebootBroker" {
         let ids = input["brokerIds"].as_array().filter(|v| v.len() == 1)
             .ok_or_else(|| bad("RebootBroker requires exactly one broker ID"))?;
@@ -44,6 +45,27 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, action: &str, input: &Value)
         let previous = configuration_properties(&tx, ctx, info.get("configurationInfo"))?;
         let (target,source,properties)=if reboot.is_some() {
             (json!({}),json!({}),previous.clone())
+        } else if kafka_version {
+            let target = required(input, "targetKafkaVersion")?;
+            let source = required(&info["currentBrokerSoftwareInfo"], "kafkaVersion")?;
+            if !super::compatible_kafka_versions(source).contains(&target) {
+                return Err(bad("Target Kafka version is not a compatible upgrade in the local catalog (3.9.x); native Redpanda binaries are unchanged"));
+            }
+            let configuration = input.get("configurationInfo").or_else(|| info.get("configurationInfo"));
+            let properties = configuration_properties(&tx, ctx, configuration)?;
+            if let Some(configuration) = configuration {
+                let saved = super::configuration(&tx, ctx, required(configuration, "arn")?)?;
+                if let Some(versions) = saved["kafkaVersions"].as_array()
+                    && !versions.is_empty() && !versions.iter().any(|v| v == target)
+                {
+                    return Err(bad("Configuration does not support the target Kafka version"));
+                }
+            }
+            let mut target_info = json!({"kafkaVersion":target});
+            let mut source_info = json!({"kafkaVersion":source});
+            if let Some(configuration) = configuration { target_info["configurationInfo"] = configuration.clone(); }
+            if let Some(configuration) = info.get("configurationInfo") { source_info["configurationInfo"] = configuration.clone(); }
+            (target_info, source_info, properties)
         } else if broker_type {
             let target=required(input,"targetInstanceType")?;
             let parts=target.split('.').collect::<Vec<_>>();
@@ -81,7 +103,7 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, action: &str, input: &Value)
         );
         let operation = json!({"operationArn":operation_arn,"clusterArn":arn,
             "creationTime":timestamp(),"operationState":"UPDATE_IN_PROGRESS",
-            "operationType":if reboot.is_some() {"REBOOT_BROKER"} else if broker_type {"UPDATE_BROKER_TYPE"}else{"UPDATE_CLUSTER_CONFIGURATION"},"sourceClusterInfo":source,
+            "operationType":if reboot.is_some() {"REBOOT_BROKER"} else if broker_type {"UPDATE_BROKER_TYPE"} else if kafka_version {"UPDATE_CLUSTER_KAFKA_VERSION"}else{"UPDATE_CLUSTER_CONFIGURATION"},"sourceClusterInfo":source,
             "targetClusterInfo":target});
         tx.execute("INSERT INTO msk_operations(account,region,arn,cluster_arn,info) VALUES (?1,?2,?3,?4,?5)",
             params![ctx.account,ctx.region,operation_arn,arn,operation.to_string()])?;
@@ -104,18 +126,23 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, action: &str, input: &Value)
     let task = tokio::spawn(async move {
         let result = if let Some(index) = reboot {
             task_app.brokers.reboot(&task_arn, &brokers, index).await
-        } else if broker_type {
+        } else if broker_type || kafka_version {
             // Local types model the AWS control plane, not new host CPU/memory
             // allocations. Require every actual broker to be ready before success.
-            tracing::info!(arn=%task_arn,"MSK broker type uses best-effort local CPU/memory sizing; native processes and data stay in place");
+            if kafka_version {
+                tracing::info!(arn=%task_arn,"MSK Kafka version update models API compatibility metadata only; native Redpanda binary and protocol behavior are unchanged");
+            } else {
+                tracing::info!(arn=%task_arn,"MSK broker type uses best-effort local CPU/memory sizing; native processes and data stay in place");
+            }
             async {
                 if brokers.is_empty() {return Err(runtime_error("No native brokers are registered"));}
                 for broker in &brokers {
                     let response=task_app.brokers.http.get(format!("http://127.0.0.1:{}/v1/status/ready",broker.admin))
                         .send().await.and_then(reqwest::Response::error_for_status).map_err(runtime_error)?;
                     let ready:Value=response.json().await.map_err(runtime_error)?;
-                    if ready["status"]!="ready" {return Err(runtime_error("Native broker is not ready for a type update"));}
+                    if ready["status"]!="ready" {return Err(runtime_error("Native broker is not ready for an update"));}
                 }
+                if kafka_version { task_app.brokers.configure(&brokers, &properties).await?; }
                 Ok(())
             }.await
         } else {task_app.brokers.configure(&brokers, &properties).await};
@@ -357,6 +384,13 @@ pub(super) fn finish(
                     operation["targetClusterInfo"]["numberOfBrokerNodes"].clone();
             } else if operation["operationType"] == "UPDATE_BROKER_TYPE" {
                 info["brokerNodeGroupInfo"]["instanceType"]=operation["targetClusterInfo"]["instanceType"].clone();
+            } else if operation["operationType"] == "UPDATE_CLUSTER_KAFKA_VERSION" {
+                info["currentBrokerSoftwareInfo"]["kafkaVersion"] = operation["targetClusterInfo"]["kafkaVersion"].clone();
+                if let Some(target) = operation["targetClusterInfo"].get("configurationInfo") {
+                    info["configurationInfo"] = target.clone();
+                    info["currentBrokerSoftwareInfo"]["configurationArn"] = target["arn"].clone();
+                    info["currentBrokerSoftwareInfo"]["configurationRevision"] = target["revision"].clone();
+                }
             } else if operation["operationType"] == "UPDATE_SECURITY" {
                 for field in ["clientAuthentication", "encryptionInfo"] {
                     if let Some(value) = operation["targetClusterInfo"].get(field) {
@@ -380,7 +414,7 @@ pub(super) fn finish(
             operation["errorInfo"] = json!({"errorCode":error.code,"errorString":error.message});
             info["state"] = json!(if usable { "ACTIVE" } else { "FAILED" });
             if !usable {
-                info["stateInfo"] = json!({"code":if operation["operationType"] == "UPDATE_SECURITY" {"SECURITY_UPDATE_FAILED"} else if operation["operationType"]=="UPDATE_BROKER_TYPE" {"BROKER_TYPE_UPDATE_FAILED"} else if operation["operationType"]=="REBOOT_BROKER" {"BROKER_REBOOT_FAILED"} else {"CONFIGURATION_UPDATE_FAILED"},"message":error.message});
+                info["stateInfo"] = json!({"code":if operation["operationType"] == "UPDATE_SECURITY" {"SECURITY_UPDATE_FAILED"} else if operation["operationType"]=="UPDATE_BROKER_TYPE" {"BROKER_TYPE_UPDATE_FAILED"} else if operation["operationType"]=="REBOOT_BROKER" {"BROKER_REBOOT_FAILED"} else if operation["operationType"]=="UPDATE_CLUSTER_KAFKA_VERSION" {"KAFKA_VERSION_UPDATE_FAILED"} else {"CONFIGURATION_UPDATE_FAILED"},"message":error.message});
             }
         }
     }
