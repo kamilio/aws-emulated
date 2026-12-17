@@ -35,7 +35,7 @@ def source_peer(source, tmp_path):
                            single_connection_client=True)
         try:
             wait(peer.ping)
-            peer.execute_command('CLUSTER', 'MEET', endpoint['Address'], endpoint['Port'])
+            assert original('CLUSTER', 'MEET', '127.0.0.1', str(port), str(bus)) == b'+OK'
             primary_id = original('CLUSTER', 'MYID')
             peer_id = peer.execute_command('CLUSTER', 'MYID')
             wait(lambda: peer_id in original('CLUSTER', 'NODES'))
