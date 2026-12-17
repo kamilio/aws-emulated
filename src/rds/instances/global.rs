@@ -594,11 +594,12 @@ async fn finish_transition(
             .remove("GlobalTransition");
         save_cluster(&*store.lock()?, &region, &secondary)?;
     }
+    // Keep the transition retryable until the stable writer endpoint is listening.
+    endpoint(runtime, store, &target_ctx, &target).await?;
     doc["Local"].as_object_mut().unwrap().remove("Transition");
     doc.as_object_mut().unwrap().remove("FailoverState");
     doc["Status"] = json!("available");
     catalog::save(&*store.lock()?, ctx, doc)?;
-    endpoint(runtime, store, &target_ctx, &target).await?;
     if detach && !mysql::engine(&source) {
         let slot = format!(
             "reader_{}",

@@ -43,7 +43,8 @@ def test_global_mysql_promotion_replays_after_native_reset(emulator,mysql,operat
     # not reconnect replication or restore a fresh copy of the old source.
     defaults=state.with_suffix('.rds')/target['Local']['Id']/'mysql-client.cnf'
     def native(statement):
-        result=subprocess.run([mysql[1],'--defaults-file='+str(defaults),'--batch','--skip-column-names','app'],
+        result=subprocess.run([mysql[1],'--defaults-file='+str(defaults),'--batch','--skip-column-names',
+            '--protocol=SOCKET','--socket=/proc/self/cwd/mysql.sock','app'],cwd=defaults.parent/'mysql-data',
             input=statement,text=True,capture_output=True,timeout=15)
         assert result.returncode==0,result.stderr
         return result.stdout.strip()
