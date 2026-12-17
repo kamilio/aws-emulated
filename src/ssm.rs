@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod events;
 mod public;
 mod settings;
+mod documents;
 mod ops_metadata;
 mod ops_items;
 mod authorization;
@@ -80,6 +81,7 @@ fn handle_inner(
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
+        "CreateDocument" | "UpdateDocument" | "DeleteDocument" | "DescribeDocument" | "GetDocument" | "ListDocuments" | "ListDocumentVersions" | "UpdateDocumentDefaultVersion" => documents::handle(&tx, ctx, action, input)?,
         "CreateOpsItem" | "GetOpsItem" | "UpdateOpsItem" | "DeleteOpsItem" | "DescribeOpsItems" | "AssociateOpsItemRelatedItem" | "DisassociateOpsItemRelatedItem" | "ListOpsItemRelatedItems" => {
             ops_items::handle(&tx, ctx, action, input)?
         }
