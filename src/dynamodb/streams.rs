@@ -38,6 +38,8 @@ pub(super) fn configure(
         .ok_or_else(|| invalid("StreamEnabled must be a boolean"))?;
     let current = table.description["StreamSpecification"]["StreamEnabled"] == true;
     if !enabled {
+        let global: bool=db.query_row("SELECT EXISTS(SELECT 1 FROM dynamodb_global_replicas WHERE table_id=?1)",[table.id],|r|r.get(0))?;
+        if global {return Err(invalid("Cannot disable streams on a global table"));}
         close(db, table)?;
         if table.description.get("StreamSpecification").is_none() {
             table.description["StreamSpecification"] = json!({});
@@ -113,7 +115,11 @@ pub(super) fn close(db: &Connection, table: &Table) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(super) fn emit(
+pub(super) fn emit(db: &Connection, table: &Table, key: &str, old: Option<&Value>, new: Option<&Value>, ttl: bool) -> Result<(), Error> {
+    record(db, table, key, old, new, ttl)?;
+    super::global::replicate(db, table, key, new)
+}
+pub(super) fn record(
     db: &Connection,
     table: &Table,
     key: &str,

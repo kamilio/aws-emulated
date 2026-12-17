@@ -14,6 +14,7 @@ mod kinesis;
 #[cfg(feature = "kinesis")]
 pub use kinesis::deliver_pending as deliver_kinesis_pending;
 mod legacy;
+mod global;
 mod pitr;
 mod partiql;
 mod policy;
@@ -158,6 +159,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         // https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html
         "DescribeLimits" => json!({"AccountMaxReadCapacityUnits":80000,"AccountMaxWriteCapacityUnits":80000,"TableMaxReadCapacityUnits":40000,"TableMaxWriteCapacityUnits":40000}),
         "CreateTable" => create(&tx, ctx, input)?,
+        "CreateGlobalTable" | "UpdateGlobalTable" | "DescribeGlobalTable" | "ListGlobalTables" => global::legacy(&tx,ctx,action,input)?,
+        "DescribeGlobalTableSettings" | "UpdateGlobalTableSettings" => global::settings(&tx,ctx,action,input)?,
         "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => policy::handle(&tx, ctx, action, input)?,
         "RestoreTableToPointInTime" => pitr::restore(&tx, ctx, input)?,
         "UpdateContributorInsights" | "DescribeContributorInsights" | "ListContributorInsights" => insights::handle(&tx,ctx,action,input)?,
@@ -243,7 +246,6 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     reject_features(input)?;
                     for field in [
                         "KeySchema",
-                        "ReplicaUpdates",
                         "GlobalSecondaryIndexes",
                         "LocalSecondaryIndexes",
                     ] {
@@ -289,6 +291,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     indexes::update(&mut table, input)?;
                     insights::prune(&tx,&table)?;
                     streams::configure(&tx, ctx, &mut table, input)?;
+                    global::update(&tx,ctx,&mut table,input)?;
                     save(&tx, &table)?;
                     json!({"TableDescription":describe(&tx,&table)?})
                 }
@@ -379,6 +382,7 @@ fn describe(db: &Connection, table: &Table) -> Result<Value, Error> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let mut value = table.description.clone();
+    global::describe(db,table,&mut value)?;
     value["ItemCount"] = json!(count);
     value["TableSizeBytes"] = json!(size);
     for collection in ["GlobalSecondaryIndexes", "LocalSecondaryIndexes"] {
@@ -410,7 +414,7 @@ fn describe(db: &Connection, table: &Table) -> Result<Value, Error> {
     Ok(value)
 }
 fn reject_features(input: &Value) -> Result<(), Error> {
-    for field in ["SSESpecification", "OnDemandThroughput", "WarmThroughput"] {
+    for field in ["SSESpecification", "OnDemandThroughput", "WarmThroughput", "MultiRegionConsistency", "GlobalTableWitnessUpdates"] {
         let Some(value) = input.get(field) else {
             continue;
         };
