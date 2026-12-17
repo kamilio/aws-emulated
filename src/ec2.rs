@@ -35,6 +35,9 @@ mod network;
 mod peering;
 mod prefix_lists;
 mod reservations;
+mod placement;
+mod event_windows;
+mod subnet_reservations;
 mod fleets;
 pub(crate) mod templates;
 pub(crate) use metadata::request as metadata_request;
@@ -325,6 +328,10 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
     let mut db = app.store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        action if placement::handles(action) => placement::control(&tx, ctx, action, input),
+        action if event_windows::handles(action) => event_windows::control(&tx, ctx, action, input),
+        "CreateSubnetCidrReservation" | "DeleteSubnetCidrReservation" | "GetSubnetCidrReservations" =>
+            subnet_reservations::control(&tx, ctx, action, input),
         action if reservations::handles(action) => reservations::control(&tx, ctx, action, input),
         action if privatelink::handles(action) => privatelink::control(&tx, ctx, action, input),
         action if flow_logs::handles(action) => flow_logs::control(&tx, ctx, action, input),
@@ -555,6 +562,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     text(&table, "routeTableId"),
                     &table,
                 )?;
+            }
+            for row in list(&tx, ctx, "subnet-cidr-reservation")?.iter().filter(|r| r["subnetId"] == id) {
+                remove(&tx, ctx, "subnet-cidr-reservation", required(row, "subnetCidrReservationId")?)?;
             }
             remove(&tx, ctx, "subnet", id)?;
             Ok(json!({"return":true}))
@@ -1933,6 +1943,10 @@ fn selected(
             "interface-type" => "interfaceType",
             "instance.group-id" if kind == "instance" => "groupId",
             "instance.group-name" if kind == "instance" => "groupName",
+            "group-arn" if kind == "placement-group" => "groupArn",
+            "strategy" if kind == "placement-group" => "strategy",
+            "spread-level" if kind == "placement-group" => "spreadLevel",
+            "reservationType" if kind == "subnet-cidr-reservation" => "reservationType",
             "group-id" => "groupId",
             "group-name" => "groupName",
             "cidr" | "cidr-block" => "cidrBlock",

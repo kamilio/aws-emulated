@@ -1,5 +1,7 @@
 import os
 
+import boto3
+from botocore.config import Config
 from test_ec2_acls import client, failure
 
 
@@ -66,6 +68,10 @@ def test_event_window_validation_is_atomic_and_force_delete(emulator):
     api.associate_instance_event_window(InstanceEventWindowId=window_id,
                                       AssociationTarget={"InstanceTags": [{"Key": "aws:existing", "Value": "yes"}]})
     api.delete_instance_event_window(InstanceEventWindowId=window_id, ForceDelete=True)
+    # Send out-of-range page sizes to the service instead of rejecting them locally.
+    api = boto3.client("ec2", endpoint_url=endpoint, region_name="us-east-1",
+                       aws_access_key_id="123456789012", aws_secret_access_key="local",
+                       config=Config(parameter_validation=False, retries={"max_attempts": 0}))
     for arguments in [{"MaxResults": 19}, {"MaxResults": 501}, {"NextToken": "bad"},
                       {"Filters": [{"Name": "unknown", "Values": ["x"]}]}]:
         failure("InvalidParameterValue", api.describe_instance_event_windows, **arguments)

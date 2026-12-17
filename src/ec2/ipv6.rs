@@ -311,6 +311,10 @@ pub(super) fn control(
                         "Subnet still has assigned IPv6 addresses",
                     ));
                 }
+                if kind == "subnet" && aws_mock::ec2_catalog::subnet_reservations(db, ctx, text(&resource, key))?
+                    .iter().any(|(net, _)| matches!(net, IpNet::V6(_))) {
+                    return Err(Error::new("DependencyViolation", "Subnet still has IPv6 CIDR reservations"));
+                }
                 resource[ASSOCIATIONS]
                     .as_array_mut()
                     .expect("associations")

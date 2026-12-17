@@ -301,6 +301,28 @@ pub fn interface_groups(
     Ok(json!(groups))
 }
 
+pub fn subnet_reservations(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+) -> Result<Vec<(ipnet::IpNet, bool)>, Error> {
+    let mut query = db.prepare("SELECT json_extract(document,'$.cidr'),json_extract(document,'$.reservationType')='prefix'
+        FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='subnet-cidr-reservation' AND json_extract(document,'$.subnetId')=?3")?;
+    query
+        .query_map(params![ctx.account, ctx.region, id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        })?
+        .map(|row| {
+            let (cidr, prefix) = row?;
+            Ok((
+                cidr.parse()
+                    .map_err(|_| Error::internal("Invalid stored subnet reservation"))?,
+                prefix,
+            ))
+        })
+        .collect()
+}
+
 pub fn allocate_ips(
     db: &Connection,
     ctx: &Context,
@@ -309,6 +331,7 @@ pub fn allocate_ips(
     count: usize,
 ) -> Result<Vec<String>, Error> {
     let range = cidr(text(subnet, "cidrBlock"))?;
+    let reserved = subnet_reservations(db, ctx, text(subnet, "subnetId"))?;
     let first = u32::from(range.network()) + 4;
     let last = u32::from(range.broadcast()) - 1;
     let mut used = std::collections::HashSet::new();
@@ -335,6 +358,12 @@ pub fn allocate_ips(
         if !(first..=last).contains(&u32::from(address)) {
             return Err(invalid("Address is reserved or outside the subnet"));
         }
+        if reserved
+            .iter()
+            .any(|(net, prefix)| *prefix && net.contains(&std::net::IpAddr::V4(address)))
+        {
+            return Err(invalid("Address is reserved for prefix delegation"));
+        }
         if !used.insert(address) {
             return Err(Error::new(
                 "InvalidIPAddress.InUse",
@@ -350,15 +379,27 @@ pub fn allocate_ips(
         ));
     }
     let mut remaining = count;
-    for number in first..=last {
-        if remaining == 0 {
-            break;
-        }
+    let mut number = first;
+    while remaining > 0 && number <= last {
         let address = std::net::Ipv4Addr::from(number);
+        if let Some((ipnet::IpNet::V4(net), _)) = reserved
+            .iter()
+            .find(|(net, _)| net.contains(&std::net::IpAddr::V4(address)))
+        {
+            number = u32::from(net.broadcast()).saturating_add(1);
+            continue;
+        }
+        number += 1;
         if used.insert(address) {
             assigned.push(address.to_string());
             remaining -= 1;
         }
+    }
+    if remaining != 0 {
+        return Err(Error::new(
+            "InsufficientFreeAddressesInSubnet",
+            "Subnet has too few unreserved addresses",
+        ));
     }
     Ok(assigned)
 }
@@ -366,13 +407,39 @@ pub fn allocate_ips(
 pub fn update_subnet_capacity(db: &Connection, ctx: &Context, id: &str) -> Result<(), Error> {
     let mut subnet = load(db, ctx, "subnet", id)?;
     let range = cidr(text(&subnet, "cidrBlock"))?;
-    let used: usize = list(db, ctx, "network-interface")?
+    let first = u32::from(range.network()) + 4;
+    let last = u32::from(range.broadcast()) - 1;
+    let mut available = last - first + 1;
+    let mut prefixes = Vec::new();
+    for (net, prefix) in subnet_reservations(db, ctx, id)? {
+        if let (ipnet::IpNet::V4(net), true) = (net, prefix) {
+            let start = first.max(u32::from(net.network()));
+            let end = last.min(u32::from(net.broadcast()));
+            if start <= end {
+                available -= end - start + 1;
+            }
+            prefixes.push(net);
+        }
+    }
+    // A prefix may cover addresses already in use. Subtract each only once.
+    for eni in list(db, ctx, "network-interface")?
         .iter()
         .filter(|eni| eni["subnetId"] == id)
-        .map(|eni| eni["privateIpAddressesSet"].as_array().map_or(0, Vec::len))
-        .sum();
-    subnet["availableIpAddressCount"] =
-        json!((1u64 << (32 - range.prefix_len())) - 5 - used as u64);
+    {
+        for item in eni["privateIpAddressesSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let ip = text(item, "privateIpAddress")
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| Error::internal("Invalid stored IP address"))?;
+            if !prefixes.iter().any(|net| net.contains(&ip)) {
+                available = available.saturating_sub(1);
+            }
+        }
+    }
+    subnet["availableIpAddressCount"] = json!(available);
     save(db, ctx, "subnet", id, &subnet)
 }
 
@@ -753,6 +820,10 @@ pub fn missing(kind: &str, id: &str) -> Error {
         "internet-gateway" => "InvalidInternetGatewayID.NotFound",
         "egress-only-internet-gateway" => "InvalidGatewayID.NotFound",
         "instance" => "InvalidInstanceID.NotFound",
+        "placement-group" => "InvalidPlacementGroup.Unknown",
+        "instance-event-window" => "InvalidInstanceEventWindowId.NotFound",
+        "host" => "InvalidHostID.NotFound",
+        "subnet-cidr-reservation" => "InvalidSubnetCidrReservationId.NotFound",
         "capacity-reservation" => "InvalidCapacityReservationId.NotFound",
         "fleet" => "InvalidFleetId.NotFound",
         "launch-template" => "InvalidLaunchTemplateId.NotFound",
@@ -1064,6 +1135,9 @@ pub fn kind_for_id(id: &str) -> Result<&'static str, Error> {
         ("igw-", "internet-gateway"),
         ("eigw-", "egress-only-internet-gateway"),
         ("i-", "instance"),
+        ("pg-", "placement-group"),
+        ("iew-", "instance-event-window"),
+        ("scr-", "subnet-cidr-reservation"),
         ("cr-", "capacity-reservation"),
         ("fleet-", "fleet"),
         ("vol-", "volume"),

@@ -35,7 +35,7 @@ pub fn allocate(
         .and_then(|a| text(a, "ipv6CidrBlock").parse::<Ipv6Net>().ok())
         .ok_or_else(|| invalid("Subnet has no associated IPv6 CIDR"))?;
     let first = u128::from(range.network()) + 4;
-    let last = u128::from(range.network()) + (1u128 << (128 - range.prefix_len())) - 2;
+    let last = u128::from(range.broadcast()) - 1;
     let mut used = HashSet::new();
     for interface in list(db, ctx, "network-interface")?
         .iter()
@@ -53,6 +53,7 @@ pub fn allocate(
             );
         }
     }
+    let reserved = subnet_reservations(db, ctx, text(subnet, "subnetId"))?;
     let mut result = Vec::new();
     for ip in requested {
         let ip = ip
@@ -60,6 +61,12 @@ pub fn allocate(
             .map_err(|_| invalid("Invalid IPv6 address"))?;
         if !(first..=last).contains(&u128::from(ip)) {
             return Err(invalid("IPv6 address is reserved or outside the subnet"));
+        }
+        if reserved
+            .iter()
+            .any(|(net, prefix)| *prefix && net.contains(&std::net::IpAddr::V6(ip)))
+        {
+            return Err(invalid("Address is reserved for prefix delegation"));
         }
         if result.contains(&ip.to_string()) {
             continue;
@@ -73,11 +80,21 @@ pub fn allocate(
         result.push(ip.to_string());
     }
     let mut remaining = count;
-    for number in first..=last {
-        if remaining == 0 {
-            break;
-        }
+    let mut number = first;
+    while remaining > 0 && number <= last {
         let ip = Ipv6Addr::from(number);
+        // Skip whole reserved prefixes, including very large IPv6 ranges.
+        if let Some((net, _)) = reserved
+            .iter()
+            .find(|(net, _)| net.contains(&std::net::IpAddr::V6(ip)))
+        {
+            let std::net::IpAddr::V6(end) = net.broadcast() else {
+                unreachable!()
+            };
+            number = u128::from(end).saturating_add(1);
+            continue;
+        }
+        number += 1;
         if used.insert(ip) {
             result.push(ip.to_string());
             remaining -= 1;
