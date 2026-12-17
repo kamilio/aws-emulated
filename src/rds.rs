@@ -403,6 +403,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
                 "DBClusterNotFoundFault"
             } else if kind == "db" {
                 "DBInstanceNotFound"
+            } else if kind == "ri" {
+                "ReservedDBInstanceNotFound"
             } else if kind == "db-proxy" {
                 "DBProxyNotFoundFault"
             } else if kind == "db-proxy-endpoint" {
@@ -528,7 +530,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup") || name.is_empty() {
+    if !matches!(kind, "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup" | "ri") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))

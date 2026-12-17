@@ -24,6 +24,7 @@ mod role;
 mod logging;
 mod engines;
 mod orderable;
+mod reserved;
 mod capabilities;
 mod platform;
 pub(crate) use platform::VERSION as SERVERLESS_V2_PLATFORM_VERSION;
@@ -973,6 +974,9 @@ pub async fn dispatch_discovered(
     }
     if matches!(action, "CreateDBClusterEndpoint" | "ModifyDBClusterEndpoint" | "DeleteDBClusterEndpoint") {
         return custom_endpoints::dispatch(store, databases, ctx, action, input).await;
+    }
+    if matches!(action, "DescribeReservedDBInstances" | "DescribeReservedDBInstancesOfferings" | "PurchaseReservedDBInstancesOffering") {
+        return reserved::dispatch(store, databases, ctx, action, input).await;
     }
     match action {
         "DescribeValidDBInstanceModifications" => return capabilities::modifications(store, ctx, input),

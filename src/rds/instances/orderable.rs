@@ -28,31 +28,7 @@ pub(super) async fn describe(
             continue;
         }
         // Classes are metadata locally; resource enforcement remains best effort.
-        let classes = if aurora {
-            &[
-                "db.r5.large",
-                "db.r5.xlarge",
-                "db.r6g.large",
-                "db.r6g.xlarge",
-                "db.r7g.large",
-                "db.r7g.xlarge",
-                "db.serverless",
-            ][..]
-        } else {
-            &[
-                "db.t3.micro",
-                "db.t3.small",
-                "db.t3.medium",
-                "db.t4g.micro",
-                "db.t4g.small",
-                "db.t4g.medium",
-                "db.m5.large",
-                "db.m6g.large",
-                "db.r5.large",
-                "db.r6g.large",
-            ][..]
-        };
-        for class in classes {
+        for class in classes(engine) {
             if text(input, "DBInstanceClass").is_some_and(|wanted| wanted != *class) {
                 continue;
             }
@@ -85,4 +61,31 @@ pub(super) async fn describe(
         "OrderableDBInstanceOptions",
         options,
     )
+}
+
+pub(super) fn classes(engine: &str) -> &'static [&'static str] {
+    if engine.starts_with("aurora-") {
+        &[
+            "db.r5.large",
+            "db.r5.xlarge",
+            "db.r6g.large",
+            "db.r6g.xlarge",
+            "db.r7g.large",
+            "db.r7g.xlarge",
+            "db.serverless",
+        ][..]
+    } else {
+        &[
+            "db.t3.micro",
+            "db.t3.small",
+            "db.t3.medium",
+            "db.t4g.micro",
+            "db.t4g.small",
+            "db.t4g.medium",
+            "db.m5.large",
+            "db.m6g.large",
+            "db.r5.large",
+            "db.r6g.large",
+        ][..]
+    }
 }
