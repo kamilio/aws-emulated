@@ -671,6 +671,16 @@ impl Store {
         );
         CREATE INDEX IF NOT EXISTS autoscaling_metrics_due ON autoscaling_groups(COALESCE(json_extract(internal,'$.metricMinute'),-1))
             WHERE json_array_length(document,'$.EnabledMetrics')>0;
+        CREATE TABLE IF NOT EXISTS autoscaling_notifications (
+            account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,topic TEXT NOT NULL,types TEXT NOT NULL,
+            PRIMARY KEY(account,region,group_name,topic),
+            FOREIGN KEY(account,region,group_name) REFERENCES autoscaling_groups(account,region,name) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS autoscaling_notification_outbox (
+            id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,topic TEXT NOT NULL,document TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,available INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS autoscaling_notification_ready ON autoscaling_notification_outbox(available,id);
         CREATE TABLE IF NOT EXISTS autoscaling_refreshes (
             id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             FOREIGN KEY(account,region,group_name) REFERENCES autoscaling_groups(account,region,name) ON DELETE CASCADE
