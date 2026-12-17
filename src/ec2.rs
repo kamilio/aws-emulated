@@ -1349,6 +1349,13 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                         }
                         "gatewayId"
                     }
+                    "TransitGatewayId" => {
+                        load(&tx, ctx, "transit-gateway", target)?;
+                        if !transit_routes::attached(&tx, ctx, target, text(&table, "vpcId"))? {
+                            return Err(invalid("Transit gateway is not attached to this route table's VPC"));
+                        }
+                        "transitGatewayId"
+                    }
                     "VpcPeeringConnectionId" => {
                         let connection = load(&tx, ctx, "vpc-peering-connection", target)?;
                         peering::remote(ctx, &connection, text(&table, "vpcId"))?;
@@ -1456,6 +1463,8 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                                 .flatten()
                                 .any(|a| a["vpcId"] == vpc && a["state"] == "attached")
                         })
+                    } else if let Some(id) = route["transitGatewayId"].as_str() {
+                        transit_routes::attached(&tx, ctx, id, vpc.as_str().unwrap_or_default())?
                     } else if let Some(id) = route["natGatewayId"].as_str() {
                         load(&tx, ctx, "natgateway", id).is_ok_and(|g| g["state"] == "available")
                     } else if let Some(id) = route["networkInterfaceId"].as_str() {
