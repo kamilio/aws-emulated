@@ -11,6 +11,7 @@ mod client;
 mod cluster;
 mod endpoints;
 mod engine;
+mod events;
 mod iam;
 mod network;
 mod rbac;
@@ -60,6 +61,7 @@ fn handle_checked(
     let tx = db.transaction()?;
     network::recheck(&tx, ctx, prepared)?;
     let result = match action {
+        "DescribeEvents" => events::describe(&tx, ctx, input)?,
         "DescribeSnapshots" => snapshots::describe(&tx, ctx, input)?,
         "CreateCacheSubnetGroup" | "ModifyCacheSubnetGroup" => {
             let name = name(input, "CacheSubnetGroupName")?;
@@ -483,10 +485,18 @@ fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error>
     .collect()
 }
 fn save(db: &Connection, ctx: &Context, kind: &str, name: &str, doc: &Value) -> Result<(), Error> {
+    let previous: Option<String> = db.query_row("SELECT document FROM elasticache_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4", params![ctx.account,ctx.region,kind,name], |r| r.get(0)).optional()?;
+    let previous = previous.map(|doc| serde_json::from_str::<Value>(&doc)).transpose()?;
+    events::record(db, ctx, kind, name, previous.as_ref(), Some(doc))?;
     db.execute("INSERT INTO elasticache_resources(account,region,kind,name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,kind,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,kind,name,doc.to_string()])?;
     Ok(())
 }
 fn remove(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
+    match load(db, ctx, kind, name) {
+        Ok(previous) => events::record(db, ctx, kind, name, Some(&previous), None)?,
+        Err(error) if error.status == StatusCode::NOT_FOUND => {},
+        Err(error) => return Err(error),
+    }
     db.execute(
         "DELETE FROM elasticache_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
         params![ctx.account, ctx.region, kind, name],
