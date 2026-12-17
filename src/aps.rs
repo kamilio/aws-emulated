@@ -11,11 +11,13 @@ use base64::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+mod alertmanager;
 mod authorization;
 
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS aps_workspaces(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
         CREATE TABLE IF NOT EXISTS aps_namespaces(account TEXT NOT NULL,region TEXT NOT NULL,workspace TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,workspace,name),FOREIGN KEY(account,region,workspace) REFERENCES aps_workspaces(account,region,id) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS aps_alertmanager(account TEXT NOT NULL,region TEXT NOT NULL,workspace TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,workspace),FOREIGN KEY(account,region,workspace) REFERENCES aps_workspaces(account,region,id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS aps_logging(account TEXT NOT NULL,region TEXT NOT NULL,workspace TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,workspace),FOREIGN KEY(account,region,workspace) REFERENCES aps_workspaces(account,region,id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS aps_receipts(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,parameters TEXT NOT NULL,response TEXT NOT NULL,PRIMARY KEY(account,region,token));
         CREATE TABLE IF NOT EXISTS aps_iam_sources(account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,identity_id));")?;
@@ -383,6 +385,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 json!({})
             }
         }
+        "CreateAlertManagerDefinition"
+        | "PutAlertManagerDefinition"
+        | "DescribeAlertManagerDefinition"
+        | "DeleteAlertManagerDefinition" => alertmanager::handle(&tx, ctx, action, input)?,
         "CreateLoggingConfiguration"
         | "UpdateLoggingConfiguration"
         | "DescribeLoggingConfiguration"
@@ -541,6 +547,10 @@ fn request(method: &Method, uri: &Uri, body: &Bytes) -> Result<(&'static str, Va
                 (&Method::GET, []) => "DescribeWorkspace",
                 (&Method::DELETE, []) => "DeleteWorkspace",
                 (&Method::POST, ["alias"]) => "UpdateWorkspaceAlias",
+                (&Method::POST, ["alertmanager", "definition"]) => "CreateAlertManagerDefinition",
+                (&Method::PUT, ["alertmanager", "definition"]) => "PutAlertManagerDefinition",
+                (&Method::GET, ["alertmanager", "definition"]) => "DescribeAlertManagerDefinition",
+                (&Method::DELETE, ["alertmanager", "definition"]) => "DeleteAlertManagerDefinition",
                 (&Method::POST, ["logging"]) => "CreateLoggingConfiguration",
                 (&Method::GET, ["logging"]) => "DescribeLoggingConfiguration",
                 (&Method::PUT, ["logging"]) => "UpdateLoggingConfiguration",
@@ -574,6 +584,9 @@ fn response(action: &str, result: Result<Value, Error>) -> Response {
                 | "CreateRuleGroupsNamespace"
                 | "PutRuleGroupsNamespace"
                 | "DeleteRuleGroupsNamespace"
+                | "CreateAlertManagerDefinition"
+                | "PutAlertManagerDefinition"
+                | "DeleteAlertManagerDefinition"
                 | "CreateLoggingConfiguration"
                 | "UpdateLoggingConfiguration"
                 | "DeleteLoggingConfiguration" => StatusCode::ACCEPTED,
