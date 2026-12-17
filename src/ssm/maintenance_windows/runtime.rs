@@ -17,6 +17,7 @@ impl Worker {
         let mut db = store.lock()?;
         let mut tx = db.transaction()?;
         let now = timestamp();
+        super::super::automation::tick(&tx, endpoint, now)?;
         let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Context, String)> {
             Ok((
                 Context {
@@ -345,11 +346,8 @@ impl Worker {
         call: &mut Value,
         cancel: bool,
     ) -> Result<&'static str, Error> {
-        #[cfg(not(feature = "stepfunctions"))]
-        let _ = cancel;
-        #[cfg(not(any(feature = "stepfunctions", feature = "lambda")))]
-        let _ = (db, ctx, &call);
         match required(task, "Type")? {
+            "AUTOMATION" => automation(db, ctx, task, call, cancel),
             #[cfg(feature = "lambda")]
             "LAMBDA" => self.jobs.advance(db, ctx, required(task, "TaskArn")?, call),
             #[cfg(feature = "stepfunctions")]
@@ -359,6 +357,50 @@ impl Worker {
             ))),
         }
     }
+}
+
+fn automation(
+    db: &Connection,
+    ctx: &Context,
+    task: &Value,
+    call: &mut Value,
+    stop: bool,
+) -> Result<&'static str, Error> {
+    use super::super::automation;
+    if let Some(id) = call["ExecutionId"].as_str() {
+        let mut execution = automation::load(db, ctx, id)?;
+        if stop
+            && matches!(
+                execution["AutomationExecutionStatus"].as_str(),
+                Some("Pending" | "InProgress" | "Waiting" | "Cancelling")
+            )
+        {
+            automation::handle(
+                db,
+                ctx,
+                "StopAutomationExecution",
+                &json!({"AutomationExecutionId": id}),
+            )?;
+            execution = automation::load(db, ctx, id)?;
+        }
+        return Ok(match execution["AutomationExecutionStatus"].as_str() {
+            Some("Success" | "CompletedWithSuccess") => "SUCCESS",
+            Some("Cancelled") => "CANCELLED",
+            Some("TimedOut") => "TIMED_OUT",
+            Some("Failed" | "Rejected" | "CompletedWithFailure" | "Exited") => "FAILED",
+            _ => "IN_PROGRESS",
+        });
+    }
+    let resolved: Value = serde_json::from_str(required(call, "Parameters")?)?;
+    let mut input = json!({"DocumentName": task["TaskArn"]});
+    for key in ["DocumentVersion", "Parameters"] {
+        if let Some(value) = resolved["Automation"].get(key) {
+            input[key] = value.clone();
+        }
+    }
+    let result = automation::handle(db, ctx, "StartAutomationExecution", &input)?;
+    call["ExecutionId"] = result["AutomationExecutionId"].clone();
+    Ok("IN_PROGRESS")
 }
 
 #[cfg(feature = "stepfunctions")]

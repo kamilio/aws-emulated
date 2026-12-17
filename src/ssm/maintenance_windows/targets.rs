@@ -193,6 +193,15 @@ pub(super) fn expand(
                 .into_owned()
         };
         let mut parameters = task["TaskInvocationParameters"].clone();
+        if let Some(values) = parameters["Automation"]["Parameters"].as_object_mut() {
+            for values in values.values_mut() {
+                for value in values.as_array_mut().into_iter().flatten() {
+                    if let Some(text) = value.as_str() {
+                        *value = json!(substitute(text));
+                    }
+                }
+            }
+        }
         for key in ["Input", "Name"] {
             if let Some(text) = parameters["StepFunctions"][key].as_str() {
                 parameters["StepFunctions"][key] = json!(substitute(text));
