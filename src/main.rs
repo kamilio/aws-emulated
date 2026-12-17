@@ -1182,6 +1182,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::ecr::advance_backfills(&app.store, &app.endpoint) {
+                    tracing::error!(%error, "ECR replication backfill failed");
+                }
                 if let Err(error) = aws_mock::ecr::expire(&app.store) {
                     tracing::error!(%error, "ECR lifecycle expiration failed");
                 }

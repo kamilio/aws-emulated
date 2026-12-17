@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+mod backfill;
+pub use backfill::advance_backfills;
 mod blobs;
 mod deployment;
 pub use deployment::workload;
@@ -348,6 +350,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "StartReplicationBackfill" | "StopReplicationBackfill" | "DescribeReplicationBackfillResults"
+        | "ListReplicationBackfills" => backfill::api(&tx, ctx, action, input)?,
         "DescribeRegistry" | "PutReplicationConfiguration" | "DescribeImageReplicationStatus" => {
             replication::api(&tx, ctx, action, input)?
         }

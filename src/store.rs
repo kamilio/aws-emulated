@@ -228,6 +228,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecr_upload_parts (upload TEXT NOT NULL REFERENCES ecr_uploads(id) ON DELETE CASCADE,offset INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(upload,offset));
             CREATE TABLE IF NOT EXISTS ecr_blobs (repository INTEGER NOT NULL REFERENCES ecr_repositories(id) ON DELETE CASCADE,digest TEXT NOT NULL,size INTEGER NOT NULL,PRIMARY KEY(repository,digest));
             CREATE TABLE IF NOT EXISTS ecr_blob_chunks (repository INTEGER NOT NULL,digest TEXT NOT NULL,offset INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(repository,digest,offset),FOREIGN KEY(repository,digest) REFERENCES ecr_blobs(repository,digest) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS ecr_backfills(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS ecr_backfill_registry ON ecr_backfills(account,region,id);
+            CREATE INDEX IF NOT EXISTS ecr_backfill_end ON ecr_backfills(json_extract(document,'$.endedAt'));
+            CREATE TABLE IF NOT EXISTS ecr_backfill_images(seq INTEGER PRIMARY KEY,job TEXT NOT NULL REFERENCES ecr_backfills(id) ON DELETE CASCADE,source INTEGER NOT NULL,name TEXT NOT NULL,digest TEXT NOT NULL,tag TEXT,status TEXT,failure TEXT);
+            CREATE INDEX IF NOT EXISTS ecr_backfill_pending ON ecr_backfill_images(job,status,seq);
+            CREATE INDEX IF NOT EXISTS ecr_backfill_results ON ecr_backfill_images(job,seq);
             CREATE TABLE IF NOT EXISTS ecr_replication(account TEXT NOT NULL,region TEXT NOT NULL,configuration TEXT NOT NULL,PRIMARY KEY(account,region));
             CREATE TABLE IF NOT EXISTS ecr_replication_status(repository INTEGER NOT NULL,digest TEXT NOT NULL,region TEXT NOT NULL,failure TEXT,PRIMARY KEY(repository,digest,region),FOREIGN KEY(repository,digest) REFERENCES ecr_images(repository,digest) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS ecr_account_settings(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(account,region,name));
@@ -2091,6 +2097,7 @@ impl Store {
         #[cfg(feature = "ssm")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS ssm_iam_sources(account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,identity_id));
+            CREATE TABLE IF NOT EXISTS ssm_ops_items(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
             CREATE TABLE IF NOT EXISTS ssm_ops_metadata(account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS ssm_parameters (
                 account TEXT NOT NULL,

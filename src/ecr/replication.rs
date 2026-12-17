@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-fn configuration(db: &Connection, ctx: &Context) -> Result<Value, Error> {
+pub(super) fn configuration(db: &Connection, ctx: &Context) -> Result<Value, Error> {
     let stored: Option<String> = db
         .query_row(
             "SELECT configuration FROM ecr_replication WHERE account=?1 AND region=?2",
@@ -107,7 +107,7 @@ pub(super) fn api(
     Ok(json!({"replicationConfiguration":config}))
 }
 
-fn destinations<'a>(
+pub(super) fn destinations<'a>(
     config: &'a Value,
     name: &str,
     deleting: bool,
@@ -179,15 +179,27 @@ pub(super) fn push(
             region: region.into(),
             ..ctx.clone()
         };
-        db.execute_batch("SAVEPOINT replicate_image")?;
-        let failure = copy_image(db, &target, name, source, digest, tag).err();
-        if failure.is_some() {
-            db.execute_batch("ROLLBACK TO replicate_image")?;
-        }
-        db.execute_batch("RELEASE replicate_image")?;
-        db.execute("INSERT INTO ecr_replication_status(repository,digest,region,failure) VALUES(?1,?2,?3,?4) ON CONFLICT(repository,digest,region) DO UPDATE SET failure=excluded.failure",params![source,digest,region,failure.map(|e|e.code)])?;
+        replicate(db, &target, name, source, digest, tag)?;
     }
     Ok(())
+}
+
+pub(super) fn replicate(
+    db: &Connection,
+    target: &Context,
+    name: &str,
+    source: i64,
+    digest: &str,
+    tag: Option<&str>,
+) -> Result<Option<String>, Error> {
+    db.execute_batch("SAVEPOINT replicate_image")?;
+    let failure = copy_image(db, target, name, source, digest, tag).err();
+    if failure.is_some() {
+        db.execute_batch("ROLLBACK TO replicate_image")?;
+    }
+    db.execute_batch("RELEASE replicate_image")?;
+    db.execute("INSERT INTO ecr_replication_status(repository,digest,region,failure) VALUES(?1,?2,?3,?4) ON CONFLICT(repository,digest,region) DO UPDATE SET failure=excluded.failure",params![source,digest,target.region,failure.as_ref().map(|e|&e.code)])?;
+    Ok(failure.map(|e| e.code))
 }
 
 fn copy_image(
