@@ -998,6 +998,11 @@ async fn dispatch_checked(
     if caches.encrypted.exists() || boolean(input, "AtRestEncryptionEnabled", false)? {
         caches.encrypted.ensure().await.map_err(runtime_error)?;
     }
+    if action == "ExportServerlessCacheSnapshot" {
+        return super::snapshots::export(store, caches, ctx, input,
+            #[cfg(feature = "discovery")] services,
+        ).await;
+    }
     if action == "CreateCacheCluster"
         || action == "CreateReplicationGroup" && text(input, "ClusterMode") == Some("disabled")
     {
