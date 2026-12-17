@@ -9,8 +9,11 @@ pub(super) fn dispatch(
     zones: &[Value],
 ) -> Result<(StatusCode, Value), Error> {
     let path = path(uri)?;
-    if path.first().is_none_or(|part| part != "v2") || !matches!(path.get(1).map(String::as_str), Some("apis" | "tags" | "vpclinks")) {
+    if path.first().is_none_or(|part| part != "v2") || !matches!(path.get(1).map(String::as_str), Some("apis" | "tags" | "vpclinks" | "domainnames")) {
         return Err(Error::unsupported("API Gateway v2 resource path"));
+    }
+    if path.get(1).is_some_and(|v| v == "domainnames") {
+        return domains::dispatch(db, ctx, method, uri, &path, input);
     }
     if path.get(1).is_some_and(|v| v == "vpclinks") {
         return vpc_links::dispatch(db, ctx, method, uri, &path, input);
@@ -336,6 +339,7 @@ pub(super) fn dispatch(
                             return Err(conflict("Deployment is still referenced by a stage"));
                         }
                         if kind == "stages" {
+                            db.execute("DELETE FROM apigateway_api_mappings WHERE api=?1 AND json_extract(document,'$.stage')=?2", params![api_id,id])?;
                             db.execute("DELETE FROM apigateway_authorizer_generations WHERE api=?1 AND stage=?2", params![api_id,id])?;
                             db.execute("DELETE FROM apigateway_throttle WHERE api=?1 AND stage=?2", params![api_id,id])?;
                         }
@@ -603,8 +607,11 @@ fn tags(
         .collect::<Vec<_>>();
     let id = *parts.get(1).ok_or_else(missing)?;
     let link = parts[0] == "vpclinks";
+    let domain = parts[0] == "domainnames";
     let (mut value, stage) = if link && parts.len() == 2 {
         (vpc_links::load(db, ctx, id)?.0, None)
+    } else if domain && parts.len() == 2 {
+        (domains::load(db, ctx, id)?, None)
     } else if parts[0] == "apis" {
         let value = api(db, ctx, id)?;
         if parts.len() == 4 && parts[2] == "stages" {
@@ -643,6 +650,8 @@ fn tags(
     }
     if link {
         vpc_links::save(db, id, &value)?;
+    } else if domain {
+        domains::save(db, ctx, id, &value)?;
     } else if let Some(stage) = stage {
         save(db, id, "stages", stage, &value)?;
     } else {
