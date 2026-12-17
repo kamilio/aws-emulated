@@ -656,3 +656,90 @@ async fn local_explicit_entrypoint_replaces_image_arguments_and_preserves_comman
         assert!(error.message.contains("entryPoint"), "{error:?}");
     }
 }
+
+#[cfg(all(feature = "scheduler", feature = "stepfunctions", feature = "iam", feature = "sts"))]
+#[tokio::test]
+async fn scheduled_workflow_waits_for_local_cleanup_and_observes_failed_exit() {
+    use aws_mock::{scheduler, stepfunctions};
+    for (job, exit_code, expected) in [("success", 0, "SUCCEEDED"), ("failure", 7, "FAILED")] {
+        let fixture = Fixture::new();
+        for (name, service, actions) in [
+            ("scheduler", "scheduler.amazonaws.com", json!(["states:StartExecution"])),
+            ("workflows", "states.amazonaws.com", json!(["ecs:RunTask", "ecs:DescribeTasks", "ecs:StopTask", "ecs:TagResource"])),
+        ] {
+            aws_mock::iam::handle(&fixture.store, &fixture.ctx, "CreateRole", &json!({
+                "RoleName":name, "AssumeRolePolicyDocument":json!({"Version":"2012-10-17", "Statement":[{
+                    "Effect":"Allow", "Principal":{"Service":service}, "Action":"sts:AssumeRole"
+                }]}).to_string()
+            })).unwrap();
+            aws_mock::iam::handle(&fixture.store, &fixture.ctx, "PutRolePolicy", &json!({
+                "RoleName":name, "PolicyName":"cleanup", "PolicyDocument":json!({"Version":"2012-10-17", "Statement":[{
+                    "Effect":"Allow", "Action":actions, "Resource":"*"
+                }]}).to_string()
+            })).unwrap();
+        }
+        std::fs::write(fixture.root.join(format!("{job}.expired")), "expired data").unwrap();
+        let definition = fixture.definition("test:local", &format!(
+            "rm -f \"$JOB.expired\"; printf completed > \"$JOB.receipt\"; printf '%s\\n' \"$JOB\"; exit {exit_code}"
+        ));
+        let machine = stepfunctions::handle(&fixture.store, &fixture.ctx, "CreateStateMachine", &json!({
+            "name":"cleanup", "roleArn":"arn:aws:iam::123456789012:role/workflows",
+            "definition":json!({"StartAt":"Cleanup", "States":{"Cleanup":{
+                "Type":"Task", "Resource":"arn:aws:states:::ecs:runTask.sync", "End":true,
+                "Parameters":{"Cluster":"local", "TaskDefinition":definition,
+                    "Overrides":{"ContainerOverrides":[{"Name":"main", "Environment":[{"Name":"JOB", "Value.$":"$.job"}]}]}}
+            }}}).to_string()
+        })).unwrap()["stateMachineArn"].clone();
+        let response = scheduler::handle(&fixture.store, &fixture.ctx, &axum::http::Method::POST,
+            &"/schedules/cleanup".parse().unwrap(), &axum::http::HeaderMap::new(),
+            json!({"ScheduleExpression":"rate(1 hour)", "FlexibleTimeWindow":{"Mode":"OFF"},
+                "Target":{"Arn":machine, "RoleArn":"arn:aws:iam::123456789012:role/scheduler", "Input":json!({"job":job}).to_string()}
+            }).to_string().into());
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(status.is_success(), "{}", String::from_utf8_lossy(&body));
+        assert_eq!(scheduler::tick(&fixture.store, &fixture.ctx.endpoint, &fixture.tasks).unwrap(), 1);
+        let list = stepfunctions::handle(&fixture.store, &fixture.ctx, "ListExecutions", &json!({"stateMachineArn":machine})).unwrap();
+        assert_eq!(list["executions"].as_array().unwrap().len(), 1);
+        let execution = list["executions"][0]["executionArn"].clone();
+        let describe = || stepfunctions::handle(&fixture.store, &fixture.ctx, "DescribeExecution", &json!({"executionArn":execution})).unwrap();
+        stepfunctions::tick(&fixture.store).unwrap();
+        let delivery = stepfunctions::claim_ecs_task(&fixture.store, &fixture.ctx.endpoint).unwrap().expect("workflow ECS admission");
+        delivery.deliver(&fixture.store, &fixture.tasks, #[cfg(feature = "discovery")] None).await.unwrap();
+        assert_eq!(describe()["status"], "RUNNING", "sync must wait for the installed program");
+        let tasks = fixture.tasks.handle(&fixture.ctx, "ListTasks", &json!({"cluster":"local"})).unwrap();
+        assert_eq!(tasks["taskArns"].as_array().unwrap().len(), 1);
+        let task = json!({"taskArn":tasks["taskArns"][0]});
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            fixture.tasks.tick().await.unwrap();
+            if let Some(delivery) = stepfunctions::claim_ecs_task(&fixture.store, &fixture.ctx.endpoint).unwrap() {
+                delivery.deliver(&fixture.store, &fixture.tasks, #[cfg(feature = "discovery")] None).await.unwrap();
+            }
+            stepfunctions::tick(&fixture.store).unwrap();
+            if describe()["status"] != "RUNNING" { break; }
+            assert!(Instant::now() < deadline, "workflow did not settle: {}", describe());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let result = describe();
+        assert_eq!(result["status"], expected, "{result}");
+        let stopped = fixture.read(&task);
+        assert_eq!(stopped["lastStatus"], "STOPPED");
+        assert_eq!(stopped["containers"][0]["exitCode"], exit_code);
+        assert!(!fixture.root.join(format!("{job}.expired")).exists());
+        assert_eq!(std::fs::read_to_string(fixture.root.join(format!("{job}.receipt"))).unwrap(), "completed");
+        assert_eq!(fixture.events(&task)[0]["message"], job);
+        if exit_code == 0 {
+            let output: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
+            assert_eq!(output["TaskArn"], task["taskArn"]);
+        } else {
+            assert_eq!(result["error"], "States.TaskFailed");
+            let cause: Value = serde_json::from_str(result["cause"].as_str().unwrap()).unwrap();
+            assert_eq!(cause["Containers"][0]["ExitCode"], exit_code);
+        }
+        let history = stepfunctions::handle(&fixture.store, &fixture.ctx, "GetExecutionHistory", &json!({"executionArn":execution})).unwrap();
+        assert!(history["events"].as_array().unwrap().iter().any(|event| event["type"] == "TaskSubmitted"));
+        assert_eq!(scheduler::tick(&fixture.store, &fixture.ctx.endpoint, &fixture.tasks).unwrap(), 0);
+        assert_eq!(stepfunctions::handle(&fixture.store, &fixture.ctx, "ListExecutions", &json!({"stateMachineArn":machine})).unwrap()["executions"].as_array().unwrap().len(), 1);
+    }
+}

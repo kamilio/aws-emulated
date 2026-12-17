@@ -4471,7 +4471,7 @@ exact task-definition image names to local programs:
 }
 ```
 
-Task `command` and environment overrides retain their ECS meaning; explicit
+Task `command` and environment overrides retain their ECS meaning. An explicit
 `entryPoint` replaces the manifest arguments when it names the installed executable
 or its basename, while an omitted or empty entrypoint retains the manifest default. The program
 uses the image's working directory unless the container definition supplies
