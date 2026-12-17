@@ -27,12 +27,14 @@ def test_engine_catalog_filters_match_usable_native_aurora(services, postgres, m
     engine = selected[0]
     assert engine['EngineVersion'].startswith(major+'.')
     assert engine['DBParameterGroupFamily'] == 'aurora-postgresql'+major
-    assert engine['Status'] == 'available' and engine['SupportedEngineModes'] == ['provisioned']
+    assert engine['Status'] == 'available' and engine['SupportedEngineModes'] == ['provisioned', 'serverless']
     assert engine['ExportableLogTypes'] == ['postgresql']
     assert engine['ServerlessV2FeaturesSupport'] == dict(MinCapacity=0, MaxCapacity=256)
     assert api.describe_db_engine_versions(DBParameterGroupFamily=engine['DBParameterGroupFamily'])['DBEngineVersions'] == selected
     assert api.describe_db_engine_versions(Filters=[dict(Name='engine', Values=['aurora-postgresql']),
         dict(Name='engine-mode', Values=['provisioned']), dict(Name='status', Values=['available'])])['DBEngineVersions'] == selected
+    assert api.describe_db_engine_versions(Engine='aurora-postgresql', Filters=[dict(Name='engine-mode', Values=['serverless'])])['DBEngineVersions'] == selected
+    assert api.describe_db_engine_versions(Engine='postgres', Filters=[dict(Name='engine-mode', Values=['serverless'])])['DBEngineVersions'] == []
     assert api.describe_db_engine_versions(Filters=[dict(Name='status', Values=['deprecated'])])['DBEngineVersions'] == []
     error('InvalidParameterValue', api.describe_db_engine_versions, Filters=[dict(Name='unknown', Values=['x'])])
     error('InvalidParameterValue', api.describe_db_engine_versions, MaxRecords=19)

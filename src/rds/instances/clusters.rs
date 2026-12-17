@@ -9,6 +9,7 @@ pub(super) fn is_action(action: &str) -> bool {
             | "RestoreDBClusterToPointInTime"
             | "DescribeDBClusters"
             | "ModifyDBCluster"
+            | "ModifyCurrentDBClusterCapacity"
             | "DeleteDBCluster"
             | "StopDBCluster"
             | "StartDBCluster"
@@ -156,7 +157,7 @@ fn create(
             | "EnableHttpEndpoint"
             | "PreferredBackupWindow"
             | "PreferredMaintenanceWindow" => {}
-            "EngineMode" if value == "provisioned" => {}
+            "EngineMode" if value == "provisioned" || value == "serverless" => {}
             "BackupRetentionPeriod" => { crate::rds::backups::retention(input, 1)?; }
             "StorageEncrypted" => { boolean(input,"StorageEncrypted",false)?; }
             "EnableIAMDatabaseAuthentication"
@@ -165,7 +166,7 @@ fn create(
                 if value == "false" => {}
             "NetworkType" if value == "IPV4" => {}
             "EngineLifecycleSupport" if value == "open-source-rds-extended-support-disabled" => {}
-            "DBClusterParameterGroupName" | "ServerlessV2ScalingConfiguration" => {}
+            "DBClusterParameterGroupName" | "ServerlessV2ScalingConfiguration" | "ScalingConfiguration" => {}
             "ManageMasterUserPassword" => { boolean(input, field, false)?; }
             _ => return Err(Error::unsupported(&format!("RDS CreateDBCluster {field}"))),
         }
@@ -235,7 +236,7 @@ fn create(
     if group["DBParameterGroupFamily"] != family { return Err(invalid("Parameter group family must match the database engine version")); }
     let settings = parameters::settings(&group)?;
     let mut doc = json!({"DBClusterIdentifier":name,"DBClusterArn":arn(ctx,"cluster",&name),"DbClusterResourceId":format!("cluster-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),
-        "Status":"creating","Engine":engine,"EngineVersion":if engine == "aurora-mysql" {text(input,"EngineVersion").or_else(||snapshot.and_then(|doc|text(doc,"EngineVersion"))).unwrap_or(version)} else {version},"EngineMode":"provisioned","MasterUsername":username,"DatabaseName":database,
+        "Status":"creating","Engine":engine,"EngineVersion":if engine == "aurora-mysql" {text(input,"EngineVersion").or_else(||snapshot.and_then(|doc|text(doc,"EngineVersion"))).unwrap_or(version)} else {version},"EngineMode":text(input,"EngineMode").unwrap_or("provisioned"),"MasterUsername":username,"DatabaseName":database,
         "Endpoint":runtime.host,"ReaderEndpoint":readers::endpoint_address(runtime).map(|ip|ip.to_string()).unwrap_or_else(||runtime.host.clone()),"Port":port,"HostedZoneId":"LOCAL","DBClusterMembers":[],"VpcSecurityGroups":[],"AvailabilityZones":[],
         "DBClusterParameterGroup":group_name,"BackupRetentionPeriod":crate::rds::backups::retention(input,1)?,"AllocatedStorage":1,"StorageEncrypted":false,"IAMDatabaseAuthenticationEnabled":false,"MultiAZ":false,
         "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
@@ -250,6 +251,7 @@ fn create(
     let encrypted = snapshot.is_some_and(|source| source["StorageEncrypted"] == true);
     if encrypted && text(input,"StorageEncrypted") == Some("false") { return Err(invalid("An encrypted snapshot cannot be restored without encryption")); }
     doc["StorageEncrypted"] = json!(boolean(input,"StorageEncrypted",encrypted)?);
+    capacity::configure(input,&mut doc)?;
     if let Some(scaling) = scaling(input, None)? { doc["ServerlessV2ScalingConfiguration"] = scaling; }
     if input.get("DatabaseName").is_none() && origin.is_none_or(|doc| doc["Local"]["DatabaseName"].is_null()&&doc["DatabaseName"].is_null()) && global_catalog.as_ref().is_none_or(|doc|doc.get("DatabaseName").is_none()) {
         doc.as_object_mut().unwrap().remove("DatabaseName");
@@ -904,6 +906,7 @@ pub(super) async fn dispatch(
                         "DeleteDBCluster" | "StopDBCluster" | "StartDBCluster" | "RebootDBCluster" | "FailoverDBCluster",
                         "DBClusterIdentifier",
                     ) => {}
+                    ("ModifyCurrentDBClusterCapacity", "DBClusterIdentifier" | "Capacity" | "SecondsBeforeTimeout" | "TimeoutAction") => {},
                     ("FailoverDBCluster", "TargetDBInstanceIdentifier") => {}
                     ("DeleteDBCluster", "SkipFinalSnapshot" | "FinalDBSnapshotIdentifier") => {}
                     ("DeleteDBCluster", "DeleteAutomatedBackups") => {
@@ -931,6 +934,11 @@ pub(super) async fn dispatch(
             }
             e
         })?;
+        if action=="ModifyCurrentDBClusterCapacity" {
+            let result=capacity::modify(input,&mut doc)?;
+            persist(store,ctx,&doc)?;
+            return Ok(result);
+        }
         if http {
             if doc["Status"] != "available" {
                 return Err(Error::new(
@@ -1009,7 +1017,7 @@ pub(super) async fn dispatch(
                 match key.as_str() {
                     "Action" | "Version" | "DBClusterIdentifier" | "MasterUserPassword" => {}
                     key if key == "VpcSecurityGroupIds" || key.starts_with("VpcSecurityGroupIds.") => {}
-                    key if key.starts_with("ServerlessV2ScalingConfiguration.") => {}
+                    key if key.starts_with("ServerlessV2ScalingConfiguration.") || key.starts_with("ScalingConfiguration.") => {}
                     "ApplyImmediately" | "AllowMajorVersionUpgrade" => {
                         boolean(input, key, false)?;
                     }
@@ -1055,6 +1063,7 @@ pub(super) async fn dispatch(
                     _ => return Err(Error::unsupported(&format!("RDS ModifyDBCluster {key}"))),
                 }
             }
+            capacity::configure(input,&mut doc)?;
             if let Some(scaling) = scaling(input, doc.get("ServerlessV2ScalingConfiguration"))? {
                 doc["ServerlessV2ScalingConfiguration"] = scaling;
             }

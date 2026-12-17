@@ -111,7 +111,7 @@ pub(super) async fn catalog(
             let mut entry = json!({"Engine":engine,"EngineVersion":version,
                 "DBParameterGroupFamily":mysql::family(engine,version),"DBEngineDescription":label,
                 "DBEngineVersionDescription":format!("{label} {version}"),"Status":"available",
-                "SupportedEngineModes":["provisioned"],"ValidUpgradeTarget":[],
+                "SupportedEngineModes":if engine.starts_with("aurora-"){json!(["provisioned","serverless"])}else{json!(["provisioned"])},"ValidUpgradeTarget":[],
                 "SupportsLogExportsToCloudwatchLogs":runtime.pglite.is_none(),
                 "ExportableLogTypes":if runtime.pglite.is_none() {vec![if native_engine == "mysql" {"error"} else {"postgresql"}]} else {vec![]},
                 "SupportsReadReplica":aurora || engine=="mysql" || engine=="postgres" && runtime.pglite.is_none()});

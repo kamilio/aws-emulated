@@ -286,6 +286,7 @@ fn create(
     }) {
         return Err(invalid("EngineVersion must match the DB cluster"));
     }
+    if cluster["EngineMode"]=="serverless" { return Err(Error::new("InvalidDBClusterStateFault","Serverless v1 clusters manage capacity without DB instance members")); }
     let class = required(input, "DBInstanceClass")?;
     if class == "db.serverless" && cluster.get("ServerlessV2ScalingConfiguration").is_none() {
         return Err(Error::new("InvalidParameterCombination", "Configure the cluster ServerlessV2ScalingConfiguration before creating a db.serverless member"));

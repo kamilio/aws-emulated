@@ -17,6 +17,7 @@ mod network;
 mod node_types;
 mod rbac;
 mod replication;
+mod migration;
 mod reserved;
 mod global;
 #[cfg(feature = "discovery")]

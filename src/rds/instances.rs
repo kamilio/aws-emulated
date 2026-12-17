@@ -30,6 +30,7 @@ mod platform;
 pub(crate) use platform::VERSION as SERVERLESS_V2_PLATFORM_VERSION;
 mod mysql;
 mod clusters;
+mod capacity;
 mod global;
 mod custom_endpoints;
 mod members;
@@ -938,6 +939,9 @@ pub async fn dispatch_discovered(
         return subscriptions::dispatch(store, ctx, action, input, services).await;
         #[cfg(not(feature = "discovery"))]
         return subscriptions::handle(store, ctx, action, input);
+    }
+    if matches!(action,"DescribePendingMaintenanceActions"|"ApplyPendingMaintenanceAction") {
+        return handle(store,ctx,action,input);
     }
     if action == "CreateDBInstanceReadReplica" {
         let result = read_replicas::create_replica(store, databases, ctx, input, #[cfg(feature = "discovery")] services).await;

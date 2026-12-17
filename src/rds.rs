@@ -18,6 +18,7 @@ mod protocol;
 mod snapshots;
 mod global;
 mod backups;
+mod maintenance;
 pub use protocol::{respond, router};
 
 #[cfg(any(feature = "discovery", all(feature = "secretsmanager", feature = "kms")))]
@@ -63,6 +64,7 @@ fn handle_checked(
     let tx = db.transaction()?;
     network::recheck(&tx, ctx, prepared)?;
     let result = match action {
+        "DescribePendingMaintenanceActions" | "ApplyPendingMaintenanceAction" => maintenance::handle(&tx,ctx,action,input)?,
         "DescribeEvents" => events::describe(&tx, ctx, input)?,
         "DescribeEventCategories" => events::categories(input)?,
         "DescribeDBClusterEndpoints" => {

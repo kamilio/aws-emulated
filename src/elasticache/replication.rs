@@ -349,7 +349,7 @@ async fn reconcile_group(
         save_cluster(store, &primary)?;
     }
     let observed = info(caches, &primary).await?;
-    let global_source=super::global::source(&*store.lock()?,&ctx,&group)?;
+    let global_source=super::migration::upstream(&*store.lock()?,&ctx,&group)?;
     let mut global_ready=true;
     if let Some(source)=global_source {
         let endpoint=&source["CacheNodes"][0]["Endpoint"];
@@ -436,7 +436,10 @@ async fn reconcile_group(
         .as_object_mut()
         .expect("local state")
         .remove("RemovingClusters");
-    group["Status"] = json!(if ready {
+    super::migration::finish(caches,&primary,&mut group).await?;
+    group["Status"] = json!(if super::migration::active(&group) {
+        "migrating"
+    } else if ready {
         "available"
     } else if group["Status"] == "creating" {
         "creating"

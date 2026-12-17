@@ -275,7 +275,7 @@ impl Caches {
             let primary = required(&topology["Local"], "Primary")?;
             let source = if doc["CacheClusterId"] != primary {
                 Some(load(&*store.lock()?, &ctx, "cluster", primary)?)
-            } else { super::global::source(&*store.lock()?, &ctx, &topology)? };
+            } else { super::migration::upstream(&*store.lock()?, &ctx, &topology)? };
             if let Some(source) = source {
                 config.push_str(&format!(
                     "replicaof {} {}\n",
@@ -1053,11 +1053,15 @@ async fn dispatch_checked(
         );
     }
     let mut live = caches.children.lock().await;
+    super::migration::guard(&*store.lock()?,ctx,action,input)?;
     if let Err(error) = caches.refresh(store, &mut live).await {
         if error.code != "CacheRuntimeError" {
             return Err(error);
         }
         tracing::warn!(%error, "Cache parameter application remains pending");
+    }
+    if matches!(action,"TestMigration"|"StartMigration"|"CompleteMigration") {
+        return super::migration::dispatch(store,caches,&mut live,ctx,action,input).await;
     }
     if action.contains("GlobalReplicationGroup") {
         return super::global::dispatch(store,caches,&mut live,ctx,action,input).await;
