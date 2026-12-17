@@ -105,7 +105,7 @@ pub(super) async fn cleanup(tasks: &Tasks, task: &Value, internal: &Value) -> Re
     Ok(())
 }
 impl Tasks {
-    /// Resolve an ECS service target through the configured Docker connection.
+    /// Resolve an ECS service target through the configured task runtime.
     pub fn forward_port(
         self: &Arc<Self>,
         ctx: &Context,
@@ -129,18 +129,28 @@ impl Tasks {
             .0
             .lock()
             .map_err(|_| Error::internal("ECS forwarders are poisoned"))?;
-        let row: Option<(String, String)> = self.store.lock()?.query_row(
-            "SELECT arn,internal FROM ecs_tasks WHERE account=?1 AND region=?2 AND (?5 IS NULL OR arn=?5) AND json_extract(internal,'$.network.vpc')=?3 AND json_extract(internal,'$.network.privateIp')=?4 AND json_extract(internal,'$.cleaned')=0 AND json_extract(document,'$.lastStatus') IN ('RUNNING','DEACTIVATING','STOPPING') AND (json_array_length(internal,'$.loadBalancers')>0 OR json_extract(internal,'$.serviceRegistries[0].port') IS NOT NULL OR json_extract(internal,'$.serviceRegistries[0].containerPort') IS NOT NULL)",
-            params![ctx.account,ctx.region,vpc,ip,task], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-        let Some((arn, internal)) = row else {
+        let row: Option<(String, String, String)> = self.store.lock()?.query_row(
+            "SELECT arn,internal,document FROM ecs_tasks WHERE account=?1 AND region=?2 AND (?5 IS NULL OR arn=?5) AND json_extract(internal,'$.network.vpc')=?3 AND json_extract(internal,'$.network.privateIp')=?4 AND json_extract(internal,'$.cleaned')=0 AND json_extract(document,'$.lastStatus') IN ('RUNNING','DEACTIVATING','STOPPING') AND (json_array_length(internal,'$.loadBalancers')>0 OR json_extract(internal,'$.serviceRegistries[0].port') IS NOT NULL OR json_extract(internal,'$.serviceRegistries[0].containerPort') IS NOT NULL)",
+            params![ctx.account,ctx.region,vpc,ip,task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((arn, internal, document)) = row else {
             return Ok(None);
         };
+        let internal: Value = serde_json::from_str(&internal)?;
+        if internal["local"] == true {
+            let task: Value = serde_json::from_str(&document)?;
+            if self.local.is_none() || task["lastStatus"] != "RUNNING" || task["desiredStatus"] != "RUNNING"
+                || !task["containers"].as_array().into_iter().flatten().any(|container|
+                    container["lastStatus"] == "RUNNING" && container["networkBindings"].as_array().into_iter().flatten()
+                        .any(|binding| binding["protocol"] == "tcp" && binding["containerPort"] == port && binding["hostPort"] == port)) {
+                return Err(Error::new("InvalidTarget", "Local ECS target port is not running or declared"));
+            }
+            return Ok(Some("127.0.0.1".into()));
+        }
         if let Some((address, handle)) = listeners.get(&(arn.clone(), port))
             && !handle.is_finished()
         {
             return Ok(Some(address.clone()));
         }
-        let internal: Value = serde_json::from_str(&internal)?;
         let mut socket = None;
         for _ in 0..16 {
             let bytes = uuid::Uuid::new_v4().into_bytes();

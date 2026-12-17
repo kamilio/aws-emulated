@@ -1037,3 +1037,68 @@ async fn local_service_remains_pending_until_init_success() {
     fixture.tasks.handle(&fixture.ctx,"UpdateService",&json!({"cluster":"local","service":"workers","desiredCount":0})).unwrap();
     fixture.stopped(&json!({"taskArn":task})).await;
 }
+
+#[tokio::test]
+async fn local_fixed_tcp_ports_serve_http_and_release_after_service_stop() {
+    let fixture = Fixture::new();
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    std::fs::write(fixture.root.join("index.html"),"installed local HTTP").unwrap();
+    let definition = |mapping: Value, network| ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&json!({"family":"fixture","networkMode":network,"containerDefinitions":[{
+        "name":"main","image":"test:local","command":["-ec",format!("exec /usr/bin/python3 -m http.server {port} --bind 127.0.0.1")],"portMappings":[mapping],"stopTimeout":1
+    }]}));
+    let task_definition = definition(json!({"containerPort":port}),"host").unwrap()["taskDefinition"]["taskDefinitionArn"].clone();
+    fixture.tasks.handle(&fixture.ctx,"CreateService",&json!({"cluster":"local","serviceName":"http","desiredCount":1,"taskDefinition":task_definition})).unwrap();
+    fixture.tasks.tick().await.unwrap();
+    let task = json!({"taskArn":fixture.tasks.handle(&fixture.ctx,"ListTasks",&json!({"cluster":"local"})).unwrap()["taskArns"][0]});
+    assert_eq!(fixture.read(&task)["containers"][0]["networkBindings"],json!([{"bindIP":"127.0.0.1","containerPort":port,"hostPort":port,"protocol":"tcp"}]));
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(1)).build().unwrap();
+    let endpoint = format!("http://127.0.0.1:{port}/");
+    let deadline = Instant::now()+Duration::from_secs(5);
+    loop {
+        if let Ok(response)=client.get(&endpoint).send().await {
+            assert_eq!(response.text().await.unwrap(),"installed local HTTP"); break;
+        }
+        assert!(Instant::now()<deadline,"local HTTP did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(fixture.tasks.handle(&fixture.ctx,"RunTask",&json!({"cluster":"local","taskDefinition":task_definition})).unwrap_err().message.contains("already assigned"));
+    assert!(fixture.tasks.handle(&fixture.ctx,"UpdateService",&json!({"cluster":"local","service":"http","desiredCount":2})).is_err());
+    assert!(fixture.tasks.handle(&fixture.ctx,"UpdateService",&json!({"cluster":"local","service":"http","forceNewDeployment":true})).unwrap_err().message.contains("stop-before-start"));
+    fixture.tasks.handle(&fixture.ctx,"UpdateService",&json!({"cluster":"local","service":"http","forceNewDeployment":true,"deploymentConfiguration":{"minimumHealthyPercent":0,"maximumPercent":100}})).unwrap();
+    let replacement_deadline=Instant::now()+Duration::from_secs(5);
+    loop {
+        fixture.tasks.tick().await.unwrap();
+        let active=fixture.tasks.handle(&fixture.ctx,"ListTasks",&json!({"cluster":"local"})).unwrap();
+        if fixture.read(&task)["lastStatus"]=="STOPPED"
+            && active["taskArns"].as_array().unwrap().iter().any(|arn| arn != &task["taskArn"])
+            && let Ok(response)=client.get(&endpoint).send().await {
+            assert_eq!(response.text().await.unwrap(),"installed local HTTP");
+            break;
+        }
+        assert!(Instant::now()<replacement_deadline,"stop-before-start replacement did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A rejected fixed-port update does not prevent another service from starting.
+    fixture.tasks.handle(&fixture.ctx,"CreateService",&json!({"cluster":"local","serviceName":"other","desiredCount":1,"taskDefinition":fixture.definition("test:local","touch unrelated-ready; sleep 60")})).unwrap();
+    fixture.tasks.tick().await.unwrap();
+    while !fixture.root.join("unrelated-ready").exists() {
+        assert!(Instant::now()<deadline); tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for name in ["http","other"] {
+        fixture.tasks.handle(&fixture.ctx,"UpdateService",&json!({"cluster":"local","service":name,"desiredCount":0})).unwrap();
+    }
+    let tasks=fixture.tasks.handle(&fixture.ctx,"ListTasks",&json!({"cluster":"local"})).unwrap();
+    for arn in tasks["taskArns"].as_array().unwrap() { fixture.stopped(&json!({"taskArn":arn})).await; }
+    assert!(client.get(&endpoint).send().await.is_err());
+    for mapping in [json!({"containerPort":port,"hostPort":0}),json!({"containerPort":port,"hostPort":port+1}),json!({"containerPort":port,"hostPort":port,"protocol":"udp"}),json!({"containerPort":port,"hostPort":port,"containerPortRange":"2000-2001"})] {
+        if let Ok(result)=definition(mapping,"bridge") {
+            assert!(fixture.tasks.handle(&fixture.ctx,"RunTask",&json!({"cluster":"local","taskDefinition":result["taskDefinition"]["taskDefinitionArn"]})).is_err());
+        }
+    }
+    let occupied=std::net::TcpListener::bind(("127.0.0.1",port)).unwrap();
+    let blocked=fixture.run(task_definition,json!({}));
+    assert_eq!(fixture.stopped(&blocked).await["stopCode"],"TaskFailedToStart");
+    drop(occupied);
+}

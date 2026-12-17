@@ -173,7 +173,35 @@ impl Local {
             running: Mutex::new((BTreeMap::new(), BTreeSet::new())),
         })
     }
-    pub(super) fn validate(&self, definition: &Value) -> Result<(), Error> {
+    pub(super) fn validate_service(&self, store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<(), Error> {
+        if !matches!(action, "CreateService" | "UpdateService") { return Ok(()); }
+        let db = store.lock()?;
+        if input["serviceRegistries"].as_array().is_some_and(|v| !v.is_empty())
+            || (balancers::configured(input) && (balancers::source(&db, None)? != "local"
+                || input["loadBalancers"].as_array().into_iter().flatten().any(|v| v.get("advancedConfiguration").is_some()))) {
+            return Err(Error::unsupported("Local ECS remote load balancers, advanced deployments and service discovery"));
+        }
+        let current = if action == "UpdateService" {
+            let cluster = cluster(&db, ctx, input["cluster"].as_str().unwrap_or("default"))?;
+            Some(services::load(&db, ctx, required(&cluster,"clusterArn")?, required(input, "service")?)?.0)
+        } else { None };
+        let selected = input.get("taskDefinition").or_else(|| current.as_ref().and_then(|v| v.get("taskDefinition")));
+        let Some(selected) = selected.and_then(Value::as_str) else { return Ok(()) };
+        let definition = definitions::load(&db, ctx, selected)?;
+        if !definition["containerDefinitions"].as_array().into_iter().flatten().any(|v| v["portMappings"].as_array().is_some_and(|ports| !ports.is_empty())) { return Ok(()); }
+        if input.get("desiredCount").or_else(|| current.as_ref().and_then(|v|v.get("desiredCount"))).and_then(Value::as_u64).unwrap_or(0) > 1 {
+            return Err(Error::unsupported("Local ECS fixed ports support one service task on this host"));
+        }
+        if current.as_ref().is_some_and(|v| input["forceNewDeployment"] == true || definition["taskDefinitionArn"] != v["taskDefinition"])
+            && current.as_ref().is_some_and(|v| v["desiredCount"].as_u64().unwrap_or(0) > 0) {
+            let configuration = input.get("deploymentConfiguration").or_else(|| current.as_ref().and_then(|v|v.get("deploymentConfiguration")));
+            if configuration.is_none_or(|v| v["minimumHealthyPercent"] != 0 || v["maximumPercent"] != 100) {
+                return Err(Error::unsupported("Local ECS fixed ports require stop-before-start deployment (minimumHealthyPercent=0, maximumPercent=100)"));
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn validate(&self, definition: &Value, db: &Connection, count: u64) -> Result<(), Error> {
         let containers = definition["containerDefinitions"]
             .as_array()
             .expect("validated containers");
@@ -183,6 +211,16 @@ impl Local {
                 "ECS image is not registered in the local runtime manifest",
             ))?;
             image.entry_point(c)?;
+            for port in c["portMappings"].as_array().into_iter().flatten() {
+                if c["essential"] == false || port["protocol"] != "tcp" || port["hostPort"] != port["containerPort"]
+                    || port["hostPort"].as_u64().is_none_or(|port| port == 0)
+                    || port.get("containerPortRange").is_some() || port.get("hostPortRange").is_some() {
+                    return Err(Error::unsupported("Local ECS supports fixed matching TCP ports on the essential runtime only"));
+                }
+                if count != 1 { return Err(Error::unsupported("Local ECS fixed ports require one task per host port")); }
+                let occupied: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_tasks t,json_each(t.internal,'$.definition.containerDefinitions') c,json_each(c.value,'$.portMappings') p WHERE json_extract(t.internal,'$.local')=1 AND json_extract(t.internal,'$.cleaned')=0 AND json_extract(p.value,'$.hostPort')=?1)", [port["hostPort"].as_i64()], |r|r.get(0))?;
+                if occupied { return Err(invalid("Local ECS host port is already assigned to a task")); }
+            }
             if let Some(directory) = c.get("workingDirectory").filter(|v| !v.is_null()) {
                 let directory = Path::new(directory.as_str().ok_or_else(|| {
                     invalid("Local ECS workingDirectory must be an existing absolute directory")
@@ -201,7 +239,6 @@ impl Local {
                 "environmentFiles",
                 "mountPoints",
                 "volumesFrom",
-                "portMappings",
             ] {
                 if c.get(key)
                     .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
@@ -243,6 +280,7 @@ impl Local {
             let container = internal["definition"]["containerDefinitions"][index].clone();
             let init = position + 1 < order.len();
             let process_directory = if order.len() == 1 { directory.clone() } else { directory.join(format!("container-{index}")) };
+            let draining = balancers::drain(tasks, &task, &internal)?;
             let mut exit = internal["localExit"].as_i64().map(|v| v as i32);
             let mut failed = internal["localFailure"].as_str().map(str::to_owned);
             if internal["localTaskStarted"] == true && !known.contains(&arn)
@@ -286,6 +324,8 @@ impl Local {
                                 task["startedAt"] = json!(now());
                             }
                             task["containers"][index]["lastStatus"] = json!("RUNNING");
+                            task["containers"][index]["networkBindings"] = json!(container["portMappings"].as_array().into_iter().flatten()
+                                .map(|port| json!({"bindIP":"127.0.0.1","hostPort":port["hostPort"],"containerPort":port["containerPort"],"protocol":"tcp"})).collect::<Vec<_>>());
                             running.insert(arn.clone(), process);
                         }
                         Err(error) => failed = Some(error.message),
@@ -293,7 +333,7 @@ impl Local {
                 }
             }
             if let Some(process) = running.get_mut(&arn) {
-                if task["desiredStatus"] == "STOPPED" && process.stopping.is_none() {
+                if task["desiredStatus"] == "STOPPED" && !draining && process.stopping.is_none() {
                     let _ = killpg(Pid::from_raw(process.pid as i32), Signal::SIGTERM);
                     process.stopping = Some(Instant::now());
                 }
@@ -353,6 +393,7 @@ impl Local {
                     internal[key] = Value::Null;
                 }
             }
+            if stopped { balancers::drain(tasks, &task, &internal)?; }
             if stopped && directory.exists() {
                 fs::remove_dir_all(&directory).map_err(io)?;
             }
@@ -388,6 +429,7 @@ impl Local {
                 }
                 internal["cleaned"] = json!(true);
             }
+            balancers::register(&tx, &task, &internal)?;
             if latest != task {
                 task["version"] = json!(latest["version"].as_u64().unwrap_or(0) + 1);
                 runtime::save_task(&tx, &task)?;
@@ -430,6 +472,11 @@ impl Local {
             .mode(0o700)
             .create(directory)
             .map_err(io)?;
+        for port in container["portMappings"].as_array().into_iter().flatten() {
+            // The installed program owns the listener. Detect an occupied host
+            // port before launching instead of advertising another process.
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port["hostPort"].as_u64().expect("validated port") as u16)).map_err(io)?;
+        }
         let output = fs::OpenOptions::new()
             .create_new(true)
             .append(true)

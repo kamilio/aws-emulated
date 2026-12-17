@@ -109,6 +109,7 @@ impl Tasks {
         action: &str,
         input: &Value,
     ) -> Result<Value, Error> {
+        if let Some(local) = &self.local { local.validate_service(&self.store, ctx, action, input)?; }
         if matches!(action, "CreateCluster" | "DeleteCluster" | "CreateService" | "UpdateService" | "DeleteService" | "ContinueServiceDeployment" | "StopServiceDeployment") {
             super::handle_discovered(&self.store, ctx, action, input, self.discovered.as_ref())
                 .await
@@ -153,6 +154,7 @@ impl Tasks {
         input: &Value,
         service: bool,
     ) -> Result<Value, Error> {
+        if let Some(local) = &self.local { local.validate_service(&self.store, ctx, action, input)?; }
         if !matches!(
             action,
             "RunTask" | "DescribeTasks" | "ListTasks" | "StopTask"
@@ -298,7 +300,7 @@ impl Tasks {
                     ));
                 }
                 validate_run(&launch_request, &definition)?;
-                if let Some(local) = &self.local { local.validate(&definition)?; }
+                if let Some(local) = &self.local { local.validate(&definition, tx, count)?; }
                 secrets::validate_sources(tx, &definition, self.discovery_enabled())?;
                 credentials::validate_source(tx, &definition, self.discovery_enabled())?;
                 let mut service_balancers = json!([]);
@@ -342,7 +344,10 @@ impl Tasks {
                     }
                 }
 
-                if self.local.is_some() && (service_balancers.as_array().is_some_and(|v| !v.is_empty()) || service_registries.as_array().is_some_and(|v| !v.is_empty())) { return Err(Error::unsupported("Local ECS load balancers and service discovery")); }
+                if self.local.is_some() && (service_registries.as_array().is_some_and(|v| !v.is_empty())
+                    || (service_balancers.as_array().is_some_and(|v| !v.is_empty()) && balancer_source != "local")) {
+                    return Err(Error::unsupported("Local ECS remote load balancers and service discovery"));
+                }
                 let mut counts = vec![0; strategy.len()];
                 if service {
                     for (index, provider) in strategy.iter().enumerate() {
