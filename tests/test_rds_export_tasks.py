@@ -1,7 +1,8 @@
 """Native SDK export lifecycle with synthetic local Aurora sources; no data transfer."""
 import json
 import sqlite3
-from datetime import datetime, timedelta, timezone
+import time
+from datetime import datetime, timedelta
 
 import pytest
 from test_rds import client, error
@@ -27,12 +28,6 @@ def task(api, identifier='local-export'):
     return api.describe_export_tasks(ExportTaskIdentifier=identifier)['ExportTasks'][0]
 
 
-def expire(state):
-    with sqlite3.connect(state) as db:
-        db.execute("UPDATE rds_resources SET document=json_set(document,'$.TaskStartTime',?) WHERE kind='export-task'",
-                   ((datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(),))
-
-
 @pytest.mark.parametrize('kind', ['cluster', 'cluster-snapshot', 'snapshot'])
 def test_export_admission_cancel_restart_and_scope(emulator, kind):
     process, endpoint, state = emulator()
@@ -52,7 +47,12 @@ def test_export_admission_cancel_restart_and_scope(emulator, kind):
     assert canceled['Status'] == 'CANCELED' and isinstance(canceled['TaskEndTime'], datetime)
     error('InvalidExportTaskStateFault', api.cancel_export_task, ExportTaskIdentifier='local-export')
     error('ExportTaskAlreadyExistsFault', start, api=api, arn=arn)
-    process.terminate(); process.wait(timeout=15); emulator()
+    # The synthetic source has no database process. Keep only export history across restart.
+    process.terminate()
+    process.wait(timeout=15)
+    with sqlite3.connect(state) as db:
+        db.execute("DELETE FROM rds_resources WHERE kind=? AND name='export-source'", (kind,))
+    emulator()
     assert task(api)['Status'] == 'CANCELED'
     for scoped in [client(endpoint, region='us-west-2'), client(endpoint, account='222222222222')]:
         assert scoped.describe_export_tasks()['ExportTasks'] == []
@@ -66,7 +66,7 @@ def test_export_failure_filters_and_pagination(emulator):
     arn = source(state)
     for i in range(21):
         start(api, arn, identifier=f'export-{i:02d}')
-    expire(state)
+    time.sleep(5)
     failed = task(api, 'export-00')
     assert failed['Status'] == 'FAILED' and failed['PercentProgress'] == 0
     assert failed['TotalExtractedDataInGB'] == 0
