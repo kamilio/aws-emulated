@@ -1,5 +1,6 @@
 mod alarms;
 mod catalog;
+mod lifecycle;
 mod metrics;
 mod policies;
 mod refreshes;
@@ -186,12 +187,16 @@ fn configure(
     checked: &Value,
 ) -> Result<(), Error> {
     for (key, value) in input.as_object().expect("request") {
+        if !create && key.starts_with("LifecycleHookSpecificationList.") {
+            return Err(Error::unsupported(
+                "Use PutLifecycleHook to update lifecycle hooks",
+            ));
+        }
         if [
             "MixedInstancesPolicy.",
             "LaunchConfigurationName",
             "InstanceId",
             "LoadBalancerNames.",
-            "LifecycleHookSpecificationList.",
             "TrafficSources.",
             "InstanceMaintenancePolicy.",
             "AvailabilityZoneImpairmentPolicy.",
@@ -552,6 +557,12 @@ fn handle_checked(
     }
     protect_managed(&tx, ctx, action, input)?;
     let result = match action {
+        "PutLifecycleHook"
+        | "DeleteLifecycleHook"
+        | "DescribeLifecycleHooks"
+        | "DescribeLifecycleHookTypes"
+        | "CompleteLifecycleAction"
+        | "RecordLifecycleActionHeartbeat" => lifecycle::handle(&tx, ctx, action, input)?,
         "DescribeAccountLimits" => {
             let count: i64 = tx.query_row(
                 "SELECT count(*) FROM autoscaling_groups WHERE account=?1 AND region=?2",
@@ -614,6 +625,7 @@ fn handle_checked(
             role::local(&tx, ctx, &group, checked)?;
             let mut internal = json!({"memberTimes":{},"nextAttempt":0,"createdWithTargets":group["TargetGroupARNs"],"ec2Generation":checked["generation"],"ec2Owner":if checked["remote"]==true {json!("remote")} else {Value::Null}});
             target_catalog::bind(&mut internal, checked);
+            lifecycle::create(&tx, ctx, &group, &mut internal, input)?;
             save(&tx, ctx, &group, &internal)?;
             role::bind(&tx, ctx, &group, checked)?;
             json!({})

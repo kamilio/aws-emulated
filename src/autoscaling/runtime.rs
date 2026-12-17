@@ -264,6 +264,7 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         let mut db = app.store.lock()?;
         let tx = db.transaction()?;
         schedules::tick(&tx, &app.endpoint, chrono::Utc::now().timestamp())?;
+        lifecycle::tick(&tx, &app.endpoint, chrono::Utc::now().timestamp())?;
         let rows = {
             let mut statement = tx.prepare(
             "SELECT account,region,name,document,internal FROM autoscaling_groups ORDER BY name",
@@ -384,6 +385,10 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             }
         }
         if let Some(task) = internal.get("task") {
+            if task["kind"] == "terminate" && lifecycle::waiting(&internal, text(task, "instance"))
+            {
+                continue;
+            }
             if task["readyAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp_millis() {
                 continue;
             }
@@ -429,6 +434,7 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         }
         members.retain(|m| !removed.contains(text(m, "InstanceId")));
         for id in &removed {
+            lifecycle::removed(&tx, &ctx, &mut group, &mut internal, id, now)?;
             internal["memberTimes"]
                 .as_object_mut()
                 .expect("member times")
@@ -473,11 +479,17 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         let desired = group["DesiredCapacity"].as_u64().unwrap_or(0) as usize;
         let grace = group["HealthCheckGracePeriod"].as_i64().unwrap_or(0);
         let unhealthy = members.iter().find(|m| {
-            m["HealthStatus"] == "Unhealthy"
+            m["LifecycleState"] == "InService"
+                && m["HealthStatus"] == "Unhealthy"
                 && (internal["bypassGrace"][text(m, "InstanceId")] == true
                     || now - health_start(&internal, text(m, "InstanceId")) >= grace)
         });
-        let terminate = if deleting {
+        let abandoned = members
+            .iter()
+            .find(|m| internal["lifecycleAbandoned"][text(m, "InstanceId")] == true);
+        let terminate = if abandoned.is_some() {
+            abandoned
+        } else if deleting {
             members.first()
         } else if !suspended(&group, "Terminate") {
             if unhealthy.is_some() && !suspended(&group, "ReplaceUnhealthy") {
@@ -489,7 +501,9 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                     .is_some_and(|policy| policy == "NewestInstance");
                 members
                     .iter()
-                    .filter(|m| m["ProtectedFromScaleIn"] != true)
+                    .filter(|m| {
+                        m["ProtectedFromScaleIn"] != true && m["LifecycleState"] == "InService"
+                    })
                     .min_by_key(|m| {
                         let time = internal["memberTimes"][text(m, "InstanceId")]
                             .as_i64()
@@ -592,6 +606,20 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                 }
                 task
             };
+            let held = if task["kind"] == "terminate" {
+                lifecycle::begin(
+                    &tx,
+                    &ctx,
+                    &mut group,
+                    &mut internal,
+                    required(&task, "instance")?,
+                    false,
+                    &id,
+                    now,
+                )?
+            } else {
+                false
+            };
             let doc = json!({"ActivityId":id,"AutoScalingGroupName":name,"Description":if task["kind"]=="launch"{"Launching an EC2 instance"}else{"Terminating an EC2 instance"},"Cause":if deleting{"Deleting the Auto Scaling group"}else{"Reconciling instance health and desired capacity"},"StartTime":chrono::Utc::now().to_rfc3339(),"StatusCode":"InProgress","Progress":0,"Details":"{}"});
             activity(&tx, &ctx, &name, &id, &doc)?;
             internal["task"] = task.clone();
@@ -606,6 +634,9 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                     owner,
                     remote: false,
                 }));
+            }
+            if held {
+                continue;
             }
             if task["readyAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp_millis() {
                 return Ok(None);
@@ -741,6 +772,16 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                 }
                 group["Instances"].as_array_mut().expect("instances").push(json!({"InstanceId":id,"InstanceType":instance["instanceType"],"AvailabilityZone":instance["placement"]["availabilityZone"],"LifecycleState":"InService","HealthStatus":if instance["instanceState"]["name"]=="running"{"Healthy"}else{"Unhealthy"},"ProtectedFromScaleIn":job.task["protected"],"LaunchTemplate":job.task["template"]}));
                 internal["memberTimes"][id] = json!(now);
+                lifecycle::begin(
+                    &tx,
+                    &job.ctx,
+                    &mut group,
+                    &mut internal,
+                    id,
+                    true,
+                    text(&job.task, "id"),
+                    now,
+                )?;
                 if job.task["healthReplacement"] == true {
                     internal["healthReplacement"]["new"] = json!(id);
                 }
@@ -765,6 +806,12 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                     .as_array_mut()
                     .expect("instances")
                     .retain(|i| i["InstanceId"] != id);
+                if let Some(abandoned) = internal["lifecycleAbandoned"].as_object_mut() {
+                    abandoned.remove(id);
+                }
+                if let Some(actions) = internal["lifecycleActions"].as_array_mut() {
+                    actions.retain(|a| a["instance"] != id);
+                }
                 internal["memberTimes"]
                     .as_object_mut()
                     .expect("member times")
@@ -783,8 +830,16 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                 }
                 doc["Description"] = json!(format!("Terminating EC2 instance: {id}"));
             }
-            internal["lastScale"] = json!(now);
-            doc["StatusCode"] = json!("Successful");
+            doc["StatusCode"] = json!(if job.task["kind"] == "launch"
+                && lifecycle::waiting(&internal, text(&result["instancesSet"][0], "instanceId"))
+            {
+                "MidLifecycleAction"
+            } else {
+                "Successful"
+            });
+            if doc["StatusCode"] == "Successful" {
+                internal["lastScale"] = json!(now);
+            }
             doc.as_object_mut()
                 .expect("activity")
                 .remove("StatusMessage");
@@ -825,7 +880,11 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
             }
         }
     }
-    doc["EndTime"] = json!(chrono::Utc::now().to_rfc3339());
+    if doc["StatusCode"] != "MidLifecycleAction" {
+        doc["EndTime"] = json!(chrono::Utc::now().to_rfc3339());
+    } else {
+        doc["Progress"] = json!(50);
+    }
     activity(&tx, &job.ctx, &job.name, text(&job.task, "id"), &doc)?;
     internal.as_object_mut().expect("internal").remove("task");
     if !job.remote && internal["elbv2Owner"] != "remote" {

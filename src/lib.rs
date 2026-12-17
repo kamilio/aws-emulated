@@ -59,7 +59,7 @@ pub use store::Store;
 
 #[cfg(any(feature = "cli", feature = "sqs", feature = "apigateway", feature = "ec2", feature = "sts"))]
 pub mod protocol;
-#[cfg(any(feature = "logs", feature = "kinesis"))]
+#[cfg(any(feature = "logs", feature = "kinesis", feature = "s3"))]
 mod eventstream;
 
 #[cfg(feature = "pipes")]
@@ -167,6 +167,9 @@ pub mod msk_storage;
 
 #[cfg(feature = "autoscaling")]
 pub mod autoscaling_policy;
+#[cfg(feature = "autoscaling")]
+#[doc(hidden)]
+pub mod autoscaling_lifecycle;
 
 #[cfg(feature = "cloudwatch")]
 pub mod cloudwatch;

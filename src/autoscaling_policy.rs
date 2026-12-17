@@ -205,7 +205,14 @@ fn execute_tracking(
         Some("Scaling policy is disabled")
     } else if alarm.is_some() && suspended {
         Some("AlarmNotification is suspended")
-    } else if !dynamic && honor_cooldown && (cooling || internal.get("task").is_some()) {
+    } else if !dynamic
+        && honor_cooldown
+        && (cooling
+            || internal.get("task").is_some()
+            || internal["lifecycleActions"]
+                .as_array()
+                .is_some_and(|actions| !actions.is_empty()))
+    {
         if alarm.is_none() {
             return Err(Error::new(
                 "ScalingActivityInProgress",

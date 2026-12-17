@@ -153,7 +153,7 @@ pub(in crate::s3) async fn prepare(
             .get("uploadId")
             .map(|id| multipart::load(&db, bucket, key, id))
             .transpose()?;
-        if *method == Method::GET && upload.is_none() && !query.contains_key("uploads") {
+        if (*method == Method::GET || (*method == Method::POST && query.contains_key("select"))) && upload.is_none() && !query.contains_key("uploads") {
             if let Some(object) = load_object(
                 &db,
                 bucket,

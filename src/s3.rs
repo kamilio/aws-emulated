@@ -4,6 +4,7 @@ mod acl;
 mod annotations;
 mod storage;
 mod torrent;
+mod select;
 mod chunked;
 pub mod cloudfront;
 pub(crate) mod cloudfront_logs;
@@ -281,6 +282,7 @@ fn dispatch(
             "The specified bucket is not valid",
         ));
     }
+    if !bucket.is_empty() && !key.is_empty() && query.contains_key("select") { return select::handle(store,ctx,bucket,key,method,&query,headers,body,prepared); }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = if bucket.is_empty() {
@@ -1120,6 +1122,8 @@ fn object_operation(
                 | "continuation-token"
                 | "attributes"
                 | "torrent"
+                | "select"
+                | "select-type"
                 | "retention"
                 | "legal-hold"
                 | "uploads"

@@ -920,6 +920,19 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS logs_anomaly_detectors(
+                arn TEXT NOT NULL PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,
+                group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,
+                document TEXT NOT NULL,tags TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS logs_anomaly_group ON logs_anomaly_detectors(group_id);
+            CREATE INDEX IF NOT EXISTS logs_anomaly_scope ON logs_anomaly_detectors(account,region);
+            CREATE TABLE IF NOT EXISTS logs_anomaly_patterns(
+                detector TEXT NOT NULL REFERENCES logs_anomaly_detectors(arn) ON DELETE CASCADE,
+                pattern_id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(detector,pattern_id));
+            CREATE TABLE IF NOT EXISTS logs_anomalies(
+                detector TEXT NOT NULL REFERENCES logs_anomaly_detectors(arn) ON DELETE CASCADE,
+                id TEXT NOT NULL,pattern_id TEXT NOT NULL,document TEXT NOT NULL,
+                PRIMARY KEY(detector,id),UNIQUE(detector,pattern_id));
             CREATE TABLE IF NOT EXISTS logs_resource_policy_revisions (
                 account TEXT NOT NULL,region TEXT NOT NULL,prefix TEXT NOT NULL,issued INTEGER NOT NULL,
                 PRIMARY KEY(account,region)

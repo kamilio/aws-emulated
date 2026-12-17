@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 mod account_policies;
+mod anomalies;
 mod authorization;
 mod definitions;
 mod delivery;
@@ -249,6 +250,8 @@ fn dispatch_prepared(
     }
     expire_events(db, ctx)?;
     let result = match action {
+        "CreateLogAnomalyDetector"|"DeleteLogAnomalyDetector"|"GetLogAnomalyDetector"|"ListAnomalies"|"ListLogAnomalyDetectors"|"UpdateAnomaly"|"UpdateLogAnomalyDetector"=>anomalies::handle(db,ctx,action,input)?,
+        "TagResource"|"UntagResource"|"ListTagsForResource" if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":anomaly-detector:"))=>anomalies::handle(db,ctx,action,input)?,
         "GetStorageTierPolicy" | "PutStorageTierPolicy" => storage_tier::handle(db,ctx,action,input)?,
         "CreateLookupTable" | "UpdateLookupTable" | "DeleteLookupTable" | "GetLookupTable" | "DescribeLookupTables" => lookup::handle(db,ctx,action,input)?,
         "TagResource" | "UntagResource" | "ListTagsForResource"
