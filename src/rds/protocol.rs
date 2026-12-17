@@ -107,6 +107,7 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "DBInstances" => "DBInstance",
                 "ReadReplicaDBInstanceIdentifiers" => "ReadReplicaDBInstanceIdentifier",
                 "ReadReplicaDBClusterIdentifiers" => "ReadReplicaDBClusterIdentifier",
+                "ReadReplicaIdentifiers" => "ReadReplicaIdentifier",
                 "DescribeDBLogFiles" => "DescribeDBLogFilesDetails",
                 "DBEngineVersions" => "DBEngineVersion",
                 "OrderableDBInstanceOptions" => "OrderableDBInstanceOption",

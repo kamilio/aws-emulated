@@ -37,7 +37,7 @@ pub(super) fn cluster_name(ctx: &Context, value: &str) -> Result<String, Error> 
     }
     Ok(name)
 }
-fn state_error(message: &str) -> Error {
+pub(super) fn state_error(message: &str) -> Error {
     Error::new("InvalidDBClusterStateFault", message)
 }
 pub(super) fn boolean(input: &Value, key: &str, default: bool) -> Result<bool, Error> {
@@ -143,6 +143,7 @@ fn create(
             | "Version"
             | "DBClusterIdentifier"
             | "GlobalClusterIdentifier"
+            | "ReplicationSourceIdentifier"
             | "Engine"
             | "EngineVersion"
             | "MasterUsername"
@@ -464,6 +465,7 @@ pub(super) async fn finish(
     live: &mut HashMap<String, Child>,
     doc: &mut Value,
 ) -> Result<(), Error> {
+    if doc["Local"]["RegionalPromotion"] == true { return regional::finish(runtime,store,ctx,live,doc).await; }
     if doc["Local"].get("BlueGreenSource").is_some() && matches!(text(doc,"Status"),Some("available"|"creating"|"starting"|"rebooting"|"failed")) {
         return blue_green::start_green(runtime,store,ctx,live,doc).await;
     }
@@ -517,6 +519,7 @@ pub(super) async fn finish(
         runtime.remove(doc).await?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;
+        regional::unlink(&tx, ctx, doc)?;
         delete_managed_secret(&tx, ctx, doc)?;
         tx.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='cluster-endpoint' AND json_extract(document,'$.Local.ClusterId')=?3",params![ctx.account,ctx.region,required(&doc["Local"],"Id")?])?;
         tx.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='cluster' AND name=?3",params![ctx.account,ctx.region,required(doc,"DBClusterIdentifier")?])?;
@@ -626,7 +629,7 @@ pub(super) async fn delete_pending(
 ) -> Result<(), Error> {
     let rows = {
         let db = store.lock()?;
-        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='cluster' AND (json_extract(document,'$.Status') IN ('creating','starting','stopping','rebooting','deleting','failing-over') OR json_extract(document,'$.Local.PasswordPending')=1 OR (json_extract(document,'$.Status')='available' AND json_extract(document,'$.Local.ReloadPending')=1) OR (json_extract(document,'$.Local.GlobalSource') IS NOT NULL AND json_extract(document,'$.Status') IN ('available','failed')) OR (json_extract(document,'$.Status') IN ('available','failed') AND (json_extract(document,'$.Local.Reader') IS NOT NULL OR json_extract(document,'$.Local.Readers') IS NOT NULL)))")?;
+        let mut q=db.prepare("SELECT account,region,document FROM rds_resources WHERE kind='cluster' AND (json_extract(document,'$.Status') IN ('creating','starting','stopping','rebooting','deleting','failing-over','promoting') OR json_extract(document,'$.Local.PasswordPending')=1 OR (json_extract(document,'$.Status')='available' AND json_extract(document,'$.Local.ReloadPending')=1) OR (json_extract(document,'$.Local.GlobalSource') IS NOT NULL AND json_extract(document,'$.Status') IN ('available','failed')) OR (json_extract(document,'$.Status') IN ('available','failed') AND (json_extract(document,'$.Local.Reader') IS NOT NULL OR json_extract(document,'$.Local.Readers') IS NOT NULL)))")?;
         q.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -773,7 +776,7 @@ pub(super) async fn dispatch(
     let result = async {
         if matches!(action, "CreateDBCluster" | "RestoreDBClusterFromSnapshot" | "RestoreDBClusterToPointInTime") {
             let version = runtime.version_for(text(input,"Engine").unwrap_or("aurora-postgresql")).await?;
-            let global_source=if action=="CreateDBCluster"{crate::rds::global::prepare(&*store.lock()?,ctx,input)?}else{None};
+            let global_source=if action=="CreateDBCluster"{{ let db = store.lock()?; regional::prepare(&db,ctx,input)?.or(crate::rds::global::prepare(&db,ctx,input)?) }}else{None};
             let point_restore = if action == "RestoreDBClusterToPointInTime" { Some(backups::restore_source(store,runtime,ctx,input,true).await?) } else { None };
             let input = point_restore.as_ref().map(|(_,fields)|fields).unwrap_or(input);
             let snapshot = if action == "RestoreDBClusterFromSnapshot" {
@@ -876,6 +879,7 @@ pub(super) async fn dispatch(
                     crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
                 }
                 crate::rds::global::attach(&tx,ctx,input,&mut doc)?;
+                regional::attach(&tx,ctx,input,&mut doc)?;
                 let sql = if global::secondary(&doc) {String::new()} else if remote { sql.clone() } else { bootstrap(&tx, runtime, ctx, input, &mut doc)? };
                 if !sql.is_empty() { private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?; }
                 save(
@@ -901,6 +905,7 @@ pub(super) async fn dispatch(
         }
         if matches!(action,"DeleteDBCluster"|"StopDBCluster"|"StartDBCluster"|"FailoverDBCluster"|"ModifyDBCluster"|"RebootDBCluster") {
             let current=load(&*store.lock()?,ctx,"cluster",&cluster_name(ctx,required(input,"DBClusterIdentifier")?)?)?;
+            regional::guard(&current, action)?;
             if current.get("GlobalClusterIdentifier").is_some() {
                 if action=="DeleteDBCluster"||matches!(action,"StopDBCluster"|"StartDBCluster"|"FailoverDBCluster") {return Err(crate::rds::global::state("Detach the regional cluster or use the global topology operation"));}
                 if action=="ModifyDBCluster"||action=="RebootDBCluster" {return Err(Error::unsupported("Regional modification or reboot while attached to a global cluster"));}

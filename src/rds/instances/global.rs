@@ -165,6 +165,7 @@ pub(super) async fn dispatch(
                 if source["Local"]["Id"] != old["Local"]["Id"]
                     || source["Status"] != "available"
                     || source.get("GlobalClusterIdentifier").is_some()
+                    || secondary(&source) || source["ReadReplicaIdentifiers"].as_array().is_some_and(|v| !v.is_empty())
                 {
                     return Err(catalog::state(
                         "Source must be an available standalone cluster",
@@ -358,7 +359,7 @@ pub(super) async fn dispatch(
     Ok(json!({"GlobalCluster":public(doc)}))
 }
 
-async fn routes_down(
+pub(super) async fn routes_down(
     runtime: &Databases,
     store: &Store,
     ctx: &Context,
@@ -383,7 +384,7 @@ async fn routes_down(
     }
     Ok(())
 }
-async fn promote(
+pub(super) async fn promote(
     runtime: &Databases,
     live: &mut HashMap<String, Child>,
     doc: &Value,

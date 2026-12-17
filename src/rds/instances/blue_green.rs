@@ -190,6 +190,8 @@ fn supported(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
         || read_replicas::is_replica(doc)
         || read_replicas::has_replicas(doc)
         || doc.get("GlobalClusterIdentifier").is_some()
+        || global::secondary(doc)
+        || doc["ReadReplicaIdentifiers"].as_array().is_some_and(|v| !v.is_empty())
         || doc.get("MasterUserSecret").is_some()
         || doc["BacktrackWindow"].as_u64().unwrap_or(0) > 0
         || doc["Local"].get("NativePort").is_none()

@@ -23,6 +23,7 @@ pub(super) fn configure(input: &Value, doc: &mut Value, creating: bool) -> Resul
         if doc["StorageEncrypted"] == true
             || doc["EngineMode"] == "serverless"
             || input.get("GlobalClusterIdentifier").is_some()
+            || input.get("ReplicationSourceIdentifier").is_some()
         {
             return Err(Error::unsupported(
                 "Native backtrack for encrypted, global or serverless v1 clusters",

@@ -34,6 +34,7 @@ mod capacity;
 mod backtrack;
 mod blue_green;
 mod global;
+mod regional;
 mod custom_endpoints;
 mod members;
 mod transport;
@@ -957,6 +958,7 @@ pub async fn dispatch_discovered(
     if matches!(action,"DescribePendingMaintenanceActions"|"ApplyPendingMaintenanceAction") {
         return handle(store,ctx,action,input);
     }
+    if action == "PromoteReadReplicaDBCluster" { return regional::promote(store, databases, ctx, input).await; }
     if action == "CreateDBInstanceReadReplica" {
         let result = read_replicas::create_replica(store, databases, ctx, input, #[cfg(feature = "discovery")] services).await;
         #[cfg(feature = "discovery")]
