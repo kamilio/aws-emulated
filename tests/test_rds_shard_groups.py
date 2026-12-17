@@ -28,14 +28,17 @@ def describe(api, name='shards'):
     return api.describe_db_shard_groups(DBShardGroupIdentifier=name)['DBShardGroups'][0]
 
 
-def test_shard_lifecycle_tags_scope_and_persistence(emulator):
-    process, endpoint, database = emulator()
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL')
+def test_shard_lifecycle_tags_scope_and_persistence(emulator, postgres):
+    process, endpoint, _ = emulator('--postgres-bin', str(postgres))
     api = client(endpoint)
-    cluster(database)
+    parent = api.create_db_cluster(DBClusterIdentifier='limitless', Engine='aurora-postgresql',
+        MasterUsername='developer', MasterUserPassword='local-password', BackupRetentionPeriod=0,
+        ClusterScalabilityType='limitless')['DBCluster']
     first = create(api, Tags=[{'Key': 'purpose', 'Value': 'test'}], ComputeRedundancy=2)
     assert first['Status'] == 'available'
     assert first['ComputeRedundancy'] == 2 and first['MaxACU'] == 64
-    assert first['Endpoint'] == '127.0.0.1'
+    assert first['Endpoint'] == parent['Endpoint']
     assert describe(api, 'SHARDS')['DBShardGroupResourceId'] == first['DBShardGroupResourceId']
     error('DBShardGroupAlreadyExistsFault', create, api=api)
     error('MaxDBShardGroupLimitReached', create, api=api, name='second')
@@ -53,6 +56,8 @@ def test_shard_lifecycle_tags_scope_and_persistence(emulator):
     assert api.delete_db_shard_group(DBShardGroupIdentifier='shards')['Status'] == 'deleting'
     error('DBShardGroupNotFoundFault', describe, api=api)
     assert create(api)['DBShardGroupResourceId'] != first['DBShardGroupResourceId']
+    api.delete_db_shard_group(DBShardGroupIdentifier='shards')
+    api.delete_db_cluster(DBClusterIdentifier='limitless', SkipFinalSnapshot=True)
 
 
 def test_shard_validation_dependencies_filters_and_pagination(emulator):
