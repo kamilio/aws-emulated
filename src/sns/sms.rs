@@ -142,7 +142,7 @@ pub(super) fn handle(
         let mut statement=db.prepare("SELECT phone,status FROM sns_sms_sandbox_numbers WHERE partition=?1 AND account=?2 AND region=?3 AND phone>?4 ORDER BY phone LIMIT ?5")?;
         let mut rows = statement
             .query_map(
-                params![ctx.partition(), ctx.account, ctx.region, after, limit + 1],
+                params![ctx.partition(), ctx.account, ctx.region, after, limit as i64 + 1],
                 |r| Ok(json!({"PhoneNumber":r.get::<_,String>(0)?,"Status":r.get::<_,String>(1)?})),
             )?
             .collect::<Result<Vec<_>, _>>()?;

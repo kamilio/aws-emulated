@@ -343,7 +343,7 @@ pub(crate) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
                 unit.to_owned(),
             ));
         }
-        contributors::managed::observe(db,ctx,namespace,datum,timestamp,&samples)?;
+        contributors::managed::observe(db,ctx,&namespace,datum,timestamp,&samples)?;
         for (count, sum, min, max) in samples {
             db.execute("INSERT INTO cloudwatch_samples(metric,timestamp,unit,resolution,sample_count,sum,minimum,maximum) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![metric,timestamp,unit,resolution,count,sum,min,max])?;
         }
