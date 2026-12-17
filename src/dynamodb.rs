@@ -2,6 +2,8 @@
 pub(crate) mod authorization;
 mod backups;
 mod exports;
+mod imports;
+pub use imports::import_pending;
 pub use exports::export_pending;
 mod expressions;
 mod indexes;
@@ -133,6 +135,15 @@ struct Table {
     tags: Map<String, Value>,
 }
 
+impl Table {
+    fn available(&self) -> Result<(), Error> {
+        if self.description["TableStatus"] == "CREATING" {
+            return Err(Error::new("ResourceInUseException", "Table import is in progress"));
+        }
+        Ok(())
+    }
+}
+
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     legacy::validate_generation(input)?;
     expire(store)?;
@@ -146,6 +157,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "CreateTable" => create(&tx, ctx, input)?,
         "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => policy::handle(&tx, ctx, action, input)?,
         "RestoreTableToPointInTime" => pitr::restore(&tx, ctx, input)?,
+        "ImportTable" | "DescribeImport" | "ListImports" => imports::handle(&tx,ctx,action,input)?,
         "ExportTableToPointInTime" | "DescribeExport" | "ListExports" => exports::handle(&tx, ctx, action, input)?,
         "CreateBackup" | "DescribeBackup" | "ListBackups" | "DeleteBackup" | "RestoreTableFromBackup" => backups::handle(&tx, ctx, action, input)?,
         "TransactGetItems" | "TransactWriteItems" => transactions::handle(&tx, ctx, action, input, None)?,
@@ -205,6 +217,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "BatchGetItem" | "BatchWriteItem" => batch(&tx, ctx, action, input)?,
         _ => {
             let mut table = load(&tx, ctx, required(input, "TableName")?)?;
+            if action != "DescribeTable" { table.available()?; }
             match action {
                 "DescribeTable" => json!({"Table":describe(&tx,&table)?}),
                 "DeleteTable" => {
@@ -619,6 +632,7 @@ fn item_action(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    table.available()?;
     let mut value = input[if action == "PutItem" { "Item" } else { "Key" }].clone();
     let size = values::item(&mut value)?;
     let key = key(table, &value, action != "PutItem")?;
@@ -827,6 +841,7 @@ pub(crate) fn workflow_task(
     legacy::validate_generation(input)?;
     authorization::check(db, ctx, action, input)?;
     let table = load(db, ctx, required(input, "TableName")?)?;
+    table.available()?;
     let result = match action {
         "PutItem" | "GetItem" | "DeleteItem" => item_action(db, &table, action, input),
         "UpdateItem" => update::handle(db, &table, input),

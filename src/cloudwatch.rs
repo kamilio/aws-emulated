@@ -12,6 +12,7 @@ mod dashboards;
 mod insights;
 mod logs;
 mod math;
+mod anomaly;
 mod service_metrics;
 #[doc(hidden)]
 pub use logs::publish as publish_log_sample;
@@ -188,6 +189,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "ListMetrics" => list(&tx, ctx, input),
         "GetMetricStatistics" => statistics(&tx, ctx, input),
         "GetMetricData" => data(&tx, ctx, input),
+        "PutAnomalyDetector" | "DescribeAnomalyDetectors" | "DeleteAnomalyDetector" => anomaly::handle(&tx,ctx,action,input),
         "PutMetricAlarm"
         | "PutLogAlarm"
         | "DescribeAlarmContributors"

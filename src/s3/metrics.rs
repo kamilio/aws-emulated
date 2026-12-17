@@ -23,6 +23,46 @@ fn tag(node: roxmltree::Node<'_, '_>) -> Result<Value, Error> {
     }
     Ok(json!({"Key":key,"Value":value}))
 }
+pub(super) fn parse_filter(node: roxmltree::Node<'_, '_>) -> Result<Value, Error> {
+    let values: Vec<_> = node.children().filter(|n| n.is_element()).collect();
+    let [filter] = values.as_slice() else {
+        return Err(invalid("Filter requires one predicate"));
+    };
+    Ok(match filter.tag_name().name() {
+        "Prefix" => json!({"Prefix":filter.text().unwrap_or_default()}),
+        "Tag" => json!({"Tag":tag(*filter)?}),
+        "And" => {
+            let mut value = json!({});
+            let mut tags = Vec::new();
+            let mut keys = BTreeSet::new();
+            let mut count = 0;
+            for child in filter.children().filter(|n| n.is_element()) {
+                count += 1;
+                match child.tag_name().name() {
+                    "Prefix" if value.get("Prefix").is_none() => {
+                        value["Prefix"] = json!(child.text().unwrap_or_default())
+                    }
+                    "Tag" => {
+                        let tag = tag(child)?;
+                        if !keys.insert(tag["Key"].as_str().unwrap().to_owned()) {
+                            return Err(invalid("Duplicate metrics tag key"));
+                        };
+                        tags.push(tag);
+                    }
+                    _ => return Err(invalid("Invalid metrics And predicate")),
+                }
+            }
+            if count < 2 {
+                return Err(invalid("Metrics And requires at least two predicates"));
+            }
+            if !tags.is_empty() {
+                value["Tags"] = json!(tags);
+            }
+            json!({"And":value})
+        }
+        _ => return Err(invalid("Unsupported metrics filter predicate")),
+    })
+}
 fn parse(body: &[u8], identifier: &str) -> Result<Value, Error> {
     let document = xml(body)?;
     let root = document.root_element();
@@ -44,75 +84,38 @@ fn parse(body: &[u8], identifier: &str) -> Result<Value, Error> {
         match node.tag_name().name() {
             "Id" => {}
             "Filter" => {
-                let values: Vec<_> = node.children().filter(|n| n.is_element()).collect();
-                let [filter] = values.as_slice() else {
-                    return Err(invalid("Metrics Filter requires one predicate"));
-                };
-                result["Filter"] = match filter.tag_name().name() {
-                    "Prefix" => json!({"Prefix":filter.text().unwrap_or_default()}),
-                    "Tag" => json!({"Tag":tag(*filter)?}),
-                    "And" => {
-                        let mut value = json!({});
-                        let mut tags = Vec::new();
-                        let mut keys = BTreeSet::new();
-                        let mut count = 0;
-                        for child in filter.children().filter(|n| n.is_element()) {
-                            count += 1;
-                            match child.tag_name().name() {
-                                "Prefix" if value.get("Prefix").is_none() => {
-                                    value["Prefix"] = json!(child.text().unwrap_or_default())
-                                }
-                                "Tag" => {
-                                    let tag = tag(child)?;
-                                    if !keys.insert(tag["Key"].as_str().unwrap().to_owned()) {
-                                        return Err(invalid("Duplicate metrics tag key"));
-                                    };
-                                    tags.push(tag);
-                                }
-                                _ => return Err(invalid("Invalid metrics And predicate")),
-                            }
-                        }
-                        if count < 2 {
-                            return Err(invalid("Metrics And requires at least two predicates"));
-                        }
-                        if !tags.is_empty() {
-                            value["Tags"] = json!(tags);
-                        }
-                        json!({"And":value})
-                    }
-                    _ => return Err(invalid("Unsupported metrics filter predicate")),
-                };
+                result["Filter"] = parse_filter(node)?;
             }
             _ => return Err(invalid("Unknown metrics configuration field")),
         }
     }
     Ok(result)
 }
-fn render(config: &Value) -> String {
-    fn predicate(filter: &Value) -> String {
-        let mut value = String::new();
-        if let Some(prefix) = filter["Prefix"].as_str() {
-            value.push_str(&field("Prefix", prefix));
-        }
-        for tag in filter
-            .get("Tag")
-            .into_iter()
-            .chain(filter["Tags"].as_array().into_iter().flatten())
-        {
-            value.push_str(&format!(
-                "<Tag>{}{}</Tag>",
-                field("Key", tag["Key"].as_str().unwrap()),
-                field("Value", tag["Value"].as_str().unwrap())
-            ));
-        }
-        if let Some(and) = filter.get("And") {
-            value.push_str(&format!("<And>{}</And>", predicate(and)));
-        }
-        value
+pub(super) fn render_filter(filter: &Value) -> String {
+    let mut value = String::new();
+    if let Some(prefix) = filter["Prefix"].as_str() {
+        value.push_str(&field("Prefix", prefix));
     }
+    for tag in filter
+        .get("Tag")
+        .into_iter()
+        .chain(filter["Tags"].as_array().into_iter().flatten())
+    {
+        value.push_str(&format!(
+            "<Tag>{}{}</Tag>",
+            field("Key", tag["Key"].as_str().unwrap()),
+            field("Value", tag["Value"].as_str().unwrap())
+        ));
+    }
+    if let Some(and) = filter.get("And") {
+        value.push_str(&format!("<And>{}</And>", render_filter(and)));
+    }
+    value
+}
+fn render(config: &Value) -> String {
     let mut value = field("Id", config["Id"].as_str().unwrap());
     if let Some(filter) = config.get("Filter") {
-        value.push_str(&format!("<Filter>{}</Filter>", predicate(filter)));
+        value.push_str(&format!("<Filter>{}</Filter>", render_filter(filter)));
     }
     value
 }
@@ -266,7 +269,7 @@ pub(super) fn before_delete(
         Ok(None)
     }
 }
-fn matches(filter: &Value, key: &str, tags: &BTreeMap<String, String>) -> bool {
+pub(super) fn matches(filter: &Value, key: &str, tags: &BTreeMap<String, String>) -> bool {
     if filter.is_null() {
         return true;
     }

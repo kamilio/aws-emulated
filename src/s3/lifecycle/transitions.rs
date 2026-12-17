@@ -222,7 +222,7 @@ pub(super) fn apply(
     }
     let mut headers = object.headers.clone();
     headers.insert(storage::HEADER.into(), class.into());
-    db.execute("UPDATE s3_objects SET headers=?4,restored_until=NULL WHERE bucket=?1 AND key=?2 AND version=?3", params![bucket, key, object.version, serde_json::to_string(&headers)?])?;
+    db.execute("UPDATE s3_objects SET headers=?4,restored_until=NULL,access_tier=NULL,accessed=?5 WHERE bucket=?1 AND key=?2 AND version=?3", params![bucket, key, object.version, serde_json::to_string(&headers)?,if class=="INTELLIGENT_TIERING" {Some(now())}else{None}])?;
     notifications::emit(
         db,
         bucket,

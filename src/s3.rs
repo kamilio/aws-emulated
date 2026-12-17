@@ -9,6 +9,8 @@ pub(crate) mod cloudfront_logs;
 pub(crate) mod control;
 mod cors;
 mod metrics;
+mod analysis;
+mod tiering;
 mod inventory;
 pub use inventory::report::tick as inventory_tick;
 mod encryption;
@@ -406,6 +408,7 @@ fn bucket_operation(
     config: &Value,
     body: &[u8],
 ) -> Result<Response, Error> {
+    if query.contains_key("analytics") || query.contains_key("intelligent-tiering") { return analysis::configuration(db,ctx,method,bucket,query,config,body); }
     if query.contains_key("inventory") {return inventory::configuration(db,ctx,method,bucket,query,config,body);}
     if query.contains_key("metrics") {return metrics::configuration(db,method,bucket,query,config,body);}
     if query.contains_key("lifecycle") {
@@ -725,6 +728,7 @@ struct Object {
     headers: BTreeMap<String, String>,
     tags: String,
     restored_until: Option<i64>,
+    access_tier: Option<String>,
 }
 
 fn load_object(
@@ -735,12 +739,12 @@ fn load_object(
     data: bool,
     prepared: Option<&encryption::Prepared>,
 ) -> Result<Option<Object>, Error> {
-    let row = db.query_row("SELECT version,deleted,CASE WHEN ?4 THEN body ELSE x'' END,COALESCE(size,length(body)),modified,etag,headers,tags,restored_until FROM s3_objects WHERE bucket=?1 AND key=?2 AND (?3 IS NULL OR version=?3) ORDER BY id DESC LIMIT 1",params![bucket,key,version,data],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,i64>(3)? as usize,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,Option<i64>>(8)?))).optional()?;
+    let row = db.query_row("SELECT version,deleted,CASE WHEN ?4 THEN body ELSE x'' END,COALESCE(size,length(body)),modified,etag,headers,tags,restored_until,access_tier FROM s3_objects WHERE bucket=?1 AND key=?2 AND (?3 IS NULL OR version=?3) ORDER BY id DESC LIMIT 1",params![bucket,key,version,data],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,i64>(3)? as usize,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,Option<i64>>(8)?,r.get::<_,Option<String>>(9)?))).optional()?;
     row.map(
-        |(version, deleted, body, size, modified, etag, headers, tags, restored_until)| {
+        |(version, deleted, body, size, modified, etag, headers, tags, restored_until, access_tier)| {
             let headers = serde_json::from_str(&headers)?;
             let body = if data && !deleted {
-                storage::readable(&headers, restored_until)?;
+                storage::readable(&headers, restored_until, access_tier.as_deref())?;
                 encryption::decode(db, bucket, key, &headers, body, prepared)?
             } else {
                 body
@@ -755,6 +759,7 @@ fn load_object(
                 headers,
                 tags,
                 restored_until,
+                access_tier,
             })
         },
     )
@@ -970,7 +975,7 @@ pub fn put_msk_logs_prepared(
 
 // Service consumers reuse the native reader so versions, storage classes and
 // KMS decryption remain consistent with ordinary S3 reads.
-#[cfg(any(feature = "lambda", feature = "stepfunctions"))]
+#[cfg(any(feature = "lambda", feature = "stepfunctions", feature = "dynamodb"))]
 pub(crate) fn source_object(
     db: &Connection,
     ctx: &Context,
@@ -1010,7 +1015,7 @@ pub(crate) fn source_object(
     source_bytes(db, bucket, key, version, maximum, None)
 }
 
-#[cfg(any(feature = "lambda", feature = "stepfunctions"))]
+#[cfg(any(feature = "lambda", feature = "stepfunctions", feature = "dynamodb"))]
 fn source_bytes(db: &Connection, bucket: &str, key: &str, version: Option<&str>, maximum: usize,
     prepared: Option<&encryption::Prepared>) -> Result<Vec<u8>, Error> {
     let object = load_object(db, bucket, key, version, maximum == usize::MAX, prepared)?
@@ -1026,12 +1031,14 @@ fn source_bytes(db: &Connection, bucket: &str, key: &str, version: Option<&str>,
                 "The source object does not exist or is a delete marker",
             )
         })?;
-    if maximum == usize::MAX { return Ok(object.body); }
+    if maximum == usize::MAX { tiering::access(db,bucket,key,&object)?; return Ok(object.body); }
     if object.size > maximum {
         return Err(s3_error(StatusCode::BAD_REQUEST, "EntityTooLarge", "The source object exceeds the local reader limit"));
     }
-    Ok(load_object(db,bucket,key,Some(&object.version),true,prepared)?
-        .ok_or_else(|| Error::internal("Source object disappeared during read"))?.body)
+    let loaded = load_object(db,bucket,key,Some(&object.version),true,prepared)?
+        .ok_or_else(|| Error::internal("Source object disappeared during read"))?;
+    tiering::access(db,bucket,key,&loaded)?;
+    Ok(loaded.body)
 }
 
 #[cfg(all(feature = "lambda", feature = "discovery"))]
@@ -1377,7 +1384,7 @@ fn object_operation(
         .headers
         .get("x-amz-server-side-encryption")
         .is_some_and(|algorithm| algorithm == "aws:kms");
-    if read_data && !object.deleted { storage::readable(&object.headers, object.restored_until)?; }
+    if read_data && !object.deleted { storage::readable(&object.headers, object.restored_until, object.access_tier.as_deref())?; }
     if read_data && ranged && encrypted && !object.deleted {
         // Authenticated encryption needs the complete ciphertext, even for a range.
         // Preserve KMS validation before serving any part of the object.
@@ -1495,6 +1502,7 @@ fn object_operation(
         db.blob_open("main", "s3_objects", "body", id, true)?
             .read_at_exact(&mut object.body, start)?;
     }
+    if method == Method::GET { tiering::access(db,bucket,key,&object)?; }
     let mut result = vec![
         ("etag", object.etag.clone()),
         ("last-modified", http_date(object.modified)),
@@ -1512,6 +1520,7 @@ fn object_operation(
     {
         result.push(("x-amz-expiration", expiration));
     }
+    if let Some(tier) = object.access_tier.as_deref().filter(|v| tiering::archived(Some(v))) { result.push(("x-amz-archive-status",tier.to_owned())); }
     if let Some(value) = storage::restore_header(&object) { result.push(("x-amz-restore", value)); }
     if config.get("versioning").is_some() || version.is_some() {
         result.push(("x-amz-version-id", object.version));
@@ -1619,7 +1628,7 @@ fn copy_source(db: &Connection, bucket: &str, headers: &HeaderMap, data: bool, p
                 "The copy source does not exist",
             )
         })?;
-    storage::readable(&source.headers, source.restored_until)?;
+    storage::readable(&source.headers, source.restored_until, source.access_tier.as_deref())?;
     let mut preconditions = HeaderMap::new();
     for name in [
         "if-match",
@@ -1638,6 +1647,7 @@ fn copy_source(db: &Connection, bucket: &str, headers: &HeaderMap, data: bool, p
             "Copy source condition failed",
         )
     })?;
+    if data { tiering::access(db,source_bucket,source_key,&source)?; }
     Ok(source)
 }
 
@@ -1911,8 +1921,8 @@ fn listing_checksums(headers: &str) -> Result<String, Error> {
 // Both HTTP listings and workflow readers stream the current visible versions.
 const LATEST_OBJECTS: &str = "SELECT o.key,o.modified,o.etag,COALESCE(o.size,length(o.body)),o.headers,o.restored_until FROM (SELECT key,MAX(id) AS id FROM s3_objects WHERE bucket=?1 AND key>=?2 GROUP BY key ORDER BY key) latest CROSS JOIN s3_objects o ON o.id=latest.id WHERE o.deleted=0 ORDER BY latest.key";
 
-/// Native workflow listing; output follows the Step Functions ItemReader shape.
-#[cfg(feature = "stepfunctions")]
+/// Native object listing shared by workflow readers and table imports.
+#[cfg(any(feature = "stepfunctions", feature = "dynamodb"))]
 pub(crate) fn source_objects(
     db: &Connection,
     ctx: &Context,

@@ -112,7 +112,6 @@ pub(super) fn put_bound(
     let name = text(input, "AlarmName", 255)?;
     for field in [
         "ExtendedStatistic",
-        "ThresholdMetricId",
         "EvaluationCriteria",
         "EvaluationInterval",
         "WarmUpConfiguration",
@@ -125,11 +124,11 @@ pub(super) fn put_bound(
         }
     }
     validate_window(input)?;
-    let period = if let Some(queries) = input.get("Metrics") {
+    let period = if input.get("Metrics").is_some() {
         for key in ["Namespace", "MetricName", "Dimensions", "Period", "Unit", "Statistic", "ExtendedStatistic"] {
             if input.get(key).is_some() { return Err(invalid("Metrics cannot be combined with individual metric fields")); }
         }
-        super::math::Plan::new(queries, ctx, true)?.alarm_period()
+        super::math::Plan::for_alarm(input, ctx)?.alarm_period()
     } else {
         input.get("Period").map(|_| super::period(input)).transpose()?.unwrap_or(60)
     };
@@ -154,10 +153,14 @@ pub(super) fn put_bound(
             "DatapointsToAlarm must be between 1 and EvaluationPeriods",
         ));
     }
-    let threshold = number(&input["Threshold"], "Threshold")?;
-    let comparison = required(input, "ComparisonOperator")?;
-    if !COMPARISONS.contains(&comparison) {
-        return Err(Error::unsupported("CloudWatch anomaly detection alarms"));
+    let anomaly=input.get("ThresholdMetricId").is_some();
+    let threshold=if anomaly {
+        if input.get("Threshold").is_some() || input.get("Metrics").is_none() {return Err(invalid("Anomaly alarms require Metrics and exclude Threshold"));}
+        0.0
+    }else{number(&input["Threshold"],"Threshold")?};
+    let comparison=required(input,"ComparisonOperator")?;
+    if if anomaly {!matches!(comparison,"LessThanLowerThreshold"|"GreaterThanUpperThreshold"|"LessThanLowerOrGreaterThanUpperThreshold")}else{!COMPARISONS.contains(&comparison)} {
+        return Err(invalid("ComparisonOperator does not match the alarm threshold type"));
     }
     let missing = input
         .get("TreatMissingData")
@@ -192,6 +195,7 @@ pub(super) fn put_bound(
         return Err(invalid("Invalid EvaluateLowSampleCountPercentile"));
     }
     let mut alarm = json!({"AlarmName":name,"AlarmArn":format!("arn:{}:cloudwatch:{}:{}:alarm:{name}",ctx.partition(),ctx.region,ctx.account),"AlarmConfigurationUpdatedTimestamp":now(),"ActionsEnabled":enabled,"EvaluationPeriods":periods,"Threshold":threshold,"ComparisonOperator":comparison,"TreatMissingData":missing});
+    if anomaly {alarm.as_object_mut().unwrap().remove("Threshold");alarm["ThresholdMetricId"]=input["ThresholdMetricId"].clone();}
     if let Some(queries) = input.get("Metrics") {
         alarm["Metrics"] = queries.clone();
     } else {
@@ -237,6 +241,7 @@ pub(super) fn put_bound(
                 ctx.account
             );
             let scaling = arn.starts_with(&scaling_prefix) && scaling_policy::resource(arn).is_some();
+            if anomaly && scaling {return Err(invalid("Anomaly detection alarms cannot have Auto Scaling actions"));}
             let sns = arn.strip_prefix(&prefix).and_then(|v|v.split_once(':'))
                 .is_some_and(|(account,name)|account.len()==12 && account.bytes().all(|b|b.is_ascii_digit()) && !name.is_empty() && !name.contains(':'));
             if !sns && !scaling {
@@ -765,8 +770,8 @@ fn enqueue(
     Ok(())
 }
 fn metric(db: &Connection, ctx: &Context, alarm: &Value) -> Result<(Option<i64>, i64), Error> {
-    if let Some(queries) = alarm.get("Metrics") {
-        return Ok((None, super::math::Plan::new(queries, ctx, true)?.sample(db, ctx)?));
+    if alarm.get("Metrics").is_some() {
+        return Ok((None, super::math::Plan::for_alarm(alarm, ctx)?.sample(db, ctx)?));
     }
     let spec = alarm;
     let id:Option<i64>=db.query_row("SELECT id FROM cloudwatch_metrics WHERE account=?1 AND region=?2 AND namespace=?3 AND name=?4 AND dimensions=?5",params![ctx.account,ctx.region,required(&spec,"Namespace")?,required(&spec,"MetricName")?,super::dimensions(&spec)?.to_string()],|r|r.get(0)).optional()?;
@@ -813,10 +818,19 @@ fn evaluate(
     let missing = if dynamodb { "ignore" } else { spec["TreatMissingData"].as_str().expect("missing policy") };
     let start=end-(n+if wall {0}else{2})*period;
     let statistic = if spec.get("Metrics").is_some() { "Value" } else { required(&spec,"Statistic")? };
-    let mut raw = if let Some(queries) = spec.get("Metrics") {
-        let plan = super::math::Plan::new(queries, ctx, true)?;
+    let mut raw = if spec.get("Metrics").is_some() {
+        let plan = super::math::Plan::for_alarm(&spec, ctx)?;
         let mut evaluated = plan.evaluate(db, ctx, start as f64, end as f64, i64::MAX, Some(start), i64::MAX)?;
-        let output = evaluated.remove(plan.alarm_index());
+        let bands=plan.threshold.and_then(|index|evaluated[index].list.clone());
+        let mut output = evaluated.remove(plan.alarm_index());
+        if let Some(bands)=bands {
+            output.points.retain_mut(|point|{
+                let at=point["Timestamp"].as_i64().expect("bucket");
+                if let (Some(lower),Some(upper))=(bands[0].get(&at),bands[1].get(&at)) {
+                    point["Lower"]=json!(lower);point["Upper"]=json!(upper);true
+                }else{false}
+            });
+        } else if plan.threshold.is_some() {output.points.clear();}
         if output.ambiguous_units {
             return transition_inner(db, ctx, alarm, "INSUFFICIENT_DATA", "The metric contains multiple units; specify Unit for alarm evaluation", None);
         }
@@ -831,7 +845,9 @@ fn evaluate(
         units.insert(point["Unit"].clone().to_string());
         let timestamp=point["Timestamp"].as_i64().expect("timestamp");
         if points.len()<n as usize {oldest_age=(end-timestamp)/period;}
-        points.push(json!({"timestamp":iso(timestamp as f64),"sampleCount":point["SampleCount"],"value":point[statistic]}));
+        let mut evaluated=json!({"timestamp":iso(timestamp as f64),"sampleCount":point["SampleCount"],"value":point[statistic]});
+        if spec.get("ThresholdMetricId").is_some() {evaluated["lowerBound"]=point["Lower"].clone();evaluated["upperBound"]=point["Upper"].clone();}
+        points.push(evaluated);
     }
     if units.len() > 1 {
         return transition_inner(
@@ -844,13 +860,16 @@ fn evaluate(
         );
     }
     points.truncate(n as usize);
-    let threshold = alarm["Threshold"].as_f64().expect("threshold");
+    let threshold = alarm["Threshold"].as_f64().unwrap_or(0.0);
     let operator = required(alarm, "ComparisonOperator")?;
     let breaching = points
         .iter()
         .filter(|point| {
             let v = point["value"].as_f64().expect("value");
             match operator {
+                "LessThanLowerThreshold"=>v<point["lowerBound"].as_f64().expect("lower band"),
+                "GreaterThanUpperThreshold"=>v>point["upperBound"].as_f64().expect("upper band"),
+                "LessThanLowerOrGreaterThanUpperThreshold"=>v<point["lowerBound"].as_f64().expect("lower band")||v>point["upperBound"].as_f64().expect("upper band"),
                 "GreaterThanThreshold" => v > threshold,
                 "GreaterThanOrEqualToThreshold" => v >= threshold,
                 "LessThanThreshold" => v < threshold,
@@ -888,16 +907,17 @@ fn evaluate(
             _ => "INSUFFICIENT_DATA",
         }
     };
+    let threshold_label=if spec.get("ThresholdMetricId").is_some(){"anomaly detection band".to_owned()}else{threshold.to_string()};
     let reason = if aged_breach {
         format!(
             "The oldest breach is {oldest_age} periods old (required: {m}); all newer datapoints breached or were missing; {breaching} real breaches and {absent} missing datapoints"
         )
     } else {
         format!(
-            "{breaching} of {n} evaluated datapoints breached threshold {threshold}; {absent} datapoints were missing (required: {m})"
+            "{breaching} of {n} evaluated datapoints breached threshold {threshold_label}; {absent} datapoints were missing (required: {m})"
         )
     };
-    let data=json!({"version":"1.0","queryDate":iso(now()),"startDate":iso(start as f64),"statistic":statistic,"period":period,"threshold":threshold,"recentDatapoints":points.iter().map(|p|p["value"].clone()).collect::<Vec<_>>(),"evaluatedDatapoints":points}).to_string();
+    let data=json!({"version":"1.0","queryDate":iso(now()),"startDate":iso(start as f64),"statistic":statistic,"period":period,"threshold":alarm["Threshold"],"thresholdMetricId":alarm["ThresholdMetricId"],"recentDatapoints":points.iter().map(|p|p["value"].clone()).collect::<Vec<_>>(),"evaluatedDatapoints":points}).to_string();
     transition_inner(db, ctx, alarm, state, &reason, Some(data))
 }
 

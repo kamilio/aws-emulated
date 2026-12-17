@@ -112,7 +112,7 @@ fn encode(value: Value, timestamp: bool) -> Result<Cbor, Error> {
                     let timestamp = key.ends_with("Timestamp")
                         || matches!(
                             key.as_str(),
-                            "Timestamps" | "LastModified" | "CreationDate" | "LastUpdateDate" | "StartDate" | "ExpireDate"
+                            "StartTime" | "EndTime" | "Timestamps" | "LastModified" | "CreationDate" | "LastUpdateDate" | "StartDate" | "ExpireDate"
                         );
                     Ok((Cbor::Text(key), encode(value, timestamp)?))
                 })

@@ -752,6 +752,17 @@ impl Store {
             connection.execute("ALTER TABLE s3_objects ADD COLUMN restored_until INTEGER", [])?;
         }
         #[cfg(feature = "s3")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('s3_objects') WHERE name='access_tier')", [], |row| row.get::<_, bool>(0))? {
+            connection.execute("ALTER TABLE s3_objects ADD COLUMN access_tier TEXT", [])?;
+        }
+        #[cfg(feature = "s3")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('s3_objects') WHERE name='accessed')", [], |row| row.get::<_, bool>(0))? {
+            connection.execute("ALTER TABLE s3_objects ADD COLUMN accessed INTEGER", [])?;
+        }
+        #[cfg(feature = "s3")]
+        connection.execute_batch(r#"CREATE INDEX IF NOT EXISTS s3_objects_tiering ON s3_objects(bucket,id)
+            WHERE deleted=0 AND coalesce(size,length(body))>=131072 AND json_extract(headers,'$."x-amz-storage-class"')='INTELLIGENT_TIERING';"#)?;
+        #[cfg(feature = "s3")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('s3_uploads') WHERE name='algorithm_explicit')", [], |row| row.get::<_, bool>(0))? {
             // Existing uploads used their stored algorithm as an explicit constraint.
             connection.execute("ALTER TABLE s3_uploads ADD COLUMN algorithm_explicit INTEGER NOT NULL DEFAULT 1", [])?;
@@ -1206,6 +1217,28 @@ impl Store {
                 size INTEGER NOT NULL,
                 PRIMARY KEY(table_id,key)
             );
+            CREATE TABLE IF NOT EXISTS dynamodb_imports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
+                arn TEXT NOT NULL UNIQUE, table_arn TEXT NOT NULL, created REAL NOT NULL,
+                token TEXT NOT NULL, request TEXT NOT NULL, description TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'IN_PROGRESS',
+                object_cursor INTEGER NOT NULL DEFAULT -1, object_offset INTEGER NOT NULL DEFAULT 0, object_headers TEXT, last_attempt REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_imports_token ON dynamodb_imports(account,region,token,created);
+            CREATE INDEX IF NOT EXISTS dynamodb_imports_listing ON dynamodb_imports(account,region,id);
+            CREATE INDEX IF NOT EXISTS dynamodb_imports_pending ON dynamodb_imports(last_attempt,id) WHERE status='IN_PROGRESS';
+            CREATE TABLE IF NOT EXISTS dynamodb_import_objects (
+                import_id INTEGER NOT NULL REFERENCES dynamodb_imports(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL, key TEXT NOT NULL, etag TEXT NOT NULL,
+                body BLOB,
+                PRIMARY KEY(import_id,position)
+            );
+            CREATE TABLE IF NOT EXISTS dynamodb_import_items (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                import_id INTEGER NOT NULL REFERENCES dynamodb_imports(id) ON DELETE CASCADE,
+                item TEXT, error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_import_items_cursor ON dynamodb_import_items(import_id,seq);
             CREATE TABLE IF NOT EXISTS dynamodb_exports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
                 arn TEXT NOT NULL UNIQUE, table_arn TEXT NOT NULL, created REAL NOT NULL,
@@ -2022,6 +2055,11 @@ impl Store {
             CREATE INDEX IF NOT EXISTS cloudwatch_contributor_event_range ON cloudwatch_contributor_events(rule_id,timestamp,id);
             CREATE INDEX IF NOT EXISTS cloudwatch_contributor_rule_watermark ON cloudwatch_contributor_events(rule_id,id);
             CREATE INDEX IF NOT EXISTS cloudwatch_contributor_event_expiration ON cloudwatch_contributor_events(timestamp);
+            CREATE TABLE IF NOT EXISTS cloudwatch_anomaly_detectors (
+                account TEXT NOT NULL, region TEXT NOT NULL, identity TEXT NOT NULL,
+                id TEXT NOT NULL, document TEXT NOT NULL,
+                PRIMARY KEY(account,region,identity), UNIQUE(account,region,id)
+            );
             CREATE TABLE IF NOT EXISTS cloudwatch_alarms (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

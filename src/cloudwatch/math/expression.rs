@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) enum Expression {
     Number(f64),
+    Band(Box<Self>, f64, Value),
     Insight(String, String, BTreeMap<i64, f64>),
     Reference(String),
     Negate(Box<Self>),
@@ -44,7 +45,7 @@ impl Expression {
     pub(super) fn references(&self, output: &mut Vec<String>) {
         match self {
             Self::Reference(id) => output.push(id.clone()),
-            Self::Negate(value) | Self::Fill(value, _) => value.references(output),
+            Self::Negate(value) | Self::Fill(value, _) | Self::Band(value,_,_) => value.references(output),
             Self::Binary(_, left, right) => {
                 left.references(output);
                 right.references(output);
@@ -62,7 +63,7 @@ impl Expression {
             Self::Insight(rule, metric, _) => {
                 output.insert((rule.clone(), metric.clone()));
             }
-            Self::Negate(value) | Self::Fill(value, _) => value.insight_rules(output),
+            Self::Negate(value) | Self::Fill(value, _) | Self::Band(value,_,_) => value.insight_rules(output),
             Self::Binary(_, left, right) => {
                 left.insight_rules(output);
                 right.insight_rules(output);
@@ -86,7 +87,7 @@ impl Expression {
                     .expect("resolved insight metric")
                     .clone()
             }
-            Self::Negate(value) | Self::Fill(value, _) => value.bind_insights(series),
+            Self::Negate(value) | Self::Fill(value, _) | Self::Band(value,_,_) => value.bind_insights(series),
             Self::Binary(_, left, right) => {
                 left.bind_insights(series);
                 right.bind_insights(series);
@@ -99,12 +100,35 @@ impl Expression {
             _ => {}
         }
     }
+    pub(super) fn bind_anomalies(&mut self, resolve:&mut impl FnMut(&Self)->Result<Value,Error>)->Result<(),Error> {
+        match self {
+            Self::Band(value,_,config)=>{*config=resolve(value)?;},
+            Self::Negate(value)|Self::Fill(value,_)=>value.bind_anomalies(resolve)?,
+            Self::Binary(_,a,b)=>{a.bind_anomalies(resolve)?;b.bind_anomalies(resolve)?;},
+            Self::Call(_,args)|Self::List(args)=>for arg in args {arg.bind_anomalies(resolve)?;},
+            _=>{}
+        }
+        Ok(())
+    }
+    pub(super) fn has_band(&self)->bool {
+        match self {
+            Self::Band(..)=>true,
+            Self::Negate(v)|Self::Fill(v,_)=>v.has_band(),
+            Self::Binary(_,a,b)=>a.has_band()||b.has_band(),
+            Self::Call(_,args)|Self::List(args)=>args.iter().any(Self::has_band),
+            _=>false
+        }
+    }
     pub(super) fn kind(
         &self,
         kinds: &BTreeMap<String, Kind>,
         metrics: &HashSet<String>,
     ) -> Result<Kind, Error> {
         match self {
+            Self::Band(value,_,_) => {
+                if value.has_band() || value.kind(kinds,metrics)?!=Kind::Series {return Err(invalid("ANOMALY_DETECTION_BAND requires one time series"));}
+                Ok(Kind::List)
+            }
             Self::Number(_) => Ok(Kind::Scalar),
             Self::Insight(..) => Ok(Kind::Series),
             Self::Reference(id) => kinds
@@ -155,6 +179,7 @@ impl Expression {
                     "IF" => {
                         (2..=3).contains(&types.len()) && types.iter().all(|t| *t != Kind::List)
                     }
+                    "FIRST" | "LAST" => types==[Kind::List],
                     "FILL" => matches!(types.as_slice(), [Kind::Series | Kind::List, Kind::Scalar | Kind::Series]),
                     "TIME_SERIES" => types == [Kind::Scalar],
                     "PERIOD" => {
@@ -171,7 +196,7 @@ impl Expression {
                     return Err(invalid(&format!("Invalid arguments to {name}")));
                 }
                 Ok(match name.as_str() {
-                    "TIME_SERIES" => Kind::Series,
+                    "TIME_SERIES" | "FIRST" | "LAST" => Kind::Series,
                     "FILL" => types[0],
                     "PERIOD" => Kind::Scalar,
                     "SUM" | "AVG" | "MIN" | "MAX" => {
@@ -299,6 +324,9 @@ impl Parser<'_> {
                         Expression::Insight(rule, metric, BTreeMap::new())
                     } else {
                         if ![
+                            "ANOMALY_DETECTION_BAND",
+                            "FIRST",
+                            "LAST",
                             "IF",
                             "TIME_SERIES",
                             "FILL",
@@ -334,7 +362,11 @@ impl Parser<'_> {
                         } else {
                             None
                         };
-                        if let Some(mode) = mode {
+                        if name=="ANOMALY_DETECTION_BAND" {
+                            if !(1..=2).contains(&args.len()) {return Err(invalid("ANOMALY_DETECTION_BAND takes a series and optional positive deviation"));}
+                            let width=match args.get(1) {None=>2.0,Some(Expression::Number(value)) if *value>0.0=>*value,_=>return Err(invalid("Anomaly band deviation must be a positive number"))};
+                            Expression::Band(Box::new(args.into_iter().next().unwrap()),width,json!({}))
+                        } else if let Some(mode) = mode {
                             Expression::Fill(Box::new(args.into_iter().next().unwrap()), mode)
                         } else {
                             Expression::Call(name, args)
@@ -489,6 +521,10 @@ impl Expression {
         let mut evaluate =
             |expression: &Self| expression.evaluate(queries, points, start, end, period, remaining);
         let result = match self {
+            Self::Band(value,width,config) => {
+                let Values::Series(points)=evaluate(value)? else {unreachable!("validated band input")};
+                Values::List(super::super::anomaly::band(&points,*width,config).into_iter().map(Values::Series).collect())
+            }
             Self::Number(value) => Values::Scalar(*value),
             Self::Insight(_, _, points) => Values::Series(points.clone()),
             Self::Reference(id) => {
@@ -585,6 +621,10 @@ impl Expression {
                 }
                 let values = args.iter().map(evaluate).collect::<Result<Vec<_>, _>>()?;
                 match name.as_str() {
+                    "FIRST" | "LAST" => {
+                        let Values::List(mut values)=values.into_iter().next().unwrap() else {unreachable!("validated series list")};
+                        if name=="FIRST" {values.remove(0)} else {values.pop().unwrap()}
+                    }
                     "IF" => Values::map(&values, |v| {
                         if !v[0].is_finite() {
                             f64::NAN
@@ -637,7 +677,7 @@ impl Expression {
         };
         let size = match &result {
             Values::Series(points) => points.len(),
-            Values::List(values) if matches!(self, Self::Reference(_)) => values.iter().map(|v| match v { Values::Series(points) => points.len(), _ => 0 }).sum(),
+            Values::List(values) if matches!(self, Self::Reference(_) | Self::Band(..)) => values.iter().map(|v| match v { Values::Series(points) => points.len(), _ => 0 }).sum(),
             _ => 0,
         };
         *remaining = remaining

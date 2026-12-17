@@ -223,6 +223,7 @@ fn execute(
     input: &Value,
 ) -> Result<Value, Error> {
     let table = load(db, ctx, required(&statement.args, "TableName")?)?;
+    table.available()?;
     if statement.operation == "Select" {
         return read(db, &table, statement, input, ctx);
     }
@@ -336,6 +337,7 @@ pub(super) fn handle(
         let result = (|| {
             if read {
                 let table = load(db, ctx, required(&statement.args, "TableName")?)?;
+                table.available()?;
                 key_args(statement, &table)?;
             }
             let mut statement = statement.clone();
@@ -393,6 +395,7 @@ fn transact(
             ));
         }
         let table = load(db, ctx, required(&statement.args, "TableName")?)?;
+        table.available()?;
         let (operation, mut args) = if read {
             let key = key_args(statement, &table)?;
             (

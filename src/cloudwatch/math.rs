@@ -15,6 +15,8 @@ enum Source {
     Math(Expression),
 }
 pub(super) struct Plan {
+    inputs: Value,
+    pub threshold: Option<usize>,
     queries: Vec<Query>,
     order: Vec<usize>,
 }
@@ -23,7 +25,7 @@ pub(super) struct Evaluated {
     pub points: Vec<Value>,
     pub ambiguous_units: bool,
     scalar: Option<f64>,
-    list: Option<Vec<BTreeMap<i64, f64>>>,
+    pub list: Option<Vec<BTreeMap<i64, f64>>>,
 }
 impl Plan {
     pub(super) fn new(queries: &Value, ctx: &Context, alarm: bool) -> Result<Self, Error> {
@@ -162,10 +164,10 @@ impl Plan {
                 Source::Metric(_) => Kind::Series,
                 Source::Math(expression) => expression.kind(&kinds, &metrics)?,
             };
-            if query.returns && kind == Kind::List && !alarm {
+            if query.returns && kind == Kind::List && !alarm && !matches!(&query.source,Source::Math(expression) if expression.has_band()) {
                 return Err(Error::unsupported("Returning metric math series lists"));
             }
-            if query.returns && kind != Kind::Series {
+            if query.returns && kind != Kind::Series && !(kind==Kind::List && !alarm) {
                 return Err(invalid(
                     "Returned metric queries must produce one time series",
                 ));
@@ -197,7 +199,36 @@ impl Plan {
             kinds.insert(query.id.clone(), kind);
             queries[*index].period = period;
         }
-        Ok(Self { queries, order })
+        Ok(Self { inputs:json!(input),threshold:None,queries, order })
+    }
+    pub(super) fn for_alarm(alarm:&Value,ctx:&Context)->Result<Self,Error> {
+        let mut queries=alarm["Metrics"].clone();
+        let threshold=if let Some(id)=alarm.get("ThresholdMetricId") {
+            let id=id.as_str().filter(|v|!v.is_empty()).ok_or_else(||invalid("Invalid ThresholdMetricId"))?;
+            let index=queries.as_array().ok_or_else(||invalid("Anomaly alarms require Metrics"))?.iter().position(|q|q["Id"]==id).ok_or_else(||invalid("ThresholdMetricId does not identify a query"))?;
+            queries[index]["ReturnData"]=json!(false);Some(index)
+        }else{None};
+        let mut plan=Self::new(&queries,ctx,true)?;
+        if let Some(index)=threshold {
+            let Source::Math(Expression::Band(value,_,_))=&plan.queries[index].source else {return Err(invalid("ThresholdMetricId must identify ANOMALY_DETECTION_BAND"));};
+            let Expression::Reference(id)=&**value else {return Err(invalid("Alarm band must reference the returned metric query"));};
+            if plan.queries[plan.alarm_index()].id!=*id {return Err(invalid("Alarm band must reference the returned metric query"));}
+        }
+        plan.threshold=threshold;Ok(plan)
+    }
+    fn anomaly_config(&self,db:&Connection,ctx:&Context,value:&Expression)->Result<Value,Error> {
+        let Expression::Reference(id)=value else {return Ok(json!({}));};
+        let index=self.queries.iter().position(|q|q.id==*id).expect("reference");
+        let identity=if let Source::Metric(metric)=&self.queries[index].source {
+            if metric.get("Expression").is_some(){return Ok(json!({}));}
+            super::anomaly::identity(ctx,&json!({"Namespace":metric["Namespace"],"MetricName":metric["MetricName"],"Dimensions":metric.get("Dimensions").cloned().unwrap_or(json!([])),"Stat":metric["Statistic"]}))?
+        } else {
+            let mut needed=HashSet::new();let mut pending=vec![index];
+            while let Some(i)=pending.pop(){if needed.insert(i){pending.extend(self.queries[i].dependencies.iter().copied());}}
+            let queries=self.inputs.as_array().unwrap().iter().enumerate().filter(|(i,_)|needed.contains(i)).map(|(i,q)|{let mut q=q.clone();q["ReturnData"]=json!(i==index);q}).collect::<Vec<_>>();
+            super::anomaly::identity(ctx,&json!({"MetricMathAnomalyDetector":{"MetricDataQueries":queries}}))?
+        };
+        super::anomaly::configuration(db,ctx,&identity)
     }
     pub(super) fn alarm_index(&self) -> usize {
         self.queries
@@ -218,6 +249,9 @@ impl Plan {
         origin: Option<i64>,
         insight_watermark: i64,
     ) -> Result<Vec<Evaluated>, Error> {
+        let requested_start=start;
+        let training=self.queries.iter().any(|q|matches!(&q.source,Source::Math(expression) if expression.has_band()));
+        let start=if training {(start-1209600.0).max(0.0)}else{start};
         let mut output = (0..self.queries.len())
             .map(|_| Evaluated::default())
             .collect::<Vec<_>>();
@@ -233,6 +267,7 @@ impl Plan {
         let mut insight_cache = BTreeMap::<(String, i64), Vec<Value>>::new();
         for index in &self.order {
             let query = &self.queries[*index];
+            let origin=if training {origin.map(|o|o-(((o as f64-start)/query.period as f64).ceil() as i64)*query.period)}else{origin};
             let result = match &query.source {
                 Source::Metric(identity) => {
                     let raw = if let Some(expression) = identity["Expression"].as_str() {
@@ -279,6 +314,7 @@ impl Plan {
                         }
                     } else {
                         let mut expression = expression.clone();
+                        expression.bind_anomalies(&mut |value|self.anomaly_config(db,ctx,value))?;
                         let mut rules = std::collections::BTreeSet::new();
                         expression.insight_rules(&mut rules);
                         let mut series = BTreeMap::new();
@@ -325,6 +361,12 @@ impl Plan {
             };
             output[*index] = result;
         }
+        if training {
+            for result in &mut output {
+                result.points.retain(|p|p["Timestamp"].as_f64().is_some_and(|at|at>=requested_start));
+                if let Some(list)=&mut result.list {for series in list {series.retain(|at,_|*at as f64>=requested_start);}}
+            }
+        }
         Ok(output)
     }
     pub(super) fn sample(&self, db: &Connection, ctx: &Context) -> Result<i64, Error> {
@@ -365,7 +407,11 @@ impl Plan {
             .iter()
             .zip(evaluated)
             .filter(|(query, _)| query.returns)
-            .map(|(q, v)| (q.id.clone(), q.label.clone(), v))
+            .flat_map(|(q, mut v)| {
+                if let Some(series)=v.list.take() {
+                    series.into_iter().enumerate().map(|(index,points)| (q.id.clone(),format!("{} {}",q.label,if index==0 {"Lower"} else {"Upper"}),Evaluated{points:points.into_iter().map(|(at,value)|json!({"Timestamp":at,"Value":value,"Unit":"None","SampleCount":1})).collect(),..Evaluated::default()})).collect::<Vec<_>>()
+                } else {vec![(q.id.clone(),q.label.clone(),v)]}
+            })
     }
 }
 fn visit(
@@ -393,8 +439,8 @@ fn visit(
     Ok(())
 }
 pub(super) fn alarm_period(input: &Value, ctx: &Context) -> Result<i64, Error> {
-    if let Some(queries) = input.get("Metrics") {
-        Ok(Plan::new(queries, ctx, true)?.alarm_period())
+    if input.get("Metrics").is_some() {
+        Ok(Plan::for_alarm(input, ctx)?.alarm_period())
     } else {
         super::period(input)
     }

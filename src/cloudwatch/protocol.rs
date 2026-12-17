@@ -179,6 +179,7 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
         } else if matches!(
             leaf,
             "ReturnData"
+                | "PeriodicSpikes"
                 | "IncludeLinkedAccounts"
                 | "IncludeLinkedAccountsMetrics"
                 | "ActionsEnabled"
@@ -246,7 +247,7 @@ pub fn query_timestamps(mut value: Value) -> Value {
                     if key.ends_with("Timestamp")
                         || matches!(
                             key.as_str(),
-                            "LastModified"
+                            "StartTime" | "EndTime" | "LastModified"
                                 | "CreationDate"
                                 | "LastUpdateDate"
                                 | "StartDate"

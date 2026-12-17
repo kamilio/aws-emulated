@@ -39,9 +39,10 @@ pub(super) fn normalize(value: &str) -> Result<String, Error> {
 pub(super) fn readable(
     headers: &BTreeMap<String, String>,
     restored_until: Option<i64>,
+    access_tier: Option<&str>,
 ) -> Result<(), Error> {
-    if matches!(class(headers), "GLACIER" | "DEEP_ARCHIVE")
-        && restored_until.is_none_or(|until| until <= now())
+    if tiering::archived(access_tier) || (matches!(class(headers), "GLACIER" | "DEEP_ARCHIVE")
+        && restored_until.is_none_or(|until| until <= now()))
     {
         return Err(s3_error(
             StatusCode::FORBIDDEN,
@@ -145,6 +146,10 @@ fn restore_days(body: &[u8], class: &str) -> Result<i64, Error> {
             ));
         }
     }
+    if class == "INTELLIGENT_TIERING" {
+        if root.children().any(|n|n.has_tag_name("Days")) { return Err(invalid("Intelligent-Tiering restores must not specify Days")); }
+        return Ok(0);
+    }
     child_text(root, "Days")
         .and_then(|days| days.parse::<i64>().ok())
         .filter(|days| *days > 0 && *days <= i32::MAX as i64)
@@ -218,6 +223,12 @@ pub(super) fn restore(
         return Ok(result);
     }
     let days = restore_days(body, class(&object.headers))?;
+    if class(&object.headers) == "INTELLIGENT_TIERING" && tiering::archived(object.access_tier.as_deref()) {
+        let document=xml(body)?;
+        if object.access_tier.as_deref()==Some("DEEP_ARCHIVE_ACCESS") && document.descendants().any(|n|n.has_tag_name("Tier")&&n.text()==Some("Expedited")) {return Err(invalid("Expedited retrievals are not supported for deep archive access"));}
+        tiering::access(db,bucket,key,&object)?;
+        return response(StatusCode::ACCEPTED,&[],Vec::new());
+    }
     if !matches!(class(&object.headers), "GLACIER" | "DEEP_ARCHIVE") {
         return Err(s3_error(
             StatusCode::FORBIDDEN,

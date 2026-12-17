@@ -195,7 +195,7 @@ def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulat
     # cli enables discovery; service-owned receipt, mute and tracking state belongs to CloudWatch.
     assert tables == {
         'cloudwatch_alarm_actions', 'cloudwatch_alarm_history', 'cloudwatch_alarm_suppression',
-        'cloudwatch_alarms', 'cloudwatch_dashboards', 'cloudwatch_deleted_scaling_policies',
+        'cloudwatch_alarms', 'cloudwatch_anomaly_detectors', 'cloudwatch_dashboards', 'cloudwatch_deleted_scaling_policies',
         'cloudwatch_contributor_rules', 'cloudwatch_contributor_events',
         'cloudwatch_log_samples', 'cloudwatch_metric_receipts', 'cloudwatch_metric_streams',
         'cloudwatch_metrics', 'cloudwatch_mute_rules', 'cloudwatch_muted_alarms',

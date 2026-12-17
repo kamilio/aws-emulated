@@ -158,6 +158,7 @@ pub(super) fn handle(
     let mut seen = BTreeSet::new();
     for (operation, args) in &actions {
         let table = load(db, ctx, required(args, "TableName")?)?;
+        table.available()?;
         let key = key(
             &table,
             &args[if operation == "Put" { "Item" } else { "Key" }],

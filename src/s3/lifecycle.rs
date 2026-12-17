@@ -423,7 +423,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
             .collect::<Result<Vec<_>, _>>()?
     };
     let at = now();
-    let mut count = 0;
+    let mut count = tiering::sweep(&tx)?;
     for (bucket, configuration) in buckets {
         let config: Value = serde_json::from_str(&configuration)?;
         let rules = parse(

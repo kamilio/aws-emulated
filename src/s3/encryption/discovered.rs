@@ -168,7 +168,7 @@ pub(in crate::s3) async fn prepare(
                         remember(&db,&mut prepared,bucket)?;
                     }
                 } else {
-                if !object.deleted { storage::readable(&object.headers, object.restored_until)?; }
+                if !object.deleted { storage::readable(&object.headers, object.restored_until, object.access_tier.as_deref())?; }
                 if let Some(read) = object_key(&db, bucket, key, &object)? {
                     reads.push(read);
                     remember(&db, &mut prepared, bucket)?;
