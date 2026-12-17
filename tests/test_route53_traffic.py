@@ -200,3 +200,36 @@ def test_traffic_invalid_pagination(emulator):
     for marker in ['0', '-1', '1001', 'no-version']:
         error('InvalidInput', api.list_traffic_policy_versions, Id=p['Id'], TrafficPolicyVersionMarker=marker)
     error('InvalidInput', api.list_traffic_policies, TrafficPolicyIdMarker='missing-policy')
+
+
+def test_policy_rule_validation_and_current_document_version(emulator):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='current')['HostedZone']['Id']
+    doc = json.loads(document())
+    del doc['StartEndpoint']
+    doc['AWSPolicyFormatVersion'] = '2023-05-09'
+    doc['Endpoints']['other'] = {'Type': 'value', 'Value': '192.0.2.2'}
+    doc['StartRule'] = 'main'
+    primary = {'EndpointReference': 'primary'}
+    secondary = {'EndpointReference': 'other'}
+    rule = {'RuleType': 'failover', 'Primary': primary, 'Secondary': secondary}
+    doc['Rules'] = {'main': rule}
+    p = api.create_traffic_policy(Name='current', Document=json.dumps(doc))['TrafficPolicy']
+    instance(api, zone, p)
+    for invalid in [
+        {'RuleType': 'failover', 'Primary': primary},
+        dict(rule, Secondary={'EndpointReference': 'missing'}),
+        dict(rule, Primary=dict(primary, Weight=5)),
+        dict(rule, Primary=dict(primary, HealthCheck='')),
+        dict(rule, Secondary=dict(secondary, EvaluateTargetHealth='no')),
+        {'RuleType': 'multivalue', 'Items': []},
+        {'RuleType': 'multivalue', 'Items': [dict(primary, Weight=2)]},
+        {'RuleType': 'weighted', 'Items': [dict(primary, Weight=3, HealthCheck=42)]},
+    ]:
+        doc['Rules']['main'] = invalid
+        error('InvalidTrafficPolicyDocument', api.create_traffic_policy_version,
+              Id=p['Id'], Document=json.dumps(doc))
+    assert api.get_traffic_policy(Id=p['Id'], Version=1)['TrafficPolicy'] == p
+    assert len(api.list_traffic_policy_versions(Id=p['Id'])['TrafficPolicies']) == 1
+    assert values(query(host, port, 'app.traffic.test')) == {'192.0.2.1'}

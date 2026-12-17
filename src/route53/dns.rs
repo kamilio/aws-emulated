@@ -148,7 +148,10 @@ impl Resolver<'_> {
                 } else if target == "*" {
                     routed.entry(key).or_insert(record);
                 }
-            } else if record.get("Weight").is_some() || record.get("Failover").is_some() {
+            } else if record.get("Weight").is_some()
+                || record.get("Failover").is_some()
+                || record["MultiValueAnswer"] == true
+            {
                 groups
                     .entry((
                         text(&record, "Name").to_owned(),
@@ -161,7 +164,6 @@ impl Resolver<'_> {
             }
         }
         records.extend(routed.into_values());
-        // Pick one record set per name/type. All-zero groups fall back to equal weights.
         let mut checks = BTreeMap::new();
         for ((owner, _), mut group) in groups {
             if owner == name || owner.starts_with("*.") && name.ends_with(&owner[1..]) {
@@ -176,6 +178,17 @@ impl Resolver<'_> {
                 if eligible > 0 {
                     group.truncate(eligible);
                 }
+            }
+            if group[0]["MultiValueAnswer"] == true {
+                if group.len() <= 8 {
+                    records.extend(group);
+                } else {
+                    for _ in 0..8 {
+                        let index = uuid::Uuid::new_v4().as_u128() % group.len() as u128;
+                        records.push(group.swap_remove(index as usize));
+                    }
+                }
+                continue;
             }
             if group[0].get("Failover").is_some() {
                 let primary = group.iter().position(|r| r["Failover"] == "PRIMARY");

@@ -10,8 +10,11 @@ pub(super) fn compile(raw: &str, name: &str, ttl: u64) -> Result<Vec<Value>, Err
         ));
     }
     let doc: Value = serde_json::from_str(raw).map_err(|_| bad("Invalid traffic policy JSON"))?;
-    if doc["AWSPolicyFormatVersion"] != "2015-10-01" {
-        return Err(bad("AWSPolicyFormatVersion must be 2015-10-01"));
+    if !matches!(
+        doc["AWSPolicyFormatVersion"].as_str(),
+        Some("2015-10-01" | "2023-05-09")
+    ) {
+        return Err(bad("Unsupported AWSPolicyFormatVersion"));
     }
     if doc.as_object().is_none_or(|v| {
         v.keys().any(|k| {
@@ -66,55 +69,8 @@ pub(super) fn compile(raw: &str, name: &str, ttl: u64) -> Result<Vec<Value>, Err
         .get("Rules")
         .map(|v| v.as_object().ok_or_else(|| bad("Rules must be an object")))
         .transpose()?;
-    for (_, rule) in rules.into_iter().flatten() {
-        if rule["RuleType"] != "weighted" {
-            return Err(Error::unsupported(
-                "Traffic Flow rule type; flat weighted routing is supported",
-            ));
-        }
-        if rule.as_object().is_none_or(|v| {
-            v.keys()
-                .any(|k| !matches!(k.as_str(), "RuleType" | "Items"))
-        }) {
-            return Err(Error::unsupported("Traffic Flow rule options"));
-        }
-        let items = rule["Items"]
-            .as_array()
-            .filter(|v| (1..=100).contains(&v.len()))
-            .ok_or_else(|| bad("Weighted rules require 1 to 100 items"))?;
-        for item in items {
-            if item.get("RuleReference").is_some() {
-                return Err(Error::unsupported("Nested Traffic Flow rules"));
-            }
-            if item.get("HealthCheck").is_some() || item["EvaluateTargetHealth"] == true {
-                return Err(Error::unsupported("Traffic Flow health evaluation"));
-            }
-            if item.as_object().is_none_or(|v| {
-                v.keys().any(|k| {
-                    !matches!(
-                        k.as_str(),
-                        "EndpointReference" | "Weight" | "EvaluateTargetHealth"
-                    )
-                })
-            }) {
-                return Err(Error::unsupported("Traffic Flow weighted item options"));
-            }
-            if item
-                .get("EvaluateTargetHealth")
-                .is_some_and(|v| !v.is_boolean())
-            {
-                return Err(bad("EvaluateTargetHealth must be boolean"));
-            }
-            if item["Weight"].as_u64().is_none_or(|v| v > 255) {
-                return Err(bad("Weight must be an integer between 0 and 255"));
-            }
-            if !compiled.contains_key(required(item, "EndpointReference")?) {
-                return Err(bad("Unknown endpoint reference"));
-            }
-        }
-    }
-    match (doc.get("StartEndpoint"), doc.get("StartRule")) {
-        (Some(endpoint), None) => Ok(vec![
+    let mut result = match (doc.get("StartEndpoint"), doc.get("StartRule")) {
+        (Some(endpoint), None) => Some(vec![
             compiled
                 .get(
                     endpoint
@@ -124,23 +80,87 @@ pub(super) fn compile(raw: &str, name: &str, ttl: u64) -> Result<Vec<Value>, Err
                 .ok_or_else(|| bad("Unknown StartEndpoint"))?
                 .clone(),
         ]),
-        (None, Some(rule)) => {
-            let rule = rules
-                .and_then(|r| r.get(rule.as_str()?))
-                .ok_or_else(|| bad("Unknown StartRule"))?;
+        (None, Some(_)) => None,
+        _ => return Err(bad("Specify exactly one StartEndpoint or StartRule")),
+    };
+    for (id, rule) in rules.into_iter().flatten() {
+        let policy = rule["RuleType"]
+            .as_str()
+            .ok_or_else(|| bad("Missing RuleType"))?;
+        let fields: &[&str] = match policy {
+            "failover" => &["RuleType", "Primary", "Secondary"],
+            "multivalue" if kind == "CNAME" => {
+                return Err(bad("Multivalue CNAME is not supported"));
+            }
+            "weighted" | "multivalue" => &["RuleType", "Items"],
+            _ => return Err(Error::unsupported("Traffic Flow rule type")),
+        };
+        if rule
+            .as_object()
+            .is_none_or(|v| v.keys().any(|k| !fields.contains(&k.as_str())))
+        {
+            return Err(bad("Invalid fields for traffic rule"));
+        }
+        let items: Vec<_> = if policy == "failover" {
+            vec![&rule["Primary"], &rule["Secondary"]]
+        } else {
             rule["Items"]
                 .as_array()
-                .unwrap()
+                .filter(|items| (1..=100).contains(&items.len()))
+                .ok_or_else(|| bad("Rules require 1 to 100 items"))?
                 .iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    let mut record = compiled[required(item, "EndpointReference")?].clone();
-                    record["SetIdentifier"] = json!(format!("traffic-{i}"));
-                    record["Weight"] = item["Weight"].clone();
-                    Ok(record)
-                })
                 .collect()
+        };
+        for (i, item) in items.into_iter().enumerate() {
+            if item.get("RuleReference").is_some() {
+                return Err(Error::unsupported("Nested Traffic Flow rules"));
+            }
+            if item.as_object().is_none_or(|v| {
+                v.keys().any(|k| match k.as_str() {
+                    "EndpointReference" | "HealthCheck" => false,
+                    "Weight" => policy != "weighted",
+                    "EvaluateTargetHealth" => policy == "multivalue",
+                    _ => true,
+                })
+            }) {
+                return Err(bad("Invalid traffic rule item"));
+            }
+            if item
+                .get("EvaluateTargetHealth")
+                .is_some_and(|v| !v.is_boolean())
+            {
+                return Err(bad("EvaluateTargetHealth must be boolean"));
+            }
+            let endpoint = item["EndpointReference"]
+                .as_str()
+                .and_then(|key| compiled.get(key))
+                .ok_or_else(|| bad("Unknown endpoint reference"))?;
+            let mut record = endpoint.clone();
+            record["SetIdentifier"] = json!(format!("traffic-{i}"));
+            if let Some(check) = item.get("HealthCheck") {
+                record["HealthCheckId"] = json!(
+                    check
+                        .as_str()
+                        .filter(|id| !id.is_empty() && id.len() <= 64)
+                        .ok_or_else(|| bad("Invalid HealthCheck"))?
+                );
+            }
+            match policy {
+                "failover" => {
+                    record["Failover"] = json!(if i == 0 { "PRIMARY" } else { "SECONDARY" })
+                }
+                "multivalue" => record["MultiValueAnswer"] = json!(true),
+                _ => {
+                    if item["Weight"].as_u64().is_none_or(|v| v > 255) {
+                        return Err(bad("Weight must be an integer between 0 and 255"));
+                    }
+                    record["Weight"] = item["Weight"].clone();
+                }
+            }
+            if doc["StartRule"] == *id {
+                result.get_or_insert_with(Vec::new).push(record);
+            }
         }
-        _ => Err(bad("Specify exactly one StartEndpoint or StartRule")),
     }
+    result.ok_or_else(|| bad("Unknown StartRule"))
 }

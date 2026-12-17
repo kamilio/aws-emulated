@@ -89,6 +89,16 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
     {
         return Err(fail("Unsupported record type"));
     }
+    let multivalue = boolean(input, "MultiValueAnswer", false)?;
+    if multivalue
+        && (matches!(kind, "CNAME" | "NS" | "SOA")
+            || ["Weight", "Failover", "CidrRoutingConfig", "AliasTarget", "Region",
+                "GeoLocation", "GeoProximityLocation"]
+                .iter()
+                .any(|key| input.get(*key).is_some()))
+    {
+        return Err(fail("Invalid multivalue routing combination"));
+    }
     for key in input
         .as_object()
         .ok_or_else(|| fail("Invalid record"))?
@@ -112,17 +122,8 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             return Err(Error::unsupported(&format!("Route 53 record field {key}")));
         }
     }
-    let multivalue = boolean(input, "MultiValueAnswer", false)?;
     let mut doc = json!({"Name":name,"Type":kind});
     if multivalue {
-        if input.get("Weight").is_some()
-            || input.get("Failover").is_some()
-            || input.get("CidrRoutingConfig").is_some()
-            || input.get("AliasTarget").is_some()
-            || matches!(kind, "CNAME" | "NS" | "SOA")
-        {
-            return Err(fail("Invalid multivalue routing combination"));
-        }
         let identifier = input["SetIdentifier"]
             .as_str()
             .filter(|v| !v.is_empty() && v.chars().count() <= 128)
