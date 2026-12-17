@@ -4488,14 +4488,15 @@ emulator restart. Use a separate database from a Docker or VM runtime.
 
 This mode uses the host filesystem and network and does not enforce task CPU or
 memory limits. It accepts a linear chain of nonessential init programs with SUCCESS
-dependencies followed by one essential runtime, regardless of declaration order. Use shared absolute
-host paths for files. Container mounts, entrypoints naming another executable, health checks,
-parallel programs, other dependency conditions, secrets and service discovery are rejected.
-Fixed matching TCP host/container ports on the essential runtime are supported,
-including local ELB IP targets with real HTTP health checks and forwarding. The
-installed program must listen on loopback; mappings do not create listeners.
-Dynamic ports, port translation, UDP, port ranges and remote ELB ownership are
-unsupported. Fixed ports allow one task per service on the host; replacement
+dependencies followed by one essential runtime, regardless of declaration order. Anonymous
+task volumes share files across these programs through complete path arguments, environment
+values and working directories. Read-only mounts and paths embedded in code are unsupported.
+Entrypoints naming another executable, health checks, parallel programs, other dependency
+conditions and secrets are rejected. Fixed matching TCP host/container ports on the essential
+runtime support local ELB forwarding and local Cloud Map discovery with loopback addresses.
+The installed program must listen on loopback; mappings do not create listeners.
+Dynamic ports, port translation, UDP, port ranges, remote ELB ownership and remote Cloud Map
+are unsupported. Fixed ports allow one task per service on the host; replacement
 requires `minimumHealthyPercent=0` and `maximumPercent=100` to stop before starting.
 Subnets and task roles can still
 be provisioned through Terraform, but this mode does not test VPC isolation,
