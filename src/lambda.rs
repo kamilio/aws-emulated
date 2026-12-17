@@ -14,6 +14,7 @@ mod image;
 mod invocation;
 mod layers;
 mod recursion;
+mod runtime_management;
 #[cfg(any(
     feature = "appconfig",
     feature = "stepfunctions",
@@ -499,11 +500,8 @@ async fn dispatch(
             &input,
         );
     }
-    if parts[0] == "2021-07-20" && action == "runtime-management-config" && *method == Method::GET {
-        return Ok(axum::Json(
-            json!({"UpdateRuntimeOn":"Auto", "FunctionArn":config["FunctionArn"]}),
-        )
-        .into_response());
+    if parts.len()==4 && parts[0] == "2021-07-20" && action == "runtime-management-config" {
+        return runtime_management::configuration(&db,ctx,&name,&version,&config,method,&input);
     }
     if parts[0] == "2020-06-30" && action == "code-signing-config" && *method == Method::GET {
         return Ok(axum::Json(json!({"FunctionName":name})).into_response());
@@ -891,6 +889,7 @@ fn publish(db: &Connection, ctx: &Context, name: &str, input: &Value) -> Result<
         config["Description"] = description.clone();
     }
     save(db, ctx, &config, &code, &tags)?;
+    runtime_management::publish(db,ctx,name,&next.to_string())?;
     db.execute("UPDATE lambda_functions SET s3_source=(SELECT s3_source FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST') WHERE account=?1 AND region=?2 AND name=?3 AND version=?4", params![ctx.account,ctx.region,name,next.to_string()])?;
     db.execute("INSERT INTO lambda_execution_roles(account,region,name,version,role,source,role_id,issuer) SELECT account,region,name,?4,role,source,role_id,issuer FROM lambda_execution_roles WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST' AND role=?5", params![ctx.account,ctx.region,name,next.to_string(),config["Role"].as_str()])?;
     Ok(config)
