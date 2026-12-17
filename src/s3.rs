@@ -13,6 +13,8 @@ mod encryption;
     feature = "cloudtrail",
     feature = "msk",
     feature = "logs",
+    feature = "dynamodb",
+    feature = "elasticache",
     all(any(feature = "firehose", feature = "lambda"), feature = "discovery")
 ))]
 pub use encryption::Prepared as PreparedEncryption;
@@ -755,7 +757,7 @@ fn load_object(
     .transpose()
 }
 
-#[cfg(any(feature = "cloudtrail", feature = "msk", feature = "firehose", feature = "lambda", feature = "logs"))]
+#[cfg(any(feature = "cloudtrail", feature = "msk", feature = "firehose", feature = "lambda", feature = "logs", feature = "dynamodb", feature = "elasticache"))]
 pub(crate) fn destination_bucket(
     db: &Connection,
     ctx: &Context,
@@ -819,7 +821,7 @@ pub(crate) fn put_lambda_failure(
     Ok(())
 }
 
-#[cfg(any(feature = "cloudtrail", feature = "firehose", feature = "msk", feature = "logs"))]
+#[cfg(any(feature = "cloudtrail", feature = "firehose", feature = "msk", feature = "logs", feature = "dynamodb", feature = "elasticache"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put_delivery_object(
     db: &Connection,
@@ -857,6 +859,8 @@ pub(crate) fn put_delivery_object(
     feature = "firehose",
     feature = "msk",
     feature = "logs",
+    feature = "dynamodb",
+    feature = "elasticache",
     all(feature = "lambda", feature = "discovery")
 ))]
 fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderMap, Error> {
@@ -893,7 +897,7 @@ fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderM
 
 /// Prepare encryption for a local S3 delivery before starting its checkpoint transaction.
 #[cfg(all(
-    any(feature = "cloudtrail", feature = "firehose", feature = "lambda", feature = "msk", feature = "logs"),
+    any(feature = "cloudtrail", feature = "firehose", feature = "lambda", feature = "msk", feature = "logs", feature = "dynamodb", feature = "elasticache"),
     feature = "discovery"
 ))]
 pub async fn prepare_delivery_object(
