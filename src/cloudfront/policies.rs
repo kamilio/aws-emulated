@@ -60,6 +60,11 @@ fn validate(kind: &str, input: &mut Value) -> Result<(), Error> {
     if name.len() > 128 || name.chars().any(char::is_whitespace) {
         return Err(invalid("Invalid policy name"));
     }
+    if matches!(kind, "origin-request-policy" | "response-headers-policy")
+        && text(input, "Comment").chars().count() > 128
+    {
+        return Err(invalid("Policy comments cannot exceed 128 characters"));
+    }
     control::quantity(input)?;
     if kind == "cache-policy" {
         let min = number(&input["MinTTL"]).ok_or_else(|| invalid("MinTTL is required"))?;
@@ -120,6 +125,15 @@ fn validate(kind: &str, input: &mut Value) -> Result<(), Error> {
         }
     }
     if kind == "response-headers-policy" {
+        if let Some(timing) = input.get("ServerTimingHeadersConfig") {
+            boolean(&timing["Enabled"])?;
+            if let Some(rate) = timing.get("SamplingRate") {
+                let rate = rate.as_f64().or_else(|| rate.as_str()?.parse::<f64>().ok());
+                if !rate.is_some_and(|rate| (0.0..=100.0).contains(&rate)) {
+                    return Err(invalid("SamplingRate must be between 0 and 100"));
+                }
+            }
+        }
         for row in items(&input["CustomHeadersConfig"]) {
             let header = required(row, "Header")?;
             let value = text(row, "Value");
