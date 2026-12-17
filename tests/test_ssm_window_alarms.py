@@ -1,5 +1,6 @@
 import pytest
 
+from test_cloudwatch_alarms import recent, state as wait_for_alarm
 from test_ssm import client
 from test_ssm_window_runtime import execution, schedule
 from test_stepfunctions import finished, machine, wait_for_history
@@ -9,7 +10,7 @@ def alarm(cloudwatch, state):
     name = "maintenance-health"
     cloudwatch.put_metric_alarm(
         AlarmName=name, Namespace="Maintenance", MetricName="Errors",
-        Statistic="Sum", Period=60, EvaluationPeriods=1, Threshold=1,
+        Statistic="Sum", Period=60, EvaluationPeriods=1, Threshold=1, TreatMissingData="ignore",
         ComparisonOperator="GreaterThanOrEqualToThreshold",
     )
     cloudwatch.set_alarm_state(AlarmName=name, StateValue=state, StateReason="maintenance test")
@@ -81,6 +82,7 @@ def test_missing_alarm_obeys_poll_failure_setting(emulator, ignore):
         finished(sfn, workflow["executionArn"])
     else:
         assert workflows == []
+        assert detail["TriggeredAlarms"] == [{"Name": "missing", "State": "UNKNOWN"}]
 
 
 def test_alarm_cancels_running_workflow_and_pending_invocations(emulator):
@@ -97,7 +99,9 @@ def test_alarm_cancels_running_workflow_and_pending_invocations(emulator):
     run = execution(ssm, window, "IN_PROGRESS")
     workflow, = sfn.list_executions(stateMachineArn=arn)["executions"]
     wait_for_history(sfn, workflow["executionArn"], "WaitStateEntered")
-    cloudwatch.set_alarm_state(AlarmName=name, StateValue="ALARM", StateReason="health failed")
+    cloudwatch.put_metric_data(Namespace="Maintenance", MetricData=[
+        {"MetricName": "Errors", "Value": 2, "Timestamp": recent()}])
+    wait_for_alarm(cloudwatch, "ALARM", name)
 
     cancelled = execution(ssm, window, "CANCELLED")
     assert cancelled["WindowExecutionId"] == run["WindowExecutionId"]
@@ -117,3 +121,22 @@ def test_alarm_cancels_running_workflow_and_pending_invocations(emulator):
         assert result["Status"] == "CANCELLED"
     finished(sfn, workflow["executionArn"], status="ABORTED")
     assert len(sfn.list_executions(stateMachineArn=arn)["executions"]) == 1
+
+
+def test_alarm_scope_is_one_task_and_region(emulator):
+    _, endpoint, _ = emulator()
+    ssm, sfn = client(endpoint), client(endpoint, service="stepfunctions")
+    name = alarm(client(endpoint, service="cloudwatch"), "ALARM")
+    alarm(client(endpoint, service="cloudwatch", region="eu-west-1"), "OK")
+    blocked = machine(sfn, name="blocked")["stateMachineArn"]
+    sibling = machine(sfn, name="sibling")["stateMachineArn"]
+    window, task = schedule(ssm, blocked, {})
+    ssm.update_maintenance_window_task(WindowId=window, WindowTaskId=task,
+        AlarmConfiguration={"Alarms": [{"Name": name}]})
+    ssm.register_task_with_maintenance_window(WindowId=window, TaskType="STEP_FUNCTIONS", TaskArn=sibling)
+    run = execution(ssm, window, "CANCELLED")
+    rows = ssm.describe_maintenance_window_execution_tasks(
+        WindowExecutionId=run["WindowExecutionId"])["WindowExecutionTaskIdentities"]
+    assert {t["TaskArn"]: t["Status"] for t in rows} == {blocked: "CANCELLED", sibling: "SUCCESS"}
+    assert not sfn.list_executions(stateMachineArn=blocked)["executions"]
+    assert len(sfn.list_executions(stateMachineArn=sibling)["executions"]) == 1

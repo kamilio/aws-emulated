@@ -76,12 +76,9 @@ pub(super) fn expand(
                     if names.len() != 1 {
                         return Err(invalid("One resource group name is required"));
                     }
-                    for resource in crate::resourcegroups::maintenance_targets(db, ctx, names[0])? {
-                        if !types.is_empty()
-                            && !types.iter().any(|t| resource["ResourceType"] == *t)
-                        {
-                            continue;
-                        }
+                    for resource in
+                        crate::resourcegroups::maintenance_targets(db, ctx, names[0], &types)?
+                    {
                         let arn = required(&resource, "ResourceArn")?.to_owned();
                         if seen.insert(arn.clone()) {
                             targets.push((arn, Some(registered)));

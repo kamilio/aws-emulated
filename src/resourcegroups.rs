@@ -105,12 +105,23 @@ pub(crate) fn maintenance_targets(
     db: &Connection,
     ctx: &Context,
     group: &str,
+    filters: &[&str],
 ) -> Result<Vec<Value>, Error> {
     let doc = selected(db, ctx, &json!({"Group":group}))?;
     let query = doc.get("ResourceQuery").ok_or_else(|| {
         Error::unsupported("Maintenance window targets require a tag-query resource group")
     })?;
-    query::local_search(db, ctx, &query::parse(query)?)
+    let mut query = query::parse(query)?;
+    // Narrow the owning services before reading tags, especially for AllSupported groups.
+    if !filters.is_empty() {
+        let types = query["ResourceTypeFilters"].as_array_mut().expect("parsed types");
+        if types.iter().any(|v| v == "AWS::AllSupported") {
+            query["ResourceTypeFilters"] = json!(filters);
+        } else {
+            types.retain(|t| filters.iter().any(|f| t == *f));
+        }
+    }
+    query::local_search(db, ctx, &query)
 }
 
 fn save(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {

@@ -58,7 +58,7 @@ impl Worker {
                 } else {
                     BTreeMap::new()
                 };
-                let run = execution(&window, &nodes, time, now, overlap);
+                let run = execution(&tx, &ctx, &window, &nodes, time, now, overlap);
                 tx.execute(
                     "INSERT INTO ssm_window_executions VALUES(?1,?2,?3,?4,?5)",
                     params![
@@ -98,6 +98,8 @@ impl Worker {
 }
 
 fn execution(
+    db: &Connection,
+    ctx: &Context,
     window: &Value,
     nodes: &BTreeMap<String, Value>,
     due: f64,
@@ -127,7 +129,7 @@ fn execution(
             task["TaskParameters"] = json!([params]);
         }
         task["Status"] = json!("PENDING");
-        match targets::expand(window, task, nodes) {
+        match targets::expand(window, task, nodes, db, ctx) {
             Ok(calls) => task["_Invocations"] = Value::Array(calls),
             Err(error) => {
                 task["Status"] = json!("FAILED");
@@ -139,6 +141,39 @@ fn execution(
     run["TaskIds"] = Value::Array(tasks.iter().map(|t| t["TaskExecutionId"].clone()).collect());
     run["_Tasks"] = Value::Array(tasks);
     run
+}
+
+// Latch the first blocking observation. A later recovery must not relaunch the task.
+fn poll_alarm(db: &Connection, ctx: &Context, task: &mut Value) -> Result<bool, Error> {
+    let Some(config) = task.get("AlarmConfiguration") else {
+        return Ok(false);
+    };
+    if task.get("TriggeredAlarms").is_some() {
+        return Ok(false);
+    }
+    let name = required(&config["Alarms"][0], "Name")?;
+    #[cfg(feature = "cloudwatch")]
+    let observed = match crate::cloudwatch::alarms::load(db, ctx, name) {
+        Ok(alarm) => match alarm["StateValue"].as_str() {
+            Some("OK" | "INSUFFICIENT_DATA") => return Ok(false),
+            Some("ALARM") => "ALARM",
+            _ => "UNKNOWN",
+        },
+        Err(error) if error.code == "ResourceNotFound" => "UNKNOWN",
+        Err(error) => return Err(error),
+    };
+    #[cfg(not(feature = "cloudwatch"))]
+    let observed = {
+        let _ = (db, ctx);
+        "UNKNOWN"
+    };
+    if observed == "UNKNOWN" && config["IgnorePollAlarmFailure"] == true {
+        return Ok(false);
+    }
+    let details = format!("CloudWatch alarm {name}: {observed}");
+    task["TriggeredAlarms"] = json!([{"Name":name,"State":observed}]);
+    task["StatusDetails"] = json!(details);
+    Ok(true)
 }
 
 fn limit(value: &Value, total: usize) -> usize {
@@ -180,7 +215,13 @@ impl Worker {
             }
             // Older snapshots deferred targetless invocation creation until the task started.
             if pending && task["_Invocations"].as_array().is_some_and(Vec::is_empty) {
-                match targets::expand(&json!({"WindowId":window_id}), task, &BTreeMap::new()) {
+                match targets::expand(
+                    &json!({"WindowId":window_id}),
+                    task,
+                    &BTreeMap::new(),
+                    tx,
+                    ctx,
+                ) {
                     Ok(rows) => task["_Invocations"] = Value::Array(rows),
                     Err(error) => {
                         task["Status"] = json!("FAILED");
@@ -190,6 +231,11 @@ impl Worker {
                     }
                 }
             }
+            if !cancel && poll_alarm(tx, ctx, task)? {
+                changed = true;
+            }
+            let alarm_unknown = task["TriggeredAlarms"][0]["State"] == "UNKNOWN";
+            let stop = cancel || task.get("TriggeredAlarms").is_some();
             let mut calls = task["_Invocations"].take();
             let rows = calls.as_array_mut().expect("invocations");
             let max = limit(&task["MaxConcurrency"], rows.len());
@@ -203,8 +249,8 @@ impl Worker {
             for phase in ["IN_PROGRESS", "PENDING"] {
                 for call in rows.iter_mut().filter(|c| c["Status"] == phase) {
                     let new = phase == "PENDING";
-                    let status = if new && (cancel || cutoff || failures > errors) {
-                        if cutoff && !cancel {
+                    let status = if new && (stop || cutoff || failures > errors) {
+                        if cutoff && !stop {
                             "TIMED_OUT"
                         } else {
                             "CANCELLED"
@@ -214,7 +260,7 @@ impl Worker {
                             break;
                         }
                         let mut savepoint = tx.savepoint()?;
-                        match self.dispatch(&savepoint, ctx, task, call, cancel) {
+                        match self.dispatch(&savepoint, ctx, task, call, stop) {
                             Ok(status) => {
                                 savepoint.commit()?;
                                 status
@@ -252,7 +298,9 @@ impl Worker {
                 .any(|c| matches!(c["Status"].as_str(), Some("PENDING" | "IN_PROGRESS")))
             {
                 "IN_PROGRESS"
-            } else if cancel {
+            } else if alarm_unknown {
+                "FAILED"
+            } else if stop {
                 "CANCELLED"
             } else if rows.iter().any(|c| c["Status"] == "FAILED") {
                 "FAILED"
@@ -278,6 +326,8 @@ impl Worker {
             "CANCELLED"
         } else if tasks.iter().any(|t| t["Status"] == "FAILED") {
             "FAILED"
+        } else if tasks.iter().any(|t| t["Status"] == "CANCELLED") {
+            "CANCELLED"
         } else if tasks.iter().any(|t| t["Status"] != "SUCCESS") {
             "TIMED_OUT"
         } else {
@@ -299,9 +349,6 @@ impl Worker {
         let _ = cancel;
         #[cfg(not(any(feature = "stepfunctions", feature = "lambda")))]
         let _ = (db, ctx, &call);
-        if task.get("AlarmConfiguration").is_some() {
-            return Err(Error::unsupported("Maintenance window alarm gating"));
-        }
         match required(task, "Type")? {
             #[cfg(feature = "lambda")]
             "LAMBDA" => self.jobs.advance(db, ctx, required(task, "TaskArn")?, call),

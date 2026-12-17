@@ -172,3 +172,43 @@ def handler(event, context):
     assert "InvocationInterrupted" in call["StatusDetails"]
     assert call["ExecutionId"] == request
     assert output.read_text().splitlines() == [request]
+
+
+def test_alarm_stops_remaining_lambda_targets_after_running_call(native, name, tmp_path):
+    import time
+    from test_ssm_window_alarms import alarm
+
+    _, api, _ = native
+    ssm = client(api.meta.endpoint_url)
+    cw = client(api.meta.endpoint_url, service="cloudwatch")
+    alarm_name = alarm(cw, "OK")
+    output = tmp_path / "events"
+    source = '''import os, time
+def handler(event, context):
+ with open(os.environ["RESULT_FILE"], "a") as log:
+  log.write(event["id"] + "\\n")
+ time.sleep(1.5)
+ return event
+'''
+    arn = native_create(api, name, source,
+                        Environment={"Variables": {"RESULT_FILE": str(output)}})["FunctionArn"]
+    window_id = window(ssm)
+    instances = ["i-00000000000000001", "i-00000000000000002"]
+    ssm.register_task_with_maintenance_window(
+        WindowId=window_id, TaskArn=arn, TaskType="LAMBDA", MaxConcurrency="1", MaxErrors="0",
+        Targets=[{"Key": "InstanceIds", "Values": instances}],
+        AlarmConfiguration={"Alarms": [{"Name": alarm_name}]},
+        TaskInvocationParameters={"Lambda": {"Payload": b'{"id":"{{RESOURCE_ID}}"}'}})
+    deadline = time.monotonic() + 15
+    while not output.exists() and time.monotonic() < deadline:
+        time.sleep(.05)
+    assert output.exists()
+    cw.set_alarm_state(AlarmName=alarm_name, StateValue="ALARM", StateReason="stop pending targets")
+    run = execution(ssm, window_id, "CANCELLED")
+    assert output.read_text().splitlines() == instances[:1]
+    args = dict(WindowExecutionId=run["WindowExecutionId"], TaskId=run["TaskIds"][0])
+    task = ssm.get_maintenance_window_execution_task(**args)
+    assert task["TriggeredAlarms"] == [{"Name": alarm_name, "State": "ALARM"}]
+    calls = ssm.describe_maintenance_window_execution_task_invocations(**args)["WindowExecutionTaskInvocationIdentities"]
+    assert [call["Status"] for call in calls] == ["SUCCESS", "CANCELLED"]
+    assert "ExecutionId" not in calls[1]

@@ -263,8 +263,9 @@ pub(super) fn list(
             .as_array()
             .filter(|v| !v.is_empty() && v.len() <= 5)
             .ok_or_else(|| invalid("Expected 1 to 5 node filters"))?;
-        let pattern =
-            regex::Regex::new(r"\A[\p{L}\p{Z}\p{N}_.:/=+\-@]*\z").expect("node filter pattern");
+        static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\A[\p{L}\p{Z}\p{N}_.:/=+\-@]*\z").expect("node filter pattern")
+        });
         for entry in entries {
             let field = node_field(required(entry, "Key")?)?;
             let operator = entry
@@ -281,7 +282,7 @@ pub(super) fn list(
                 .ok_or_else(|| invalid("Expected 1 to 5 filter values"))?;
             if values.iter().any(|v| {
                 v.as_str()
-                    .is_none_or(|s| s.chars().count() > 512 || !pattern.is_match(s))
+                    .is_none_or(|s| s.chars().count() > 512 || !PATTERN.is_match(s))
             }) {
                 return Err(invalid("Invalid node filter value"));
             }

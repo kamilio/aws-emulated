@@ -32,7 +32,7 @@ fn missing(code: &str) -> Error {
     e.status = axum::http::StatusCode::NOT_FOUND;
     e
 }
-fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {
+pub(crate) fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {
     let saved: Option<String> = db
         .query_row(
             "SELECT document FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name=?3",

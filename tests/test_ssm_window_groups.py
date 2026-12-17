@@ -1,11 +1,14 @@
 import json
 
+import pytest
+
 from test_ssm import client
 from test_ssm_window_runtime import execution, schedule
 from test_stepfunctions import finished, machine
 
 
-def test_resource_group_targets_use_current_native_tags_and_scope(emulator):
+@pytest.mark.parametrize("types", [["AWS::SQS::Queue", "AWS::Logs::LogGroup"], ["AWS::AllSupported"]])
+def test_resource_group_targets_use_current_native_tags_and_scope(emulator, types):
     _, endpoint, _ = emulator()
     ssm = client(endpoint)
     sfn = client(endpoint, service="stepfunctions")
@@ -20,7 +23,7 @@ def test_resource_group_targets_use_current_native_tags_and_scope(emulator):
     client(endpoint, service="logs").create_log_group(logGroupName="excluded", tags={"stage": "dev"})
     groups.create_group(Name="maintenance", ResourceQuery={
         "Type": "TAG_FILTERS_1_0", "Query": json.dumps({
-            "ResourceTypeFilters": ["AWS::SQS::Queue", "AWS::Logs::LogGroup"],
+            "ResourceTypeFilters": types,
             "TagFilters": [{"Key": "stage", "Values": ["dev"]}]})})
     arn = machine(sfn)["stateMachineArn"]
     window, task = schedule(ssm, arn, {
