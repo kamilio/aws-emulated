@@ -703,7 +703,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app.upgrade() else {
                     break;
                 };
-                match aws_mock::stepfunctions::tick(&app.store) {
+                match aws_mock::stepfunctions::tick_with_endpoint(&app.store, &app.endpoint) {
                     #[cfg(feature = "sqs")]
                     Ok(count) if count > 0 => app.messages.notify_waiters(),
                     Ok(_) => {}

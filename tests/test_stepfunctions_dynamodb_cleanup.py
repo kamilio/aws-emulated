@@ -123,3 +123,31 @@ def test_sdk_transaction_cleanup_rolls_back_and_catches_dynamodb_prefix(emulator
     assert output['read']['Responses'] == [{}, {}]
     assert sorted(ddb.scan(TableName='records', ConsistentRead=True)['Items'],
                   key=lambda item: item['sk']['S']) == items[2:]
+
+
+def test_transaction_rolls_back_with_failed_workflow_checkpoint(emulator):
+    import sqlite3
+    from test_scheduler import wait
+
+    process, endpoint, database = emulator()
+    ddb, items = setup(endpoint)
+    api = client(endpoint)
+    key = {name: items[0][name] for name in ('pk', 'sk')}
+    update = {'TableName': 'records', 'Key': key, 'UpdateExpression': 'ADD attempts :one',
+              'ExpressionAttributeValues': {':one': {'N': '1'}}}
+    arn = machine(api, {'Increment': task('transactWriteItems',
+        {'TransactItems': [{'Update': update}]}, End=True)})['stateMachineArn']
+    with sqlite3.connect(database) as db:
+        db.execute("""CREATE TRIGGER reject_history BEFORE INSERT ON stepfunctions_history
+            WHEN json_extract(NEW.document,'$.type')='TaskSucceeded'
+            BEGIN SELECT RAISE(ABORT,'reject workflow write checkpoint'); END""")
+    execution = start(api, arn)
+    wait(lambda: 'reject workflow write checkpoint' in (database.parent / 'server.log').read_text())
+    assert ddb.get_item(TableName='records', Key=key)['Item'] == items[0]
+    process.kill()
+    process.wait(timeout=10)
+    with sqlite3.connect(database) as db:
+        db.execute('DROP TRIGGER reject_history')
+    emulator()
+    finished(api, execution)
+    assert ddb.get_item(TableName='records', Key=key)['Item'] == {**items[0], 'attempts': {'N': '1'}}

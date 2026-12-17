@@ -82,3 +82,34 @@ def test_unknown_sdk_operation_and_unsupported_optimized_query_are_rejected(emul
         machine(api, {'Unsupported': {'Type': 'Task', 'Resource': resource,
                                      'Parameters': {'TableName': 'records'}, 'End': True}}, type='STANDARD')
     assert api.list_state_machines()['stateMachines'] == []
+
+
+def test_sdk_dynamodb_resource_names_match_installed_model(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    operations = service(endpoint, 'dynamodb').meta.service_model.operation_names
+    states = {}
+    for i, operation in enumerate(operations):
+        action = operation[0].lower() + operation[1:]
+        states[operation] = {'Type': 'Task', 'Resource': 'arn:aws:states:::aws-sdk:dynamodb:' + action}
+        if i:
+            states[operations[i - 1]]['Next'] = operation
+    states[operations[-1]]['End'] = True
+    definition = json.dumps({'StartAt': operations[0], 'States': states})
+    result = api.validate_state_machine_definition(definition=definition)
+    assert result['result'] == 'OK', result
+
+
+@pytest.mark.parametrize('kind', ['STANDARD', 'EXPRESS'])
+def test_sdk_endpoint_matches_running_dynamodb_listener(emulator, kind):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    expected = service(endpoint, 'dynamodb').describe_endpoints()['Endpoints']
+    assert expected[0]['Address'] == endpoint.split('://', 1)[1]
+    arn = machine(api, {'Discover': {'Type': 'Task', 'End': True,
+        'Resource': 'arn:aws:states:::aws-sdk:dynamodb:describeEndpoints'}}, type=kind)['stateMachineArn']
+    if kind == 'EXPRESS':
+        result = api.start_sync_execution(stateMachineArn=arn)
+    else:
+        result = finished(api, start(api, arn))
+    assert json.loads(result['output'])['Endpoints'] == expected

@@ -649,7 +649,7 @@ fn task(
         #[cfg(feature = "dynamodb")]
         "dynamodb" => {
             let action = format!("{}{}", _action[..1].to_ascii_uppercase(), &_action[1..]);
-            crate::dynamodb::workflow_task(_db, ctx, &action, &input)
+            crate::dynamodb::dispatch(_db, ctx, &action, &input)
         }
         _ => Err(Error::new(
             "ServiceDisabled",
@@ -1285,6 +1285,10 @@ fn export_cancelled_maps(db: &Connection, clock: f64) -> Result<(), Error> {
 
 /// Advance due workflows; task effects and their checkpoints share a transaction.
 pub fn tick(store: &Store) -> Result<usize, Error> {
+    tick_with_endpoint(store, "")
+}
+
+pub fn tick_with_endpoint(store: &Store, endpoint: &str) -> Result<usize, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let clock = now();
@@ -1316,7 +1320,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
         let ctx = Context {
             account,
             region,
-            endpoint: String::new(),
+            endpoint: endpoint.to_owned(),
             identity: None,
             access_key: String::new(),
         };

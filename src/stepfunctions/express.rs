@@ -23,7 +23,7 @@ pub(super) async fn start_sync(
     };
     let arn = required(&started, "executionArn")?;
     loop {
-        tick(store)?;
+        tick_with_endpoint(store, &ctx.endpoint)?;
         let raw: String = store.lock()?.query_row(
             "SELECT document FROM stepfunctions_executions WHERE arn=?1",
             [arn],

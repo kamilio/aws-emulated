@@ -37,7 +37,7 @@ mod variables;
 pub use events::deliver;
 #[cfg(feature = "discovery")]
 pub use events::deliver_discovered;
-pub use executions::tick;
+pub use executions::{tick, tick_with_endpoint};
 #[cfg(feature = "lambda")]
 pub use tasks::{claim_task, recover_tasks};
 fn invalid(message: impl Into<String>) -> Error {

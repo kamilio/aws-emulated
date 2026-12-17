@@ -45,6 +45,30 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
             "Step Functions task integration pattern",
         ));
     }
+    if sdk && service == "dynamodb" && matches!(action,
+        "batchExecuteStatement" | "batchGetItem" | "batchWriteItem"
+        | "cancelBulkOperation" | "createBackup" | "createGlobalTable"
+        | "createTable" | "deleteBackup" | "deleteResourcePolicy"
+        | "deleteTable" | "describeBackup" | "describeBulkOperation"
+        | "describeContinuousBackups" | "describeContributorInsights" | "describeEndpoints"
+        | "describeExport" | "describeGlobalTable" | "describeGlobalTableSettings"
+        | "describeImport" | "describeKinesisStreamingDestination" | "describeLimits"
+        | "describeTable" | "describeTableReplicaAutoScaling" | "describeTimeToLive"
+        | "disableKinesisStreamingDestination" | "enableKinesisStreamingDestination" | "executeStatement"
+        | "executeTransaction" | "exportTableToPointInTime" | "getResourcePolicy"
+        | "importTable" | "listBackups" | "listBulkOperations"
+        | "listContributorInsights" | "listExports" | "listGlobalTables"
+        | "listImports" | "listTables" | "listTagsOfResource"
+        | "putResourcePolicy" | "query" | "restoreTableFromBackup"
+        | "restoreTableToPointInTime" | "scan" | "searchVectors"
+        | "startBulkPutItems" | "tagResource" | "transactGetItems"
+        | "transactWriteItems" | "untagResource" | "updateContinuousBackups"
+        | "updateContributorInsights" | "updateGlobalTable" | "updateGlobalTableSettings"
+        | "updateKinesisStreamingDestination" | "updateTable" | "updateTableReplicaAutoScaling"
+        | "updateTimeToLive"
+    ) {
+        return Ok((service, action, sdk));
+    }
     if !matches!(
         (service, action),
         ("lambda", "invoke" | "invoke.waitForTaskToken")

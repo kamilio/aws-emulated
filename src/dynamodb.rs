@@ -151,28 +151,35 @@ impl Table {
 }
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
-    legacy::validate_generation(input)?;
     expire(store)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    authorization::check(&tx, ctx, action, input)?;
-    replica_scaling::tick(&tx,ctx)?;
+    let result = dispatch(&tx, ctx, action, input)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+// Step Functions supplies its own transaction so task effects and workflow progress commit together.
+pub(crate) fn dispatch(tx: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    legacy::validate_generation(input)?;
+    authorization::check(tx, ctx, action, input)?;
+    replica_scaling::tick(tx,ctx)?;
     let result = match action {
         // Published default provisioned quotas; these are totals, not unused capacity.
         // https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html
         "DescribeLimits" => json!({"AccountMaxReadCapacityUnits":80000,"AccountMaxWriteCapacityUnits":80000,"TableMaxReadCapacityUnits":40000,"TableMaxWriteCapacityUnits":40000}),
-        "CreateTable" => create(&tx, ctx, input)?,
-        "CreateGlobalTable" | "UpdateGlobalTable" | "DescribeGlobalTable" | "ListGlobalTables" => global::legacy(&tx,ctx,action,input)?,
-        "DescribeGlobalTableSettings" | "UpdateGlobalTableSettings" => global::settings(&tx,ctx,action,input)?,
-        "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => policy::handle(&tx, ctx, action, input)?,
-        "RestoreTableToPointInTime" => pitr::restore(&tx, ctx, input)?,
-        "UpdateContributorInsights" | "DescribeContributorInsights" | "ListContributorInsights" => insights::handle(&tx,ctx,action,input)?,
-        "StartBulkPutItems" | "DescribeBulkOperation" | "CancelBulkOperation" | "ListBulkOperations" => bulk::handle(&tx,ctx,action,input)?,
-        "ImportTable" | "DescribeImport" | "ListImports" => imports::handle(&tx,ctx,action,input)?,
-        "ExportTableToPointInTime" | "DescribeExport" | "ListExports" => exports::handle(&tx, ctx, action, input)?,
-        "CreateBackup" | "DescribeBackup" | "ListBackups" | "DeleteBackup" | "RestoreTableFromBackup" => backups::handle(&tx, ctx, action, input)?,
-        "TransactGetItems" | "TransactWriteItems" => transactions::handle(&tx, ctx, action, input, None)?,
-        "ExecuteStatement" | "BatchExecuteStatement" | "ExecuteTransaction" => partiql::handle(&tx,ctx,action,input)?,
+        "CreateTable" => create(tx, ctx, input)?,
+        "CreateGlobalTable" | "UpdateGlobalTable" | "DescribeGlobalTable" | "ListGlobalTables" => global::legacy(tx,ctx,action,input)?,
+        "DescribeGlobalTableSettings" | "UpdateGlobalTableSettings" => global::settings(tx,ctx,action,input)?,
+        "PutResourcePolicy" | "GetResourcePolicy" | "DeleteResourcePolicy" => policy::handle(tx, ctx, action, input)?,
+        "RestoreTableToPointInTime" => pitr::restore(tx, ctx, input)?,
+        "UpdateContributorInsights" | "DescribeContributorInsights" | "ListContributorInsights" => insights::handle(tx,ctx,action,input)?,
+        "StartBulkPutItems" | "DescribeBulkOperation" | "CancelBulkOperation" | "ListBulkOperations" => bulk::handle(tx,ctx,action,input)?,
+        "ImportTable" | "DescribeImport" | "ListImports" => imports::handle(tx,ctx,action,input)?,
+        "ExportTableToPointInTime" | "DescribeExport" | "ListExports" => exports::handle(tx, ctx, action, input)?,
+        "CreateBackup" | "DescribeBackup" | "ListBackups" | "DeleteBackup" | "RestoreTableFromBackup" => backups::handle(tx, ctx, action, input)?,
+        "TransactGetItems" | "TransactWriteItems" => transactions::handle(tx, ctx, action, input, None)?,
+        "ExecuteStatement" | "BatchExecuteStatement" | "ExecuteTransaction" => partiql::handle(tx,ctx,action,input)?,
         "ListTables" => {
             let limit = limit(input, "Limit", 100, 100)?;
             let start = input["ExclusiveStartTableName"]
@@ -196,7 +203,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             json!({"Endpoints":[{"Address":ctx.endpoint.trim_start_matches("http://").trim_start_matches("https://"),"CachePeriodInMinutes":1440}]})
         }
         "TagResource" | "UntagResource" | "ListTagsOfResource" => {
-            let mut table = load(&tx, ctx, required(input, "ResourceArn")?)?;
+            let mut table = load(tx, ctx, required(input, "ResourceArn")?)?;
             match action {
                 "TagResource" => {
                     table.tags.extend(tags(&input["Tags"])?);
@@ -225,13 +232,13 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 json!({})
             }
         }
-        "BatchGetItem" | "BatchWriteItem" => batch(&tx, ctx, action, input)?,
+        "BatchGetItem" | "BatchWriteItem" => batch(tx, ctx, action, input)?,
         _ => {
-            let mut table = load(&tx, ctx, required(input, "TableName")?)?;
+            let mut table = load(tx, ctx, required(input, "TableName")?)?;
             if action != "DescribeTable" { table.available()?; }
             match action {
-                "DescribeTable" => json!({"Table":describe(&tx,&table)?}),
-                "DescribeTableReplicaAutoScaling" | "UpdateTableReplicaAutoScaling" => replica_scaling::handle(&tx,&table,action,input)?,
+                "DescribeTable" => json!({"Table":describe(tx,&table)?}),
+                "DescribeTableReplicaAutoScaling" | "UpdateTableReplicaAutoScaling" => replica_scaling::handle(tx,&table,action,input)?,
                 "DeleteTable" => {
                     if table.description["DeletionProtectionEnabled"] == true {
                         return Err(Error::new(
@@ -239,9 +246,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                             "Deletion protection is enabled",
                         ));
                     }
-                    let mut description = describe(&tx, &table)?;
-                    streams::close(&tx, &table)?;
-                    insights::remove(&tx,&table)?;
+                    let mut description = describe(tx, &table)?;
+                    streams::close(tx, &table)?;
+                    insights::remove(tx,&table)?;
                     tx.execute("DELETE FROM dynamodb_tables WHERE id=?1", [table.id])?;
                     description["TableStatus"] = json!("DELETING");
                     json!({"TableDescription":description})
@@ -296,30 +303,29 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                     vectors::update(&mut table,input)?;
                     indexes::update(&mut table, input)?;
                     vectors::declare(&mut table.description,&json!({}))?;
-                    insights::prune(&tx,&table)?;
-                    streams::configure(&tx, ctx, &mut table, input)?;
-                    global::update(&tx,ctx,&mut table,input)?;
-                    save(&tx, &table)?;
-                    json!({"TableDescription":describe(&tx,&table)?})
+                    insights::prune(tx,&table)?;
+                    streams::configure(tx, ctx, &mut table, input)?;
+                    global::update(tx,ctx,&mut table,input)?;
+                    save(tx, &table)?;
+                    json!({"TableDescription":describe(tx,&table)?})
                 }
                 "DescribeTimeToLive" | "UpdateTimeToLive" => {
-                    ttl::handle(&tx, &table, action, input)?
+                    ttl::handle(tx, &table, action, input)?
                 }
                 "DescribeContinuousBackups" | "UpdateContinuousBackups" => {
-                    pitr::handle(&tx, &table, action, input)?
+                    pitr::handle(tx, &table, action, input)?
                 }
-                "EnableKinesisStreamingDestination" | "DescribeKinesisStreamingDestination" | "UpdateKinesisStreamingDestination" | "DisableKinesisStreamingDestination" => kinesis::handle(&tx, &table, action, input)?,
-                "SearchVectors" => vectors::search(&tx,&table,input)?,
-                "Scan" => scan(&tx, &table, input)?,
-                "Query" => query::handle(&tx, &table, input, None)?,
-                "UpdateItem" => update::handle(&tx, &table, input)?,
-                "PutItem" | "GetItem" | "DeleteItem" => item_action(&tx, &table, action, input)?,
+                "EnableKinesisStreamingDestination" | "DescribeKinesisStreamingDestination" | "UpdateKinesisStreamingDestination" | "DisableKinesisStreamingDestination" => kinesis::handle(tx, &table, action, input)?,
+                "SearchVectors" => vectors::search(tx,&table,input)?,
+                "Scan" => scan(tx, &table, input)?,
+                "Query" => query::handle(tx, &table, input, None)?,
+                "UpdateItem" => update::handle(tx, &table, input)?,
+                "PutItem" | "GetItem" | "DeleteItem" => item_action(tx, &table, action, input)?,
                 _ => return Err(Error::unsupported(action)),
             }
         }
     };
-    pitr::finish(&tx)?;
-    tx.commit()?;
+    pitr::finish(tx)?;
     Ok(result)
 }
 
@@ -928,26 +934,5 @@ fn scan(db: &Connection, table: &Table, input: &Value) -> Result<Value, Error> {
         }
         _ => return Err(invalid("Invalid ReturnConsumedCapacity")),
     }
-    Ok(result)
-}
-
-/// Run a workflow's optimized item operation in the caller's transaction.
-#[cfg(feature = "stepfunctions")]
-pub(crate) fn workflow_task(
-    db: &Connection,
-    ctx: &Context,
-    action: &str,
-    input: &Value,
-) -> Result<Value, Error> {
-    legacy::validate_generation(input)?;
-    authorization::check(db, ctx, action, input)?;
-    let table = load(db, ctx, required(input, "TableName")?)?;
-    table.available()?;
-    let result = match action {
-        "PutItem" | "GetItem" | "DeleteItem" => item_action(db, &table, action, input),
-        "UpdateItem" => update::handle(db, &table, input),
-        _ => Err(Error::unsupported(action)),
-    }?;
-    pitr::finish(db)?;
     Ok(result)
 }
