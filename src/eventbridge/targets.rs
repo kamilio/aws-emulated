@@ -300,6 +300,15 @@ pub(crate) fn route(
     forwarded: bool,
     chain_depth: u32,
 ) -> Result<(), Error> {
+    route_selected(db,ctx,selected,event,forwarded,chain_depth,None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn route_selected(
+    db: &Connection, ctx: &Context, selected: &str, event: &Value,
+    forwarded: bool, chain_depth: u32, filters: Option<&Vec<Value>>,
+) -> Result<(), Error> {
+    super::archives::capture(db,ctx,selected,event)?;
     // Publishing to a nonexistent bus succeeds but has no recipients, as on AWS.
     let mut stmt=db.prepare("SELECT document FROM eventbridge_rules WHERE account=?1 AND region=?2 AND bus=?3 ORDER BY name")?;
     let rules = stmt
@@ -309,7 +318,8 @@ pub(crate) fn route(
         .collect::<Result<Vec<_>, _>>()?;
     for document in rules {
         let rule: Value = serde_json::from_str(&document)?;
-        if rule["State"] == "DISABLED"
+        if filters.is_some_and(|filters|!filters.iter().any(|arn|arn==&rule["Arn"]))
+            || rule["State"] == "DISABLED"
             || rule.get("EventPattern").is_none()
             || !pattern::matches(&pattern::parse(required(&rule, "EventPattern")?)?, event)
         {
@@ -724,6 +734,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let clock = now();
+    super::archives::tick(&tx, clock)?;
     super::schedule::tick(&tx, clock)?;
     let mut sent = 0;
     for mut delivery in due(&tx, clock)? {

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "discovery")]
 mod discovered;
 mod input;
+mod archives;
 pub mod managed;
 use crate::event_pattern as pattern;
 #[cfg(feature = "discovery")]
@@ -325,6 +326,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
 }
 fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     match action {
+        "CreateArchive" | "DescribeArchive" | "ListArchives" | "UpdateArchive" | "DeleteArchive" | "StartReplay" | "DescribeReplay" | "ListReplays" | "CancelReplay" => archives::handle(db,ctx,action,input),
         "CreateEventBus" | "UpdateEventBus" => {
             unsupported_bus_fields(input)?;
             let selected = if action == "CreateEventBus" {

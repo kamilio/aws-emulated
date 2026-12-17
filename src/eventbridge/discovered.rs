@@ -83,6 +83,7 @@ pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         let clock = now();
+        super::archives::tick(&tx, clock)?;
         super::schedule::tick(&tx, clock)?;
         let rows = targets::due(&tx, clock)?;
         tx.commit()?;

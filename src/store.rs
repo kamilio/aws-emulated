@@ -1833,7 +1833,26 @@ impl Store {
                 created REAL NOT NULL, available REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT, terminal_error TEXT
             );
-            CREATE INDEX IF NOT EXISTS eventbridge_deliveries_due ON eventbridge_deliveries(available,id);"
+            CREATE INDEX IF NOT EXISTS eventbridge_deliveries_due ON eventbridge_deliveries(available,id);
+            CREATE TABLE IF NOT EXISTS eventbridge_archives (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,bus TEXT NOT NULL,document TEXT NOT NULL,
+                UNIQUE(account,region,name)
+            );
+            CREATE INDEX IF NOT EXISTS eventbridge_archives_bus ON eventbridge_archives(account,region,bus);
+            CREATE TABLE IF NOT EXISTS eventbridge_archived_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,archive INTEGER NOT NULL REFERENCES eventbridge_archives(id) ON DELETE CASCADE,
+                event_id TEXT NOT NULL,event_time REAL NOT NULL,received REAL NOT NULL,expires REAL,bytes INTEGER NOT NULL,event TEXT NOT NULL,
+                UNIQUE(archive,event_id)
+            );
+            CREATE INDEX IF NOT EXISTS eventbridge_archived_events_time ON eventbridge_archived_events(archive,event_time,sequence);
+            CREATE INDEX IF NOT EXISTS eventbridge_archived_events_expiry ON eventbridge_archived_events(expires);
+            CREATE TABLE IF NOT EXISTS eventbridge_replays (
+                account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,archive INTEGER NOT NULL,document TEXT NOT NULL,
+                cutoff INTEGER NOT NULL,cursor_time REAL NOT NULL,cursor_sequence INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(account,region,name)
+            );
+            CREATE INDEX IF NOT EXISTS eventbridge_replays_state ON eventbridge_replays(json_extract(document,'$.State'));
+            CREATE INDEX IF NOT EXISTS eventbridge_replays_expiry ON eventbridge_replays(json_extract(document,'$.ReplayEndTime'));"
         )?;
         #[cfg(feature = "cloudwatch")]
         connection.execute_batch(
