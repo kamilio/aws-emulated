@@ -85,3 +85,26 @@ def test_quota_retention_and_incompatible_definition_update(emulator):
         assert db.execute('SELECT COUNT(*) FROM cloudwatch_contributor_events').fetchone()[0] == 0
     api.delete_insight_rules(RuleNames=['0'])
     api.put_insight_rule(RuleName='overflow', RuleDefinition=json.dumps(config))
+
+
+@pytest.mark.parametrize('protocol', ['json', 'query', 'smithy-rpc-v2-cbor'])
+def test_managed_privatelink_templates_and_partial_failures(emulator, monkeypatch, protocol):
+    monkeypatch.setattr(botocore.model, 'PRIORITY_ORDERED_SUPPORTED_PROTOCOLS',
+                        [protocol, *botocore.model.PRIORITY_ORDERED_SUPPORTED_PROTOCOLS])
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    arn = 'arn:aws:ec2:us-east-1:000000000000:vpc-endpoint-service/vpce-svc-0123456789abcdef0'
+    page = api.list_managed_insight_rules(ResourceARN=arn, MaxResults=2)
+    rules = page['ManagedRules'] + api.list_managed_insight_rules(
+        ResourceARN=arn, NextToken=page['NextToken'])['ManagedRules']
+    assert len({rule['TemplateName'] for rule in rules}) == 4
+    assert all(rule['ResourceARN'] == arn and 'RuleState' not in rule for rule in rules)
+    result = api.put_managed_insight_rules(ManagedRules=[
+        *rules, {'ResourceARN': arn, 'TemplateName': 'unknown-template'}])
+    assert len(result['Failures']) == 1
+    assert result['Failures'][0]['FailureResource'] == arn
+    active = api.list_managed_insight_rules(ResourceARN=arn)['ManagedRules']
+    assert len(active) == 4
+    assert all(rule['RuleState']['State'] == 'ENABLED' for rule in active)
+    assert {rule['RuleState']['RuleName'] for rule in active} == {
+        rule['Name'] for rule in api.describe_insight_rules()['InsightRules'] if rule['ManagedRule']}

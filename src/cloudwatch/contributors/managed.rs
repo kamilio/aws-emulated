@@ -206,7 +206,7 @@ mod tests {
         let root = std::env::current_dir()
             .unwrap()
             .join(".work")
-            .join(format!("b44-cw-{}", uuid::Uuid::new_v4()));
+            .join(format!("managed-privatelink-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("state.sqlite");
         let mut store = Store::open(&path).unwrap();
