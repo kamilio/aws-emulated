@@ -405,6 +405,50 @@ pub(super) async fn handle(
         .ok_or_else(missing)?;
     check(topic.error_code, None)?;
     match action {
+        "DescribeTopicPartitions" => {
+            let limit = input
+                .get("maxResults")
+                .map(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                .unwrap_or(Some(100))
+                .filter(|n| (1..=100).contains(n))
+                .ok_or_else(|| bad("maxResults must be between 1 and 100"))?
+                as usize;
+            let scope = json!([ctx.account, ctx.region, arn, name, "partitions"]);
+            let after = if let Some(token) = input.get("nextToken") {
+                let invalid = || bad("Invalid nextToken for this partition list");
+                let decoded = URL_SAFE_NO_PAD
+                    .decode(token.as_str().ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
+                let cursor: Value = serde_json::from_slice(&decoded).map_err(|_| invalid())?;
+                if cursor["scope"] != scope {
+                    return Err(invalid());
+                }
+                cursor["after"]
+                    .as_i64()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(invalid)?
+            } else {
+                -1
+            };
+            let mut selected = topic
+                .partitions
+                .iter()
+                .filter(|p| i64::from(p.partition_index) > after)
+                .collect::<Vec<_>>();
+            selected.sort_by_key(|p| p.partition_index);
+            output = json!({});
+            if selected.len() > limit {
+                selected.truncate(limit);
+                output["nextToken"] = json!(URL_SAFE_NO_PAD.encode(serde_json::to_vec(
+                    &json!({"scope":scope,"after":selected.last().expect("page").partition_index})
+                )?));
+            }
+            let partitions=selected.into_iter().map(|p| {
+                check(p.error_code,None)?;
+                Ok(json!({"partition":p.partition_index,"leader":p.leader_id.0,"replicas":p.replica_nodes.iter().map(|v|v.0).collect::<Vec<_>>(),"isr":p.isr_nodes.iter().map(|v|v.0).collect::<Vec<_>>()}))
+            }).collect::<Result<Vec<_>,Error>>()?;
+            output["partitions"] = json!(partitions);
+        }
         "DescribeTopic" => {
             output = summary(arn, topic);
             output

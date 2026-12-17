@@ -10,6 +10,16 @@ use std::sync::Arc;
 pub(super) fn update(app: &Arc<App>, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let arn = required(input, "clusterArn")?;
     let broker_type=action=="UpdateBrokerType";
+    let reboot = if action == "RebootBroker" {
+        let ids = input["brokerIds"].as_array().filter(|v| v.len() == 1)
+            .ok_or_else(|| bad("RebootBroker requires exactly one broker ID"))?;
+        Some(ids[0].as_str()
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(|| bad("Invalid broker ID"))?)
+    } else {
+        None
+    };
     // Register work under the same lock used by deletion before releasing it.
     let mut tasks = app
         .brokers
@@ -26,13 +36,15 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, action: &str, input: &Value)
                 "The cluster must be ACTIVE before updating",
             ));
         }
-        if info["currentVersion"] != required(input, "currentVersion")? {
+        if reboot.is_none() && info["currentVersion"] != required(input, "currentVersion")? {
             return Err(bad(
                 "The supplied currentVersion does not match the cluster",
             ));
         }
         let previous = configuration_properties(&tx, ctx, info.get("configurationInfo"))?;
-        let (target,source,properties)=if broker_type {
+        let (target,source,properties)=if reboot.is_some() {
+            (json!({}),json!({}),previous.clone())
+        } else if broker_type {
             let target=required(input,"targetInstanceType")?;
             let parts=target.split('.').collect::<Vec<_>>();
             if parts.len()!=3 || parts[0]!="kafka" || !parts[1..].iter().all(|v|!v.is_empty() && v.bytes().all(|b|b.is_ascii_alphanumeric())) {
@@ -59,6 +71,9 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, action: &str, input: &Value)
             |r| r.get(0),
         )?;
         let brokers: Vec<Broker> = serde_json::from_str(&saved)?;
+        if reboot.is_some_and(|id| id >= brokers.len()) {
+            return Err(bad("Broker ID does not belong to this cluster"));
+        }
         let operation_arn = format!(
             "{}/{}",
             arn.replacen(":cluster/", ":cluster-operation/", 1),
@@ -66,7 +81,7 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, action: &str, input: &Value)
         );
         let operation = json!({"operationArn":operation_arn,"clusterArn":arn,
             "creationTime":timestamp(),"operationState":"UPDATE_IN_PROGRESS",
-            "operationType":if broker_type {"UPDATE_BROKER_TYPE"}else{"UPDATE_CLUSTER_CONFIGURATION"},"sourceClusterInfo":source,
+            "operationType":if reboot.is_some() {"REBOOT_BROKER"} else if broker_type {"UPDATE_BROKER_TYPE"}else{"UPDATE_CLUSTER_CONFIGURATION"},"sourceClusterInfo":source,
             "targetClusterInfo":target});
         tx.execute("INSERT INTO msk_operations(account,region,arn,cluster_arn,info) VALUES (?1,?2,?3,?4,?5)",
             params![ctx.account,ctx.region,operation_arn,arn,operation.to_string()])?;
@@ -87,7 +102,9 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, action: &str, input: &Value)
     let task_arn = arn.to_owned();
     let task_operation = operation_arn.clone();
     let task = tokio::spawn(async move {
-        let result = if broker_type {
+        let result = if let Some(index) = reboot {
+            task_app.brokers.reboot(&task_arn, &brokers, index).await
+        } else if broker_type {
             // Local types model the AWS control plane, not new host CPU/memory
             // allocations. Require every actual broker to be ready before success.
             tracing::info!(arn=%task_arn,"MSK broker type uses best-effort local CPU/memory sizing; native processes and data stay in place");
@@ -102,7 +119,7 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, action: &str, input: &Value)
                 Ok(())
             }.await
         } else {task_app.brokers.configure(&brokers, &properties).await};
-        let usable = if result.is_err() && broker_type {false} else if result.is_err() {
+        let usable = if result.is_err() && (broker_type || reboot.is_some()) {false} else if result.is_err() {
             task_app
                 .brokers
                 .configure(&brokers, &previous)
@@ -346,7 +363,7 @@ pub(super) fn finish(
                         info[field] = value.clone();
                     }
                 }
-            } else {
+            } else if operation["operationType"] != "REBOOT_BROKER" {
                 let target = &operation["targetClusterInfo"]["configurationInfo"];
                 info["configurationInfo"] = target.clone();
                 info["currentBrokerSoftwareInfo"]["configurationArn"] = target["arn"].clone();
@@ -363,7 +380,7 @@ pub(super) fn finish(
             operation["errorInfo"] = json!({"errorCode":error.code,"errorString":error.message});
             info["state"] = json!(if usable { "ACTIVE" } else { "FAILED" });
             if !usable {
-                info["stateInfo"] = json!({"code":if operation["operationType"] == "UPDATE_SECURITY" {"SECURITY_UPDATE_FAILED"} else if operation["operationType"]=="UPDATE_BROKER_TYPE" {"BROKER_TYPE_UPDATE_FAILED"} else {"CONFIGURATION_UPDATE_FAILED"},"message":error.message});
+                info["stateInfo"] = json!({"code":if operation["operationType"] == "UPDATE_SECURITY" {"SECURITY_UPDATE_FAILED"} else if operation["operationType"]=="UPDATE_BROKER_TYPE" {"BROKER_TYPE_UPDATE_FAILED"} else if operation["operationType"]=="REBOOT_BROKER" {"BROKER_REBOOT_FAILED"} else {"CONFIGURATION_UPDATE_FAILED"},"message":error.message});
             }
         }
     }

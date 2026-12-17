@@ -215,54 +215,7 @@ impl Brokers {
             }
             fs::write(&configuration, serde_json::to_vec_pretty(&config)?)
                 .map_err(runtime_error)?;
-            let log = File::options()
-                .create(true)
-                .append(true)
-                .open(directory.join("broker.log"))
-                .map_err(runtime_error)?;
-            let mut command = Command::new(&self.executable);
-            command.kill_on_drop(true);
-            command
-                .args([
-                    "--redpanda-cfg",
-                    configuration
-                        .to_str()
-                        .ok_or_else(|| runtime_error("Invalid data directory"))?,
-                    "--overprovisioned",
-                    // Avoid reserving 10,000 Linux AIO slots per local broker
-                    // for networking. Disk I/O remains asynchronous and durable.
-                    "--reactor-backend",
-                    "epoll",
-                    "--smp",
-                    "1",
-                    "--memory",
-                    "512M",
-                    "--reserve-memory",
-                    "0M",
-                    "--lock-memory",
-                    "false",
-                ])
-                .stdin(Stdio::null())
-                .stdout(log.try_clone().map_err(runtime_error)?)
-                .stderr(log);
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::process::CommandExt;
-                let parent = nix::unistd::getpid();
-                // Only async-signal-safe prctl/getppid calls run between fork and exec.
-                // Brokers must stop even when the emulator is killed without running Drop.
-                unsafe {
-                    command.as_std_mut().pre_exec(move || {
-                        nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
-                            .map_err(std::io::Error::from)?;
-                        if nix::unistd::getppid() != parent {
-                            return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
-                        }
-                        Ok(())
-                    });
-                }
-            }
-            match command.spawn() {
+            match self.spawn_broker(&directory) {
                 Ok(child) => children.push(child),
                 Err(error) => {
                     stop_children(&mut children).await;
@@ -386,6 +339,140 @@ impl Brokers {
                 .extend(children);
             count.store(brokers.len(), Ordering::Relaxed);
         }
+        Ok(())
+    }
+
+    fn spawn_broker(&self, directory: &std::path::Path) -> Result<Child, Error> {
+        let configuration = directory.join("redpanda.yaml");
+        let log = File::options()
+            .create(true)
+            .append(true)
+            .open(directory.join("broker.log"))
+            .map_err(runtime_error)?;
+        let mut command = Command::new(&self.executable);
+        command.kill_on_drop(true);
+        command
+            .args([
+                "--redpanda-cfg",
+                configuration
+                    .to_str()
+                    .ok_or_else(|| runtime_error("Invalid data directory"))?,
+                "--overprovisioned",
+                // Avoid reserving 10,000 Linux AIO slots per local broker
+                // for networking. Disk I/O remains asynchronous and durable.
+                "--reactor-backend",
+                "epoll",
+                "--smp",
+                "1",
+                "--memory",
+                "512M",
+                "--reserve-memory",
+                "0M",
+                "--lock-memory",
+                "false",
+            ])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(runtime_error)?)
+            .stderr(log);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent = nix::unistd::getpid();
+            // Only async-signal-safe prctl/getppid calls run between fork and exec.
+            // Brokers must stop even when the emulator is killed without running Drop.
+            unsafe {
+                command.as_std_mut().pre_exec(move || {
+                    nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)
+                        .map_err(std::io::Error::from)?;
+                    if nix::unistd::getppid() != parent {
+                        return Err(std::io::Error::from(nix::errno::Errno::ECHILD));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        command.spawn().map_err(runtime_error)
+    }
+
+    async fn reboot(&self, arn: &str, brokers: &[Broker], index: usize) -> Result<(), Error> {
+        let mut old = {
+            let mut children = self
+                .children
+                .lock()
+                .map_err(|_| runtime_error("Broker state lock poisoned"))?;
+            let children = children
+                .get_mut(arn)
+                .ok_or_else(|| runtime_error("Native brokers are unavailable"))?;
+            if children.len() != brokers.len() {
+                return Err(runtime_error("Native broker process count changed"));
+            }
+            children.remove(index)
+        };
+        stop_children(std::slice::from_mut(&mut old)).await;
+        let directory = self.directory(arn).join(index.to_string());
+        wait_for_broker_shutdown(&directory).await?;
+        let mut child = self.spawn_broker(&directory)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let result = loop {
+            if child.try_wait().map_err(runtime_error)?.is_some() {
+                break Err(runtime_error(
+                    "Native broker exited during reboot; inspect broker.log",
+                ));
+            }
+            let pid = fs::read_to_string(directory.join("data/pid.lock"))
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok());
+            if pid == child.id()
+                && self
+                    .http
+                    .get(format!(
+                        "http://127.0.0.1:{}/v1/status/ready",
+                        brokers[index].admin
+                    ))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
+            {
+                let metadata = wire::request(
+                    brokers,
+                    index,
+                    12,
+                    kafka_protocol::messages::MetadataRequest::default()
+                        .with_topics(None)
+                        .with_allow_auto_topic_creation(false),
+                )
+                .await;
+                if metadata.is_ok_and(|m| {
+                    m.controller_id.0 >= 0
+                        && m.topics.iter().all(|t| {
+                            t.error_code == 0
+                                && t.partitions.iter().all(|p| {
+                                    p.error_code == 0
+                                        && p.leader_id.0 >= 0
+                                        && p.isr_nodes.len() == p.replica_nodes.len()
+                                })
+                        })
+                }) {
+                    break Ok(());
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break Err(runtime_error(
+                    "Timed out waiting for native broker reboot and partition recovery",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if let Err(error) = result {
+            stop_children(std::slice::from_mut(&mut child)).await;
+            return Err(error);
+        }
+        self.children
+            .lock()
+            .map_err(|_| runtime_error("Broker state lock poisoned"))?
+            .get_mut(arn)
+            .ok_or_else(|| runtime_error("Native cluster disappeared during reboot"))?
+            .insert(index, child);
         Ok(())
     }
 
@@ -634,11 +721,11 @@ pub async fn handle(
             scram::batch(app, ctx, action, &input).await
         }
         "ListScramSecrets" => scram::list(app, ctx, &input),
-        "UpdateClusterConfiguration" | "UpdateBrokerType" => operations::update(app, ctx, action, &input),
+        "UpdateClusterConfiguration" | "UpdateBrokerType" | "RebootBroker" => operations::update(app, ctx, action, &input),
         "UpdateBrokerCount" => operations::scale(app, ctx, &input),
         "UpdateMonitoring" => logging::update(app, ctx, &input).await,
         "UpdateSecurity" => security::update(app, ctx, &input),
-        "CreateTopic" | "DescribeTopic" | "ListTopics" | "UpdateTopic" | "DeleteTopic" => {
+        "CreateTopic" | "DescribeTopic" | "DescribeTopicPartitions" | "ListTopics" | "UpdateTopic" | "DeleteTopic" => {
             topics::handle(app, ctx, action, &input).await
         }
         "DeleteCluster" => {
@@ -1682,7 +1769,7 @@ pub async fn restore(app: &App) -> Result<(), Error> {
         if pending.as_ref().is_some_and(|op| {
             matches!(
                 op["operationType"].as_str(),
-                Some("UPDATE_BROKER_COUNT" | "UPDATE_SECURITY")
+                Some("UPDATE_BROKER_COUNT" | "UPDATE_SECURITY" | "REBOOT_BROKER")
             )
         }) && result.is_err()
         {

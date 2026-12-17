@@ -14,7 +14,6 @@ REPLICATOR='arn:aws:kafka:us-east-1:000000000000:replicator/route-test/id'
     ('create_channel',{'ClusterArn':CLUSTER}),
     ('delete_channel',{'ClusterArn':CLUSTER,'ChannelArn':CHANNEL}),
     ('describe_channel',{'ClusterArn':CLUSTER,'ChannelArn':CHANNEL}),
-    ('describe_topic_partitions',{'ClusterArn':CLUSTER,'TopicName':'topic.name','MaxResults':2}),
     ('get_compatible_kafka_versions',{}),
     ('list_channels',{'ClusterArn':CLUSTER,'TopicNameFilter':'topic'}),
     ('update_channel',{'ClusterArn':CLUSTER,'ChannelArn':CHANNEL}),
@@ -60,3 +59,14 @@ def test_query_signed_replication_request_reaches_kafka(emulator):
     with pytest.raises(ClientError) as caught:api.update_replication_info(ReplicatorArn=REPLICATOR)
     assert caught.value.response['Error']['Code']=='NotImplemented'
     assert 'UpdateReplicationInfo' in caught.value.response['Error']['Message']
+
+
+@pytest.mark.parametrize('operation,parameters',[
+    ('describe_topic_partitions',{'ClusterArn':CLUSTER,'TopicName':'topic.name','MaxResults':2}),
+    ('reboot_broker',{'ClusterArn':CLUSTER,'BrokerIds':['0']}),
+])
+def test_native_operation_routes_validate_missing_cluster(emulator,operation,parameters):
+    _,endpoint,_=emulator()
+    api=boto3.client('kafka',endpoint_url=endpoint,region_name='us-east-1',aws_access_key_id='test',aws_secret_access_key='test',config=Config(retries={'max_attempts':0}))
+    with pytest.raises(ClientError) as caught:getattr(api,operation)(**parameters)
+    assert caught.value.response['Error']['Code']=='NotFoundException'
