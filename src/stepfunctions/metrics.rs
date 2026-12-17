@@ -12,18 +12,39 @@ pub(super) fn emit(db: &Connection, doc: &Value) -> Result<(), Error> {
     let running = doc["status"] == "RUNNING";
     let redriven = doc["redriveCount"].as_u64().unwrap_or(0) > 0;
     let start = doc.get("redriveDate").unwrap_or(&doc["startDate"]);
-    let timestamp = if running {
-        start
-    } else {
-        &doc["stopDate"]
+    let timestamp = if running { start } else { &doc["stopDate"] };
+    let mut data = Vec::new();
+    let mut emit = |name: &str, value: f64, unit: &str| {
+        let point = json!({"MetricName":name,"Value":value,"Unit":unit,"Timestamp":timestamp,
+            "Dimensions":[{"Name":"StateMachineArn","Value":doc["stateMachineArn"]}]});
+        if !name.contains("Redriven") {
+            // AWS reports version and alias separately, using the routing decision at start.
+            for (key, dimension) in [
+                ("stateMachineVersionArn", "Version"),
+                ("stateMachineAliasArn", "Alias"),
+            ] {
+                if let Some((_, qualifier)) = doc[key].as_str().and_then(|arn| arn.rsplit_once(':'))
+                {
+                    let mut qualified = point.clone();
+                    qualified["Dimensions"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"Name":dimension,"Value":qualifier}));
+                    data.push(qualified);
+                }
+            }
+        }
+        data.push(point);
     };
-    let dimensions = json!([{"Name":"StateMachineArn","Value":doc["stateMachineArn"]}]);
-    let metric = |name: &str, value: f64, unit: &str| json!({"MetricName":name,"Value":value,"Unit":unit,"Timestamp":timestamp,"Dimensions":dimensions});
-    let mut data = vec![metric(
-        if redriven { "ExecutionsRedriven" } else { "ExecutionsStarted" },
+    emit(
+        if redriven {
+            "ExecutionsRedriven"
+        } else {
+            "ExecutionsStarted"
+        },
         if running { 1.0 } else { 0.0 },
         "Count",
-    )];
+    );
     if !running {
         let name = match doc["status"].as_str() {
             Some("SUCCEEDED") => "ExecutionsSucceeded",
@@ -32,14 +53,15 @@ pub(super) fn emit(db: &Connection, doc: &Value) -> Result<(), Error> {
             Some("ABORTED") => "ExecutionsAborted",
             _ => return Ok(()),
         };
-        data.push(metric(name, 1.0, "Count"));
-        if redriven { data.push(metric(&format!("Redriven{name}"), 1.0, "Count")); }
-        data.push(metric(
+        emit(name, 1.0, "Count");
+        if redriven {
+            emit(&format!("Redriven{name}"), 1.0, "Count");
+        }
+        emit(
             "ExecutionTime",
-            (doc["stopDate"].as_f64().expect("stop") - start.as_f64().expect("start"))
-                * 1000.0,
+            (doc["stopDate"].as_f64().expect("stop") - start.as_f64().expect("start")) * 1000.0,
             "Milliseconds",
-        ));
+        );
     }
     crate::service_metrics::enqueue(
         db,

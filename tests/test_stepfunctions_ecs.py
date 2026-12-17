@@ -273,3 +273,64 @@ def test_history_limit_before_dispatch_fails_without_launch(stack):
     execute(database,'UPDATE stepfunctions_ecs SET available=0')
     assert finished(api,execution,'FAILED')['error']=='States.HistoryLimitExceeded'
     assert not admitted(database)
+
+
+def test_qualified_execution_metrics_keep_original_routing(emulator):
+    _, endpoint, _ = emulator()
+    api, cw = client(endpoint), service(endpoint, 'cloudwatch')
+    created = machine(api, {'Pause': {'Type': 'Wait', 'Seconds': 1, 'End': True}}, publish=True)
+    arn, first = created['stateMachineArn'], created['stateMachineVersionArn']
+    alias = api.create_state_machine_alias(name='live', routingConfiguration=[
+        {'stateMachineVersionArn': first, 'weight': 100}])['stateMachineAliasArn']
+    running = start(api, alias)
+    failure = {'StartAt': 'Fail', 'States': {'Fail': {'Type': 'Fail'}}}
+    second = api.update_state_machine(stateMachineArn=arn, definition=json.dumps(failure),
+                                      publish=True)['stateMachineVersionArn']
+    api.update_state_machine_alias(stateMachineAliasArn=alias, routingConfiguration=[
+        {'stateMachineVersionArn': second, 'weight': 100}])
+    finished(api, running)
+    for target in (alias, second, arn):
+        finished(api, start(api, target), 'FAILED')
+
+    def metric(name, **extra):
+        dimensions = [{'Name': 'StateMachineArn', 'Value': arn}]
+        dimensions.extend({'Name': k, 'Value': v} for k, v in extra.items())
+        return statistics(cw, 'AWS/States', name, dimensions)
+
+    wait(lambda: metric('ExecutionsFailed')['Sum'] == 3)
+    for dimensions, successes, failures in [
+        ({}, 1, 3), ({'Alias': 'live'}, 1, 1), ({'Version': '1'}, 1, 0), ({'Version': '2'}, 0, 2)
+    ]:
+        count = successes + failures
+        assert metric('ExecutionsStarted', **dimensions) == {'Sum': count, 'SampleCount': 2 * count}
+        assert metric('ExecutionsSucceeded', **dimensions)['Sum'] == successes
+        assert metric('ExecutionsFailed', **dimensions)['Sum'] == failures
+        assert metric('ExecutionTime', **dimensions)['SampleCount'] == count
+    assert metric('ExecutionsStarted', Alias='live', Version='1')['SampleCount'] == 0
+
+
+def test_qualified_abort_and_timeout_metrics_drive_alias_alarm(emulator):
+    _, endpoint, _ = emulator()
+    api, cw = client(endpoint), service(endpoint, 'cloudwatch')
+    arn = machine(api)['stateMachineArn']
+    definition = {'TimeoutSeconds': 2, 'StartAt': 'Pause',
+                  'States': {'Pause': {'Type': 'Wait', 'Seconds': 60, 'End': True}}}
+    version = api.update_state_machine(stateMachineArn=arn, definition=json.dumps(definition),
+                                       publish=True)['stateMachineVersionArn']
+    alias = api.create_state_machine_alias(name='cleanup', routingConfiguration=[
+        {'stateMachineVersionArn': version, 'weight': 100}])['stateMachineAliasArn']
+    base = [{'Name': 'StateMachineArn', 'Value': arn}]
+    by_alias = base + [{'Name': 'Alias', 'Value': 'cleanup'}]
+    by_version = base + [{'Name': 'Version', 'Value': version.rsplit(':', 1)[1]}]
+    cw.put_metric_alarm(AlarmName='cleanup-timeout', Namespace='AWS/States',
+                        MetricName='ExecutionsTimedOut', Dimensions=by_alias,
+                        Statistic='Sum', Period=60, EvaluationPeriods=1,
+                        Threshold=0, ComparisonOperator='GreaterThanThreshold')
+    api.stop_execution(executionArn=start(api, alias))
+    finished(api, start(api, alias), 'TIMED_OUT')
+    wait(lambda: statistics(cw, 'AWS/States', 'ExecutionsTimedOut', by_alias)['Sum'] == 1)
+    for dimensions in (base, by_alias, by_version):
+        for name in ('ExecutionsAborted', 'ExecutionsTimedOut'):
+            assert statistics(cw, 'AWS/States', name, dimensions) == {'Sum': 1, 'SampleCount': 1}
+    wait(lambda: cw.describe_alarms(AlarmNames=['cleanup-timeout'])['MetricAlarms'][0]['StateValue'] == 'ALARM',
+         timeout=75)
