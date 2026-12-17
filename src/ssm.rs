@@ -8,6 +8,7 @@ pub mod events;
 mod public;
 mod settings;
 mod ops_metadata;
+mod ops_items;
 mod authorization;
 mod reference;
 #[cfg(feature = "discovery")]
@@ -79,6 +80,9 @@ fn handle_inner(
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
+        "CreateOpsItem" | "GetOpsItem" | "UpdateOpsItem" | "DeleteOpsItem" | "DescribeOpsItems" | "AssociateOpsItemRelatedItem" | "DisassociateOpsItemRelatedItem" | "ListOpsItemRelatedItems" => {
+            ops_items::handle(&tx, ctx, action, input)?
+        }
         "CreateOpsMetadata" | "GetOpsMetadata" | "UpdateOpsMetadata" | "DeleteOpsMetadata" | "ListOpsMetadata" => {
             ops_metadata::handle(&tx, ctx, action, input)?
         }
