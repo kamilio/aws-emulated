@@ -654,6 +654,8 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         "CacheNodeIdsToReboot" => "CacheNodeId",
         "ReplicaConfiguration" => "ConfigureShard",
         "ReshardingConfiguration" => "ReshardingConfiguration",
+        "RegionalConfigurations" => "RegionalConfiguration",
+        "GlobalNodeGroupsToRemove" | "GlobalNodeGroupsToRetain" => "GlobalNodeGroupId",
         "NodeGroupsToRemove" => "NodeGroupToRemove",
         "NodeGroupsToRetain" => "NodeGroupToRetain",
         "SnapshotArnsToRestore" => "SnapshotArn",

@@ -3,6 +3,7 @@ use super::{runtime::*, *};
 use std::collections::HashMap;
 use tokio::process::Child;
 pub(super) mod parameters;
+mod resharding;
 const KIND: &str = "globalreplicationgroup";
 fn state(message: &str) -> Error {
     Error::new("InvalidGlobalReplicationGroupState", message)
@@ -61,8 +62,7 @@ fn node_type(value: &str) -> Result<(), Error> {
 }
 fn supported(group: &Value) -> Result<(), Error> {
     node_type(required(group, "CacheNodeType")?)?;
-    if group["ClusterEnabled"] == true
-        || group["TransitEncryptionEnabled"] == true
+    if group["TransitEncryptionEnabled"] == true
         || group["AuthTokenEnabled"] == true
         || group["UserGroupIds"]
             .as_array()
@@ -70,7 +70,7 @@ fn supported(group: &Value) -> Result<(), Error> {
         || group["Local"].get("Serverless").is_some()
     {
         return Err(Error::unsupported(
-            "Native global replication currently requires single-shard provisioned groups without TLS, AUTH or RBAC",
+            "Native global replication currently requires provisioned groups without TLS, AUTH or RBAC",
         ));
     }
     Ok(())
@@ -129,6 +129,9 @@ pub(super) fn prepare(db: &Connection, ctx: &Context, input: &Value) -> Result<V
     let id = required(input, "GlobalReplicationGroupId")?;
     let (_, global) = find(db, ctx, id)?;
     let (_, primary) = primary(db, &global, ctx)?;
+    if primary["ClusterEnabled"] == true {
+        return Err(Error::unsupported("Cross-region native cluster-mode replication is not supported; no secondary has been created"));
+    }
     if members(db, ctx, id)?
         .iter()
         .any(|group| context(group).is_ok_and(|owner| owner.region == ctx.region))
@@ -205,6 +208,9 @@ pub(super) fn attach(
         ));
     }
     supported(group)?;
+    if source["ClusterEnabled"] == true || group["ClusterEnabled"] == true {
+        return Err(Error::unsupported("Cross-region native cluster-mode replication is not supported"));
+    }
     group["Local"]["Global"] = json!(id);
     group["GlobalReplicationGroupInfo"] =
         json!({"GlobalReplicationGroupId":id,"GlobalReplicationGroupMemberRole":"SECONDARY"});
@@ -212,6 +218,11 @@ pub(super) fn attach(
 }
 fn view(db: &Connection, ctx: &Context, mut global: Value, details: bool) -> Result<Value, Error> {
     let groups = members(db, ctx, required(&global, "GlobalReplicationGroupId")?)?;
+    if global["ClusterEnabled"] == true {
+        let (_, primary) = primary(db,&global,ctx)?;
+        global["GlobalNodeGroups"]=json!(primary["NodeGroups"].as_array().expect("shards").iter().map(|shard|
+            json!({"GlobalNodeGroupId":shard["NodeGroupId"],"Slots":shard["Slots"]})).collect::<Vec<_>>());
+    }
     let available = groups.iter().all(|group| group["Status"] == "available");
     global["Status"] = json!(if available { "available" } else { "modifying" });
     if details {
@@ -296,9 +307,17 @@ pub(super) async fn dispatch(
             | "DecreaseNodeGroupsInGlobalReplicationGroup"
             | "RebalanceSlotsInGlobalReplicationGroup"
     ) {
-        return Err(Error::unsupported(
-            "Global cluster-mode shard redistribution",
-        ));
+        let result = {
+            let mut db=store.lock()?;
+            let tx=db.transaction()?;
+            let (_,global)=find(&tx,ctx,required(input,"GlobalReplicationGroupId")?)?;
+            resharding::change(&tx,ctx,&global,action,input)?;
+            let result=view(&tx,ctx,global,true)?;
+            tx.commit()?;
+            result
+        };
+        super::replication::reconcile(store,caches,live).await?;
+        return Ok(json!({"GlobalReplicationGroup":result}));
     }
     let mut retire = None;
     if action == "FailoverGlobalReplicationGroup" {
@@ -449,7 +468,7 @@ pub(super) async fn dispatch(
                 ctx.clone(),
                 json!({"GlobalReplicationGroupId":id,"GlobalReplicationGroupDescription":text(input,"GlobalReplicationGroupDescription").unwrap_or(""),
                 "Status":"available","CacheNodeType":group["CacheNodeType"],"Engine":group["Engine"],"EngineVersion":group["EngineVersion"],
-                "ClusterEnabled":false,"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":group["AtRestEncryptionEnabled"],
+                "ClusterEnabled":group["ClusterEnabled"],"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":group["AtRestEncryptionEnabled"],
                 "ARN":format!("arn:{}:elasticache::{}:globalreplicationgroup:{id}",ctx.partition(),ctx.account),"Tags":tags(input)?,"Local":{"Primary":group["ReplicationGroupId"],"PrimaryRegion":ctx.region}}),
             )
         } else {

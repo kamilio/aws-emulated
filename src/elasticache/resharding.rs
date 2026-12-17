@@ -9,6 +9,12 @@ fn strings(input: &Value, key: &str) -> Result<Vec<String>, Error> {
         .collect()
 }
 pub(super) fn change(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    plan(db,ctx,input,false)
+}
+pub(super) fn rebalance(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    plan(db,ctx,input,true)
+}
+fn plan(db: &Connection, ctx: &Context, input: &Value, rebalance: bool) -> Result<Value, Error> {
     let id = required(input, "ReplicationGroupId")?.to_lowercase();
     let mut group = load(db, ctx, "replicationgroup", &id)?;
     if group["Status"] != "available"
@@ -40,7 +46,7 @@ pub(super) fn change(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         .filter(|n| (1..=90).contains(n))
         .ok_or_else(|| invalid("NodeGroupCount must be 1 to 90"))?;
     let original = group["NodeGroups"].as_array().expect("shards").clone();
-    if count == original.len() {
+    if count == original.len() && !rebalance {
         return Err(invalid("NodeGroupCount must change"));
     }
     let removing = strings(input, "NodeGroupsToRemove")?;
