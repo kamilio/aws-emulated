@@ -804,6 +804,16 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS apigateway_apis (
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS apigateway_domains(
+            account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL,
+            PRIMARY KEY(account,region,name)
+        );
+        CREATE TABLE IF NOT EXISTS apigateway_api_mappings(
+            account TEXT NOT NULL, region TEXT NOT NULL, domain TEXT NOT NULL, id TEXT NOT NULL,
+            api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE, document TEXT NOT NULL,
+            PRIMARY KEY(account,region,domain,id),
+            FOREIGN KEY(account,region,domain) REFERENCES apigateway_domains(account,region,name) ON DELETE CASCADE
+        );
         CREATE INDEX IF NOT EXISTS apigateway_scope ON apigateway_apis(account,region,id);
         CREATE TABLE IF NOT EXISTS apigateway_throttle (
             api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE,
@@ -2102,6 +2112,10 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS ssm_iam_sources(account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,identity_id));
             CREATE TABLE IF NOT EXISTS ssm_ops_items(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
             CREATE TABLE IF NOT EXISTS ssm_ops_metadata(account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
+            CREATE TABLE IF NOT EXISTS ssm_documents(
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL,
+                PRIMARY KEY(account,region,name)
+            );
             CREATE TABLE IF NOT EXISTS ssm_parameters (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,
