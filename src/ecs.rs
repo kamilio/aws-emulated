@@ -89,6 +89,7 @@ fn handle_checked(
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "DescribeCapacityProviders" => capacity::describe(&tx,ctx,input)?,
         "PutAccountSetting" | "PutAccountSettingDefault" | "DeleteAccountSetting" | "ListAccountSettings" => settings::handle(&tx,ctx,action,input)?,
         "CreateCluster" => {
             let name = cluster_name(input)?;

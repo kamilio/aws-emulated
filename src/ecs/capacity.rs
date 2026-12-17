@@ -1,5 +1,66 @@
 use super::*;
 
+pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let include = includes(input, &["TAGS"])?;
+    let limit = input.get("maxResults").map_or(Ok(10), |v| {
+        v.as_u64()
+            .filter(|v| *v > 0 && *v <= 10)
+            .ok_or_else(|| invalid("maxResults must be between 1 and 10"))
+    })?;
+    let selected_cluster = input
+        .get("cluster")
+        .map(|_| cluster(db, ctx, required(input, "cluster")?))
+        .transpose()?;
+    let requested = input
+        .get("capacityProviders")
+        .map(|v| strings(v, 100))
+        .transpose()?
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["FARGATE".into(), "FARGATE_SPOT".into()]);
+    let mut providers = Vec::new();
+    let mut failures = Vec::new();
+    let mut seen = BTreeSet::new();
+    for reference in requested {
+        let name = if reference.starts_with("arn:") {
+            resource_name(ctx, "capacity-provider", &reference).unwrap_or("")
+        } else {
+            &reference
+        };
+        if !matches!(name, "FARGATE" | "FARGATE_SPOT") {
+            if seen.insert(reference.clone()) {
+                failures.push(json!({"arn":reference,"reason":"MISSING"}));
+            }
+            continue;
+        }
+        if !seen.insert(name.to_owned())
+            || selected_cluster.as_ref().is_some_and(|cluster| {
+                !cluster["capacityProviders"]
+                    .as_array()
+                    .is_some_and(|values| values.iter().any(|v| v == name))
+            })
+        {
+            continue;
+        }
+        let mut provider = json!({"capacityProviderArn":arn(ctx,"capacity-provider",name),"name":name,"status":"ACTIVE","type":name});
+        if include.contains(&"TAGS") {
+            provider["tags"] = json!([]);
+        }
+        providers.push(provider);
+    }
+    providers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let mut request = input.clone();
+    request["maxResults"] = json!(limit);
+    let mut result = page(
+        ctx,
+        "DescribeCapacityProviders",
+        &request,
+        "capacityProviders",
+        providers,
+    )?;
+    result["failures"] = json!(failures);
+    Ok(result)
+}
+
 pub(super) fn validate(cluster: &Value, value: &Value) -> Result<(), Error> {
     let strategy = value
         .as_array()
