@@ -8,7 +8,7 @@ pub(super) fn graph(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
             "StartTime must be within 30 days and the time range cannot exceed six hours",
         ));
     }
-    let insight = load(db, ctx, id)?;
+    load(db, ctx, id)?;
     let scope = json!([
         "GetInsightImpactGraph",
         ctx.account,
@@ -32,21 +32,15 @@ pub(super) fn graph(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
             .ok_or_else(|| invalid("Invalid NextToken"))?,
         None => 0,
     };
-    let mut selected = Vec::new();
-    for trace in insight["_Traces"].as_array().into_iter().flatten() {
-        let Some(trace) = trace.as_str() else {
-            continue;
-        };
-        let within: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM xray_traces WHERE account=?1 AND region=?2 AND id=?3 AND start<?5 AND end>=?4)",
-            params![ctx.account, ctx.region, trace, start, end],
-            |row| row.get(0),
-        )?;
-        if within {
-            selected.push(traces::nodes(db, ctx, trace));
-        }
-    }
-    let built = super::super::graph::build(selected)?;
+    let mut stmt = db.prepare(
+        "SELECT e.trace FROM xray_insight_events e JOIN xray_traces t
+        ON e.account=t.account AND e.region=t.region AND e.trace=t.id
+        WHERE e.account=?1 AND e.region=?2 AND e.insight=?3 AND t.start<?5 AND t.end>=?4",
+    )?;
+    let selected = stmt.query_map(params![ctx.account, ctx.region, id, start, end], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let built = super::super::graph::build(selected.map(|trace| traces::nodes(db, ctx, &trace?)))?;
     let services = built.as_array().expect("service graph");
     if offset > services.len() {
         return Err(invalid("Invalid NextToken"));

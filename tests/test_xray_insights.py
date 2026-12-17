@@ -13,7 +13,7 @@ def test_insight_lifecycle_statistics_replay_and_restart(xray, emulator):
     begin = int(time.time()) - 30
     first = segment(fault=True, start_time=begin, end_time=begin + 1)
     assert put(api, first) == []
-    rows = api.get_insight_summaries(**window())['InsightSummaries']
+    rows = api.get_insight_summaries(**window(), GroupName='orders')['InsightSummaries']
     assert len(rows) == 1
     row = rows[0]
     insight_id = row['InsightId']
@@ -49,7 +49,7 @@ def test_insight_lifecycle_statistics_replay_and_restart(xray, emulator):
     assert api.get_insight(InsightId=insight_id)['Insight'] == closed
     assert api.get_insight_events(InsightId=insight_id)['InsightEvents'] == events
     assert put(api, segment(fault=True, start_time=begin + 15, end_time=begin + 16)) == []
-    rows = api.get_insight_summaries(**window())['InsightSummaries']
+    rows = api.get_insight_summaries(**window(), GroupName='orders')['InsightSummaries']
     assert len(rows) == 2 and {r['State'] for r in rows} == {'ACTIVE', 'CLOSED'}
 
 
@@ -62,10 +62,10 @@ def test_insights_require_enabled_matching_group_and_completed_trace(xray):
     pending = segment(fault=True, in_progress=True)
     del pending['end_time']
     assert put(api, pending) == []
-    assert api.get_insight_summaries(**window())['InsightSummaries'] == []
+    assert api.get_insight_summaries(**window(), GroupName='selected')['InsightSummaries'] == []
     pending.update(in_progress=False, end_time=pending['start_time'] + 1)
     assert put(api, pending) == []
-    rows = api.get_insight_summaries(**window())['InsightSummaries']
+    rows = api.get_insight_summaries(**window(), GroupName='selected')['InsightSummaries']
     assert len(rows) == 1 and rows[0]['GroupName'] == 'selected'
     api.update_group(GroupName='disabled', InsightsConfiguration={'InsightsEnabled': True})
     assert put(api, segment('new-service', fault=True)) == []
@@ -93,7 +93,7 @@ def test_insight_filters_pagination_scope_and_invalid_requests(xray):
     assert len(api.get_insight_summaries(**args, States=['ACTIVE'])['InsightSummaries']) == 2
     assert len(api.get_insight_summaries(**args, States=['CLOSED'])['InsightSummaries']) == 1
     assert api.get_insight_summaries(**window(), GroupName='empty')['InsightSummaries'] == []
-    assert api.get_insight_summaries(StartTime=begin - 20, EndTime=begin - 10)['InsightSummaries'] == []
+    assert api.get_insight_summaries(GroupName='all', StartTime=begin - 20, EndTime=begin - 10)['InsightSummaries'] == []
     first = api.get_insight_summaries(**args, MaxResults=1)
     collected = list(first['InsightSummaries'])
     page = first
@@ -109,7 +109,7 @@ def test_insight_filters_pagination_scope_and_invalid_requests(xray):
     assert len(last['InsightEvents']) == 1 and 'NextToken' not in last
     assert last['InsightEvents'][0] != event_page['InsightEvents'][0]
     for other in [client(api.meta.endpoint_url, region='eu-west-1'), client(api.meta.endpoint_url, account='111111111111')]:
-        assert other.get_insight_summaries(**window())['InsightSummaries'] == []
+        assert other.get_insight_summaries(**window(), GroupName='Default')['InsightSummaries'] == []
         error('InvalidRequestException', other.get_insight, InsightId=closed)
         error('InvalidRequestException', other.get_insight_events, InsightId=closed)
         error('InvalidRequestException', other.get_insight_impact_graph, InsightId=closed, **window())
@@ -135,7 +135,7 @@ def test_insight_impact_graph_edges_time_filter_and_restart(xray, emulator):
                    subsegments=[dict(id='a' * 16, name='payments', start_time=begin + .1,
                                      end_time=begin + 1, fault=True)])
     assert put(api, root, segment('unrelated', fault=True, start_time=begin + 5, end_time=begin + 6)) == []
-    rows = api.get_insight_summaries(**window())['InsightSummaries']
+    rows = api.get_insight_summaries(**window(), GroupName='all')['InsightSummaries']
     insight_id = next(r['InsightId'] for r in rows if r['RootCauseServiceId']['Name'] == 'orders')
     args = dict(InsightId=insight_id, StartTime=begin - 1, EndTime=begin + 10)
     graph = api.get_insight_impact_graph(**args)
@@ -161,7 +161,7 @@ def test_insight_impact_graph_pagination_and_token_scope(xray):
                                      start_time=begin + .1, end_time=begin + 1)
                                 for index in range(101)])
     assert put(api, root) == []
-    insight_id = api.get_insight_summaries(**window())['InsightSummaries'][0]['InsightId']
+    insight_id = api.get_insight_summaries(**window(), GroupName='all')['InsightSummaries'][0]['InsightId']
     args = dict(InsightId=insight_id, StartTime=begin - 1, EndTime=begin + 5)
     first = api.get_insight_impact_graph(**args)
     assert len(first['Services']) == 100
@@ -175,3 +175,46 @@ def test_insight_impact_graph_pagination_and_token_scope(xray):
     error('InvalidRequestException', api.get_insight_impact_graph, **dict(args, EndTime=begin + 6), NextToken=first['NextToken'])
     other = client(api.meta.endpoint_url, region='eu-west-1')
     error('InvalidRequestException', other.get_insight_impact_graph, **args, NextToken=first['NextToken'])
+
+
+def test_default_group_batches_recovery_and_equal_timestamp_replay(xray):
+    _, api, _ = xray
+    api.update_group(GroupName='Default', InsightsConfiguration={'InsightsEnabled': True})
+    begin = int(time.time()) - 20
+    failed = segment(fault=True, start_time=begin, end_time=begin + 2)
+    healthy = segment(start_time=begin + 1, end_time=begin + 2)
+    assert put(api, healthy, failed) == []
+    args = dict(GroupName='Default', StartTime=begin - 1, EndTime=begin + 10)
+    rows = api.get_insight_summaries(**args)['InsightSummaries']
+    assert len(rows) == 1 and rows[0]['State'] == 'CLOSED'
+    assert put(api, failed) == []
+    assert api.get_insight_summaries(**args)['InsightSummaries'] == rows
+    error('InvalidRequestException', api.get_insight_summaries, **window())
+
+
+def test_failure_recording_insight_rolls_back_trace_and_recovery(xray):
+    import sqlite3
+    import pytest
+    from botocore.exceptions import ClientError
+
+    _, api, database = xray
+    api.update_group(GroupName='Default', InsightsConfiguration={'InsightsEnabled': True})
+    begin = int(time.time()) - 10
+    assert put(api, segment(fault=True, start_time=begin, end_time=begin + 1)) == []
+    args = dict(GroupName='Default', **window())
+    before = api.get_insight_summaries(**args)['InsightSummaries']
+    assert len(before) == 1 and before[0]['State'] == 'ACTIVE'
+    recovery = segment(start_time=begin + 2, end_time=begin + 3)
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER reject_event BEFORE INSERT ON xray_insight_events "
+                   "BEGIN SELECT RAISE(FAIL,'injected write failure'); END")
+    with pytest.raises(ClientError):
+        put(api, recovery)
+    assert api.batch_get_traces(TraceIds=[recovery['trace_id']])['Traces'] == []
+    assert api.get_insight_summaries(**args)['InsightSummaries'] == before
+    with sqlite3.connect(database) as db:
+        db.execute('DROP TRIGGER reject_event')
+    assert put(api, recovery) == []
+    after = api.get_insight(InsightId=before[0]['InsightId'])['Insight']
+    assert after['State'] == 'CLOSED'
+    assert after['ClientRequestImpactStatistics']['TotalCount'] == 2

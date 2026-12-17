@@ -51,17 +51,32 @@ pub(super) fn handle(
     );
     let scope = json!(URL_SAFE_NO_PAD.encode(digest));
     let after = cursor(input, &scope)?;
-    let (key, mut values) = if action == "GetInsightEvents" {
-        let insight = load(db, ctx, insight_id(input)?)?;
-        let events = insight["_Events"].as_array().cloned().unwrap_or_default();
-        (
-            "InsightEvents",
-            events.into_iter().rev().collect::<Vec<_>>(),
-        )
+    let offset = after
+        .as_ref()
+        .map(|value| {
+            value
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| invalid("Invalid NextToken"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let limit = limit as i64;
+    let mut values = Vec::new();
+    let key = if action == "GetInsightEvents" {
+        let id = insight_id(input)?;
+        load(db, ctx, id)?;
+        let mut stmt=db.prepare("SELECT document FROM xray_insight_events WHERE account=?1 AND region=?2 AND insight=?3 ORDER BY rowid DESC LIMIT ?4 OFFSET ?5")?;
+        for row in stmt.query_map(
+            params![ctx.account, ctx.region, id, limit + 1, offset],
+            |r| r.get::<_, String>(0),
+        )? {
+            values.push(serde_json::from_str::<Value>(&row?)?);
+        }
+        "InsightEvents"
     } else {
-        let start = number(input, "StartTime")?;
-        let end = number(input, "EndTime")?;
-        if start > end || start < now() - 30.0 * 86400.0 {
+        let (start, end) = traces::window(input)?;
+        if start < now() - 30.0 * 86400.0 {
             return Err(invalid(
                 "Invalid insight time range: StartTime must precede EndTime and be within 30 days",
             ));
@@ -88,55 +103,34 @@ pub(super) fn handle(
         }) {
             return Err(invalid("States must contain ACTIVE or CLOSED"));
         }
-        let mut statement = db.prepare(
-            "SELECT document FROM xray_insights WHERE account=?1 AND region=?2 ORDER BY id",
+        let state = states.and_then(|v| v.first()).and_then(Value::as_str);
+        let mut stmt = db.prepare(
+            "SELECT document FROM xray_insights WHERE account=?1 AND region=?2
+        AND json_extract(document,'$.GroupARN')=?3 AND json_extract(document,'$.StartTime')<=?4
+        AND coalesce(json_extract(document,'$.EndTime'),?5)>=?5
+        AND (?6 IS NULL OR json_extract(document,'$.State')=?6)
+        ORDER BY json_extract(document,'$.StartTime') DESC,id LIMIT ?7 OFFSET ?8",
         )?;
-        let rows = statement
-            .query_map(params![ctx.account, ctx.region], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut summaries = Vec::new();
-        for raw in rows {
-            let mut insight: Value = serde_json::from_str(&raw)?;
-            if insight["GroupARN"] != group["GroupARN"]
-                || insight["StartTime"].as_f64().is_none_or(|time| time > end)
-                || insight["EndTime"].as_f64().is_some_and(|time| time < start)
-                || states
-                    .is_some_and(|states| !states.is_empty() && !states.contains(&insight["State"]))
-            {
-                continue;
-            }
-            insight
-                .as_object_mut()
-                .expect("insight object")
-                .retain(|key, _| !key.starts_with('_'));
-            summaries.push(insight);
+        for row in stmt.query_map(
+            params![
+                ctx.account,
+                ctx.region,
+                required(&group, "GroupARN")?,
+                end,
+                start,
+                state,
+                limit + 1,
+                offset
+            ],
+            |r| r.get::<_, String>(0),
+        )? {
+            values.push(serde_json::from_str::<Value>(&row?)?);
         }
-        summaries.sort_by(|a, b| {
-            b["StartTime"]
-                .as_f64()
-                .partial_cmp(&a["StartTime"].as_f64())
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a["InsightId"].as_str().cmp(&b["InsightId"].as_str()))
-        });
-        ("InsightSummaries", summaries)
+        "InsightSummaries"
     };
-    let offset = after
-        .map(|value| {
-            value
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| invalid("Invalid NextToken"))
-        })
-        .transpose()?
-        .unwrap_or(0);
-    if offset > values.len() {
-        return Err(invalid("Invalid NextToken"));
-    }
-    let more = values.len() - offset > limit;
-    let page = values.drain(offset..).take(limit).collect::<Vec<_>>();
-    let mut result = json!({key:page});
+    let more = values.len() > limit as usize;
+    values.truncate(limit as usize);
+    let mut result = json!({key:values});
     if more {
         result["NextToken"] = token(&scope, &json!(offset + limit));
     }

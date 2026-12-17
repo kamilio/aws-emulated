@@ -3,6 +3,7 @@ mod filter;
 mod graph;
 mod groups;
 mod indexing;
+mod insights;
 mod sampling;
 mod statistics;
 mod traces;
@@ -90,6 +91,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             groups::handle(&tx, ctx, action, input)
         }
         "GetTraceSegmentDestination" | "UpdateTraceSegmentDestination" | "StartTraceRetrieval" | "ListRetrievedTraces" | "GetRetrievedTracesGraph" | "CancelTraceRetrieval" => search::handle(&tx,ctx,action,input),
+        "GetInsight" | "GetInsightEvents" | "GetInsightImpactGraph" | "GetInsightSummaries" => insights::handle(&tx,ctx,action,input),
         "PutTraceSegments" => traces::put(&tx, ctx, input),
         "BatchGetTraces" => traces::batch(&tx, ctx, input),
         "GetTimeSeriesServiceStatistics" => statistics::handle(&tx, ctx, input),
@@ -160,6 +162,10 @@ pub fn http(
             "/ListRetrievedTraces" => "ListRetrievedTraces",
             "/GetRetrievedTracesGraph" => "GetRetrievedTracesGraph",
             "/CancelTraceRetrieval" => "CancelTraceRetrieval",
+            "/Insight" => "GetInsight",
+            "/InsightEvents" => "GetInsightEvents",
+            "/InsightImpactGraph" => "GetInsightImpactGraph",
+            "/InsightSummaries" => "GetInsightSummaries",
             "/TraceSegments" => "PutTraceSegments",
             "/Traces" => "BatchGetTraces",
             "/TraceSummaries" => "GetTraceSummaries",

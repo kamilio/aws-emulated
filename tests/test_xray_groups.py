@@ -16,7 +16,7 @@ def test_group_lifecycle_tags_identifiers_scope_and_restart(xray, emulator):
     error('InvalidRequestException', api.create_group, GroupName='invalid', FilterExpression='fault AND')
     error('InvalidRequestException', api.create_group, GroupName='recursive', FilterExpression='group.name = "Default"')
     error('InvalidRequestException', api.create_group, GroupName='notifications', InsightsConfiguration={'NotificationsEnabled': True})
-    error('NotImplemented', api.create_group, GroupName='insights', InsightsConfiguration={'InsightsEnabled': True})
+    error('NotImplemented', api.create_group, GroupName='insights', InsightsConfiguration={'InsightsEnabled': True, 'NotificationsEnabled': True})
     group = api.create_group(GroupName='orders', FilterExpression='service("orders") AND fault = true', Tags=[{'Key': 'env', 'Value': 'dev'}])['Group']
     arn = group['GroupARN']
     assert api.get_group(GroupARN=arn)['Group'] == group

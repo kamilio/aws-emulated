@@ -78,7 +78,7 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         affected.insert(trace.to_owned());
     }
     search.flush(db, ctx)?;
-    let has_groups: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM xray_groups WHERE account=?1 AND region=?2 AND name!='Default')",params![ctx.account,ctx.region],|r|r.get(0))?;
+    let has_groups: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM xray_groups WHERE account=?1 AND region=?2 AND (name!='Default' OR json_extract(document,'$.InsightsConfiguration.InsightsEnabled')=1))",params![ctx.account,ctx.region],|r|r.get(0))?;
     let mut ingested = Vec::new();
     for trace in affected {
         db.execute("UPDATE xray_traces SET (start,end)=(SELECT min(start),max(end) FROM xray_segments WHERE account=?1 AND region=?2 AND trace=?3) WHERE account=?1 AND region=?2 AND id=?3",params![ctx.account,ctx.region,trace])?;
@@ -88,12 +88,16 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
                 params![ctx.account, ctx.region, trace],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            ingested.push(summary(&trace, start, end, &nodes(db, ctx, &trace)?));
+            let segments = nodes(db, ctx, &trace)?;
+            ingested.push((summary(&trace, start, end, &segments), segments));
         }
     }
     if has_groups {
+        ingested.sort_by(|a,b| a.0["StartTime"].as_f64().partial_cmp(&b.0["StartTime"].as_f64()).unwrap());
         groups::ingest(db, ctx, &ingested)?;
     }
+    db.execute("DELETE FROM xray_insights WHERE account=?1 AND region=?2 AND json_extract(document,'$.LastUpdateTime')<?3",
+        params![ctx.account,ctx.region,now()-RETENTION])?;
     db.execute(
         "DELETE FROM xray_traces WHERE account=?1 AND region=?2 AND end<?3",
         params![ctx.account, ctx.region, now() - RETENTION],

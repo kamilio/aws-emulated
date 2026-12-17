@@ -581,6 +581,20 @@ impl Store {
                 document TEXT NOT NULL,tags TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY(account,region,name),UNIQUE(account,region,arn)
             );
+            CREATE TABLE IF NOT EXISTS xray_insights(
+                account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,
+                PRIMARY KEY(account,region,id)
+            );
+            CREATE INDEX IF NOT EXISTS xray_insight_service ON xray_insights(
+                account,region,json_extract(document,'$.GroupARN'),json_extract(document,'$.RootCauseServiceId.Name'),
+                json_extract(document,'$.LastUpdateTime') DESC);
+            CREATE INDEX IF NOT EXISTS xray_insight_expiry ON xray_insights(account,region,json_extract(document,'$.LastUpdateTime'));
+            CREATE TABLE IF NOT EXISTS xray_insight_events(
+                account TEXT NOT NULL,region TEXT NOT NULL,insight TEXT NOT NULL,trace TEXT NOT NULL,document TEXT NOT NULL,
+                PRIMARY KEY(account,region,insight,trace),
+                FOREIGN KEY(account,region,insight) REFERENCES xray_insights(account,region,id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS xray_insight_trace ON xray_insight_events(account,region,trace,insight);
             CREATE TABLE IF NOT EXISTS xray_group_traces(
                 account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,trace TEXT NOT NULL,version INTEGER NOT NULL,
                 PRIMARY KEY(account,region,group_name,trace),

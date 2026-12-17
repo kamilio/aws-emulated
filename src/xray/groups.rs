@@ -63,8 +63,8 @@ fn configure(doc: &mut Value, input: &Value) -> Result<(), Error> {
                 "Insights notifications require insights to be enabled",
             ));
         }
-        if doc["InsightsConfiguration"]["InsightsEnabled"] == true {
-            return Err(Error::unsupported("X-Ray insights generation"));
+        if doc["InsightsConfiguration"]["NotificationsEnabled"] == true {
+            return Err(Error::unsupported("X-Ray insights notifications"));
         }
     }
     Ok(())
@@ -156,8 +156,8 @@ pub(super) fn handle(
     }
     Ok(json!({"Group":doc}))
 }
-pub(super) fn ingest(db: &Connection, ctx: &Context, summaries: &[Value]) -> Result<(), Error> {
-    let mut stmt = db.prepare("SELECT name,document,version FROM xray_groups WHERE account=?1 AND region=?2 AND name!='Default'")?;
+pub(super) fn ingest(db: &Connection, ctx: &Context, summaries: &[(Value,Vec<traces::Segment>)]) -> Result<(), Error> {
+    let mut stmt = db.prepare("SELECT name,document,version FROM xray_groups WHERE account=?1 AND region=?2 AND (name!='Default' OR json_extract(document,'$.InsightsConfiguration.InsightsEnabled')=1)")?;
     let rows = stmt
         .query_map(params![ctx.account, ctx.region], |r| {
             Ok((
@@ -170,8 +170,12 @@ pub(super) fn ingest(db: &Connection, ctx: &Context, summaries: &[Value]) -> Res
     for (name, raw, version) in rows {
         let doc: Value = serde_json::from_str(&raw)?;
         let filter = filter::parse(required(&doc, "FilterExpression").unwrap_or(""))?;
-        for summary in summaries {
+        for (summary, nodes) in summaries {
             if filter.matches(summary) {
+                if doc["InsightsConfiguration"]["InsightsEnabled"] == true {
+                    insights::observe(db, ctx, &doc, required(summary,"Id")?, nodes)?;
+                }
+                if name == "Default" { continue; }
                 db.execute("INSERT OR IGNORE INTO xray_group_traces(account,region,group_name,trace,version) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,name,summary["Id"].as_str(),version])?;
             }
         }
