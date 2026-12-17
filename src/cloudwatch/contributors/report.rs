@@ -70,7 +70,7 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         })
         .transpose()?
         .unwrap_or(10);
-    if document["ManagedRule"]==true && maximum>25{return Err(invalid("DynamoDB Contributor Insights supports at most 25 contributors"));}
+    if document["Schema"]=="DynamoDBContributorInsightsRule/1" && maximum>25{return Err(invalid("DynamoDB Contributor Insights supports at most 25 contributors"));}
     let order = input["OrderBy"].as_str().unwrap_or("Sum");
     if !matches!(order, "Sum" | "Maximum") {
         return Err(invalid("OrderBy must be Sum or Maximum"));

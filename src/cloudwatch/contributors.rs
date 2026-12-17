@@ -2,6 +2,7 @@
 use super::*;
 pub(crate) mod ingest;
 pub(super) mod report;
+pub(super) mod managed;
 
 pub(super) const RETENTION: f64 = 15.0 * 86400.0;
 pub(super) fn expire(db: &Connection) -> Result<(), Error> {
@@ -38,6 +39,8 @@ pub(super) fn handle(
     expire(db)?;
     match action {
         "PutInsightRule" => put(db, ctx, input),
+        "ListManagedInsightRules" => managed::list(db,ctx,input),
+        "PutManagedInsightRules" => managed::put(db,ctx,input),
         "DescribeInsightRules" => describe(db, ctx, input),
         "EnableInsightRules" | "DisableInsightRules" | "DeleteInsightRules" => {
             batch(db, ctx, action, input)
@@ -182,7 +185,7 @@ fn batch(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<
             }
             Err(error) => return Err(error),
         };
-        if document["ManagedRule"] == true {
+        if document["ManagedRule"] == true && document.get("TemplateName").is_none() {
             failures.push(json!({"FailureResource":name,"ExceptionType":"InvalidParameterValueException","FailureCode":"InvalidParameterValue","FailureDescription":"Built-in rules cannot be modified"}));
             continue;
         }
