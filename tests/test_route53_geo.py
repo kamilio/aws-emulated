@@ -16,8 +16,16 @@ def test_geo_lookup_and_catalog(emulator):
         'SubdivisionCode': 'OR', 'SubdivisionName': 'Oregon'}
     for code, name in [('UA', 'Ukraine'), ('PL', 'Poland'), ('JP', 'Japan'), ('BR', 'Brazil')]:
         assert api.get_geo_location(CountryCode=code)['GeoLocationDetails']['CountryName'] == name
-    rows = [row for page in api.get_paginator('list_geo_locations').paginate(
-        PaginationConfig={'PageSize': '17'}) for row in page['GeoLocationDetailsList']]
+    rows = []
+    cursor = {}
+    while True:
+        page = api.list_geo_locations(MaxItems='17', **cursor)
+        rows.extend(page['GeoLocationDetailsList'])
+        if not page['IsTruncated']:
+            break
+        cursor = {f'Start{key}': page[f'Next{key}']
+                  for key in ('ContinentCode', 'CountryCode', 'SubdivisionCode')
+                  if f'Next{key}' in page}
     assert len(rows) == 249 + 51 + 7
     assert len({tuple(sorted(row.items())) for row in rows}) == len(rows)
     assert {row['ContinentCode'] for row in rows[-7:]} == {'AF', 'AN', 'AS', 'EU', 'NA', 'OC', 'SA'}
