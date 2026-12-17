@@ -24,6 +24,13 @@ use std::{
 
 use tokio::time::Instant;
 
+const TRANSACTION_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn transaction_expired(started: Instant, touched: Instant, now: Instant) -> bool {
+    now.duration_since(touched) >= Duration::from_secs(180)
+        || now.duration_since(started) >= TRANSACTION_LIFETIME
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("BadRequestException", message)
 }
@@ -224,8 +231,7 @@ struct Transaction {
 impl Transaction {
     fn expired(&self) -> bool {
         !self.active
-            || self.touched.elapsed() >= Duration::from_secs(180)
-            || self.started.elapsed() >= Duration::from_secs(3600)
+            || transaction_expired(self.started, self.touched, Instant::now())
             || self.connection.unusable()
     }
 }
@@ -349,7 +355,7 @@ impl DataApi {
                 let mut reply = Some(reply);
                 let result = if matches!(action.as_str(),"CommitTransaction"|"RollbackTransaction"){
                     let sql=if action=="CommitTransaction"{"COMMIT"}else{"ROLLBACK"};
-                    let expires = session.started + Duration::from_secs(3600);
+                    let expires = session.started + TRANSACTION_LIFETIME;
                     let deadline = (Instant::now() + Duration::from_secs(45)).min(expires);
                     let result = tokio::select! {
                         result = tokio::time::timeout_at(deadline, async {
@@ -373,7 +379,7 @@ impl DataApi {
                     if let Some(api) = api.upgrade() && let Ok(mut sessions)=api.transactions.lock(){sessions.remove(&key);}
                     result.map(|_|json!({"transactionStatus":if action=="CommitTransaction"{"Transaction Committed"}else{"Rollback Complete"}}))
                 } else {
-                    let expires = session.started + Duration::from_secs(3600);
+                    let expires = session.started + TRANSACTION_LIFETIME;
                     run(&mut session.connection, &action, &input, &mut reply, shutdown, Some(expires)).await
                 };
                 session.touched=Instant::now();
@@ -798,4 +804,34 @@ pub fn router(
         .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(axum::middleware::from_fn(crate::request_metadata::capture))
         .with_state((store, api, services)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transaction_lifetime_is_twenty_four_hours_even_with_recent_activity() {
+        let started = Instant::now();
+        let hour = started + Duration::from_secs(3600);
+        assert!(!transaction_expired(started, hour, hour));
+        let deadline = started + Duration::from_secs(24 * 60 * 60);
+        let before = deadline - Duration::from_nanos(1);
+        assert!(!transaction_expired(started, before, before));
+        assert!(transaction_expired(started, deadline, deadline));
+        let after = deadline + Duration::from_nanos(1);
+        assert!(transaction_expired(started, after, after));
+    }
+
+    #[test]
+    fn transaction_idle_timeout_remains_three_minutes_and_activity_refreshes_it() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(180);
+        assert!(!transaction_expired(started, started, deadline - Duration::from_nanos(1)));
+        assert!(transaction_expired(started, started, deadline));
+        assert!(transaction_expired(started, started, deadline + Duration::from_nanos(1)));
+        let touched = started + Duration::from_secs(179);
+        assert!(!transaction_expired(started, touched, deadline));
+        assert!(transaction_expired(started, touched, touched + Duration::from_secs(180)));
+    }
 }
