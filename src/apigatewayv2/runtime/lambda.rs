@@ -111,6 +111,10 @@ pub(super) fn event(request: &Request<'_>, version: &str) -> Value {
     let now = chrono::Utc::now();
     let time = now.format("%d/%b/%Y:%H:%M:%S %z").to_string();
     let mut context = json!({"accountId":request.ctx.account,"apiId":request.api,"domainName":endpoint.host_str().unwrap_or("localhost"),"domainPrefix":request.api,"requestId":request.id,"stage":request.stage["stageName"]});
+    if let Some(host) = request.domain {
+        context["domainName"] = json!(host);
+        context["domainPrefix"] = json!(host.split('.').next());
+    }
     if let Some(authorization) = &request.authorization {
         context["authorizer"] = if request.route["authorizationType"] == "CUSTOM" {
             if version == "2.0" {
@@ -165,14 +169,15 @@ pub(super) fn event(request: &Request<'_>, version: &str) -> Value {
             .map(|(_, v)| v)
             .unwrap_or("$default");
         context["httpMethod"] = json!(request.method.as_str());
-        context["path"] = json!(request.raw_path);
+        let path = if request.domain.is_some() {request.uri.path()} else {request.raw_path};
+        context["path"] = json!(path);
         context["protocol"] = json!("HTTP/1.1");
         context["requestTime"] = json!(time);
         context["requestTimeEpoch"] = json!(now.timestamp_millis());
         context["resourcePath"] = json!(resource);
         context["extendedRequestId"] = json!(request.id);
         context["identity"] = json!({"sourceIp":request.peer.ip().to_string(),"userAgent":request.headers.get("user-agent").and_then(|v|v.to_str().ok())});
-        json!({"version":"1.0","resource":resource,"path":request.raw_path,"httpMethod":request.method.as_str(),"headers":headers.iter().map(|(k,v)|(k,v.last().expect("header"))).collect::<BTreeMap<_,_>>(),"multiValueHeaders":headers,"queryStringParameters":if query.is_empty() {Value::Null} else {json!(query.iter().map(|(k,v)|(k,v.last().expect("query"))).collect::<BTreeMap<_,_>>())},"multiValueQueryStringParameters":if query.is_empty() {Value::Null} else {json!(query)},"requestContext":context,"body":body,"isBase64Encoded":encoded,"pathParameters":null,"stageVariables":null})
+        json!({"version":"1.0","resource":resource,"path":path,"httpMethod":request.method.as_str(),"headers":headers.iter().map(|(k,v)|(k,v.last().expect("header"))).collect::<BTreeMap<_,_>>(),"multiValueHeaders":headers,"queryStringParameters":if query.is_empty() {Value::Null} else {json!(query.iter().map(|(k,v)|(k,v.last().expect("query"))).collect::<BTreeMap<_,_>>())},"multiValueQueryStringParameters":if query.is_empty() {Value::Null} else {json!(query)},"requestContext":context,"body":body,"isBase64Encoded":encoded,"pathParameters":null,"stageVariables":null})
     };
     if !request.parameters.is_empty() {
         event["pathParameters"] = json!(request.parameters);

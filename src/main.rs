@@ -2242,6 +2242,10 @@ async fn dispatch(
     if uri.path().starts_with("/_aws/apigateway/")
         || floci_api == Some(true)
         || cfg!(not(feature = "apigateway")) && floci_api.is_some()
+        || !uri.path().starts_with("/execute-api/") && match aws_mock::apigatewayv2::is_custom_domain(&app.store, &headers) {
+            Ok(found) => found,
+            Err(error) => return error.json_response(),
+        }
     {
         return aws_mock::apigatewayv2::invoke_discovered(
             &app.store,

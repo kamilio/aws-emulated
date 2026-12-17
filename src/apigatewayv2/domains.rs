@@ -199,3 +199,80 @@ fn mappings(
         value,
     ))
 }
+
+pub(super) fn hostname(headers: &HeaderMap) -> Option<&str> {
+    let host = headers
+        .get("host")?
+        .to_str()
+        .ok()?
+        .split(':')
+        .next()?
+        .trim_end_matches('.');
+    (host.contains('.') && host.parse::<std::net::Ipv4Addr>().is_err()).then_some(host)
+}
+
+fn wildcard(host: &str) -> String {
+    format!("*.{}", host.split_once('.').expect("domain").1)
+}
+
+/// Match only configured hosts on the shared listener.
+pub fn is_custom_domain(store: &Store, headers: &HeaderMap) -> Result<bool, Error> {
+    let Some(host) = hostname(headers) else {
+        return Ok(false);
+    };
+    let db = store.lock()?;
+    let found = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM apigateway_domains WHERE name COLLATE NOCASE IN (?1,?2))",
+        )?
+        .query_row(params![host, wildcard(host)], |row| row.get(0))?;
+    Ok(found)
+}
+
+pub(super) fn resolve(
+    db: &Connection,
+    host: &str,
+    path: &str,
+) -> Result<(String, String, String), Error> {
+    let mut stmt = db.prepare_cached(
+        "SELECT account,region,name,json_extract(document,'$.routingMode') FROM apigateway_domains
+         WHERE name COLLATE NOCASE IN (?1,?2) ORDER BY name=?1 COLLATE NOCASE DESC LIMIT 2",
+    )?;
+    let mut matches = stmt.query(params![host, wildcard(host)])?;
+    let row = matches.next()?.ok_or_else(missing)?;
+    let domain: String = row.get(2)?;
+    let mode: String = row.get(3)?;
+    let account: String = row.get(0)?;
+    let region: String = row.get(1)?;
+    if let Some(other) = matches.next()?
+        && domain.eq_ignore_ascii_case(&other.get::<_, String>(2)?)
+    {
+        return Err(conflict(
+            "Ambiguous domain across local accounts or regions",
+        ));
+    }
+    if mode == "ROUTING_RULE_ONLY" {
+        return Err(Error::unsupported("Domain routing rules"));
+    }
+
+    // Multi-level domains use longest prefix. Single-level domains require a segment boundary.
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let (api, stage, key): (String,String,String) = db.prepare_cached(
+        "WITH mappings AS (
+           SELECT api, json_extract(document,'$.stage') AS stage, json_extract(document,'$.apiMappingKey') AS key
+           FROM apigateway_api_mappings WHERE account=?1 AND region=?2 AND domain=?3
+         )
+         SELECT api,stage,key FROM mappings
+         WHERE key='' OR ?4=key OR instr(?4,key||'/')=1
+           OR (instr(?4,key)=1 AND EXISTS(SELECT 1 FROM mappings WHERE instr(key,'/')>0))
+         ORDER BY length(key) DESC LIMIT 1"
+    )?.query_row(params![account,region,domain,path],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))
+       .optional()?.ok_or_else(missing)?;
+    let tail = &path[key.len()..];
+    let route = if tail.starts_with('/') {
+        tail.to_owned()
+    } else {
+        format!("/{tail}")
+    };
+    Ok((api, stage, route))
+}

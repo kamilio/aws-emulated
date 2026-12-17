@@ -2,6 +2,7 @@
 mod authorizers;
 mod control;
 mod domains;
+pub use domains::is_custom_domain;
 #[cfg(feature = "discovery")]
 mod discovered;
 #[cfg(feature = "discovery")]
