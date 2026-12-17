@@ -143,6 +143,14 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_resources(
             account TEXT NOT NULL,region TEXT NOT NULL,path TEXT NOT NULL,parent TEXT,kind TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,sequence INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(account,region,path),FOREIGN KEY(account,region,parent) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS appconfig_account_settings(
+                account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region)
+            );
+            CREATE TABLE IF NOT EXISTS appconfig_resource_activity(
+                account TEXT NOT NULL,region TEXT NOT NULL,path TEXT NOT NULL,created REAL NOT NULL,last_read REAL,
+                PRIMARY KEY(account,region,path),
+                FOREIGN KEY(account,region,path) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS appconfig_versions(account TEXT NOT NULL,region TEXT NOT NULL,profile TEXT NOT NULL,number INTEGER NOT NULL,document TEXT NOT NULL,content BLOB NOT NULL,
             PRIMARY KEY(account,region,profile,number),FOREIGN KEY(account,region,profile) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS appconfig_deployments(account TEXT NOT NULL,region TEXT NOT NULL,environment TEXT NOT NULL,number INTEGER NOT NULL,profile TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,
@@ -457,6 +465,18 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS xray_traces(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,start REAL NOT NULL,end REAL NOT NULL,PRIMARY KEY(account,region,id));
             CREATE INDEX IF NOT EXISTS xray_trace_window ON xray_traces(account,region,start DESC,id);
             CREATE INDEX IF NOT EXISTS xray_trace_expiry ON xray_traces(account,region,end);
+            CREATE TABLE IF NOT EXISTS xray_groups(
+                account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,arn TEXT NOT NULL,
+                document TEXT NOT NULL,tags TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY(account,region,name),UNIQUE(account,region,arn)
+            );
+            CREATE TABLE IF NOT EXISTS xray_group_traces(
+                account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,trace TEXT NOT NULL,version INTEGER NOT NULL,
+                PRIMARY KEY(account,region,group_name,trace),
+                FOREIGN KEY(account,region,group_name) REFERENCES xray_groups(account,region,name) ON DELETE CASCADE,
+                FOREIGN KEY(account,region,trace) REFERENCES xray_traces(account,region,id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS xray_group_trace_lookup ON xray_group_traces(account,region,trace);
             CREATE TABLE IF NOT EXISTS xray_segments(account TEXT NOT NULL,region TEXT NOT NULL,trace TEXT NOT NULL,id TEXT NOT NULL,start REAL NOT NULL,end REAL NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,trace,id),FOREIGN KEY(account,region,trace) REFERENCES xray_traces(account,region,id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS xray_sampling_state(account TEXT NOT NULL,region TEXT NOT NULL,modified REAL NOT NULL,PRIMARY KEY(account,region));
             CREATE TABLE IF NOT EXISTS xray_sampling_rules(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,name));")?;

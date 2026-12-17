@@ -220,7 +220,7 @@ impl Context {
         Ok(true)
     }
 
-    #[cfg(any(feature = "ec2", feature = "rds"))]
+    #[cfg(any(feature = "ec2", feature = "rds", feature = "servicequotas"))]
     pub const DEFAULT_REGIONS: &[&str] = &[
         "ap-northeast-1",
         "ap-northeast-2",
