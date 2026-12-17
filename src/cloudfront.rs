@@ -6,6 +6,7 @@ mod deployment;
 pub(crate) mod functions;
 mod keys;
 mod logging;
+mod monitoring;
 pub(crate) mod standard_logs;
 pub(crate) mod realtime_logs;
 pub use functions::reconcile as reconcile_functions;

@@ -81,6 +81,8 @@ impl Record {
                 &[json!({"timestamp":self.timestamp,"message":self.event.to_string()})],
                 !cfg!(feature = "logs"),
             )?;
+            #[cfg(feature = "cloudwatch")]
+            super::monitoring::record(&tx, &self.ctx, text(&self.event, "distributionId"), response.status().as_u16())?;
             tx.commit()?;
             Ok(())
         })();

@@ -547,6 +547,9 @@ pub(super) fn dispatch(
     if matches!(segments[0],"realtime-log-config"|"get-realtime-log-config"|"delete-realtime-log-config"|"distributionsByRealtimeLogConfig") {
         return super::realtime_logs::dispatch(db,ctx,method,segments[0],query,input);
     }
+    if let ["distributions", id, "monitoring-subscription"] = segments.as_slice() {
+        return monitoring::dispatch(db, ctx, method, id, input);
+    }
     match (method.as_str(), segments.as_slice()) {
         ("GET", [kind, id])
             if matches!(
@@ -645,6 +648,7 @@ pub(super) fn dispatch(
                 ));
             }
             certificates::release(db, ctx, id)?;
+            db.execute("DELETE FROM cloudfront_monitoring_subscriptions WHERE partition=?1 AND account=?2 AND distribution=?3", params![ctx.partition(), ctx.account, id])?;
             db.execute("DELETE FROM cloudfront_log_targets WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
             db.execute("DELETE FROM cloudfront_s3_origins WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
             db.execute("DELETE FROM cloudfront_invalidations WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
