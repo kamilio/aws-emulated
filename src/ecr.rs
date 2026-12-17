@@ -15,6 +15,7 @@ pub use deployment::workload;
 pub(crate) use deployment::{deployment, deployment_chunk};
 mod images;
 mod lifecycle;
+mod templates;
 pub use lifecycle::expire;
 pub mod registry;
 
@@ -317,6 +318,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "CreateRepositoryCreationTemplate" | "UpdateRepositoryCreationTemplate"
+        | "DeleteRepositoryCreationTemplate" | "DescribeRepositoryCreationTemplates" => {
+            templates::api(&tx, ctx, action, input)?
+        }
         "GetAuthorizationToken" => {
             if let Some(ids) = input.get("registryIds") {
                 let ids = ids
