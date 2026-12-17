@@ -532,10 +532,26 @@ fn bucket_operation(
         for entry in entries {
             let key = child_text(entry, "Key").ok_or_else(|| invalid("Missing object key"))?;
             let version = child_text(entry, "VersionId");
-            let (id, marker) = match delete_object(db, bucket, key, version, config, bypass, false)
-            {
+            let predicate = |name: &str| entry.children().find(|n| n.has_tag_name(name))
+                .map(|n| n.text().unwrap_or_default());
+            let etag = predicate("ETag");
+            let size = predicate("Size");
+            let modified = predicate("LastModifiedTime");
+            let check = if etag.is_some() || size.is_some() || modified.is_some() {
+                let existing = load_object(db, bucket, key, None, false, None)?;
+                if etag.is_some() && existing.is_none() {
+                    Err(s3_error(StatusCode::NOT_FOUND, "NoSuchKey", "The object does not exist"))
+                } else {
+                    delete_conditions(existing.as_ref().filter(|o| !o.deleted), directory, etag, size, modified)
+                }
+            } else {
+                Ok(())
+            };
+            let (id, marker) = match check.and_then(|()| {
+                delete_object(db, bucket, key, version, config, bypass, false)
+            }) {
                 Ok(result) => result,
-                Err(error) if error.code == "AccessDenied" => {
+                Err(error) if matches!(error.code.as_str(), "AccessDenied" | "PreconditionFailed" | "NoSuchKey") => {
                     result.push_str(&format!(
                         "<Error>{}{}{}{}</Error>",
                         field("Key", key),
@@ -1237,8 +1253,17 @@ fn object_operation(
         })
         .transpose()?;
     if method == Method::DELETE && !query.contains_key("tagging") {
-        let existing = load_object(db, bucket, key, version, false, None)?;
-        conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
+        let existing = load_object(db, bucket, key, None, false, None)?;
+        if headers.contains_key("if-match") && existing.is_none() {
+            return Err(s3_error(StatusCode::NOT_FOUND, "NoSuchKey", "The object does not exist"));
+        }
+        let current = existing.as_ref().filter(|o| !o.deleted);
+        conditions(headers, current, false)?;
+        delete_conditions(
+            current, config.get("directory_zone").is_some(), None,
+            headers.get("x-amz-if-match-size").map(|v| v.to_str().unwrap_or_default()),
+            headers.get("x-amz-if-match-last-modified-time").map(|v| v.to_str().unwrap_or_default()),
+        )?;
         let (id, marker) = delete_object(
             db,
             bucket,
@@ -2372,6 +2397,38 @@ fn list_versions(
         content.push_str(&format!("</{kind}>"));
     }
     Ok(xml_response(StatusCode::OK, "ListVersionsResult", &content))
+}
+
+fn delete_conditions(
+    object: Option<&Object>,
+    directory: bool,
+    etag: Option<&str>,
+    size: Option<&str>,
+    modified: Option<&str>,
+) -> Result<(), Error> {
+    if !directory && (size.is_some() || modified.is_some()) {
+        return Err(invalid("Size and modification time require a directory bucket"));
+    }
+    let size = size.map(str::parse::<usize>).transpose()
+        .map_err(|_| invalid("Invalid conditional delete size"))?;
+    let modified = modified.map(|value| {
+        chrono::DateTime::parse_from_rfc2822(value)
+            .or_else(|_| chrono::DateTime::parse_from_rfc3339(value))
+            .map_err(|_| invalid("Invalid conditional delete timestamp"))
+    }).transpose()?;
+    if etag.is_some_and(|tag| !object.is_some_and(|o| tag == "*" || tag == o.etag))
+        || object.is_some_and(|o| {
+            size.is_some_and(|n| n != o.size)
+                || modified.is_some_and(|t| t.timestamp() != o.modified || t.timestamp_subsec_nanos() != 0)
+        })
+    {
+        return Err(s3_error(
+            StatusCode::PRECONDITION_FAILED,
+            "PreconditionFailed",
+            "Conditional delete failed",
+        ));
+    }
+    Ok(())
 }
 
 fn conditions(headers: &HeaderMap, object: Option<&Object>, read: bool) -> Result<(), Error> {
