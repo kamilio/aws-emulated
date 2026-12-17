@@ -625,6 +625,7 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         "OptionsToInclude" => "OptionConfiguration",
         "OptionSettings" => "OptionSetting",
         "SubnetIds" => "SubnetIdentifier",
+        "AvailabilityZones" => "AvailabilityZone",
         "VpcSecurityGroupIds" => "VpcSecurityGroupId",
         _ => "member",
     };
