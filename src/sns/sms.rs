@@ -119,12 +119,12 @@ pub(super) fn handle(
         let limit = input
             .get("MaxResults")
             .map(|v| {
-                v.as_u64()
+                v.as_str().and_then(|s| s.parse::<usize>().ok())
                     .filter(|n| (1..=100).contains(n))
                     .ok_or_else(|| invalid("MaxResults must be between 1 and 100"))
             })
             .transpose()?
-            .unwrap_or(100) as usize;
+            .unwrap_or(100);
         let binding = json!([ctx.partition(), ctx.account, ctx.region, action]);
         let after = if let Some(token) = input.get("NextToken") {
             let raw = STANDARD
