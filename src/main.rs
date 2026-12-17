@@ -2241,8 +2241,28 @@ async fn dispatch(
     } else {
         None
     };
+    #[cfg(feature = "apigatewayv2")]
+    let custom_domain = !uri.path().starts_with("/execute-api/")
+        && !uri.path().starts_with("/_aws/apigateway")
+        && match aws_mock::apigatewayv2::is_custom_domain(&app.store, &headers) {
+            Ok(found) => found,
+            Err(error) => return error.json_response(),
+        };
+    #[cfg(feature = "apigatewayv2")]
+    let rule = if custom_domain {
+        match aws_mock::apigatewayv2::routing_rule(&app.store, &headers, uri.path()) {
+            Ok(rule) => rule,
+            Err(error) => return error.json_response(),
+        }
+    } else { None };
+    #[cfg(all(feature = "apigatewayv2", not(feature = "apigateway")))]
+    if rule.is_some() {
+        return aws_mock::Error::unsupported("REST API module is disabled").json_response();
+    }
+    #[cfg(all(feature = "apigateway", not(feature = "apigatewayv2")))]
+    let rule = None;
     #[cfg(feature = "apigateway")]
-    if floci_api == Some(false)
+    if rule.is_some() || floci_api == Some(false)
         || !uri.path().starts_with("/execute-api/") && aws_mock::apigateway::is_invocation(&uri, &headers)
     {
         return aws_mock::apigateway::invoke_discovered(
@@ -2257,6 +2277,7 @@ async fn dispatch(
             &uri,
             &headers,
             body,
+            rule,
             app.services.as_ref(),
         )
         .await;
@@ -2265,10 +2286,7 @@ async fn dispatch(
     if uri.path().starts_with("/_aws/apigateway/")
         || floci_api == Some(true)
         || cfg!(not(feature = "apigateway")) && floci_api.is_some()
-        || !uri.path().starts_with("/execute-api/") && match aws_mock::apigatewayv2::is_custom_domain(&app.store, &headers) {
-            Ok(found) => found,
-            Err(error) => return error.json_response(),
-        }
+        || custom_domain
     {
         return aws_mock::apigatewayv2::invoke_discovered(
             &app.store,

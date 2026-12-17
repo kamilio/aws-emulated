@@ -12,20 +12,6 @@ pub(super) fn dispatch(
         return Err(missing());
     }
     let domain = &path[2];
-    let mut stmt = db.prepare("SELECT id,priority,document FROM apigateway_routing_rules WHERE account=?1 AND region=?2 AND domain=?3 ORDER BY priority")?;
-    let entries = stmt
-        .query_map(params![ctx.account, ctx.region, domain], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .map(|row| {
-            let (id, priority, document) = row?;
-            Ok((id, priority, serde_json::from_str::<Value>(&document)?))
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
     if path.len() == 4 && *method == Method::GET {
         for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
         {
@@ -38,11 +24,24 @@ pub(super) fn dispatch(
                 return Err(invalid("maxResults must be between 1 and 100"));
             }
         }
-        let rows = entries
-            .into_iter()
-            .map(|(id, priority, value)| (format!("{priority:07}:{id}"), value))
-            .collect();
-        let mut page = control::page(ctx, uri, rows)?;
+        let mut stmt = db.prepare("SELECT id,priority,document FROM apigateway_routing_rules WHERE account=?1 AND region=?2 AND domain=?3 ORDER BY priority")?;
+        let entries = stmt
+            .query_map(params![ctx.account, ctx.region, domain], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .map(|row| {
+                let (id, priority, document) = row?;
+                Ok((
+                    format!("{priority:07}:{id}"),
+                    serde_json::from_str::<Value>(&document)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut page = control::page(ctx, uri, entries)?;
         page["routingRules"] = page
             .as_object_mut()
             .expect("page")
@@ -57,13 +56,9 @@ pub(super) fn dispatch(
         path.get(4).ok_or_else(missing)?.clone()
     };
     if !create {
-        let value = entries
-            .iter()
-            .find(|(other, _, _)| other == &id)
-            .map(|(_, _, value)| value)
-            .ok_or_else(missing)?;
+        let document: String = db.query_row("SELECT document FROM apigateway_routing_rules WHERE account=?1 AND region=?2 AND domain=?3 AND id=?4", params![ctx.account,ctx.region,domain,id], |r| r.get(0)).optional()?.ok_or_else(missing)?;
         match method.as_str() {
-            "GET" => return Ok((StatusCode::OK, value.clone())),
+            "GET" => return Ok((StatusCode::OK, serde_json::from_str(&document)?)),
             "DELETE" => {
                 db.execute("DELETE FROM apigateway_routing_rules WHERE account=?1 AND region=?2 AND domain=?3 AND id=?4", params![ctx.account, ctx.region, domain, id])?;
                 return Ok((StatusCode::NO_CONTENT, json!({})));
@@ -84,10 +79,12 @@ pub(super) fn dispatch(
         .as_i64()
         .filter(|priority| (1..=1_000_000).contains(priority))
         .ok_or_else(|| invalid("priority must be an integer between 1 and 1000000"))?;
-    if entries
-        .iter()
-        .any(|(other, existing, _)| other != &id && *existing == priority)
-    {
+    if create && db.query_row("SELECT count(*) FROM apigateway_routing_rules WHERE account=?1 AND region=?2 AND domain=?3", params![ctx.account,ctx.region,domain], |r| r.get::<_,i64>(0))? >= 50 {
+        let mut error = Error::new("TooManyRequestsException", "Maximum of 50 routing rules per domain");
+        error.status = StatusCode::TOO_MANY_REQUESTS;
+        return Err(error);
+    }
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM apigateway_routing_rules WHERE account=?1 AND region=?2 AND domain=?3 AND priority=?4 AND id<>?5)", params![ctx.account,ctx.region,domain,priority,id], |r| r.get::<_,bool>(0))? {
         return Err(conflict("Routing rule priority already exists"));
     }
     super::conditions::validate(&input["conditions"])?;

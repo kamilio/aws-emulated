@@ -845,6 +845,12 @@ impl Store {
             PRIMARY KEY(account,region,name)
         );
         CREATE INDEX IF NOT EXISTS apigateway_domain_hosts ON apigateway_domains(name COLLATE NOCASE);
+        CREATE TABLE IF NOT EXISTS apigateway_routing_rules(
+            account TEXT NOT NULL, region TEXT NOT NULL, domain TEXT NOT NULL, id TEXT NOT NULL,
+            priority INTEGER NOT NULL, document TEXT NOT NULL,
+            PRIMARY KEY(account,region,domain,id), UNIQUE(account,region,domain,priority),
+            FOREIGN KEY(account,region,domain) REFERENCES apigateway_domains(account,region,name) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS apigateway_api_mappings(
             account TEXT NOT NULL, region TEXT NOT NULL, domain TEXT NOT NULL, id TEXT NOT NULL,
             api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE, document TEXT NOT NULL,

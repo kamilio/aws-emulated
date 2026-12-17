@@ -3,6 +3,9 @@ mod authorizers;
 mod control;
 pub(crate) mod connections;
 mod domains;
+mod rules;
+mod conditions;
+pub use domains::routing_rule;
 pub use domains::is_custom_domain;
 #[cfg(feature = "discovery")]
 mod discovered;

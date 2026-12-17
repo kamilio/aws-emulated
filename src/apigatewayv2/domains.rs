@@ -63,6 +63,9 @@ pub(super) fn dispatch(
     let name = &path[2];
     let mut value = load(db, ctx, name)?;
     if path.len() > 3 {
+        if path[3] == "routingrules" {
+            return rules::dispatch(db, ctx, method, uri, path, input);
+        }
         if path[3] != "apimappings" || path.len() > 5 {
             return Err(missing());
         }
@@ -229,11 +232,7 @@ pub fn is_custom_domain(store: &Store, headers: &HeaderMap) -> Result<bool, Erro
     Ok(found)
 }
 
-pub(super) fn resolve(
-    db: &Connection,
-    host: &str,
-    path: &str,
-) -> Result<(String, String, String), Error> {
+fn domain_scope(db: &Connection, host: &str) -> Result<(String, String, String, String), Error> {
     let mut stmt = db.prepare_cached(
         "SELECT account,region,name,json_extract(document,'$.routingMode') FROM apigateway_domains
          WHERE name COLLATE NOCASE IN (?1,?2) ORDER BY name=?1 COLLATE NOCASE DESC LIMIT 2",
@@ -251,10 +250,54 @@ pub(super) fn resolve(
             "Ambiguous domain across local accounts or regions",
         ));
     }
-    if mode == "ROUTING_RULE_ONLY" {
-        return Err(Error::unsupported("Domain routing rules"));
-    }
+    Ok((account, region, domain, mode))
+}
 
+pub fn routing_rule(
+    store: &Store,
+    headers: &HeaderMap,
+    path: &str,
+) -> Result<Option<(String, String, String)>, Error> {
+    let db = store.lock()?;
+    let (account, region, domain, mode) =
+        domain_scope(&db, hostname(headers).ok_or_else(missing)?)?;
+    if mode == "API_MAPPING_ONLY" {
+        return Ok(None);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT document FROM apigateway_routing_rules WHERE account=?1 AND region=?2 AND domain=?3 ORDER BY priority",
+    )?;
+    let mut rows = stmt.query(params![account, region, domain])?;
+    while let Some(row) = rows.next()? {
+        let rule: Value = serde_json::from_str(row.get_ref(0)?.as_str().map_err(|_| missing())?)?;
+        let action = &rule["actions"][0]["invokeApi"];
+        if let Some(path) = conditions::matches(
+            &rule["conditions"],
+            headers,
+            path,
+            action["stripBasePath"] == true,
+        ) {
+            return Ok(Some((
+                required(action, "apiId")?.to_owned(),
+                required(action, "stage")?.to_owned(),
+                path.to_owned(),
+            )));
+        }
+    }
+    if mode == "ROUTING_RULE_ONLY" {
+        let mut error = Error::new("ForbiddenException", "Forbidden");
+        error.status = StatusCode::FORBIDDEN;
+        return Err(error);
+    }
+    Ok(None)
+}
+
+pub(super) fn resolve(
+    db: &Connection,
+    host: &str,
+    path: &str,
+) -> Result<(String, String, String), Error> {
+    let (account, region, domain, _) = domain_scope(db, host)?;
     // Multi-level domains use longest prefix. Single-level domains require a segment boundary.
     let path = path.strip_prefix('/').unwrap_or(path);
     let (api, stage, key): (String,String,String) = db.prepare_cached(

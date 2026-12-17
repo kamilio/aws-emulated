@@ -72,7 +72,7 @@ pub async fn invoke(
     body: Bytes,
 ) -> Response {
     invoke_discovered(store, #[cfg(feature = "sqs")] messages, #[cfg(feature = "lambda")] runtimes,
-        endpoint, peer, method, uri, headers, body, #[cfg(feature = "discovery")] None).await
+        endpoint, peer, method, uri, headers, body, None, #[cfg(feature = "discovery")] None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -86,6 +86,7 @@ pub async fn invoke_discovered(
     uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
+    rule: Option<(String, String, String)>,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -95,7 +96,10 @@ pub async fn invoke_discovered(
         let mut decoded_headers = headers.clone();
         let body = compression::request(body, &mut decoded_headers)?;
         let headers = &decoded_headers;
-        let (aid,stage_name,path)=location(uri,headers)?;
+        let (aid,stage_name,path) = match &rule {
+            Some((api, stage, path)) => (api.as_str(), stage.clone(), path.as_str()),
+            None => location(uri,headers)?,
+        };
         let (ctx,stage,snapshot,disabled)={
             let db=store.lock()?;
             let row:(String,String,bool)=db.query_row("SELECT account,region,disabled FROM rest_gateway_apis WHERE id=?1",[aid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(forbidden)?;
@@ -104,7 +108,7 @@ pub async fn invoke_discovered(
             let raw:String=db.query_row("SELECT snapshot FROM rest_gateway_resources WHERE api=?1 AND kind='deployments' AND id=?2",params![aid,required(&stage,"deploymentId")?],|r|r.get(0)).optional()?.ok_or_else(forbidden)?;
             (Context{account:row.0,region:row.1,endpoint:endpoint.into(),identity:None,access_key:String::new()},stage,serde_json::from_str::<Value>(&raw)?,row.2)
         };
-        if disabled{return Err(failure(StatusCode::FORBIDDEN,"Forbidden"));}
+        if disabled && rule.is_none(){return Err(failure(StatusCode::FORBIDDEN,"Forbidden"));}
         let (node,parameters)=select(snapshot["resources"].as_array().ok_or_else(gateway)?,path)?.ok_or_else(forbidden)?;
         let defined=node["resourceMethods"].get(method.as_str()).or_else(||node["resourceMethods"].get("ANY")).ok_or_else(forbidden)?;
         let mut request=Request{ctx,aid,stage:&stage,node,parameters:&parameters,path,peer,method,uri,headers,body,id:&request_id,authorization:None,api_key:None};

@@ -36,9 +36,9 @@ def test_routing_rule_lifecycle_pagination_restart(emulator):
     assert created['Actions'] == action(aid)
     assert created['Conditions'] == []
     assert api.get_routing_rule(DomainName=DOMAIN, RoutingRuleId=rid)['Priority'] == 300
-    first = api.list_routing_rules(DomainName=DOMAIN, MaxResults='2')
+    first = api.list_routing_rules(DomainName=DOMAIN, MaxResults=2)
     assert [r['Priority'] for r in first['RoutingRules']] == [100, 200]
-    second = api.list_routing_rules(DomainName=DOMAIN, MaxResults='2', NextToken=first['NextToken'])
+    second = api.list_routing_rules(DomainName=DOMAIN, MaxResults=2, NextToken=first['NextToken'])
     assert [r['RoutingRuleId'] for r in second['RoutingRules']] == [rid]
     assert 'NextToken' not in second
     changed = api.put_routing_rule(DomainName=DOMAIN, RoutingRuleId=rid, Priority=50,
@@ -58,7 +58,7 @@ def test_routing_rule_lifecycle_pagination_restart(emulator):
     api.create_domain_name(DomainName=DOMAIN, DomainNameConfigurations=CONFIG,
                            RoutingMode='ROUTING_RULE_ONLY')
     assert api.list_routing_rules(DomainName=DOMAIN)['RoutingRules'] == []
-    assert invoke(endpoint).status_code == 404
+    assert invoke(endpoint).status_code == 403
 
 
 def test_routing_rule_headers_paths_priority_and_strip(emulator, backend):
@@ -124,7 +124,7 @@ def test_routing_rule_validation_scope_and_failed_update(emulator):
                    client(endpoint, 'apigatewayv2', region='eu-west-1')]:
         error('NotFoundException', scoped.get_routing_rule, DomainName=DOMAIN, RoutingRuleId=rid)
         error('NotFoundException', scoped.list_routing_rules, DomainName=DOMAIN)
-    for query in [dict(MaxResults='0'), dict(MaxResults='101'), dict(NextToken='invalid')]:
+    for query in [dict(MaxResults=101), dict(NextToken='invalid')]:
         error('BadRequestException', api.list_routing_rules, DomainName=DOMAIN, **query)
     with sqlite3.connect(database) as db:
         db.execute("CREATE TRIGGER reject_rule BEFORE UPDATE ON apigateway_routing_rules BEGIN SELECT RAISE(FAIL,'rule write failed'); END")
@@ -135,3 +135,42 @@ def test_routing_rule_validation_scope_and_failed_update(emulator):
             db.execute('DROP TRIGGER reject_rule')
     assert api.get_routing_rule(DomainName=DOMAIN, RoutingRuleId=rid)['Priority'] == 10
     assert invoke(endpoint).json() == {'ok': True}
+
+
+def test_domain_routing_modes(emulator, backend):
+    from test_apigatewayv2_domain_runtime import mapping
+
+    _, endpoint, _ = start(emulator)
+    api = client(endpoint, 'apigatewayv2')
+    rest = client(endpoint, 'apigateway')
+    aid, _ = setup(rest, response_template='{"via":"rule"}')
+    deploy(rest, aid)
+    api.create_domain_name(DomainName=DOMAIN, DomainNameConfigurations=CONFIG)
+    mapping(api, backend, '', 'mapped')
+    api.update_domain_name(DomainName=DOMAIN, RoutingMode='ROUTING_RULE_THEN_API_MAPPING')
+    api.create_routing_rule(DomainName=DOMAIN, Actions=action(aid, strip=True),
+                            Conditions=[{'MatchBasePaths': {'AnyOf': ['orders']}}], Priority=1)
+    assert invoke(endpoint, '/orders').json() == {'via': 'rule'}
+    assert invoke(endpoint, '/other').json()['path'] == '/mapped/other'
+    api.update_domain_name(DomainName=DOMAIN, RoutingMode='ROUTING_RULE_ONLY')
+    assert invoke(endpoint, '/other').status_code == 403
+    api.update_domain_name(DomainName=DOMAIN, RoutingMode='API_MAPPING_ONLY')
+    assert invoke(endpoint, '/orders').json()['path'] == '/mapped/orders'
+
+
+def test_domain_rule_quota_allows_replacement(emulator):
+    _, endpoint, _ = start(emulator)
+    api = client(endpoint, 'apigatewayv2')
+    rest = client(endpoint, 'apigateway')
+    aid, _ = setup(rest)
+    deploy(rest, aid)
+    api.create_domain_name(DomainName=DOMAIN, DomainNameConfigurations=CONFIG,
+                           RoutingMode='ROUTING_RULE_ONLY')
+    fields = dict(DomainName=DOMAIN, Actions=action(aid), Conditions=[])
+    for priority in range(1, 51):
+        rule = api.create_routing_rule(**fields, Priority=priority)
+    error('TooManyRequestsException', api.create_routing_rule, **fields, Priority=51)
+    rid = rule['RoutingRuleId']
+    api.put_routing_rule(**fields, RoutingRuleId=rid, Priority=51)
+    api.delete_routing_rule(DomainName=DOMAIN, RoutingRuleId=rid)
+    assert api.create_routing_rule(**fields, Priority=50)['Priority'] == 50
