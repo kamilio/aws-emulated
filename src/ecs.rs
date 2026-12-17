@@ -23,6 +23,7 @@ pub mod endpoints;
 mod forward;
 mod health;
 mod images;
+mod instances;
 mod logs;
 mod metrics;
 mod network;
@@ -98,6 +99,7 @@ fn handle_checked(
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "RegisterContainerInstance"|"DescribeContainerInstances"|"ListContainerInstances"|"UpdateContainerInstancesState"|"DeregisterContainerInstance"|"PutAttributes"|"ListAttributes"|"DeleteAttributes"=>instances::handle(&tx,ctx,action,input)?,
         "DescribeCapacityProviders" => capacity::describe(&tx,ctx,input)?,
         "CreateCapacityProvider" | "UpdateCapacityProvider" | "DeleteCapacityProvider" => capacity::change(&tx,ctx,action,input)?,
         "PutAccountSetting" | "PutAccountSettingDefault" | "DeleteAccountSetting" | "ListAccountSettings" => settings::handle(&tx,ctx,action,input)?,
@@ -265,6 +267,9 @@ fn handle_checked(
         }
         "DeleteCluster" => {
             let mut cluster = cluster(&tx, ctx, required(input, "cluster")?)?;
+            if cluster["registeredContainerInstancesCount"].as_u64().unwrap_or(0)>0 {
+                return Err(Error::new("ClusterContainsContainerInstancesException","Deregister container instances before deleting the cluster"));
+            }
             let active: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM ecs_services WHERE cluster=?1 AND json_extract(document,'$.status')!='INACTIVE')",[required(&cluster,"clusterArn")?],|r|r.get(0))?;
             if active {
                 return Err(Error::new(
@@ -308,12 +313,13 @@ fn handle_checked(
             if !resource.starts_with("arn:") {
                 return Err(invalid("resourceArn must be an ARN"));
             }
+            let is_instance=resource_name(ctx,"container-instance",resource).is_some();
             let is_cluster = resource_name(ctx, "cluster", resource).is_some();
             let is_provider = resource_name(ctx, "capacity-provider", resource).is_some();
             let is_task = resource_name(ctx, "task", resource).is_some();
             let is_service = resource_name(ctx, "service", resource).is_some();
             let is_task_set = resource_name(ctx, "task-set", resource).is_some();
-            let mut value = if is_cluster {
+            let mut value = if is_instance {instances::resource(&tx,ctx,resource)?} else if is_cluster {
                 cluster(&tx, ctx, resource)?
             } else if is_provider {
                 capacity::load(&tx,ctx,resource)?
@@ -377,7 +383,7 @@ fn handle_checked(
             if action == "ListTagsForResource" {
                 json!({"tags":current})
             } else {
-                if is_cluster {
+                if is_instance {instances::save(&tx,ctx,&value)?;} else if is_cluster {
                     save_cluster(&tx, ctx, &value)?;
                 } else if is_provider {
                     capacity::save(&tx,ctx,&value)?;
@@ -505,6 +511,8 @@ fn load_cluster(db: &Connection, ctx: &Context, name: &str) -> Result<Option<Val
     let mut value: Value = serde_json::from_str(&saved)?;
     let (running,pending):(i64,i64)=db.query_row("SELECT coalesce(sum(json_extract(document,'$.lastStatus')='RUNNING'),0),coalesce(sum(json_extract(document,'$.lastStatus')='PENDING'),0) FROM ecs_tasks WHERE cluster=?1",[required(&value,"clusterArn")?],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let services:i64=db.query_row("SELECT count(*) FROM ecs_services WHERE cluster=?1 AND json_extract(document,'$.status')='ACTIVE'",[required(&value,"clusterArn")?],|r|r.get(0))?;
+    let instances:i64=db.query_row("SELECT count(*) FROM ecs_container_instances WHERE account=?1 AND region=?2 AND cluster=?3 AND json_extract(document,'$.status')!='INACTIVE'",params![ctx.account,ctx.region,required(&value,"clusterArn")?],|r|r.get(0))?;
+    value["registeredContainerInstancesCount"]=json!(instances);
     value["activeServicesCount"] = json!(services);
     value["runningTasksCount"] = json!(running);
     value["pendingTasksCount"] = json!(pending);

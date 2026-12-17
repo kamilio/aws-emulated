@@ -308,6 +308,8 @@ impl Store {
         );")?;
         #[cfg(feature = "ecs")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_clusters (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
+            CREATE TABLE IF NOT EXISTS ecs_container_instances (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn),FOREIGN KEY(account,region,cluster) REFERENCES ecs_clusters(account,region,arn));
+            CREATE INDEX IF NOT EXISTS ecs_container_instance_cluster ON ecs_container_instances(account,region,cluster);
             CREATE TABLE IF NOT EXISTS ecs_capacity_providers (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS ecs_account_settings (account TEXT NOT NULL,region TEXT NOT NULL,principal TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(account,region,principal,name));
             CREATE TABLE IF NOT EXISTS ecs_task_definitions (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,family TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,region,arn),UNIQUE(account,region,family,revision));
@@ -323,6 +325,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecs_tasks (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT PRIMARY KEY,document TEXT NOT NULL,internal TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ecs_native_sources(address TEXT PRIMARY KEY,task TEXT NOT NULL UNIQUE REFERENCES ecs_tasks(arn) ON DELETE CASCADE,account TEXT NOT NULL,region TEXT NOT NULL,interface TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS ecs_task_scope ON ecs_tasks(account,region,cluster);
+            CREATE INDEX IF NOT EXISTS ecs_task_container_instance ON ecs_tasks(account,region,cluster,json_extract(document,'$.containerInstanceArn')) WHERE json_extract(document,'$.containerInstanceArn') IS NOT NULL;
             CREATE TABLE IF NOT EXISTS ecs_requests (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,token TEXT NOT NULL,fingerprint TEXT NOT NULL,tasks TEXT NOT NULL,expires REAL NOT NULL,PRIMARY KEY(account,region,cluster,token));")?;
         #[cfg(feature = "ecs")]
         {
