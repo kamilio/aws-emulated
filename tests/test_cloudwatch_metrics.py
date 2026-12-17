@@ -198,7 +198,7 @@ def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulat
         'cloudwatch_alarms', 'cloudwatch_anomaly_detectors', 'cloudwatch_dashboards', 'cloudwatch_deleted_scaling_policies',
         'cloudwatch_contributor_rules', 'cloudwatch_contributor_events',
         'cloudwatch_log_samples', 'cloudwatch_metric_receipts', 'cloudwatch_metric_streams',
-        'cloudwatch_metrics', 'cloudwatch_mute_rules', 'cloudwatch_muted_alarms',
+        'cloudwatch_metrics', 'cloudwatch_mute_rules', 'cloudwatch_muted_alarms', 'cloudwatch_query_definitions',
         'cloudwatch_remote_tracking_alarms', 'cloudwatch_samples', 'cloudwatch_scaling_firings',
         'cloudwatch_stream_records', 'cloudwatch_tracking_updates', 'discovered_credentials',
         'sqlite_sequence',
@@ -206,6 +206,8 @@ def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulat
     api = client(endpoint)
     start = timestamp()
     api.put_metric_data(Namespace='Development', MetricData=[{'MetricName': 'Requests', 'Value': 42, 'Timestamp': start}])
+    saved = api.put_metric_data_query_definition(Path='modularity/requests', Expression='SELECT SUM(Requests) FROM Development', Type='SQL')
+    definition = {key: value for key, value in saved.items() if key != 'ResponseMetadata'}
     headers = {'Authorization': 'AWS4-HMAC-SHA256 Credential=test/20261201/us-east-1/monitoring/aws4_request',
                'X-Amz-Target': 'AmazonSSM.GetParameter'}
     response = requests.get(endpoint, params={'Action': 'ListMetrics'}, headers=headers, timeout=5)
@@ -219,12 +221,17 @@ def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulat
     s3 = boto3.client('s3', endpoint_url=endpoint, region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
     s3.create_bucket(Bucket='preserved-cloudwatch-modularity')
     assert query(api, start)[0]['Sum'] == 42
+    fetched = api.get_metric_data_query_definition(Id=definition['Id'])
+    assert {key: value for key, value in fetched.items() if key != 'ResponseMetadata'} == definition
     process.terminate(); process.wait(timeout=15)
     process, _, _ = emulator(executable=binary)
     assert query(api, start)[0]['Sum'] == 42
+    fetched = api.get_metric_data_query_definition(Id=definition['Id'])
+    assert {key: value for key, value in fetched.items() if key != 'ResponseMetadata'} == definition
     process.terminate(); process.wait(timeout=15)
     emulator()
     assert s3.list_buckets()['Buckets'][0]['Name'] == 'preserved-cloudwatch-modularity'
+    assert api.get_metric_data_query_definition(Id=definition['Id'])['Expression'] == definition['Expression']
     s3.delete_bucket(Bucket='preserved-cloudwatch-modularity')
 
 

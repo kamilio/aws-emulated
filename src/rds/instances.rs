@@ -24,6 +24,7 @@ mod role;
 mod logging;
 mod engines;
 mod orderable;
+mod capabilities;
 mod platform;
 pub(crate) use platform::VERSION as SERVERLESS_V2_PLATFORM_VERSION;
 mod mysql;
@@ -973,6 +974,12 @@ pub async fn dispatch_discovered(
     if matches!(action, "CreateDBClusterEndpoint" | "ModifyDBClusterEndpoint" | "DeleteDBClusterEndpoint") {
         return custom_endpoints::dispatch(store, databases, ctx, action, input).await;
     }
+    match action {
+        "DescribeValidDBInstanceModifications" => return capabilities::modifications(store, ctx, input),
+        "DescribeAccountAttributes" => return capabilities::account(store, ctx),
+        "DescribeSourceRegions" => return capabilities::sources(ctx, input),
+        _ => {}
+    }
     if action == "DescribeOrderableDBInstanceOptions" {
         return orderable::describe(databases, ctx, input).await;
     }
@@ -1272,13 +1279,21 @@ pub async fn dispatch_discovered(
                         document[key] = json!(class);
                     }
                     "AllocatedStorage" => {
-                        let storage = value
+                        let previous = document["AllocatedStorage"].as_u64().unwrap_or(20);
+                        let requested = value
                             .as_str()
                             .and_then(|v| v.parse::<u64>().ok())
-                            .filter(|n| *n >= document["AllocatedStorage"].as_u64().unwrap_or(20))
+                            .filter(|n| *n >= previous)
                             .ok_or_else(|| invalid("AllocatedStorage cannot shrink"))?;
+                        // RDS rounds an increase below 10% up; an unchanged size is a no-op.
+                        let storage = if requested > previous {
+                            requested.max(previous.saturating_add(previous.div_ceil(10)))
+                        } else {
+                            previous
+                        };
                         document[key] = json!(storage);
                     }
+                    "StorageType" if *value == document["StorageType"] => {}
                     "MaxAllocatedStorage" => {}
                     "PreferredBackupWindow" | "PreferredMaintenanceWindow" => {
                         document[key] = json!(required(input, key)?)
@@ -1291,6 +1306,11 @@ pub async fn dispatch_discovered(
                 document["AllocatedStorage"].as_u64().unwrap_or(20),
                 document["MaxAllocatedStorage"].as_u64().unwrap_or(0),
             )?);
+            capabilities::validate_storage(
+                document["StorageType"].as_str().unwrap_or("gp2"),
+                document["AllocatedStorage"].as_u64().unwrap_or(20),
+                document["MaxAllocatedStorage"].as_u64().unwrap_or(0),
+            )?;
             if let Some(group)=text(input,"OptionGroupName") {
                 let previous=document["Local"]["Options"].clone();
                 let previous_status=document["OptionGroupMemberships"][0]["Status"].clone();
@@ -1642,6 +1662,7 @@ fn create(
     if !matches!(storage_type, "gp2" | "gp3" | "standard") {
         return Err(Error::unsupported("RDS provisioned IOPS storage"));
     }
+    capabilities::validate_storage(storage_type, storage, maximum)?;
     let username = if let Some(source) = replica_source { required(source,"MasterUsername")?
     } else if let Some(snapshot) = snapshot {
         required(snapshot, "MasterUsername")?

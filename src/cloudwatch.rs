@@ -9,6 +9,7 @@ pub mod alarms;
 pub mod cbor;
 pub(crate) mod contributors;
 mod dashboards;
+mod query_definitions;
 mod insights;
 mod logs;
 mod math;
@@ -185,6 +186,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         {
             alarms::mute::handle(&tx, ctx, action, input)
         }
+        "PutMetricDataQueryDefinition" | "GetMetricDataQueryDefinition" | "ListMetricDataQueryDefinitions" | "DeleteMetricDataQueryDefinition" => query_definitions::handle(&tx,ctx,action,input),
+        "TagResource" | "UntagResource" | "ListTagsForResource" if input["ResourceARN"].as_str().is_some_and(|v|v.contains(":metric-query-definition/")) => query_definitions::handle(&tx,ctx,action,input),
         "PutMetricData" => put(&tx, ctx, input),
         "ListMetrics" => list(&tx, ctx, input),
         "GetMetricStatistics" => statistics(&tx, ctx, input),

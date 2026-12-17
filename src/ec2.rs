@@ -1593,7 +1593,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 boolean(value)?;
             }
             let partition = ctx.partition();
-            let (names, suffix) = regions(ctx);
+            let (names, suffix) = ctx.regions();
             let selected = values(input, "RegionName");
             for name in &selected {
                 if !names.contains(&name.as_str()) {
@@ -1608,7 +1608,7 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 .map(|name| json!({
                     "regionName": name,
                     "regionEndpoint": format!("ec2.{name}.{suffix}"),
-                    "optInStatus": if partition != "aws" || DEFAULT_REGIONS.contains(&name) { "opt-in-not-required" } else { "opted-in" },
+                    "optInStatus": if partition != "aws" || Context::DEFAULT_REGIONS.contains(&name) { "opt-in-not-required" } else { "opted-in" },
                 }))
                 .collect::<Vec<_>>();
             for filter in indexed(input, "Filter") {
@@ -2227,60 +2227,6 @@ fn validate_rule(rule: &mut Value) -> Result<(), Error> {
         }
     }
     Ok(())
-}
-
-const DEFAULT_REGIONS: &[&str] = &[
-    "ap-northeast-1",
-    "ap-northeast-2",
-    "ap-northeast-3",
-    "ap-south-1",
-    "ap-southeast-1",
-    "ap-southeast-2",
-    "ca-central-1",
-    "eu-central-1",
-    "eu-north-1",
-    "eu-west-1",
-    "eu-west-2",
-    "eu-west-3",
-    "sa-east-1",
-    "us-east-1",
-    "us-east-2",
-    "us-west-1",
-    "us-west-2",
-];
-
-fn regions(ctx: &Context) -> (Vec<&'static str>, &'static str) {
-    let partition = ctx.partition();
-    let (mut names, suffix) = match partition {
-        "aws-cn" => (vec!["cn-north-1", "cn-northwest-1"], "amazonaws.com.cn"),
-        "aws-us-gov" => (vec!["us-gov-east-1", "us-gov-west-1"], "amazonaws.com"),
-        _ => {
-            let mut names = DEFAULT_REGIONS.to_vec();
-            names.extend([
-                "af-south-1",
-                "ap-east-1",
-                "ap-east-2",
-                "ap-south-2",
-                "ap-southeast-3",
-                "ap-southeast-4",
-                "ap-southeast-5",
-                "ap-southeast-6",
-                "ap-southeast-7",
-                "ca-west-1",
-                "eu-central-2",
-                "eu-south-1",
-                "eu-south-2",
-                "il-central-1",
-                "me-central-1",
-                "me-south-1",
-                "mx-central-1",
-            ]);
-            (names, "amazonaws.com")
-        }
-    };
-    names.sort_unstable();
-
-    (names, suffix)
 }
 
 pub fn respond(action: &str, request_id: &str, result: Result<Value, Error>) -> Response {

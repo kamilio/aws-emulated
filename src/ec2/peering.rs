@@ -355,7 +355,7 @@ pub(super) fn control(
             return Err(invalid("PeerOwnerId must contain 12 digits"));
         }
         if peer_ctx.partition() != ctx.partition()
-            || !regions(ctx).0.contains(&peer_ctx.region.as_str())
+            || !ctx.regions().0.contains(&peer_ctx.region.as_str())
         {
             return Err(invalid("Invalid peer region"));
         }

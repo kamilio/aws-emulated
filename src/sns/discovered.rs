@@ -37,7 +37,7 @@ pub async fn deliver(
         let mut input: Value = serde_json::from_str(&document)?;
         sign_delivery(&*store.lock()?, endpoint_url, &mut input, &subscription)?;
         let protocol = required(&subscription, "Protocol")?;
-        let local = (protocol == "lambda" && cfg!(feature = "lambda"))
+        let local = protocol == "application" || (protocol == "lambda" && cfg!(feature = "lambda"))
             || (protocol == "firehose" && cfg!(feature = "firehose"));
         let result = if protocol == "sqs" && local_queues {
             match deliver_queue(store, services, id, &endpoint, &input, &subscription, attempts).await {

@@ -28,6 +28,18 @@ impl<'a> Parser<'a> {
         self.rest = &self.rest[len..];
         Ok(word)
     }
+    fn namespace(&mut self) -> Result<String, Error> {
+        if self.rest.trim_start().starts_with('"') {
+            return self.quoted('"');
+        }
+        let name = self.word()?;
+        if !name.bytes().all(|v| v.is_ascii_alphanumeric() || v == b'_') {
+            return Err(invalid(
+                "Metrics Insights namespaces with special characters must be double-quoted",
+            ));
+        }
+        Ok(name)
+    }
     fn quoted(&mut self, quote: char) -> Result<String, Error> {
         self.rest = self.rest.trim_start();
         if !self.rest.starts_with(quote) {
@@ -85,12 +97,14 @@ impl Query {
         let metric = parser.word()?;
         parser.symbol(')')?;
         parser.keyword("FROM")?;
-        let (namespace, schema) = if parser.rest.trim_start().starts_with('"') {
-            (parser.quoted('"')?, None)
-        } else {
-            parser.keyword("SCHEMA")?;
+        let quoted = parser.rest.trim_start().starts_with('"');
+        let source = parser.namespace()?;
+        let (namespace, schema) = if !quoted
+            && source.eq_ignore_ascii_case("SCHEMA")
+            && parser.rest.trim_start().starts_with('(')
+        {
             parser.symbol('(')?;
-            let namespace = parser.quoted('"')?;
+            let namespace = parser.namespace()?;
             let mut schema = HashSet::new();
             while parser.rest.trim_start().starts_with(',') {
                 parser.symbol(',')?;
@@ -100,6 +114,8 @@ impl Query {
             }
             parser.symbol(')')?;
             (namespace, Some(schema))
+        } else {
+            (source, None)
         };
         if namespace.is_empty() || metric.is_empty() {
             return Err(invalid(

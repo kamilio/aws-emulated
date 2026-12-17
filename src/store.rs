@@ -1824,6 +1824,22 @@ impl Store {
                 document TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS sns_platform_applications (
+                arn TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL,
+                name TEXT NOT NULL, platform TEXT NOT NULL, attributes TEXT NOT NULL,
+                UNIQUE(account,region,platform,name)
+            );
+            CREATE TABLE IF NOT EXISTS sns_platform_endpoints (
+                arn TEXT PRIMARY KEY, application TEXT NOT NULL REFERENCES sns_platform_applications(arn) ON DELETE CASCADE,
+                token TEXT NOT NULL, attributes TEXT NOT NULL, UNIQUE(application,token)
+            );
+            CREATE INDEX IF NOT EXISTS sns_platform_endpoint_order ON sns_platform_endpoints(application,arn);
+            CREATE TABLE IF NOT EXISTS sns_platform_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
+                endpoint TEXT NOT NULL, message_id TEXT NOT NULL, document TEXT NOT NULL,
+                created INTEGER NOT NULL, UNIQUE(endpoint,message_id)
+            );
+            CREATE INDEX IF NOT EXISTS sns_platform_message_order ON sns_platform_messages(endpoint,id);
             CREATE TABLE IF NOT EXISTS sns_signing_key (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 private_key BLOB NOT NULL,
@@ -2106,6 +2122,11 @@ impl Store {
             );
             DROP INDEX IF EXISTS cloudwatch_stream_records_due;
             CREATE INDEX IF NOT EXISTS cloudwatch_stream_records_stream_due ON cloudwatch_stream_records(account,region,name,available,id);
+            CREATE TABLE IF NOT EXISTS cloudwatch_query_definitions (
+                account TEXT NOT NULL, region TEXT NOT NULL, id TEXT NOT NULL, path TEXT NOT NULL,
+                document TEXT NOT NULL, tags TEXT NOT NULL,
+                PRIMARY KEY(account,region,id), UNIQUE(account,region,path)
+            );
             CREATE TABLE IF NOT EXISTS cloudwatch_dashboards (
                 account TEXT NOT NULL,
                 partition TEXT NOT NULL,

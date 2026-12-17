@@ -66,12 +66,13 @@ pub(super) async fn describe(
                     "MultiAZCapable":native,"ReadReplicaCapable":version["SupportsReadReplica"],"Vpc":true,
                     "SupportsStorageEncryption":native,"StorageType":storage,"SupportsIops":false,"SupportsStorageThroughput":false,
                     "SupportsEnhancedMonitoring":false,"SupportsIAMDatabaseAuthentication":false,"SupportsPerformanceInsights":false,
-                    "AvailableProcessorFeatures":[],"SupportedEngineModes":["provisioned"],"SupportsStorageAutoscaling":!aurora,
+                    "AvailableProcessorFeatures":[],"SupportedEngineModes":["provisioned"],"SupportsStorageAutoscaling":!aurora && *storage != "standard",
                     "SupportsKerberosAuthentication":false,"OutpostCapable":false,"SupportedActivityStreamModes":[],
                     "SupportsGlobalDatabases":false,"SupportedNetworkTypes":["IPV4"],"SupportsClusters":aurora,
                     "SupportsDedicatedLogVolume":false,"SupportsAdditionalStorageVolumes":false,"SupportsHttpEndpoint":aurora});
                 if !aurora {
                     option["MinStorageSize"] = json!(20);
+                    option["MaxStorageSize"] = json!(capabilities::storage_max(storage));
                 }
                 options.push(option);
             }

@@ -2,6 +2,8 @@
 mod authorization;
 mod confirmation;
 mod policy;
+mod platform;
+pub use platform::platform_messages;
 #[cfg(feature = "discovery")]
 mod discovered;
 mod filter;
@@ -90,6 +92,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
+        action if platform::handles(action) => platform::handle(&tx,ctx,action,input)?,
         "CreateTopic" => {
             let name = required(input, "Name")?;
             let fifo = name.ends_with(".fifo");
@@ -347,6 +350,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         let protocol = required(input, "Protocol")?;
                         let endpoint = required(input, "Endpoint")?;
                         match protocol {
+                            "application" => {
+                                platform::endpoint(&tx, ctx, endpoint)?;
+                                if topic["Attributes"]["FifoTopic"] == "true" {
+                                    return Err(invalid("Mobile application subscriptions require a standard topic"));
+                                }
+                            }
                             "sqs" => {
                                 validate_queue_arn(endpoint, ctx.partition())?;
                                 if endpoint.ends_with(".fifo")
@@ -486,8 +495,17 @@ pub(crate) fn publish(
     input: &Value,
     chain_depth: u32,
 ) -> Result<Value, Error> {
-    if input.get("PhoneNumber").is_some() || input.get("TargetArn").is_some() {
-        return Err(Error::unsupported("SNS direct SMS and mobile push"));
+    if let Some(target) = input.get("TargetArn") {
+        let target = target.as_str().ok_or_else(||invalid("Invalid TargetArn"))?;
+        if target.contains(":endpoint/") { return platform::publish(db, ctx, input); }
+        if input.get("TopicArn").is_some() || input.get("PhoneNumber").is_some() { return Err(invalid("Specify exactly one publish destination")); }
+        let mut request=input.clone();
+        request.as_object_mut().unwrap().remove("TargetArn");
+        request["TopicArn"]=json!(target);
+        return publish(db,ctx,&request,chain_depth);
+    }
+    if input.get("PhoneNumber").is_some() {
+        return Err(Error::unsupported("SNS direct SMS"));
     }
     let arn = required(input, "TopicArn")?;
     let mut topic = load_topic(db, ctx, arn)?;
@@ -502,7 +520,7 @@ pub(crate) fn publish(
             if object.values().any(|value| !value.is_string()) {
                 return Err(invalid("Structured messages must contain string values"));
             }
-            required(&value, "default")?;
+            if !value["default"].is_string() { return Err(invalid("Structured message requires a default string")); }
             Some(value)
         }
         _ => return Err(invalid("Invalid MessageStructure")),
@@ -589,11 +607,16 @@ pub(crate) fn publish(
             continue;
         }
         let protocol = required(&subscription, "Protocol")?;
-        let selected = structured.as_ref().map_or(message, |value| {
+        let mobile;
+        let selected = if protocol == "application" {
+            let platform = required(&subscription,"Endpoint")?.split('/').nth(1).ok_or_else(||invalid("Invalid mobile endpoint"))?;
+            mobile = platform::select(platform,message,structured.as_ref())?;
+            mobile.as_str()
+        } else { structured.as_ref().map_or(message, |value| {
             value[protocol]
                 .as_str()
                 .unwrap_or_else(|| value["default"].as_str().expect("validated default"))
-        });
+        }) };
         if let Some(policy) = subscription["Attributes"]["FilterPolicy"].as_str() {
             let policy = parse_json(policy)?;
             let values = if subscription["Attributes"]["FilterPolicyScope"] == "MessageBody" {
@@ -639,6 +662,7 @@ pub(crate) fn publish(
             }
             json!({"MessageBody":envelope.to_string(),"SignatureVersion":topic["Attributes"].get("SignatureVersion").cloned().unwrap_or(json!("1"))})
         };
+        if protocol == "application" { delivery.as_object_mut().unwrap().remove("SignatureVersion"); }
         if let Some(group) = group {
             delivery["MessageGroupId"] = json!(group);
         }
@@ -749,6 +773,7 @@ fn send(
     _chain_depth: u32,
 ) -> Result<(), Error> {
     match required(subscription, "Protocol")? {
+        "application" => platform::send(_db,_endpoint,_input,subscription),
         #[cfg(feature = "sqs")]
         "sqs" => {
             crate::sqs::send_to_arn(_db, _endpoint, _input)?;
@@ -937,9 +962,9 @@ fn subscription_attribute(subscription: &mut Value, key: &str, value: &str) -> R
         }
         "DeliveryPolicy" if http::is_http(subscription) => http::subscription_policy(value)?,
         "RawMessageDelivery" => {
-            if subscription["Protocol"] == "lambda" && value == "true" {
+            if matches!(subscription["Protocol"].as_str(),Some("lambda"|"application")) && value == "true" {
                 return Err(invalid(
-                    "Lambda subscriptions do not support raw message delivery",
+                    "Lambda and mobile application subscriptions do not support raw message delivery",
                 ));
             }
             if !matches!(value, "true" | "false") {

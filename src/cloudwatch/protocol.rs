@@ -247,7 +247,7 @@ pub fn query_timestamps(mut value: Value) -> Value {
                     if key.ends_with("Timestamp")
                         || matches!(
                             key.as_str(),
-                            "StartTime" | "EndTime" | "LastModified"
+                            "StartTime" | "EndTime" | "LastModified" | "CreatedAt" | "UpdatedAt"
                                 | "CreationDate"
                                 | "LastUpdateDate"
                                 | "StartDate"

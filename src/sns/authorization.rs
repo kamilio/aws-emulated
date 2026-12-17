@@ -113,7 +113,11 @@ pub(super) fn check(db: &Connection, ctx: &Context, action: &str, input: &Value)
     let ctx = &caller;
     let subscription = matches!(action, "GetSubscriptionAttributes" | "SetSubscriptionAttributes" | "Unsubscribe");
     let arn = match action {
-        "ListTopics" | "ListSubscriptions" => "*".to_owned(),
+        "ListTopics" | "ListSubscriptions" | "ListPlatformApplications" => "*".to_owned(),
+        "CreatePlatformApplication" => format!("arn:{}:sns:{}:{}:app/{}/{}",ctx.partition(),ctx.region,ctx.account,required(input,"Platform")?,required(input,"Name")?),
+        "CreatePlatformEndpoint" | "GetPlatformApplicationAttributes" | "SetPlatformApplicationAttributes" | "DeletePlatformApplication" | "ListEndpointsByPlatformApplication" => required(input,"PlatformApplicationArn")?.into(),
+        "GetEndpointAttributes" | "SetEndpointAttributes" | "DeleteEndpoint" => required(input,"EndpointArn")?.into(),
+        "Publish" if input.get("TargetArn").is_some() => required(input,"TargetArn")?.into(),
         "CreateTopic" => format!("arn:{}:sns:{}:{}:{}",ctx.partition(),ctx.region,ctx.account,required(input,"Name")?),
         "TagResource" | "UntagResource" | "ListTagsForResource" => required(input,"ResourceArn")?.into(),
         _ if subscription => required(input,"SubscriptionArn")?.rsplit_once(':').ok_or_else(not_found)?.0.into(),

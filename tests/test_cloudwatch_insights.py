@@ -60,3 +60,29 @@ def test_wall_clock_alarm_preserves_missing_minutes_and_recovers_after_restart(e
     # A normal MetricStat query uses the same alarm machinery.
     api.put_metric_alarm(AlarmName='one-metric',EvaluationPeriods=1,Threshold=10,ComparisonOperator='GreaterThanThreshold',Metrics=[{'Id':'single','MetricStat':{'Metric':{'Namespace':'Example/Backend','MetricName':'MemoryBytes','Dimensions':[{'Name':'Environment','Value':'local'},{'Name':'ServiceName','Value':'backend'},{'Name':'TaskId','Value':'b'}]},'Period':60,'Stat':'Maximum'},'ReturnData':True}])
     state(api,'ALARM','one-metric')
+
+
+def test_unquoted_namespaces_and_schema_function_disambiguation(emulator):
+    import pytest
+    from botocore.exceptions import ClientError
+    _,endpoint,_=emulator();api=client(endpoint)
+    end=int(time.time()//60)*60
+    for namespace in ['AlarmTests','Alarm_Tests2','SCHEMA','schema','Example/Backend','Example.Backend','Example-Backend']:
+        api.put_metric_data(Namespace=namespace,MetricData=[
+            {'MetricName':'Requests','Value':4,'Timestamp':timestamp(end-59)},
+            {'MetricName':'Requests','Value':8,'Timestamp':timestamp(end-59),'Dimensions':[{'Name':'Worker','Value':'a'}]}])
+    def values(source):
+        return api.get_metric_data(StartTime=timestamp(end-60),EndTime=timestamp(end),MetricDataQueries=[{'Id':'q','Expression':f'SELECT AVG(Requests) FROM {source}','Period':60}])['MetricDataResults'][0]['Values']
+    for namespace in ['AlarmTests','Alarm_Tests2','SCHEMA','schema']:
+        assert values(namespace)==[6]
+        assert values(f'"{namespace}"')==[6]
+        assert values(f'SCHEMA({namespace})')==[4]
+        assert values(f'schema ({namespace}, Worker)')==[8]
+        assert values(f'SCHEMA("{namespace}", Worker)')==[8]
+    for namespace in ['Example/Backend','Example.Backend','Example-Backend']:
+        assert values(f'"{namespace}"')==[6]
+        assert values(f'SCHEMA("{namespace}", Worker)')==[8]
+        with pytest.raises(ClientError):values(namespace)
+        with pytest.raises(ClientError):values(f'SCHEMA({namespace}, Worker)')
+    for source in ['SCHEMAfoo(AlarmTests)','"SCHEMA"(AlarmTests)','SCHEMA()','SCHEMA(AlarmTests,)']:
+        with pytest.raises(ClientError):values(source)
