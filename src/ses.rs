@@ -1,5 +1,6 @@
 //! Persistent SES identities, templates and captured local mail.
 mod wire;
+mod bulk;
 mod cognito;
 pub use cognito::deliver as deliver_cognito_email;
 use crate::{Context, Error, Store};
@@ -603,6 +604,8 @@ pub fn dispatch(
             Ok(v)
         }
         "SendEmail" | "SendRawEmail" | "SendTemplatedEmail" => send(db, ctx, action, input),
+        "SendBulkTemplatedEmail" | "SendBulkEmail" => bulk::send_bulk(db,ctx,action,input),
+        "TestRenderTemplate" | "TestRenderEmailTemplate" => bulk::test_render(db,ctx,input),
         "GetSendQuota" => {
             let count:i64=db.query_row("SELECT COALESCE(sum(recipients),0) FROM ses_send_stats WHERE account=?1 AND region=?2 AND period>?3",params![ctx.account,ctx.region,now() as i64-86400],|r|r.get(0))?;
             Ok(json!({"Max24HourSend":50000.0,"MaxSendRate":14.0,"SentLast24Hours":count}))
@@ -768,6 +771,7 @@ fn verified(db: &Connection, ctx: &Context, address: &str) -> Result<Option<Valu
 fn render(template: &Value, data: &str) -> Result<Value, Error> {
     let data: Value =
         serde_json::from_str(data).map_err(|_| invalid("Invalid TemplateData JSON"))?;
+    if !data.is_object() {return Err(invalid("TemplateData must be a JSON object"));}
     let mut engine = handlebars::Handlebars::new();
     engine.set_strict_mode(true);
     engine.register_escape_fn(handlebars::no_escape);
@@ -997,6 +1001,7 @@ fn send(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
         }
         record["ConfigurationSetName"] = json!(n);
     }
+    record["Tags"]=bulk::email_tags(input.get("EmailTags").or_else(||input.get("Tags")).unwrap_or(&Value::Null))?;
     record["Source"] = json!(source);
     if raw.is_none() {
         record["Destination"] = destination;

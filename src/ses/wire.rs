@@ -253,6 +253,8 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
             }
         }
         ("POST", ["outbound-emails"]) => "SendEmail",
+        ("POST", ["outbound-bulk-emails"]) => "SendBulkEmail",
+        ("POST", ["templates", name, "render"]) => {input["TemplateName"]=json!(name); "TestRenderEmailTemplate"},
         ("GET", ["account"]) => "GetAccount",
         ("PUT", ["account", "sending"]) => "PutAccountSendingAttributes",
         (method, ["tags"]) => match method {
@@ -430,6 +432,8 @@ pub fn http_context(
             }
             Err(e) => {
                 let code = match e.code.as_str() {
+                    "InvalidParameterValue" if action == "TestRenderTemplate" => "InvalidRenderingParameter",
+                    "MissingRenderingAttributeException" if action == "TestRenderTemplate" => "MissingRenderingAttribute",
                     "NotFoundException" if action.contains("Template") => "TemplateDoesNotExist",
                     "NotFoundException" if action.contains("ConfigurationSet") => {
                         "ConfigurationSetDoesNotExist"
