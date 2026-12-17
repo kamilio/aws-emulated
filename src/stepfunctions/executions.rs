@@ -116,7 +116,7 @@ pub(super) fn task_history(
         } else {
             service.into()
         });
-        details["resource"] = json!(operation);
+        details["resource"] = json!(if sdk { resource.rsplit(':').next().unwrap_or(operation) } else { operation });
         if phase == "Scheduled" {
             details["region"] = json!(ctx.region);
         }
@@ -609,7 +609,7 @@ pub(super) fn task_failure(
     runtime["outcome"] = json!({"error":{"code":error.code,"message":error.message}});
     Ok(clock)
 }
-#[cfg(any(feature = "cloudwatch", feature = "eventbridge"))]
+#[cfg(any(feature = "cloudwatch", feature = "eventbridge", feature = "scheduler"))]
 fn sdk_timestamp(value: &mut Value) {
     if let Some(text) = value.as_str()
         && let Ok(time) = chrono::DateTime::parse_from_rfc3339(text)
@@ -641,7 +641,7 @@ fn task(
     }
     #[allow(unused_mut, unused_variables)]
     let mut input = input.clone();
-    #[cfg(any(feature = "cloudwatch", feature = "dynamodb", feature = "eventbridge"))]
+    #[cfg(any(feature = "cloudwatch", feature = "dynamodb", feature = "eventbridge", feature = "scheduler"))]
     let action = || format!("{}{}", _action[..1].to_ascii_uppercase(), &_action[1..]);
     let result = match service {
         #[cfg(feature = "sqs")]
@@ -660,6 +660,15 @@ fn task(
         }
         #[cfg(feature = "dynamodb")]
         "dynamodb" => crate::dynamodb::dispatch(_db, ctx, &action(), &input),
+        #[cfg(feature = "scheduler")]
+        "scheduler" => {
+            for key in ["StartDate", "EndDate"] {
+                if let Some(value) = input.get_mut(key) {
+                    sdk_timestamp(value);
+                }
+            }
+            crate::scheduler::dispatch(_db, ctx, &action(), &input)
+        }
         #[cfg(feature = "eventbridge")]
         "events" | "eventbridge" => {
             if let Some(entries) = input.get_mut("Entries").and_then(Value::as_array_mut) {
@@ -723,6 +732,7 @@ fn task(
                         ("sqs", true) => "Sqs",
                         ("sns", true) => "Sns",
                         ("events" | "eventbridge", _) => "EventBridge",
+                        ("scheduler", true) => "Scheduler",
                         ("cloudwatch", true) => "CloudWatch",
                         _ => "DynamoDb",
                     },
@@ -1016,6 +1026,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                 || service == "sqs" && cfg!(feature = "sqs")
                 || service == "sns" && cfg!(feature = "sns")
                 || matches!(service, "events" | "eventbridge") && cfg!(feature = "eventbridge")
+                || service == "scheduler" && cfg!(feature = "scheduler")
                 || service == "cloudwatch" && cfg!(feature = "cloudwatch")
                 || service == "dynamodb" && cfg!(feature = "dynamodb")
                 || service == "lambda" && cfg!(feature = "lambda")

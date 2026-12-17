@@ -1,6 +1,8 @@
 //! Optional EventBridge Scheduler API with persistent schedules and local delivery.
 mod authorization;
 mod control;
+#[cfg(feature = "stepfunctions")]
+pub(crate) use control::dispatch;
 mod delivery;
 mod ecs;
 mod timing;

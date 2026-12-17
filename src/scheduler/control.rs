@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn dispatch(
+pub(crate) fn dispatch(
     db: &Connection,
     ctx: &Context,
     action: &str,

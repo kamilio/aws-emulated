@@ -45,6 +45,25 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
             "Step Functions task integration pattern",
         ));
     }
+    let action = if sdk && callbacks::is_callback(resource) {
+        if !matches!(service, "scheduler" | "eventbridge" | "cloudwatch" | "dynamodb" | "sns" | "sqs") {
+            return Err(Error::unsupported("AWS SDK callback integration"));
+        }
+        let operation = action.strip_suffix(".waitForTaskToken").expect("callback");
+        if operation.contains('.') {
+            return Err(Error::unsupported("AWS SDK callback integration"));
+        }
+        operation
+    } else {
+        action
+    };
+    if sdk && service == "scheduler" && matches!(action,
+        "createSchedule" | "updateSchedule" | "deleteSchedule" | "getSchedule" | "listSchedules"
+        | "createScheduleGroup" | "deleteScheduleGroup" | "getScheduleGroup" | "listScheduleGroups"
+        | "tagResource" | "untagResource" | "listTagsForResource"
+    ) {
+        return Ok((service, action, sdk));
+    }
     if sdk && service == "eventbridge" && matches!(action,
         "activateEventSource" | "cancelReplay" | "createArchive"
         | "createEndpoint" | "createEventBus" | "createPartnerEventSource"
@@ -145,9 +164,6 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     }
     if service == "ecs" && ((!sdk && matches!(action, "describeTasks" | "stopTask")) || (sdk && action.ends_with(".sync"))) {
         return Err(Error::unsupported("ECS task integration pattern"));
-    }
-    if sdk && callbacks::is_callback(resource) {
-        return Err(Error::unsupported("AWS SDK callback integration"));
     }
     Ok((service, action, sdk))
 }

@@ -101,3 +101,102 @@ def test_scheduler_workflow_catches_resource_not_found(emulator, operation, para
     assert output['original'] is True
     assert output['failure']['Error'] == 'Scheduler.ResourceNotFoundException'
     assert output['failure']['Cause']
+
+
+def test_one_time_callback_survives_restart_and_deletes_schedule(emulator):
+    from datetime import datetime, timedelta, timezone
+    from test_scheduler import wait
+    from test_sns import queue, messages
+    from test_stepfunctions import wait_for_history
+
+    process, endpoint, _ = boot(emulator)
+    api, sqs = client(endpoint), service(endpoint, 'sqs')
+    url, target = queue(sqs, 'cleanup')
+    request = config(target=target, ActionAfterCompletion='DELETE')
+    due = datetime.now(timezone.utc) + timedelta(seconds=5)
+    request['ScheduleExpression'] = due.strftime('at(%Y-%m-%dT%H:%M:%S)')
+    del request['Target']['Input']
+    request['Target']['Input.$'] = '$$.Task.Token'
+    arn = machine(api, {'Defer': task('createSchedule.waitForTaskToken', request,
+        TimeoutSeconds=60, HeartbeatSeconds=30, End=True)})['stateMachineArn']
+    execution = start(api, arn)
+    events = wait_for_history(api, execution, 'TaskSubmitted')
+    scheduled = next(e['taskScheduledEventDetails'] for e in events if e['type'] == 'TaskScheduled')
+    assert scheduled['resource'] == 'createSchedule.waitForTaskToken'
+    assert scheduled['resourceType'] == 'aws-sdk:scheduler'
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    token = messages(sqs, url, wait=10)[0]['Body']
+    wait(lambda: not service(endpoint, 'scheduler').list_schedules()['Schedules'])
+    assert api.describe_execution(executionArn=execution)['status'] == 'RUNNING'
+    api.send_task_heartbeat(taskToken=token)
+    api.send_task_success(taskToken=token, output='{"removed": 4}')
+    assert json.loads(finished(api, execution)['output']) == {'removed': 4}
+    assert not messages(sqs, url, wait=1)
+
+
+def test_express_scheduler_sdk_iso_dates_and_idempotency(emulator):
+    from datetime import datetime, timedelta, timezone
+
+    _, endpoint, _ = boot(emulator)
+    api, scheduler = client(endpoint), service(endpoint, 'scheduler')
+    begin = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+    end = begin + timedelta(days=2)
+    request = config(State='DISABLED', StartDate=begin.isoformat(), EndDate=end.isoformat(),
+                     ClientToken='deferred-cleanup')
+    arn = machine(api, {'Plan': task('createSchedule', request, End=True)}, type='EXPRESS')['stateMachineArn']
+    results = [api.start_sync_execution(stateMachineArn=arn) for _ in range(2)]
+    saved = scheduler.get_schedule(Name='job')
+    assert saved['StartDate'] == begin and saved['EndDate'] == end
+    assert all(json.loads(r['output'])['ScheduleArn'] == saved['Arn'] for r in results)
+    assert len(scheduler.list_schedules()['Schedules']) == 1
+
+
+def test_scheduler_task_resumes_without_orphaned_schedules(emulator):
+    import os
+    import sqlite3
+    from test_scheduler import wait
+    from test_stepfunctions import wait_for_history
+
+    only = os.environ.get('AWS_MOCK_STEPFUNCTIONS_ONLY_BINARY')
+    if not only:
+        pytest.skip('Set AWS_MOCK_STEPFUNCTIONS_ONLY_BINARY')
+    process, endpoint, database = emulator(executable=only)
+    api = client(endpoint)
+    request = config(State='DISABLED', ClientToken='job-1')
+    arn = machine(api, {'Plan': task('createSchedule', request, End=True)})['stateMachineArn']
+    execution = start(api, arn)
+    wait_for_history(api, execution, 'TaskStateEntered')
+    process.kill()
+    process.wait(timeout=10)
+    with sqlite3.connect(database) as db:
+        db.execute("""CREATE TRIGGER reject_plan BEFORE INSERT ON stepfunctions_history
+            WHEN json_extract(NEW.document,'$.type')='TaskSucceeded'
+            BEGIN SELECT RAISE(ABORT,'plan checkpoint failed'); END""")
+    boot(emulator)
+    wait(lambda: 'plan checkpoint failed' in (database.parent / 'server.log').read_text())
+    scheduler = service(endpoint, 'scheduler')
+    assert scheduler.list_schedules()['Schedules'] == []
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT count(*) FROM scheduler_tokens WHERE token='job-1'").fetchone() == (0,)
+        db.execute('DROP TRIGGER reject_plan')
+    output = json.loads(finished(api, execution)['output'])
+    assert scheduler.get_schedule(Name='job')['Arn'] == output['ScheduleArn']
+
+
+def test_all_scheduler_sdk_actions_validate_and_express_rejects_callbacks(emulator):
+    _, endpoint, _ = boot(emulator)
+    api = client(endpoint)
+    operations = service(endpoint, 'scheduler').meta.service_model.operation_names
+    states = {}
+    for op in operations:
+        if states:
+            states[next(reversed(states))]['Next'] = op
+        states[op] = task(op[0].lower() + op[1:], {})
+    states[operations[-1]]['End'] = True
+    definition = json.dumps({'StartAt': operations[0], 'States': states})
+    assert api.validate_state_machine_definition(definition=definition)['result'] == 'OK'
+    states['CreateSchedule']['Resource'] += '.waitForTaskToken'
+    definition = json.dumps({'StartAt': operations[0], 'States': states})
+    assert api.validate_state_machine_definition(definition=definition, type='EXPRESS')['result'] == 'FAIL'

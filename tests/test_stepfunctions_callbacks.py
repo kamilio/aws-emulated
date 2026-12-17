@@ -241,7 +241,7 @@ def test_callback_validation_rejects_unsupported_patterns_and_bad_heartbeat(emul
                   dict(valid, HeartbeatSecondsPath='not-a-path')]:
         assert api.validate_state_machine_definition(definition=json.dumps(workflow({'Work': state})))['result'] == 'FAIL'
         with pytest.raises(ClientError): machine(api, {'Work': state})
-    for resource in ['arn:aws:states:::aws-sdk:sqs:sendMessage.waitForTaskToken', 'arn:aws:states:::dynamodb:putItem.waitForTaskToken']:
+    for resource in ['arn:aws:states:::aws-sdk:sqs:sendMessage.waitForTaskToken.waitForTaskToken', 'arn:aws:states:::dynamodb:putItem.waitForTaskToken']:
         state = dict(valid, Resource=resource)
         with pytest.raises(ClientError, match='NotImplemented'):
             api.validate_state_machine_definition(definition=json.dumps(workflow({'Work': state})))
@@ -316,3 +316,56 @@ def test_waiting_callbacks_do_not_starve_later_parallel_branches(emulator, neste
     assert len({item['token'] for item in items}) == 205
     for item in items: api.send_task_success(taskToken=item['token'], output=json.dumps(item['value']))
     assert json.loads(finished(api, execution)['output']) == ([[i] for i in range(205)] if nested_branches else list(range(205)))
+
+
+@pytest.mark.parametrize('destination', ['sqs', 'sns', 'eventbridge', 'dynamodb', 'cloudwatch'])
+def test_sdk_callback_waits_for_explicit_result(emulator, destination):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    if destination in ('sqs', 'sns', 'eventbridge'):
+        sqs = service(endpoint, 'sqs')
+        url, target = queue(sqs, 'callback')
+        if destination == 'sqs':
+            action = 'sendMessage'
+            params = {'QueueUrl': url, 'MessageBody.$': '$$.Task.Token'}
+        elif destination == 'sns':
+            sns = service(endpoint, 'sns')
+            topic = sns.create_topic(Name='callback')['TopicArn']
+            sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=target, Attributes={'RawMessageDelivery': 'true'})
+            action = 'publish'
+            params = {'TopicArn': topic, 'Message.$': '$$.Task.Token'}
+        else:
+            events = service(endpoint, 'events')
+            events.put_rule(Name='callback', EventPattern='{"source":["jobs"]}')
+            events.put_targets(Rule='callback', Targets=[{'Id': 'queue', 'Arn': target}])
+            action = 'putEvents'
+            params = {'Entries': [{'Source': 'jobs', 'DetailType': 'Cleanup',
+                                  'Detail.$': 'States.JsonToString($$.Task)'}]}
+    elif destination == 'dynamodb':
+        db = service(endpoint, 'dynamodb')
+        db.create_table(TableName='jobs', BillingMode='PAY_PER_REQUEST',
+            AttributeDefinitions=[{'AttributeName': 'id', 'AttributeType': 'S'}],
+            KeySchema=[{'AttributeName': 'id', 'KeyType': 'HASH'}])
+        action = 'putItem'
+        params = {'TableName': 'jobs', 'Item': {'id': {'S': 'job'}, 'token': {'S.$': '$$.Task.Token'}}}
+    else:
+        action = 'putMetricData'
+        params = {'Namespace': 'Jobs', 'MetricData': [{'MetricName': 'Pending', 'Value': 1,
+            'Dimensions': [{'Name': 'Job', 'Value.$': '$$.Task.Token'}]}]}
+    resource = f'arn:aws:states:::aws-sdk:{destination}:{action}.waitForTaskToken'
+    arn = machine(api, {'Dispatch': {'Type': 'Task', 'Resource': resource,
+                  'Parameters': params, 'TimeoutSeconds': 30, 'End': True}})['stateMachineArn']
+    execution = start(api, arn)
+    wait_for_history(api, execution, 'TaskSubmitted')
+    if destination == 'dynamodb':
+        token = db.get_item(TableName='jobs', Key={'id': {'S': 'job'}})['Item']['token']['S']
+    elif destination == 'cloudwatch':
+        metrics = service(endpoint, 'cloudwatch').list_metrics(Namespace='Jobs')['Metrics']
+        token = metrics[0]['Dimensions'][0]['Value']
+    else:
+        token = messages(sqs, url, wait=5)[0]['Body']
+        if destination == 'eventbridge':
+            token = json.loads(token)['detail']['Token']
+    assert api.describe_execution(executionArn=execution)['status'] == 'RUNNING'
+    api.send_task_success(taskToken=token, output='{"done":true}')
+    assert json.loads(finished(api, execution)['output']) == {'done': True}
