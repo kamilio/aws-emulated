@@ -661,26 +661,31 @@ async fn local_explicit_entrypoint_replaces_image_arguments_and_preserves_comman
 }
 
 #[cfg(all(feature = "scheduler", feature = "stepfunctions", feature = "iam", feature = "sts"))]
+fn scheduled_workflow_roles(fixture: &Fixture) {
+    for (name, service, actions) in [
+        ("scheduler", "scheduler.amazonaws.com", json!(["states:StartExecution"])),
+        ("workflows", "states.amazonaws.com", json!(["ecs:RunTask", "ecs:DescribeTasks", "ecs:StopTask", "ecs:TagResource"])),
+    ] {
+        aws_mock::iam::handle(&fixture.store, &fixture.ctx, "CreateRole", &json!({
+            "RoleName":name, "AssumeRolePolicyDocument":json!({"Version":"2012-10-17", "Statement":[{
+                "Effect":"Allow", "Principal":{"Service":service}, "Action":"sts:AssumeRole"
+            }]}).to_string()
+        })).unwrap();
+        aws_mock::iam::handle(&fixture.store, &fixture.ctx, "PutRolePolicy", &json!({
+            "RoleName":name, "PolicyName":"cleanup", "PolicyDocument":json!({"Version":"2012-10-17", "Statement":[{
+                "Effect":"Allow", "Action":actions, "Resource":"*"
+            }]}).to_string()
+        })).unwrap();
+    }
+}
+
+#[cfg(all(feature = "scheduler", feature = "stepfunctions", feature = "iam", feature = "sts"))]
 #[tokio::test]
 async fn scheduled_workflow_waits_for_local_cleanup_and_observes_failed_exit() {
     use aws_mock::{scheduler, stepfunctions};
     for (job, exit_code, expected) in [("success", 0, "SUCCEEDED"), ("failure", 7, "FAILED")] {
         let fixture = Fixture::new();
-        for (name, service, actions) in [
-            ("scheduler", "scheduler.amazonaws.com", json!(["states:StartExecution"])),
-            ("workflows", "states.amazonaws.com", json!(["ecs:RunTask", "ecs:DescribeTasks", "ecs:StopTask", "ecs:TagResource"])),
-        ] {
-            aws_mock::iam::handle(&fixture.store, &fixture.ctx, "CreateRole", &json!({
-                "RoleName":name, "AssumeRolePolicyDocument":json!({"Version":"2012-10-17", "Statement":[{
-                    "Effect":"Allow", "Principal":{"Service":service}, "Action":"sts:AssumeRole"
-                }]}).to_string()
-            })).unwrap();
-            aws_mock::iam::handle(&fixture.store, &fixture.ctx, "PutRolePolicy", &json!({
-                "RoleName":name, "PolicyName":"cleanup", "PolicyDocument":json!({"Version":"2012-10-17", "Statement":[{
-                    "Effect":"Allow", "Action":actions, "Resource":"*"
-                }]}).to_string()
-            })).unwrap();
-        }
+        scheduled_workflow_roles(&fixture);
         std::fs::write(fixture.root.join(format!("{job}.expired")), "expired data").unwrap();
         let definition = volume_chain(&fixture, "printf ready > \"$AGENT_DURABLE_CONFIG\"; echo configured", &format!(
             "test \"$(cat \"$AGENT_DURABLE_CONFIG\")\" = ready; rm -f \"$JOB.expired\"; printf completed > \"$JOB.receipt\"; printf '%s\\n' \"$JOB\"; exit {exit_code}"
@@ -1297,4 +1302,95 @@ async fn local_completed_health_probe_stays_successful_when_task_tick_is_delayed
     assert_eq!(fixture.read(&task)["healthStatus"],"HEALTHY");
     fixture.tasks.handle(&fixture.ctx,"StopTask",&json!({"cluster":"local","task":task["taskArn"]})).unwrap();
     fixture.stopped(&task).await;
+}
+
+#[cfg(all(feature = "scheduler", feature = "stepfunctions", feature = "iam", feature = "sts"))]
+#[tokio::test]
+async fn scheduled_native_cleanup_retries_committed_batches_across_executions() {
+    use aws_mock::{scheduler, stepfunctions};
+    let mut fixture = Fixture::new();
+    scheduled_workflow_roles(&fixture);
+    let data = fixture.root.join("cleanup.sqlite");
+    rusqlite::Connection::open(&data).unwrap().execute_batch(
+        "CREATE TABLE records(id INTEGER PRIMARY KEY,expires INTEGER);
+         INSERT INTO records VALUES(1,99),(2,99),(3,99),(4,99),(5,100),(6,101),(7,NULL);
+         CREATE TABLE effects(id INTEGER PRIMARY KEY);
+         CREATE TABLE batches(attempt INTEGER PRIMARY KEY,removed INTEGER NOT NULL);"
+    ).unwrap();
+    std::fs::write(fixture.root.join("cleanup.py"), r#"import json, os, sqlite3, sys
+with sqlite3.connect('cleanup.sqlite') as db:
+    db.execute('BEGIN IMMEDIATE')
+    rows = db.execute('SELECT id FROM records WHERE expires<=? ORDER BY expires,id LIMIT 2', (int(os.environ['CUTOFF']),)).fetchall()
+    db.executemany('INSERT INTO effects(id) VALUES(?)', rows)
+    db.executemany('DELETE FROM records WHERE id=?', rows)
+    attempt = db.execute('SELECT coalesce(max(attempt),0)+1 FROM batches').fetchone()[0]
+    db.execute('INSERT INTO batches VALUES(?,?)', (attempt,len(rows)))
+print(json.dumps({'attempt':attempt,'removed':len(rows)}))
+# Fail after committing: the next execution must resume, never repeat the effects.
+sys.exit(75 if attempt == 1 else 0)
+"#).unwrap();
+    let definition = fixture.definition("test:local", "exec python3 cleanup.py");
+    let machine = stepfunctions::handle(&fixture.store, &fixture.ctx, "CreateStateMachine", &json!({
+        "name":"bounded-cleanup", "roleArn":"arn:aws:iam::123456789012:role/workflows",
+        "definition":json!({"StartAt":"Cleanup", "States":{"Cleanup":{
+            "Type":"Task", "Resource":"arn:aws:states:::ecs:runTask.sync", "End":true,
+            "Parameters":{"Cluster":"local", "TaskDefinition":definition,
+                "Overrides":{"ContainerOverrides":[{"Name":"main", "Environment":[{"Name":"CUTOFF", "Value.$":"$.cutoff"}]}]}}
+        }}}).to_string()
+    })).unwrap()["stateMachineArn"].clone();
+    let response = scheduler::handle(&fixture.store, &fixture.ctx, &axum::http::Method::POST,
+        &"/schedules/bounded-cleanup".parse().unwrap(), &axum::http::HeaderMap::new(),
+        json!({"ScheduleExpression":"rate(1 hour)", "FlexibleTimeWindow":{"Mode":"OFF"},
+            "Target":{"Arn":machine, "RoleArn":"arn:aws:iam::123456789012:role/scheduler", "Input":json!({"cutoff":"100"}).to_string()}
+        }).to_string().into());
+    assert!(response.status().is_success());
+    let mut executions = std::collections::BTreeSet::new();
+    for (occurrence, removed) in [2, 2, 1, 0].into_iter().enumerate() {
+        if occurrence > 0 {
+            // Advance only this recurrence's checkpoint instead of waiting an hour.
+            fixture.store.lock().unwrap().execute("UPDATE scheduler_schedules SET due=?1 WHERE name='bounded-cleanup'", [chrono::Utc::now().timestamp_millis() as f64 / 1000.0]).unwrap();
+        }
+        assert_eq!(scheduler::tick(&fixture.store, &fixture.ctx.endpoint, &fixture.tasks).unwrap(), 1);
+        let listed = stepfunctions::handle(&fixture.store, &fixture.ctx, "ListExecutions", &json!({"stateMachineArn":machine})).unwrap();
+        let execution = listed["executions"].as_array().unwrap().iter()
+            .map(|e|e["executionArn"].as_str().unwrap().to_owned())
+            .find(|arn|!executions.contains(arn)).expect("new scheduled execution");
+        executions.insert(execution.clone());
+        assert_eq!(listed["executions"].as_array().unwrap().len(), occurrence+1);
+        let deadline = Instant::now()+Duration::from_secs(8);
+        let result = loop {
+            fixture.tasks.tick().await.unwrap();
+            stepfunctions::tick(&fixture.store).unwrap();
+            if let Some(delivery) = stepfunctions::claim_ecs_task(&fixture.store, &fixture.ctx.endpoint).unwrap() {
+                delivery.deliver(&fixture.store, &fixture.tasks, #[cfg(feature = "discovery")] None).await.unwrap();
+            }
+            let result = stepfunctions::handle(&fixture.store, &fixture.ctx, "DescribeExecution", &json!({"executionArn":execution})).unwrap();
+            if result["status"] != "RUNNING" {break result;}
+            assert!(Instant::now()<deadline,"cleanup did not settle: {result}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(result["status"], if occurrence==0 {"FAILED"} else {"SUCCEEDED"}, "{result}");
+        if occurrence==0 {
+            assert_eq!(result["error"],"States.TaskFailed");
+            let cause:Value=serde_json::from_str(result["cause"].as_str().unwrap()).unwrap();
+            assert_eq!(cause["Containers"][0]["ExitCode"],75);
+        }
+        let history = stepfunctions::handle(&fixture.store, &fixture.ctx, "GetExecutionHistory", &json!({"executionArn":execution})).unwrap();
+        assert_eq!(history["events"].as_array().unwrap().iter().filter(|e|e["type"]=="TaskSubmitted").count(),1);
+        let db = rusqlite::Connection::open(&data).unwrap();
+        assert_eq!(db.query_row("SELECT removed FROM batches WHERE attempt=?1", [occurrence as i64+1], |r|r.get::<_,i64>(0)).unwrap(),removed);
+        assert_eq!(scheduler::tick(&fixture.store, &fixture.ctx.endpoint, &fixture.tasks).unwrap(),0);
+        if occurrence==0 {
+            // Recreate the native task runtime between scheduled executions.
+            fixture.tasks=ecs::Tasks::new(fixture.store.clone(), "/nonexistent/docker".into(), &fixture.root.join("state.sqlite")).unwrap()
+                .local(&fixture.root.join("state.sqlite"), &fixture.root.join("images.json")).unwrap();
+        }
+    }
+    let db=rusqlite::Connection::open(&data).unwrap();
+    let remaining:Vec<i64>=db.prepare("SELECT id FROM records ORDER BY id").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(remaining,vec![6,7],"unexpired and no-expiry records must survive");
+    let effects:Vec<i64>=db.prepare("SELECT id FROM effects ORDER BY id").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(effects,vec![1,2,3,4,5]);
+    assert_eq!(db.query_row("SELECT count(*) FROM batches",[],|r|r.get::<_,i64>(0)).unwrap(),4);
+    assert_eq!(std::fs::read_dir(fixture.root.join("state.sqlite.ecs-local")).unwrap().count(),0);
 }
