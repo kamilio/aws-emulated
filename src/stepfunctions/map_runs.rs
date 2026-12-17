@@ -210,7 +210,7 @@ pub(super) fn cancel(db: &Connection, id: &str) -> Result<(), Error> {
     abort_children(db, id, required(&doc, "executionArn")?)?;
     finish(db, &mut doc, &runtime, "ABORTED", None)?;
     if runtime["resultWriter"]["Bucket"].is_string() && runtime["resultWriter"]["complete"] != true {
-        db.execute("INSERT OR IGNORE INTO stepfunctions_map_exports(map_run,created,available) VALUES(?1,?2,?2)",params![id,now()])?;
+        db.execute("INSERT INTO stepfunctions_map_exports(map_run,created,available) VALUES(?1,?2,?2) ON CONFLICT(map_run) DO UPDATE SET created=excluded.created,available=excluded.available,attempts=0",params![id,now()])?;
     }
     Ok(())
 }

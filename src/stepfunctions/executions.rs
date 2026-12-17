@@ -1201,11 +1201,88 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
     advance(db, doc, runtime, state, output, next, &assigned)?;
     Ok(clock)
 }
+// Terminal parents no longer enter the execution scheduler. Drain their durable
+// export queue separately, sharing each S3 checkpoint with its queue update.
+#[cfg(feature = "s3")]
+fn export_cancelled_maps(db: &Connection, clock: f64) -> Result<(), Error> {
+    let rows = {
+        let mut statement = db.prepare("SELECT q.map_run,q.attempts,m.account,m.region,m.document,m.runtime FROM stepfunctions_map_exports q JOIN stepfunctions_map_runs m ON m.arn=q.map_run WHERE q.available<=?1 ORDER BY q.available,q.created LIMIT 2")?;
+        statement
+            .query_map([clock], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, attempts, account, region, document, runtime) in rows {
+        let mut doc: Value = serde_json::from_str(&document)?;
+        let mut runtime: Value = serde_json::from_str(&runtime)?;
+        // A redriven parent owns its writer again; never export active children.
+        if doc["status"] != "ABORTED" || runtime["resultWriter"]["complete"] == true {
+            db.execute(
+                "DELETE FROM stepfunctions_map_exports WHERE map_run=?1",
+                [&id],
+            )?;
+            continue;
+        }
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        match result_writer::write(db, &ctx, &mut doc, &mut runtime) {
+            Ok(result) => {
+                runtime["resultWriter"]
+                    .as_object_mut()
+                    .expect("writer")
+                    .remove("exportError");
+                if result.is_some() {
+                    db.execute(
+                        "DELETE FROM stepfunctions_map_exports WHERE map_run=?1",
+                        [&id],
+                    )?;
+                } else {
+                    db.execute("UPDATE stepfunctions_map_exports SET attempts=0,available=?2 WHERE map_run=?1",params![id,clock+0.05])?;
+                }
+            }
+            Err(error) => {
+                runtime["resultWriter"]["exportError"] =
+                    json!({"error":error.code,"cause":error.message});
+                if attempts >= 4 {
+                    tracing::error!(map_run=%id,%error,"Cancelled Map result export exhausted retries");
+                    db.execute(
+                        "DELETE FROM stepfunctions_map_exports WHERE map_run=?1",
+                        [&id],
+                    )?;
+                } else {
+                    tracing::warn!(map_run=%id,%error,"Cancelled Map result export will retry");
+                    db.execute("UPDATE stepfunctions_map_exports SET attempts=?2,available=?3 WHERE map_run=?1",params![id,attempts+1,clock+f64::from(1u32<<attempts)])?;
+                }
+            }
+        }
+        db.execute(
+            "UPDATE stepfunctions_map_runs SET document=?2,runtime=?3 WHERE arn=?1",
+            params![id, doc.to_string(), runtime.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 /// Advance due workflows; task effects and their checkpoints share a transaction.
 pub fn tick(store: &Store) -> Result<usize, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let clock = now();
+    #[cfg(feature = "s3")]
+    export_cancelled_maps(&tx, clock)?;
     let rows = {
         let mut stmt=tx.prepare("SELECT arn,account,region,document,snapshot,runtime FROM stepfunctions_executions WHERE status='RUNNING' AND available<=?1 ORDER BY available,arn LIMIT 100")?;
         stmt.query_map([clock], |r| {
