@@ -508,7 +508,7 @@ pub(super) fn advance(
     }
     Ok(())
 }
-fn catches(errors: &Value, code: &str) -> bool {
+pub(super) fn catches(errors: &Value, code: &str) -> bool {
     if code == "States.Runtime" {
         return false;
     }
@@ -682,6 +682,15 @@ pub(super) fn step(
     clock: f64,
     budget: &mut Budget,
 ) -> Result<f64, Error> {
+    step_inspected(db,ctx,doc,snapshot,definition,runtime,clock,budget,None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step_inspected(
+    db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value,
+    definition: &Value, runtime: &mut Value, clock: f64, budget: &mut Budget,
+    mut inspection: Option<&mut test_state::Inspection>,
+) -> Result<f64, Error> {
     if runtime.get("queryLanguage").is_none() {
         runtime["queryLanguage"] = definition.get("QueryLanguage").cloned().unwrap_or(json!("JSONPath"));
     }
@@ -692,14 +701,18 @@ pub(super) fn step(
         inherited["QueryLanguage"] = json!("JSONata");
         &inherited
     } else { state };
-    let result = run(db, ctx, doc, snapshot, runtime, state, clock, budget);
+    let result = run(db, ctx, doc, snapshot, runtime, state, clock, budget, inspection.as_deref_mut());
     match result {
         Err(error) if matches!(error.code.as_str(), "States.QueryEvaluationError" | "States.DataLimitExceeded") && matches!(state["Type"].as_str(), Some("Task" | "Map" | "Parallel")) => {
             branches::cancel(db, required(doc, "executionArn")?, runtime)?;
             budget.variable_bytes -= variables::children_bytes(runtime);
             runtime.as_object_mut().expect("runtime").remove("group");
             runtime.as_object_mut().expect("runtime").remove("task");
-            let context = context(doc, snapshot, runtime)?;
+            let mut context = context(doc, snapshot, runtime)?;
+            if let Some(test) = inspection.as_mut() {
+                test.error = Some((error.code.clone(),error.message.clone()));
+                if let Some(values)=test.context.as_object() {for (key,value) in values {context[key]=value.clone();}}
+            }
             task_failure(db, doc, runtime, state, &error, clock, &context, budget)
         }
         result => result,
@@ -708,7 +721,7 @@ pub(super) fn step(
 
 #[allow(clippy::too_many_arguments)]
 fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &mut Value,
-    state: &Value, clock: f64, budget: &mut Budget) -> Result<f64, Error> {
+    state: &Value, clock: f64, budget: &mut Budget, mut inspection: Option<&mut test_state::Inspection>) -> Result<f64, Error> {
     if budget.steps == 0 { return Ok(clock); }
     budget.steps -= 1;
     let kind = required(state, "Type")?;
@@ -736,6 +749,11 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
         }
     }
     let mut context = context(doc, snapshot, runtime)?;
+    if let Some(test) = inspection.as_ref() {
+        if let Some(values) = test.context.as_object() {
+            for (key, value) in values { context[key] = value.clone(); }
+        }
+    }
     if kind == "Task"
         && state["Resource"].as_str().is_some_and(|resource| {
             callbacks::is_callback(resource) || activities::is_activity(resource)
@@ -764,6 +782,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
     } else { state };
     let filtered = data::filter(state.get("InputPath"), &original, &context, &variables)?;
     size(&filtered)?;
+    if !jsonata { test_state::record(&mut inspection, "afterInputPath", &filtered); }
     let input = if let Some(task) = runtime["task"].as_str() {
         tasks::input(db, task)?
     } else if jsonata && state.get("Arguments").is_some() {
@@ -776,6 +795,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
         filtered.clone()
     };
     size(&input)?;
+    test_state::record(&mut inspection, if jsonata {"afterArguments"} else {"afterParameters"}, &input);
     let mut next = state["Next"].as_str();
     let mut assign = state.get("Assign");
     let mut output_field = state.get("Output");
@@ -783,6 +803,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
     let output = match kind {
         "Pass" => {
             let result = state.get("Result").cloned().unwrap_or(input);
+            test_state::record(&mut inspection, "result", &result);
             if assign.is_some() { assignment_result = Some(result.clone()); }
             data::merge(state.get("ResultPath"), &original, result)?
         },
@@ -862,10 +883,25 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                 runtime["waitUntil"] = json!(until);
             }
             let until = runtime["waitUntil"].as_f64().expect("wait");
-            if until > clock {
+            if until > clock && inspection.is_none() {
                 return Ok(until);
             }
             input
+        }
+        "Task" | "Map" | "Parallel" if inspection.is_some() => {
+            let mock = inspection.as_ref().expect("inspection").mock.clone();
+            if let Some(error) = mock.get("errorOutput") {
+                inspection.as_mut().expect("inspection").error = Some((required(error,"error")?.into(),error["cause"].as_str().unwrap_or("").into()));
+                return task_failure(db, doc, runtime, state, &Error::new(required(error,"error")?, error["cause"].as_str().unwrap_or("")), clock, &context, budget);
+            }
+            let result: Value = serde_json::from_str(required(&mock,"result")?).map_err(|_| invalid("mock.result must contain JSON"))?;
+            size(&result)?;
+            test_state::record(&mut inspection,"result",&result);
+            if assign.is_some() { assignment_result = Some(result.clone()); }
+            let result = if let Some(selector) = state.get("ResultSelector") { data::template(selector,&result,&context,&variables)? } else { result };
+            size(&result)?;
+            if !jsonata { test_state::record(&mut inspection,"afterResultSelector",&result); }
+            data::merge(state.get("ResultPath"),&original,result)?
         }
         "Map" | "Parallel" => {
             let Some(result) = branches::run(
@@ -1151,6 +1187,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
         }
         _ => return Err(Error::unsupported(kind)),
     };
+    if !jsonata && matches!(kind,"Pass"|"Task"|"Map"|"Parallel") { test_state::record(&mut inspection,"afterResultPath",&output); }
     let mut bindings = bindings;
     if jsonata && matches!(kind, "Task" | "Map" | "Parallel") { bindings["result"] = output.clone(); }
     let assigned = variables::evaluate(assign, jsonata, assignment_result.as_ref().unwrap_or(&output), &bindings, &context, &variables)?;

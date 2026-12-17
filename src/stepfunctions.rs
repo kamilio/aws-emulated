@@ -28,6 +28,7 @@ pub use logging::deliver as deliver_logs;
 #[cfg(feature = "discovery")]
 pub use logging::deliver_discovered as deliver_logs_discovered;
 mod tasks;
+mod test_state;
 mod versions;
 mod variables;
 pub use events::deliver;
@@ -276,6 +277,7 @@ pub(crate) fn request(
 ) -> Result<Value, Error> {
     authorization::check(db, ctx, action, input)?;
     match action {
+        "TestState" => test_state::handle(db, ctx, input),
         "CreateActivity" | "DescribeActivity" | "DeleteActivity" | "ListActivities"
         | "GetActivityTask" => activities::handle(db, ctx, action, input),
         "CreateStateMachine" => {
