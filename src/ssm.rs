@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod events;
 mod public;
 mod settings;
+mod ops_metadata;
 mod authorization;
 mod reference;
 #[cfg(feature = "discovery")]
@@ -78,6 +79,9 @@ fn handle_inner(
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
+        "CreateOpsMetadata" | "GetOpsMetadata" | "UpdateOpsMetadata" | "DeleteOpsMetadata" | "ListOpsMetadata" => {
+            ops_metadata::handle(&tx, ctx, action, input)?
+        }
         "GetServiceSetting" | "UpdateServiceSetting" | "ResetServiceSetting" => {
             settings::handle(&tx, ctx, action, input)?
         }
