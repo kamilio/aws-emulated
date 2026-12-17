@@ -2,10 +2,22 @@ use super::*;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use futures_util::{SinkExt, StreamExt};
 use regex::Regex;
+use std::sync::Arc;
 
 const MAX_MESSAGE: usize = 128 * 1024;
 
 struct Session {
+    store: Arc<Store>,
+    ctx: Context,
+    local: bool,
+    #[cfg(feature = "lambda")]
+    runtimes: Arc<crate::lambda::Runtimes>,
+    #[cfg(feature = "discovery")]
+    services: Option<crate::discovery::Discovery>,
+    context: Value,
+    variables: Value,
+    handshake: Value,
+    close: (u16, String),
     snapshot: Value,
     stage: String,
     id: String,
@@ -13,14 +25,18 @@ struct Session {
     patterns: BTreeMap<String, Regex>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn open(
     upgrade: WebSocketUpgrade,
     snapshot: Value,
     stage: &Value,
     uri: &Uri,
     headers: &HeaderMap,
-    registry: &connections::Registry,
     peer: SocketAddr,
+    store: Arc<Store>,
+    ctx: Context,
+    #[cfg(feature = "lambda")] runtimes: &Arc<crate::lambda::Runtimes>,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Response, Error> {
     let mut patterns = BTreeMap::new();
     for response in snapshot["responses"]
@@ -39,7 +55,30 @@ pub(super) async fn open(
             );
         }
     }
-    let session = Session {
+    let registry = store.gateway_connections.clone();
+    let api = required(&snapshot["api"], "apiId")?.to_owned();
+    let host = headers
+        .get("host")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
+    let local = snapshot["integrations"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|v| v["integrationType"] == "AWS_PROXY"))
+        && local_lambda(&*store.lock()?, &api)?;
+    let mut session = Session {
+        local,
+        context: json!({"apiId":api,"domainName":host,"stage":stage["stageName"],
+            "connectedAt":chrono::Utc::now().timestamp_millis(),"messageDirection":"IN",
+            "identity":{"sourceIp":peer.ip().to_string()}}),
+        variables: stage["stageVariables"].clone(),
+        handshake: Value::Null,
+        close: (1006, "Connection closed".into()),
+        store,
+        ctx,
+        #[cfg(feature = "lambda")]
+        runtimes: runtimes.clone(),
+        #[cfg(feature = "discovery")]
+        services: services.cloned(),
         snapshot,
         stage: required(stage, "stageName")?.to_owned(),
         id: uuid::Uuid::new_v4().simple().to_string(),
@@ -50,6 +89,9 @@ pub(super) async fn open(
             .map_err(|_| gateway())?,
         patterns,
     };
+    if session.route("$connect").is_some() {
+        session.handshake = lambda::handshake(headers, uri, peer, &session.ctx.endpoint);
+    }
     if let Some(route) = session.route("$connect") {
         if route["authorizationType"] != "NONE" || route["apiKeyRequired"] == true {
             return Err(Error::unsupported("WebSocket connection authorization"));
@@ -72,8 +114,7 @@ pub(super) async fn open(
         }
         session.invoke(route, "").await?;
     }
-    let registry = registry.clone();
-    let api = required(&session.snapshot["api"], "apiId")?.to_owned();
+    session.handshake = Value::Null;
     let agent = headers
         .get("user-agent")
         .and_then(|h| h.to_str().ok())
@@ -126,7 +167,7 @@ impl Session {
             })),
             Ok(None) => return None,
             Err(error) => Message::Text(
-                json!({"message":error.message,"connectionId":self.id,"requestId":id()})
+                json!({"message":if error.status == StatusCode::BAD_GATEWAY { "Internal server error" } else { &error.message },"connectionId":self.id,"requestId":id()})
                     .to_string()
                     .into(),
             ),
@@ -134,40 +175,49 @@ impl Session {
     }
 
     async fn run(
-        self,
+        mut self,
         socket: WebSocket,
         subscription: connections::Subscription,
         mut messages: tokio::sync::mpsc::Receiver<Message>,
     ) {
         let (mut writer, mut reader) = socket.split();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(7200);
+        let mut close = None;
+        let mut server_close = None;
         'session: loop {
             // A backend can post to this socket before its integration returns.
-            let incoming = async {
-                match reader.next().await {
-                    Some(Ok(Message::Text(text))) => {
-                        subscription.touch();
-                        self.reply(&text).await
-                    }
-                    Some(Ok(Message::Binary(_))) => Some(Message::Close(Some(CloseFrame {
-                        code: 1003,
-                        reason: "Binary messages are unsupported".into(),
-                    }))),
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => None,
-                    Some(Err(error)) => {
-                        match error.into_inner().downcast_ref::<tungstenite::Error>() {
-                            Some(tungstenite::Error::Capacity(_)) => {
-                                Some(Message::Close(Some(CloseFrame {
-                                    code: 1009,
-                                    reason: "Message too large".into(),
-                                })))
-                            }
-                            _ => Some(Message::Close(None)),
+            let incoming =
+                async {
+                    match reader.next().await {
+                        Some(Ok(Message::Text(text))) => {
+                            subscription.touch();
+                            self.reply(&text).await
                         }
+                        Some(Ok(Message::Binary(_))) => Some(Message::Close(Some(CloseFrame {
+                            code: 1003,
+                            reason: "Binary messages are unsupported".into(),
+                        }))),
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => None,
+                        Some(Err(error)) => {
+                            match error.into_inner().downcast_ref::<tungstenite::Error>() {
+                                Some(tungstenite::Error::Capacity(_)) => {
+                                    Some(Message::Close(Some(CloseFrame {
+                                        code: 1009,
+                                        reason: "Message too large".into(),
+                                    })))
+                                }
+                                _ => Some(Message::Close(None)),
+                            }
+                        }
+                        Some(Ok(Message::Close(frame))) => {
+                            close = Some(frame.map(|f| (f.code, f.reason.to_string())).unwrap_or(
+                                (1005, "Client-side close frame status not set".into()),
+                            ));
+                            Some(Message::Close(None))
+                        }
+                        None => Some(Message::Close(None)),
                     }
-                    _ => Some(Message::Close(None)),
-                }
-            };
+                };
             tokio::pin!(incoming);
             loop {
                 let until = deadline.min(tokio::time::Instant::now() + Duration::from_secs(600));
@@ -185,7 +235,17 @@ impl Session {
                         code: 1001, reason: "Connection expired".into(),
                     })), true),
                 };
-                let closing = matches!(message, Message::Close(_));
+                let closing = if let Message::Close(frame) = &message {
+                    server_close = Some(
+                        frame
+                            .as_ref()
+                            .map(|f| (f.code, f.reason.to_string()))
+                            .unwrap_or((1000, "Connection deleted".into())),
+                    );
+                    true
+                } else {
+                    false
+                };
                 if !matches!(
                     tokio::time::timeout(Duration::from_secs(30), writer.send(message)).await,
                     Ok(Ok(()))
@@ -199,6 +259,9 @@ impl Session {
             }
         }
         drop(subscription);
+        if let Some(reason) = close.or(server_close) {
+            self.close = reason;
+        }
         if let Some(route) = self.route("$disconnect") {
             let _ = self.invoke(route, "").await;
         }
@@ -227,6 +290,76 @@ impl Session {
         }
     }
 
+    async fn proxy_lambda(
+        &self,
+        integration: &Value,
+        key: &str,
+        body: &str,
+    ) -> Result<(u16, String), Error> {
+        let now = chrono::Utc::now();
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let mut context = self.context.clone();
+        context["requestTimeEpoch"] = json!(now.timestamp_millis());
+        context["requestTime"] = json!(now.format("%d/%b/%Y:%H:%M:%S %z").to_string());
+        context["routeKey"] = json!(key);
+        context["connectionId"] = json!(self.id);
+        context["requestId"] = json!(request_id);
+        context["extendedRequestId"] = json!(request_id);
+        let mut event = match key {
+            "$connect" => {
+                context["eventType"] = json!("CONNECT");
+                self.handshake.clone()
+            }
+            "$disconnect" => {
+                context["eventType"] = json!("DISCONNECT");
+                context["disconnectStatusCode"] = json!(self.close.0);
+                context["disconnectReason"] = json!(self.close.1);
+                json!({"headers":{"Host":context["domainName"]},"multiValueHeaders":{"Host":[context["domainName"]]}})
+            }
+            _ => {
+                context["eventType"] = json!("MESSAGE");
+                context["messageId"] = json!(id());
+                json!({"body":body})
+            }
+        };
+        event["requestContext"] = context;
+        event["isBase64Encoded"] = json!(false);
+        if self.variables.as_object().is_some_and(|v| !v.is_empty()) {
+            event["stageVariables"] = self.variables.clone();
+        }
+        let arn = validation::lambda_arn(required(integration, "integrationUri")?)?;
+        let input = json!({"FunctionName":arn,"Payload":event});
+        let invocation = crate::gateway::invoke_lambda(
+            &self.store,
+            #[cfg(feature = "lambda")]
+            &self.runtimes,
+            self.local,
+            &request_id,
+            &self.ctx,
+            &input,
+            #[cfg(feature = "discovery")]
+            self.services.as_ref(),
+        );
+        let timeout =
+            Duration::from_millis(integration["timeoutInMillis"].as_u64().unwrap_or(29000));
+        let output = tokio::time::timeout(timeout, invocation)
+            .await
+            .map_err(|_| failure(StatusCode::GATEWAY_TIMEOUT, "Endpoint request timed out"))?
+            .map_err(|_| gateway())?;
+        if output.get("FunctionError").is_some() {
+            return Err(gateway());
+        }
+        let response = crate::gateway::lambda_response(&output["Payload"], "1.0")?;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_MESSAGE)
+            .await
+            .map_err(|_| gateway())?;
+        Ok((
+            status,
+            String::from_utf8(bytes.to_vec()).map_err(|_| gateway())?,
+        ))
+    }
+
     async fn invoke(&self, route: &Value, body: &str) -> Result<Option<String>, Error> {
         let key = required(route, "routeKey")?;
         let target = required(route, "target")?
@@ -238,6 +371,7 @@ impl Session {
             .ok_or_else(gateway)?;
         let kind = required(integration, "integrationType")?;
         let (status, output) = match kind {
+            "AWS_PROXY" => self.proxy_lambda(integration, key, body).await?,
             "MOCK" => {
                 let request = self.map(integration, "requestTemplates", body, key, 0)?;
                 let status = serde_json::from_str::<Value>(&request)
@@ -297,7 +431,7 @@ impl Session {
         if !responses[format!("routeresponses/{}", required(route, "routeId")?)].is_array() {
             return Ok(None);
         }
-        if kind == "HTTP_PROXY" {
+        if matches!(kind, "HTTP_PROXY" | "AWS_PROXY") {
             return Ok(Some(output));
         }
         let options = responses[format!("integrationresponses/{target}")]

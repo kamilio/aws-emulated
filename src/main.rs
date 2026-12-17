@@ -2282,7 +2282,7 @@ async fn dispatch(
             &uri,
             &headers,
             body,
-            socket.ok(),
+            socket.ok().map(|upgrade| (upgrade, app.store.clone())),
             app.services.as_ref(),
         )
         .await;

@@ -9,6 +9,7 @@ from test_apigatewayv2_models import websocket
 from test_apigatewayv2_websocket_http import http_backend
 from test_lambda_native import native, native_create
 from test_sns import client
+from test_discovered_logs import services
 
 
 SOURCE = '''import json, os, urllib.request
@@ -135,3 +136,39 @@ def test_lambda_proxy_errors_leave_connection_usable(lambda_socket, action):
         assert error['requestId']
         socket.send('{"action":"echo"}')
         assert socket.recv(timeout=5) == 'lambda:{"action":"echo"}'
+
+
+def test_separate_lambda_alias_posts_to_open_socket(services, monkeypatch):
+    monkeypatch.setenv('AWS_MOCK_LAMBDA_DOCKER', 'false')
+    _, endpoint, _ = services('apigatewayv2')
+    _, owner, _ = services('lambda', '--docker', '/nonexistent/docker')
+    api = client(endpoint, 'apigatewayv2')
+    functions = client(owner, 'lambda')
+    aid = websocket(api)
+    base = f'{endpoint}/_aws/apigateway/{aid}/live'
+    source = '''import json, os, urllib.request
+
+def handler(event, context):
+    ctx = event['requestContext']
+    payload = {'body': event['body'], 'messageId': ctx['messageId'],
+               'version': context.function_version, 'tenant': event['stageVariables']['tenant']}
+    url = os.environ['CALLBACK'] + '/@connections/' + ctx['connectionId']
+    with urllib.request.urlopen(url, data=json.dumps(payload).encode(), timeout=2) as response:
+        response.read()
+    return {'statusCode': 200, 'body': 'not sent'}
+'''
+    native_create(functions, 'callback', source, Publish=True,
+                  Environment={'Variables': {'CALLBACK': base}})
+    arn = functions.create_alias(FunctionName='callback', Name='published', FunctionVersion='1')['AliasArn']
+    iid = api.create_integration(ApiId=aid, IntegrationType='AWS_PROXY', IntegrationMethod='POST',
+                                 IntegrationUri=arn)['IntegrationId']
+    api.create_route(ApiId=aid, RouteKey='$default', Target=f'integrations/{iid}')
+    api.create_stage(ApiId=aid, StageName='live', AutoDeploy=True, StageVariables={'tenant': 'local'})
+    with connect(base.replace('http://', 'ws://'), proxy=None, close_timeout=2) as socket:
+        ids = set()
+        for message in ['first', 'second']:
+            socket.send(message)
+            payload = json.loads(socket.recv(timeout=5))
+            ids.add(payload.pop('messageId'))
+            assert payload == {'body': message, 'tenant': 'local', 'version': '1'}
+        assert len(ids) == 2

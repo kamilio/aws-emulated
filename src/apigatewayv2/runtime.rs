@@ -51,7 +51,7 @@ pub async fn invoke_discovered(
     uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
-    socket: Option<axum::extract::WebSocketUpgrade>,
+    socket: Option<(axum::extract::WebSocketUpgrade, std::sync::Arc<Store>)>,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
@@ -94,8 +94,10 @@ pub async fn invoke_discovered(
             (api_id,raw_path,Context{account:row.0,region:row.1,endpoint:endpoint.into(),identity:None,access_key:String::new()},stage,serde_json::from_str::<Value>(&snapshot)?,current_api)
         };
         if current_api["protocolType"] == "WEBSOCKET" {
-            let upgrade = socket.ok_or_else(|| failure(StatusCode::UPGRADE_REQUIRED, "Expected WebSocket upgrade"))?;
-            return websocket::open(upgrade, snapshot, &stage, uri, headers, &store.gateway_connections, peer).await;
+            let (upgrade, owner) = socket.ok_or_else(|| failure(StatusCode::UPGRADE_REQUIRED, "Expected WebSocket upgrade"))?;
+            return websocket::open(upgrade, snapshot, &stage, uri, headers, peer, owner, ctx,
+                #[cfg(feature = "lambda")] runtimes,
+                #[cfg(feature = "discovery")] services).await;
         }
         let raw_path = if floci && stage["stageName"] == "$default" {
             raw_path[1..].find('/').map(|i| &raw_path[i+1..]).unwrap_or("/")

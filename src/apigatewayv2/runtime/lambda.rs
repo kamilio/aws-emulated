@@ -49,23 +49,23 @@ pub(super) async fn invoke_function(
         local, &request.id, &request.ctx, input, #[cfg(feature = "discovery")] services).await
 }
 
-pub(super) fn event(request: &Request<'_>, version: &str) -> Value {
+type Parameters = BTreeMap<String, Vec<String>>;
+
+fn parameters(input: &HeaderMap, uri: &Uri, peer: SocketAddr, endpoint: &url::Url) -> (Parameters, Parameters) {
     let mut headers = BTreeMap::<String, Vec<String>>::new();
-    for name in request.headers.keys() {
+    for name in input.keys() {
         headers.insert(
             name.to_string(),
-            request
-                .headers
+            input
                 .get_all(name)
                 .iter()
                 .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
                 .collect(),
         );
     }
-    let endpoint = url::Url::parse(&request.ctx.endpoint).expect("endpoint");
     headers.insert(
         "x-forwarded-for".into(),
-        vec![request.peer.ip().to_string()],
+        vec![peer.ip().to_string()],
     );
     headers.insert("x-forwarded-proto".into(), vec![endpoint.scheme().into()]);
     headers.insert(
@@ -74,13 +74,29 @@ pub(super) fn event(request: &Request<'_>, version: &str) -> Value {
     );
     let mut query = BTreeMap::<String, Vec<String>>::new();
     for (key, value) in
-        url::form_urlencoded::parse(request.uri.query().unwrap_or_default().as_bytes())
+        url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
     {
         query
             .entry(key.into_owned())
             .or_default()
             .push(value.into_owned());
     }
+    (headers, query)
+}
+
+pub(super) fn handshake(headers: &HeaderMap, uri: &Uri, peer: SocketAddr, endpoint: &str) -> Value {
+    let (headers, query) = parameters(headers, uri, peer, &url::Url::parse(endpoint).expect("endpoint"));
+    let mut event = json!({"headers":headers.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>(),"multiValueHeaders":headers});
+    if !query.is_empty() {
+        event["queryStringParameters"] = json!(query.iter().map(|(k,v)|(k,v.last())).collect::<BTreeMap<_,_>>());
+        event["multiValueQueryStringParameters"] = json!(query);
+    }
+    event
+}
+
+pub(super) fn event(request: &Request<'_>, version: &str) -> Value {
+    let endpoint = url::Url::parse(&request.ctx.endpoint).expect("endpoint");
+    let (mut headers, query) = parameters(request.headers, request.uri, request.peer, &endpoint);
     let media = request
         .headers
         .get("content-type")
