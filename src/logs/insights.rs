@@ -99,7 +99,7 @@ pub(super) fn source_groups<'a>(db: &Connection, ctx: &Context, source: &'a str)
     if names.len()>10000 { return Err(invalid("SOURCE matched more than 10000 log groups")); }
     Ok(Some((names,parts.get(2).map_or("fields @timestamp, @message", |part|part.as_str()))))
 }
-fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     if language(input)?.is_some_and(|v| v != "CWLI") {
         return Err(Error::unsupported("SQL/PPL Logs Insights execution"));
     }
@@ -428,10 +428,19 @@ pub(super) fn start_worker_bound(
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut scheduled_tick = std::time::Instant::now();
         loop {
             interval.tick().await;
             if store.strong_count() == 0 {
                 break;
+            }
+            if scheduled_tick.elapsed() >= std::time::Duration::from_secs(1) {
+                scheduled_tick = std::time::Instant::now();
+                if let Some(owner) = store.upgrade() {
+                    if let Err(error) = super::scheduled::runtime::tick(&owner) {
+                        tracing::warn!(%error,"Logs scheduled query progress will retry");
+                    }
+                }
             }
             if let Err(error) = tick(
                 &store,
@@ -660,7 +669,7 @@ fn finish(
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let (rows, matched) = output;
-    if tx.execute("UPDATE logs_queries SET status=?2,statistics=?3,error=?4,expires=?5 WHERE id=?1 AND status='Running'",
+    if tx.execute("UPDATE logs_queries SET status=?2,statistics=?3,error=?4,expires=CASE WHEN EXISTS(SELECT 1 FROM logs_scheduled_query_history WHERE id=?1) THEN ?5+23*86400000 ELSE ?5 END WHERE id=?1 AND status='Running'",
         params![id,status,statistics(matched,scanned,bytes).to_string(),failure,now()+RETENTION])?!=0 {
         let mut statement = tx.prepare("INSERT INTO logs_query_results(query_id,position,document) VALUES(?1,?2,?3)")?;
         for (position,row) in rows.into_iter().enumerate() { statement.execute(params![id,position as i64,serde_json::to_string(&row)?])?; }

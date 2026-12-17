@@ -818,6 +818,19 @@ impl Store {
                 group_id TEXT UNIQUE REFERENCES logs_groups(id) ON DELETE CASCADE,
                 PRIMARY KEY(account,region,scope,name)
             );
+            CREATE TABLE IF NOT EXISTS logs_scheduled_queries (
+                id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
+                document TEXT NOT NULL,next_run INTEGER,UNIQUE(account,region,name)
+            );
+            CREATE INDEX IF NOT EXISTS logs_scheduled_due ON logs_scheduled_queries(next_run,id) WHERE next_run IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS logs_scheduled_query_history (
+                id TEXT PRIMARY KEY,scheduled_query_id TEXT NOT NULL REFERENCES logs_scheduled_queries(id) ON DELETE CASCADE,
+                triggered INTEGER NOT NULL,document TEXT NOT NULL,runtime TEXT NOT NULL DEFAULT '{}',
+                UNIQUE(scheduled_query_id,triggered)
+            );
+            CREATE INDEX IF NOT EXISTS logs_scheduled_history_time ON logs_scheduled_query_history(scheduled_query_id,triggered,id);
+            CREATE INDEX IF NOT EXISTS logs_scheduled_history_expiration ON logs_scheduled_query_history(triggered);
+            CREATE INDEX IF NOT EXISTS logs_scheduled_history_phase ON logs_scheduled_query_history(json_extract(runtime,'$.phase'),triggered,id);
             CREATE TABLE IF NOT EXISTS logs_queries (
                 id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,
                 created INTEGER NOT NULL,started INTEGER,expires INTEGER NOT NULL,

@@ -22,6 +22,7 @@ pub use live::start as start_live_tail;
 mod insights;
 mod metrics;
 mod policies;
+mod scheduled;
 pub use crate::native_logs::read_output;
 #[cfg(any(feature = "ec2", feature = "rds", feature = "elasticache"))]
 pub use crate::native_logs::reclaim_output;
@@ -241,6 +242,9 @@ fn dispatch_prepared(
     }
     expire_events(db, ctx)?;
     let result = match action {
+        "CreateScheduledQuery" | "UpdateScheduledQuery" | "DeleteScheduledQuery" | "GetScheduledQuery" | "ListScheduledQueries" | "GetScheduledQueryHistory" => scheduled::handle(db,ctx,action,input)?,
+        "TagResource" | "UntagResource" | "ListTagsForResource"
+            if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":scheduled-query:")) => scheduled::handle(db,ctx,action,input)?,
         "CreateExportTask" | "DescribeExportTasks" | "CancelExportTask" => exports::handle(db,ctx,action,input)?,
         "CreateLogGroup" => {
             let name = required(input, "logGroupName")?;

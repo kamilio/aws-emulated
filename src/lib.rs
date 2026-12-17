@@ -231,7 +231,8 @@ pub mod applicationautoscaling;
 #[cfg(any(
     feature = "eventbridge",
     feature = "applicationautoscaling",
-    feature = "scheduler"
+    feature = "scheduler",
+    feature = "logs"
 ))]
 mod aws_schedule;
 

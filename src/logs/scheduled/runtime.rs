@@ -1,0 +1,291 @@
+//! Durable cron triggers share the ordinary Insights execution queue.
+use super::super::*;
+use super::invalid;
+use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono_tz::Tz;
+
+pub(super) fn next(document: &Value, after_ms: i64) -> Result<Option<i64>, Error> {
+    let expression = required(document, "scheduleExpression")?;
+    if expression.len() > 256 || !expression.starts_with("cron(") {
+        return Err(invalid(
+            "scheduleExpression must be an AWS six-field cron expression",
+        ));
+    }
+    let crate::aws_schedule::Schedule::Cron(cron) =
+        crate::aws_schedule::Schedule::parse(expression).map_err(|error| invalid(error.message))?
+    else {
+        unreachable!()
+    };
+    let zone: Tz = document["timezone"]
+        .as_str()
+        .unwrap_or("UTC")
+        .parse()
+        .map_err(|_| invalid("Invalid IANA timezone"))?;
+    let boundary = |field: &str| -> Result<Option<i64>, Error> {
+        document
+            .get(field)
+            .map(|value| {
+                value
+                    .as_i64()
+                    .filter(|v| *v >= 0)
+                    .ok_or_else(|| invalid(format!("Invalid {field}")))
+            })
+            .transpose()
+    };
+    let start = boundary("scheduleStartTime")?;
+    let end = boundary("scheduleEndTime")?;
+    if start.zip(end).is_some_and(|(start, end)| start >= end) {
+        return Err(invalid("scheduleEndTime must follow scheduleStartTime"));
+    }
+    let clock = start.map_or(after_ms, |start| after_ms.max(start.saturating_sub(1)));
+    let from = DateTime::<Utc>::from_timestamp_millis(clock)
+        .ok_or_else(|| invalid("Schedule timestamp out of range"))?
+        .with_timezone(&zone);
+    let mut occurrence = match cron.find_next_occurrence(&from, false) {
+        Ok(next) => next,
+        Err(_) => return Ok(None),
+    };
+    while occurrence.year() <= 2199 {
+        if cron.is_time_matching(&occurrence).unwrap_or(false)
+            && zone
+                .from_local_datetime(&occurrence.naive_local())
+                .earliest()
+                == Some(occurrence)
+        {
+            return Ok((document["state"] != "DISABLED"
+                && end.is_none_or(|end| occurrence.timestamp_millis() <= end))
+            .then_some(occurrence.timestamp_millis()));
+        }
+        occurrence = match cron.find_next_occurrence(&occurrence, false) {
+            Ok(next) => next,
+            Err(_) => return Ok(None),
+        };
+    }
+    Ok(None)
+}
+
+pub(crate) fn tick(store: &Store) -> Result<(), Error> {
+    let clock = now();
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    tx.execute(
+        "DELETE FROM logs_scheduled_query_history WHERE triggered<?1",
+        [clock - 30 * 86400000],
+    )?;
+    let due = {
+        let mut stmt=tx.prepare("SELECT id,account,region,document,next_run FROM logs_scheduled_queries WHERE next_run<=?1 ORDER BY next_run,id LIMIT 16")?;
+        stmt.query_map([clock], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, account, region, raw, due) in due {
+        let config: Value = serde_json::from_str(&raw)?;
+        let ctx = context(account, region);
+        // Skip missed cron slots after downtime; retain the accepted due time as the query window anchor.
+        let following = next(&config, clock)?;
+        tx.execute(
+            "UPDATE logs_scheduled_queries SET next_run=?2 WHERE id=?1",
+            params![id, following],
+        )?;
+        if config["state"] == "DISABLED" {
+            continue;
+        }
+        let start = (due / 1000)
+            .saturating_sub(config["startTimeOffset"].as_i64().unwrap_or(3600))
+            .max(0);
+        let end = (due / 1000)
+            .saturating_sub(config["endTimeOffset"].as_i64().unwrap_or(0))
+            .max(0);
+        let mut input = json!({"queryString":config["queryString"],"queryLanguage":config["queryLanguage"],"startTime":start,"endTime":end});
+        if let Some(groups) = config.get("logGroupIdentifiers") {
+            input["logGroupIdentifiers"] = groups.clone();
+        }
+        let (query, mut history, phase) = match insights::start(&tx, &ctx, &input) {
+            Ok(result) => {
+                let query = required(&result, "queryId")?.to_owned();
+                (query, json!({"executionStatus":"Running"}), "query")
+            }
+            Err(error) => {
+                let status = if matches!(
+                    error.code.as_str(),
+                    "InvalidParameterException"
+                        | "MalformedQueryException"
+                        | "InvalidParameterValue"
+                        | "NotImplemented"
+                ) {
+                    "InvalidQuery"
+                } else {
+                    "Failed"
+                };
+                (
+                    uuid::Uuid::new_v4().to_string(),
+                    json!({"executionStatus":status,"errorMessage":error.message}),
+                    "done",
+                )
+            }
+        };
+        history["queryId"] = json!(query);
+        history["triggeredTimestamp"] = json!(due);
+        tx.execute("UPDATE logs_scheduled_queries SET document=json_set(document,'$.lastTriggeredTime',?2,'$.lastExecutionStatus',?3) WHERE id=?1",params![id,due,history["executionStatus"].as_str()])?;
+        let runtime = if phase == "done" {
+            json!({"phase":"done"})
+        } else {
+            json!({"phase":phase,"config":config})
+        };
+        tx.execute("INSERT OR IGNORE INTO logs_scheduled_query_history(id,scheduled_query_id,triggered,document,runtime) VALUES(?1,?2,?3,?4,?5)",params![query,id,due,history.to_string(),runtime.to_string()])?;
+        tx.execute(
+            "UPDATE logs_queries SET expires=?2 WHERE id=?1",
+            params![query, clock + 30 * 86400000],
+        )?;
+    }
+    tx.commit()?;
+    drop(db);
+    reconcile(store)
+}
+fn context(account: String, region: String) -> Context {
+    Context {
+        account,
+        region,
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    }
+}
+
+fn reconcile(store: &Store) -> Result<(), Error> {
+    let pending = {
+        let db = store.lock()?;
+        let mut stmt=db.prepare("SELECT h.id FROM logs_scheduled_query_history h LEFT JOIN logs_queries q ON q.id=h.id WHERE json_extract(h.runtime,'$.phase')='query' AND (q.status IS NULL OR q.status NOT IN ('Scheduled','Running')) AND coalesce(json_extract(h.runtime,'$.retryAfter'),0)<=?1 ORDER BY h.triggered,h.id LIMIT 16")?;
+        stmt.query_map([now()], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for id in pending {
+        if let Err(error) = reconcile_one(store, &id) {
+            store.lock()?.execute("UPDATE logs_scheduled_query_history SET runtime=json_set(runtime,'$.retryAfter',?2) WHERE id=?1",params![id,now()+5000])?;
+            tracing::warn!(%id,%error,"Scheduled query completion will retry");
+        }
+    }
+    Ok(())
+}
+fn reconcile_one(store: &Store, id: &str) -> Result<(), Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let row:Option<(String,String,String,String,Option<String>,Option<String>)>=tx.query_row("SELECT h.document,h.runtime,s.account,s.region,q.status,q.error FROM logs_scheduled_query_history h JOIN logs_scheduled_queries s ON s.id=h.scheduled_query_id LEFT JOIN logs_queries q ON q.id=h.id WHERE h.id=?1 AND json_extract(h.runtime,'$.phase')='query'",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
+    let Some((document, runtime, account, region, status, error)) = row else {
+        return Ok(());
+    };
+    if status
+        .as_deref()
+        .is_some_and(|s| matches!(s, "Running" | "Scheduled"))
+    {
+        return Ok(());
+    }
+    let mut document: Value = serde_json::from_str(&document)?;
+    let mut runtime: Value = serde_json::from_str(&runtime)?;
+    let ctx = context(account, region);
+    let status = match status.as_deref() {
+        Some("Complete") => "Complete",
+        Some("Timeout") => "Timeout",
+        Some("Failed") if error.is_some() => "InvalidQuery",
+        _ => "Failed",
+    };
+    document["executionStatus"] = json!(status);
+    if let Some(error) = error {
+        document["errorMessage"] = json!(error);
+    }
+    if status == "Complete" {
+        let (statistics,groups,started):(String,i64,Option<i64>)=tx.query_row("SELECT statistics,json_array_length(json_extract(request,'$.groups')),started FROM logs_queries WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let mut statistics: Value = serde_json::from_str(&statistics)?;
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM logs_query_results WHERE query_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        statistics["resultCount"] = json!(count);
+        statistics["logGroupsScanned"] = json!(groups);
+        let mut results = json!({"status":"Complete","queryLanguage":"CWLI"});
+        results["statistics"] = statistics;
+        if runtime["config"]["destinationConfiguration"]["s3Configuration"].is_object() {
+            let mut stmt = tx.prepare(
+                "SELECT document FROM logs_query_results WHERE query_id=?1 ORDER BY position",
+            )?;
+            let mut rows = stmt.query([id])?;
+            let mut output = Vec::new();
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(0)?;
+                output.push(serde_json::from_str(&raw)?);
+            }
+            results["results"] = Value::Array(output);
+            tx.execute_batch("SAVEPOINT scheduled_delivery")?;
+            let delivered = super::delivery::deliver(&tx, &ctx, &runtime["config"], id, &results);
+            document["destinations"] = json!([match delivered {
+                Ok(value) => {
+                    tx.execute_batch("RELEASE scheduled_delivery")?;
+                    value
+                }
+                Err(error) => {
+                    tx.execute_batch("ROLLBACK TO scheduled_delivery; RELEASE scheduled_delivery")?;
+                    json!({"destinationType":"S3","destinationIdentifier":runtime["config"]["destinationConfiguration"]["s3Configuration"]["destinationIdentifier"],"status":"FAILED","errorMessage":error.message})
+                }
+            }]);
+        }
+        super::delivery::completed(
+            &tx,
+            &ctx,
+            &runtime["config"],
+            id,
+            &results,
+            started.unwrap_or(document["triggeredTimestamp"].as_i64().unwrap_or(0)) / 1000,
+        )?;
+    }
+    tx.execute("UPDATE logs_scheduled_queries SET document=json_set(document,'$.lastExecutionStatus',?2) WHERE id=(SELECT scheduled_query_id FROM logs_scheduled_query_history WHERE id=?1) AND json_extract(document,'$.lastTriggeredTime')=?3",params![id,status,document["triggeredTimestamp"].as_i64()])?;
+    runtime = json!({"phase":"done"});
+    tx.execute(
+        "UPDATE logs_scheduled_query_history SET document=?2,runtime=?3 WHERE id=?1",
+        params![id, document.to_string(), runtime.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn stamp(value: &str) -> i64 {
+        DateTime::parse_from_rfc3339(value)
+            .unwrap()
+            .timestamp_millis()
+    }
+    #[test]
+    fn timezone_dst_boundaries_and_disabled_validation() {
+        let mut doc =
+            json!({"scheduleExpression":"cron(30 2 * * ? *)","timezone":"America/New_York"});
+        assert_eq!(
+            next(&doc, stamp("2026-03-08T06:59:00Z")).unwrap(),
+            Some(stamp("2026-03-09T06:30:00Z"))
+        );
+        doc["scheduleExpression"] = json!("cron(30 1 * * ? *)");
+        assert_eq!(
+            next(&doc, stamp("2026-11-01T05:31:00Z")).unwrap(),
+            Some(stamp("2026-11-02T06:30:00Z"))
+        );
+        doc["scheduleStartTime"] = json!(stamp("2026-11-03T06:30:00Z"));
+        assert_eq!(
+            next(&doc, stamp("2026-11-01T05:31:00Z")).unwrap(),
+            Some(stamp("2026-11-03T06:30:00Z"))
+        );
+        doc["scheduleEndTime"] = json!(stamp("2026-11-04T00:00:00Z"));
+        assert_eq!(next(&doc, stamp("2026-11-03T06:31:00Z")).unwrap(), None);
+        doc["state"] = json!("DISABLED");
+        assert_eq!(next(&doc, stamp("2026-11-01T05:31:00Z")).unwrap(), None);
+        doc["timezone"] = json!("not-a-zone");
+        assert!(next(&doc, 0).is_err());
+    }
+}

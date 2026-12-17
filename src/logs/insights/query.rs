@@ -178,6 +178,7 @@ impl Query {
             stats.consider(&row, &parsed, &mut results.groups);
             return;
         }
+        results.matched += 1;
         if self.limit == 0 {
             return;
         }
@@ -242,13 +243,14 @@ pub(super) struct Results {
     rows: BTreeMap<Key, (Vec<Value>, Vec<String>)>,
     dedup: HashMap<Vec<String>, Key>,
     groups: Groups,
+    matched: usize,
 }
 impl Results {
     pub(super) fn rows(self, query: &Query) -> (Vec<Vec<Value>>, usize) {
         if let Some(stats) = &query.stats {
             stats.finish(self.groups, query.sort.as_ref(), query.limit)
         } else {
-            let matched = self.rows.len();
+            let matched = self.matched;
             (
                 self.rows.into_values().map(|(row, _)| row).collect(),
                 matched,

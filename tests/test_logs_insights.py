@@ -62,7 +62,7 @@ def test_insights_nested_filters_sort_dedup_cli_and_record(emulator,name):
     response=wait(api,identifier);result=rows(response)
     assert [v['text'] for v in result]==['remote','delta','alpha']
     assert response['statistics']['recordsScanned']==6
-    assert response['statistics']['recordsMatched']==3
+    assert response['statistics']['recordsMatched']==4
     assert response['statistics']['bytesScanned']>sum(len(v['message'].encode()) for v in events)
     assert all(v['params.job_id']=='JOB-1' for v in result)
     record=api.get_log_record(logRecordPointer=result[1]['@ptr'])['logRecord']
