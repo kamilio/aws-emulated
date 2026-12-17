@@ -14,6 +14,10 @@ mod permissions;
 mod authorization;
 pub mod service;
 mod redrive;
+mod metrics;
+pub use metrics::publish as publish_metrics;
+#[cfg(feature = "discovery")]
+pub use metrics::publish_discovered as publish_metrics_discovered;
 use crate::{Context, Error, Store};
 use base64::Engine;
 use md5::{Digest, Md5};
@@ -106,6 +110,29 @@ fn router_inner(
                 Ok(count) if count > 0 => state.messages.notify_waiters(),
                 Ok(_) => {}
                 Err(error) => tracing::error!(%error, "SQS message move failed"),
+            }
+        }
+    });
+    let worker = Arc::downgrade(&state);
+    runtime.spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(200));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let Some(state) = worker.upgrade() else { break };
+            #[cfg(feature = "discovery")]
+            let sampled = publish_metrics_discovered(&state.store, state.services.as_ref());
+            #[cfg(not(feature = "discovery"))]
+            let sampled = publish_metrics(&state.store);
+            if let Err(error) = sampled {
+                tracing::warn!(%error, "SQS backlog metrics will retry");
+            }
+            if let Err(error) = crate::service_metrics::deliver(
+                &state.store,
+                #[cfg(feature = "discovery")]
+                state.services.as_ref(),
+            ).await {
+                tracing::warn!(%error, "SQS metric delivery will retry");
             }
         }
     });

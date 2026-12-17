@@ -1255,6 +1255,7 @@ impl Store {
             DROP INDEX IF EXISTS messages_queue;
             CREATE TABLE IF NOT EXISTS sqs_lambda_settlements(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,fingerprint TEXT NOT NULL,applied INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS sqs_lambda_settlement_expiry ON sqs_lambda_settlements(applied);
+            CREATE TABLE IF NOT EXISTS sqs_metric_clock(id INTEGER PRIMARY KEY CHECK(id=1),slot INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS sqs_receive_attempts (
                 queue INTEGER NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
                 token TEXT NOT NULL,
@@ -2074,7 +2075,7 @@ impl Store {
                 connection.execute("ALTER TABLE stepfunctions_callbacks ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 31536000", [])?;
             }
         }
-        #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs"))]
+        #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS service_metric_owners (
             account TEXT NOT NULL, region TEXT NOT NULL, namespace TEXT NOT NULL, remote INTEGER NOT NULL,
             PRIMARY KEY(account,region,namespace)

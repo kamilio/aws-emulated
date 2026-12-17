@@ -177,7 +177,7 @@ pub mod scheduler;
 
 #[cfg(feature = "stepfunctions")]
 pub mod stepfunctions;
-#[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs"))]
+#[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs"))]
 pub mod service_metrics;
 
 #[cfg(feature = "apigateway")]

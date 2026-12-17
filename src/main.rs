@@ -694,7 +694,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs"))]
+    #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs"))]
     let service_metrics = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1110,6 +1110,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
+                if let Err(error) = sqs::publish_metrics_discovered(&app.store, app.services.as_ref()) {
+                    tracing::warn!(%error, "SQS backlog metrics will retry");
+                }
                 match sqs::tick_discovered(&app.store,app.services.as_ref()).await {
                     Ok(count) if count > 0 => app.messages.notify_waiters(),
                     Ok(_) => {}
@@ -1698,7 +1701,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         s3_notifications.abort();
         let _ = s3_notifications.await;
     }
-    #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs"))]
+    #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs"))]
     { service_metrics.abort(); let _ = service_metrics.await; }
     #[cfg(feature = "stepfunctions")]
     { workflow_ecs_tasks.abort(); let _ = workflow_ecs_tasks.await; }
