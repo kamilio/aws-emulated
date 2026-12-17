@@ -129,3 +129,48 @@ def test_general_purpose_bucket_rejects_write_offset(append_client, name):
         assert error.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
     assert api.get_object(Bucket=bucket, Key="existing")["Body"].read() == b"preserved"
     assert [item["Key"] for item in api.list_objects_v2(Bucket=bucket)["Contents"]] == ["existing"]
+
+
+@pytest.mark.parametrize("algorithm,expected", [
+    ("crc32", "cbf43926"), ("crc32c", "e3069283"), ("crc64nvme", "ae8b14860a799888"),
+])
+def test_crc_stream_matches_published_check_values(directory_bucket, algorithm, expected):
+    import base64
+    import requests
+
+    endpoint, bucket = directory_bucket
+    url = f"{endpoint}/{bucket}/crc"
+    for offset in [0, 3, 6]:
+        response = requests.put(url, data=b"123456789"[offset:offset + 3], timeout=5, headers={
+            "x-amz-write-offset-bytes": str(offset), "x-amz-sdk-checksum-algorithm": algorithm.upper(),
+        })
+        assert response.status_code == 200, response.text
+        assert int(response.headers["x-amz-object-size"]) == offset + 3
+    result = requests.head(url, headers={"x-amz-checksum-mode": "ENABLED"}, timeout=5)
+    assert base64.b64decode(result.headers[f"x-amz-checksum-{algorithm}"]).hex() == expected
+    assert result.headers["x-amz-checksum-type"] == "FULL_OBJECT"
+
+
+@pytest.mark.parametrize("algorithm", ["SHA1", "SHA256"])
+def test_sha_append_returns_part_checksums_and_composite_attributes(append_client, directory_bucket, algorithm):
+    import base64
+    import hashlib
+
+    _, bucket = directory_bucket
+    obj = dict(Bucket=bucket, Key="sha")
+    field = f"Checksum{algorithm}"
+    parts = [b"initial", b" next", b" last"]
+    digests = [hashlib.new(algorithm.lower(), part).digest() for part in parts]
+    total = 0
+    for part, digest in zip(parts, digests):
+        response = append_client.put_object(**obj, Body=part, WriteOffsetBytes=total, ChecksumAlgorithm=algorithm)
+        assert base64.b64decode(response[field]) == digest
+        total += len(part)
+    composite = hashlib.new(algorithm.lower(), b"".join(digests)).digest()
+    attrs = append_client.get_object_attributes(**obj, ObjectAttributes=["ObjectSize", "Checksum", "ObjectParts"])
+    assert attrs["ObjectSize"] == total
+    assert attrs["Checksum"][field] == base64.b64encode(composite).decode()
+    head = append_client.head_object(**obj, ChecksumMode="ENABLED")
+    assert head[field] == attrs["Checksum"][field] + "-3"
+    assert attrs["Checksum"]["ChecksumType"] == "COMPOSITE"
+    assert [base64.b64decode(part[field]) for part in attrs["ObjectParts"]["Parts"]] == digests

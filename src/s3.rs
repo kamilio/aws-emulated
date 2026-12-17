@@ -4,6 +4,7 @@ mod acl;
 mod annotations;
 mod storage;
 mod rename;
+mod append;
 mod torrent;
 mod select;
 mod chunked;
@@ -1133,6 +1134,12 @@ fn object_operation(
             "The object key is too long",
         ));
     }
+    let append = headers.contains_key("x-amz-write-offset-bytes");
+    if append && (config.get("directory_zone").is_none() || method != Method::PUT || post
+        || headers.contains_key("x-amz-copy-source") || query.keys().any(|key| !auth_query(key)))
+    {
+        return Err(s3_error(StatusCode::BAD_REQUEST, "InvalidRequest", "Write offsets require a directory bucket PutObject"));
+    }
     if query.keys().any(|key| {
         !matches!(
             key.as_str(),
@@ -1236,6 +1243,13 @@ fn object_operation(
         }
         let existing = load_object(db, bucket, key, None, false, None)?;
         conditions(headers, existing.as_ref().filter(|o| !o.deleted), false)?;
+        if append {
+            let offset = header(headers, "x-amz-write-offset-bytes").parse::<usize>()
+                .map_err(|_| invalid("Invalid write offset"))?;
+            if offset != existing.as_ref().map_or(0, |object| object.size) {
+                return Err(s3_error(StatusCode::BAD_REQUEST, "InvalidWriteOffset", "Write offset must equal the current object size"));
+            }
+        }
         let acl = acl::upload(db, bucket, config, headers)?;
         let mut stored_headers = metadata(db, bucket, headers, config, prepared)?;
         let mut tags = tag_header(header(headers, "x-amz-tagging"))?;
@@ -1326,23 +1340,27 @@ fn object_operation(
                 "Content-MD5 does not match the object",
             ));
         }
-        let etag = format!("\"{:x}\"", Md5::digest(data));
         let modified = now();
-        object_lock::defaults(config, &mut stored_headers, modified)?;
-        let version = write_object(
-            db,
-            bucket,
-            key,
-            config,
-            data,
-            &etag,
-            &stored_headers,
-            &tags,
-            Some(&acl),
-            modified,
-            prepared,
-        )?;
-        annotations::copy(db,bucket,key,&version,copied_annotations.as_ref(),&stored_headers,prepared)?;
+        let (etag, version, size) = if append && let Some(object) = existing {
+            let size = object.size + data.len();
+            let etag = append::write(db, bucket, key, object, data, &mut stored_headers, modified)?;
+            (etag, "null".to_owned(), size)
+        } else {
+            if append && !stored_headers.contains_key("x-amz-checksum-type") {
+                stored_headers.insert("x-amz-checksum-crc64nvme".into(), digest("crc64nvme", data)?);
+                stored_headers.insert("x-amz-checksum-type".into(), "FULL_OBJECT".into());
+            }
+            let etag = format!("\"{:x}\"", Md5::digest(data));
+            object_lock::defaults(config, &mut stored_headers, modified)?;
+            let version = write_object(
+                db, bucket, key, config, data, &etag, &stored_headers, &tags, Some(&acl), modified, prepared,
+            )?;
+            if append {
+                append::first_part(db, &stored_headers, data.len())?;
+            }
+            annotations::copy(db,bucket,key,&version,copied_annotations.as_ref(),&stored_headers,prepared)?;
+            (etag, version, data.len())
+        };
         notifications::emit(
             db,
             bucket,
@@ -1356,10 +1374,13 @@ fn object_operation(
                 "ObjectCreated:Put"
             },
             &version,
-            Some((data.len(), &etag)),
+            Some((size, &etag)),
         )?;
         let mut result = vec![("etag", etag.clone())];
-        if let Some(expiration) = lifecycle::header(config, key, data.len(), &tags, modified)? {
+        if append {
+            result.push(("x-amz-object-size", size.to_string()));
+        }
+        if let Some(expiration) = lifecycle::header(config, key, size, &tags, modified)? {
             result.push(("x-amz-expiration", expiration));
         }
         result.extend(

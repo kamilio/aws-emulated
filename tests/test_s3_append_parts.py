@@ -1,5 +1,4 @@
 """Directory-bucket append preserves multipart boundaries and enforces the part limit."""
-import sqlite3
 from xml.etree import ElementTree
 
 import requests
@@ -75,20 +74,17 @@ def test_append_after_multipart_preserves_parts_and_updates_full_checksum(direct
     assert requests.get(url, params={"partNumber": 4}, timeout=5).status_code == 416
 
 
-def test_part_limit_rejects_append_and_copy_resets_count(directory_bucket, emulator):
+def test_part_limit_rejects_append_and_copy_resets_count(directory_bucket):
     endpoint, bucket = directory_bucket
-    _, _, database = emulator()
     url = f"{endpoint}/{bucket}/at-limit"
     body = b"x" * 10000
-    uploaded = requests.put(url, data=body, headers={"x-amz-checksum-crc32": crc32(body)}, timeout=5)
-    assert uploaded.status_code == 200, uploaded.text
-    with sqlite3.connect(database) as db:
-        object_id = db.execute("SELECT id FROM s3_objects WHERE bucket=? AND key=?", (bucket, "at-limit")).fetchone()[0]
-        db.execute("DELETE FROM s3_object_parts WHERE object_id=?", (object_id,))
-        db.executemany(
-            "INSERT INTO s3_object_parts(object_id,number,size,checksum) VALUES(?,?,1,?)",
-            ((object_id, number, crc32(b"x")) for number in range(1, 10001)),
-        )
+    with requests.Session() as session:
+        for offset in range(10000):
+            uploaded = session.put(url, data=b"x", headers={
+                "x-amz-write-offset-bytes": str(offset), "x-amz-checksum-crc32": crc32(b"x"),
+            }, timeout=5)
+            assert uploaded.status_code == 200, uploaded.text
+            assert int(uploaded.headers["x-amz-object-size"]) == offset + 1
     last = requests.get(url, params={"partNumber": 10000}, timeout=5)
     assert last.status_code == 206, last.text
     assert last.content == b"x"
@@ -122,3 +118,42 @@ def test_part_limit_rejects_append_and_copy_resets_count(directory_bucket, emula
     original = requests.get(url, params={"partNumber": 10000}, timeout=5)
     assert original.content == b"x"
     assert original.headers["x-amz-mp-parts-count"] == "10000"
+
+
+def test_sparse_multipart_completion_cannot_replace_appendable_object(directory_bucket):
+    endpoint, bucket = directory_bucket
+    url = f"{endpoint}/{bucket}/sparse"
+    first = requests.put(url, data=b"initial", headers={"x-amz-write-offset-bytes": "0"}, timeout=5)
+    assert first.status_code == 200
+    upload = requests.post(url + "?uploads", timeout=5)
+    upload_id = ElementTree.fromstring(upload.content).findtext("{*}UploadId")
+    part = requests.put(url, params={"uploadId": upload_id, "partNumber": 2}, data=b"second", timeout=5)
+    assert part.status_code == 200
+    complete = requests.post(url, params={"uploadId": upload_id}, timeout=5,
+        data=f"<CompleteMultipartUpload><Part><PartNumber>2</PartNumber><ETag>{part.headers['ETag']}</ETag></Part></CompleteMultipartUpload>")
+    assert complete.status_code == 400
+    assert ElementTree.fromstring(complete.content).findtext("Code") == "InvalidPartOrder"
+    assert requests.delete(url, params={"uploadId": upload_id}, timeout=5).status_code == 204
+    appended = requests.put(url, data=b" plus", headers={"x-amz-write-offset-bytes": "7"}, timeout=5)
+    assert appended.status_code == 200, appended.text
+    assert requests.get(url, timeout=5).content == b"initial plus"
+
+
+def test_append_rollback_and_repeated_conditions(directory_bucket, tmp_path):
+    import sqlite3
+
+    endpoint, bucket = directory_bucket
+    url = f"{endpoint}/{bucket}/atomic"
+    first = requests.put(url, data=b"before", timeout=5)
+    headers = {"x-amz-write-offset-bytes": "6", "If-Match": first.headers["ETag"]}
+    with sqlite3.connect(tmp_path / "state.sqlite") as db:
+        db.execute("CREATE TRIGGER fail_append BEFORE UPDATE OF body ON s3_objects BEGIN SELECT RAISE(ABORT,'rollback'); END")
+    assert requests.put(url, headers=headers, data=b" after", timeout=5).status_code == 500
+    with sqlite3.connect(tmp_path / "state.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM s3_object_parts").fetchone() == (0,)
+        db.execute("DROP TRIGGER fail_append")
+    assert requests.get(url, timeout=5).content == b"before"
+    assert requests.put(url, headers=headers, data=b" after", timeout=5).status_code == 200
+    headers["x-amz-write-offset-bytes"] = "12"
+    assert requests.put(url, headers=headers, data=b" stale", timeout=5).status_code == 412
+    assert requests.get(url, timeout=5).content == b"before after"

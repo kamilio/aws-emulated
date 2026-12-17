@@ -281,6 +281,10 @@ pub(super) fn object(
             .and_then(|s| s.parse::<i32>().ok())
             .filter(|n| (1..=10000).contains(n))
             .ok_or_else(|| invalid("Invalid part number"))?;
+        if config.get("directory_zone").is_some() && number != previous + 1 {
+            return Err(s3_error(StatusCode::BAD_REQUEST, "InvalidPartOrder",
+                "Directory bucket parts must be numbered consecutively starting at 1"));
+        }
         if number <= previous {
             return Err(s3_error(
                 StatusCode::BAD_REQUEST,
