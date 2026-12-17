@@ -4,6 +4,9 @@ mod graph;
 mod groups;
 mod indexing;
 mod insights;
+mod notifications;
+#[cfg(feature = "discovery")]
+pub use notifications::deliver_discovered;
 mod sampling;
 mod statistics;
 mod traces;

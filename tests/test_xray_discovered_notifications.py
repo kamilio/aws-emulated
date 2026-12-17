@@ -35,6 +35,11 @@ def test_notifications_before_discovery_restart_and_eventbridge_outage(services)
     assert pending(database) == 3
     source.kill(); source.wait(timeout=10)
 
+    with sqlite3.connect(database) as db:
+        original = db.execute(
+            'SELECT account,region,insight,document FROM xray_notifications ORDER BY id LIMIT 1'
+        ).fetchone()
+
     _, endpoint, sqs_database = services('sqs')
     sqs = service(endpoint, 'sqs')
     url, arn = queue(sqs, 'insights')
@@ -67,6 +72,9 @@ def test_notifications_before_discovery_restart_and_eventbridge_outage(services)
     assert put(api, segment(start_time=begin + 25, end_time=begin + 26)) == []
     until(lambda: pending(database) == 2)
     source.kill(); source.wait(timeout=10)
+    # Simulate losing the acknowledgement after EventBridge committed the first update.
+    with sqlite3.connect(database) as db:
+        db.execute('INSERT INTO xray_notifications(account,region,insight,document) VALUES(?,?,?,?)', original)
     services('events')
     services('xray')
     recovered = [json.loads(message['Body']) for message in messages(sqs, url, count=2, wait=10)]

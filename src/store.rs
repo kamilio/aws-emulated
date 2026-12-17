@@ -589,6 +589,12 @@ impl Store {
                 account,region,json_extract(document,'$.GroupARN'),json_extract(document,'$.RootCauseServiceId.Name'),
                 json_extract(document,'$.LastUpdateTime') DESC);
             CREATE INDEX IF NOT EXISTS xray_insight_expiry ON xray_insights(account,region,json_extract(document,'$.LastUpdateTime'));
+            CREATE TABLE IF NOT EXISTS xray_notifications(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,
+                insight TEXT NOT NULL,document TEXT NOT NULL,available REAL NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS xray_notification_order ON xray_notifications(insight,id);
             CREATE TABLE IF NOT EXISTS xray_insight_events(
                 account TEXT NOT NULL,region TEXT NOT NULL,insight TEXT NOT NULL,trace TEXT NOT NULL,document TEXT NOT NULL,
                 PRIMARY KEY(account,region,insight,trace),
@@ -2308,7 +2314,12 @@ impl Store {
         }
         #[cfg(feature = "eventbridge")]
         connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS eventbridge_buses (
+            "CREATE TABLE IF NOT EXISTS eventbridge_xray_receipts(
+                account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,expires REAL NOT NULL,
+                PRIMARY KEY(account,region,id)
+            );
+            CREATE INDEX IF NOT EXISTS eventbridge_xray_expiry ON eventbridge_xray_receipts(expires);
+            CREATE TABLE IF NOT EXISTS eventbridge_buses (
                 account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
                 document TEXT NOT NULL, tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name)

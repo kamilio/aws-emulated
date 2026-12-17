@@ -63,9 +63,6 @@ fn configure(doc: &mut Value, input: &Value) -> Result<(), Error> {
                 "Insights notifications require insights to be enabled",
             ));
         }
-        if doc["InsightsConfiguration"]["NotificationsEnabled"] == true {
-            return Err(Error::unsupported("X-Ray insights notifications"));
-        }
     }
     Ok(())
 }

@@ -1047,6 +1047,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "xray")]
+    let xray_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                let Some(services) = app.services.as_ref() else { break };
+                if let Err(error) = aws_mock::xray::deliver_discovered(&app.store, services).await {
+                    tracing::error!(%error, "X-Ray insight delivery failed");
+                }
+            }
+        })
+    };
     #[cfg(feature = "ssm")]
     let ssm_events_worker = {
         let app = Arc::downgrade(&app);
@@ -1878,6 +1893,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         firehose_worker.abort();
         let _ = firehose_worker.await;
     }
+    #[cfg(feature = "xray")]
+    {xray_worker.abort();let _=xray_worker.await;}
     #[cfg(feature = "ssm")]
     {ssm_events_worker.abort();let _=ssm_events_worker.await;}
     #[cfg(feature = "eventbridgev2")]
@@ -2750,6 +2767,8 @@ async fn dispatch(
         "AwsEmulatedEvents" if request.action == "PutV2Rule" => aws_mock::eventbridge::managed::put_v2_rule(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutEcsHookEvent" => aws_mock::eventbridge::put_ecs_hook_event(&app.store, &context, &request.input),
+        #[cfg(feature = "eventbridge")]
+        "AwsEmulatedEvents" if request.action == "PutXrayEvent" => aws_mock::eventbridge::put_xray_event(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutSsmEvent" => aws_mock::eventbridge::put_ssm_event(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]

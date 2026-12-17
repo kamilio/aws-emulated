@@ -121,6 +121,9 @@ pub(super) fn observe(
  "RootCauseServiceRequestImpactStatistics":doc["RootCauseServiceRequestImpactStatistics"],"TopAnomalousServices":doc["TopAnomalousServices"]});
         db.execute("INSERT INTO xray_insights(account,region,id,document) VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,id) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,id,doc.to_string()])?;
         db.execute("INSERT INTO xray_insight_events(account,region,insight,trace,document) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,id,trace,event.to_string()])?;
+        if group["InsightsConfiguration"]["NotificationsEnabled"] == true {
+            notifications::emit(db, ctx, &doc)?;
+        }
     }
     Ok(())
 }

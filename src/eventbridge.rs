@@ -17,7 +17,7 @@ use crate::event_pattern as pattern;
 pub use discovered::tick as tick_discovered;
 mod schedule;
 mod targets;
-#[cfg(any(feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig", feature = "autoscaling", feature = "resourcegroups", feature = "ses"))]
+#[cfg(any(feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig", feature = "autoscaling", feature = "resourcegroups", feature = "ses", feature = "xray"))]
 pub(crate) use targets::route;
 pub use targets::tick;
 
@@ -46,6 +46,38 @@ pub fn put_s3_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value
     let tx = db.transaction()?;
     default_bus(&tx, ctx)?;
     targets::route(&tx, ctx, "default", event, false, 0)?;
+    tx.commit()?;
+    Ok(json!({}))
+}
+
+/// Deliver a retried standalone X-Ray notification once per event ID.
+#[doc(hidden)]
+pub fn put_xray_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value, Error> {
+    let detail = &event["detail"];
+    let id = required(event, "id")?;
+    let name = required(detail, "GroupName")?;
+    let group = required(detail, "GroupARN")?;
+    let prefix = format!("arn:{}:xray:{}:{}:group/{name}", ctx.partition(), ctx.region, ctx.account);
+    if event["source"] != "aws.xray" || event["version"] != "0"
+        || event["account"] != ctx.account || event["region"] != ctx.region
+        || event["detail-type"] != "AWS X-Ray Insight Update"
+        || uuid::Uuid::parse_str(id).is_err()
+        || uuid::Uuid::parse_str(required(detail, "InsightId")?).is_err()
+        || chrono::DateTime::parse_from_rfc3339(required(event, "time")?).is_err()
+        || !matches!(detail["State"].as_str(), Some("ACTIVE" | "CLOSED"))
+        || detail["Category"] != "FAULT" || event["resources"] != json!([group])
+        || !(name == "Default" && group == prefix || group.starts_with(&format!("{prefix}/")))
+    {
+        return Err(invalid("Invalid X-Ray insight update"));
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM eventbridge_xray_receipts WHERE expires<=?1", [now()])?;
+    if tx.execute("INSERT OR IGNORE INTO eventbridge_xray_receipts VALUES(?1,?2,?3,?4)",
+        params![ctx.account,ctx.region,id,now()+86400.0])? > 0 {
+        default_bus(&tx, ctx)?;
+        targets::route(&tx, ctx, "default", event, false, 0)?;
+    }
     tx.commit()?;
     Ok(json!({}))
 }
