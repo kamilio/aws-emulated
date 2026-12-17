@@ -544,7 +544,7 @@ fn snapshot(db: &Connection, api_id: &str) -> Result<Value, Error> {
         }
         value["responses"] = json!(responses);
     }
-    if value["integrations"].as_array().expect("integrations").iter().any(|v| v["integrationType"] == "AWS_PROXY")
+    if value["integrations"].as_array().expect("integrations").iter().any(|v| matches!(v["integrationType"].as_str(), Some("AWS_PROXY" | "AWS")))
         || value["routes"].as_array().expect("routes").iter().any(|v| v["authorizationType"] == "CUSTOM")
     {
         local_lambda(db, api_id)?;

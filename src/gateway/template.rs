@@ -35,6 +35,7 @@ fn value(value: &Value) -> JValue {
     }
 }
 struct Input {
+    strict: bool,
     body: String,
     parameters: JMap,
 }
@@ -69,7 +70,7 @@ impl JObject for Input {
             ("json" | "path", [path]) => {
                 let body: Value = serde_json::from_str(&self.body).map_err(|_| problem())?;
                 let path = path.as_str().ok_or_else(problem)?;
-                let selected = json_path(&body, path).map_err(|_| problem())?;
+                let selected = select(&body, path, self.strict).map_err(|_| problem())?;
                 Ok(if name == "json" {
                     JValue::str(selected.to_string())
                 } else {
@@ -122,7 +123,12 @@ impl JObject for Util {
         })())
     }
 }
+#[cfg(feature = "apigateway")]
 pub(crate) fn json_path(body: &Value, path: &str) -> Result<Value, Error> {
+    select(body, path, false)
+}
+
+fn select(body: &Value, path: &str, strict: bool) -> Result<Value, Error> {
     let path = serde_json_path::JsonPath::parse(path).map_err(|_| mapping_error())?;
     // A wildcard/filter/slice remains a list even when it finds only one node.
     // Scan the parser's canonical spelling, ignoring quoted member names.
@@ -149,6 +155,9 @@ pub(crate) fn json_path(body: &Value, path: &str) -> Result<Value, Error> {
         previous = c;
     }
     let found = path.query(body).all();
+    if strict && singular && found.is_empty() {
+        return Err(mapping_error());
+    }
     Ok(if singular && found.len() == 1 {
         found[0].clone()
     } else {
@@ -185,6 +194,7 @@ pub(crate) struct Rendered {
     pub status: Option<u16>,
     pub headers: HeaderMap,
 }
+#[cfg(feature = "apigatewayv2")]
 pub(crate) fn render(
     body: &str,
     source: &str,
@@ -264,6 +274,7 @@ pub(crate) fn render_with_parameters(
     context.put(
         "input",
         JValue::Object(Arc::new(Input {
+            strict,
             body: body.into(),
             parameters,
         })),

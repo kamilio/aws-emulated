@@ -17,6 +17,8 @@ struct Session {
     context: Value,
     variables: Value,
     handshake: Value,
+    headers: HeaderMap,
+    uri: Uri,
     close: (u16, String),
     snapshot: Value,
     stage: String,
@@ -61,10 +63,11 @@ pub(super) async fn open(
         .get("host")
         .and_then(|h| h.to_str().ok())
         .unwrap_or_default();
-    let local = snapshot["integrations"]
-        .as_array()
-        .is_some_and(|items| items.iter().any(|v| v["integrationType"] == "AWS_PROXY"))
-        && local_lambda(&*store.lock()?, &api)?;
+    let local = snapshot["integrations"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|v| matches!(v["integrationType"].as_str(), Some("AWS_PROXY" | "AWS")))
+    }) && local_lambda(&*store.lock()?, &api)?;
     let mut session = Session {
         local,
         context: json!({"apiId":api,"domainName":host,"stage":stage["stageName"],
@@ -72,6 +75,8 @@ pub(super) async fn open(
             "identity":{"sourceIp":peer.ip().to_string()}}),
         variables: stage["stageVariables"].clone(),
         handshake: Value::Null,
+        headers: headers.clone(),
+        uri: uri.clone(),
         close: (1006, "Connection closed".into()),
         store,
         ctx,
@@ -272,7 +277,7 @@ impl Session {
         target: &Value,
         field: &str,
         body: &str,
-        key: &str,
+        context: &Value,
         status: u16,
     ) -> Result<String, Error> {
         let choice = target["templateSelectionExpression"]
@@ -285,17 +290,27 @@ impl Session {
             .or_else(|| templates["$default"].as_str())
             .or_else(|| templates["application/json"].as_str());
         match template {
-            Some(t) => mapping::render(t, body, &self.id, key, &self.stage),
+            Some(t) if !t.contains(['$', '#']) => Ok(t.to_owned()),
+            Some(t) => crate::gateway::template::render(
+                body,
+                t,
+                context,
+                &self.variables,
+                &self.headers,
+                &self.uri,
+            ),
+            None if field == "requestTemplates"
+                && (target["passthroughBehavior"] == "NEVER"
+                    || (target["passthroughBehavior"] == "WHEN_NO_TEMPLATES"
+                        && templates.as_object().is_some_and(|v| !v.is_empty()))) =>
+            {
+                Err(gateway())
+            }
             None => Ok(body.to_owned()),
         }
     }
 
-    async fn proxy_lambda(
-        &self,
-        integration: &Value,
-        key: &str,
-        body: &str,
-    ) -> Result<(u16, String), Error> {
+    fn request_context(&self, key: &str) -> Value {
         let now = chrono::Utc::now();
         let request_id = uuid::Uuid::new_v4().to_string();
         let mut context = self.context.clone();
@@ -305,28 +320,43 @@ impl Session {
         context["connectionId"] = json!(self.id);
         context["requestId"] = json!(request_id);
         context["extendedRequestId"] = json!(request_id);
-        let mut event = match key {
-            "$connect" => {
-                context["eventType"] = json!("CONNECT");
-                self.handshake.clone()
-            }
+        match key {
+            "$connect" => context["eventType"] = json!("CONNECT"),
             "$disconnect" => {
                 context["eventType"] = json!("DISCONNECT");
                 context["disconnectStatusCode"] = json!(self.close.0);
                 context["disconnectReason"] = json!(self.close.1);
-                json!({"headers":{"Host":context["domainName"]},"multiValueHeaders":{"Host":[context["domainName"]]}})
             }
             _ => {
                 context["eventType"] = json!("MESSAGE");
                 context["messageId"] = json!(id());
-                json!({"body":body})
             }
+        }
+        context
+    }
+
+    fn proxy_event(&self, context: &Value, body: &str) -> Value {
+        let mut event = match context["eventType"].as_str() {
+            Some("CONNECT") => self.handshake.clone(),
+            Some("DISCONNECT") => {
+                json!({"headers":{"Host":context["domainName"]},"multiValueHeaders":{"Host":[context["domainName"]]}})
+            }
+            _ => json!({"body":body}),
         };
-        event["requestContext"] = context;
+        event["requestContext"] = context.clone();
         event["isBase64Encoded"] = json!(false);
         if self.variables.as_object().is_some_and(|v| !v.is_empty()) {
             event["stageVariables"] = self.variables.clone();
         }
+        event
+    }
+
+    async fn invoke_lambda(
+        &self,
+        integration: &Value,
+        context: &Value,
+        event: Value,
+    ) -> Result<Value, Error> {
         let arn = validation::lambda_arn(required(integration, "integrationUri")?)?;
         let input = json!({"FunctionName":arn,"Payload":event});
         let invocation = crate::gateway::invoke_lambda(
@@ -334,7 +364,7 @@ impl Session {
             #[cfg(feature = "lambda")]
             &self.runtimes,
             self.local,
-            &request_id,
+            required(context, "requestId")?,
             &self.ctx,
             &input,
             #[cfg(feature = "discovery")]
@@ -342,22 +372,10 @@ impl Session {
         );
         let timeout =
             Duration::from_millis(integration["timeoutInMillis"].as_u64().unwrap_or(29000));
-        let output = tokio::time::timeout(timeout, invocation)
+        tokio::time::timeout(timeout, invocation)
             .await
             .map_err(|_| failure(StatusCode::GATEWAY_TIMEOUT, "Endpoint request timed out"))?
-            .map_err(|_| gateway())?;
-        if output.get("FunctionError").is_some() {
-            return Err(gateway());
-        }
-        let response = crate::gateway::lambda_response(&output["Payload"], "1.0")?;
-        let status = response.status().as_u16();
-        let bytes = axum::body::to_bytes(response.into_body(), MAX_MESSAGE)
-            .await
-            .map_err(|_| gateway())?;
-        Ok((
-            status,
-            String::from_utf8(bytes.to_vec()).map_err(|_| gateway())?,
-        ))
+            .map_err(|_| gateway())
     }
 
     async fn invoke(&self, route: &Value, body: &str) -> Result<Option<String>, Error> {
@@ -370,10 +388,42 @@ impl Session {
             .and_then(|items| items.iter().find(|v| v["integrationId"] == target))
             .ok_or_else(gateway)?;
         let kind = required(integration, "integrationType")?;
+        let context = self.request_context(key);
+        let mut lambda_error = None;
         let (status, output) = match kind {
-            "AWS_PROXY" => self.proxy_lambda(integration, key, body).await?,
+            "AWS" => {
+                let request = self.map(integration, "requestTemplates", body, &context, 0)?;
+                let event = if request.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&request).map_err(|_| gateway())?
+                };
+                let result = self.invoke_lambda(integration, &context, event).await?;
+                if result.get("FunctionError").is_some() {
+                    lambda_error = Some(required(&result["Payload"], "errorMessage")?.to_owned());
+                }
+                (200, result["Payload"].to_string())
+            }
+            "AWS_PROXY" => {
+                let output = self
+                    .invoke_lambda(integration, &context, self.proxy_event(&context, body))
+                    .await?;
+                if output.get("FunctionError").is_some() {
+                    return Err(gateway());
+                }
+                let response = crate::gateway::lambda_response(&output["Payload"], "1.0")?;
+                let status = response.status().as_u16();
+                let bytes = axum::body::to_bytes(response.into_body(), MAX_MESSAGE)
+                    .await
+                    .map_err(|_| gateway())?;
+                (
+                    status,
+                    String::from_utf8(bytes.to_vec()).map_err(|_| gateway())?,
+                )
+            }
+
             "MOCK" => {
-                let request = self.map(integration, "requestTemplates", body, key, 0)?;
+                let request = self.map(integration, "requestTemplates", body, &context, 0)?;
                 let status = serde_json::from_str::<Value>(&request)
                     .ok()
                     .and_then(|doc| doc["statusCode"].as_u64())
@@ -384,7 +434,7 @@ impl Session {
                 let payload = if kind == "HTTP_PROXY" {
                     body.to_owned()
                 } else {
-                    self.map(integration, "requestTemplates", body, key, 0)?
+                    self.map(integration, "requestTemplates", body, &context, 0)?
                 };
                 let method = integration["integrationMethod"]
                     .as_str()
@@ -419,6 +469,9 @@ impl Session {
             _ => return Err(Error::unsupported("WebSocket integration type")),
         };
         if matches!(key, "$connect" | "$disconnect") {
+            if lambda_error.is_some() {
+                return Err(gateway());
+            }
             if !(200..300).contains(&status) {
                 return Err(failure(
                     StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -437,7 +490,11 @@ impl Session {
         let options = responses[format!("integrationresponses/{target}")]
             .as_array()
             .ok_or_else(gateway)?;
-        let code = status.to_string();
+        let code = if kind == "AWS" {
+            lambda_error.unwrap_or_default()
+        } else {
+            status.to_string()
+        };
         let selected = options
             .iter()
             .find(|item| {
@@ -451,7 +508,7 @@ impl Session {
                     .find(|item| item["integrationResponseKey"] == "$default")
             })
             .ok_or_else(gateway)?;
-        self.map(selected, "responseTemplates", &output, key, status)
+        self.map(selected, "responseTemplates", &output, &context, status)
             .map(Some)
     }
 }
