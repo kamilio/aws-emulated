@@ -44,6 +44,8 @@ pub(super) fn nodes(db: &Connection, ctx: &Context) -> Result<BTreeMap<String, V
                 }
             }
         }
+        node["_CaptureTime"] = document["CaptureTime"].clone();
+        node["_NodeInfo"] = info.clone();
         result.insert(id, node);
     }
     Ok(result)
@@ -157,6 +159,8 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
             continue;
         }
         node.as_object_mut().expect("node").remove("_Tags");
+        node.as_object_mut().expect("node").remove("_CaptureTime");
+        node.as_object_mut().expect("node").remove("_NodeInfo");
         values.push(node);
     }
     let mut paging = input.clone();
@@ -172,5 +176,218 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
         .expect("page")
         .remove("Parameters")
         .expect("rows");
+    Ok(result)
+}
+
+fn node_field(key: &str) -> Result<&str, Error> {
+    match key {
+        "InstanceId" | "AgentVersion" | "ComputerName" | "PlatformName" | "PlatformType"
+        | "PlatformVersion" | "ResourceType" | "SourceId" | "SourceType" | "Region"
+        | "AccountId" | "SourceLocation" | "AvailabilityZone" | "AvailabilityZoneId" => Ok(key),
+        "IpAddress" => Ok("IPAddress"),
+        "AgentType"
+        | "InstanceStatus"
+        | "ManagedStatus"
+        | "OrganizationalUnitId"
+        | "OrganizationalUnitPath" => Err(Error::unsupported(
+            "Inventory snapshots do not provide agent state or organization membership",
+        )),
+        _ => Err(invalid("Invalid node filter key")),
+    }
+}
+
+fn aggregate_paths<'a>(
+    entries: &'a Value,
+    prefix: &[&'a str],
+    paths: &mut Vec<Vec<&'a str>>,
+) -> Result<(), Error> {
+    let entries = entries
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 2)
+        .ok_or_else(|| invalid("Expected 1 to 2 aggregators"))?;
+    for entry in entries {
+        if entry["AggregatorType"] != "Count" || entry["TypeName"] != "Instance" {
+            return Err(invalid("Expected Count aggregator for Instance"));
+        }
+        let attribute = required(entry, "AttributeName")?;
+        if ![
+            "AgentVersion",
+            "PlatformName",
+            "PlatformType",
+            "PlatformVersion",
+            "Region",
+            "ResourceType",
+            "SourceType",
+            "AvailabilityZone",
+        ]
+        .contains(&attribute)
+        {
+            return Err(invalid("Invalid node aggregator attribute"));
+        }
+        if prefix.len() >= 2 || prefix.contains(&attribute) {
+            return Err(invalid(
+                "Expected at most two distinct aggregation dimensions",
+            ));
+        }
+        let mut path = prefix.to_vec();
+        path.push(attribute);
+        if let Some(children) = entry.get("Aggregators") {
+            aggregate_paths(children, &path, paths)?;
+        } else {
+            paths.push(path);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn list(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    if let Some(sync) = input.get("SyncName") {
+        if sync
+            .as_str()
+            .is_none_or(|s| s.is_empty() || s.chars().count() > 64)
+        {
+            return Err(invalid("Invalid SyncName"));
+        }
+        return Err(Error::unsupported(
+            "Cross-account resource data sync is not supported",
+        ));
+    }
+    let mut filters = Vec::new();
+    if let Some(entries) = input.get("Filters") {
+        let entries = entries
+            .as_array()
+            .filter(|v| !v.is_empty() && v.len() <= 5)
+            .ok_or_else(|| invalid("Expected 1 to 5 node filters"))?;
+        let pattern =
+            regex::Regex::new(r"\A[\p{L}\p{Z}\p{N}_.:/=+\-@]*\z").expect("node filter pattern");
+        for entry in entries {
+            let field = node_field(required(entry, "Key")?)?;
+            let operator = entry
+                .get("Type")
+                .map(|v| v.as_str().ok_or_else(|| invalid("Invalid filter operator")))
+                .transpose()?
+                .unwrap_or("Equal");
+            if !["Equal", "NotEqual", "BeginWith"].contains(&operator) {
+                return Err(invalid("Invalid node filter operator"));
+            }
+            let values = entry["Values"]
+                .as_array()
+                .filter(|v| !v.is_empty() && v.len() <= 5)
+                .ok_or_else(|| invalid("Expected 1 to 5 filter values"))?;
+            if values.iter().any(|v| {
+                v.as_str()
+                    .is_none_or(|s| s.chars().count() > 512 || !pattern.is_match(s))
+            }) {
+                return Err(invalid("Invalid node filter value"));
+            }
+            filters.push((field, operator, values));
+        }
+    }
+    let mut paths = Vec::new();
+    if action == "ListNodesSummary" {
+        aggregate_paths(&input["Aggregators"], &[], &mut paths)?;
+    }
+    let mut selected = Vec::new();
+    for mut node in nodes(db, ctx)?.into_values() {
+        node["AccountId"] = json!(ctx.account);
+        node["Region"] = json!(ctx.region);
+        for key in ["SourceLocation", "AvailabilityZone", "AvailabilityZoneId"] {
+            if let Some(value) = node["_NodeInfo"].get(key).cloned() {
+                node[key] = value;
+            }
+        }
+        if filters.iter().all(|(field, operator, values)| {
+            node[*field].as_str().is_some_and(|actual| {
+                let matches = values.iter().any(|value| {
+                    let expected = value.as_str().expect("validated filter");
+                    if *operator == "BeginWith" {
+                        actual.starts_with(expected)
+                    } else {
+                        actual == expected
+                    }
+                });
+                if *operator == "NotEqual" {
+                    !matches
+                } else {
+                    matches
+                }
+            })
+        }) {
+            selected.push(node);
+        }
+    }
+    let mut rows = Vec::new();
+    if action == "ListNodesSummary" {
+        for path in paths {
+            let mut counts: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+            for node in &selected {
+                if let Some(key) = path
+                    .iter()
+                    .map(|field| node[*field].as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    *counts.entry(key).or_default() += 1;
+                }
+            }
+            for (key, count) in counts {
+                let mut row = json!({"Count":count.to_string()});
+                for (field, value) in path.iter().zip(key) {
+                    row[*field] = json!(value);
+                }
+                rows.push(row);
+            }
+        }
+    } else {
+        for node in selected {
+            let mut instance = json!({});
+            for key in [
+                "AgentVersion",
+                "ComputerName",
+                "PlatformName",
+                "PlatformType",
+                "PlatformVersion",
+                "ResourceType",
+                "SourceId",
+                "SourceType",
+                "SourceLocation",
+                "AvailabilityZone",
+                "AvailabilityZoneId",
+            ] {
+                if let Some(value) = node.get(key) {
+                    instance[key] = value.clone();
+                }
+            }
+            if let Some(value) = node.get("IPAddress") {
+                instance["IpAddress"] = value.clone();
+            }
+            if let Some(name) = node["_Tags"].get("Name") {
+                instance["Name"] = name.clone();
+            }
+            let mut row = json!({"Id":node["InstanceId"],"Owner":{"AccountId":ctx.account},"Region":ctx.region,"NodeType":{"Instance":instance}});
+            if let Some(stamp) = node["_CaptureTime"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            {
+                row["CaptureTime"] = json!(stamp.timestamp());
+            }
+            rows.push(row);
+        }
+    }
+    let mut result = super::page(ctx, action, input, rows, 50)?;
+    let rows = result
+        .as_object_mut()
+        .expect("page")
+        .remove("Parameters")
+        .expect("rows");
+    result[if action == "ListNodesSummary" {
+        "Summary"
+    } else {
+        "Nodes"
+    }] = rows;
     Ok(result)
 }
