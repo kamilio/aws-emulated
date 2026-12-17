@@ -104,6 +104,7 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             "CidrRoutingConfig",
             "SetIdentifier",
             "Weight",
+            "HealthCheckId",
         ]
         .contains(&key.as_str())
         {
@@ -143,6 +144,16 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             integer(input, "Weight", 0, 255)
                 .map_err(|_| fail("Weight must be an integer between 0 and 255"))?
         );
+    }
+    if let Some(check) = input.get("HealthCheckId") {
+        if doc.get("Weight").is_none() {
+            return Err(Error::unsupported("Route 53 health checks on non-weighted records"));
+        }
+        let identifier = check
+            .as_str()
+            .filter(|v| !v.is_empty() && v.len() <= 64)
+            .ok_or_else(|| fail("HealthCheckId must contain 1 to 64 characters"))?;
+        doc["HealthCheckId"] = json!(identifier);
     }
     if input.get("AliasTarget").is_some() {
         if input.get("TTL").is_some() || input.get("ResourceRecords").is_some() {
@@ -223,6 +234,7 @@ fn equivalent(a: &Value, b: &Value) -> bool {
         || a["SetIdentifier"] != b["SetIdentifier"]
         || a["CidrRoutingConfig"] != b["CidrRoutingConfig"]
         || a["Weight"] != b["Weight"]
+        || a["HealthCheckId"] != b["HealthCheckId"]
     {
         return false;
     }
@@ -302,6 +314,14 @@ pub(super) fn batch(
         });
         match required(change, "Action")? {
             "CREATE" | "UPSERT" => {
+                if let Some(check) = record["HealthCheckId"].as_str() {
+                    if !health::exists(db, &ctx.account, check)? {
+                        return Err(Error::new(
+                            "InvalidChangeBatch",
+                            "The health check does not exist in this account",
+                        ));
+                    }
+                }
                 if change["Action"] == "CREATE" && previous.is_some() {
                     return Err(Error::new(
                         "InvalidChangeBatch",
