@@ -210,6 +210,10 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
         }
     }
     let action = match (method.as_str(), parts.as_slice()) {
+        ("GET", ["insights", id, ""]) | ("GET", ["insights", id]) => {
+            input["MessageId"] = json!(id);
+            "GetMessageInsights"
+        }
         ("POST", ["contact-lists"]) => "CreateContactList",
         ("GET", ["contact-lists"]) => "ListContactLists",
         (method, ["contact-lists", name]) => {

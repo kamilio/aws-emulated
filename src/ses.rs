@@ -254,6 +254,36 @@ pub fn dispatch(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
+        "GetMessageInsights" => {
+            let id = required(input, "MessageId")?;
+            let row: String = db.query_row(
+                "SELECT json_remove(document,'$.RawData','$.Body') FROM ses_messages
+                 WHERE id=?1 AND account=?2 AND region=?3",
+                params![id, ctx.account, ctx.region],
+                |r| r.get(0),
+            ).optional()?.ok_or_else(|| Error::new("NotFoundException", "Message not found"))?;
+            let message: Value = serde_json::from_str(&row)?;
+            let timestamp = chrono::DateTime::parse_from_rfc3339(required(&message, "Timestamp")?)
+                .map_err(|_| invalid("Invalid capture timestamp"))?
+                .timestamp_micros() as f64 / 1_000_000.0;
+            let mut insights = Vec::new();
+            let send = json!({"Timestamp":timestamp, "Type":"SEND"});
+            for address in message["AcceptedRecipients"].as_array().into_iter().flatten() {
+                insights.push(json!({"Destination":address, "Events":[send]}));
+            }
+            for entry in message["SuppressedRecipients"].as_array().into_iter().flatten() {
+                insights.push(json!({"Destination":entry["EmailAddress"], "Events":[send, {
+                    "Timestamp":timestamp, "Type":"BOUNCE",
+                    "Details":{"Bounce":{"BounceType":"PERMANENT","BounceSubType":"OnAccountSuppressionList"}}
+                }]}));
+            }
+            let mut result = json!({"MessageId":id, "FromEmailAddress":message["Source"],
+                "EmailTags":message["Tags"], "Insights":insights});
+            if let Some(subject) = message.get("Subject") {
+                result["Subject"] = subject.clone();
+            }
+            Ok(result)
+        }
         "CreateContactList" | "UpdateContactList" | "GetContactList" | "DeleteContactList" | "ListContactLists" | "CreateContact" | "UpdateContact" | "GetContact" | "DeleteContact" | "ListContacts" => contacts::handle(db,ctx,action,input),
         "CreateTenant"|"GetTenant"|"DeleteTenant"|"ListTenants"|"CreateTenantResourceAssociation"|"DeleteTenantResourceAssociation"|"ListTenantResources"|"ListResourceTenants" => tenants::handle(db,ctx,action,input),
         "PutConfigurationSetSuppressionOptions"|"PutTenantSuppressionAttributes"|"PutAccountSuppressionAttributes"|"PutSuppressedDestination"|"GetSuppressedDestination"|"DeleteSuppressedDestination"|"ListSuppressedDestinations" => suppression::handle(db,ctx,action,input),
@@ -955,6 +985,9 @@ fn send_local(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Re
                     destination[key] = json!(addresses);
                 }
             }
+        }
+        if let Some(subject) = parsed.headers.get_first_value("Subject") {
+            record["Subject"] = json!(subject);
         }
         record["RawData"] = json!(STANDARD.encode(bytes));
     } else {
