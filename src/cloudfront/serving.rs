@@ -225,6 +225,7 @@ pub(super) fn select(
         ));
     }
     if let Some((doc, partition, account)) = &mut selected {
+        deployment::select(&db,&super::standard_logs::context(partition,account.clone()),doc,headers)?;
         standard_logs::snapshot(&db, doc, partition, account)?;
         super::realtime_logs::snapshot(&db,doc,&super::standard_logs::context(partition,account.clone()))?;
     }

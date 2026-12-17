@@ -11,6 +11,8 @@ fn member(parent: &str, key: &str) -> Option<&'static str> {
     }
     Some(match parent {
         "Aliases" => "CNAME",
+        "StagingDistributionDnsNames" => "DnsName",
+        "ContinuousDeploymentPolicyList" => "ContinuousDeploymentPolicySummary",
         "Origins" => "Origin",
         "OriginGroups" => "OriginGroup",
         "Members" => "OriginGroupMember",

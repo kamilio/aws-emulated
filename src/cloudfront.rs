@@ -2,6 +2,7 @@
 mod access;
 pub(crate) mod certificates;
 mod control;
+mod deployment;
 pub(crate) mod functions;
 mod keys;
 mod logging;

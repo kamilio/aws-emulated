@@ -296,6 +296,7 @@ fn normalize(
         config,
         json!({"Aliases":{"Quantity":0},"DefaultRootObject":"","OriginGroups":{"Quantity":0},"CacheBehaviors":{"Quantity":0},"CustomErrorResponses":{"Quantity":0},"PriceClass":"PriceClass_All","ViewerCertificate":{"CloudFrontDefaultCertificate":true,"MinimumProtocolVersion":"TLSv1"},"Restrictions":{"GeoRestriction":{"RestrictionType":"none","Quantity":0}},"WebACLId":"","HttpVersion":"http2","IsIPV6Enabled":true,"Staging":false,"Logging":{"Enabled":false,"IncludeCookies":false,"Bucket":"","Prefix":""}}),
     );
+    deployment::association(db,ctx,id,config)?;
     standard_logs::normalize(&mut config["Logging"])?;
     certificates::normalize(&mut config["ViewerCertificate"], id.is_some())?;
     Ok(())
@@ -365,6 +366,8 @@ pub(super) struct Write {
     pub config: Value,
     version: Option<String>,
     tags: Value,
+    primary: Option<(String,String)>,
+    promotion: Option<(String,String,String)>,
 }
 impl Write {
     #[allow(clippy::too_many_arguments)]
@@ -382,6 +385,8 @@ impl Write {
             return Ok(None);
         };
         let segments: Vec<_> = path.split('/').collect();
+        let mut primary=None;
+        let mut promotion=None;
         let (id, mut config, version, initial_tags) = match (method.as_str(), segments.as_slice()) {
             ("POST", ["distribution"]) => {
                 let tagged = query.get("WithTags").is_some();
@@ -401,12 +406,36 @@ impl Write {
                 };
                 (identifier("E"), config, None, tags(&input["Tags"])?)
             }
+            ("POST", ["distribution", source, "copy"]) => {
+                let (doc,version)=load(db,ctx,source)?;check_match(headers,&version)?;
+                if headers.get("staging").and_then(|h|h.to_str().ok())!=Some("true") {return Err(invalid("CopyDistribution requires Staging=true"));}
+                if boolean(&doc["DistributionConfig"]["Staging"])? {return Err(invalid("Cannot copy a staging distribution"));}
+                if all(db,ctx)?.iter().any(|d|text(d,"_PrimaryDistributionId")==*source){return Err(error("StagingDistributionInUse","Primary already has a staging distribution",StatusCode::CONFLICT));}
+                let mut config=doc["DistributionConfig"].clone();config["CallerReference"]=json!(required(input,"CallerReference")?);
+                config["Aliases"]=json!({"Quantity":0});config["ContinuousDeploymentPolicyId"]=json!("");config["Staging"]=json!(true);
+                config["Enabled"]=json!(input.get("Enabled").map(boolean).transpose()?.unwrap_or(true));
+                primary=Some(((*source).into(),version));
+                (identifier("E"),config,None,json!({}))
+            }
+            ("PUT", ["distribution", id, "promote-staging-config"]) => {
+                let (doc,version)=load(db,ctx,id)?;
+                let staging=required(query,"StagingDistributionId")?;let (stage,stage_version)=load(db,ctx,staging)?;
+                if text(&stage,"_PrimaryDistributionId")!=*id || !boolean(&stage["DistributionConfig"]["Staging"])? {return Err(invalid("Staging distribution does not belong to this primary"));}
+                let expected=format!("{version}, {stage_version}");check_match(headers,&expected)?;
+                let policy=text(&doc["DistributionConfig"],"ContinuousDeploymentPolicyId").to_owned();
+                if policy.is_empty(){return Err(invalid("Primary has no continuous deployment policy"));}
+                let mut config=stage["DistributionConfig"].clone();
+                for key in ["CallerReference","Aliases","ContinuousDeploymentPolicyId"]{config[key]=doc["DistributionConfig"][key].clone();}
+                config["Staging"]=json!(false);promotion=Some((staging.into(),stage_version,policy));
+                ((*id).into(),config,Some(version),Value::Null)
+            }
             ("PUT", ["distribution", id, "config"]) => {
                 let (doc, version) = load(db, ctx, id)?;
                 check_match(headers, &version)?;
                 if root != "DistributionConfig" {
                     return Err(invalid("Expected DistributionConfig"));
                 }
+                if input.get("Staging").map(boolean).transpose()?.unwrap_or(false)!=boolean(&doc["DistributionConfig"]["Staging"])? {return Err(invalid("Staging cannot be changed"));}
                 if input["CallerReference"] != doc["DistributionConfig"]["CallerReference"] {
                     return Err(invalid("CallerReference cannot be changed"));
                 }
@@ -420,11 +449,18 @@ impl Write {
             config,
             version,
             tags: initial_tags,
+            primary,
+            promotion,
         };
         write.check(db, ctx)?;
         Ok(Some(write))
     }
     fn check(&self, db: &Connection, ctx: &Context) -> Result<(), Error> {
+        if let Some((id,version))=&self.primary {
+            if load(db,ctx,id)?.1!=*version {return Err(Error::new("InvalidIfMatchVersion","Primary distribution changed"));}
+            if all(db,ctx)?.iter().any(|d|text(d,"_PrimaryDistributionId")==id){return Err(error("StagingDistributionInUse","Primary already has a staging distribution",StatusCode::CONFLICT));}
+        }
+        if let Some((id,version,_))=&self.promotion {if load(db,ctx,id)?.1!=*version{return Err(Error::new("InvalidIfMatchVersion","Staging distribution changed"));}}
         if let Some(version) = &self.version {
             if load(db, ctx, &self.id)?.1 != *version {
                 return Err(Error::new("InvalidIfMatchVersion", "The distribution changed during certificate validation"));
@@ -457,6 +493,7 @@ impl Write {
             doc["LastModifiedTime"] = json!(now());
             keys::active(db, ctx, &mut doc)?;
             save(db, ctx, &doc, &version)?;
+            if let Some((_,_,policy))=&self.promotion {deployment::disable(db,ctx,policy)?;}
             return Ok(Output::new("Distribution", doc).version(version));
         }
         let id = &self.id;
@@ -466,6 +503,7 @@ impl Write {
             "cloudfront.net"
         };
         let mut doc = json!({"Id":id,"ARN":format!("arn:{}:cloudfront::{}:distribution/{id}",ctx.partition(),ctx.account),"Status":"Deployed","LastModifiedTime":now(),"InProgressInvalidationBatches":0,"DomainName":format!("{}.{domain}",id.to_ascii_lowercase()),"ActiveTrustedSigners":{"Enabled":false,"Quantity":0},"ActiveTrustedKeyGroups":{"Enabled":false,"Quantity":0},"DistributionConfig":self.config});
+        if let Some((primary,_))=&self.primary {doc["_PrimaryDistributionId"]=json!(primary);}
         keys::active(db, ctx, &mut doc)?;
         db.execute("INSERT INTO cloudfront_distributions(partition,account,id,reference,document,etag,tags) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.partition(),ctx.account,id,required(&doc["DistributionConfig"],"CallerReference")?,doc.to_string(),version,self.tags.to_string()])?;
         origins::bind(db, ctx, &doc)?;
@@ -490,6 +528,7 @@ pub(super) fn dispatch(
         .strip_prefix("/2020-05-31/")
         .ok_or_else(|| Error::unsupported(path))?;
     let segments: Vec<_> = path.split('/').collect();
+    if segments[0]=="continuous-deployment-policy" {return deployment::dispatch(db,ctx,method,&segments,query,headers,input);}
     if matches!(
         segments[0],
         "cache-policy" | "origin-request-policy" | "response-headers-policy"
@@ -596,6 +635,7 @@ pub(super) fn dispatch(
         }
         ("DELETE", ["distribution", id]) => {
             let (doc, version) = load(db, ctx, id)?;
+            deployment::deletion(db,ctx,&doc)?;
             check_match(headers, &version)?;
             if boolean(&doc["DistributionConfig"]["Enabled"])? {
                 return Err(error(
