@@ -90,7 +90,7 @@ def test_address_transfer_validation_pagination_and_release_cancels_offer(emulat
     assert len(last['AddressTransfers']) == 1 and 'NextToken' not in last
     assert {a['AllocationId'] for a in page['AddressTransfers'] + last['AddressTransfers']} == {a['AllocationId'] for a in addresses}
     failure('InvalidParameterValue', source.describe_address_transfers, NextToken='bad')
-    failure('InvalidParameterValue', source.describe_address_transfers, MaxResults=4)
+    failure('InvalidParameterValue', source.describe_address_transfers, MaxResults=1001)
     source.release_address(AllocationId=allocation)
     failure('InvalidParameterValue', target.accept_address_transfer, Address=addresses[0]['PublicIp'])
     assert source.describe_address_transfers(AllocationIds=[allocation])['AddressTransfers'] == []
@@ -100,19 +100,29 @@ def test_associated_address_can_be_offered_but_accept_is_rejected_atomically(emu
     _, endpoint, database = start(emulator)
     source, target = client(endpoint), client(endpoint, account=TARGET)
     address = source.allocate_address()
-    # Store the association directly: this test never starts an instance or changes host networking.
-    with sqlite3.connect(database) as db:
-        db.execute("UPDATE ec2_resources SET document=json_set(document,'$.associationId','eipassoc-local') WHERE kind='elastic-ip' AND id=?", (address['AllocationId'],))
+    vpc = source.create_vpc(CidrBlock='10.75.0.0/16')['Vpc']['VpcId']
+    subnet = source.create_subnet(VpcId=vpc, CidrBlock='10.75.0.0/24')['Subnet']['SubnetId']
+    interface = source.create_network_interface(SubnetId=subnet)['NetworkInterface']
+    gateway = source.create_internet_gateway()['InternetGateway']['InternetGatewayId']
+    source.attach_internet_gateway(InternetGatewayId=gateway, VpcId=vpc)
+    binding = source.associate_address(AllocationId=address['AllocationId'],
+                                       NetworkInterfaceId=interface['NetworkInterfaceId'])
     source.enable_address_transfer(AllocationId=address['AllocationId'], TransferAccountId=TARGET)
     failure('InvalidTransfer.AddressAssociated', target.accept_address_transfer, Address=address['PublicIp'])
     assert target.describe_addresses()['Addresses'] == []
     assert source.describe_address_transfers()['AddressTransfers'][0]['AddressTransferStatus'] == 'pending'
-    with sqlite3.connect(database) as db:
-        db.execute("UPDATE ec2_resources SET document=json_remove(document,'$.associationId') WHERE kind='elastic-ip' AND id=?", (address['AllocationId'],))
+    source.disassociate_address(AssociationId=binding['AssociationId'])
     with sqlite3.connect(database) as db:
         db.execute("INSERT INTO ec2_resources(account,region,kind,id,document) SELECT '333333333333',region,kind,id,document FROM ec2_resources WHERE account=? AND kind='elastic-ip' AND id=?", (SOURCE, address['AllocationId']))
     failure('InvalidParameterValue', target.accept_address_transfer, Address=address['PublicIp'])
     assert source.describe_address_transfers()['AddressTransfers'][0]['AddressTransferStatus'] == 'pending'
     with sqlite3.connect(database) as db:
         db.execute("DELETE FROM ec2_resources WHERE account='333333333333' AND kind='elastic-ip'")
+        db.execute("CREATE TRIGGER fail_transfer BEFORE UPDATE ON ec2_resources WHEN NEW.kind='elastic-ip-transfer' BEGIN SELECT RAISE(ABORT,'history write failed'); END")
+    failure('InternalError', target.accept_address_transfer, Address=address['PublicIp'])
+    assert source.describe_addresses()['Addresses'][0]['AllocationId'] == address['AllocationId']
+    assert target.describe_addresses()['Addresses'] == []
+    assert source.describe_address_transfers()['AddressTransfers'][0]['AddressTransferStatus'] == 'pending'
+    with sqlite3.connect(database) as db:
+        db.execute("DROP TRIGGER fail_transfer")
     assert target.accept_address_transfer(Address=address['PublicIp'])['AddressTransfer']['AddressTransferStatus'] == 'accepted'
