@@ -101,6 +101,15 @@ fn dimensions(input: &Value) -> Result<Value, Error> {
     for value in values {
         let name = text(value, "Name", 255)?;
         let content = text(value, "Value", 1024)?;
+        if !name.is_ascii()
+            || !content.is_ascii()
+            || name.trim().is_empty()
+            || content.trim().is_empty()
+        {
+            return Err(invalid(
+                "Dimension names and values must be ASCII and contain a non-whitespace character",
+            ));
+        }
         if name.starts_with(':') || dimensions.insert(name, content).is_some() {
             return Err(invalid(
                 "Dimension names must be unique and cannot start with ':'",
@@ -242,6 +251,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
 
 pub(crate) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let namespace = text(input, "Namespace", 255)?;
+    if !namespace.is_ascii() {
+        return Err(invalid("Namespace must contain only ASCII characters"));
+    }
     if input.get("EntityMetricData").is_some() {
         return Err(Error::unsupported("CloudWatch entity metrics"));
     }
@@ -567,6 +579,19 @@ fn statistics(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Er
         ));
     }
     let mut points = aggregate(db, ctx, input, start, end, period, i64::MAX, None)?;
+    let age = now() - start;
+    let minimum_period = if age > 63.0 * 86400.0 {
+        3600
+    } else if age > 15.0 * 86400.0 {
+        300
+    } else if age > 10800.0 {
+        60
+    } else {
+        1
+    };
+    if period % minimum_period != 0 {
+        points.clear();
+    }
     for point in &mut points {
         point.as_object_mut().expect("point").retain(|k, _| {
             matches!(k.as_str(), "Timestamp" | "Unit") || stats.iter().any(|v| v == k)
