@@ -277,7 +277,9 @@ pub(super) async fn viewer_request(
     );
     let record =
         super::logging::Record::new(&selected, request.method(), request.uri(), peer, https);
-    let response = viewer_response(store, services, selected, request, peer, https).await;
+    let cookie=text(&selected.0,"_DeploymentCookie").to_owned();
+    let mut response = viewer_response(store, services, selected, request, peer, https).await;
+    deployment::response(&cookie,https,&mut response);
     let response = record.finish(store, response);
     match standard {
         Some(record) => record.finish(store, response),
@@ -352,7 +354,8 @@ pub async fn request(
         axum::http::Version::HTTP_11,
     );
     let record = super::logging::Record::new(&selected, method, uri, peer, false);
-    let response = match serve(
+    let cookie=text(&selected.0,"_DeploymentCookie").to_owned();
+    let mut response = match serve(
         store, None, selected, method, uri, headers, body, peer, false, None,
     )
     .await
@@ -360,6 +363,7 @@ pub async fn request(
         Ok(response) => response,
         Err(error) => super::respond(Err(error)),
     };
+    deployment::response(&cookie,false,&mut response);
     let response = record.finish(store, response);
     Some(match standard {
         Some(record) => record.finish_borrowed(store, response),
@@ -873,6 +877,7 @@ async fn fetch_origin(
                 !name
                     .strip_prefix("CloudFront-")
                     .is_some_and(signed::parameter)
+                    && name!="aws-cf-cd-id"
                     && forward("cookies", name)
             })
         })

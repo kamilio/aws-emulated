@@ -1,5 +1,5 @@
-//! Colocated staging traffic selection. Session stickiness and AWS propagation
-//! delays are not implemented; stickiness requests fail explicitly.
+//! Colocated staging traffic selection with durable viewer sessions.
+//! AWS propagation delays and edge response caching are not implemented.
 use super::*;
 
 pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<(Value, String), Error> {
@@ -72,10 +72,16 @@ fn validate(db: &Connection, ctx: &Context, config: &Value, id: &str) -> Result<
             if !(0.0..=0.15).contains(&weight) {
                 return Err(invalid("Weight must be between 0 and 0.15"));
             }
-            if config.get("SessionStickinessConfig").is_some() {
-                return Err(Error::unsupported(
-                    "Continuous deployment session stickiness",
-                ));
+            if let Some(sticky) = config.get("SessionStickinessConfig") {
+                let idle = number(&sticky["IdleTTL"])
+                    .filter(|n| (300..=3600).contains(n))
+                    .ok_or_else(|| invalid("IdleTTL must be between 300 and 3600"))?;
+                let maximum = number(&sticky["MaximumTTL"])
+                    .filter(|n| (300..=3600).contains(n))
+                    .ok_or_else(|| invalid("MaximumTTL must be between 300 and 3600"))?;
+                if idle > maximum {
+                    return Err(invalid("IdleTTL must not exceed MaximumTTL"));
+                }
             }
         }
         _ => return Err(invalid("Invalid traffic Type")),
@@ -127,6 +133,7 @@ pub(super) fn disable(db: &Connection, ctx: &Context, id: &str) -> Result<(), Er
     doc["ContinuousDeploymentPolicyConfig"]["Enabled"] = json!(false);
     doc["LastModifiedTime"] = json!(now());
     db.execute("UPDATE cloudfront_continuous_deployment_policies SET document=?1,etag=?2 WHERE partition=?3 AND account=?4 AND id=?5",params![doc.to_string(),etag(),ctx.partition(),ctx.account,id])?;
+    db.execute("DELETE FROM cloudfront_deployment_sessions WHERE partition=?1 AND account=?2 AND policy=?3",params![ctx.partition(),ctx.account,id])?;
     Ok(())
 }
 pub(super) fn deletion(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
@@ -163,6 +170,7 @@ pub(super) fn select(
         return Ok(());
     }
     let traffic = &config["TrafficConfig"];
+    let mut cookie = None;
     let selected = if text(traffic, "Type") == "SingleHeader" {
         headers
             .get(text(&traffic["SingleHeaderConfig"], "Header"))
@@ -173,7 +181,46 @@ pub(super) fn select(
             .as_f64()
             .or_else(|| text(&traffic["SingleWeightConfig"], "Weight").parse().ok())
             .unwrap_or(0.0);
-        ((uuid::Uuid::new_v4().as_u128() >> 96) as u32) as f64 / (u32::MAX as f64 + 1.0) < weight
+        let mut selected = ((uuid::Uuid::new_v4().as_u128() >> 96) as u32) as f64
+            / (u32::MAX as f64 + 1.0)
+            < weight;
+        if let Some(sticky) = traffic["SingleWeightConfig"].get("SessionStickinessConfig") {
+            let idle = number(&sticky["IdleTTL"]).unwrap_or(300) as i64;
+            let maximum = number(&sticky["MaximumTTL"]).unwrap_or(300) as i64;
+            let now = chrono::Utc::now().timestamp();
+            db.execute("DELETE FROM cloudfront_deployment_sessions WHERE rowid IN (SELECT rowid FROM cloudfront_deployment_sessions WHERE partition=?1 AND account=?2 AND policy=?3 AND last_seen<=?4 ORDER BY last_seen LIMIT 100)",params![ctx.partition(),ctx.account,id,now-idle])?;
+            let tokens: Vec<_> = headers
+                .get_all("cookie")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(';'))
+                .filter_map(|v| v.trim().strip_prefix("aws-cf-cd-id="))
+                .collect();
+            let token = if tokens.len() == 1 { tokens[0] } else { "" };
+            let session:Option<(i64,i64,bool)>=db.query_row("SELECT created,last_seen,staging FROM cloudfront_deployment_sessions WHERE partition=?1 AND account=?2 AND policy=?3 AND token=?4",params![ctx.partition(),ctx.account,id,token],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            let (token, created) = if let Some((created, last_seen, choice)) =
+                session.filter(|(created, last_seen, _)| {
+                    now >= *created && now - *created < maximum && now - *last_seen < idle
+                }) {
+                selected = choice;
+                if last_seen != now {
+                    db.execute("UPDATE cloudfront_deployment_sessions SET last_seen=?5 WHERE partition=?1 AND account=?2 AND policy=?3 AND token=?4",params![ctx.partition(),ctx.account,id,token,now])?;
+                }
+                (token.to_owned(), created)
+            } else {
+                if session.is_some() {
+                    db.execute("DELETE FROM cloudfront_deployment_sessions WHERE partition=?1 AND account=?2 AND policy=?3 AND token=?4",params![ctx.partition(),ctx.account,id,token])?;
+                }
+                let token = uuid::Uuid::new_v4().simple().to_string();
+                db.execute("INSERT INTO cloudfront_deployment_sessions(partition,account,policy,token,created,last_seen,staging) VALUES(?1,?2,?3,?4,?5,?5,?6)",params![ctx.partition(),ctx.account,id,token,now,selected])?;
+                (token, now)
+            };
+            cookie = Some(format!(
+                "aws-cf-cd-id={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax",
+                idle.min(maximum - (now - created))
+            ));
+        }
+        selected
     };
     if selected {
         let stage = staging(db, ctx, config)?;
@@ -181,7 +228,44 @@ pub(super) fn select(
             *doc = stage;
         }
     }
+    if let Some(cookie) = cookie {
+        doc["_DeploymentCookie"] = json!(cookie);
+    }
     Ok(())
+}
+pub(super) fn response(cookie: &str, https: bool, response: &mut Response) {
+    if cookie.is_empty() {
+        return;
+    }
+    let values: Vec<_> = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter(|v| {
+            !v.to_str()
+                .unwrap_or_default()
+                .trim_start()
+                .starts_with("aws-cf-cd-id=")
+        })
+        .cloned()
+        .collect();
+    response.headers_mut().remove("set-cookie");
+    for value in values {
+        response.headers_mut().append("set-cookie", value);
+    }
+    let cookie = if https {
+        format!("{cookie}; Secure")
+    } else {
+        cookie.to_owned()
+    };
+    response.headers_mut().append(
+        "set-cookie",
+        cookie.parse().expect("generated session cookie"),
+    );
+    response.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
 }
 pub(super) fn dispatch(
     db: &Connection,
@@ -254,6 +338,7 @@ pub(super) fn dispatch(
             }
             let version = etag();
             db.execute("UPDATE cloudfront_continuous_deployment_policies SET document=?1,etag=?2 WHERE partition=?3 AND account=?4 AND id=?5",params![doc.to_string(),version,ctx.partition(),ctx.account,id])?;
+            db.execute("DELETE FROM cloudfront_deployment_sessions WHERE partition=?1 AND account=?2 AND policy=?3",params![ctx.partition(),ctx.account,id])?;
             Ok(Output::new("ContinuousDeploymentPolicy", doc).version(version))
         }
         ("DELETE", 2) => {

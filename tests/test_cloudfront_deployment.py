@@ -80,8 +80,8 @@ def test_policy_weight_validation_pagination_and_atomic_updates(emulator):
         for weight in [-0.1,0.16]:
             bad=copy.deepcopy(cfg);bad['TrafficConfig']['SingleWeightConfig']['Weight']=weight
             failure('InvalidArgument',api.update_continuous_deployment_policy,Id=pid,IfMatch=created['ETag'],ContinuousDeploymentPolicyConfig=bad)
-        bad=copy.deepcopy(cfg);bad['TrafficConfig']['SingleWeightConfig']['SessionStickinessConfig']={'IdleTTL':300,'MaximumTTL':300}
-        failure('NotImplemented',api.update_continuous_deployment_policy,Id=pid,IfMatch=created['ETag'],ContinuousDeploymentPolicyConfig=bad)
+        bad=copy.deepcopy(cfg);bad['TrafficConfig']['SingleWeightConfig']['SessionStickinessConfig']={'IdleTTL':601,'MaximumTTL':300}
+        failure('InvalidArgument',api.update_continuous_deployment_policy,Id=pid,IfMatch=created['ETag'],ContinuousDeploymentPolicyConfig=bad)
         assert api.get_continuous_deployment_policy(Id=pid)['ETag']==created['ETag']
         update(api,identifier,ContinuousDeploymentPolicyId=pid)
         failure('StagingDistributionInUse',api.create_continuous_deployment_policy,ContinuousDeploymentPolicyConfig=cfg)
@@ -101,3 +101,53 @@ def test_policy_weight_validation_pagination_and_atomic_updates(emulator):
         cfg['TrafficConfig']['SingleWeightConfig']['Weight']=0
         api.update_continuous_deployment_policy(Id=pid,IfMatch=created['ETag'],ContinuousDeploymentPolicyConfig=cfg)
         assert all(requests.get(url+'/zero',headers=headers,timeout=5).text.startswith('primary') for _ in range(5))
+
+
+def test_weighted_sessions_stick_expire_restart_and_preserve_origin_cookies(emulator):
+    import sqlite3
+    import time
+    with backend('primary') as primary,backend('staging') as staging:
+        process,url,db=emulator();api=client(url)
+        doc=api.create_distribution(DistributionConfig=config(port=primary[0]));identifier=doc['Distribution']['Id']
+        stage=api.copy_distribution(PrimaryDistributionId=identifier,Staging=True,IfMatch=doc['ETag'],CallerReference='sticky')['Distribution']
+        origins=copy.deepcopy(stage['DistributionConfig']['Origins']);origins['Items'][0]['CustomOriginConfig']['HTTPPort']=staging[0];update(api,stage['Id'],Origins=origins)
+        cfg=policy(stage['DomainName'],{'Type':'SingleWeight','SingleWeightConfig':{'Weight':0.15,'SessionStickinessConfig':{'IdleTTL':300,'MaximumTTL':600}}})
+        created=api.create_continuous_deployment_policy(ContinuousDeploymentPolicyConfig=cfg);pid=created['ContinuousDeploymentPolicy']['Id'];update(api,identifier,ContinuousDeploymentPolicyId=pid)
+        headers={'Host':doc['Distribution']['DomainName']}
+        sessions={}
+        for _ in range(120):
+            session=requests.Session();response=session.get(url+'/session',headers=headers,timeout=5)
+            sessions.setdefault(response.text.split('/')[0],session)
+            if len(sessions)==2:break
+        assert set(sessions)=={'primary','staging'}
+        tokens={label:session.cookies.get('aws-cf-cd-id') for label,session in sessions.items()}
+        for label,session in sessions.items():
+            for _ in range(6):
+                response=session.get(url+'/session',headers=headers,timeout=5)
+                assert response.text.startswith(label)
+                assert session.cookies.get('aws-cf-cd-id')==tokens[label]
+                assert response.headers['Cache-Control']=='private, no-store'
+        assert all('aws-cf-cd-id' not in row[2].get('cookie','') for origin in [primary,staging] for row in origin[2])
+        primary[1]['/cookies']={'headers':{'Set-Cookie':'application=kept; Path=/'}}
+        response=sessions['primary'].get(url+'/cookies',headers=headers,timeout=5)
+        assert sessions['primary'].cookies.get('application')=='kept'
+        assert len(response.raw.headers.getlist('Set-Cookie'))==2
+        primary[1]['/forged']={'headers':{'Set-Cookie':'aws-cf-cd-id=origin-forgery; Path=/'}}
+        sessions['primary'].get(url+'/forged',headers=headers,timeout=5)
+        assert sessions['primary'].cookies.get('aws-cf-cd-id')==tokens['primary']
+        process.kill();process.wait(timeout=10);emulator()
+        assert sessions['staging'].get(url+'/restart',headers=headers,timeout=5).text.startswith('staging')
+        # Simulate time passing in persisted sessions; avoid a five minute test sleep.
+        now=int(time.time())
+        with sqlite3.connect(db) as connection:
+            connection.execute('UPDATE cloudfront_deployment_sessions SET last_seen=? WHERE token=?',(now-301,tokens['primary']))
+            connection.execute('UPDATE cloudfront_deployment_sessions SET created=?,last_seen=? WHERE token=?',(now-601,now,tokens['staging']))
+        for label,session in sessions.items():
+            session.get(url+'/expired',headers=headers,timeout=5)
+            assert session.cookies.get('aws-cf-cd-id')!=tokens[label]
+        unknown=requests.get(url+'/unknown',headers={**headers,'Cookie':'aws-cf-cd-id=unknown'},timeout=5)
+        assert 'aws-cf-cd-id=unknown' not in unknown.headers['Set-Cookie']
+        cfg['TrafficConfig']['SingleWeightConfig']['Weight']=0
+        api.update_continuous_deployment_policy(Id=pid,IfMatch=created['ETag'],ContinuousDeploymentPolicyConfig=cfg)
+        with sqlite3.connect(db) as connection:assert connection.execute('SELECT COUNT(*) FROM cloudfront_deployment_sessions').fetchone()[0]==0
+        assert sessions['staging'].get(url+'/reset',headers=headers,timeout=5).text.startswith('primary')
