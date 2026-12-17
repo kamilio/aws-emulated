@@ -21,7 +21,11 @@ pub(super) fn expand(
     window: &Value,
     task: &Value,
     nodes: &BTreeMap<String, Value>,
+    db: &Connection,
+    ctx: &Context,
 ) -> Result<Vec<Value>, Error> {
+    #[cfg(not(feature = "resourcegroups"))]
+    let _ = (db, ctx);
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     let mut groups = Vec::new();
@@ -38,10 +42,53 @@ pub(super) fn expand(
                 .flatten()
                 .find(|target| target["WindowTargetId"] == *value)
                 .ok_or_else(missing)?;
-            if registered["ResourceType"] != "INSTANCE" {
-                return Err(Error::unsupported(
-                    "Maintenance window resource group targets",
-                ));
+            if registered["ResourceType"] == "RESOURCE_GROUP" {
+                #[cfg(not(feature = "resourcegroups"))]
+                return Err(Error::unsupported("Resource Groups module is disabled"));
+                #[cfg(feature = "resourcegroups")]
+                {
+                    let selectors = registered["Targets"]
+                        .as_array()
+                        .ok_or_else(|| invalid("Missing resource group selectors"))?;
+                    let mut names = Vec::new();
+                    let mut types = Vec::new();
+                    for selector in selectors {
+                        let values = selector["Values"]
+                            .as_array()
+                            .filter(|v| !v.is_empty())
+                            .ok_or_else(|| invalid("Missing resource group target values"))?;
+                        for value in values {
+                            let value = value
+                                .as_str()
+                                .filter(|v| !v.is_empty())
+                                .ok_or_else(|| invalid("Invalid resource group target value"))?;
+                            match selector["Key"].as_str() {
+                                Some("resource-groups:Name") => names.push(value),
+                                Some("resource-groups:ResourceTypeFilters") => types.push(value),
+                                _ => {
+                                    return Err(Error::unsupported(
+                                        "Maintenance window resource group selector",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if names.len() != 1 {
+                        return Err(invalid("One resource group name is required"));
+                    }
+                    for resource in crate::resourcegroups::maintenance_targets(db, ctx, names[0])? {
+                        if !types.is_empty()
+                            && !types.iter().any(|t| resource["ResourceType"] == *t)
+                        {
+                            continue;
+                        }
+                        let arn = required(&resource, "ResourceArn")?.to_owned();
+                        if seen.insert(arn.clone()) {
+                            targets.push((arn, Some(registered)));
+                        }
+                    }
+                    continue;
+                }
             }
             groups.push((
                 Some(registered),
@@ -91,14 +138,14 @@ pub(super) fn expand(
                 nodes
                     .get(id)
                     .is_some_and(|node| values.contains(&node["_Tags"][*key]))
-            }) && seen.insert(id)
+            }) && seen.insert(id.to_owned())
             {
-                targets.push((id, registered));
+                targets.push((id.to_owned(), registered));
             }
         }
     }
     if task["Targets"].as_array().is_none_or(Vec::is_empty) {
-        targets.push(("", None));
+        targets.push((String::new(), None));
     } else if targets.is_empty() {
         return Err(invalid("No matching maintenance window targets"));
     }
@@ -111,6 +158,18 @@ pub(super) fn expand(
         let window_target_id = registered
             .and_then(|target| target["WindowTargetId"].as_str())
             .unwrap_or("");
+        let target_type = registered
+            .and_then(|target| target["ResourceType"].as_str())
+            .unwrap_or("INSTANCE");
+        let resource_id = if target_type == "RESOURCE_GROUP" {
+            let resource = id.splitn(6, ':').nth(5).unwrap_or(&id);
+            resource
+                .split_once(['/', ':'])
+                .map(|(_, id)| id)
+                .unwrap_or(resource)
+        } else {
+            id.as_str()
+        };
         let substitutions = [
             ("WINDOW_ID", window["WindowId"].as_str().unwrap_or("")),
             (
@@ -121,9 +180,9 @@ pub(super) fn expand(
             ("WINDOW_EXECUTION_ID", required(task, "WindowExecutionId")?),
             ("TASK_EXECUTION_ID", required(task, "TaskExecutionId")?),
             ("INVOCATION_ID", invocation_id.as_str()),
-            ("TARGET_TYPE", if id.is_empty() { "" } else { "INSTANCE" }),
-            ("TARGET_ID", id),
-            ("RESOURCE_ID", id),
+            ("TARGET_TYPE", if id.is_empty() { "" } else { target_type }),
+            ("TARGET_ID", id.as_str()),
+            ("RESOURCE_ID", resource_id),
         ];
         let substitute = |text: &str| {
             PATTERN

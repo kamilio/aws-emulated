@@ -99,6 +99,20 @@ pub fn members(db: &Connection, ctx: &Context, group: &str) -> Result<Vec<String
         .map(|m| m.as_str().expect("member ARN").to_owned())
         .collect())
 }
+/// Resolve native local query membership inside a maintenance window transaction.
+#[cfg(feature = "ssm")]
+pub(crate) fn maintenance_targets(
+    db: &Connection,
+    ctx: &Context,
+    group: &str,
+) -> Result<Vec<Value>, Error> {
+    let doc = selected(db, ctx, &json!({"Group":group}))?;
+    let query = doc.get("ResourceQuery").ok_or_else(|| {
+        Error::unsupported("Maintenance window targets require a tag-query resource group")
+    })?;
+    query::local_search(db, ctx, &query::parse(query)?)
+}
+
 fn save(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
     db.execute(
         "UPDATE resource_groups SET document=?4 WHERE account=?1 AND region=?2 AND name=?3",

@@ -124,6 +124,62 @@ const TYPES: &[&str] = &[
     "AWS::EC2::CapacityReservation",
 ];
 
+#[cfg(feature = "ssm")]
+pub(super) fn local_search(
+    db: &Connection,
+    ctx: &Context,
+    query: &Value,
+) -> Result<Vec<Value>, Error> {
+    let types = query["ResourceTypeFilters"].as_array().unwrap();
+    let all = types.iter().any(|v| v == "AWS::AllSupported");
+    let mut rows = Vec::new();
+    for (service, _, enabled) in crate::tagging_catalog::OWNERS {
+        if !all
+            && !types
+                .iter()
+                .any(|t| resource_type_service(t.as_str().unwrap()) == Some(service))
+        {
+            continue;
+        }
+        if !enabled {
+            return Err(Error::unsupported(
+                "Maintenance window resource groups require local resource owners",
+            ));
+        }
+        for row in crate::tagging_catalog::catalog(db, ctx, service)? {
+            if let Some(row) = matching(query, &row) {
+                rows.push(row);
+            }
+        }
+    }
+    rows.sort_by(|a, b| a["ResourceArn"].as_str().cmp(&b["ResourceArn"].as_str()));
+    rows.dedup();
+    Ok(rows)
+}
+
+fn matching(query: &Value, row: &Value) -> Option<Value> {
+    let kind = TYPES
+        .iter()
+        .find(|t| catalog_type(t).is_some_and(|t| row["ResourceType"] == t))?;
+    let types = query["ResourceTypeFilters"].as_array().unwrap();
+    if !types.iter().any(|t| t == "AWS::AllSupported" || t == kind) {
+        return None;
+    }
+    let matches = query["TagFilters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .all(|filter| {
+            let Some(value) = row["Tags"].get(filter["Key"].as_str().unwrap()) else {
+                return false;
+            };
+            filter["Values"]
+                .as_array()
+                .is_none_or(|v| v.is_empty() || v.contains(value))
+        });
+    matches.then(|| json!({"ResourceArn":row["ResourceARN"],"ResourceType":kind}))
+}
+
 pub(super) async fn search(
     store: &Store,
     ctx: &Context,
@@ -175,29 +231,8 @@ pub(super) async fn search(
                 .as_array()
                 .ok_or_else(|| Error::internal("Invalid resource catalog"))?
             {
-                let Some(kind) = TYPES
-                    .iter()
-                    .find(|t| catalog_type(t).is_some_and(|t| row["ResourceType"] == t))
-                else {
-                    continue;
-                };
-                if !all && !types.iter().any(|t| t == kind) {
-                    continue;
-                }
-                let matches = query["TagFilters"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .all(|filter| {
-                        let Some(value) = row["Tags"].get(filter["Key"].as_str().unwrap()) else {
-                            return false;
-                        };
-                        filter["Values"]
-                            .as_array()
-                            .is_none_or(|v| v.is_empty() || v.contains(value))
-                    });
-                if matches {
-                    rows.push(json!({"ResourceArn":row["ResourceARN"],"ResourceType":kind}));
+                if let Some(row) = matching(query, row) {
+                    rows.push(row);
                 }
             }
             let next = response["Next"].as_str().unwrap_or_default();

@@ -72,11 +72,14 @@ fn record(ctx: &Context, service: &str, resource: &str, kind: &str, tags: Value)
     };
     json!({"ResourceARN":arn,"ResourceType":format!("{service}:{kind}"),"Tags":tags})
 }
-fn catalog(store: &Store, ctx: &Context, service: &str) -> Result<Vec<Value>, Error> {
+pub(crate) fn catalog(
+    db: &rusqlite::Connection,
+    ctx: &Context,
+    service: &str,
+) -> Result<Vec<Value>, Error> {
     if !enabled(service) {
         return Err(unavailable());
     }
-    let db = store.lock()?;
     let mut result = Vec::new();
     let query = match service {
         "sqs" => "SELECT name,tags FROM queues WHERE account=?1 AND region=?2",
@@ -189,7 +192,7 @@ pub async fn handle(
     }
     if action == "Catalog" {
         let after = input["After"].as_str().unwrap_or_default();
-        let mut entries: Vec<_> = catalog(store, ctx, service)?
+        let mut entries: Vec<_> = catalog(&*store.lock()?, ctx, service)?
             .into_iter()
             .filter(|v| v["ResourceARN"].as_str().is_some_and(|a| a > after))
             .take(101)
@@ -206,7 +209,7 @@ pub async fn handle(
     let arn = required(input, "ResourceARN")?;
     // Existence, account, partition, region and resource type are checked against the
     // owner's catalog before invoking its normal handler. Never create ghost tags.
-    if !catalog(store, ctx, service)?
+    if !catalog(&*store.lock()?, ctx, service)?
         .iter()
         .any(|v| v["ResourceARN"] == arn)
     {
