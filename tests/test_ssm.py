@@ -102,7 +102,7 @@ def test_failed_updates_are_atomic_and_version_writes_are_serialized(emulator):
     _, endpoint, _ = emulator()
     ssm = client(endpoint)
     ssm.put_parameter(Name="/counter", Type="String", Value="1", AllowedPattern="[0-9]+")
-    for arguments, code in [({"Value": "invalid"}, "ParameterPatternMismatchException"), ({"Value": "2", "Tier": "Advanced"}, "NotImplemented"), ({"Value": "2", "AllowedPattern": "["}, "InvalidAllowedPatternException"), ({"Value": "2", "Type": "SecureString"}, "NotImplemented")]:
+    for arguments, code in [({"Value": "invalid"}, "ParameterPatternMismatchException"), ({"Value": "2", "Tier": "Unknown"}, "ValidationException"), ({"Value": "2", "AllowedPattern": "["}, "InvalidAllowedPatternException"), ({"Value": "2", "Type": "SecureString"}, "NotImplemented")]:
         with pytest.raises(ClientError) as error:
             ssm.put_parameter(Name="/counter", Overwrite=True, **arguments)
         assert error.value.response["Error"]["Code"] == code

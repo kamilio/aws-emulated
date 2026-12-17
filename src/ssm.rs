@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 pub mod events;
 mod public;
+mod settings;
 mod authorization;
 mod reference;
 #[cfg(feature = "discovery")]
@@ -77,6 +78,9 @@ fn handle_inner(
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
+        "GetServiceSetting" | "UpdateServiceSetting" | "ResetServiceSetting" => {
+            settings::handle(&tx, ctx, action, input)?
+        }
         "PutParameter" => put(&tx, ctx, input)?,
         "GetParameter" => {
             json!({"Parameter":get_parameter(&tx,ctx,required(input,"Name")?,decrypt)?})
@@ -430,7 +434,6 @@ fn prepare_put(
         "Type",
         "Description",
         "AllowedPattern",
-        "Tier",
         "DataType",
         "KeyId",
     ] {
@@ -441,6 +444,8 @@ fn prepare_put(
             parameter[field] = value.clone();
         }
     }
+    let value = required(input, "Value")?;
+    parameter["Tier"] = json!(settings::tier(db, ctx, input, old.as_ref(), value.len())?);
     let kind = required(&parameter, "Type")?;
     if !matches!(kind, "String" | "StringList" | "SecureString") {
         return Err(invalid("Invalid parameter type"));
@@ -448,10 +453,8 @@ fn prepare_put(
     if old.as_ref().is_some_and(|old| old["Type"] != kind) {
         return Err(Error::unsupported("Changing a parameter type"));
     }
-    if parameter["Tier"] != "Standard" {
-        return Err(Error::unsupported(
-            "Advanced SSM parameters and Intelligent-Tiering",
-        ));
+    if kind == "SecureString" && parameter["Tier"] == "Advanced" {
+        return Err(Error::unsupported("Advanced SecureString parameters"));
     }
     if !matches!(
         parameter["DataType"].as_str(),
@@ -492,13 +495,6 @@ fn prepare_put(
     }
     if kind != "SecureString" && parameter.get("KeyId").is_some() {
         return Err(invalid("KeyId is only valid for SecureString"));
-    }
-    let value = required(input, "Value")?;
-    if value.len() > 4096 {
-        return Err(Error::new(
-            "ParameterLimitExceeded",
-            "Standard parameter values cannot exceed 4096 bytes",
-        ));
     }
     if value.contains("{{") || value.contains("}}") {
         return Err(invalid("Parameter references are not supported in values"));
@@ -577,7 +573,7 @@ fn commit_put(db: &Connection, ctx: &Context, parameter: &Value, value: &str) ->
     save(db, ctx, parameter)?;
     save_version(db, ctx, &version)?;
     events::changed(db,ctx,if parameter["Version"]==1 {"Create"} else {"Update"},parameter)?;
-    Ok(json!({"Version":parameter["Version"],"Tier":"Standard"}))
+    Ok(json!({"Version":parameter["Version"],"Tier":parameter["Tier"]}))
 }
 
 fn load(db: &Connection, ctx: &Context, name: &str) -> Result<Value, Error> {
