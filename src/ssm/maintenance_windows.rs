@@ -47,7 +47,7 @@ fn project(doc: &Value, fields: &[&str]) -> Value {
             .collect(),
     )
 }
-fn validate(input: &Value) -> Result<(), Error> {
+fn validate(action: &str, input: &Value) -> Result<(), Error> {
     for (key, min, max) in [
         ("Name", 3, 128),
         ("Description", 1, 128),
@@ -108,7 +108,11 @@ fn validate(input: &Value) -> Result<(), Error> {
             return Err(invalid("Invalid WindowTargetId"));
         }
     }
-    if let Some(v) = input.get("ResourceType") {
+    if matches!(
+        action,
+        "RegisterTargetWithMaintenanceWindow" | "DescribeMaintenanceWindowsForTarget"
+    ) && let Some(v) = input.get("ResourceType")
+    {
         if v != "INSTANCE" && v != "RESOURCE_GROUP" {
             return Err(invalid("Invalid ResourceType"));
         }
@@ -242,7 +246,7 @@ pub(super) fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    validate(input)?;
+    validate(action, input)?;
     let token = if matches!(
         action,
         "CreateMaintenanceWindow" | "RegisterTargetWithMaintenanceWindow"

@@ -5,11 +5,15 @@ import sqlite3
 from test_eks import client, rejects
 
 
-def seed(database, name='app'):
-    document = {'name': name, 'status': 'ACTIVE', 'resourcesVpcConfig': {'subnetIds': ['subnet-0123456789abcdef0']}}
+def seed(database, endpoint, name='app'):
+    ec2 = client(endpoint,'ec2')
+    vpc = ec2.create_vpc(CidrBlock='10.80.0.0/16')['Vpc']['VpcId']
+    subnet = ec2.create_subnet(VpcId=vpc, CidrBlock='10.80.1.0/24')['Subnet']['SubnetId']
+    document = {'name': name, 'status': 'ACTIVE', 'resourcesVpcConfig': {'vpcId': vpc, 'subnetIds': [subnet]}}
     with sqlite3.connect(database) as db:
         db.execute('INSERT INTO eks_clusters(account,region,name,document,internal) VALUES(?,?,?,?,?)',
                    ('000000000000', 'us-east-1', name, json.dumps(document), json.dumps({'id': name})))
+    return subnet
 
 
 def request(name='web'):
@@ -20,12 +24,12 @@ def request(name='web'):
 
 def test_fargate_lifecycle_tags_pagination_and_persistence(emulator):
     process, endpoint, database = emulator()
-    seed(database)
+    subnet = seed(database, endpoint)
     api = client(endpoint)
     args = dict(request(), clientRequestToken='stable', tags={'stage': 'dev'})
     profile = api.create_fargate_profile(**args)['fargateProfile']
     assert profile['status'] == 'ACTIVE'
-    assert profile['subnets'] == ['subnet-0123456789abcdef0']
+    assert profile['subnets'] == [subnet]
     assert profile['selectors'] == args['selectors']
     assert '/app/web/' in profile['fargateProfileArn']
     assert api.create_fargate_profile(**args)['fargateProfile'] == profile
@@ -35,7 +39,7 @@ def test_fargate_lifecycle_tags_pagination_and_persistence(emulator):
     page = api.list_fargate_profiles(clusterName='app', maxResults=1)
     assert page['fargateProfileNames'] == ['batch']
     assert api.list_fargate_profiles(clusterName='app', nextToken=page['nextToken'])['fargateProfileNames'] == ['web']
-    seed(database, 'other')
+    seed(database, endpoint, 'other')
     rejects(api.list_fargate_profiles, clusterName='other', nextToken=page['nextToken'])
     rejects(api.list_fargate_profiles, clusterName='app', nextToken='invalid')
     arn = profile['fargateProfileArn']
@@ -48,6 +52,9 @@ def test_fargate_lifecycle_tags_pagination_and_persistence(emulator):
     rejects(api.delete_cluster, 'ResourceInUseException', name='app')
     process.terminate()
     process.wait(timeout=20)
+    # Synthetic clusters have no Kubernetes runtime to recover.
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE eks_clusters SET document=json_set(document,'$.status','FAILED')")
     _, endpoint, _ = emulator()
     api = client(endpoint)
     assert api.describe_fargate_profile(clusterName='app', fargateProfileName='web')['fargateProfile']['tags'] == {'team': 'platform'}
@@ -56,13 +63,15 @@ def test_fargate_lifecycle_tags_pagination_and_persistence(emulator):
         rejects(api.describe_fargate_profile, 'ResourceNotFoundException', clusterName='app', fargateProfileName=name)
     assert api.list_fargate_profiles(clusterName='app')['fargateProfileNames'] == []
     rejects(api.list_tags_for_resource, 'ResourceNotFoundException', resourceArn=arn)
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE eks_clusters SET document=json_set(document,'$.status','ACTIVE') WHERE name='app'")
     recreated = api.create_fargate_profile(**request())['fargateProfile']
     assert recreated['fargateProfileArn'] != arn
 
 
 def test_fargate_validation_and_atomic_tags(emulator):
     _, endpoint, database = emulator()
-    seed(database)
+    subnet = seed(database, endpoint)
     api = client(endpoint)
     for changes in [
         {'fargateProfileName': 'eks-reserved'}, {'fargateProfileName': 'invalid/name'},
