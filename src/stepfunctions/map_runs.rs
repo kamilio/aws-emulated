@@ -255,7 +255,7 @@ pub(super) fn run(
                     context,
                     &variables,
                 )?,
-                "STATE_DATA".into(),
+                json!("STATE_DATA"),
             )
         };
         let items = items.as_array().ok_or_else(|| {
@@ -728,7 +728,16 @@ fn selected_item(
         .get("ItemSelector")
         .or_else(|| state.get("Parameters"))
     {
-        context["Map"] = json!({"Item":{"Index":index,"Value":item,"Source":internal.get("source").cloned().unwrap_or(json!("STATE_DATA"))}});
+        let source = match internal.get("source") {
+            Some(Value::Object(source)) => {
+                let ranges = source["ranges"].as_array().expect("source ranges");
+                let position = ranges.partition_point(|range| range["start"].as_u64().unwrap() <= index as u64);
+                ranges[position - 1]["source"].clone()
+            },
+            Some(source) => source.clone(),
+            None => json!("STATE_DATA"),
+        };
+        context["Map"] = json!({"Item":{"Index":index,"Value":item,"Source":source}});
         data::template(selector, &internal["input"], context, variables)
     } else {
         Ok(item.clone())
