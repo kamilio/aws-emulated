@@ -631,6 +631,10 @@ pub(crate) fn publish(
             }
         }
         let raw = subscription["Attributes"]["RawMessageDelivery"] == "true";
+        // Raw SQS deliveries have a ten-attribute ceiling. Other subscribers still receive the message.
+        if raw && protocol == "sqs" && attributes.as_object().is_some_and(|attrs| attrs.len() > 10) {
+            continue;
+        }
         let mut delivery = if raw {
             json!({"MessageBody":selected,"MessageAttributes":attributes})
         } else {
