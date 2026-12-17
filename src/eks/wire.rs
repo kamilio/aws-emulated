@@ -142,6 +142,15 @@ async fn request(
             input["policyArn"] = json!(policy);
             "DisassociateAccessPolicy"
         }
+        ("GET" | "POST", ["clusters", name, "fargate-profiles"]) => {
+            input["clusterName"] = json!(name);
+            if method == Method::GET { "ListFargateProfiles" } else { "CreateFargateProfile" }
+        }
+        ("GET" | "DELETE", ["clusters", name, "fargate-profiles", profile]) => {
+            input["clusterName"] = json!(name);
+            input["fargateProfileName"] = json!(profile);
+            if method == Method::GET { "DescribeFargateProfile" } else { "DeleteFargateProfile" }
+        }
         ("GET" | "POST", ["clusters", name, "node-groups"]) => {
             input["clusterName"] = json!(name);
             if method == Method::GET {

@@ -11,6 +11,7 @@ pub fn signing_keys(store: &Store, input: &Value) -> Result<Value, Error> {
 use std::collections::BTreeSet;
 
 mod access;
+mod fargate;
 #[cfg(feature = "discovery")]
 mod discovered;
 #[cfg(feature = "discovery")]
@@ -166,6 +167,7 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "CreateFargateProfile" | "DescribeFargateProfile" | "ListFargateProfiles" | "DeleteFargateProfile" => fargate::handle(&tx, ctx, action, input)?,
         "CreateNodegroup"
         | "DescribeNodegroup"
         | "ListNodegroups"
@@ -408,6 +410,8 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
                 return Err(invalid("Cluster deletion protection is enabled"));
             }
             let groups:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM eks_nodegroups WHERE account=?1 AND region=?2 AND cluster=?3)",params![ctx.account,ctx.region,doc["name"].as_str()],|r|r.get(0))?;
+            let profiles: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM eks_fargate_profiles WHERE account=?1 AND region=?2 AND cluster=?3)", params![ctx.account,ctx.region,doc["name"].as_str()], |r|r.get(0))?;
+            if profiles { return Err(in_use("Delete the cluster's Fargate profiles first")); }
             if groups {
                 return Err(in_use("Delete the cluster's node groups first"));
             }
@@ -456,7 +460,9 @@ fn handle_inner(store: &Store, ctx: &Context, action: &str, input: &Value, princ
             result
         }
         "TagResource" | "UntagResource" | "ListTagsForResource" => {
-            if required(input, "resourceArn")?.contains(":nodegroup/") {
+            if required(input, "resourceArn")?.contains(":fargateprofile/") {
+                fargate::tag(&tx, ctx, action, input)?
+            } else if required(input, "resourceArn")?.contains(":nodegroup/") {
                 nodegroups::tag(&tx, ctx, action, input)?
             } else if required(input, "resourceArn")?.contains(":access-entry/") {
                 access::tag(&tx, ctx, action, input)?
