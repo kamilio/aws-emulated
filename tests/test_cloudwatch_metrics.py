@@ -192,7 +192,16 @@ def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulat
     assert requests.get(endpoint + '/health', timeout=5).json()['services'] == {'cloudwatch': 'running'}
     with sqlite3.connect(state) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert tables == {'cloudwatch_metrics', 'cloudwatch_samples', 'cloudwatch_metric_streams', 'cloudwatch_stream_records', 'cloudwatch_dashboards', 'cloudwatch_alarms', 'cloudwatch_alarm_history', 'cloudwatch_alarm_actions', 'cloudwatch_scaling_firings', 'sqlite_sequence'}
+    # cli enables discovery; service-owned receipt, mute and tracking state belongs to CloudWatch.
+    assert tables == {
+        'cloudwatch_alarm_actions', 'cloudwatch_alarm_history', 'cloudwatch_alarm_suppression',
+        'cloudwatch_alarms', 'cloudwatch_dashboards', 'cloudwatch_deleted_scaling_policies',
+        'cloudwatch_log_samples', 'cloudwatch_metric_receipts', 'cloudwatch_metric_streams',
+        'cloudwatch_metrics', 'cloudwatch_mute_rules', 'cloudwatch_muted_alarms',
+        'cloudwatch_remote_tracking_alarms', 'cloudwatch_samples', 'cloudwatch_scaling_firings',
+        'cloudwatch_stream_records', 'cloudwatch_tracking_updates', 'discovered_credentials',
+        'sqlite_sequence',
+    }
     api = client(endpoint)
     start = timestamp()
     api.put_metric_data(Namespace='Development', MetricData=[{'MetricName': 'Requests', 'Value': 42, 'Timestamp': start}])
