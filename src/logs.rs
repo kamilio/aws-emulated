@@ -19,6 +19,7 @@ pub use exports::start_worker as start_export_worker;
 mod emf;
 mod filter;
 mod fields;
+mod aggregate;
 mod sources;
 mod live;
 mod lookup;
@@ -289,6 +290,7 @@ fn dispatch_prepared(
         "DescribeLogGroups" | "ListLogGroups" => describe_groups(db, ctx, action, input)?,
         "GetLogGroupFields" => fields::describe(db, ctx, input, prepared)?,
         "GetLogFields" => sources::describe(db, ctx, input)?,
+        "ListAggregateLogGroupSummaries" => aggregate::list(db,ctx,input)?,
         "DeleteLogGroup" => {
             let (id, group) = group(db, ctx, required(input, "logGroupName")?)?;
             if group["deletionProtectionEnabled"] == true {
@@ -529,9 +531,9 @@ fn describe_groups(
     input: &Value,
 ) -> Result<Value, Error> {
     let listing = action == "ListLogGroups";
-    if listing && (input.get("fieldIndexNames").is_some() || input.get("dataSources").is_some()) {
+    if listing && input.get("fieldIndexNames").is_some() {
         return Err(Error::unsupported(
-            "Log group field-index and data-source filters",
+            "Log group field-index filters",
         ));
     }
     if input["includeLinkedAccounts"] == true || input.get("accountIdentifiers").is_some() {
@@ -542,27 +544,8 @@ fn describe_groups(
     if prefix.is_some() && pattern.is_some() {
         return Err(invalid("Specify a name prefix or pattern, not both"));
     }
-    let expression = if listing {
-        pattern
-            .map(|pattern| {
-                let parts: Vec<_> = pattern.split('|').collect();
-                if parts.len() > 5
-                    || parts.iter().any(|part| {
-                        let part = part.strip_prefix('^').unwrap_or(part);
-                        !(3..=24).contains(&part.len())
-                            || !part
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b".-_/#".contains(&b))
-                    })
-                {
-                    return Err(invalid("Invalid logGroupNamePattern"));
-                }
-                regex::Regex::new(pattern).map_err(|_| invalid("Invalid logGroupNamePattern"))
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let expression = if listing {fields::name_pattern(pattern)?} else {None};
+    let data_sources = if listing {aggregate::patterns(input)?} else {(vec![],vec![])};
     let tags = if listing {
         fields::tag_filters(input)?
     } else {
@@ -612,8 +595,9 @@ fn describe_groups(
         {
             continue;
         }
-        if !tags.is_empty() && !fields::matches_tags(&tags, &serde_json::from_str(&saved_tags)?) {
-            continue;
+        if !tags.is_empty() || !data_sources.0.is_empty() || !data_sources.1.is_empty() {
+            let saved_tags:Value=serde_json::from_str(&saved_tags)?;
+            if !fields::matches_tags(&tags,&saved_tags) || !aggregate::matches(&data_sources,&saved_tags) {continue;}
         }
         if identifiers.is_some_and(|ids| {
             !ids.iter()

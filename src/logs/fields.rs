@@ -149,3 +149,23 @@ pub(super) fn describe(
         json!({"logGroupFields":counts.into_iter().map(|(name,count)|json!({"name":name,"percent":count*100/total})).collect::<Vec<_>>()}),
     )
 }
+
+pub(super) fn name_pattern(pattern: Option<&str>) -> Result<Option<Regex>, Error> {
+    pattern
+        .map(|pattern| {
+            let parts: Vec<_> = pattern.split('|').collect();
+            if parts.len() > 5
+                || parts.iter().any(|part| {
+                    let part = part.strip_prefix('^').unwrap_or(part);
+                    !(3..=24).contains(&part.len())
+                        || !part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-_/#".contains(&b))
+                })
+            {
+                return Err(invalid("Invalid logGroupNamePattern"));
+            }
+            Regex::new(pattern).map_err(|_| invalid("Invalid logGroupNamePattern"))
+        })
+        .transpose()
+}

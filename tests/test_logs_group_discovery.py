@@ -33,13 +33,15 @@ def test_list_log_groups_filters_shape_pagination_and_scope(emulator):
     with pytest.raises(ClientError):api.list_log_groups(nextToken=token)
     for params in [{'logGroupNamePattern':'ab'},{'logGroupNamePattern':'^abc|^def|ghi|jkl|mno|pqr'},
                    {'limit':1001},{'limit':0},{'logGroupTags':[]},{'includeLinkedAccounts':True},
-                   {'fieldIndexNames':['jobId']},{'dataSources':[{'name':'jobs'}]}]:
+                   {'fieldIndexNames':['jobId']},{'dataSources':[]}]:
         with pytest.raises(ClientError):api.list_log_groups(**params)
     for i in range(52):api.create_log_group(logGroupName=f'bulk-{i:03}')
     page=api.list_log_groups(logGroupNamePattern='^bulk')
     assert len(page['logGroups']) == 50 and page['nextToken']
     assert len(api.list_log_groups(logGroupNamePattern='^bulk',limit=1000)['logGroups']) == 52
     assert api.list_log_groups(logGroupClass='ESSENTIALS')['logGroups'] == []
+    assert api.list_log_groups(dataSources=[{'name':'jobs'}])['logGroups'] == []
+    assert len(api.list_log_groups(dataSources=[{'name':'Unknown','type':'Unknown'}],limit=1000)['logGroups']) == 56
 
 
 def test_get_log_group_fields_uses_event_windows_nested_fields_and_pagination(emulator):
