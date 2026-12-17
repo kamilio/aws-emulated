@@ -73,6 +73,38 @@ def test_native_python_context_versions_logs_and_cleanup(native, name):
     assert directories(database) == []
 
 
+@pytest.mark.parametrize('environment', [{}, {'Variables': {}}])
+def test_native_clear_environment_preserves_published_version(native, name, environment):
+    _, api, _ = native
+    source = 'import os\ndef handler(event, context):\n return os.environ.get("GREETING")\n'
+    native_create(api, name, source, Publish=True,
+                  Environment={'Variables': {'GREETING': 'hello'}})
+    try:
+        assert invoke(api, name)[1] == 'hello'
+        assert invoke(api, name, Qualifier='1')[1] == 'hello'
+        updated = api.update_function_configuration(FunctionName=name, Environment=environment)
+        assert 'Environment' not in updated
+        assert 'Environment' not in api.get_function_configuration(FunctionName=name)
+        assert invoke(api, name)[1] is None
+        assert invoke(api, name, Qualifier='1')[1] == 'hello'
+        version = api.publish_version(FunctionName=name)['Version']
+        assert invoke(api, name, Qualifier=version)[1] is None
+    finally:
+        api.delete_function(FunctionName=name)
+
+
+def test_native_create_empty_environment(native, name):
+    _, api, _ = native
+    created = native_create(api, name, Environment={})
+    try:
+        assert 'Environment' not in created
+        response, value = invoke(api, name)
+        assert 'FunctionError' not in response, value
+        assert value['greeting'] is None
+    finally:
+        api.delete_function(FunctionName=name)
+
+
 @pytest.mark.parametrize('extension,source', [
     ('js', "exports.handler = async (event, ctx) => { console.log('node-output'); return {event, version:ctx.functionVersion, remaining:ctx.getRemainingTimeInMillis()}; };"),
     ('mjs', "export async function handler(event, ctx) { console.log('node-output'); return {event, version:ctx.functionVersion, remaining:ctx.getRemainingTimeInMillis()}; }"),

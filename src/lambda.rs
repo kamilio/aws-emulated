@@ -798,11 +798,19 @@ fn configuration(
         return Err(invalid("Description must be at most 256 bytes"));
     }
     if let Some(environment) = config.get("Environment") {
-        let vars = environment["Variables"]
+        let environment = environment
             .as_object()
-            .ok_or_else(|| invalid("Environment.Variables must be an object"))?;
+            .ok_or_else(|| invalid("Environment must be an object"))?;
+        let vars = environment
+            .get("Variables")
+            .map(|variables| {
+                variables
+                    .as_object()
+                    .ok_or_else(|| invalid("Environment.Variables must be an object"))
+            })
+            .transpose()?;
         let mut size = 0;
-        for (key, value) in vars {
+        for (key, value) in vars.into_iter().flatten() {
             if key.len() < 2
                 || !key.as_bytes()[0].is_ascii_alphabetic()
                 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -836,7 +844,7 @@ fn configuration(
         if size > 4096 {
             return Err(invalid("Environment exceeds 4 KiB"));
         }
-        if vars.is_empty() {
+        if vars.is_none_or(|variables| variables.is_empty()) {
             config
                 .as_object_mut()
                 .expect("config")
