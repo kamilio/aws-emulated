@@ -330,6 +330,43 @@ pub(super) async fn cleanup_source(
     Ok(())
 }
 
+fn validate_promotion_backup_window(window: &str, maintenance: &str) -> Result<(), Error> {
+    fn minute(value: &str) -> Option<u32> {
+        let bytes = value.as_bytes();
+        if bytes.len() != 5 || bytes[2] != b':'
+            || ![bytes[0], bytes[1], bytes[3], bytes[4]].iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let hour = value[..2].parse::<u32>().ok()?;
+        let minute = value[3..].parse::<u32>().ok()?;
+        (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+    }
+    fn weekly_minute(value: &str) -> Option<u32> {
+        let (day, time) = value.split_once(':')?;
+        let day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+            .iter().position(|candidate| *candidate == day)?;
+        Some(day as u32 * 1440 + minute(time)?)
+    }
+    let (start, end) = window.split_once('-')
+        .and_then(|(start, end)| Some((minute(start)?, minute(end)?)))
+        .ok_or_else(|| invalid("PreferredBackupWindow must use hh24:mi-hh24:mi"))?;
+    let duration = (end + 1440 - start) % 1440;
+    if duration < 30 {
+        return Err(invalid("PreferredBackupWindow must be at least 30 minutes"));
+    }
+    let (maintenance_start, maintenance_end) = maintenance.split_once('-')
+        .and_then(|(start, end)| Some((weekly_minute(start)?, weekly_minute(end)?)))
+        .ok_or_else(|| invalid("Invalid PreferredMaintenanceWindow"))?;
+    let maintenance_duration = (maintenance_end + 10080 - maintenance_start) % 10080;
+    if (0..maintenance_duration).any(|offset| {
+        (maintenance_start + offset + 1440 - start) % 1440 < duration
+    }) {
+        return Err(invalid("PreferredBackupWindow must not overlap PreferredMaintenanceWindow"));
+    }
+    Ok(())
+}
+
 pub(super) async fn promote(
     runtime: &Databases,
     store: &Store,
@@ -361,6 +398,9 @@ pub(super) async fn promote(
         ) {
             return Err(Error::unsupported(&format!("PromoteReadReplica {key}")));
         }
+    }
+    if let Some(window) = text(input, "PreferredBackupWindow") {
+        validate_promotion_backup_window(window, required(doc, "PreferredMaintenanceWindow")?)?;
     }
     doc["Local"]["Promotion"] = json!({"BackupRetentionPeriod":crate::rds::backups::retention(input,1)?,"PreferredBackupWindow":text(input,"PreferredBackupWindow").map(Value::from).unwrap_or_else(||doc["PreferredBackupWindow"].clone())});
     doc["DBInstanceStatus"] = json!("modifying");
@@ -563,4 +603,25 @@ pub(super) async fn recover(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_promotion_backup_window;
+
+    #[test]
+    fn promotion_backup_windows_handle_midnight_and_week_boundaries() {
+        for (backup, maintenance, valid) in [
+            ("00:30-01:00", "sun:01:00-sun:01:30", true),
+            ("01:30-02:00", "sun:01:00-sun:01:30", true),
+            ("23:45-00:15", "sun:23:30-mon:00:00", false),
+            ("00:00-00:30", "sun:23:45-mon:00:15", false),
+            ("00:15-00:45", "sun:23:45-mon:00:15", true),
+            ("23:15-23:45", "sun:23:45-mon:00:15", true),
+            ("00:00-00:30", "mon:12:00-wed:12:00", false),
+        ] {
+            assert_eq!(validate_promotion_backup_window(backup, maintenance).is_ok(), valid,
+                "{backup} versus {maintenance}");
+        }
+    }
 }

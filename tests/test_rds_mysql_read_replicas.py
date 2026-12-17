@@ -106,3 +106,32 @@ def test_failed_native_clone_removes_replica_and_source_link(emulator,mysql,tmp_
     replica=api.create_db_instance_read_replica(DBInstanceIdentifier='replica',SourceDBInstanceIdentifier='source')['DBInstance']
     assert sql(mysql,state,replica['Endpoint'],'SELECT @@super_read_only')=='1'
     for name in ['replica','source']:api.delete_db_instance(DBInstanceIdentifier=name,SkipFinalSnapshot=True)
+
+
+def test_promotion_validates_backup_window_before_detaching(emulator,mysql):
+    from test_rds import error
+    _,endpoint,state=emulator('--mysql-server',mysql[0],'--mysql-client',mysql[1]);api=client(endpoint)
+    source=create(api,DBInstanceIdentifier='source',BackupRetentionPeriod=1)
+    sql(mysql,state,source['Endpoint'],'CREATE TABLE saved(value INT PRIMARY KEY); INSERT INTO saved VALUES(1)')
+    replica=api.create_db_instance_read_replica(DBInstanceIdentifier='replica',SourceDBInstanceIdentifier='source')['DBInstance']
+    # The default maintenance window is sun:01:00-sun:01:30.
+    for window in ['bad','1:00-02:00','24:00-24:30','00:60-01:30',
+                   '02:00-02:29','02:00-02:00','23:50-00:10','00:45-01:15',
+                   '01:15-01:45','00:00-02:00','01:15-00:15']:
+        error('InvalidParameterValue',api.promote_read_replica,
+            DBInstanceIdentifier='replica',BackupRetentionPeriod=0,PreferredBackupWindow=window)
+        current=api.describe_db_instances(DBInstanceIdentifier='replica')['DBInstances'][0]
+        assert current['DBInstanceStatus']=='available'
+        assert current['ReadReplicaSourceDBInstanceIdentifier']=='source'
+        assert current['PreferredBackupWindow']==replica['PreferredBackupWindow']
+        assert 'Promotion' not in catalog(state,'replica')['Local']
+    assert api.describe_db_instances(DBInstanceIdentifier='source')['DBInstances'][0]['ReadReplicaDBInstanceIdentifiers']==['replica']
+    sql(mysql,state,source['Endpoint'],'INSERT INTO saved VALUES(2)')
+    wait_rows(mysql,state,replica,'1,2')
+    assert 'read-only' in sql(mysql,state,replica['Endpoint'],'INSERT INTO saved VALUES(99)',success=False)
+    promoted=api.promote_read_replica(DBInstanceIdentifier='replica',BackupRetentionPeriod=0,
+        PreferredBackupWindow='23:45-00:15')['DBInstance']
+    assert promoted['PreferredBackupWindow']=='23:45-00:15'
+    assert 'ReadReplicaSourceDBInstanceIdentifier' not in promoted
+    sql(mysql,state,replica['Endpoint'],'INSERT INTO saved VALUES(3)')
+    for name in ['replica','source']:api.delete_db_instance(DBInstanceIdentifier=name,SkipFinalSnapshot=True)
