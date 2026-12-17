@@ -18,6 +18,13 @@ pub(in crate::ec2::instances) fn protect_instance(
     ctx: &Context,
     id: &str,
 ) -> Result<(), Error> {
+    let snapshots_busy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='snapshot' AND json_extract(attributes,'$.operation')='create' AND json_extract(attributes,'$.sourceInstance')=?3)", params![ctx.account,ctx.region,id], |r| r.get(0))?;
+    if snapshots_busy {
+        return Err(Error::new(
+            "DependencyViolation",
+            "A multi-volume snapshot still needs this instance",
+        ));
+    }
     let busy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='image' AND json_extract(attributes,'$.operation')='capture' AND json_extract(attributes,'$.instance')=?3)",params![ctx.account,ctx.region,id],|r|r.get(0))?;
     if busy {
         return Err(Error::new(

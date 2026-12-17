@@ -5,6 +5,7 @@ pub(super) fn handles(action: &str) -> bool {
     matches!(
         action,
         "CreateSnapshot"
+            | "CreateSnapshots"
             | "CopySnapshot"
             | "DescribeSnapshots"
             | "DeleteSnapshot"
@@ -86,6 +87,18 @@ pub(super) async fn handle(
         };
     }
     let _operation = app.store.ec2_operations.lock().await;
+    if action == "CreateSnapshots" {
+        let ids = create_many(app, ctx, input)?;
+        for id in &ids {
+            complete(app, ctx, id).await?;
+        }
+        let db = app.store.lock()?;
+        let snapshots = ids
+            .iter()
+            .map(|id| load(&db, ctx, "snapshot", id))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(json!({"snapshotSet": snapshots}));
+    }
     let id = if action == "DeleteSnapshot" {
         let id = required(input, "SnapshotId")?;
         let mut db = app.store.lock()?;
@@ -123,6 +136,120 @@ pub(super) async fn handle(
         load(&db, ctx, "snapshot", &id)
     }
 }
+fn create_many(app: &App, ctx: &Context, input: &Value) -> Result<Vec<String>, Error> {
+    for key in ["OutpostArn", "Location"] {
+        if input.get(key).is_some() && !(key == "Location" && input[key] == "regional") {
+            return Err(Error::unsupported(&format!("Multi-volume snapshot {key}")));
+        }
+    }
+    let iid = required(input, "InstanceSpecification.InstanceId")?;
+    let exclude_boot = input["InstanceSpecification.ExcludeBootVolume"]
+        .as_str()
+        .map(boolean)
+        .transpose()?
+        .unwrap_or(false);
+    let exclusions = values(input, "InstanceSpecification.ExcludeDataVolumeId");
+    if exclusions.len() > 128 {
+        return Err(invalid("At most 128 data volumes can be excluded"));
+    }
+    let copy_tags = match input["CopyTagsFromSource"].as_str() {
+        None => false,
+        Some("volume") => true,
+        Some(_) => return Err(invalid("CopyTagsFromSource must be volume")),
+    };
+    for spec in indexed(input, "TagSpecification") {
+        if spec["ResourceType"] != "snapshot" {
+            return Err(invalid("CreateSnapshots tags must target snapshots"));
+        }
+    }
+    let explicit_tags = tags(input, "snapshot")?;
+    let description = input["Description"].as_str().unwrap_or_default();
+    if description.chars().count() > 255 {
+        return Err(invalid("Snapshot description exceeds 255 characters"));
+    }
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    let instance = load(&tx, ctx, "instance", iid)?;
+    images::protect_instance(&tx, ctx, iid)?;
+    if instance["instanceState"]["name"] == "running" {
+        return Err(Error::unsupported(
+            "Multi-volume snapshots of running instances",
+        ));
+    }
+    if instance["instanceState"]["name"] != "stopped" {
+        return Err(Error::new(
+            "IncorrectState",
+            "The source instance must be stopped",
+        ));
+    }
+    let mappings = instance["blockDeviceMapping"]
+        .as_array()
+        .ok_or_else(|| invalid("Instance has no EBS volumes"))?;
+    let root = mappings
+        .iter()
+        .find(|v| v["deviceName"] == instance["rootDeviceName"])
+        .and_then(|v| v["ebs"]["volumeId"].as_str());
+    for id in &exclusions {
+        if Some(id.as_str()) == root || !mappings.iter().any(|v| v["ebs"]["volumeId"] == *id) {
+            return Err(invalid(
+                "Excluded volumes must be data volumes attached to the instance",
+            ));
+        }
+    }
+    let group = new_id("snapset");
+    let mut ids = Vec::new();
+    for mapping in mappings {
+        let Some(vid) = mapping["ebs"]["volumeId"].as_str() else {
+            continue;
+        };
+        if (exclude_boot && Some(vid) == root) || exclusions.iter().any(|v| v == vid) {
+            continue;
+        }
+        let volume = load(&tx, ctx, "volume", vid)?;
+        let attrs = volumes::volume_attributes(&tx, ctx, vid)?;
+        if volume["status"] != "in-use"
+            || attrs.get("operation").is_some()
+            || !volume["attachmentSet"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|v| v["instanceId"] == iid && v["status"] == "attached")
+            })
+        {
+            return Err(Error::new(
+                "IncorrectState",
+                "The source volume must be attached and ready",
+            ));
+        }
+        if volume["encrypted"] == true || !volumes::disk(app, vid, &attrs).is_file() {
+            return Err(Error::unsupported(
+                "Multi-volume snapshots require native unencrypted EBS disks",
+            ));
+        }
+        let mut merged = std::collections::BTreeMap::new();
+        if copy_tags {
+            for tag in volume["tagSet"].as_array().into_iter().flatten() {
+                if !text(tag, "key").to_ascii_lowercase().starts_with("aws:") {
+                    merged.insert(text(tag, "key").to_owned(), tag.clone());
+                }
+            }
+        }
+        for tag in explicit_tags.as_array().unwrap() {
+            merged.insert(text(tag, "key").to_owned(), tag.clone());
+        }
+        let merged: Vec<Value> = merged.into_values().collect();
+        crate::ec2_catalog::validate_tag_limit(&merged)?;
+        let size = volume["size"]
+            .as_u64()
+            .ok_or_else(|| invalid("Invalid source volume size"))?;
+        ids.push(insert(&tx, ctx, size, vid, description, json!(merged),
+            json!({"operation":"create", "sourceVolume":vid, "snapshotGroup":group, "sourceInstance":iid}))?);
+    }
+    if ids.is_empty() {
+        return Err(invalid("No EBS volumes selected"));
+    }
+    tx.commit()?;
+    Ok(ids)
+}
+
 fn create(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<String, Error> {
     for key in [
         "KmsKeyId",
@@ -378,6 +505,34 @@ async fn complete(app: &App, ctx: &Context, id: &str) -> Result<(), Error> {
         match copied {
             CopyState::Pending => return Ok(()),
             CopyState::Failed(message) => {
+                if let Some(group) = attrs["snapshotGroup"].as_str() {
+                    let members = {
+                        let db = app.store.lock()?;
+                        let mut stmt = db.prepare("SELECT id FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='snapshot' AND json_extract(attributes,'$.snapshotGroup')=?3")?;
+                        stmt.query_map(params![ctx.account, ctx.region, group], |r| {
+                            r.get::<_, String>(0)
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                    };
+                    for member in &members {
+                        cancel_copy(app, member).await?;
+                    }
+                    let mut db = app.store.lock()?;
+                    let tx = db.transaction()?;
+                    for member in members {
+                        let mut snapshot = load(&tx, ctx, "snapshot", &member)?;
+                        snapshot["status"] = json!("error");
+                        snapshot["statusMessage"] = json!(message);
+                        snapshot["progress"] = json!("0%");
+                        snapshot.as_object_mut().unwrap().remove("completionTime");
+                        let mut attrs = snapshot_attributes(&tx, ctx, &member)?;
+                        attrs.as_object_mut().unwrap().remove("operation");
+                        save(&tx, ctx, "snapshot", &member, &snapshot)?;
+                        save_snapshot_attributes(&tx, ctx, &member, &attrs)?;
+                    }
+                    tx.commit()?;
+                    return Ok(());
+                }
                 let mut db = app.store.lock()?;
                 let tx = db.transaction()?;
                 let mut snapshot = load(&tx, ctx, "snapshot", id)?;
