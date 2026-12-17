@@ -8,6 +8,43 @@ from test_elasticache_streams import streams
 from test_elasticache_tls import TOKEN
 
 
+@pytest.mark.parametrize('protocol', [2, 3])
+def test_pubsub_overlapping_subscriptions_and_unsubscribe_counts(streams, protocol):
+    connection = streams['connect'](protocol)
+    channel, pattern = b'{jobs}:events\x00\xff', b'{jobs}:events*'
+    payload = b'notification\x00\xff'
+    with connection.pubsub() as subscription:
+        subscription.subscribe(channel)
+        assert subscription.get_message(timeout=5) == {
+            'type': 'subscribe', 'pattern': None, 'channel': channel, 'data': 1}
+        subscription.psubscribe(pattern)
+        assert subscription.get_message(timeout=5) == {
+            'type': 'psubscribe', 'pattern': None, 'channel': pattern, 'data': 2}
+        # The same socket receives one message for each matching subscription.
+        connection.publish(channel, payload)
+        messages = [subscription.get_message(timeout=5) for _ in range(2)]
+        assert sorted(messages, key=lambda message: message['type']) == [
+            {'type': 'message', 'pattern': None, 'channel': channel, 'data': payload},
+            {'type': 'pmessage', 'pattern': pattern, 'channel': channel, 'data': payload}]
+        subscription.unsubscribe(channel)
+        assert subscription.get_message(timeout=5) == {
+            'type': 'unsubscribe', 'pattern': None, 'channel': channel, 'data': 1}
+        connection.publish(channel, b'pattern-only')
+        assert subscription.get_message(timeout=5) == {
+            'type': 'pmessage', 'pattern': pattern, 'channel': channel, 'data': b'pattern-only'}
+        subscription.punsubscribe(pattern)
+        assert subscription.get_message(timeout=5) == {
+            'type': 'punsubscribe', 'pattern': None, 'channel': pattern, 'data': 0}
+        connection.publish(channel, b'no-subscribers')
+        subscription.subscribe(channel)
+        assert subscription.get_message(timeout=5) == {
+            'type': 'subscribe', 'pattern': None, 'channel': channel, 'data': 1}
+        assert subscription.get_message(timeout=.1) is None
+        connection.publish(channel, b'resubscribed')
+        assert subscription.get_message(timeout=5) == {
+            'type': 'message', 'pattern': None, 'channel': channel, 'data': b'resubscribed'}
+
+
 @pytest.mark.parametrize('streams', ['single', 'replicated', 'cluster'], indirect=True)
 def test_snapshot_preserves_groups_tombstones_and_delivery_counts(streams):
     api = streams['api']
