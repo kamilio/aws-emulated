@@ -1,6 +1,7 @@
 //! Shared transport and Lambda proxy response handling for API Gateway services.
 mod authorizer;
 mod invocation;
+pub(crate) mod template;
 pub(crate) use invocation::invoke as invoke_lambda;
 pub(crate) mod jwt;
 use crate::Error;
