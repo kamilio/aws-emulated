@@ -394,6 +394,13 @@ pub(crate) fn dispatch(
     {
         return health::dispatch(db, ctx, method, &parts, query, input);
     }
+    if matches!(parts.first(), Some(&"delegationset" | &"accountlimit" | &"hostedzonelimit" | &"reusabledelegationsetlimit"))
+    {
+        return delegation::dispatch(db, ctx, method, &parts, query, input);
+    }
+    if method == Method::GET && parts == ["testdnsanswer"] {
+        return Ok((StatusCode::OK, "TestDNSAnswer", dns::test_answer(db, ctx, query)?));
+    }
     let mut status = StatusCode::OK;
     let (action, result) = match (method.as_str(), parts.as_slice()) {
         ("POST", ["hostedzone"]) => {
@@ -405,8 +412,11 @@ pub(crate) fn dispatch(
             if reference.len() > 128 {
                 return Err(invalid("CallerReference exceeds 128 bytes"));
             }
-            if input.get("DelegationSetId").is_some() {
-                return Err(Error::unsupported("Reusable delegation sets"));
+            if input.get("DelegationSetId").is_some()
+                && (input.get("VPC").is_some()
+                    || boolean(&input["HostedZoneConfig"], "PrivateZone", false)?)
+            {
+                return Err(invalid("Private hosted zones cannot use reusable delegation sets"));
             }
             if text(&input["HostedZoneConfig"], "Comment").len() > 256 {
                 return Err(invalid("Comment exceeds 256 bytes"));
@@ -440,7 +450,11 @@ pub(crate) fn dispatch(
                 &uuid::Uuid::new_v4().simple().to_string().to_uppercase()[..20]
             );
             let zone = json!({"Id":format!("/hostedzone/{identifier}"),"Name":name,"CallerReference":reference,"Config":{"PrivateZone":vpc.is_some(),"Comment":text(&input["HostedZoneConfig"],"Comment")},"ResourceRecordSetCount":2});
-            let delegation = json!({"NameServers":["ns-1.aws-emulated.invalid.","ns-2.aws-emulated.invalid.","ns-3.aws-emulated.invalid.","ns-4.aws-emulated.invalid."]});
+            let delegation = if input.get("DelegationSetId").is_some() {
+                delegation::for_zone(db, ctx, required(input, "DelegationSetId")?, &name)?
+            } else {
+                json!({"NameServers":(1..=4).map(|i| format!("ns-{i}-{}.aws-emulated.invalid.", identifier.to_lowercase())).collect::<Vec<_>>()})
+            };
             let private =
                 json!({"VPCs":vpc.iter().collect::<Vec<_>>(),"DelegationSet":delegation,"Tags":[]});
             db.execute("INSERT INTO route53_zones(id,account,name,reference,document,internal) VALUES(?1,?2,?3,?4,?5,?6)",params![identifier,ctx.account,name,reference,zone.to_string(),private.to_string()])?;
@@ -452,7 +466,7 @@ pub(crate) fn dispatch(
             put_record(
                 db,
                 &identifier,
-                &json!({"Name":name,"Type":"SOA","TTL":900,"ResourceRecords":[{"Value":format!("ns-1.aws-emulated.invalid. hostmaster.{name} 1 7200 900 1209600 86400")}]}),
+                &json!({"Name":name,"Type":"SOA","TTL":900,"ResourceRecords":[{"Value":format!("{} hostmaster.{name} 1 7200 900 1209600 86400", delegation["NameServers"][0].as_str().expect("nameserver"))}]}),
             )?;
             let mut result = json!({"HostedZone":zone,"ChangeInfo":change(db,ctx,"")?});
             if let Some(vpc) = vpc {
@@ -564,11 +578,12 @@ pub(crate) fn dispatch(
         ("GET", ["hostedzone"]) | ("GET", ["hostedzonesbyname"]) => {
             let byname = parts[0] == "hostedzonesbyname";
             let max = max_items(query)?;
-            if query.get("delegationsetid").is_some() {
-                return Err(Error::unsupported("Reusable delegation sets"));
-            }
+            let filter = query.get("delegationsetid")
+                .map(|_| delegation::load(db, ctx, required(query, "delegationsetid")?))
+                .transpose()?;
             let mut rows = zones(db, ctx)?
                 .into_iter()
+                .filter(|(_, internal)| filter.as_ref().is_none_or(|d| internal["DelegationSet"]["Id"] == d["Id"]))
                 .map(|(z, _)| zone_view(db, &z))
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(kind) = query["hostedzonetype"].as_str() {

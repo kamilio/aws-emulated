@@ -183,7 +183,9 @@ impl Resolver<'_> {
             let mut addresses = vec![];
             for row in stmt.query_map([self.account], |r| r.get::<_, String>(0))? {
                 let lb: Value = serde_json::from_str(&row?)?;
-                let target_name = target_name.strip_prefix("dualstack.").unwrap_or(target_name);
+                let target_name = target_name
+                    .strip_prefix("dualstack.")
+                    .unwrap_or(target_name);
                 let advertised = crate::elbv2_catalog::load_balancer_name(&lb)
                     .map(|name| dns_name(&name))
                     .transpose()?;
@@ -320,7 +322,7 @@ impl Resolver<'_> {
             }
             return Ok(());
         }
-        if forced.is_some() {
+        if forced.is_some() && depth > 0 {
             return Err(Error::internal("Alias target has no matching record type"));
         }
         if kind != RecordType::CNAME
@@ -341,6 +343,77 @@ impl Resolver<'_> {
         self.negative(&zone, &records, response)
     }
 }
+pub(super) fn test_answer(db: &Connection, ctx: &Context, query: &Value) -> Result<Value, Error> {
+    let identifier = required(query, "hostedzoneid")?;
+    let (zone, internal) = load(db, ctx, identifier)?;
+    if zone["Config"]["PrivateZone"] == true {
+        return Err(invalid("TestDNSAnswer supports only public hosted zones"));
+    }
+    if ["resolverip", "edns0clientsubnetip", "edns0clientsubnetmask"]
+        .iter()
+        .any(|key| query.get(key).is_some())
+    {
+        return Err(Error::unsupported(
+            "Resolver and EDNS client subnet simulation",
+        ));
+    }
+    let name = dns_name(required(query, "recordname")?)?;
+    let zone_name = required(&zone, "Name")?;
+    if name != zone_name && !name.ends_with(&format!(".{zone_name}")) {
+        return Err(invalid("RecordName must belong to the hosted zone"));
+    }
+    let kind = RecordType::from_str(required(query, "recordtype")?)
+        .map_err(|_| invalid("Invalid RecordType"))?;
+    if !matches!(
+        kind,
+        RecordType::SOA
+            | RecordType::A
+            | RecordType::TXT
+            | RecordType::NS
+            | RecordType::CNAME
+            | RecordType::MX
+            | RecordType::NAPTR
+            | RecordType::PTR
+            | RecordType::SRV
+            | RecordType::AAAA
+            | RecordType::CAA
+            | RecordType::DS
+            | RecordType::TLSA
+            | RecordType::SSHFP
+            | RecordType::SVCB
+            | RecordType::HTTPS
+    ) {
+        return Err(invalid("Invalid RecordType"));
+    }
+    let resolver = Resolver {
+        db,
+        account: &ctx.account,
+        vpc: None,
+        private_zones: false,
+    };
+    let mut response = Message::new(
+        0,
+        hickory_proto::op::MessageType::Response,
+        hickory_proto::op::OpCode::Query,
+    );
+    resolver.resolve(
+        &Name::from_ascii(&name).map_err(|_| invalid("Invalid record name"))?,
+        kind,
+        Some(id(identifier)),
+        &mut response,
+        0,
+    )?;
+    let code = match response.metadata.response_code {
+        ResponseCode::NoError => "NOERROR",
+        ResponseCode::NXDomain => "NXDOMAIN",
+        ResponseCode::Refused => "REFUSED",
+        _ => "SERVFAIL",
+    };
+    Ok(
+        json!({"Nameserver":internal["DelegationSet"]["NameServers"][0],"RecordName":name,"RecordType":kind.to_string(),"RecordData":response.answers.iter().map(|r|r.data.to_string()).collect::<Vec<_>>(),"ResponseCode":code,"Protocol":"UDP"}),
+    )
+}
+
 pub(crate) fn lookup(
     db: &Connection,
     account: &str,
