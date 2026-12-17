@@ -1,0 +1,127 @@
+import json
+import time
+from datetime import datetime, timedelta, timezone
+
+from test_ssm import client
+from test_stepfunctions import finished, machine, wait_for_history
+
+
+def schedule(ssm, arn, value):
+    due = datetime.now(timezone.utc) + timedelta(seconds=3)
+    window = ssm.create_maintenance_window(
+        Name="workflow-maintenance",
+        Schedule=f"at({due:%Y-%m-%dT%H:%M:%S})",
+        ScheduleTimezone="UTC", Duration=1, Cutoff=0,
+        AllowUnassociatedTargets=True,
+    )["WindowId"]
+    task = ssm.register_task_with_maintenance_window(
+        WindowId=window, TaskArn=arn, TaskType="STEP_FUNCTIONS",
+        TaskInvocationParameters={"StepFunctions": {"Input": json.dumps(value)}},
+    )["WindowTaskId"]
+    assert ssm.describe_maintenance_window_targets(WindowId=window)["Targets"] == []
+    return window, task
+
+
+def execution(ssm, window, status):
+    deadline = time.monotonic() + 20
+    rows = []
+    while time.monotonic() < deadline:
+        rows = ssm.describe_maintenance_window_executions(WindowId=window)["WindowExecutions"]
+        if rows and rows[0]["Status"] == status:
+            assert len(rows) == 1, rows
+            result = ssm.get_maintenance_window_execution(WindowExecutionId=rows[0]["WindowExecutionId"])
+            if result["Status"] == status:
+                return result
+        time.sleep(.1)
+    raise AssertionError(rows)
+
+
+def invocation(ssm, run, arn, status):
+    args = {"WindowExecutionId": run["WindowExecutionId"]}
+    tasks = ssm.describe_maintenance_window_execution_tasks(**args)["WindowExecutionTaskIdentities"]
+    assert len(tasks) == 1, tasks
+    task = tasks[0]
+    assert task["TaskArn"] == arn
+    assert task["Type"] == "STEP_FUNCTIONS"
+    assert task["Status"] == status
+    assert run["TaskIds"] == [task["TaskExecutionId"]]
+    args["TaskId"] = task["TaskExecutionId"]
+    detail = ssm.get_maintenance_window_execution_task(**args)
+    assert detail["Status"] == status
+    assert detail["TaskArn"] == arn
+    rows = ssm.describe_maintenance_window_execution_task_invocations(**args)["WindowExecutionTaskInvocationIdentities"]
+    assert len(rows) == 1, rows
+    assert rows[0]["Status"] == status
+    args["InvocationId"] = rows[0]["InvocationId"]
+    result = ssm.get_maintenance_window_execution_task_invocation(**args)
+    assert result["Status"] == status
+    assert result["ExecutionId"] == rows[0]["ExecutionId"]
+    assert result["ExecutionId"].startswith("arn:aws:states:us-east-1:")
+    assert ":execution:" in result["ExecutionId"]
+    return result
+
+
+def test_scheduled_stepfunctions_success_history_and_restart_without_replay(emulator):
+    process, endpoint, _ = emulator()
+    ssm, sfn = client(endpoint), client(endpoint, service="stepfunctions")
+    arn = machine(sfn)["stateMachineArn"]
+    value = {"maintenance": "scheduled", "answer": 42}
+    window, task = schedule(ssm, arn, value)
+    registered = ssm.get_maintenance_window_task(WindowId=window, WindowTaskId=task)
+    assert json.loads(registered["TaskInvocationParameters"]["StepFunctions"]["Input"]) == value
+    run = execution(ssm, window, "SUCCESS")
+    result = invocation(ssm, run, arn, "SUCCESS")
+    workflow = finished(sfn, result["ExecutionId"])
+    assert json.loads(workflow["input"]) == value
+    assert json.loads(workflow["output"]) == value
+    assert workflow["stateMachineArn"] == arn
+    assert run["StartTime"] <= run["EndTime"]
+    assert result["StartTime"] <= result["EndTime"]
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    # Observe multiple scheduler ticks after the due time to catch replay.
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        restored = execution(ssm, window, "SUCCESS")
+        assert restored["WindowExecutionId"] == run["WindowExecutionId"]
+        assert invocation(ssm, restored, arn, "SUCCESS")["ExecutionId"] == result["ExecutionId"]
+        workflows = sfn.list_executions(stateMachineArn=arn)["executions"]
+        assert [item["executionArn"] for item in workflows] == [result["ExecutionId"]]
+        time.sleep(.2)
+
+
+def test_scheduled_stepfunctions_failure_is_reported_in_window_history(emulator):
+    _, endpoint, _ = emulator()
+    ssm, sfn = client(endpoint), client(endpoint, service="stepfunctions")
+    arn = machine(sfn, {"Fail": {"Type": "Fail", "Error": "MaintenanceFailed", "Cause": "test failure"}})["stateMachineArn"]
+    window, _ = schedule(ssm, arn, {"fail": True})
+    run = execution(ssm, window, "FAILED")
+    result = invocation(ssm, run, arn, "FAILED")
+    workflow = finished(sfn, result["ExecutionId"], status="FAILED")
+    assert workflow["error"] == "MaintenanceFailed"
+    assert workflow["cause"] == "test failure"
+
+
+def test_cancel_window_stops_running_stepfunctions_execution(emulator):
+    _, endpoint, _ = emulator()
+    ssm, sfn = client(endpoint), client(endpoint, service="stepfunctions")
+    arn = machine(sfn, {"Wait": {"Type": "Wait", "Seconds": 300, "End": True}})["stateMachineArn"]
+    window, _ = schedule(ssm, arn, {"cancel": True})
+    deadline = time.monotonic() + 20
+    workflows = []
+    while time.monotonic() < deadline:
+        workflows = sfn.list_executions(stateMachineArn=arn)["executions"]
+        if workflows:
+            break
+        time.sleep(.1)
+    assert len(workflows) == 1, workflows
+    workflow_arn = workflows[0]["executionArn"]
+    wait_for_history(sfn, workflow_arn, "WaitStateEntered")
+    run = execution(ssm, window, "IN_PROGRESS")
+    cancelled = ssm.cancel_maintenance_window_execution(WindowExecutionId=run["WindowExecutionId"])
+    assert cancelled["WindowExecutionId"] == run["WindowExecutionId"]
+    run = execution(ssm, window, "CANCELLED")
+    result = invocation(ssm, run, arn, "CANCELLED")
+    assert result["ExecutionId"] == workflow_arn
+    finished(sfn, workflow_arn, status="ABORTED")
