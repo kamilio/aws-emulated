@@ -93,6 +93,17 @@ impl Tls {
                 "Redis TLS handshake timed out",
             )
         })??;
+        self.forward(client, upstream, access).await
+    }
+    pub(super) async fn serve_plain(&self, client: TcpStream, upstream: TcpStream) -> std::io::Result<()> {
+        let client = tokio::time::timeout(Duration::from_secs(30), self.acceptor.accept(client))
+            .await.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut,"Redis TLS handshake timed out"))??;
+        let (_, access) = watch::channel(false);
+        self.forward(client, upstream, access).await
+    }
+    async fn forward<C, U>(&self, client: C, upstream: U, access: watch::Receiver<bool>) -> std::io::Result<()>
+    where C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+          U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
         let (input, mut output) = tokio::io::split(client);
         let (mut responses, requests) = tokio::io::split(upstream);
         let mut requests = BufWriter::with_capacity(65536, requests);

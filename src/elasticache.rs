@@ -26,6 +26,7 @@ mod runtime;
 mod scaling;
 mod resharding;
 mod serverless;
+mod serverless_migration;
 mod snapshots;
 mod transport;
 mod updates;

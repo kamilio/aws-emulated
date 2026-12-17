@@ -118,7 +118,7 @@ fn capacity(nodes: &mut [Value], usage: &Value) {
         node["Local"]["ECPUPerSecond"] = usage["ECPUPerSecond"]["Maximum"].clone();
     }
 }
-fn project(db: &Connection, ctx: &Context, mut doc: Value) -> Result<Value, Error> {
+pub(super) fn project(db: &Connection, ctx: &Context, mut doc: Value) -> Result<Value, Error> {
     let group = load(
         db,
         ctx,
@@ -126,6 +126,11 @@ fn project(db: &Connection, ctx: &Context, mut doc: Value) -> Result<Value, Erro
         required(&doc["Local"], "Group")?,
     )?;
     doc["Status"] = group["Status"].clone();
+    if super::serverless_migration::active(&group) {
+        let migration=&group["Local"]["ServerlessMigration"];
+        doc["Status"]=json!("migrating");
+        doc["Migration"]=json!({"Status":if migration["Phase"]=="restoring" {"cutting-over"}else{required(migration,"Phase")?},"MigrationEndpoint":group["ConfigurationEndpoint"],"CutoverMode":if migration["AutoCutover"]==true {"automatic"}else{"manual"}});
+    }
     doc["Endpoint"] = group["ConfigurationEndpoint"].clone();
     doc["ReaderEndpoint"] = group["NodeGroups"][0]["ReaderEndpoint"].clone();
     doc["Engine"] = group["Engine"].clone();
@@ -270,6 +275,9 @@ pub(super) async fn dispatch(
     }
     let mut doc = load(&*store.lock()?, ctx, "serverlesscache", &name)?;
     let id = required(&doc["Local"], "Group")?.to_owned();
+    if super::serverless_migration::active(&load(&*store.lock()?,ctx,"replicationgroup",&id)?) {
+        return Err(Error::new("InvalidServerlessCacheStateFault","Complete migration before modifying or deleting this cache"));
+    }
     if action == "DeleteServerlessCache" {
         doc["Status"] = json!("deleting");
         {

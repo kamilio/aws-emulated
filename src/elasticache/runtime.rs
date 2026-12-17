@@ -28,6 +28,7 @@ pub struct Caches {
     pub(super) encrypted: crate::encrypted_storage::Storage,
     pub(super) children: Mutex<HashMap<String, Child>>,
     pub(super) transports: Mutex<HashMap<String, super::transport::Listener>>,
+    pub(super) migration_proxies: Mutex<HashMap<String, super::serverless_migration::Proxy>>,
     pub(super) endpoints: Mutex<HashMap<String, super::endpoints::Endpoints>>,
 }
 impl Caches {
@@ -53,6 +54,7 @@ impl Caches {
             memory_unit_mib: 128,
             serverless_limits: std::sync::Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
+            migration_proxies: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
             transports: Mutex::new(HashMap::new()),
         })
@@ -864,7 +866,7 @@ pub(super) async fn command(
 fn request(args: &[String]) -> Vec<u8> {
     request_bytes(args)
 }
-fn request_bytes(args: &[impl AsRef<[u8]>]) -> Vec<u8> {
+pub(super) fn request_bytes(args: &[impl AsRef<[u8]>]) -> Vec<u8> {
     let mut data = format!("*{}\r\n", args.len()).into_bytes();
     for arg in args {
         let arg = arg.as_ref();
@@ -1059,6 +1061,9 @@ async fn dispatch_checked(
             return Err(error);
         }
         tracing::warn!(%error, "Cache parameter application remains pending");
+    }
+    if matches!(action,"PrepareMigration"|"StopMigration") || (input.get("ServerlessCacheName").is_some() && matches!(action,"StartMigration"|"CompleteMigration")) {
+        return super::serverless_migration::dispatch(store,caches,&mut live,ctx,action,input).await;
     }
     if matches!(action,"TestMigration"|"StartMigration"|"CompleteMigration") {
         return super::migration::dispatch(store,caches,&mut live,ctx,action,input).await;

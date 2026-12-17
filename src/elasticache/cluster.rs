@@ -273,6 +273,7 @@ pub(super) async fn reconcile(
 ) -> Result<(), Error> {
     let ctx = context(&group)?;
     let id = required(&group, "ReplicationGroupId")?.to_owned();
+    super::serverless_migration::advance(store,caches,live,&mut group).await?;
     super::transport::reconcile(store, caches, live, &mut group).await?;
     if group["Local"].get("Resharding").is_none() {
         promote(store, caches, live, &mut group).await?;
@@ -451,7 +452,11 @@ pub(super) async fn reconcile(
                 super::endpoints::Endpoints::bind(&json!({"NodeGroups":[shard]})).await?,
             );
         }
-        endpoints.get(&key).unwrap().update(vec![writer], readers);
+        if let Some(route)=super::serverless_migration::route(caches,&group,primary).await? {
+            endpoints.get(&key).unwrap().update(route,vec![]);
+        } else {
+            endpoints.get(&key).unwrap().update(vec![writer], readers);
+        }
         drop(endpoints);
         let status =
             String::from_utf8(command(caches, primary, &["CLUSTER".into(), "INFO".into()]).await?)
@@ -485,7 +490,10 @@ pub(super) async fn reconcile(
     if ready {
         ready = super::resharding::advance(store,caches,&mut group,&nodes).await?;
     }
-    group["Status"] = json!(if ready {
+    super::serverless_migration::finish(store,caches,live,&mut group,ready).await?;
+    group["Status"] = json!(if super::serverless_migration::active(&group) {
+        "migrating"
+    } else if ready {
         "available"
     } else if group["Status"] == "creating" {
         "creating"
