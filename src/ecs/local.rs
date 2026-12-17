@@ -1,6 +1,7 @@
 //! Trusted local development: image names select installed programs, not containers.
 //! No filesystem, network or resource isolation is claimed by this runtime.
 use super::*;
+mod mounts;
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::{Pid, getpgid, getsid},
@@ -202,6 +203,7 @@ impl Local {
         Ok(())
     }
     pub(super) fn validate(&self, definition: &Value, db: &Connection, count: u64) -> Result<(), Error> {
+        mounts::validate(definition)?;
         let containers = definition["containerDefinitions"]
             .as_array()
             .expect("validated containers");
@@ -225,7 +227,7 @@ impl Local {
                 let directory = Path::new(directory.as_str().ok_or_else(|| {
                     invalid("Local ECS workingDirectory must be an existing absolute directory")
                 })?);
-                if !directory.is_absolute() || !directory.is_dir() {
+                if !directory.is_absolute() || (!directory.is_dir() && mounts::path(c, directory.to_str().unwrap(), &self.root)?.is_none()) {
                     return Err(invalid(
                         "Local ECS workingDirectory must be an existing absolute directory",
                     ));
@@ -237,7 +239,6 @@ impl Local {
                 "restartPolicy",
                 "secrets",
                 "environmentFiles",
-                "mountPoints",
                 "volumesFrom",
             ] {
                 if c.get(key)
@@ -483,18 +484,26 @@ impl Local {
             .mode(0o600)
             .open(directory.join("output"))
             .map_err(io)?;
+        let id = required(task, "taskArn")?.rsplit('/').next().expect("task id");
+        let task_directory = self.root.join(id);
+        mounts::prepare(container, &task_directory)?;
         let mut command = Command::new(&image.entry_point[0]);
         if let Some(entry) = image.entry_point(container)? {
-            command.args(entry[1..].iter().map(|value| value.as_str().unwrap()));
+            for value in &entry[1..] {
+                command.arg(mounts::value(container, value.as_str().unwrap(), &task_directory)?);
+            }
         } else {
-            command.args(&image.entry_point[1..]);
+            for value in &image.entry_point[1..] {
+                command.arg(mounts::value(container, value, &task_directory)?);
+            }
         }
         command
             .current_dir(
                 container["workingDirectory"]
                     .as_str()
-                    .map(Path::new)
-                    .unwrap_or(&image.working_directory),
+                    .map(|value| mounts::value(container, value, &task_directory).map(PathBuf::from))
+                    .transpose()?
+                    .unwrap_or_else(|| image.working_directory.clone()),
             )
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -514,8 +523,8 @@ impl Local {
         {
             for arg in args {
                 command.arg(
-                    arg.as_str()
-                        .ok_or_else(|| invalid("Invalid local command"))?,
+                    mounts::value(container, arg.as_str()
+                        .ok_or_else(|| invalid("Invalid local command"))?, &task_directory)?,
                 );
             }
         }
@@ -529,9 +538,9 @@ impl Local {
             for item in values {
                 command.env(
                     required(item, "name")?,
-                    item["value"]
+                    mounts::value(container, item["value"]
                         .as_str()
-                        .ok_or_else(|| invalid("Invalid environment value"))?,
+                        .ok_or_else(|| invalid("Invalid environment value"))?, &task_directory)?,
                 );
             }
         }
