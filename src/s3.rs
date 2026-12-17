@@ -1895,6 +1895,40 @@ fn listing_checksums(headers: &str) -> Result<String, Error> {
     Ok(output)
 }
 
+// Both HTTP listings and workflow readers stream the current visible versions.
+const LATEST_OBJECTS: &str = "SELECT o.key,o.modified,o.etag,COALESCE(o.size,length(o.body)),o.headers,o.restored_until FROM (SELECT key,MAX(id) AS id FROM s3_objects WHERE bucket=?1 AND key>=?2 GROUP BY key ORDER BY key) latest CROSS JOIN s3_objects o ON o.id=latest.id WHERE o.deleted=0 ORDER BY latest.key";
+
+/// Native workflow listing; output follows the Step Functions ItemReader shape.
+#[cfg(feature = "stepfunctions")]
+pub(crate) fn source_objects(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+    prefix: &str,
+    limit: usize,
+) -> Result<Vec<Value>, Error> {
+    destination_bucket(db, ctx, bucket)?;
+    let mut objects = Vec::new();
+    if limit == 0 { return Ok(objects); }
+    let mut statement = db.prepare(LATEST_OBJECTS)?;
+    let mut rows = statement.query([bucket, prefix])?;
+    let mut bytes = 2;
+    while objects.len() < limit {
+        let Some(row) = rows.next()? else { break; };
+        let key: String = row.get(0)?;
+        if !key.starts_with(prefix) { break; }
+        let headers: BTreeMap<String,String> = serde_json::from_str(&row.get::<_,String>(4)?)?;
+        let value = json!({"Key":key,"Etag":row.get::<_,String>(2)?,"Size":row.get::<_,i64>(3)?,
+            "LastModified":row.get::<_,i64>(1)?,"StorageClass":storage::class(&headers)});
+        bytes += serde_json::to_vec(&value)?.len() + usize::from(!objects.is_empty());
+        if bytes > 16 * 1024 * 1024 {
+            return Err(s3_error(StatusCode::BAD_REQUEST,"EntityTooLarge","The source listing exceeds the local reader limit"));
+        }
+        objects.push(value);
+    }
+    Ok(objects)
+}
+
 fn list_objects(
     db: &Connection,
     bucket: &str,
@@ -1929,7 +1963,7 @@ fn list_objects(
     };
     // Seek into the key index and read only enough latest versions to fill the
     // page. Collecting the bucket first makes even tiny GC pages scale with it.
-    let mut statement=db.prepare("SELECT o.key,o.modified,o.etag,COALESCE(o.size,length(o.body)),o.headers,o.restored_until FROM (SELECT key,MAX(id) AS id FROM s3_objects WHERE bucket=?1 AND key>=?2 GROUP BY key ORDER BY key) latest CROSS JOIN s3_objects o ON o.id=latest.id WHERE o.deleted=0 ORDER BY latest.key")?;
+    let mut statement=db.prepare(LATEST_OBJECTS)?;
     let rows = statement
         .query_map([bucket, prefix.max(marker.as_str())], |r| {
             Ok((
