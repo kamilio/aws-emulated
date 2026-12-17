@@ -258,3 +258,76 @@ def test_nested_cancellation_emits_one_status_change_for_each_standard_execution
     assert {item['detail']['executionArn'] for item in changes}=={execution,child_execution,leaf_execution}
     assert all(item['detail']['status']=='ABORTED' for item in changes)
     assert messages(sqs,url,wait=1)==[]
+
+
+def test_optimized_put_events_serializes_detail_and_appends_execution_resources(emulator):
+    _,endpoint,_=emulator(executable=os.environ.get('AWS_MOCK_STEPFUNCTIONS_EVENTS_BINARY'))
+    api,ev,sqs=client(endpoint),events(endpoint),service(endpoint,'sqs')
+    url=status_target(ev,sqs,'published',pattern={'source':['application']})
+    resources=['arn:aws:s3:::orders','arn:aws:s3:::invoices']
+    entries=[{'Source':'application','DetailType':'Order','Detail':{'order':7,'nested':{'text':'quoted " 界'}},'Resources':resources},
+        {'Source':'application','DetailType':'Order','Detail':{'order':8}}]
+    arn=machine(api,{'Publish':{'Type':'Task','Resource':'arn:aws:states:::events:putEvents',
+        'Parameters':{'Entries':entries},'End':True}})['stateMachineArn']
+    execution=start(api,arn)
+    result=json.loads(finished(api,execution)['output'])
+    assert result['FailedEntryCount']==0 and len(result['Entries'])==2
+    received=status_events(sqs,url,2)
+    by_id={item['id']:item for item in received}
+    for index,entry in enumerate(entries):
+        delivered=by_id[result['Entries'][index]['EventId']]
+        assert delivered['detail']==entry['Detail']
+        assert delivered['source']=='application' and delivered['detail-type']=='Order'
+        assert delivered['resources']==entry.get('Resources',[])+[execution,arn]
+    assert messages(sqs,url,wait=1)==[]
+
+
+@pytest.mark.parametrize('retries',[0,1])
+def test_optimized_put_events_catches_partial_failure_and_retries_entire_batch(emulator,retries):
+    _,endpoint,_=emulator(executable=os.environ.get('AWS_MOCK_STEPFUNCTIONS_EVENTS_BINARY'))
+    api,ev,sqs=client(endpoint),events(endpoint),service(endpoint,'sqs')
+    url=status_target(ev,sqs,'published',pattern={'source':['application']})
+    resource='arn:aws:s3:::orders'
+    entries=[{'Source':'application','DetailType':'Order','Detail':{'order':7},'Resources':[resource]},
+        {'Source':'aws.application','DetailType':'Order','Detail':{'order':8}}]
+    task={'Type':'Task','Resource':'arn:aws:states:::events:putEvents','Parameters':{'Entries':entries},
+        'Retry':[{'ErrorEquals':['EventBridge.FailedEntry'],'IntervalSeconds':1,'MaxAttempts':retries}],
+        'Catch':[{'ErrorEquals':['EventBridge.FailedEntry'],'ResultPath':'$.failure','Next':'Caught'}],
+        'Next':'UnexpectedSuccess'}
+    arn=machine(api,{'Publish':task,'Caught':{'Type':'Pass','End':True},
+        'UnexpectedSuccess':{'Type':'Fail','Error':'ExpectedPartialFailure'}})['stateMachineArn']
+    execution=start(api,arn,{'preserved':True})
+    result=json.loads(finished(api,execution)['output'])
+    assert result['preserved'] is True and result['failure']['Error']=='EventBridge.FailedEntry'
+    received=status_events(sqs,url,retries+1)
+    assert len({item['id'] for item in received})==retries+1
+    for item in received:
+        assert item['detail']=={'order':7}
+        assert item['resources']==[resource,execution,arn]
+    assert messages(sqs,url,wait=1)==[]
+
+
+def test_sdk_put_events_returns_partial_failure_without_injecting_resources(emulator):
+    _,endpoint,_=emulator(executable=os.environ.get('AWS_MOCK_STEPFUNCTIONS_EVENTS_BINARY'))
+    api,ev,sqs=client(endpoint),events(endpoint),service(endpoint,'sqs')
+    url=status_target(ev,sqs,'published',pattern={'source':['application']})
+    resources=['arn:aws:s3:::orders']
+    entries=[{'Source':'application','DetailType':'Order','Detail':json.dumps({'order':7}),'Resources':resources},
+        {'Source':'aws.application','DetailType':'Order','Detail':json.dumps({'order':8})},
+        {'Source':'application','DetailType':'Order','Detail':json.dumps({'order':9})}]
+    arn=machine(api,{'Publish':{'Type':'Task','Resource':'arn:aws:states:::aws-sdk:eventbridge:putEvents',
+        'Parameters':{'Entries':entries},
+        'Retry':[{'ErrorEquals':['EventBridge.FailedEntry'],'IntervalSeconds':1,'MaxAttempts':1}],
+        'Catch':[{'ErrorEquals':['States.ALL'],'Next':'UnexpectedFailure'}],'End':True},
+        'UnexpectedFailure':{'Type':'Fail','Error':'ExpectedPartialResult'}})['stateMachineArn']
+    result=json.loads(finished(api,start(api,arn))['output'])
+    assert result['FailedEntryCount']==1 and len(result['Entries'])==3
+    assert result['Entries'][1]['ErrorCode']=='NotAuthorizedForSourceException'
+    assert result['Entries'][1]['ErrorMessage'] and 'EventId' not in result['Entries'][1]
+    received=status_events(sqs,url,2)
+    by_id={item['id']:item for item in received}
+    for index in [0,2]:
+        delivered=by_id[result['Entries'][index]['EventId']]
+        assert delivered['detail']==json.loads(entries[index]['Detail'])
+        assert delivered['resources']==entries[index].get('Resources',[])
+    assert messages(sqs,url,wait=1)==[]
