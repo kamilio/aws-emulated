@@ -433,20 +433,17 @@ pub fn dispatch(
                         {
                             return Err(invalid("MAIL FROM must be a subdomain of the identity"));
                         }
-                        let behavior = input["BehaviorOnMxFailure"]
-                            .as_str()
-                            .unwrap_or("USE_DEFAULT_VALUE");
-                        if ![
-                            "USE_DEFAULT_VALUE",
-                            "REJECT_MESSAGE",
-                            "UseDefaultValue",
-                            "RejectMessage",
-                        ]
-                        .contains(&behavior)
-                        {
-                            return Err(invalid("Invalid MX failure behavior"));
-                        }
-                        v["MailFromAttributes"] = json!({"MailFromDomain":host,"MailFromDomainStatus":"SUCCESS","BehaviorOnMxFailure":if behavior=="UseDefaultValue"{"USE_DEFAULT_VALUE"}else if behavior=="RejectMessage"{"REJECT_MESSAGE"}else{behavior}});
+                        let behavior = match input.get("BehaviorOnMxFailure") {
+                            None => "USE_DEFAULT_VALUE",
+                            Some(v) if v == "USE_DEFAULT_VALUE" => "USE_DEFAULT_VALUE",
+                            Some(v) if v == "REJECT_MESSAGE" => "REJECT_MESSAGE",
+                            _ => return Err(invalid("Invalid MX failure behavior")),
+                        };
+                        v["MailFromAttributes"] = json!({
+                            "MailFromDomain": host,
+                            "MailFromDomainStatus": "SUCCESS",
+                            "BehaviorOnMxFailure": behavior
+                        });
                     } else {
                         v.as_object_mut().unwrap().remove("MailFromAttributes");
                     }

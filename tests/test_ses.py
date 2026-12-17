@@ -190,3 +190,27 @@ def test_ses_routes_do_not_capture_signed_or_presigned_s3_objects(emulator):
             assert response.status_code == 200 and response.content == b'ordinary S3 payload', response.text
         assert requests.get(endpoint+'/'+key, headers={'Host': host}, timeout=5).content == b'ordinary S3 payload'
     assert inbox(endpoint) == []
+
+
+def test_mail_from_behavior_is_version_specific(emulator):
+    _, endpoint, _ = emulator(executable=os.environ.get('AWS_MOCK_SES_BINARY'))
+    classic = client(endpoint)
+    modern = client(endpoint, 'sesv2')
+    identity = 'sender@example.test'
+    host = 'bounce.example.test'
+    classic.verify_email_address(EmailAddress=identity)
+    modern.put_email_identity_mail_from_attributes(
+        EmailIdentity=identity, MailFromDomain=host, BehaviorOnMxFailure='REJECT_MESSAGE')
+    error('InvalidParameterValue', classic.set_identity_mail_from_domain,
+          Identity=identity, MailFromDomain=host, BehaviorOnMXFailure='USE_DEFAULT_VALUE')
+    error('BadRequestException', modern.put_email_identity_mail_from_attributes,
+          EmailIdentity=identity, MailFromDomain=host, BehaviorOnMxFailure='UseDefaultValue')
+    attrs = classic.get_identity_mail_from_domain_attributes(Identities=[identity])
+    assert attrs['MailFromDomainAttributes'][identity]['BehaviorOnMXFailure'] == 'RejectMessage'
+    classic.set_identity_mail_from_domain(Identity=identity, MailFromDomain=host)
+    assert modern.get_email_identity(EmailIdentity=identity)['MailFromAttributes'] == dict(
+        MailFromDomain=host, MailFromDomainStatus='SUCCESS', BehaviorOnMxFailure='USE_DEFAULT_VALUE')
+    modern.put_email_identity_mail_from_attributes(EmailIdentity=identity)
+    assert 'MailFromAttributes' not in modern.get_email_identity(EmailIdentity=identity)
+    classic.delete_verified_email_address(EmailAddress=identity)
+    assert classic.list_verified_email_addresses()['VerifiedEmailAddresses'] == []

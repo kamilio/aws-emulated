@@ -158,7 +158,11 @@ fn query(body: &[u8]) -> Result<Value, Error> {
         .unwrap()
         .remove("BehaviorOnMXFailure")
     {
-        output["BehaviorOnMxFailure"] = value;
+        output["BehaviorOnMxFailure"] = match value.as_str() {
+            Some("UseDefaultValue") => json!("USE_DEFAULT_VALUE"),
+            Some("RejectMessage") => json!("REJECT_MESSAGE"),
+            _ => return Err(invalid("Invalid MX failure behavior")),
+        };
     }
     Ok(output)
 }
