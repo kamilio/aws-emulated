@@ -1,5 +1,6 @@
 use super::*;
 mod associations;
+mod transfers;
 pub(super) use associations::{
     bind_instance, handle, release_interface, secondary_forwards, sync_interface,
 };
@@ -7,7 +8,14 @@ pub(super) use associations::{
 pub(super) fn handles(action: &str) -> bool {
     matches!(
         action,
-        "AllocateAddress" | "DescribeAddresses" | "DescribeAddressesAttribute" | "ReleaseAddress"
+        "AllocateAddress"
+            | "DescribeAddresses"
+            | "DescribeAddressesAttribute"
+            | "ReleaseAddress"
+            | "EnableAddressTransfer"
+            | "DisableAddressTransfer"
+            | "DescribeAddressTransfers"
+            | "AcceptAddressTransfer"
     )
 }
 
@@ -18,6 +26,10 @@ pub(super) fn control(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
+        "EnableAddressTransfer"
+        | "DisableAddressTransfer"
+        | "DescribeAddressTransfers"
+        | "AcceptAddressTransfer" => transfers::control(db, ctx, action, input),
         "AllocateAddress" => {
             if input["Domain"].as_str().is_some_and(|v| v != "vpc") {
                 return Err(invalid("Only VPC Elastic IP addresses are supported"));
@@ -133,6 +145,7 @@ pub(super) fn control(
                 ));
             }
             remove(db, ctx, "elastic-ip", id)?;
+            remove(db, ctx, "elastic-ip-transfer", id)?;
             Ok(json!({"return":true}))
         }
     }
