@@ -40,7 +40,7 @@ pub(super) async fn describe(
                 "SupportedEngineModes":["provisioned"],"ValidUpgradeTarget":[],
                 "SupportsLogExportsToCloudwatchLogs":runtime.pglite.is_none(),
                 "ExportableLogTypes":if runtime.pglite.is_none() {vec![if native_engine == "mysql" {"error"} else {"postgresql"}]} else {vec![]},
-                "SupportsReadReplica":aurora});
+                "SupportsReadReplica":aurora || engine=="postgres" && runtime.pglite.is_none()});
             if aurora { entry["ServerlessV2FeaturesSupport"] = json!({"MinCapacity":0.0,"MaxCapacity":256.0}); }
             versions.push(entry);
         }

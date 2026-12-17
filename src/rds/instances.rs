@@ -29,6 +29,7 @@ mod custom_endpoints;
 mod members;
 mod transport;
 mod readers;
+mod read_replicas;
 mod multi_az;
 mod proxies;
 mod pglite;
@@ -150,7 +151,8 @@ impl Databases {
         let root = if document["StorageEncrypted"] == true || document["Encrypted"] == true {
             self.encrypted.path()?
         } else { &self.root };
-        if let Some(source) = text(&document["Local"], "StandbySource") {
+        if let Some(source) = text(&document["Local"], "StandbySource")
+            && !read_replicas::is_replica(document) {
             uuid::Uuid::parse_str(source).map_err(runtime_error)?;
             Ok(root.join(source).join(if document["Local"]["SeparateStandby"] == true {
                 format!("reader-{id}")
@@ -206,6 +208,7 @@ impl Databases {
         };
         for (account, region, document) in rows {
             let mut document: Value = serde_json::from_str(&document)?;
+            if read_replicas::is_replica(&document) { continue; }
             let ctx = Context {
                 account,
                 region,
@@ -310,6 +313,7 @@ impl Databases {
         members::reconcile(self, store, &mut live, true).await?;
         proxies::reconcile(store, self).await?;
         custom_endpoints::reconcile(store, self).await?;
+        read_replicas::recover(self, store, &mut live, true).await?;
         snapshots::recover(store, self).await?;
         backups::cleanup(store, self)?;
         history::reconcile(self, store).await?;
@@ -415,7 +419,9 @@ impl Databases {
     /// Finish queued snapshot copies and cluster captures; embedders call this periodically.
     pub async fn copy_pending(&self, store: &Store) -> Result<(), Error> {
         if self.encrypted.exists() { self.encrypted.ensure().await?; }
-        snapshots::copy_pending(store, self).await
+        snapshots::copy_pending(store, self).await?;
+        let mut live = self.children.lock().await;
+        read_replicas::recover(self, store, &mut live, false).await
     }
     /// Finish accepted instance/cluster deletions and cluster restores, including final backups.
     pub async fn delete_pending(&self, store: &Store) -> Result<(), Error> {
@@ -471,6 +477,10 @@ impl Databases {
         live: &mut HashMap<String, Child>,
         document: &mut Value,
     ) -> Result<(), Error> {
+        if read_replicas::has_replicas(document) {
+            self.start(live, document).await?;
+            read_replicas::promote_all(self, store, ctx, live, document).await?;
+        }
         snapshots::finish_final(store, self, ctx, live, document).await?;
         backups::finish(store, self, ctx, live, document).await?;
         if let Some(mut child) = live.remove(required(&document["Local"], "Id")?) {
@@ -482,7 +492,11 @@ impl Databases {
             logging::archive(self, store, ctx, document, &source)?;
         }
         self.remove(document).await?;
-        delete_instance(store, ctx, document)
+        delete_instance(store, ctx, document)?;
+        if let Some(source) = text(document, "ReadReplicaSourceDBInstanceIdentifier") {
+            read_replicas::cleanup_source(self, store, ctx, source).await?;
+        }
+        Ok(())
     }
     pub async fn stop_all(&self) {
         members::stop_all(self).await;
@@ -584,7 +598,7 @@ impl Databases {
         // server is running makes later configuration reloads fail. They are
         // inert after promotion and can be cleared at the next ordinary boot.
         if document["Local"].get("StandbySource").is_none() && !data.join("recovery.signal").exists() {
-            private_write(&data.join("postgresql.auto.conf"), b"")?;
+            readers::clear_recovery_configuration(&data)?;
         }
         self.certificate(document).await?;
         self.configure(document)?;
@@ -654,7 +668,8 @@ impl Databases {
                         .await?;
                         fs::remove_file(bootstrap).map_err(runtime_error)?;
                     }
-                    if let Some(username) = text(document, "MasterUsername") {
+                    if let Some(username) = text(document, "MasterUsername")
+                        && document["Local"].get("StandbySource").is_none() {
                         let extensions = text(&document["Local"]["Parameters"]["shared_preload_libraries"], "ParameterValue").unwrap_or("");
                         let sql = if extensions.is_empty() {
                             format!("ALTER ROLE {} RESET extwlist.extensions", identifier(username))
@@ -905,6 +920,12 @@ pub async fn dispatch_discovered(
         #[cfg(not(feature = "discovery"))]
         return subscriptions::handle(store, ctx, action, input);
     }
+    if action == "CreateDBInstanceReadReplica" {
+        let result = read_replicas::create_replica(store, databases, ctx, input, #[cfg(feature = "discovery")] services).await;
+        #[cfg(feature = "discovery")]
+        if let Err(error) = network::cleanup(store, services).await { tracing::warn!(%error, "Read replica network cleanup will retry"); }
+        return result;
+    }
     if action.contains("DBProx") {
         return proxies::dispatch(store, databases, ctx, action, input, #[cfg(feature = "discovery")] services).await;
     }
@@ -962,6 +983,12 @@ pub async fn dispatch_discovered(
     #[cfg(not(feature = "discovery"))]
     let prepared: Option<network::Prepared> = None;
     let result = match action {
+        "PromoteReadReplica" => {
+            let name = instance_name(ctx, required(input,"DBInstanceIdentifier")?)?;
+            let mut document = load(&*store.lock()?,ctx,"db",&name)?;
+            read_replicas::promote(databases,store,ctx,&mut live,&mut document,input).await?;
+            Ok(json!({"DBInstance":public(document)}))
+        }
         "DeleteDBClusterAutomatedBackup" | "DeleteDBInstanceAutomatedBackup" => backups::delete(store, databases, ctx, input, action == "DeleteDBClusterAutomatedBackup"),
         "CreateDBSnapshot" | "DeleteDBSnapshot" | "CopyDBSnapshot" | "CreateDBClusterSnapshot" | "DeleteDBClusterSnapshot" | "CopyDBClusterSnapshot" => {
             snapshots::dispatch(store, databases, ctx, action, input).await
@@ -1021,6 +1048,7 @@ pub async fn dispatch_discovered(
                     snapshot.as_ref(),
                     prepared.as_ref(),
                     remote,
+                    None,
                 )?;
                 if remote {
                     tx.execute(
@@ -1122,6 +1150,12 @@ pub async fn dispatch_discovered(
         "ModifyDBInstance" => {
             let name = instance_name(ctx, required(input, "DBInstanceIdentifier")?)?;
             let mut document = load(&*store.lock()?, ctx, "db", &name)?;
+            if read_replicas::is_replica(&document) && input.as_object().unwrap().keys().any(|key| !matches!(key.as_str(), "Action"|"Version"|"DBInstanceIdentifier"|"ApplyImmediately"|"DeletionProtection"|"AutoMinorVersionUpgrade"|"CopyTagsToSnapshot"|"PubliclyAccessible")) {
+                return Err(Error::unsupported("Modify read replica settings after promotion"));
+            }
+            if read_replicas::has_replicas(&document) && (text(input,"BackupRetentionPeriod")==Some("0") || text(input,"MultiAZ")==Some("true")) {
+                return Err(Error::new("InvalidDBInstanceState","Keep automated backups enabled and Single-AZ while native read replicas exist"));
+            }
             if !matches!(
                 text(&document, "DBInstanceStatus"),
                 Some("available" | "stopped")
@@ -1267,6 +1301,13 @@ pub async fn dispatch_discovered(
             }
             let name = instance_name(ctx, required(input, "DBInstanceIdentifier")?)?;
             let mut document = load(&*store.lock()?, ctx, "db", &name)?;
+            if read_replicas::is_replica(&document) && matches!(action,"StopDBInstance"|"StartDBInstance")
+                || read_replicas::has_replicas(&document) && action=="StopDBInstance" {
+                return Err(Error::new("InvalidDBInstanceState","An instance participating in read replication cannot be stopped"));
+            }
+            if read_replicas::is_replica(&document) && action=="DeleteDBInstance" && text(input,"SkipFinalSnapshot")!=Some("true") {
+                return Err(Error::unsupported("Promote the read replica before taking a final snapshot, or use SkipFinalSnapshot"));
+            }
             if clusters::boolean(input,"ForceFailover",false)? {
                 if action != "RebootDBInstance" { return Err(invalid("ForceFailover requires RebootDBInstance")); }
                 multi_az::failover(databases,store,ctx,&mut live,&mut document,true).await?;
@@ -1339,6 +1380,10 @@ pub async fn dispatch_discovered(
                 _ => "deleting",
             });
             save_database(store, ctx, &document)?;
+            if action=="DeleteDBInstance" && read_replicas::has_replicas(&document) {
+                databases.complete_deletion(store,ctx,&mut live,&mut document).await?;
+                return Ok(json!({"DBInstance":public(document)}));
+            }
             let id = required(&document["Local"], "Id")?.to_owned();
             if let Some(mut child) = live.remove(&id) {
                 stop_child(&mut child).await;
@@ -1420,6 +1465,7 @@ fn create(
     snapshot: Option<&Value>,
     prepared: Option<&network::Prepared>,
     remote: bool,
+    replica_source: Option<&Value>,
 ) -> Result<Value, Error> {
     if let Some(snapshot) = snapshot {
         if mysql::engine(snapshot) && !mysql::compatible_version(required(snapshot,"EngineVersion")?,version,snapshot["Engine"] == "aurora-mysql") {
@@ -1536,7 +1582,8 @@ fn create(
     if !matches!(storage_type, "gp2" | "gp3" | "standard") {
         return Err(Error::unsupported("RDS provisioned IOPS storage"));
     }
-    let username = if let Some(snapshot) = snapshot {
+    let username = if let Some(source) = replica_source { required(source,"MasterUsername")?
+    } else if let Some(snapshot) = snapshot {
         required(snapshot, "MasterUsername")?
     } else {
         required(input, "MasterUsername")?
@@ -1562,11 +1609,12 @@ fn create(
             "MasterUserSecretKmsKeyId requires ManageMasterUserPassword=true",
         ));
     }
-    if !managed && snapshot.is_none() {
+    if !managed && snapshot.is_none() && replica_source.is_none() {
         master_password(input)?;
     }
     // PostgreSQL restore ignores DBName; all captured databases keep their names.
-    let database = if let Some(snapshot) = snapshot {
+    let database = if let Some(source) = replica_source { text(source,"DBName").unwrap_or("postgres")
+    } else if let Some(snapshot) = snapshot {
         snapshot["Local"]["DBName"].as_str().unwrap_or("postgres")
     } else {
         text(input, "DBName").unwrap_or("postgres")
@@ -1631,7 +1679,7 @@ fn create(
         .unwrap_or(if runtime.pglite.is_some() {0} else {1});
     document["BackupRetentionPeriod"] = json!(crate::rds::backups::retention(input,retention)?);
 
-    if snapshot.is_none() && input.get("DBName").is_none() {
+    if snapshot.is_none() && input.get("DBName").is_none() && replica_source.is_none_or(|source| source.get("DBName").is_none()) {
         document.as_object_mut().expect("instance").remove("DBName");
     }
     if let Some(value) = input.get("EngineLifecycleSupport") {
@@ -2005,6 +2053,7 @@ fn delete_instance(store: &Store, ctx: &Context, document: &Value) -> Result<(),
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     delete_managed_secret(&tx, ctx, document)?;
+    read_replicas::detach(&tx, ctx, document)?;
     tx.execute(
         "DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='db' AND name=?3",
         params![

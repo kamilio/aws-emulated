@@ -93,6 +93,8 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "EventCategoriesMapList" => "EventCategoriesMap",
                 "EventCategories" => "EventCategory",
                 "DBInstances" => "DBInstance",
+                "ReadReplicaDBInstanceIdentifiers" => "ReadReplicaDBInstanceIdentifier",
+                "ReadReplicaDBClusterIdentifiers" => "ReadReplicaDBClusterIdentifier",
                 "DescribeDBLogFiles" => "DescribeDBLogFilesDetails",
                 "DBEngineVersions" => "DBEngineVersion",
                 "DBClusters" => "DBCluster",

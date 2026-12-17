@@ -90,7 +90,7 @@ pub(super) async fn start_native(
     start_reader(runtime, live, cluster, &reader).await
 }
 
-async fn start_reader(
+pub(super) async fn start_reader(
     runtime: &Databases,
     live: &mut HashMap<String, Child>,
     cluster: &Value,
@@ -168,19 +168,14 @@ async fn start_reader(
     }
     // The postmaster's cwd is its own data directory. /proc/self/cwd keeps
     // Unix socket names short even in deeply nested test/worktree paths.
-    let conninfo = format!(
-        "host=/proc/self/cwd/../../pgdata port={} user=rdsadmin application_name={slot}",
-        native_port(cluster)?
-    );
-    private_write(
-        &data.join("postgresql.auto.conf"),
-        format!(
-            "primary_conninfo = {}\nprimary_slot_name = {}\n",
-            quote(&conninfo),
-            quote(&slot)
-        )
-        .as_bytes(),
-    )?;
+    let socket = if read_replicas::is_replica(reader) {
+        format!("/proc/self/cwd/../../{}/pgdata", required(&cluster["Local"],"Id")?)
+    } else { "/proc/self/cwd/../../pgdata".to_owned() };
+    let conninfo = format!("host={socket} port={} user=rdsadmin application_name={slot}",native_port(cluster)?);
+    clear_recovery_configuration(&data)?;
+    let mut configuration = fs::read_to_string(data.join("postgresql.auto.conf")).map_err(runtime_error)?;
+    configuration.push_str(&format!("primary_conninfo = {}\nprimary_slot_name = {}\n",quote(&conninfo),quote(&slot)));
+    private_write(&data.join("postgresql.auto.conf"),configuration.as_bytes())?;
     private_write(&data.join("standby.signal"), b"")?;
     runtime.start_native(live, reader).await?;
     if let Err(error) = catch_up_reader(runtime, cluster, reader).await {
@@ -438,4 +433,22 @@ pub(super) async fn endpoint(runtime: &Databases, cluster: &Value) -> Result<(),
         targets,
         true,
     )
+}
+
+
+// Remove only native recovery directives, preserving unrelated ALTER SYSTEM settings.
+pub(super) fn clear_recovery_configuration(data: &Path) -> Result<(), Error> {
+    let path = data.join("postgresql.auto.conf");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(runtime_error(error)),
+    };
+    let mut kept = String::new();
+    for line in text.lines() {
+        let key = line.split('=').next().unwrap_or("").trim();
+        if matches!(key,"primary_conninfo"|"primary_slot_name"|"restore_command"|"recovery_target_time"|"recovery_target_action"|"recovery_target_timeline"|"recovery_target_lsn"|"recovery_target_name"|"recovery_target_xid"|"recovery_target"|"recovery_target_inclusive") { continue; }
+        kept.push_str(line); kept.push('\n');
+    }
+    private_write(&path,kept.as_bytes())
 }
