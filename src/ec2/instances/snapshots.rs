@@ -236,7 +236,7 @@ fn create_many(app: &App, ctx: &Context, input: &Value) -> Result<Vec<String>, E
             merged.insert(text(tag, "key").to_owned(), tag.clone());
         }
         let merged: Vec<Value> = merged.into_values().collect();
-        crate::ec2_catalog::validate_tag_limit(&merged)?;
+        aws_mock::ec2_catalog::validate_tag_limit(&merged)?;
         let size = volume["size"]
             .as_u64()
             .ok_or_else(|| invalid("Invalid source volume size"))?;
