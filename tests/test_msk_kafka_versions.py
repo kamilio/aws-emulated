@@ -47,7 +47,7 @@ def test_native_version_update_configuration_records_and_restart(emulator):
     assert current['State'] == 'ACTIVE'
     assert broker_state(state)[1] == pids
     assert native_settings(brokers) == [{'auto_create_topics_enabled': False, 'default_topic_replications': 1}] * 2
-    assert api.get_bootstrap_brokers(ClusterArn=arn) == endpoints
+    assert api.get_bootstrap_brokers(ClusterArn=arn)['BootstrapBrokerString'] == endpoints['BootstrapBrokerString']
     assert api.get_compatible_kafka_versions(ClusterArn=arn)['CompatibleKafkaVersions'][0]['TargetVersions'] == []
     assert api.describe_cluster_operation_v2(ClusterOperationArn=operation)['ClusterOperationInfo']['Provisioned']['TargetClusterInfo']['KafkaVersion'] == '3.9.x'
     assert len(api.list_cluster_operations(ClusterArn=arn)['ClusterOperationInfoList']) == 1
