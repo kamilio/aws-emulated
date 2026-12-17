@@ -1,0 +1,68 @@
+"""Native stream cursors, atomic append scripts and explicit consumer recovery."""
+import pytest
+
+from test_elasticache_streams import streams
+
+
+@pytest.mark.parametrize('streams', ['serverless'], indirect=True)
+@pytest.mark.parametrize('protocol', [2, 3])
+def test_atomic_append_explicit_ids_and_exclusive_reverse_cursors(streams, protocol):
+    connection = streams['connect'](protocol)
+    state, events = '{jobs}:state', '{jobs}:events'
+    with connection.pipeline(transaction=True) as transaction:
+        transaction.delete(state, events)
+        transaction.hset(state, mapping={'count': '0', 'closed': '0'})
+        transaction.xadd(events, {'type': 'start'}, id='0-1')
+        transaction.expire(state, 3600)
+        transaction.expire(events, 3600)
+        assert transaction.execute() == [0, 2, b'0-1', True, True]
+    script = """
+if redis.call('HGET', KEYS[1], 'closed') ~= '0' then return 'closed' end
+local previous = redis.call('HGET', KEYS[1], ARGV[1])
+if previous then return previous end
+local payload = cjson.decode(ARGV[2])
+local count = redis.call('HINCRBY', KEYS[1], 'count', 1)
+local id = tostring(count) .. '-0'
+local clock = redis.call('TIME')
+redis.call('XADD', KEYS[2], id, 'text', payload.text, 'seconds', clock[1])
+redis.call('HSET', KEYS[1], ARGV[1], id)
+return id
+"""
+    first = connection.eval(script, 2, state, events, 'batch:1', '{"text":"one"}')
+    assert first == b'1-0'
+    assert connection.eval(script, 2, state, events, 'batch:1', '{"text":"retry"}') == first
+    second = connection.eval(script, 2, state, events, 'batch:2', '{"text":"two"}')
+    assert second == b'2-0'
+    assert connection.hget(state, 'count') == b'2'
+    assert [entry[0] for entry in connection.xrange(events, min='(0-1', count=1)] == [first]
+    assert [entry[0] for entry in connection.xrange(events, min='(1-0')] == [second]
+    assert connection.xrange(events, min='(2-0') == []
+    assert connection.xrevrange(events, count=1)[0][0] == second
+    assert connection.xrevrange(events, max='(2-0', min='(0-1')[0][1][b'text'] == b'one'
+    assert 0 < connection.ttl(events) <= 3600
+    connection.hset(state, 'closed', '1')
+    assert connection.eval(script, 2, state, events, 'batch:3', '{"text":"late"}') == b'closed'
+    assert connection.xlen(events) == 3
+
+
+@pytest.mark.parametrize('streams', ['serverless'], indirect=True)
+def test_explicit_claim_noack_and_consumer_lifecycle(streams):
+    connection = streams['connect']()
+    key = '{jobs}:claims'
+    ids = [connection.xadd(key, {'value': str(i)}, id=f'{i + 1}-0') for i in range(3)]
+    connection.xgroup_create(key, 'workers', id='0')
+    assert connection.xgroup_createconsumer(key, 'workers', 'idle') == 1
+    assert connection.xreadgroup('workers', 'old', {key: '>'}, count=1)[0][1][0][0] == ids[0]
+    assert connection.xclaim(key, 'workers', 'new', 0, [ids[0]]) == [(ids[0], {b'value': b'0'})]
+    pending = connection.xpending_range(key, 'workers', '-', '+', 10)
+    assert pending[0]['consumer'] == b'new'
+    assert pending[0]['times_delivered'] == 2
+    assert connection.xack(key, 'workers', ids[0]) == 1
+    assert connection.xreadgroup('workers', 'untracked', {key: '>'}, noack=True)[0][1] == [
+        (ids[1], {b'value': b'1'}), (ids[2], {b'value': b'2'})]
+    assert connection.xpending(key, 'workers')['pending'] == 0
+    assert connection.xgroup_delconsumer(key, 'workers', 'idle') == 0
+    assert b'idle' not in [consumer['name'] for consumer in connection.xinfo_consumers(key, 'workers')]
+    assert connection.xgroup_setid(key, 'workers', ids[1], entries_read=2)
+    assert connection.xinfo_groups(key)[0]['lag'] == 1
+    assert connection.xreadgroup('workers', 'new', {key: '>'})[0][1] == [(ids[2], {b'value': b'2'})]
