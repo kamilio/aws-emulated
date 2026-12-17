@@ -1975,6 +1975,17 @@ impl Store {
                 tags TEXT NOT NULL,
                 PRIMARY KEY(account,partition,name)
             );
+            CREATE TABLE IF NOT EXISTS cloudwatch_contributor_rules (
+                id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
+                document TEXT NOT NULL,tags TEXT NOT NULL,UNIQUE(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS cloudwatch_contributor_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,rule_id TEXT NOT NULL REFERENCES cloudwatch_contributor_rules(id) ON DELETE CASCADE,
+                timestamp REAL NOT NULL,keys TEXT NOT NULL,value REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS cloudwatch_contributor_event_range ON cloudwatch_contributor_events(rule_id,timestamp,id);
+            CREATE INDEX IF NOT EXISTS cloudwatch_contributor_rule_watermark ON cloudwatch_contributor_events(rule_id,id);
+            CREATE INDEX IF NOT EXISTS cloudwatch_contributor_event_expiration ON cloudwatch_contributor_events(timestamp);
             CREATE TABLE IF NOT EXISTS cloudwatch_alarms (
                 account TEXT NOT NULL,
                 region TEXT NOT NULL,

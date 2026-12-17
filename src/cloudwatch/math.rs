@@ -216,6 +216,7 @@ impl Plan {
         end: f64,
         watermark: i64,
         origin: Option<i64>,
+        insight_watermark: i64,
     ) -> Result<Vec<Evaluated>, Error> {
         let mut output = (0..self.queries.len())
             .map(|_| Evaluated::default())
@@ -229,6 +230,7 @@ impl Plan {
         } else {
             usize::MAX
         };
+        let mut insight_cache = BTreeMap::<(String, i64), Vec<Value>>::new();
         for index in &self.order {
             let query = &self.queries[*index];
             let result = match &query.source {
@@ -276,6 +278,42 @@ impl Plan {
                             ..Evaluated::default()
                         }
                     } else {
+                        let mut expression = expression.clone();
+                        let mut rules = std::collections::BTreeSet::new();
+                        expression.insight_rules(&mut rules);
+                        let mut series = BTreeMap::new();
+                        for (rule, metric) in rules {
+                            let key = (rule.clone(), query.period);
+                            if !insight_cache.contains_key(&key) {
+                                let points = match super::contributors::report::series(
+                                    db,
+                                    ctx,
+                                    &rule,
+                                    start,
+                                    end,
+                                    query.period,
+                                    insight_watermark,
+                                    origin.unwrap_or(0),
+                                ) {
+                                    Err(error) if origin.is_some() && error.code == "ResourceNotFoundException" => {
+                                        Vec::new()
+                                    }
+                                    result => result?,
+                                };
+                                insight_cache.insert(key.clone(), points);
+                            }
+                            let values = insight_cache[&key]
+                                .iter()
+                                .map(|point| {
+                                    (
+                                        point["Timestamp"].as_i64().expect("bucket"),
+                                        point[&metric].as_f64().expect("insight metric"),
+                                    )
+                                })
+                                .collect();
+                            series.insert((rule, metric), values);
+                        }
+                        expression.bind_insights(&series);
                         let start = origin.unwrap_or((start as i64 / query.period) * query.period);
                         match expression.evaluate(&self.queries,&output,start,end.ceil() as i64,query.period,&mut remaining)? {
                             Values::Scalar(value)=>Evaluated {scalar:Some(value),..Evaluated::default()},
@@ -303,7 +341,21 @@ impl Plan {
                 maximum = maximum.max(sample);
             }
         }
-        Ok(maximum)
+        let mut rules = std::collections::BTreeSet::new();
+        for query in &self.queries {
+            if let Source::Math(expression) = &query.source {
+                expression.insight_rules(&mut rules);
+            }
+        }
+        let mut insight_maximum = 0;
+        for (rule, _) in rules {
+            match super::contributors::report::sample(db, ctx, &rule) {
+                Ok(sample) => insight_maximum = insight_maximum.max(sample),
+                Err(error) if error.code == "ResourceNotFoundException" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(maximum.saturating_add(insight_maximum))
     }
     pub(super) fn results(
         &self,

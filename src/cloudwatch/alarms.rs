@@ -815,7 +815,7 @@ fn evaluate(
     let statistic = if spec.get("Metrics").is_some() { "Value" } else { required(&spec,"Statistic")? };
     let mut raw = if let Some(queries) = spec.get("Metrics") {
         let plan = super::math::Plan::new(queries, ctx, true)?;
-        let mut evaluated = plan.evaluate(db, ctx, start as f64, end as f64, i64::MAX, Some(start))?;
+        let mut evaluated = plan.evaluate(db, ctx, start as f64, end as f64, i64::MAX, Some(start), i64::MAX)?;
         let output = evaluated.remove(plan.alarm_index());
         if output.ambiguous_units {
             return transition_inner(db, ctx, alarm, "INSUFFICIENT_DATA", "The metric contains multiple units; specify Unit for alarm evaluation", None);

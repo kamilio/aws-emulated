@@ -196,6 +196,7 @@ def test_cloudwatch_only_build_and_shared_database_preserve_other_modules(emulat
     assert tables == {
         'cloudwatch_alarm_actions', 'cloudwatch_alarm_history', 'cloudwatch_alarm_suppression',
         'cloudwatch_alarms', 'cloudwatch_dashboards', 'cloudwatch_deleted_scaling_policies',
+        'cloudwatch_contributor_rules', 'cloudwatch_contributor_events',
         'cloudwatch_log_samples', 'cloudwatch_metric_receipts', 'cloudwatch_metric_streams',
         'cloudwatch_metrics', 'cloudwatch_mute_rules', 'cloudwatch_muted_alarms',
         'cloudwatch_remote_tracking_alarms', 'cloudwatch_samples', 'cloudwatch_scaling_firings',

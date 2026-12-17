@@ -176,6 +176,13 @@ pub(super) fn commit_put(
     }
     super::metrics::ingest(db, ctx, &group_id, &accepted)?;
     super::emf::ingest(db, ctx, &accepted)?;
+    #[cfg(feature = "cloudwatch")]
+    crate::cloudwatch::contributors::ingest::ingest(
+        db,
+        ctx,
+        required(&group, "logGroupName")?,
+        &accepted,
+    )?;
     let sequence = uuid::Uuid::new_v4().simple().to_string();
     metadata["uploadSequenceToken"] = json!(sequence);
     db.execute(

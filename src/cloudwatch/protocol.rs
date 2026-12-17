@@ -145,6 +145,7 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
                     | "Minimum"
                     | "Maximum"
                     | "MaxDatapoints"
+                    | "MaxContributorCount"
                     | "MaxRecords"
                     | "MaxResults"
                     | "EvaluationPeriods"
@@ -181,6 +182,7 @@ pub fn query(form: &BTreeMap<String, String>) -> Result<Value, Error> {
                 | "IncludeLinkedAccounts"
                 | "IncludeLinkedAccountsMetrics"
                 | "ActionsEnabled"
+                | "ApplyOnTransformedLogs"
                 | "OnlyStartEvaluatingAfterWarmUpPeriodEnds"
                 | "Enabled"
         ) {
@@ -244,7 +246,11 @@ pub fn query_timestamps(mut value: Value) -> Value {
                     if key.ends_with("Timestamp")
                         || matches!(
                             key.as_str(),
-                            "LastModified" | "CreationDate" | "LastUpdateDate" | "StartDate" | "ExpireDate"
+                            "LastModified"
+                                | "CreationDate"
+                                | "LastUpdateDate"
+                                | "StartDate"
+                                | "ExpireDate"
                         )
                     {
                         timestamp(value);

@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) enum Expression {
     Number(f64),
+    Insight(String, String, BTreeMap<i64, f64>),
     Reference(String),
     Negate(Box<Self>),
     Binary(&'static str, Box<Self>, Box<Self>),
@@ -53,7 +54,49 @@ impl Expression {
                     arg.references(output);
                 }
             }
-            Self::Number(_) => {}
+            Self::Number(_) | Self::Insight(..) => {}
+        }
+    }
+    pub(super) fn insight_rules(&self, output: &mut std::collections::BTreeSet<(String, String)>) {
+        match self {
+            Self::Insight(rule, metric, _) => {
+                output.insert((rule.clone(), metric.clone()));
+            }
+            Self::Negate(value) | Self::Fill(value, _) => value.insight_rules(output),
+            Self::Binary(_, left, right) => {
+                left.insight_rules(output);
+                right.insight_rules(output);
+            }
+            Self::Call(_, args) | Self::List(args) => {
+                for arg in args {
+                    arg.insight_rules(output);
+                }
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn bind_insights(
+        &mut self,
+        series: &BTreeMap<(String, String), BTreeMap<i64, f64>>,
+    ) {
+        match self {
+            Self::Insight(rule, metric, points) => {
+                *points = series
+                    .get(&(rule.clone(), metric.clone()))
+                    .expect("resolved insight metric")
+                    .clone()
+            }
+            Self::Negate(value) | Self::Fill(value, _) => value.bind_insights(series),
+            Self::Binary(_, left, right) => {
+                left.bind_insights(series);
+                right.bind_insights(series);
+            }
+            Self::Call(_, args) | Self::List(args) => {
+                for arg in args {
+                    arg.bind_insights(series);
+                }
+            }
+            _ => {}
         }
     }
     pub(super) fn kind(
@@ -63,6 +106,7 @@ impl Expression {
     ) -> Result<Kind, Error> {
         match self {
             Self::Number(_) => Ok(Kind::Scalar),
+            Self::Insight(..) => Ok(Kind::Series),
             Self::Reference(id) => kinds
                 .get(id)
                 .copied()
@@ -155,6 +199,25 @@ struct Parser<'a> {
     nodes: usize,
 }
 impl Parser<'_> {
+    fn string(&mut self) -> Result<String, Error> {
+        self.rest = self.rest.trim_start();
+        if !self.rest.starts_with('"') {
+            return Err(invalid(
+                "INSIGHT_RULE_METRIC requires double-quoted strings",
+            ));
+        }
+        let mut escaped = false;
+        for (offset, ch) in self.rest.char_indices().skip(1) {
+            if ch == '"' && !escaped {
+                let value = serde_json::from_str::<String>(&self.rest[..=offset])
+                    .map_err(|_| invalid("Invalid metric math string"))?;
+                self.rest = &self.rest[offset + 1..];
+                return Ok(value);
+            }
+            escaped = ch == '\\' && !escaped;
+        }
+        Err(invalid("Unterminated metric math string"))
+    }
     fn take(&mut self, value: &str) -> bool {
         self.rest = self.rest.trim_start();
         if let Some(rest) = self.rest.strip_prefix(value) {
@@ -219,38 +282,63 @@ impl Parser<'_> {
                 let name = self.rest[..length].to_owned();
                 self.rest = &self.rest[length..];
                 if self.take("(") {
-                    if ![
-                        "IF",
-                        "TIME_SERIES",
-                        "FILL",
-                        "PERIOD",
-                        "SUM",
-                        "AVG",
-                        "MIN",
-                        "MAX",
-                        "ABS",
-                        "CEIL",
-                        "FLOOR",
-                        "SQRT",
-                        "LOG",
-                        "LOG10",
-                    ]
-                    .contains(&name.as_str())
-                    {
-                        return Err(Error::unsupported(&format!("Metric math function {name}")));
-                    }
-                    let args = self.arguments(")")?;
-                    let mode = if name == "FILL" && args.len() == 2 {
-                        match &args[1] {
-                            Expression::Reference(mode) if mode == "REPEAT" => Some(FillMode::Repeat),
-                            Expression::Reference(mode) if mode == "LINEAR" => Some(FillMode::Linear),
-                            _ => None,
+                    if name == "INSIGHT_RULE_METRIC" {
+                        let rule = self.string()?;
+                        super::super::contributors::valid_name(&rule)?;
+                        if !self.take(",") {
+                            return Err(invalid(
+                                "INSIGHT_RULE_METRIC requires rule and metric strings",
+                            ));
                         }
-                    } else { None };
-                    if let Some(mode) = mode {
-                        Expression::Fill(Box::new(args.into_iter().next().unwrap()), mode)
+                        let metric = self.string()?;
+                        if !super::super::contributors::report::METRICS.contains(&metric.as_str())
+                            || !self.take(")")
+                        {
+                            return Err(invalid("Invalid INSIGHT_RULE_METRIC metric or arguments"));
+                        }
+                        Expression::Insight(rule, metric, BTreeMap::new())
                     } else {
-                        Expression::Call(name, args)
+                        if ![
+                            "IF",
+                            "TIME_SERIES",
+                            "FILL",
+                            "PERIOD",
+                            "SUM",
+                            "AVG",
+                            "MIN",
+                            "MAX",
+                            "ABS",
+                            "CEIL",
+                            "FLOOR",
+                            "SQRT",
+                            "LOG",
+                            "LOG10",
+                        ]
+                        .contains(&name.as_str())
+                        {
+                            return Err(Error::unsupported(&format!(
+                                "Metric math function {name}"
+                            )));
+                        }
+                        let args = self.arguments(")")?;
+                        let mode = if name == "FILL" && args.len() == 2 {
+                            match &args[1] {
+                                Expression::Reference(mode) if mode == "REPEAT" => {
+                                    Some(FillMode::Repeat)
+                                }
+                                Expression::Reference(mode) if mode == "LINEAR" => {
+                                    Some(FillMode::Linear)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(mode) = mode {
+                            Expression::Fill(Box::new(args.into_iter().next().unwrap()), mode)
+                        } else {
+                            Expression::Call(name, args)
+                        }
                     }
                 } else {
                     Expression::Reference(name)
@@ -402,6 +490,7 @@ impl Expression {
             |expression: &Self| expression.evaluate(queries, points, start, end, period, remaining);
         let result = match self {
             Self::Number(value) => Values::Scalar(*value),
+            Self::Insight(_, _, points) => Values::Series(points.clone()),
             Self::Reference(id) => {
                 let index = queries
                     .iter()

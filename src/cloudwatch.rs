@@ -7,15 +7,16 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 pub mod alarms;
 pub mod cbor;
+pub(crate) mod contributors;
 mod dashboards;
 mod insights;
-mod math;
 mod logs;
+mod math;
 mod service_metrics;
 #[doc(hidden)]
-pub use service_metrics::publish as publish_metric_batch;
-#[doc(hidden)]
 pub use logs::publish as publish_log_sample;
+#[doc(hidden)]
+pub use service_metrics::publish as publish_metric_batch;
 mod protocol;
 mod streams;
 pub use protocol::{is_query_get, query, query_get, query_timestamps};
@@ -129,7 +130,10 @@ pub fn handle_discovered(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    if !matches!(action, "PutMetricAlarm" | "PutCompositeAlarm" | "PutLogAlarm" | "PutMetricStream") {
+    if !matches!(
+        action,
+        "PutMetricAlarm" | "PutCompositeAlarm" | "PutLogAlarm" | "PutMetricStream"
+    ) {
         return handle(store, ctx, action, input);
     }
     if !input.is_object() {
@@ -137,9 +141,11 @@ pub fn handle_discovered(
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    if action != "PutMetricStream" { alarms::mute::reconcile(&tx, ctx)?; }
+    if action != "PutMetricStream" {
+        alarms::mute::reconcile(&tx, ctx)?;
+    }
     let value = match action {
-        "PutLogAlarm" => alarms::log::put(&tx,ctx,input,services.is_some()),
+        "PutLogAlarm" => alarms::log::put(&tx, ctx, input, services.is_some()),
         "PutMetricAlarm" => alarms::put_bound(&tx, ctx, input, services.is_some()),
         "PutCompositeAlarm" => alarms::composite::put(&tx, ctx, input, services.is_some()),
         _ => streams::put_bound(&tx, ctx, input, services.is_some()),
@@ -155,9 +161,29 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
-        "PutAlarmMuteRule" | "GetAlarmMuteRule" | "ListAlarmMuteRules" | "DeleteAlarmMuteRule" => alarms::mute::handle(&tx, ctx, action, input),
+        "PutInsightRule"
+        | "DescribeInsightRules"
+        | "EnableInsightRules"
+        | "DisableInsightRules"
+        | "DeleteInsightRules"
+        | "GetInsightRuleReport" => contributors::handle(&tx, ctx, action, input),
         "TagResource" | "UntagResource" | "ListTagsForResource"
-            if input["ResourceARN"].as_str().is_some_and(|v| v.contains(":alarm-mute-rule:")) => alarms::mute::handle(&tx,ctx,action,input),
+            if input["ResourceARN"]
+                .as_str()
+                .is_some_and(|v| v.contains(":insight-rule/")) =>
+        {
+            contributors::handle(&tx, ctx, action, input)
+        }
+        "PutAlarmMuteRule" | "GetAlarmMuteRule" | "ListAlarmMuteRules" | "DeleteAlarmMuteRule" => {
+            alarms::mute::handle(&tx, ctx, action, input)
+        }
+        "TagResource" | "UntagResource" | "ListTagsForResource"
+            if input["ResourceARN"]
+                .as_str()
+                .is_some_and(|v| v.contains(":alarm-mute-rule:")) =>
+        {
+            alarms::mute::handle(&tx, ctx, action, input)
+        }
         "PutMetricData" => put(&tx, ctx, input),
         "ListMetrics" => list(&tx, ctx, input),
         "GetMetricStatistics" => statistics(&tx, ctx, input),
@@ -326,7 +352,7 @@ fn scope(ctx: &Context, action: &str, input: &Value) -> String {
         )
     )
 }
-fn cursor(input: &Value, scope: &str) -> Result<Option<(usize, i64)>, Error> {
+fn decoded_cursor(input: &Value, scope: &str) -> Result<Option<Value>, Error> {
     let Some(token) = input.get("NextToken") else {
         return Ok(None);
     };
@@ -356,7 +382,16 @@ fn cursor(input: &Value, scope: &str) -> Result<Option<(usize, i64)>, Error> {
         .as_i64()
         .filter(|v| *v >= 0)
         .ok_or_else(invalid)?;
-    Ok(Some((offset, watermark)))
+    let _ = (offset, watermark);
+    Ok(Some(token))
+}
+fn cursor(input: &Value, scope: &str) -> Result<Option<(usize, i64)>, Error> {
+    Ok(decoded_cursor(input, scope)?.map(|v| {
+        (
+            v["offset"].as_u64().unwrap() as usize,
+            v["watermark"].as_i64().unwrap(),
+        )
+    }))
 }
 fn token(scope: &str, offset: usize, watermark: i64) -> Value {
     json!(
@@ -487,7 +522,11 @@ fn aggregate(
     } else {
         60.0
     };
-    let start = if origin.is_some() { start } else { (start / rounding).floor() * rounding };
+    let start = if origin.is_some() {
+        start
+    } else {
+        (start / rounding).floor() * rounding
+    };
     let mut statement=db.prepare("SELECT CAST((timestamp-?7)/?1 AS INTEGER)*?1+?7,unit,SUM(sample_count),SUM(sum),MIN(minimum),MAX(maximum) FROM cloudwatch_samples WHERE metric=?2 AND timestamp>=?3 AND timestamp<?4 AND id<=?5 AND (?6 IS NULL OR unit=?6) AND (resolution=1 OR ?1>=60) GROUP BY 1,2 ORDER BY 1,2")?;
     let rows=statement.query_map(params![period,id,start,end,watermark,unit,origin.unwrap_or(0)],|r|{
         let count:f64=r.get(2)?;let sum:f64=r.get(3)?;
@@ -543,24 +582,49 @@ fn data(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
         return Err(Error::unsupported("CloudWatch label options"));
     }
     let scope = scope(ctx, "GetMetricData", input);
-    let (offset, watermark) = cursor(input, &scope)?.unwrap_or((
-        0,
-        db.query_row(
-            "SELECT COALESCE(MAX(id),0) FROM cloudwatch_samples",
-            [],
-            |r| r.get(0),
-        )?,
-    ));
+    contributors::expire(db)?;
+    let (offset, watermark, insight_watermark) = if let Some(saved) = decoded_cursor(input, &scope)?
+    {
+        let insight = match saved.get("insightWatermark") {
+            None => 0,
+            Some(value) => value.as_i64().filter(|v| *v >= 0).ok_or_else(|| {
+                Error::new("InvalidNextToken", "Invalid Contributor Insights watermark")
+            })?,
+        };
+        (
+            saved["offset"].as_u64().unwrap() as usize,
+            saved["watermark"].as_i64().unwrap(),
+            insight,
+        )
+    } else {
+        (
+            0,
+            db.query_row(
+                "SELECT COALESCE(MAX(id),0) FROM cloudwatch_samples",
+                [],
+                |r| r.get(0),
+            )?,
+            db.query_row(
+                "SELECT COALESCE(MAX(id),0) FROM cloudwatch_contributor_events",
+                [],
+                |r| r.get(0),
+            )?,
+        )
+    };
     let plan = math::Plan::new(&input["MetricDataQueries"], ctx, false)?;
-    let evaluated = plan.evaluate(db, ctx, start, end, watermark, None)?;
+    let evaluated = plan.evaluate(db, ctx, start, end, watermark, None, insight_watermark)?;
     let mut seen = 0;
     let mut results = Vec::new();
     for (id, label, evaluated) in plan.results(evaluated) {
         if evaluated.ambiguous_units && evaluated.points.is_empty() {
-            return Err(invalid("Metric math inputs contain multiple units; specify Unit"));
+            return Err(invalid(
+                "Metric math inputs contain multiple units; specify Unit",
+            ));
         }
         let mut points = evaluated.points;
-        if !ascending { points.reverse(); }
+        if !ascending {
+            points.reverse();
+        }
         let from = offset.saturating_sub(seen).min(points.len());
         let until = offset
             .saturating_add(limit)
@@ -572,7 +636,7 @@ fn data(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     }
     let mut result = json!({"MetricDataResults":results,"Messages":[]});
     if seen.saturating_sub(offset) > limit {
-        result["NextToken"] = token(&scope, offset + limit, watermark);
+        result["NextToken"] = json!(URL_SAFE_NO_PAD.encode(json!({"scope":scope,"offset":offset+limit,"watermark":watermark,"insightWatermark":insight_watermark}).to_string()));
     }
     Ok(result)
 }
