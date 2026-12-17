@@ -141,3 +141,72 @@ def test_fifo_trace_header_preserves_order_and_deduplication(emulator, name):
         assert received['Attributes']['SequenceNumber'] == sent['SequenceNumber']
         api.delete_message(QueueUrl=url, ReceiptHandle=received['ReceiptHandle'])
     assert not api.receive_message(QueueUrl=url).get('Messages')
+
+
+def test_trace_http_header_and_query_override(emulator, name):
+    import requests
+    import xml.etree.ElementTree as ET
+
+    _, endpoint, _ = emulator()
+    api = client(endpoint, 'sqs')
+    url = api.create_queue(QueueName=name)['QueueUrl']
+
+    def query(action, **fields):
+        response = requests.post(endpoint, timeout=5, headers={'X-Amzn-Trace-Id': TRACE},
+                                 data={'Action': action, 'Version': '2012-11-05', 'QueueUrl': url, **fields})
+        response.raise_for_status()
+        return ET.fromstring(response.content)
+
+    prefix = 'SendMessageBatchRequestEntry.'
+    result = query('SendMessageBatch', **{
+        prefix+'1.Id': 'http', prefix+'1.MessageBody': 'http',
+        prefix+'2.Id': 'explicit', prefix+'2.MessageBody': 'explicit',
+        prefix+'2.MessageSystemAttribute.1.Name': 'AWSTraceHeader',
+        prefix+'2.MessageSystemAttribute.1.Value.DataType': 'String',
+        prefix+'2.MessageSystemAttribute.1.Value.StringValue': OTHER_TRACE,
+    })
+    assert result.findtext('.//{*}MD5OfMessageSystemAttributes') == trace_md5(OTHER_TRACE)
+    result = query('ReceiveMessage', MaxNumberOfMessages=2,
+                   **{'MessageSystemAttributeName.1': 'AWSTraceHeader'})
+    messages = {}
+    for item in result.findall('.//{*}Message'):
+        assert item.findtext('{*}Attribute/{*}Name') == 'AWSTraceHeader'
+        messages[item.findtext('{*}Body')] = item.findtext('{*}Attribute/{*}Value')
+    assert messages == {'http': TRACE, 'explicit': OTHER_TRACE}
+    api.send_message(QueueUrl=url, MessageBody='no-trace')
+    received = api.receive_message(QueueUrl=url, MessageSystemAttributeNames=['All'])['Messages'][0]
+    assert 'AWSTraceHeader' not in received['Attributes']
+
+
+def test_invalid_trace_fails_only_its_batch_entry(emulator, name):
+    _, endpoint, _ = emulator()
+    api = client(endpoint, 'sqs')
+    url = api.create_queue(QueueName=name)['QueueUrl']
+    result = api.send_message_batch(QueueUrl=url, Entries=[
+        dict(Id='good', MessageBody='good'),
+        dict(Id='bad', MessageBody='bad', MessageSystemAttributes={
+            'AWSTraceHeader': dict(DataType='String', StringValue='Root=invalid')}),
+    ])
+    assert [item['Id'] for item in result['Successful']] == ['good']
+    assert result['Failed'][0]['Id'] == 'bad'
+    assert result['Failed'][0]['Code'] == 'InvalidParameterValue'
+    assert result['Failed'][0]['SenderFault']
+    assert [item['Body'] for item in api.receive_message(
+        QueueUrl=url, MaxNumberOfMessages=10)['Messages']] == ['good']
+
+
+def test_pre_trace_database_keeps_pending_messages(emulator, name):
+    import sqlite3
+
+    process, endpoint, state = emulator()
+    api = client(endpoint, 'sqs')
+    url = api.create_queue(QueueName=name)['QueueUrl']
+    api.send_message(QueueUrl=url, MessageBody='legacy')
+    process.terminate()
+    process.wait(timeout=15)
+    with sqlite3.connect(state) as db:
+        db.execute('ALTER TABLE messages DROP COLUMN trace_header')
+    emulator()
+    message = api.receive_message(QueueUrl=url, MessageSystemAttributeNames=['All'])['Messages'][0]
+    assert message['Body'] == 'legacy'
+    assert 'AWSTraceHeader' not in message['Attributes']

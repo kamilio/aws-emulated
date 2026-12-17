@@ -10,6 +10,8 @@ use std::net::SocketAddr;
 pub struct SecureTransport(pub bool);
 
 struct Metadata {
+    #[cfg(feature = "sqs")]
+    trace_header: Option<String>,
     id: String,
     secure: Option<bool>,
     #[cfg(all(feature = "discovery", any(feature = "rdsdata", feature = "secretsmanager", feature = "ssm")))]
@@ -29,6 +31,9 @@ tokio::task_local! {
 /// are client input and never replace the server's metadata.
 pub async fn capture(request: Request, next: Next) -> Response {
     let metadata = Metadata {
+        #[cfg(feature = "sqs")]
+        trace_header: request.headers().get("x-amzn-trace-id")
+            .and_then(|h| h.to_str().ok()).map(str::to_owned),
         id: uuid::Uuid::new_v4().to_string(),
         secure: request.extensions().get::<SecureTransport>().map(|v|v.0),
         #[cfg(all(feature = "discovery", any(feature = "rdsdata", feature = "secretsmanager", feature = "ssm")))]
@@ -90,4 +95,9 @@ pub(crate) fn policy_context(context: &mut std::collections::BTreeMap<String, se
 #[cfg(all(feature = "discovery", any(feature = "rdsdata", feature = "secretsmanager", feature = "ssm")))]
 pub(crate) fn caller_headers() -> axum::http::HeaderMap {
     REQUEST.try_with(|metadata|metadata.caller_headers.clone()).unwrap_or_default()
+}
+
+#[cfg(feature = "sqs")]
+pub(crate) fn trace_header() -> Option<String> {
+    REQUEST.try_with(|m| m.trace_header.clone()).ok().flatten()
 }

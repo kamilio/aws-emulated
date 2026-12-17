@@ -356,28 +356,34 @@ fn query_fields(form: &BTreeMap<String, String>) -> Result<serde_json::Map<Strin
             input.insert(target.into(), Value::Object(map));
         }
     }
-    let mut attributes = serde_json::Map::new();
-    for (key, name) in form {
-        if let Some(index) = key
-            .strip_prefix("MessageAttribute.")
-            .and_then(|k| k.strip_suffix(".Name"))
-        {
-            let mut value = serde_json::Map::new();
-            for field in ["DataType", "StringValue", "BinaryValue"] {
-                if let Some(content) = form.get(&format!("MessageAttribute.{index}.Value.{field}"))
-                {
-                    value.insert(field.into(), json!(content));
+    for (prefix, target) in [
+        ("MessageAttribute", "MessageAttributes"),
+        ("MessageSystemAttribute", "MessageSystemAttributes"),
+    ] {
+        let mut attributes = serde_json::Map::new();
+        for (key, name) in form {
+            if let Some(index) = key
+                .strip_prefix(&format!("{prefix}."))
+                .and_then(|k| k.strip_suffix(".Name"))
+            {
+                let mut value = serde_json::Map::new();
+                for field in ["DataType", "StringValue", "BinaryValue"] {
+                    if let Some(content) = form.get(&format!("{prefix}.{index}.Value.{field}"))
+                    {
+                        value.insert(field.into(), json!(content));
+                    }
                 }
+                attributes.insert(name.clone(), Value::Object(value));
             }
-            attributes.insert(name.clone(), Value::Object(value));
         }
-    }
-    if !attributes.is_empty() {
-        input.insert("MessageAttributes".into(), Value::Object(attributes));
+        if !attributes.is_empty() {
+            input.insert(target.into(), Value::Object(attributes));
+        }
     }
     for (field, target) in [
         ("AttributeName", "AttributeNames"),
         ("MessageAttributeName", "MessageAttributeNames"),
+        ("MessageSystemAttributeName", "MessageSystemAttributeNames"),
         ("TagKey", "TagKeys"),
         ("AWSAccountId", "AWSAccountIds"),
         ("ActionName", "Actions"),

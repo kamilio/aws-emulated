@@ -1054,6 +1054,26 @@ fn message_size(input: &Value) -> usize {
     size
 }
 
+fn valid_trace(header: &str) -> bool {
+    let hex = |v: &str, len| v.len() == len && v.bytes().all(|c| c.is_ascii_hexdigit());
+    let mut root = false;
+    for part in header.split(';') {
+        let Some((key, value)) = part.trim().split_once('=') else { return false };
+        match key {
+            "Root" => {
+                let Some((epoch, id)) = value.strip_prefix("1-").and_then(|v| v.split_once('-')) else { return false };
+                if root || !hex(epoch, 8) || !hex(id, 24) { return false; }
+                root = true;
+            }
+            "Parent" if !hex(value, 16) => return false,
+            "Sampled" if !matches!(value, "0" | "1" | "?") => return false,
+            _ if key.is_empty() || value.is_empty() || part.chars().any(char::is_control) => return false,
+            _ => {}
+        }
+    }
+    root
+}
+
 struct Message {
     body: String,
     attributes: Value,
@@ -1076,6 +1096,18 @@ fn message(queue: &Queue, input: &Value) -> Result<Message, Error> {
         .cloned()
         .unwrap_or_else(|| json!({}));
     let digest = attribute_digest(&attributes)?;
+    if let Some(system) = input.get("MessageSystemAttributes") {
+        let invalid = || Error::new("InvalidParameterValue", "Expected a String AWSTraceHeader with an X-Ray trace ID");
+        let fields = system.as_object().ok_or_else(invalid)?;
+        for (name, attr) in fields {
+            if name != "AWSTraceHeader" || attr["DataType"] != "String"
+                || !attr["StringValue"].as_str().is_some_and(valid_trace)
+                || attr.get("BinaryValue").is_some()
+            {
+                return Err(invalid());
+            }
+        }
+    }
     if message_size(input) > attr_int(queue, "MaximumMessageSize") as usize {
         return Err(Error::new(
             "InvalidParameterValue",
@@ -1166,6 +1198,12 @@ fn send_prepared(
     if let Some(digest) = digest {
         result["MD5OfMessageAttributes"] = json!(digest);
     }
+    let trace_header = if let Some(value) = input["MessageSystemAttributes"]["AWSTraceHeader"]["StringValue"].as_str() {
+        result["MD5OfMessageSystemAttributes"] = json!(attribute_digest(&input["MessageSystemAttributes"])?);
+        Some(value.to_owned())
+    } else {
+        crate::request_metadata::trace_header().filter(|v| valid_trace(v))
+    };
     let scope = queue
         .attributes
         .get("DeduplicationScope")
@@ -1223,7 +1261,7 @@ fn send_prepared(
         encryption::encrypt(db, ctx, queue, &id, &body)?
     };
     let sender = ctx.identity.as_ref().and_then(|v| v["UserId"].as_str()).unwrap_or(&ctx.account);
-    db.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,group_id,dedup_id,sender) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![id,queue.id,stored_body,encryption.map(|value|value.to_string()),attributes.to_string(),time,time+delay*1000,time+attr_int(queue,"MessageRetentionPeriod")*1000,group,dedup,sender])?;
+    db.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,group_id,dedup_id,sender,trace_header) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![id,queue.id,stored_body,encryption.map(|value|value.to_string()),attributes.to_string(),time,time+delay*1000,time+attr_int(queue,"MessageRetentionPeriod")*1000,group,dedup,sender,trace_header])?;
     let sequence = db.last_insert_rowid().to_string();
     result["MessageId"] = json!(id);
     if fifo(queue) {
@@ -1552,8 +1590,8 @@ fn receive_matching_prepared(
                 continue;
             }
         }
-        let (id, body, attributes, sent, receives, first_received, dedup, encryption, dead_letter_source, queue_receives, sender) = tx.query_row(
-            "SELECT id,body,attributes,sent,receives,first_received,dedup_id,encryption,dead_letter_source,queue_receives,sender FROM messages WHERE sequence=?1",
+        let (id, body, attributes, sent, receives, first_received, dedup, encryption, dead_letter_source, queue_receives, sender, trace_header) = tx.query_row(
+            "SELECT id,body,attributes,sent,receives,first_received,dedup_id,encryption,dead_letter_source,queue_receives,sender,trace_header FROM messages WHERE sequence=?1",
             [sequence], |r| Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1566,6 +1604,7 @@ fn receive_matching_prepared(
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, i64>(9)?,
                 r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<String>>(11)?,
             )),
         )?;
         if replay.is_none() {
@@ -1576,7 +1615,7 @@ fn receive_matching_prepared(
                 tx.execute("DELETE FROM messages WHERE sequence=?1", [sequence])?;
                 // Reinsertion gives the arrival a new FIFO ordering position while keeping
                 // its message ID and original encrypted payload/key context intact.
-                tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source,sender,age_started) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?7)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.account,&queue.name),sender])?;
+                tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source,sender,age_started,trace_header) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?7,?15)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.account,&queue.name),sender,trace_header])?;
                 continue;
             }
         }
@@ -1599,6 +1638,9 @@ fn receive_matching_prepared(
                 .is_some_and(|value| value.get("SqsKeyId").is_some())
                 .to_string()
         );
+        if let Some(header) = trace_header {
+            system["AWSTraceHeader"] = json!(header);
+        }
         if let Some(source) = dead_letter_source {
             system["DeadLetterQueueSourceArn"] = json!(source);
         }

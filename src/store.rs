@@ -1747,6 +1747,9 @@ impl Store {
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='dead_letter_source')",[],|r|r.get::<_,bool>(0))? {
                 connection.execute("ALTER TABLE messages ADD COLUMN dead_letter_source TEXT",[])?;
             }
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='trace_header')",[],|r|r.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE messages ADD COLUMN trace_header TEXT",[])?;
+            }
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='sender')",[],|r|r.get::<_,bool>(0))? {
                 connection.execute("ALTER TABLE messages ADD COLUMN sender TEXT",[])?;
             }
