@@ -25,6 +25,7 @@ fn activity(
     id: &str,
     document: &Value,
 ) -> Result<(), Error> {
+    notifications::activity(db,ctx,name,document)?;
     db.execute("INSERT INTO autoscaling_activities(id,account,region,group_name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET document=excluded.document",params![id,ctx.account,ctx.region,name,document.to_string()])?;
     Ok(())
 }
@@ -901,6 +902,7 @@ pub(crate) async fn monitor(app: Weak<App>) {
         let Some(app) = app.upgrade() else {
             return;
         };
+        if let Err(error)=notifications::deliver(&app){tracing::warn!(%error,"Auto Scaling notification delivery will retry");}
         if let Err(error) = target_catalog::cleanup(&app).await {
             tracing::warn!(%error,"Auto Scaling target reference cleanup will retry");
         }

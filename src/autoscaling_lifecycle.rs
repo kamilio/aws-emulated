@@ -75,3 +75,50 @@ pub fn notify(
     }
     Ok(())
 }
+
+/// Publish a scaling notification into the local SNS delivery queue in the caller's transaction.
+pub fn notification(
+    db: &Connection,
+    ctx: &Context,
+    topic: &str,
+    document: &Value,
+) -> Result<(), Error> {
+    let prefix = format!(
+        "arn:{}:sns:{}:{}:",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    if !topic.strip_prefix(&prefix).is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    }) || document["AccountId"] != ctx.account
+        || !document["Event"]
+            .as_str()
+            .is_some_and(|event| event.starts_with("autoscaling:"))
+    {
+        return Err(Error::new(
+            "ValidationError",
+            "Invalid local Auto Scaling notification",
+        ));
+    }
+    #[cfg(feature = "sns")]
+    {
+        crate::sns::publish(
+            db,
+            ctx,
+            &serde_json::json!({"TopicArn":topic,"Message":document.to_string(),"Subject":"Auto Scaling notification"}),
+            0,
+        )?;
+        Ok(())
+    }
+    #[cfg(not(feature = "sns"))]
+    {
+        let _ = db;
+        Err(Error::unsupported(
+            "Auto Scaling SNS notifications require the local SNS module",
+        ))
+    }
+}

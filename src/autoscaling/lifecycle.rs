@@ -347,6 +347,7 @@ fn finish(
             });
             activity["Progress"] = json!(100);
             activity["EndTime"] = json!(chrono::Utc::now().to_rfc3339());
+            notifications::activity(db,ctx,required(group,"AutoScalingGroupName")?,&activity)?;
             db.execute(
                 "UPDATE autoscaling_activities SET document=?2 WHERE id=?1",
                 params![text(&action, "activity"), activity.to_string()],

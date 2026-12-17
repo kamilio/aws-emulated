@@ -1,6 +1,7 @@
 mod alarms;
 mod catalog;
 mod lifecycle;
+mod notifications;
 mod metrics;
 mod policies;
 mod refreshes;
@@ -557,6 +558,7 @@ fn handle_checked(
     }
     protect_managed(&tx, ctx, action, input)?;
     let result = match action {
+        "PutNotificationConfiguration" | "DeleteNotificationConfiguration" | "DescribeNotificationConfigurations" | "DescribeAutoScalingNotificationTypes" => notifications::handle(&tx,ctx,action,input)?,
         "PutLifecycleHook"
         | "DeleteLifecycleHook"
         | "DescribeLifecycleHooks"
