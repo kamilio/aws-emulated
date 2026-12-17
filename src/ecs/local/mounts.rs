@@ -66,5 +66,13 @@ pub(super) fn prepare(container: &Value, root: &Path) -> Result<(), Error> {
         fs::DirBuilder::new().recursive(true).mode(0o700)
             .create(root.join("volumes").join(required(mount,"sourceVolume")?)).map_err(io)?;
     }
+    // ECS/Docker creates a missing working directory. Only materialize paths
+    // inside the task's anonymous volumes; host directories retain validation.
+    if let Some(directory) = container["workingDirectory"].as_str() {
+        if let Some(directory) = path(container, directory, root)? {
+            fs::DirBuilder::new().recursive(true).mode(0o700)
+                .create(directory).map_err(io)?;
+        }
+    }
     Ok(())
 }

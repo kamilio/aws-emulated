@@ -1185,13 +1185,16 @@ async fn local_volumes_cleanup_after_failure_cancellation_and_restart() {
 async fn local_volume_path_arguments_workdir_and_unsupported_semantics() {
     let fixture=Fixture::new();
     let definition=|volume:Value,mounts:Value,command:Value| ecs::handle(&fixture.store,&fixture.ctx,"RegisterTaskDefinition",&json!({
-        "family":"fixture","networkMode":"host","volumes":[volume],"containerDefinitions":[{"name":"main","image":"test:local","entryPoint":["sh","-ec"],"command":command,"workingDirectory":"/run/config","mountPoints":mounts,"environment":[{"name":"EMPTY","value":""}],"stopTimeout":1}]
+        "family":"fixture","networkMode":"host","volumes":[volume],"containerDefinitions":[{"name":"main","image":"test:local","entryPoint":["sh","-ec"],"command":command,"workingDirectory":"/run/config/jobs/current","mountPoints":mounts,"environment":[{"name":"EMPTY","value":""}],"stopTimeout":1}]
     })).unwrap()["taskDefinition"]["taskDefinitionArn"].clone();
     let mounts=json!([{"sourceVolume":"configuration","containerPath":"/run/config"}]);
-    let def=definition(json!({"name":"configuration"}),json!([{"sourceVolume":"configuration","containerPath":"/run/config"},{"sourceVolume":"configuration","containerPath":"/run/config2"}]),json!(["test -z \"$EMPTY\"; test \"$PWD\" = \"$0\"; test \"$1\" = \"$2\"; printf value > file; test \"$(cat \"$1\")\" = value; echo shared", "/run/config", "/run/config/file", "/run/config2/file"]));
-    let task=fixture.run(def,json!({}));
-    assert_eq!(fixture.stopped(&task).await["containers"][0]["exitCode"],0);
-    assert_eq!(fixture.events(&task)[0]["message"],"shared");
+    let def=definition(json!({"name":"configuration"}),json!([{"sourceVolume":"configuration","containerPath":"/run/config"},{"sourceVolume":"configuration","containerPath":"/run/config2"}]),json!(["test -z \"$EMPTY\"; test \"$PWD\" = \"$0\"; test \"$1\" = \"$2\"; test ! -e file; printf value > file; test \"$(cat \"$1\")\" = value; echo shared", "/run/config/jobs/current", "/run/config/jobs/current/file", "/run/config2/jobs/current/file"]));
+    // Nested working directories are created within each fresh task volume.
+    for _ in 0..2 {
+        let task=fixture.run(def.clone(),json!({}));
+        assert_eq!(fixture.stopped(&task).await["containers"][0]["exitCode"],0);
+        assert_eq!(fixture.events(&task)[0]["message"],"shared");
+    }
     for (volume,mounts,args) in [
         (json!({"name":"configuration","host":{"sourcePath":"/var/data"}}),mounts.clone(),json!(["true"])),
         (json!({"name":"configuration","dockerVolumeConfiguration":{"scope":"task"}}),mounts.clone(),json!(["true"])),
