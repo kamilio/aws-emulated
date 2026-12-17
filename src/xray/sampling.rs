@@ -106,7 +106,7 @@ fn validate(rule: &Value) -> Result<(), Error> {
     }
     Ok(())
 }
-fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
+pub(super) fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
     let values = input
         .as_array()
         .filter(|v| v.len() <= 50)
@@ -230,13 +230,35 @@ pub(super) fn handle(
         }
         "TagResource" | "UntagResource" | "ListTagsForResource" => {
             let resource = required(input, "ResourceARN")?;
-            let name = resource
-                .strip_prefix(&arn(ctx, ""))
-                .filter(|s| !s.is_empty() && !s.contains('/'))
-                .ok_or_else(|| {
-                    Error::new("ResourceNotFoundException", "Resource does not exist")
-                })?;
-            let raw:Option<String>=db.query_row("SELECT tags FROM xray_sampling_rules WHERE account=?1 AND region=?2 AND name=?3",params![ctx.account,ctx.region,name],|r|r.get(0)).optional()?;
+            let group = if resource.contains(":group/") {
+                Some(
+                    groups::load(db, ctx, &json!({"GroupARN":resource})).map_err(|_| {
+                        Error::new("ResourceNotFoundException", "Resource does not exist")
+                    })?,
+                )
+            } else {
+                None
+            };
+            let (table, name) = if let Some(group) = &group {
+                ("xray_groups", required(group, "GroupName")?)
+            } else {
+                (
+                    "xray_sampling_rules",
+                    resource
+                        .strip_prefix(&arn(ctx, ""))
+                        .filter(|s| !s.is_empty() && !s.contains('/'))
+                        .ok_or_else(|| {
+                            Error::new("ResourceNotFoundException", "Resource does not exist")
+                        })?,
+                )
+            };
+            let raw: Option<String> = db
+                .query_row(
+                    &format!("SELECT tags FROM {table} WHERE account=?1 AND region=?2 AND name=?3"),
+                    params![ctx.account, ctx.region, name],
+                    |r| r.get(0),
+                )
+                .optional()?;
             let mut saved: BTreeMap<String, String> =
                 serde_json::from_str(&raw.ok_or_else(|| {
                     Error::new("ResourceNotFoundException", "Resource does not exist")
@@ -263,7 +285,7 @@ pub(super) fn handle(
                 }
             }
             db.execute(
-                "UPDATE xray_sampling_rules SET tags=?4 WHERE account=?1 AND region=?2 AND name=?3",
+                &format!("UPDATE {table} SET tags=?4 WHERE account=?1 AND region=?2 AND name=?3"),
                 params![
                     ctx.account,
                     ctx.region,

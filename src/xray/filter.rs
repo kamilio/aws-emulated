@@ -2,6 +2,7 @@ use super::*;
 pub(super) enum Expression {
     All,
     Flag(String),
+    Group(String, String),
     Service(String),
     Compare(String, String, Value),
     Not(Box<Self>),
@@ -9,9 +10,20 @@ pub(super) enum Expression {
     Or(Box<Self>, Box<Self>),
 }
 impl Expression {
+    pub(super) fn needs_groups(&self) -> bool {
+        match self {
+            Self::Group(..) => true,
+            Self::Not(v) => v.needs_groups(),
+            Self::And(a, b) | Self::Or(a, b) => a.needs_groups() || b.needs_groups(),
+            _ => false,
+        }
+    }
     pub(super) fn matches(&self, summary: &Value) -> bool {
         match self {
             Self::All => true,
+            Self::Group(field, value) => summary["_Groups"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row[field] == *value)),
             Self::Flag(flag) => match flag.as_str() {
                 "error" => summary["HasError"] == true,
                 "fault" => summary["HasFault"] == true,
@@ -113,7 +125,15 @@ impl Parser {
         }
         let field = self.take()?;
         if matches!(field.as_str(), "ok" | "error" | "fault" | "throttle") {
-            return Ok(Expression::Flag(field));
+            let flag = Expression::Flag(field);
+            if self.keyword("=") {
+                return match self.take()?.as_str() {
+                    "true" => Ok(flag),
+                    "false" => Ok(Expression::Not(Box::new(flag))),
+                    _ => Err(invalid("Flags require true or false")),
+                };
+            }
+            return Ok(flag);
         }
         if field == "service" {
             self.expect("(")?;
@@ -125,6 +145,18 @@ impl Parser {
                 .to_owned();
             self.expect(")")?;
             return Ok(Expression::Service(name));
+        }
+        if matches!(field.as_str(), "group.name" | "group.arn") {
+            self.expect("=")?;
+            let value: Value = serde_json::from_str(&self.take()?)
+                .map_err(|_| invalid("Group filters require a quoted name or ARN"))?;
+            return Ok(Expression::Group(
+                field[6..].to_owned(),
+                value
+                    .as_str()
+                    .ok_or_else(|| invalid("Group filters require a string"))?
+                    .to_owned(),
+            ));
         }
         if !matches!(field.as_str(), "duration" | "responsetime" | "http.status")
             && !field

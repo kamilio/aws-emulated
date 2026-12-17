@@ -73,8 +73,21 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         db.execute("INSERT INTO xray_segments(account,region,trace,id,start,end,document) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,region,trace,id) DO UPDATE SET start=excluded.start,end=excluded.end,document=excluded.document",params![ctx.account,ctx.region,trace,id,start,end,raw])?;
         affected.insert(trace.to_owned());
     }
+    let has_groups: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM xray_groups WHERE account=?1 AND region=?2 AND name!='Default')",params![ctx.account,ctx.region],|r|r.get(0))?;
+    let mut ingested = Vec::new();
     for trace in affected {
         db.execute("UPDATE xray_traces SET (start,end)=(SELECT min(start),max(end) FROM xray_segments WHERE account=?1 AND region=?2 AND trace=?3) WHERE account=?1 AND region=?2 AND id=?3",params![ctx.account,ctx.region,trace])?;
+        if has_groups {
+            let (start, end): (f64, f64) = db.query_row(
+                "SELECT start,end FROM xray_traces WHERE account=?1 AND region=?2 AND id=?3",
+                params![ctx.account, ctx.region, trace],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            ingested.push(summary(&trace, start, end, &nodes(db, ctx, &trace)?));
+        }
+    }
+    if has_groups {
+        groups::ingest(db, ctx, &ingested)?;
     }
     db.execute(
         "DELETE FROM xray_traces WHERE account=?1 AND region=?2 AND end<?3",
@@ -281,6 +294,9 @@ pub(super) fn summaries(db: &Connection, ctx: &Context, input: &Value) -> Result
         .transpose()?
         .unwrap_or("");
     let filter = filter::parse(expression)?;
+    if filter.needs_groups() {
+        groups::ensure_default(db, ctx)?;
+    }
     let scope = json!([
         ctx.account,
         ctx.region,
@@ -312,7 +328,10 @@ pub(super) fn summaries(db: &Connection, ctx: &Context, input: &Value) -> Result
             continue;
         }
         let nodes = nodes(db, ctx, &id)?;
-        let item = summary(&id, begin, finish, &nodes);
+        let mut item = summary(&id, begin, finish, &nodes);
+        if filter.needs_groups() {
+            groups::annotate(db, ctx, &mut item)?;
+        }
         if !filter.matches(&item) {
             continue;
         }
@@ -322,6 +341,7 @@ pub(super) fn summaries(db: &Connection, ctx: &Context, input: &Value) -> Result
                 .map(|item: &Value| token(&scope, &json!([item["StartTime"], item["Id"]])));
             break;
         }
+        item.as_object_mut().expect("summary").remove("_Groups");
         results.push(item);
     }
     let mut result =
@@ -340,17 +360,38 @@ pub(super) fn graph(
     if input.get("NextToken").is_some() {
         return Err(invalid("Invalid NextToken"));
     }
-    if input.get("GroupName").is_some() || input.get("GroupARN").is_some() {
-        return Err(Error::unsupported("X-Ray groups"));
-    }
+    let group = if input.get("GroupName").is_some() || input.get("GroupARN").is_some() {
+        Some(groups::load(db, ctx, input)?)
+    } else {
+        None
+    };
     let mut result = json!({});
     let selected = if action == "GetServiceGraph" {
         let (start, end) = window(input)?;
         result = json!({"StartTime":start,"EndTime":end,"ContainsOldGroupVersions":false});
-        within(db, ctx, start, end)?
-            .into_iter()
-            .map(|(id, _, _)| id)
-            .collect::<Vec<_>>()
+        if let Some(group) = group.as_ref().filter(|g| g["GroupName"] != "Default") {
+            let mut stmt = db.prepare("SELECT t.id,m.version!=g.version FROM xray_group_traces m JOIN xray_traces t ON t.account=m.account AND t.region=m.region AND t.id=m.trace JOIN xray_groups g ON g.account=m.account AND g.region=m.region AND g.name=m.group_name WHERE m.account=?1 AND m.region=?2 AND m.group_name=?3 AND t.start<=?5 AND t.end>=?4 AND t.end>=?6 ORDER BY t.start DESC,t.id")?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        ctx.account,
+                        ctx.region,
+                        group["GroupName"].as_str(),
+                        start,
+                        end,
+                        now() - RETENTION
+                    ],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            result["ContainsOldGroupVersions"] = json!(rows.iter().any(|(_, old)| *old));
+            rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        } else {
+            within(db, ctx, start, end)?
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect::<Vec<_>>()
+        }
     } else {
         let ids = ids(input, 5)?;
         if ids.is_empty() {

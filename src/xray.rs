@@ -1,6 +1,7 @@
 //! Persistent X-Ray traces, service graphs and sampling rules.
 mod filter;
 mod graph;
+mod groups;
 mod sampling;
 mod traces;
 use crate::{Context, Error, Store};
@@ -81,6 +82,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "CreateGroup" | "DeleteGroup" | "GetGroup" | "GetGroups" | "UpdateGroup" => {
+            groups::handle(&tx, ctx, action, input)
+        }
         "PutTraceSegments" => traces::put(&tx, ctx, input),
         "BatchGetTraces" => traces::batch(&tx, ctx, input),
         "GetTraceSummaries" => traces::summaries(&tx, ctx, input),
@@ -136,6 +140,11 @@ pub fn http(
             return Err(Error::unsupported("X-Ray HTTP method"));
         }
         let action = match uri.path() {
+            "/CreateGroup" => "CreateGroup",
+            "/DeleteGroup" => "DeleteGroup",
+            "/GetGroup" => "GetGroup",
+            "/Groups" => "GetGroups",
+            "/UpdateGroup" => "UpdateGroup",
             "/TraceSegments" => "PutTraceSegments",
             "/Traces" => "BatchGetTraces",
             "/TraceSummaries" => "GetTraceSummaries",
