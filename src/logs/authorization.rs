@@ -289,6 +289,7 @@ fn targets(
     }
     let names = match action {
         "DescribeLogGroups"
+        | "ListLogGroups"
         | "DescribeQueries"
         | "StopQuery"
         | "TestMetricFilter"
@@ -357,6 +358,7 @@ fn targets(
         | "CreateLogStream"
         | "DeleteLogStream"
         | "GetLogEvents"
+        | "GetLogGroupFields"
         | "PutLogEvents"
         | "DescribeLogStreams"
         | "FilterLogEvents"

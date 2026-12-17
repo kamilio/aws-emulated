@@ -14,6 +14,7 @@ mod encryption;
 mod events;
 mod emf;
 mod filter;
+mod fields;
 mod insights;
 mod metrics;
 mod policies;
@@ -262,7 +263,8 @@ fn dispatch_prepared(
         "AssociateKmsKey" | "DisassociateKmsKey" => {
             encryption::associate(db, ctx, action, input, validated)?
         }
-        "DescribeLogGroups" => describe_groups(db, ctx, input)?,
+        "DescribeLogGroups" | "ListLogGroups" => describe_groups(db, ctx, action, input)?,
+        "GetLogGroupFields" => fields::describe(db, ctx, input, prepared)?,
         "DeleteLogGroup" => {
             let (id, group) = group(db, ctx, required(input, "logGroupName")?)?;
             if group["deletionProtectionEnabled"] == true {
@@ -494,7 +496,18 @@ fn data_protection_identifier(input: &Value) -> Option<String> {
         .or_else(|| text(&input["logGroupIdentifier"]))
 }
 
-fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+fn describe_groups(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let listing = action == "ListLogGroups";
+    if listing && (input.get("fieldIndexNames").is_some() || input.get("dataSources").is_some()) {
+        return Err(Error::unsupported(
+            "Log group field-index and data-source filters",
+        ));
+    }
     if input["includeLinkedAccounts"] == true || input.get("accountIdentifiers").is_some() {
         return Err(Error::unsupported("Linked-account log groups"));
     }
@@ -503,7 +516,37 @@ fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
     if prefix.is_some() && pattern.is_some() {
         return Err(invalid("Specify a name prefix or pattern, not both"));
     }
-    let class = log_group_class(input)?;
+    let expression = if listing {
+        pattern
+            .map(|pattern| {
+                let parts: Vec<_> = pattern.split('|').collect();
+                if parts.len() > 5
+                    || parts.iter().any(|part| {
+                        let part = part.strip_prefix('^').unwrap_or(part);
+                        !(3..=24).contains(&part.len())
+                            || !part
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b".-_/#".contains(&b))
+                    })
+                {
+                    return Err(invalid("Invalid logGroupNamePattern"));
+                }
+                regex::Regex::new(pattern).map_err(|_| invalid("Invalid logGroupNamePattern"))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let tags = if listing {
+        fields::tag_filters(input)?
+    } else {
+        Vec::new()
+    };
+    let class = if listing && input["logGroupClass"] == "ESSENTIALS" {
+        Some("ESSENTIALS")
+    } else {
+        log_group_class(input)?
+    };
     let identifiers = input
         .get("logGroupIdentifiers")
         .map(|v| {
@@ -516,23 +559,34 @@ fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
         return Err(invalid("Invalid logGroupIdentifiers"));
     }
     let mut statement = db.prepare(
-        "SELECT name,document FROM logs_groups WHERE account=?1 AND region=?2 ORDER BY name",
+        "SELECT name,document,tags FROM logs_groups WHERE account=?1 AND region=?2 ORDER BY name",
     )?;
     let rows = statement
         .query_map(params![ctx.account, ctx.region], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut values = Vec::new();
-    for (name, document) in rows {
+    for (name, document, saved_tags) in rows {
         let mut value: Value = serde_json::from_str(&document)?;
         if value["logGroupClass"].is_null() {
             value["logGroupClass"] = json!("STANDARD");
         }
         if prefix.is_some_and(|p| !name.starts_with(p))
-            || pattern.is_some_and(|p| !name.contains(p))
+            || if listing {
+                expression.as_ref().is_some_and(|p| !p.is_match(&name))
+            } else {
+                pattern.is_some_and(|p| !name.contains(p))
+            }
             || class.is_some_and(|c| value["logGroupClass"] != c)
         {
+            continue;
+        }
+        if !tags.is_empty() && !fields::matches_tags(&tags, &serde_json::from_str(&saved_tags)?) {
             continue;
         }
         if identifiers.is_some_and(|ids| {
@@ -541,23 +595,17 @@ fn describe_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
         }) {
             continue;
         }
-        if pattern.is_some() {
+        if listing {
+            value = json!({"logGroupName":value["logGroupName"],"logGroupArn":value["logGroupArn"],"logGroupClass":value["logGroupClass"]});
+        } else if pattern.is_some() {
             value = json!({"logGroupName":value["logGroupName"],"creationTime":value["creationTime"],"arn":value["arn"]});
         }
         values.push((name, value));
     }
-    let mut result = page(
-        ctx,
-        "DescribeLogGroups",
-        input,
-        "",
-        values,
-        "logGroups",
-        false,
-    )?;
+    let mut result = page(ctx, action, input, "", values, "logGroups", false)?;
     // Count payload bytes only for the returned page. Pattern searches omit these
     // fields, so skip their aggregates entirely.
-    if pattern.is_none() {
+    if !listing && pattern.is_none() {
         for value in result["logGroups"].as_array_mut().expect("log groups") {
             let (id, _) = group(db, ctx, required(value, "logGroupName")?)?;
             let size:i64=db.query_row("SELECT COALESCE(SUM(COALESCE(message_bytes,length(CAST(message AS BLOB)))),0) FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=?1",[&id],|r|r.get(0))?;
@@ -623,7 +671,11 @@ fn page(
     field: &str,
     descending: bool,
 ) -> Result<Value, Error> {
-    let limit = limit(input, 50)?;
+    let limit = if action == "ListLogGroups" && input.get("limit").is_some() {
+        limit(input, 1000)?
+    } else {
+        limit(input, 50)?
+    };
     let scope = scope(ctx, action, input, id);
     let marker = token(input, &scope)?
         .map(|value| required(&value, "key").map(str::to_owned))
