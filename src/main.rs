@@ -529,6 +529,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_balancer_network_monitor = tokio::spawn(elbv2::network_catalog::reconcile(Arc::downgrade(&app)));
     #[cfg(feature = "elbv2")]
     let load_balancer_role_monitor = tokio::spawn(elbv2::role::monitor(Arc::downgrade(&app)));
+    #[cfg(all(feature = "resourcegroups", feature = "eventbridge"))]
+    let resource_groups_monitor = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::resourcegroups::tick(&app.store, app.services.as_ref()).await {
+                    tracing::warn!(%error, "Resource Groups membership reconciliation will retry");
+                }
+            }
+        })
+    };
     #[cfg(feature = "appconfig")]
     let deployment_monitor = {
         let store = Arc::downgrade(&app.store);
@@ -1727,6 +1742,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         notification_http_worker.abort();
         let _ = notification_worker.await;
         let _ = notification_http_worker.await;
+    }
+    #[cfg(all(feature = "resourcegroups", feature = "eventbridge"))]
+    {
+        resource_groups_monitor.abort();
+        let _ = resource_groups_monitor.await;
     }
     #[cfg(feature = "appconfig")]
     {

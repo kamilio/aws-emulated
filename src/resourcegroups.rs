@@ -10,6 +10,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 mod query;
+mod settings;
+mod events;
+pub use events::tick;
 
 const RESOURCE: &str = "AWS::EC2::CapacityReservation";
 const POOL: &str = "AWS::EC2::CapacityReservationPool";
@@ -17,6 +20,8 @@ const GENERIC: &str = "AWS::ResourceGroups::Generic";
 
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS resource_groups(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,generation TEXT NOT NULL UNIQUE,document TEXT NOT NULL,PRIMARY KEY(account,region,name));
+        CREATE TABLE IF NOT EXISTS resource_group_settings(account TEXT NOT NULL,region TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(account,region));
+        CREATE INDEX IF NOT EXISTS resource_group_active_settings ON resource_group_settings(status,account,region);
         CREATE TEMP TABLE resource_group_pages(token TEXT PRIMARY KEY,generation TEXT NOT NULL,filter TEXT NOT NULL,remaining TEXT NOT NULL,last_read INTEGER NOT NULL,ordinal INTEGER NOT NULL);")?;
     Ok(())
 }
@@ -223,6 +228,8 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         "remote"
     });
     db.execute("INSERT INTO resource_groups(account,region,name,generation,document) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,name,generation,doc.to_string()])?;
+    events::state(db, ctx, None, &mut doc, "create")?;
+    save(db, ctx, &doc)?;
     Ok(response)
 }
 fn filter(input: &Value) -> Result<Value, Error> {
@@ -564,13 +571,22 @@ pub async fn handle(
                 members.push(value);
             }
         }
+        let before = events::pool(&original);
+        let after = events::pool(&doc);
+        events::membership(&tx, ctx, &mut doc, &before, &after)?;
+        settings::record(&mut doc, "GROUP", &succeeded, &failed);
         save(&tx, ctx, &doc)?;
         tx.commit()?;
         return Ok(json!({"Succeeded":succeeded,"Failed":failed,"Pending":[]}));
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    let original = if matches!(action, "UpdateGroup" | "UpdateGroupQuery" | "PutGroupConfiguration" | "UngroupResources") {
+        Some(selected(&tx, ctx, input)?)
+    } else { None };
     let result = match action {
+        "GetAccountSettings" | "UpdateAccountSettings" => settings::account(&tx, ctx, action, input)?,
+        "ListGroupingStatuses" => settings::statuses(&tx, ctx, input)?,
         "CreateGroup" => create(&tx, ctx, input)?,
         "GetGroup" => json!({"Group":selected(&tx,ctx,input)?["Group"]}),
         "ListGroups" => query::groups(&tx, ctx, input)?,
@@ -672,11 +688,16 @@ pub async fn handle(
                     failed.push(json!({"ResourceArn":arn,"ErrorCode":"ResourceNotFoundException","ErrorMessage":"The resource is not a member of this group"}));
                 }
             }
+            let before = events::pool(original.as_ref().unwrap());
+            let after = events::pool(&doc);
+            events::membership(&tx, ctx, &mut doc, &before, &after)?;
+            settings::record(&mut doc, "UNGROUP", &succeeded, &failed);
             save(&tx, ctx, &doc)?;
             json!({"Succeeded":succeeded,"Failed":failed,"Pending":[]})
         }
         "DeleteGroup" => {
-            let doc = selected(&tx, ctx, input)?;
+            let mut doc = selected(&tx, ctx, input)?;
+            events::state(&tx, ctx, None, &mut doc, "delete")?;
             tx.execute(
                 "DELETE FROM resource_group_pages WHERE generation=?1",
                 [text(&doc, "generation")?],
@@ -690,6 +711,13 @@ pub async fn handle(
         "ListGroupResources" => list(&tx, &selected(&tx, ctx, input)?, input)?,
         _ => return Err(Error::unsupported(action)),
     };
+    if let Some(old) = original {
+        if action != "UngroupResources" {
+            let mut doc = selected(&tx, ctx, input)?;
+            events::state(&tx, ctx, Some(&old), &mut doc, "update")?;
+            save(&tx, ctx, &doc)?;
+        }
+    }
     tx.commit()?;
     Ok(result)
 }
@@ -769,6 +797,12 @@ pub async fn http(
                 return Err(bad("Resource Groups requires POST"));
             }
             match uri.path() {
+                "/start-tag-sync-task" | "/get-tag-sync-task" | "/list-tag-sync-tasks" | "/cancel-tag-sync-task" => {
+                    return Err(Error::unsupported("AppRegistry application tag-sync is not supported"));
+                }
+                "/get-account-settings" => "GetAccountSettings",
+                "/update-account-settings" => "UpdateAccountSettings",
+                "/list-grouping-statuses" => "ListGroupingStatuses",
                 "/groups" => "CreateGroup",
                 "/groups-list" => "ListGroups",
                 "/resources/search" => "SearchResources",
@@ -827,6 +861,19 @@ pub fn router(
     use axum::extract::{DefaultBodyLimit, State};
     use std::sync::Arc;
     let state = (Arc::new(Store::open(data.as_ref())?), discovery);
+    #[cfg(feature = "eventbridge")]
+    let worker = (Arc::downgrade(&state.0), state.1.clone());
+    #[cfg(feature = "eventbridge")]
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            let Some(store) = worker.0.upgrade() else { break };
+            if let Err(error) = tick(&store, worker.1.as_ref()).await {
+                tracing::warn!(%error, "Resource Groups membership reconciliation failed");
+            }
+        }
+    });
     Ok(axum::Router::new()
         .fallback(
             |State((store, discovery)): State<(Arc<Store>, Option<Discovery>)>,
