@@ -166,6 +166,10 @@ pub(super) fn guarded(
     Ok(())
 }
 fn supported(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
+    let replicating: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM rds_resources WHERE account=?1 AND kind='backup-replication' AND json_extract(document,'$.Enabled')=1 AND json_extract(document,'$.SourceId')=?2)", params![ctx.account,required(&doc["Local"],"Id")?], |r|r.get(0))?;
+    if replicating {
+        return Err(Error::unsupported("Stop automated backup replication before creating or switching a blue/green deployment"));
+    }
     let fault = if cluster(doc) {
         "SourceClusterNotSupportedFault"
     } else {

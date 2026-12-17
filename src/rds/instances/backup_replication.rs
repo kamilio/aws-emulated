@@ -188,9 +188,7 @@ pub(super) async fn dispatch(
                 )
             })?;
         let name = required(&config, "DbiResourceId")?.to_lowercase();
-        if config["Enabled"] == true {
-            copy(store, runtime, ctx, &name, &mut config, true).await?;
-        }
+        // Stop freezes the last published copy even if the source or its archive has failed.
         return Ok(json!({"DBInstanceAutomatedBackup":public(stop(store,ctx,&name,&mut config)?)}));
     }
     if runtime.pglite.is_some() || input.get("KmsKeyId").is_some() {
@@ -202,6 +200,12 @@ pub(super) async fn dispatch(
         return Err(Error::unsupported("GovCloud backup replication"));
     }
     let source = load(&*store.lock()?, &source_ctx, "db", &source_name)?;
+    blue_green::guarded(
+        store,
+        &source_ctx,
+        action,
+        &json!({"DBInstanceIdentifier":source_name}),
+    )?;
     if source.get("DBClusterIdentifier").is_some()
         || !matches!(text(&source, "Engine"), Some("postgres" | "mysql"))
         || source["StorageEncrypted"] == true
@@ -246,14 +250,11 @@ pub(super) async fn dispatch(
 pub(super) async fn reconcile(
     store: &Store,
     runtime: &Databases,
-    destination: Option<&Context>,
     source: Option<(&Context, &str)>,
     force: bool,
 ) -> Result<(), Error> {
     for (ctx, name, mut config) in configurations(store)? {
-        if config["Enabled"] != true
-            || destination.is_some_and(|d| d.account != ctx.account || d.region != ctx.region)
-        {
+        if config["Enabled"] != true {
             continue;
         }
         if let Some((source_ctx, source_name)) = source {
