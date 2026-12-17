@@ -66,13 +66,10 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
     if credential.as_deref().and_then(|v| v.split('/').nth(3)) != Some("apigateway") {
         return false;
     }
-    uri.path() == "/apikeys"
-        || uri.path().starts_with("/apikeys/")
-        || uri.path() == "/usageplans"
-        || uri.path().starts_with("/usageplans/")
-        || uri.path() == "/restapis"
-        || uri.path().starts_with("/restapis/")
-        || uri.path().starts_with("/tags/")
+    // When both APIs are compiled, /v2 belongs to the HTTP/WebSocket control plane.
+    // A REST-only build still reports unsupported v2 calls instead of handing them to S3.
+    !cfg!(feature = "apigatewayv2")
+        || !(uri.path() == "/v2" || uri.path().starts_with("/v2/"))
 }
 pub fn handle(
     store: &Store,

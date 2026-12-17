@@ -101,8 +101,8 @@ def test_s3_signed_paths_are_not_hijacked(emulator, path):
     _, endpoint, _ = emulator()
     import requests
     response = requests.get(endpoint + path, headers={'Authorization': 'AWS4-HMAC-SHA256 Credential=test/20261125/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=test'}, timeout=5)
-    assert response.status_code == 404
-    assert '<Code>NoSuchBucket</Code>' in response.text
+    assert response.status_code == 400
+    assert '<Code>InvalidBucketName</Code>' in response.text
 
 
 def test_route_parameter_conflicts_and_failed_updates_are_atomic(emulator):

@@ -60,6 +60,9 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
     {
         return false;
     }
+    if credential.as_deref().and_then(|v| v.split('/').nth(3)) == Some("apigateway") {
+        return !cfg!(feature = "apigateway") || uri.path() == "/v2" || uri.path().starts_with("/v2/");
+    }
     uri.path() == "/v2/vpclinks"
         || uri.path().starts_with("/v2/vpclinks/")
         || uri.path() == "/v2/apis"

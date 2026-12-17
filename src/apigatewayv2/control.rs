@@ -9,6 +9,9 @@ pub(super) fn dispatch(
     zones: &[Value],
 ) -> Result<(StatusCode, Value), Error> {
     let path = path(uri)?;
+    if path.first().is_none_or(|part| part != "v2") || !matches!(path.get(1).map(String::as_str), Some("apis" | "tags" | "vpclinks")) {
+        return Err(Error::unsupported("API Gateway v2 resource path"));
+    }
     if path.get(1).is_some_and(|v| v == "vpclinks") {
         return vpc_links::dispatch(db, ctx, method, uri, &path, input);
     }

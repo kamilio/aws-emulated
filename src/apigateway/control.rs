@@ -14,6 +14,13 @@ pub(crate) fn dispatch(
         .map(decode)
         .collect::<Result<Vec<_>, _>>()?;
     let p = parts.iter().map(String::as_str).collect::<Vec<_>>();
+    if p == ["account"] {
+        if *method != Method::GET { return Err(Error::unsupported("REST account updates")); }
+        // Published account defaults; local execution does not impose these rate limits.
+        // https://docs.aws.amazon.com/apigateway/latest/developerguide/limits.html
+        let reduced = matches!(ctx.region.as_str(), "af-south-1" | "eu-south-1" | "ap-southeast-3" | "me-central-1" | "ap-south-2" | "ap-southeast-4" | "eu-south-2" | "eu-central-2" | "il-central-1" | "ca-west-1" | "ap-southeast-5" | "ap-southeast-7" | "mx-central-1");
+        return Ok((StatusCode::OK,json!({"throttleSettings":{"rateLimit":if reduced {2500.0} else {10000.0},"burstLimit":if reduced {1250} else {5000}},"features":["UsagePlans"]})));
+    }
     if uri.path().starts_with("/tags/") {
         return tags(db, ctx, method, uri, input);
     }
@@ -78,6 +85,7 @@ pub(crate) fn dispatch(
             _ => Err(Error::unsupported("REST API operation")),
         };
     }
+    if p.first() != Some(&"restapis") { return Err(Error::unsupported("REST API resource path")); }
     let aid = *p.get(1).ok_or_else(missing)?;
     let mut definition = api(db, ctx, aid)?;
     if p.len() == 2 {
