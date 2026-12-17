@@ -252,6 +252,7 @@ pub async fn handle(
     action: &str,
     input: Value,
 ) -> Result<Value, Error> {
+    metrics::access(&*store.lock()?, ctx, &input)?;
     authorization::check(&*store.lock()?, ctx, action, &input)?;
     if let Err(error) = tick(store) {
         tracing::error!(%error, "SQS message move failed");
@@ -682,7 +683,7 @@ fn create_queue(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, 
         Err(error) if error.code == "QueueDoesNotExist" => {}
         Err(error) => return Err(error),
     }
-    db.execute("INSERT INTO queues(account,region,name,attributes,tags,created,modified,identity,kms_remote) VALUES (?1,?2,?3,?4,?5,?6,?6,?7,?8)", params![ctx.account,ctx.region,name,serde_json::to_string(&attributes)?,serde_json::to_string(&tags)?,now()/1000,uuid::Uuid::new_v4().to_string(),encryption::binding(db,&attributes)?])?;
+    db.execute("INSERT INTO queues(account,region,name,attributes,tags,created,modified,identity,kms_remote,last_active) VALUES (?1,?2,?3,?4,?5,?6,?6,?7,?8,?9)", params![ctx.account,ctx.region,name,serde_json::to_string(&attributes)?,serde_json::to_string(&tags)?,now()/1000,uuid::Uuid::new_v4().to_string(),encryption::binding(db,&attributes)?,now()])?;
     Ok(json!({"QueueUrl":queue_url(ctx,name)}))
 }
 
@@ -1575,7 +1576,7 @@ fn receive_matching_prepared(
                 tx.execute("DELETE FROM messages WHERE sequence=?1", [sequence])?;
                 // Reinsertion gives the arrival a new FIFO ordering position while keeping
                 // its message ID and original encrypted payload/key context intact.
-                tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source,sender) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.account,&queue.name),sender])?;
+                tx.execute("INSERT INTO messages(id,queue,body,encryption,attributes,sent,available,expires,receives,first_received,group_id,dedup_id,dead_letter_source,sender,age_started) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?7)",params![id,dlq.id,body,encryption,attributes,sent,time,retention+attr_int(&dlq,"MessageRetentionPeriod")*1000,receives,first_received,group,if fifo(&dlq){Some(&id)}else{dedup.as_ref()},queue_arn(ctx,&queue.account,&queue.name),sender])?;
                 continue;
             }
         }

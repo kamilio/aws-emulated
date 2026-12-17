@@ -158,6 +158,7 @@ pub async fn handle(
 ) -> Result<Value, Error> {
     let resolved = authorization::resolve(store, services, ctx).await?;
     let ctx = &resolved;
+    metrics::access(&*store.lock()?, ctx, &input)?;
     authorization::check(&*store.lock()?, ctx, action, &input)?;
     if action == "ReceiveMessage" {
         return receive(store, messages, ctx, &input, services).await;

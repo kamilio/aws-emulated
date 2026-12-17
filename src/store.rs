@@ -1304,6 +1304,13 @@ impl Store {
                     UPDATE queues SET kms_remote=0 WHERE COALESCE(json_extract(attributes,'$.KmsMasterKeyId'),'')<>'';
                     COMMIT;")?;
             }
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('queues') WHERE name='last_active')",[],|r|r.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE queues ADD COLUMN last_active INTEGER",[])?;
+                connection.execute("UPDATE queues SET last_active=MAX(created,modified)*1000",[])?;
+            }
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='age_started')",[],|r|r.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE messages ADD COLUMN age_started INTEGER",[])?;
+            }
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='queue_receives')",[],|r|r.get::<_,bool>(0))? {
                 connection.execute_batch("BEGIN;
                     ALTER TABLE messages ADD COLUMN queue_receives INTEGER NOT NULL DEFAULT 0;
