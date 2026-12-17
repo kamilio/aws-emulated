@@ -50,7 +50,7 @@ def test_runtime_management_validation_isolation_and_manual_limit(emulator):
     _, endpoint, _ = emulator()
     api = client(endpoint)
     create(api, 'runtime-mode', Publish=True)
-    for mode, options in [('Unknown', {}), ('Manual', {}), ('Manual', {'RuntimeVersionArn': 'not-a-runtime'}), ('Auto', {'RuntimeVersionArn': 'arn:aws:lambda:us-east-1::runtime:abc'}), ('Manual', {'RuntimeVersionArn': 'arn:aws:lambda:us-west-2::runtime:abc'})]:
+    for mode, options in [('Unknown', {}), ('Manual', {}), ('Manual', {'RuntimeVersionArn': 'invalid-format-long-enough-for-model'}), ('Auto', {'RuntimeVersionArn': 'arn:aws:lambda:us-east-1::runtime:abc'}), ('Manual', {'RuntimeVersionArn': 'arn:aws:lambda:us-west-2::runtime:abc'})]:
         with pytest.raises(ClientError) as error:
             put(api, mode, **options)
         assert error.value.response['Error']['Code'] == 'InvalidParameterValueException'
