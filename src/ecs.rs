@@ -38,6 +38,7 @@ mod role;
 pub use role::reconcile as reconcile_roles;
 mod secrets;
 pub(crate) mod services;
+mod service_connect;
 mod volumes;
 mod traffic;
 mod tasksets;
@@ -289,6 +290,7 @@ fn handle_checked(
         }
         "CreateTaskSet" | "DescribeTaskSets" | "UpdateTaskSet" | "DeleteTaskSet" | "UpdateServicePrimaryTaskSet" => tasksets::handle(&tx, ctx, action, input, discovery, network)?,
         "UpdateTaskProtection" | "GetTaskProtection" => protection::handle(&tx, ctx, action, input)?,
+        "ListServicesByNamespace" => service_connect::list(&tx,ctx,input)?,
         "CreateService" | "DescribeServices" | "ListServices" | "UpdateService"
         | "DeleteService" => services::handle(&tx, ctx, action, input, zones, discovery, network, balancers)?,
         "ContinueServiceDeployment" | "StopServiceDeployment" => traffic::control(&tx, ctx, action, input)?,
@@ -477,7 +479,7 @@ fn update_cluster(db: &Connection, ctx: &Context, cluster: &mut Value, input: &V
         "defaultCapacityProviderStrategy",
     ] {
         if let Some(value) = input.get(field) {
-            cluster[field] = value.clone();
+            cluster[field] = if field == "serviceConnectDefaults" { service_connect::defaults(db,ctx,value)? } else { value.clone() };
         }
     }
     capacity::validate(db, ctx, cluster, &cluster["defaultCapacityProviderStrategy"])?;

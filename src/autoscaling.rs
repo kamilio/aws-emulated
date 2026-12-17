@@ -5,6 +5,7 @@ mod refreshes;
 pub(crate) mod role;
 mod runtime;
 mod schedules;
+mod metrics;
 mod target_catalog;
 mod targets;
 pub(crate) use alarms::monitor as monitor_alarm_cleanup;
@@ -556,6 +557,9 @@ fn handle_checked(
                     .as_ref()
                     .is_some_and(|s| s.endpoint("cloudwatch").is_ok()),
             )?
+        }
+        "DescribeMetricCollectionTypes" | "EnableMetricsCollection" | "DisableMetricsCollection" => {
+            metrics::handle(&tx, ctx, action, input)?
         }
         "DescribeAdjustmentTypes" => {
             json!({"AdjustmentTypes":[{"AdjustmentType":"ChangeInCapacity"},{"AdjustmentType":"ExactCapacity"},{"AdjustmentType":"PercentChangeInCapacity"}]})

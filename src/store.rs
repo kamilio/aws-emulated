@@ -280,6 +280,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecs_account_settings (account TEXT NOT NULL,region TEXT NOT NULL,principal TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(account,region,principal,name));
             CREATE TABLE IF NOT EXISTS ecs_task_definitions (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,family TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,region,arn),UNIQUE(account,region,family,revision));
             CREATE TABLE IF NOT EXISTS ecs_services (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,cluster,arn));
+            CREATE INDEX IF NOT EXISTS ecs_service_arn ON ecs_services(account,region,arn);
+            CREATE TABLE IF NOT EXISTS ecs_service_connect (
+                service TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL,
+                namespace TEXT NOT NULL, configuration TEXT NOT NULL, resources TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ecs_service_connect_namespace ON ecs_service_connect(account,region,namespace,service);
             CREATE TABLE IF NOT EXISTS ecs_deployment_events(id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,available REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS ecs_service_deployments (account TEXT NOT NULL,region TEXT NOT NULL,service TEXT NOT NULL,arn TEXT PRIMARY KEY,document TEXT NOT NULL,revision TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ecs_tasks (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT PRIMARY KEY,document TEXT NOT NULL,internal TEXT NOT NULL);
@@ -554,6 +560,8 @@ impl Store {
             account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             PRIMARY KEY(account,region,name)
         );
+        CREATE INDEX IF NOT EXISTS autoscaling_metrics_due ON autoscaling_groups(COALESCE(json_extract(internal,'$.metricMinute'),-1))
+            WHERE json_array_length(document,'$.EnabledMetrics')>0;
         CREATE TABLE IF NOT EXISTS autoscaling_refreshes (
             id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,group_name TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             FOREIGN KEY(account,region,group_name) REFERENCES autoscaling_groups(account,region,name) ON DELETE CASCADE
@@ -943,6 +951,12 @@ impl Store {
                 message TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS logs_event_order ON logs_events(stream_id,timestamp,ingested,id);
+            CREATE TABLE IF NOT EXISTS logs_source_schemas (
+                group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,
+                name TEXT NOT NULL, type TEXT NOT NULL, document TEXT NOT NULL,
+                PRIMARY KEY(group_id,name,type)
+            );
+            CREATE INDEX IF NOT EXISTS logs_source_lookup ON logs_source_schemas(name,type);
             CREATE TABLE IF NOT EXISTS logs_index_policies (
                 group_id TEXT PRIMARY KEY REFERENCES logs_groups(id) ON DELETE CASCADE,
                 modified INTEGER NOT NULL, document TEXT NOT NULL
@@ -2360,7 +2374,7 @@ impl Store {
                 connection.execute("ALTER TABLE stepfunctions_callbacks ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 31536000", [])?;
             }
         }
-        #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs", feature = "kinesis", feature = "s3"))]
+        #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs", feature = "kinesis", feature = "s3", feature = "autoscaling"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS service_metric_owners (
             account TEXT NOT NULL, region TEXT NOT NULL, namespace TEXT NOT NULL, remote INTEGER NOT NULL,
             PRIMARY KEY(account,region,namespace)

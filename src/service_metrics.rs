@@ -5,10 +5,10 @@ use serde_json::Value;
 #[cfg(feature = "discovery")]
 use serde_json::json;
 
-pub(crate) fn enqueue(db: &Connection, ctx: &Context, document: &Value) -> Result<(), Error> {
+pub fn enqueue(db: &Connection, ctx: &Context, document: &Value) -> Result<(), Error> {
     let namespace = document["Namespace"]
         .as_str()
-        .expect("service metric namespace");
+        .ok_or_else(|| Error::new("InvalidParameterValue", "Service metric namespace required"))?;
     db.execute("INSERT OR IGNORE INTO service_metric_owners(account,region,namespace,remote) VALUES(?1,?2,?3,NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloudwatch_metrics' AND type='table'))", params![ctx.account,ctx.region,namespace])?;
     db.execute("INSERT INTO service_metric_pending(id,account,region,document,remote) SELECT ?1,account,region,?4,remote FROM service_metric_owners WHERE account=?2 AND region=?3 AND namespace=?5",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,document.to_string(),namespace])?;
     Ok(())

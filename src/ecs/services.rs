@@ -11,7 +11,10 @@ pub(crate) fn handle(
     network: Option<&Value>,
     balancers: Option<&Value>,
 ) -> Result<Value, Error> {
-    if action == "CreateService" && tasksets::external(input) { return tasksets::create_service(db, ctx, input); }
+    if action == "CreateService" && tasksets::external(input) {
+        if input["serviceConnectConfiguration"]["enabled"] == true { return Err(Error::unsupported("Service Connect with external deployments")); }
+        return tasksets::create_service(db, ctx, input);
+    }
     if matches!(action, "CreateService" | "UpdateService")
         && input["deploymentConfiguration"]["alarms"]["enable"] == true
         && !cfg!(feature = "cloudwatch") && !discovered
@@ -102,6 +105,7 @@ pub(crate) fn handle(
             traffic::begin(&doc, &mut internal, None);
             // A recreated service must not inherit the previous lifetime's metric destination.
             metrics::remove(db, ctx, &service_arn)?;
+            service_connect::deployment(db,&mut doc,input["serviceConnectConfiguration"]["enabled"] == false)?;
             save(db, ctx, &doc, &internal)?;
             Ok(json!({"service":doc}))
         }
@@ -162,7 +166,10 @@ pub(crate) fn handle(
                     "Service is not active",
                 ));
             }
-            if tasksets::external(&doc) { return tasksets::update_service(db, ctx, &mut doc, &mut internal, input); }
+            if tasksets::external(&doc) {
+                if input["serviceConnectConfiguration"]["enabled"] == true { return Err(Error::unsupported("Service Connect with external deployments")); }
+                return tasksets::update_service(db, ctx, &mut doc, &mut internal, input);
+            }
             let definition = definitions::load(
                 db,
                 ctx,
@@ -200,7 +207,7 @@ pub(crate) fn handle(
                 }
             }
             internal["scalingRevision"] = json!(uuid::Uuid::new_v4().to_string());
-            if input["forceNewDeployment"] == true
+            if input.get("serviceConnectConfiguration").is_some() || input["forceNewDeployment"] == true
                 || [
                     "taskDefinition",
                     "networkConfiguration",
@@ -241,6 +248,7 @@ pub(crate) fn handle(
             if !ctx.endpoint.is_empty() {
                 internal["endpoint"] = json!(ctx.endpoint);
             }
+            service_connect::deployment(db,&mut doc,input["serviceConnectConfiguration"]["enabled"] == false)?;
             save(db, ctx, &doc, &internal)?;
             Ok(json!({"service":doc}))
         }
@@ -249,6 +257,7 @@ pub(crate) fn handle(
             if doc["desiredCount"].as_u64().unwrap_or(0) > 0 && input["force"] != true {
                 return Err(invalid("Scale the service to zero or set force=true"));
             }
+            service_connect::remove(db,ctx,required(&doc,"serviceArn")?)?;
             metrics::remove(db, ctx, required(&doc, "serviceArn")?)?;
             if doc["status"] != "INACTIVE" {
                 doc["desiredCount"] = json!(0);
@@ -296,13 +305,7 @@ fn update(db: &Connection, ctx: &Context, doc: &mut Value, input: &Value, defini
             "Non-REPLICA or external ECS deployments",
         ));
     }
-    if input
-        .get("serviceConnectConfiguration")
-        .is_some_and(|v| v["enabled"] != false)
-        || input.get("monitoring").is_some()
-    {
-        return Err(Error::unsupported("ECS service connect and monitoring"));
-    }
+    if input.get("monitoring").is_some() { return Err(Error::unsupported("ECS service monitoring")); }
     if input
         .get("availabilityZoneRebalancing")
         .is_some_and(|v| v != "DISABLED")
@@ -379,6 +382,7 @@ fn update(db: &Connection, ctx: &Context, doc: &mut Value, input: &Value, defini
             }
         }
     }
+    service_connect::configure(db,ctx,doc,input,definition)?;
     traffic::validate(doc)?;
     if !matches!(
         doc["propagateTags"].as_str(),
@@ -843,6 +847,7 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                     |r| r.get::<_, bool>(0),
                 )?
             {
+                service_connect::remove(&tx,&ctx,required(&doc,"serviceArn")?)?;
                 doc["status"] = json!("INACTIVE");
                 doc["deployments"] = json!([]);
                 event(&mut doc, "Service has been deleted");

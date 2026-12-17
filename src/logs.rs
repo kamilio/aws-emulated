@@ -19,6 +19,7 @@ pub use exports::start_worker as start_export_worker;
 mod emf;
 mod filter;
 mod fields;
+mod sources;
 mod live;
 mod lookup;
 pub use live::start as start_live_tail;
@@ -287,6 +288,7 @@ fn dispatch_prepared(
         }
         "DescribeLogGroups" | "ListLogGroups" => describe_groups(db, ctx, action, input)?,
         "GetLogGroupFields" => fields::describe(db, ctx, input, prepared)?,
+        "GetLogFields" => sources::describe(db, ctx, input)?,
         "DeleteLogGroup" => {
             let (id, group) = group(db, ctx, required(input, "logGroupName")?)?;
             if group["deletionProtectionEnabled"] == true {
@@ -853,6 +855,7 @@ fn valid_tags(tags: &Value) -> Result<(), Error> {
         {
             return Err(invalid("Invalid tag"));
         }
+        sources::validate_tag(key,value.as_str().expect("validated tag"))?;
     }
     Ok(())
 }

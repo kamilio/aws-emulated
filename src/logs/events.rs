@@ -178,6 +178,7 @@ pub(super) fn commit_put(
             db.execute("INSERT INTO logs_transformed_events(event_id,message,kms_key,ciphertext,encryption_id,message_bytes,kms_remote) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![event_id,if stored.key.is_some(){""}else{message},stored.key,stored.ciphertext,stored.id,stored.bytes,stored.remote])?;
         }
     }
+    super::sources::ingest(db,&group_id,&accepted,&transformed)?;
     super::indexes::statistics(db,&group_id,now,index_statistics)?;
     super::subscriptions::ingest(
         db,

@@ -38,7 +38,9 @@ def test_clusters_tags_updates_isolation_and_restart(emulator):
     assert full['configuration']['executeCommandConfiguration']['logging'] == 'NONE'
     assert full['attachments'] == [] and len(full['statistics']) == 8
     api.update_cluster_settings(cluster=arn, settings=[{'name': 'containerInsights', 'value': 'enhanced'}])
-    api.update_cluster(cluster='application', serviceConnectDefaults={'namespace': 'local.example'})
+    updated = api.update_cluster(cluster='application', serviceConnectDefaults={'namespace': 'local.example'})['cluster']
+    namespace = updated['serviceConnectDefaults']['namespace']
+    assert namespace.startswith('arn:aws:servicediscovery:us-east-1:000000000000:namespace/')
     api.put_cluster_capacity_providers(cluster=arn, capacityProviders=['FARGATE', 'FARGATE_SPOT'], defaultCapacityProviderStrategy=[{'capacityProvider': 'FARGATE', 'base': 1, 'weight': 1}, {'capacityProvider': 'FARGATE_SPOT', 'weight': 2}])
     api.tag_resource(resourceArn=arn, tags=[{'key': 'env', 'value': 'staging'}, {'key': 'owner', 'value': 'dev'}])
     api.untag_resource(resourceArn=arn, tagKeys=['owner'])
@@ -50,7 +52,7 @@ def test_clusters_tags_updates_isolation_and_restart(emulator):
     restored = api.describe_clusters(clusters=[arn], include=['SETTINGS', 'CONFIGURATIONS'])['clusters'][0]
     assert restored['settings'] == [{'name': 'containerInsights', 'value': 'enhanced'}]
     assert restored['configuration'] == first['configuration']
-    assert restored['serviceConnectDefaults']['namespace'] == 'local.example'
+    assert restored['serviceConnectDefaults']['namespace'] == namespace
     assert len(restored['defaultCapacityProviderStrategy']) == 2
     assert api.delete_cluster(cluster=arn)['cluster']['status'] == 'INACTIVE'
     assert api.list_clusters()['clusterArns'] == []

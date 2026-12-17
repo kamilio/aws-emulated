@@ -745,6 +745,9 @@ pub(crate) async fn monitor(app: Weak<App>) {
         if let Err(error) = target_catalog::cleanup(&app).await {
             tracing::warn!(%error,"Auto Scaling target reference cleanup will retry");
         }
+        if let Err(error) = metrics::sample(&app.store, &app.endpoint, chrono::Utc::now().timestamp()) {
+            tracing::warn!(%error,"Auto Scaling metric sampling will retry");
+        }
         match claim(&app).await {
             Ok(Some(job)) => {
                 if let Err(error) = deliver(&app, job).await {
