@@ -706,28 +706,15 @@ fn page(
     key: &str,
     values: Vec<Value>,
 ) -> Result<Value, Error> {
-    let serverless_snapshots = action == "DescribeServerlessCacheSnapshots";
+    let (limits, message) = if action == "DescribeServerlessCacheSnapshots" {
+        (1..=50, "MaxResults must be 1 to 50")
+    } else {
+        (20..=100, "MaxRecords must be 20 to 100")
+    };
     let limit = text(input, "MaxRecords")
-        .map(|v| {
-            v.parse::<usize>()
-                .ok()
-                .filter(|n| {
-                    if serverless_snapshots {
-                        (1..=50).contains(n)
-                    } else {
-                        (20..=100).contains(n)
-                    }
-                })
-                .ok_or_else(|| {
-                    invalid(if serverless_snapshots {
-                        "MaxResults must be 1 to 50"
-                    } else {
-                        "MaxRecords must be 20 to 100"
-                    })
-                })
-        })
+        .map(|v| v.parse::<usize>().ok().filter(|n| limits.contains(n)).ok_or_else(|| invalid(message)))
         .transpose()?
-        .unwrap_or(if serverless_snapshots { 50 } else { 100 });
+        .unwrap_or(*limits.end());
     let mut query = input.clone();
     let query = query
         .as_object_mut()
