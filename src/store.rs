@@ -541,7 +541,8 @@ impl Store {
         #[cfg(feature = "servicediscovery")]
         crate::servicediscovery::remote::migrate(&connection)?;
         #[cfg(feature = "xray")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS xray_traces(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,start REAL NOT NULL,end REAL NOT NULL,PRIMARY KEY(account,region,id));
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS xray_indexing_rules(account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region));
+            CREATE TABLE IF NOT EXISTS xray_traces(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,start REAL NOT NULL,end REAL NOT NULL,PRIMARY KEY(account,region,id));
             CREATE INDEX IF NOT EXISTS xray_trace_window ON xray_traces(account,region,start DESC,id);
             CREATE INDEX IF NOT EXISTS xray_trace_expiry ON xray_traces(account,region,end);
             CREATE TABLE IF NOT EXISTS xray_groups(
@@ -783,6 +784,11 @@ impl Store {
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS apigateway_scope ON apigateway_apis(account,region,id);
+        CREATE TABLE IF NOT EXISTS apigateway_throttle (
+            api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE,
+            stage TEXT NOT NULL,route TEXT NOT NULL,tokens REAL NOT NULL,updated INTEGER NOT NULL,
+            PRIMARY KEY(api,stage,route)
+        );
         CREATE TABLE IF NOT EXISTS apigateway_lambda_backends (
             api TEXT PRIMARY KEY REFERENCES apigateway_apis(id) ON DELETE CASCADE,
             remote INTEGER NOT NULL
@@ -2080,6 +2086,11 @@ impl Store {
                 document TEXT NOT NULL,
                 PRIMARY KEY(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS ssm_settings(
+                account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,
+                PRIMARY KEY(account,region,id)
+            );
+            CREATE INDEX IF NOT EXISTS ssm_parameter_tiers ON ssm_parameters(account,region,json_extract(document,'$.Tier'));
             CREATE TABLE IF NOT EXISTS ssm_event_owners (
                 account TEXT NOT NULL,region TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(account,region)
             );
