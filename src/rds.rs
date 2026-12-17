@@ -13,6 +13,7 @@ pub(crate) mod events;
 mod network;
 pub use instances::{Databases, dispatch, dispatch_discovered};
 mod parameters;
+mod options;
 mod protocol;
 mod snapshots;
 mod backups;
@@ -129,6 +130,7 @@ fn handle_checked(
         "DescribeDBSnapshots" | "DescribeDBSnapshotAttributes" | "DescribeDBClusterSnapshots" | "DescribeDBClusterSnapshotAttributes" => {
             snapshots::describe(&tx, ctx, action, input)?
         }
+        "CreateOptionGroup" | "CopyOptionGroup" | "ModifyOptionGroup" | "DeleteOptionGroup" | "DescribeOptionGroups" | "DescribeOptionGroupOptions" => options::handle(&tx,ctx,action,input)?,
         "CreateDBSubnetGroup" | "ModifyDBSubnetGroup" => {
             let name = name(input, "DBSubnetGroupName")?;
             if action == "ModifyDBSubnetGroup" {
@@ -260,6 +262,7 @@ fn handle_checked(
                 normalized = name.to_lowercase();
                 normalized.as_str()
             } else { name };
+            if kind=="og" && name.starts_with("default:") && action!="ListTagsForResource" { return Err(invalid("Default option groups cannot be modified")); }
             let mut document = load(&tx, ctx, kind, name)?;
             let mut current: BTreeMap<String, String> =
                 serde_json::from_value(document["Tags"].clone())?;
@@ -376,6 +379,7 @@ fn subnets(
 }
 
 fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value, Error> {
+    if kind=="og" && matches!(name,"default:mysql-8-0"|"default:mysql-8-4") { return Ok(options::default_group(ctx,if name.ends_with("8-0"){"8.0"}else{"8.4"})); }
     if kind == "pg" && matches!(name, "default.postgres16" | "default.postgres17" | "default.postgres18" | "default.postgres19" | "default.mysql8.0" | "default.mysql8.4") {
         return Ok(parameters::default_group(
             ctx,
@@ -388,7 +392,9 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
     let document: Option<String> = db.query_row("SELECT document FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;
     let document = document.ok_or_else(|| {
         let mut error = Error::new(
-            if kind == "es" {
+            if kind == "og" {
+                "OptionGroupNotFoundFault"
+            } else if kind == "es" {
                 "SubscriptionNotFound"
             } else if matches!(kind, "pg" | "cluster-pg") {
                 "DBParameterGroupNotFound"
@@ -432,7 +438,9 @@ fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error>
 fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
     match load(db, ctx, kind, name) {
         Ok(_) => Err(Error::new(
-            if matches!(kind, "pg" | "cluster-pg") {
+            if kind == "og" {
+                "OptionGroupAlreadyExistsFault"
+            } else if matches!(kind, "pg" | "cluster-pg") {
                 "DBParameterGroupAlreadyExists"
             } else if kind == "cluster-snapshot" {
                 "DBClusterSnapshotAlreadyExistsFault"
@@ -521,7 +529,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup") || name.is_empty() {
+    if !matches!(kind, "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
@@ -600,6 +608,8 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         "Filters" => "Filter",
         "Values" => "Value",
         "Parameters" => "Parameter",
+        "OptionsToInclude" => "OptionConfiguration",
+        "OptionSettings" => "OptionSetting",
         "SubnetIds" => "SubnetIdentifier",
         "VpcSecurityGroupIds" => "VpcSecurityGroupId",
         _ => "member",

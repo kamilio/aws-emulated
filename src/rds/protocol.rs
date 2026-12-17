@@ -115,6 +115,12 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "DBParameterGroups" => "DBParameterGroup",
                 "DBClusterParameterGroups" => "DBClusterParameterGroup",
                 "Parameters" => "Parameter",
+                "OptionGroupsList" => "OptionGroup",
+                "OptionGroupOptions" => "OptionGroupOption",
+                "Options" => "Option",
+                "OptionSettings" => "OptionSetting",
+                "OptionGroupOptionSettings" => "OptionGroupOptionSetting",
+                "OptionGroupMemberships" => "OptionGroupMembership",
                 "TagList" => "Tag",
                 _ => "member",
             };

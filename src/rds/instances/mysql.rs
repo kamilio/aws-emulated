@@ -3,6 +3,7 @@ use super::*;
 pub(super) mod backups;
 pub(super) mod history;
 pub(super) mod replicas;
+pub(super) mod options;
 pub(super) mod transport;
 
 pub(super) fn engine(document: &Value) -> bool {
@@ -260,6 +261,7 @@ pub(super) async fn start(
             required(parameter, "ParameterValue")?
         ));
     }
+    options::configure(runtime,document,&mut command)?;
     command.arg("--skip-replica-start");
     if document["Local"].get("StandbySource").is_some()
         || document["Local"]["Failover"]["Stage"] == "promote"
@@ -330,15 +332,20 @@ pub(super) async fn start(
         {
             sql(runtime, &directory, "START REPLICA").await?;
         }
+        let options_prepared=options::prepare(runtime,document).await?;
         // Publish application sessions only after bootstrap or binlog recovery.
         sql(runtime, &directory, "SET GLOBAL offline_mode=OFF").await?;
-        Ok(())
+        Ok(options_prepared)
     })
     .await
     .unwrap_or_else(|_| Err(runtime_error("MySQL startup timed out")));
     if let Err(error) = ready {
         stop_child(&mut child).await;
         return Err(error);
+    }
+    if matches!(ready,Ok(true)) {
+        stop_child(&mut child).await;
+        return Box::pin(start(runtime,live,document)).await;
     }
     live.insert(id.to_owned(), child);
     Ok(())

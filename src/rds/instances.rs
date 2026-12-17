@@ -306,6 +306,7 @@ impl Databases {
                     .expect("local instance")
                     .remove("RestoreSnapshotId");
                 parameters::applied(&mut document);
+                options::applied(&mut document);
                 save_database(store, &ctx, &document)?;
             }
         }
@@ -355,6 +356,7 @@ impl Databases {
             document["DBInstanceStatus"] = json!("creating");
         }
         parameters::applied(document);
+        options::applied(document);
         save_database(store, ctx, document)?;
         // Remote credentials may still be awaiting publication. The regular
         // reconciler captures their first backup once the instance is available.
@@ -983,6 +985,18 @@ pub async fn dispatch_discovered(
     #[cfg(not(feature = "discovery"))]
     let prepared: Option<network::Prepared> = None;
     let result = match action {
+        "ModifyOptionGroup" => {
+            let result=handle(store,ctx,action,input)?;
+            if clusters::boolean(input,"ApplyImmediately",false)? {
+                let docs=list(&*store.lock()?,ctx,"db")?;
+                for mut doc in docs {
+                    if doc["Local"]["OptionApplyImmediately"]==true && doc["DBInstanceStatus"]=="available" {
+                        mysql::options::apply(databases,store,ctx,&mut live,&mut doc).await?;
+                    }
+                }
+            }
+            Ok(result)
+        }
         "PromoteReadReplica" => {
             let name = instance_name(ctx, required(input,"DBInstanceIdentifier")?)?;
             let mut document = load(&*store.lock()?,ctx,"db",&name)?;
@@ -1178,12 +1192,13 @@ pub async fn dispatch_discovered(
                     "Action" | "Version" | "DBInstanceIdentifier" | "MasterUserPassword" => {}
                     key if key == "VpcSecurityGroupIds" || key.starts_with("VpcSecurityGroupIds.") => {}
                     "ManageMasterUserPassword" if value == "true" || value == "false" => {}
+                    "OptionGroupName" => {}
                     "MasterUserSecretKmsKeyId" => {}
                     "RotateMasterUserPassword" if value == "true" || value == "false" => {}
                     "AllowMajorVersionUpgrade" if value == "true" || value == "false" => {}
                     "BackupRetentionPeriod" => { document[key] = json!(crate::rds::backups::retention(input,0)?); }
                     "MultiAZ" => {
-                        clusters::boolean(input,"MultiAZ",false)?;
+                        if clusters::boolean(input,"MultiAZ",false)? && document["Local"]["Options"].as_array().is_some_and(|v|!v.is_empty()) { return Err(Error::unsupported("MEMCACHED with Multi-AZ")); }
                         if document["DBInstanceStatus"] != "available" {
                             return Err(Error::new("InvalidDBInstanceState","Multi-AZ changes require an available instance"));
                         }
@@ -1196,6 +1211,8 @@ pub async fn dispatch_discovered(
                                     .as_str()
                                     .and_then(|v| v.split('.').next()) => {}
                     "ApplyImmediately" if value == "true" => {}
+                    "ApplyImmediately" if value == "false" && input.get("OptionGroupName").is_some()
+                        && input.as_object().unwrap().keys().all(|key|matches!(key.as_str(),"Action"|"Version"|"DBInstanceIdentifier"|"OptionGroupName"|"ApplyImmediately")) => {}
                     "ApplyImmediately" if value == "false"
                         && (input.get("MaxAllocatedStorage").is_some() || network::changing_groups(input))
                         && input.as_object().unwrap().keys().all(|key| matches!(key.as_str(),
@@ -1248,6 +1265,18 @@ pub async fn dispatch_discovered(
                 document["AllocatedStorage"].as_u64().unwrap_or(20),
                 document["MaxAllocatedStorage"].as_u64().unwrap_or(0),
             )?);
+            if let Some(group)=text(input,"OptionGroupName") {
+                let previous=document["Local"]["Options"].clone();
+                let previous_status=document["OptionGroupMemberships"][0]["Status"].clone();
+                options::associate(&*store.lock()?,ctx,&mut document,Some(group))?;
+                let immediate=clusters::boolean(input,"ApplyImmediately",false)?;
+                if previous==document["Local"]["Options"] && previous_status=="in-sync" {
+                    options::applied(&mut document);
+                } else {
+                    document["Local"]["OptionApplyImmediately"]=json!(immediate);
+                    if immediate && document["DBInstanceStatus"]=="available" { mysql::options::prepare(databases,&document).await?; }
+                }
+            }
             let credentials_changed = modify_credentials(store, databases, ctx, input, &mut document, #[cfg(feature = "discovery")] services).await?;
             if !credentials_changed && input.get("MasterUserPassword").is_some() {
                 if document.get("MasterUserSecret").is_some() {
@@ -1277,6 +1306,9 @@ pub async fn dispatch_discovered(
                 } else if document["BackupRetentionPeriod"] == 0 {
                     history::maintain(databases, store, ctx, &mut document).await?;
                 }
+            }
+            if input.get("OptionGroupName").is_some() && document["Local"]["OptionApplyImmediately"]==true && document["DBInstanceStatus"]=="available" {
+                mysql::options::apply(databases,store,ctx,&mut live,&mut document).await?;
             }
             Ok(json!({"DBInstance":public(document)}))
         }
@@ -1403,6 +1435,7 @@ pub async fn dispatch_discovered(
                 history::resume(&mut document);
                 document["DBInstanceStatus"] = json!("available");
                 parameters::applied(&mut document);
+                options::applied(&mut document);
                 save_database(store, ctx, &document)?;
             } else if action == "StopDBInstance" {
                 document["DBInstanceStatus"] = json!("stopped");
@@ -1526,6 +1559,7 @@ fn create(
             | "DBName"
             | "DBSubnetGroupName"
             | "DBParameterGroupName"
+            | "OptionGroupName"
             | "VpcSecurityGroupIds"
             | "AvailabilityZone"
             | "Port"
@@ -1734,6 +1768,7 @@ fn create(
             json!(text(input, "AvailabilityZone").unwrap_or(&format!("{}a", ctx.region)));
     }
     document["MultiAZ"] = json!(clusters::boolean(input,"MultiAZ",false)?);
+    options::associate(db,ctx,&mut document,text(input,"OptionGroupName").or_else(||snapshot.and_then(|s|text(s,"OptionGroupName"))))?;
     if document["MultiAZ"] == true {
         if input.get("AvailabilityZone").is_some() { return Err(invalid("AvailabilityZone cannot be specified for a Multi-AZ instance")); }
         multi_az::configure(runtime,ctx,&mut document)?;

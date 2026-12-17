@@ -35,6 +35,7 @@ pub(super) async fn create_replica(
             "Instance read replicas require native PostgreSQL or MySQL; Aurora instance sources are not supported",
         ));
     }
+    if source["Local"]["Options"].as_array().is_some_and(|v|!v.is_empty()) { return Err(Error::unsupported("Read replicas of an instance with native engine options")); }
     if is_replica(&source) || source["MultiAZ"] == true || source["StorageEncrypted"] == true {
         return Err(Error::unsupported(
             "Cascading replicas, Multi-AZ sources and encrypted instance read replicas",

@@ -155,6 +155,9 @@ fn snapshot(ctx: &Context, source: &Value, name: &str, tags: Value) -> Value {
         "Port":source["Endpoint"]["Port"],"Tags":tags,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"],"DBName":source["DBName"],"DBInstanceClass":source["DBInstanceClass"],"BackupRetentionPeriod":source["BackupRetentionPeriod"]}
     });
+    if source["Engine"]=="mysql" {
+        if let Some(group)=source["OptionGroupMemberships"][0]["OptionGroupName"].as_str() { doc["OptionGroupName"]=json!(group); }
+    }
     for key in [
         "DBInstanceIdentifier",
         "DbiResourceId",
