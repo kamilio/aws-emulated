@@ -444,7 +444,7 @@ pub(crate) fn answer_db(
     } else {
         #[cfg(feature = "route53")]
         let result =
-            crate::route53::dns::lookup(db, account, vpc, private_zones, &request, &mut response);
+            crate::route53::dns::lookup(tcp, db, account, vpc, private_zones, &request, &mut response);
         #[cfg(not(feature = "route53"))]
         let result: Result<(), crate::Error> = {
             let _ = (db, account, vpc, private_zones);

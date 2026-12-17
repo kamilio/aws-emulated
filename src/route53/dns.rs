@@ -47,6 +47,7 @@ pub(crate) fn visible_zones(
     .collect()
 }
 struct Resolver<'a> {
+    first_zone: std::cell::OnceCell<String>,
     db: &'a Connection,
     account: &'a str,
     vpc: Option<&'a (String, String)>,
@@ -74,7 +75,8 @@ impl Resolver<'_> {
         let mut weighted = BTreeMap::<(String, String), Vec<Value>>::new();
         let mut locations = BTreeMap::new();
         let mut routed = BTreeMap::new();
-        for record in super::records(self.db, &id)? {
+        let rows = super::records(self.db, &id)?;
+        for record in rows {
             if let Some(config) = record.get("CidrRoutingConfig") {
                 let collection = text(config, "CollectionId");
                 let location = match locations.entry(collection.to_owned()) {
@@ -144,6 +146,7 @@ impl Resolver<'_> {
             selected.truncate(if policy == "MULTIVALUE" { 8 } else { 1 });
             records.extend(selected.into_iter().map(|v| v["record"].clone()));
         }
+        let _ = self.first_zone.set(id);
         Ok(Some((name, records)))
     }
     fn negative(&self, zone: &str, records: &[Value], response: &mut Message) -> Result<(), Error> {
@@ -404,6 +407,7 @@ pub(super) fn test_answer(db: &Connection, ctx: &Context, query: &Value) -> Resu
         return Err(invalid("Invalid RecordType"));
     }
     let resolver = Resolver {
+        first_zone: Default::default(),
         db,
         account: &ctx.account,
         vpc: None,
@@ -434,6 +438,7 @@ pub(super) fn test_answer(db: &Connection, ctx: &Context, query: &Value) -> Resu
 }
 
 pub(crate) fn lookup(
+    tcp: bool,
     db: &Connection,
     account: &str,
     vpc: Option<&(String, String)>,
@@ -448,6 +453,7 @@ pub(crate) fn lookup(
         _ => None,
     };
     let resolver = Resolver {
+        first_zone: Default::default(),
         db,
         subnet,
         account,
@@ -455,7 +461,17 @@ pub(crate) fn lookup(
         private_zones,
     };
     let query = &request.queries[0];
-    resolver.resolve(&query.name, query.query_type, None, response, 0)
+    let result = resolver.resolve(&query.name, query.query_type, None, response, 0);
+    #[cfg(feature = "logs")]
+    if let Some(zone) = resolver.first_zone.get() {
+        let code = if result.is_err() { ResponseCode::ServFail } else { response.metadata.response_code };
+        if let Err(error) = query_logs::record(db, account, zone, query, code, tcp, subnet) {
+            tracing::debug!(%error, "DNS query log delivery failed");
+        }
+    }
+    #[cfg(not(feature = "logs"))]
+    let _ = tcp;
+    result
 }
 
 pub(crate) fn selected_zone(

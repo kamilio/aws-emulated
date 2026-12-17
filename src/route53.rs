@@ -12,6 +12,7 @@ mod health;
 mod delegation;
 mod cidr;
 mod geo;
+mod query_logs;
 pub(crate) use health::healthy;
 pub mod dns;
 use crate::{Context, Error, Store};
@@ -141,6 +142,7 @@ fn change(db: &Connection, ctx: &Context, comment: &str) -> Result<Value, Error>
 }
 fn member(key: &str) -> Option<&'static str> {
     match key {
+        "QueryLoggingConfigs" => Some("QueryLoggingConfig"),
         "GeoLocationDetailsList" => Some("GeoLocationDetails"),
         "TrafficPolicies" => Some("TrafficPolicy"),
         "TrafficPolicySummaries" => Some("TrafficPolicySummary"),
@@ -342,7 +344,9 @@ pub fn respond(result: Result<(StatusCode, &'static str, Value), Error>) -> Resp
         );
     }
     if status == StatusCode::CREATED {
-        let location = if let Some(collection) = output.get("Collection") {
+        let location = if let Some(config) = output.get("QueryLoggingConfig") {
+            Some(format!("/2013-04-01/queryloggingconfig/{}", text(config, "Id")))
+        } else if let Some(collection) = output.get("Collection") {
             Some(format!("/2013-04-01/cidrcollection/{}", text(collection, "Id")))
         } else if let Some(check) = output.get("HealthCheck") {
             Some(format!("/2013-04-01/healthcheck/{}", text(check, "Id")))

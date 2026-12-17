@@ -427,6 +427,9 @@ pub(crate) fn dispatch(
     {
         return delegation::dispatch(db, ctx, method, &parts, query, input);
     }
+    if parts.first() == Some(&"queryloggingconfig") {
+        return query_logs::dispatch(db, ctx, method, &parts, query, input);
+    }
     if method == Method::GET && parts == ["testdnsanswer"] {
         return Ok((StatusCode::OK, "TestDNSAnswer", dns::test_answer(db, ctx, query)?));
     }
