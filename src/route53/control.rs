@@ -433,6 +433,12 @@ pub(crate) fn dispatch(
     if parts.first() == Some(&"cidrcollection") {
         return cidr::dispatch(db, ctx, method, &parts, query, input);
     }
+    if method == Method::GET && parts == ["geolocation"] {
+        return Ok((StatusCode::OK, "GetGeoLocation", geo::get(query)?));
+    }
+    if method == Method::GET && parts == ["geolocations"] {
+        return Ok((StatusCode::OK, "ListGeoLocations", geo::list_locations(query)?));
+    }
     let mut status = StatusCode::OK;
     let (action, result) = match (method.as_str(), parts.as_slice()) {
         ("POST", ["hostedzone"]) => {

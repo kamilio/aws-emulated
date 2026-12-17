@@ -11,6 +11,7 @@ mod traffic;
 mod health;
 mod delegation;
 mod cidr;
+mod geo;
 pub(crate) use health::healthy;
 pub mod dns;
 use crate::{Context, Error, Store};
@@ -140,6 +141,7 @@ fn change(db: &Connection, ctx: &Context, comment: &str) -> Result<Value, Error>
 }
 fn member(key: &str) -> Option<&'static str> {
     match key {
+        "GeoLocationDetailsList" => Some("GeoLocationDetails"),
         "TrafficPolicies" => Some("TrafficPolicy"),
         "TrafficPolicySummaries" => Some("TrafficPolicySummary"),
         "TrafficPolicyInstances" => Some("TrafficPolicyInstance"),
