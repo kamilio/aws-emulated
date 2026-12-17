@@ -312,6 +312,12 @@ impl Store {
             CREATE INDEX IF NOT EXISTS ecs_container_instance_cluster ON ecs_container_instances(account,region,cluster);
             CREATE TABLE IF NOT EXISTS ecs_capacity_providers (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS ecs_account_settings (account TEXT NOT NULL,region TEXT NOT NULL,principal TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(account,region,principal,name));
+            CREATE TABLE IF NOT EXISTS ecs_daemon_task_definitions (
+                partition TEXT NOT NULL, account TEXT NOT NULL, region TEXT NOT NULL,
+                arn TEXT NOT NULL UNIQUE, family TEXT NOT NULL, revision INTEGER NOT NULL,
+                document TEXT NOT NULL, tags TEXT NOT NULL,
+                PRIMARY KEY(partition,account,region,family,revision)
+            );
             CREATE TABLE IF NOT EXISTS ecs_task_definitions (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,family TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,region,arn),UNIQUE(account,region,family,revision));
             CREATE TABLE IF NOT EXISTS ecs_services (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,cluster,arn));
             CREATE INDEX IF NOT EXISTS ecs_service_arn ON ecs_services(account,region,arn);
@@ -1369,6 +1375,11 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS dynamodb_replica_scaling (
+                table_id INTEGER NOT NULL REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
+                index_name TEXT NOT NULL DEFAULT '', dimension TEXT NOT NULL, document TEXT NOT NULL,
+                PRIMARY KEY(table_id,index_name,dimension)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS dynamodb_global_replicas (
                 table_id INTEGER PRIMARY KEY REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
                 account TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL DEFAULT '2019.11.21'
