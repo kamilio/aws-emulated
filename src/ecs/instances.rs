@@ -402,3 +402,62 @@ pub(super) fn handle(
         _ => Err(Error::unsupported(action)),
     }
 }
+
+/// Select explicit local placement targets without invoking the RunTask scheduler.
+pub(super) fn start(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+) -> Result<(Value, Vec<Value>), Error> {
+    for field in [
+        "count",
+        "clientToken",
+        "launchType",
+        "capacityProviderStrategy",
+        "placementConstraints",
+        "placementStrategy",
+        "platformVersion",
+    ] {
+        if input.get(field).is_some() {
+            return Err(invalid(&format!("StartTask does not accept {field}")));
+        }
+    }
+    let cluster = scoped(db, ctx, input)?;
+    let references = strings(&input["containerInstances"], 10)?;
+    if references.is_empty() {
+        return Err(invalid("containerInstances requires 1 to 10 instances"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut selected = Vec::new();
+    let mut failures = Vec::new();
+    for reference in references {
+        let doc = load(db, ctx, &cluster, &reference)?;
+        let target = doc
+            .as_ref()
+            .and_then(|v| v["containerInstanceArn"].as_str())
+            .unwrap_or(&reference);
+        if !seen.insert(target.to_owned()) {
+            return Err(invalid("Duplicate container instance"));
+        }
+        let reason = match doc.as_ref() {
+            None => Some("MISSING"),
+            Some(v) if v["status"] != "ACTIVE" => Some(if v["status"] == "DRAINING" {
+                "DRAINING"
+            } else {
+                "INACTIVE"
+            }),
+            Some(v) if v["agentConnected"] != true => Some("AGENT"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            failures.push(json!({"arn":target,"reason":reason}));
+        } else {
+            selected.push(json!(target));
+        }
+    }
+    let mut request = input.clone();
+    request["count"] = json!(selected.len().max(1));
+    request["launchType"] = json!("EC2");
+    request["containerInstances"] = json!(selected);
+    Ok((request, failures))
+}

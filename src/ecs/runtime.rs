@@ -119,10 +119,30 @@ impl Tasks {
     }
     #[cfg(feature = "discovery")]
     pub(super) async fn dispatch_discovered(&self, ctx: &Context, action: &str, input: &Value, service: bool) -> Result<Value, Error> {
-        if action != "RunTask" { return self.dispatch(ctx, action, input, service) }
-        let prepared = self.prepare_run(ctx, input).await?;
+        if !matches!(action, "RunTask" | "StartTask") {
+            return self.dispatch(ctx, action, input, service);
+        }
+        let start = if action == "StartTask" {
+            Some(instances::start(&*self.store.lock()?, ctx, input)?.0)
+        } else {
+            None
+        };
+        let admission = start.as_ref().unwrap_or(input);
+        let prepared = if action == "StartTask"
+            && admission["containerInstances"].as_array().is_some_and(Vec::is_empty)
+        {
+            None
+        } else {
+            self.prepare_run(ctx, admission).await?
+        };
         let mut db = self.store.lock()?;
         let tx = db.transaction()?;
+        if let Some(start) = &start {
+            let current = instances::start(&tx, ctx, input)?.0;
+            if current["containerInstances"] != start["containerInstances"] {
+                return Err(invalid("Container instance placement changed during task admission; retry StartTask"));
+            }
+        }
         let result = self.request_prepared(&tx, ctx, action, input, service, prepared.as_ref())?;
         tx.commit()?;
         Ok(result)
@@ -157,7 +177,7 @@ impl Tasks {
         if let Some(local) = &self.local { local.validate_service(&self.store, ctx, action, input)?; }
         if !matches!(
             action,
-            "RunTask" | "DescribeTasks" | "ListTasks" | "StopTask"
+            "RunTask" | "StartTask" | "DescribeTasks" | "ListTasks" | "StopTask"
         ) {
             return super::handle(&self.store, ctx, action, input);
         }
@@ -210,8 +230,14 @@ impl Tasks {
         } else {
             None
         };
+        let start = if action == "StartTask" {
+            Some(instances::start(tx, ctx, input)?)
+        } else {
+            None
+        };
+        let input = start.as_ref().map(|v| &v.0).unwrap_or(input);
         let result = match action {
-            "RunTask" => {
+            "RunTask" | "StartTask" => {
                 self.check_engine(tx)?;
                 if cluster["status"] != "ACTIVE" {
                     return Err(missing_cluster());
@@ -363,6 +389,9 @@ impl Tasks {
                 }
                 let mut tasks = vec![];
                 for index in 0..count as usize {
+                    if action == "StartTask" && input["containerInstances"].get(index).is_none() {
+                        continue;
+                    }
                     let id = prepared.map(|p| p.tasks[index].rsplit('/').next().expect("task ARN").to_owned())
                         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
                     let task_arn = arn(
@@ -404,6 +433,9 @@ impl Tasks {
                         }
                     }
                     let mut task = json!({"taskArn":task_arn,"clusterArn":cluster_arn,"taskDefinitionArn":definition["taskDefinitionArn"],"version":1,"createdAt":now(),"desiredStatus":"RUNNING","lastStatus":"PENDING","launchType":capacity::launch(tx, ctx, &launch_request)?,"healthStatus":"UNKNOWN","enableExecuteCommand":false,"group":input.get("group").cloned().unwrap_or(json!(format!("family:{}",required(&definition,"family")?))),"overrides":input.get("overrides").cloned().unwrap_or(json!({"containerOverrides":[]})),"containers":containers,"tags":input.get("tags").map(tags).transpose()?.unwrap_or(json!([]))});
+                    if action == "StartTask" {
+                        task["containerInstanceArn"] = input["containerInstances"][index].clone();
+                    }
                     if !strategy.is_empty() {
                         let selected = capacity::choose(strategy, &counts);
                         counts[selected] += 1;
@@ -440,6 +472,9 @@ impl Tasks {
                         }
                     }
                     let mut internal = json!({"registrySource":registry_source,"balancerSource":balancer_source,"balancerToken":balancer_token,"definition":definition,"names":names,"cleaned":false,"loadBalancers":service_balancers,"serviceRegistries":service_registries});
+                    if let Some(reference) = input.get("referenceId") {
+                        internal["referenceId"] = reference.clone();
+                    }
                     internal["efsSource"] = json!(volumes::source(tx, &definition)?);
                     internal["native"] = json!(self.docker.native());
                     internal["local"] = json!(self.local.is_some());
@@ -474,7 +509,7 @@ impl Tasks {
                         .collect::<Vec<_>>();
                     tx.execute("INSERT INTO ecs_requests(account,region,cluster,token,fingerprint,tasks,expires) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,region,cluster,token) DO UPDATE SET fingerprint=excluded.fingerprint,tasks=excluded.tasks,expires=excluded.expires",params![ctx.account,ctx.region,cluster_arn,token,fingerprint,json!(ids).to_string(),now()+86400.0])?;
                 }
-                json!({"tasks":tasks,"failures":[]})
+                json!({"tasks":tasks,"failures":start.as_ref().map(|v|v.1.clone()).unwrap_or_default()})
             }
             "DescribeTasks" => {
                 let include = includes(input, &["TAGS"])?;
@@ -503,9 +538,14 @@ impl Tasks {
                 if !matches!(desired, "RUNNING" | "PENDING" | "STOPPED") {
                     return Err(invalid("Invalid desiredStatus"));
                 }
-                if input.get("containerInstance").is_some() {
-                    return Err(Error::unsupported("ECS container-instance task filters"));
-                }
+                let container_instance = input.get("containerInstance").map(|_| {
+                    let reference = required(input, "containerInstance")?;
+                    Ok::<_, Error>(if reference.starts_with("arn:") {
+                        reference.to_owned()
+                    } else {
+                        arn(ctx, "container-instance", &format!("{}/{reference}", required(&cluster, "clusterName")?))
+                    })
+                }).transpose()?;
                 let service_arn = input
                     .get("serviceName")
                     .map(|name| {
@@ -529,7 +569,9 @@ impl Tasks {
                 let mut values = vec![];
                 for doc in docs {
                     let task: Value = serde_json::from_str(&doc)?;
-                    if task["desiredStatus"] != desired {
+                    if task["desiredStatus"] != desired
+                        || container_instance.as_ref().is_some_and(|v| task["containerInstanceArn"] != *v)
+                    {
                         continue;
                     }
                     if input
