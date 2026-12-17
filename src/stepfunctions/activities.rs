@@ -31,7 +31,7 @@ fn claim(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> 
         return Err(invalid("workerName exceeds 80 characters"));
     }
     let clock = now();
-    let row = db.query_row("SELECT t.id,t.execution,t.input,e.runtime,c.timeout_seconds,c.heartbeat_seconds FROM stepfunctions_tasks t JOIN stepfunctions_callbacks c ON c.task=t.id JOIN stepfunctions_executions e ON e.arn=t.execution WHERE t.resource=?1 AND c.submitted IS NULL AND t.outcome IS NULL AND e.status='RUNNING' AND e.created+COALESCE(json_extract(json_extract(e.snapshot,'$.definition'),'$.TimeoutSeconds'),31536000)>?2 ORDER BY t.rowid LIMIT 1",params![activity,clock],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?,row.get::<_,Option<i64>>(5)?))).optional()?;
+    let row = db.query_row("SELECT t.id,t.execution,t.input,e.runtime,c.timeout_seconds,c.heartbeat_seconds FROM stepfunctions_tasks t JOIN stepfunctions_callbacks c ON c.task=t.id JOIN stepfunctions_executions e ON e.arn=t.execution WHERE t.resource=?1 AND c.submitted IS NULL AND t.outcome IS NULL AND e.status='RUNNING' AND COALESCE(json_extract(e.document,'$.redriveDate'),e.created)+COALESCE(json_extract(json_extract(e.snapshot,'$.definition'),'$.TimeoutSeconds'),31536000)>?2 ORDER BY t.rowid LIMIT 1",params![activity,clock],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?,row.get::<_,Option<i64>>(5)?))).optional()?;
     let Some((task, execution, input, runtime, timeout, heartbeat)) = row else {
         return Ok(json!({"taskToken":""}));
     };

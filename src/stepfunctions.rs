@@ -20,6 +20,7 @@ mod ecs;
 mod metrics;
 pub use ecs::{EcsTask, claim_ecs_task, recover_ecs_tasks};
 mod executions;
+mod redrive;
 mod express;
 mod nested;
 mod logging;
@@ -436,6 +437,7 @@ pub(crate) fn request(
             callbacks::handle(db, ctx, action, input)
         }
         "StartExecution"
+        | "RedriveExecution"
         | "DescribeExecution"
         | "ListExecutions"
         | "StopExecution"

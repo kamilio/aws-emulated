@@ -236,7 +236,7 @@ pub(super) fn handle(
         }
         let clock = now();
         let definition: Value = serde_json::from_str(required(&snapshot, "definition")?)?;
-        let mut doc = json!({"executionArn":execution_arn,"stateMachineArn":base,"name":n,"status":"RUNNING","startDate":clock,"input":raw,"inputDetails":{"included":true},"redriveCount":0,"redriveStatus":"NOT_REDRIVABLE","redriveStatusReason":"Execution redrive is not supported locally"});
+        let mut doc = json!({"executionArn":execution_arn,"stateMachineArn":base,"name":n,"status":"RUNNING","startDate":clock,"input":raw,"inputDetails":{"included":true},"redriveCount":0,"redriveStatus":"NOT_REDRIVABLE","redriveStatusReason":"Execution is RUNNING and cannot be redriven"});
         if express {
             for field in ["redriveCount", "redriveStatus", "redriveStatusReason"] {
                 doc.as_object_mut().expect("execution").remove(field);
@@ -271,6 +271,9 @@ pub(super) fn handle(
             let value = status.as_str().map(str::to_owned).unwrap_or_else(|| status.to_string());
             return Err(invalid(format!("1 validation error detected: Value '{value}' at 'statusFilter' failed to satisfy constraint: Member must satisfy enum value set: [SUCCEEDED, TIMED_OUT, PENDING_REDRIVE, ABORTED, FAILED, RUNNING]")));
         }
+        if input.get("redriveFilter").is_some_and(|value| !matches!(value.as_str(), Some("REDRIVEN" | "NOT_REDRIVEN"))) {
+            return Err(invalid("redriveFilter must be REDRIVEN or NOT_REDRIVEN"));
+        }
         let resource_arn = required(input, "stateMachineArn")?;
         let selected = resource(ctx, resource_arn, "stateMachine")?;
         let n = selected.split(':').next().expect("name");
@@ -299,6 +302,8 @@ pub(super) fn handle(
             {
                 continue;
             }
+            if input["redriveFilter"] == "REDRIVEN" && doc["redriveCount"].as_u64().unwrap_or(0) == 0
+                || input["redriveFilter"] == "NOT_REDRIVEN" && doc["redriveCount"].as_u64().unwrap_or(0) > 0 { continue; }
             doc.as_object_mut().expect("execution").retain(|k, _| {
                 [
                     "executionArn",
@@ -310,6 +315,7 @@ pub(super) fn handle(
                     "stateMachineVersionArn",
                     "stateMachineAliasArn",
                     "redriveCount",
+                    "redriveDate",
                 ]
                 .contains(&k.as_str())
             });
@@ -339,7 +345,8 @@ pub(super) fn handle(
     }
     let mut doc = execution(db, ctx, resource_arn)?;
     match action {
-        "DescribeExecution" => Ok(doc),
+        "DescribeExecution" => { redrive::describe(db, &mut doc)?; Ok(doc) },
+        "RedriveExecution" => redrive::handle(db, &mut doc, input),
         "DescribeStateMachineForExecution" => {
             let snapshot: String = db.query_row(
                 "SELECT snapshot FROM stepfunctions_executions WHERE arn=?1",
@@ -467,9 +474,10 @@ pub(super) fn stop_child(db: &Connection, child: &str, parent: &str) -> Result<(
     Ok(())
 }
 fn context(doc: &Value, snapshot: &Value, runtime: &Value) -> Result<Value, Error> {
-    Ok(
-        json!({"Execution":{"Id":doc["executionArn"],"Input":serde_json::from_str::<Value>(required(doc,"input")?)?,"Name":doc["name"],"RoleArn":snapshot["roleArn"],"StartTime":stamp(doc["startDate"].as_f64().expect("start"))},"StateMachine":{"Id":doc["stateMachineArn"],"Name":snapshot["name"]},"State":{"Name":runtime["state"],"EnteredTime":stamp(runtime["enteredAt"].as_f64().expect("entered")),"RetryCount":runtime["retryCount"]}}),
-    )
+    let mut context = json!({"Execution":{"Id":doc["executionArn"],"Input":serde_json::from_str::<Value>(required(doc,"input")?)?,"Name":doc["name"],"RoleArn":snapshot["roleArn"],"StartTime":stamp(doc["startDate"].as_f64().expect("start"))},"StateMachine":{"Id":doc["stateMachineArn"],"Name":snapshot["name"]},"State":{"Name":runtime["state"],"EnteredTime":stamp(runtime["enteredAt"].as_f64().expect("entered")),"RetryCount":runtime["retryCount"]}});
+    if let Some(count) = doc.get("redriveCount") { context["Execution"]["RedriveCount"] = count.clone(); }
+    if let Some(date) = doc["redriveDate"].as_f64() { context["Execution"]["RedriveTime"] = json!(stamp(date)); }
+    Ok(context)
 }
 pub(super) fn advance(
     db: &Connection,
@@ -490,9 +498,11 @@ pub(super) fn advance(
     if let Some(next) = next {
         let variables = runtime.as_object_mut().expect("runtime").remove("variables");
         let outer = runtime.as_object_mut().expect("runtime").remove("outerVariables");
+        let tokens = runtime.as_object_mut().expect("runtime").remove("redriveTokens");
         *runtime = json!({"state":next,"data":output,"entered":false,"attempts":{},"retryCount":0,"queryLanguage":runtime["queryLanguage"]});
         if let Some(values) = variables { runtime["variables"] = values; }
         if let Some(values) = outer { runtime["outerVariables"] = values; }
+        if let Some(tokens) = tokens { runtime["redriveTokens"] = tokens; }
     } else {
         runtime["outcome"] = json!({"output":output});
     }
@@ -1198,7 +1208,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
             |r| r.get(0),
         )?;
         let definition: Value = serde_json::from_str(required(&snapshot, "definition")?)?;
-        let deadline = doc["startDate"].as_f64().expect("start")
+        let deadline = doc.get("redriveDate").unwrap_or(&doc["startDate"]).as_f64().expect("start")
             + definition["TimeoutSeconds"]
                 .as_f64()
                 .unwrap_or(31536000.0)

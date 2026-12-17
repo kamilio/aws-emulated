@@ -79,9 +79,10 @@ def test_unprivileged_calls_cannot_read_mutate_claim_or_complete(owners):
         'send_task_success':dict(taskToken='unissued',output='{}'),
         'send_task_failure':dict(taskToken='unissued'),
         'send_task_heartbeat':dict(taskToken='unissued'),
+        'redrive_execution':dict(executionArn=execution),
         'validate_state_machine_definition':dict(definition=PASS),
     }
-    unsupported={'RedriveExecution','TestState','DescribeMapRun','ListMapRuns','UpdateMapRun'}
+    unsupported={'TestState','DescribeMapRun','ListMapRuns','UpdateMapRun'}
     assert set(r.meta.service_model.operation_names)=={r.meta.method_to_api_mapping[name] for name in operations}|unsupported
     for operation,args in operations.items():denied(getattr(o['client'],operation),**args)
     assert r.describe_execution(executionArn=execution)['status']=='RUNNING'
@@ -89,7 +90,7 @@ def test_unprivileged_calls_cannot_read_mutate_claim_or_complete(owners):
     assert r.list_tags_for_resource(resourceArn=arn)['tags']==[{'key':'team','value':'backend'}]
     assert len(r.list_state_machines()['stateMachines'])==3
     map_run=f'arn:aws:states:us-east-1:{ACCOUNT}:mapRun:alpha/batch:00000000-0000-0000-0000-000000000000'
-    for operation,args in [(r.redrive_execution,dict(executionArn=execution)),(r.test_state,dict(definition=PASS)),
+    for operation,args in [(r.test_state,dict(definition=PASS)),
         (r.describe_map_run,dict(mapRunArn=map_run)),(r.update_map_run,dict(mapRunArn=map_run)),(r.list_map_runs,dict(executionArn=execution))]:
         error('NotImplemented',operation,**args)
 

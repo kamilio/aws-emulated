@@ -10,15 +10,17 @@ pub(super) fn emit(db: &Connection, doc: &Value) -> Result<(), Error> {
         access_key: String::new(),
     };
     let running = doc["status"] == "RUNNING";
+    let redriven = doc["redriveCount"].as_u64().unwrap_or(0) > 0;
+    let start = doc.get("redriveDate").unwrap_or(&doc["startDate"]);
     let timestamp = if running {
-        &doc["startDate"]
+        start
     } else {
         &doc["stopDate"]
     };
     let dimensions = json!([{"Name":"StateMachineArn","Value":doc["stateMachineArn"]}]);
     let metric = |name: &str, value: f64, unit: &str| json!({"MetricName":name,"Value":value,"Unit":unit,"Timestamp":timestamp,"Dimensions":dimensions});
     let mut data = vec![metric(
-        "ExecutionsStarted",
+        if redriven { "ExecutionsRedriven" } else { "ExecutionsStarted" },
         if running { 1.0 } else { 0.0 },
         "Count",
     )];
@@ -31,9 +33,10 @@ pub(super) fn emit(db: &Connection, doc: &Value) -> Result<(), Error> {
             _ => return Ok(()),
         };
         data.push(metric(name, 1.0, "Count"));
+        if redriven { data.push(metric(&format!("Redriven{name}"), 1.0, "Count")); }
         data.push(metric(
             "ExecutionTime",
-            (doc["stopDate"].as_f64().expect("stop") - doc["startDate"].as_f64().expect("start"))
+            (doc["stopDate"].as_f64().expect("stop") - start.as_f64().expect("start"))
                 * 1000.0,
             "Milliseconds",
         ));

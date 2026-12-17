@@ -141,9 +141,10 @@ pub(super) fn record(
     if !selected(&level, kind) {
         return Ok(());
     }
+    let redrive_count: i64 = db.query_row("SELECT COALESCE(json_extract(document,'$.redriveCount'),0) FROM stepfunctions_executions WHERE arn=?1", [execution], |row| row.get(0))?;
     let timestamp = (timestamp * 1000.0).round() as i64;
     let mut message = json!({"id":sequence.to_string(),"previous_event_id":(sequence-1).to_string(),
-        "event_timestamp":timestamp.to_string(),"type":kind,"execution_arn":execution,"redrive_count":"0"});
+        "event_timestamp":timestamp.to_string(),"type":kind,"execution_arn":execution,"redrive_count":redrive_count.to_string()});
     if details.is_object() {
         let mut details = details.clone();
         if !include {
