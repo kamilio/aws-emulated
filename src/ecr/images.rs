@@ -119,6 +119,27 @@ pub(super) fn put(
     if media.is_some_and(|media| media != kind) {
         return Err(invalid("Manifest and request media types disagree"));
     }
+    if let Some(subject) = document.get("subject") {
+        if !matches!(kind, OCI | INDEX)
+            || !valid_digest(required(subject, "digest")?)
+            || subject["size"].as_u64().is_none()
+            || subject["mediaType"].as_str().is_none_or(str::is_empty)
+        {
+            return Err(invalid("Invalid OCI subject descriptor"));
+        }
+    }
+    if let Some(artifact_type) = document.get("artifactType")
+        && artifact_type.as_str().is_none_or(str::is_empty)
+    {
+        return Err(invalid("Invalid artifactType"));
+    }
+    if let Some(annotations) = document.get("annotations")
+        && annotations
+            .as_object()
+            .is_none_or(|values| values.values().any(|v| !v.is_string()))
+    {
+        return Err(invalid("Manifest annotations must be a map of strings"));
+    }
     let digest = digest(manifest.as_bytes());
     if expected.is_some_and(|value| value != digest) {
         return Err(Error::new(
@@ -253,6 +274,7 @@ pub(super) fn api(
             | "BatchDeleteImage"
             | "DescribeImages"
             | "ListImages"
+            | "ListImageReferrers"
     ) {
         return Err(Error::unsupported(&format!("ECR {action}")));
     }
@@ -400,6 +422,94 @@ pub(super) fn api(
                 match result{Ok(image)=>images.push(image),Err(error)=>failures.push(json!({"imageId":value,"failureCode":if error.code=="ImageNotFoundException"{"ImageNotFound"}else{&error.code},"failureReason":error.message}))}
             }
             json!({(if action=="BatchGetImage"{"images"}else{"imageIds"}):images,"failures":failures})
+        }
+        "ListImageReferrers" => {
+            let subject = required(&input["subjectId"], "imageDigest")?;
+            if !valid_digest(subject) {
+                return Err(invalid("Invalid subject image digest"));
+            }
+            let status = input["filter"]["artifactStatus"]
+                .as_str()
+                .unwrap_or("ACTIVE");
+            if !matches!(status, "ACTIVE" | "ARCHIVED" | "ACTIVATING" | "ANY") {
+                return Err(invalid("Invalid artifactStatus filter"));
+            }
+            let types = input["filter"]
+                .get("artifactTypes")
+                .map(|types| {
+                    types
+                        .as_array()
+                        .filter(|types| {
+                            types.len() <= 5
+                                && types.iter().all(|v| {
+                                    v.as_str().is_some_and(|v| !v.is_empty() && v.len() <= 255)
+                                })
+                        })
+                        .ok_or_else(|| {
+                            invalid("artifactTypes must contain at most five artifact types")
+                        })
+                })
+                .transpose()?;
+            let limit = input
+                .get("maxResults")
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|v| (1..=50).contains(v))
+                        .ok_or_else(|| invalid("maxResults must be between 1 and 50"))
+                })
+                .transpose()?
+                .unwrap_or(20);
+            let mut statement = db.prepare("SELECT digest,media_type,manifest,length(CAST(manifest AS BLOB)) FROM ecr_images WHERE repository=?1 AND json_extract(manifest,'$.subject.digest')=?2 ORDER BY digest")?;
+            let rows = statement
+                .query_map(params![id, subject], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut referrers = vec![];
+            for (digest, media, manifest, size) in rows {
+                if !matches!(status, "ACTIVE" | "ANY") {
+                    continue;
+                }
+                let document: Value = serde_json::from_str(&manifest)?;
+                let artifact_type = document
+                    .get("artifactType")
+                    .or_else(|| document["config"].get("mediaType"));
+                if types.is_some_and(|types| {
+                    !types.is_empty() && !artifact_type.is_some_and(|kind| types.contains(kind))
+                }) {
+                    continue;
+                }
+                let mut referrer = json!({"digest":digest,"mediaType":media,"size":size,"artifactStatus":"ACTIVE"});
+                if let Some(kind) = artifact_type {
+                    referrer["artifactType"] = kind.clone();
+                }
+                if let Some(annotations) = document.get("annotations") {
+                    referrer["annotations"] = annotations.clone();
+                }
+                referrers.push(referrer);
+            }
+            let mut pagination = input.clone();
+            pagination["maxResults"] = json!(limit);
+            let mut response = page(
+                ctx,
+                action,
+                &pagination,
+                json!([name, subject, input["filter"]]),
+                referrers,
+                "digest",
+            )?;
+            let values = response
+                .as_object_mut()
+                .expect("object")
+                .remove("values")
+                .expect("values");
+            response["referrers"] = values;
+            response
         }
         "DescribeImages" | "ListImages" => {
             let mut details = if input.get("imageIds").is_some() {
