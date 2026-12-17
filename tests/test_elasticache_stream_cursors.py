@@ -1,7 +1,7 @@
 """Native stream cursors, atomic append scripts and explicit consumer recovery."""
 import pytest
 
-from test_elasticache_streams import streams
+from test_elasticache_streams import serverless_ready, streams
 
 
 @pytest.mark.parametrize('streams', ['serverless'], indirect=True)
@@ -66,3 +66,14 @@ def test_explicit_claim_noack_and_consumer_lifecycle(streams):
     assert connection.xgroup_setid(key, 'workers', ids[1], entries_read=2)
     assert connection.xinfo_groups(key)[0]['lag'] == 1
     assert connection.xreadgroup('workers', 'new', {key: '>'})[0][1] == [(ids[2], {b'value': b'2'})]
+    assert connection.xgroup_delconsumer(key, 'workers', 'new') == 1
+    assert connection.xpending(key, 'workers')['pending'] == 0
+
+    streams['process'].terminate()
+    streams['process'].wait(timeout=30)
+    streams['restart']()
+    serverless_ready(streams['api'], 'streams')
+    restored = streams['connect']()
+    assert restored.xpending(key, 'workers')['pending'] == 0
+    assert restored.xautoclaim(key, 'workers', 'replacement', min_idle_time=0)[1] == []
+    assert restored.xrange(key, min=ids[2]) == [(ids[2], {b'value': b'2'})]
