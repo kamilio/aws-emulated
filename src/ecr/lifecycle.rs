@@ -60,8 +60,8 @@ fn parse(text: &str) -> Result<Value, Error> {
         positive(selection, "countNumber")?;
         match selection["countType"].as_str() {
             Some("imageCountMoreThan") if !fields.contains_key("countUnit") => (),
-            Some("sinceImagePushed") if selection["countUnit"] == "days" => (),
-            Some("sinceImagePulled" | "sinceImageTransitioned") => {
+            Some("sinceImagePushed" | "sinceImagePulled") if selection["countUnit"] == "days" => (),
+            Some("sinceImageTransitioned") => {
                 return Err(Error::unsupported("ECR lifecycle pull/archive age rules"));
             }
             _ => return Err(invalid("Invalid lifecycle countType/countUnit")),
@@ -187,9 +187,9 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
             .collect::<Vec<_>>();
         rules.sort_by_key(|rule| rule["rulePriority"].as_i64().expect("priority"));
         let images = {
-            let mut stmt = tx.prepare("SELECT digest,pushed FROM ecr_images WHERE repository=?1 ORDER BY pushed DESC,digest")?;
+            let mut stmt = tx.prepare("SELECT digest,pushed,(SELECT pulled FROM ecr_image_pulls p WHERE p.repository=ecr_images.repository AND p.digest=ecr_images.digest) FROM ecr_images WHERE repository=?1 ORDER BY pushed DESC,digest")?;
             stmt.query_map([repository], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, Option<f64>>(2)?))
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
@@ -210,7 +210,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
             let selection = &rule["selection"];
             let selected = images
                 .iter()
-                .filter(|(digest, _)| {
+                .filter(|(digest, _, _)| {
                     let tags = tags.get(digest).map_or(&[][..], Vec::as_slice);
                     match selection["tagStatus"].as_str().expect("tag status") {
                         "any" => true,
@@ -236,23 +236,24 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                 })
                 .collect::<Vec<_>>();
             let count = selection["countNumber"].as_i64().expect("count");
-            for (index, (digest, pushed)) in selected.iter().enumerate() {
+            for (index, (digest, pushed, pulled)) in selected.iter().enumerate() {
                 let expire = if selection["countType"] == "imageCountMoreThan" {
                     index as i64 >= count
                 } else {
-                    *pushed < timestamp - count as f64 * 86400.0
+                    let age = if selection["countType"] == "sinceImagePulled" { pulled.unwrap_or(*pushed) } else { *pushed };
+                    age < timestamp - count as f64 * 86400.0
                 };
                 if expire && !protected.contains(digest) {
                     marked.insert(digest.clone());
                 }
             }
             // Higher-priority tag selection protects images even when that rule retains them.
-            protected.extend(selected.into_iter().map(|(digest, _)| digest));
+            protected.extend(selected.into_iter().map(|(digest, _, _)| digest));
         }
-        for (digest, _) in images
+        for (digest, _, _) in images
             .iter()
             .rev()
-            .filter(|(digest, _)| marked.contains(digest))
+            .filter(|(digest, _, _)| marked.contains(digest))
         {
             match images::remove(&tx, repository, digest) {
                 Ok(()) => expired += 1,

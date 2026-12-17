@@ -140,6 +140,7 @@ def test_upload_recovery_mount_and_authorization_scope(emulator):
     assert requests.get(path+'/blobs/'+sha(b'abcdef'), headers=auth(other)).status_code == 403
     target_uri = ecr.create_repository(repositoryName='target')['repository']['repositoryUri']
     target = endpoint+'/v2/'+target_uri.split('/',1)[1]
+    ecr.put_account_setting(name='BLOB_MOUNTING', value='ENABLED')
     mounted = requests.post(target+'/blobs/uploads/', headers=headers, params={'mount': sha(b'abcdef'), 'from': uri.split('/',1)[1]})
     assert mounted.status_code == 201, mounted.text
     ecr.delete_repository(repositoryName='source')

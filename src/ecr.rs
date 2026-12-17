@@ -16,6 +16,7 @@ pub(crate) use deployment::{deployment, deployment_chunk};
 mod images;
 mod lifecycle;
 mod templates;
+mod settings;
 pub use lifecycle::expire;
 pub mod registry;
 
@@ -546,6 +547,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             };
             json!({"registryId":ctx.account,"repositoryName":document["repositoryName"],(field):text})
         }
+        "GetAccountSetting" | "PutAccountSetting" | "RegisterPullTimeUpdateExclusion" | "DeregisterPullTimeUpdateExclusion" | "ListPullTimeUpdateExclusions" => settings::api(&tx, ctx, action, input)?,
         "PutLifecyclePolicy" | "GetLifecyclePolicy" | "DeleteLifecyclePolicy" => {
             lifecycle::api(&tx, ctx, action, input)?
         }

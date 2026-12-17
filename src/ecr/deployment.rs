@@ -139,6 +139,8 @@ pub(crate) fn deployment(
             .filter(|(_, tag)| !tag.contains('/'))
             .map_or(base, |(base, _)| base)
     };
+    settings::record_pull(db, ctx, id, &source_digest)?;
+    if digest != source_digest { settings::record_pull(db, ctx, id, &digest)?; }
     Ok(
         json!({"ImageUri":uri,"ResolvedImageUri":format!("{base}@{source_digest}"),"Repository":id,"Digest":digest,"SourceDigest":source_digest,"Manifest":manifest,"ImageConfiguration":config,"Size":size}),
     )

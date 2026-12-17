@@ -245,9 +245,10 @@ fn detail(
     let tags = statement
         .query_map(params![repository, digest], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(
-        json!({"registryId":ctx.account,"repositoryName":name,"imageDigest":digest,"imageTags":tags,"imageSizeInBytes":size,"imagePushedAt":pushed,"imageManifestMediaType":media}),
-    )
+    let mut result = json!({"registryId":ctx.account,"repositoryName":name,"imageDigest":digest,"imageTags":tags,"imageSizeInBytes":size,"imagePushedAt":pushed,"imageManifestMediaType":media});
+    let pulled: Option<f64> = db.query_row("SELECT pulled FROM ecr_image_pulls WHERE repository=?1 AND digest=?2", params![repository,digest], |r| r.get(0)).optional()?;
+    if let Some(pulled) = pulled { result["lastRecordedPullTime"] = json!(pulled); }
+    Ok(result)
 }
 fn ids(input: &Value) -> Result<&Vec<Value>, Error> {
     input["imageIds"]
@@ -399,6 +400,7 @@ pub(super) fn api(
                                 "Requested manifest media type is unavailable",
                             ));
                         }
+                        settings::record_pull(db, ctx, id, &digest)?;
                         Ok(
                             json!({"registryId":ctx.account,"repositoryName":name,"imageId":image_id,"imageManifest":manifest,"imageManifestMediaType":media}),
                         )

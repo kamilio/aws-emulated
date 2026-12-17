@@ -490,7 +490,8 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
             let (repo, _) = templates::on_push(&tx, &ctx, repo_name)?;
             if let (Some(digest), Some(from)) = (query.get("mount"), query.get("from")) {
                 let source = scope(&ctx, from)?;
-                if let Ok((source, _)) = repository(&tx, &ctx, source)
+                if settings::api(&tx, &ctx, "GetAccountSetting", &json!({"name":"BLOB_MOUNTING"}))?["value"] == "ENABLED"
+                    && let Ok((source, _)) = repository(&tx, &ctx, source)
                     && blobs::mount(&tx, source, repo, digest)?
                 {
                     tx.commit()?;
@@ -603,6 +604,9 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
                 .is_some_and(|value| value == etag.as_str() || value == "*")
             {
                 return response(StatusCode::NOT_MODIFIED, &[("etag", etag)], Body::empty());
+            }
+            if method == Method::GET {
+                settings::record_pull(&*store.lock()?, &ctx, repo, &digest)?;
             }
             let output = [
                 ("content-type", media),
