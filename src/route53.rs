@@ -142,6 +142,8 @@ fn member(key: &str) -> Option<&'static str> {
         "HostedZoneSummaries" => Some("HostedZoneSummary"),
         "VPCs" => Some("VPC"),
         "NameServers" => Some("NameServer"),
+        "ResourceIds" => Some("ResourceId"),
+        "ResourceTagSets" => Some("ResourceTagSet"),
         "Tags" | "AddTags" => Some("Tag"),
         "RemoveTagKeys" => Some("Key"),
         _ => None,

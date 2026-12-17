@@ -89,3 +89,50 @@ def test_route53_hosted_zone_pagination_and_reference_conflicts(emulator):
     error('HostedZoneAlreadyExists',api.create_hosted_zone,Name='different.test',CallerReference='0')
     assert api.get_hosted_zone_count()['HostedZoneCount']==4
     error('InvalidInput',api.list_hosted_zones,Marker='unknown')
+
+
+def test_batch_zone_tags_share_lifecycle_storage_and_survive_restart(emulator):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    zones = [api.create_hosted_zone(Name=f'batch-{index}.example.test', CallerReference=f'batch-{index}')['HostedZone']['Id'] for index in range(3)]
+    ids = [zone.rsplit('/', 1)[1] for zone in zones]
+    api.change_tags_for_resource(ResourceType='hostedzone', ResourceId=ids[0], AddTags=[{'Key': 'Owner', 'Value': 'local & <xml>'}, {'Key': 'Empty', 'Value': ''}])
+    api.change_tags_for_resource(ResourceType='hostedzone', ResourceId=ids[1], AddTags=[{'Key': 'Owner', 'Value': 'second'}])
+
+    def batch():
+        response = api.list_tags_for_resources(ResourceType='hostedzone', ResourceIds=[zones[0], ids[1], zones[2]])
+        assert response['ResponseMetadata']['HTTPStatusCode'] == 200
+        rows = response['ResourceTagSets']
+        assert len(rows) == 3
+        assert all(row['ResourceType'] == 'hostedzone' for row in rows)
+        return {row['ResourceId']: row['Tags'] for row in rows}
+
+    assert batch() == {ids[0]: [{'Key': 'Empty', 'Value': ''}, {'Key': 'Owner', 'Value': 'local & <xml>'}], ids[1]: [{'Key': 'Owner', 'Value': 'second'}], ids[2]: []}
+    api.change_tags_for_resource(ResourceType='hostedzone', ResourceId=ids[0], RemoveTagKeys=['Empty'], AddTags=[{'Key': 'Owner', 'Value': 'updated'}])
+    api.change_tags_for_resource(ResourceType='hostedzone', ResourceId=ids[1], RemoveTagKeys=['Owner'])
+    expected = {ids[0]: [{'Key': 'Owner', 'Value': 'updated'}], ids[1]: [], ids[2]: []}
+    assert batch() == expected
+    process.terminate(); process.wait(timeout=10)
+    emulator()
+    assert batch() == expected
+    for identifier in ids:
+        assert api.list_tags_for_resource(ResourceType='hostedzone', ResourceId=identifier)['ResourceTagSet']['Tags'] == expected[identifier]
+    api.delete_hosted_zone(Id=ids[1])
+    error('NoSuchHostedZone', api.list_tags_for_resources, ResourceType='hostedzone', ResourceIds=[ids[0], ids[1]])
+    assert api.list_tags_for_resources(ResourceType='hostedzone', ResourceIds=[ids[0]])['ResourceTagSets'] == [
+        {'ResourceType': 'hostedzone', 'ResourceId': ids[0], 'Tags': expected[ids[0]]}]
+
+
+def test_batch_zone_tags_validate_request_and_maximum_size(emulator):
+    _, endpoint, _ = emulator()
+    api = boto3.client('route53', endpoint_url=endpoint, region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test',
+        config=Config(retries={'max_attempts': 0}, parameter_validation=False))
+    ids = [api.create_hosted_zone(Name=f'limit-{index}.example.test', CallerReference=f'limit-{index}')['HostedZone']['Id'].rsplit('/', 1)[1] for index in range(10)]
+    assert {row['ResourceId'] for row in api.list_tags_for_resources(ResourceType='hostedzone', ResourceIds=ids)['ResourceTagSets']} == set(ids)
+    for invalid in [[], [''], ['Z' * 65], ['/invalid/' + ids[0]], ids + [ids[0]]]:
+        error('InvalidInput', api.list_tags_for_resources, ResourceType='hostedzone', ResourceIds=invalid)
+    error('NoSuchHostedZone', api.list_tags_for_resources, ResourceType='hostedzone', ResourceIds=[ids[0], 'ZMISSING'])
+    error('InvalidInput', api.list_tags_for_resources, ResourceType='hostedzone')
+    error('InvalidInput', api.list_tags_for_resources, ResourceType='unsupported', ResourceIds=[ids[0]])
+    error('NotImplemented', api.list_tags_for_resources, ResourceType='healthcheck', ResourceIds=[ids[0]])
+    assert len(api.list_tags_for_resources(ResourceType='hostedzone', ResourceIds=ids)['ResourceTagSets']) == 10

@@ -669,6 +669,23 @@ pub(crate) fn dispatch(
             )?;
             ("GetChange", json!({"ChangeInfo":doc}))
         }
+        ("POST", ["tags", "hostedzone"]) => {
+            let identifiers = input["ResourceIds"].as_array().filter(|ids| (1..=10).contains(&ids.len()))
+                .ok_or_else(|| invalid("ResourceIds requires 1 to 10 hosted zone IDs"))?;
+            let mut sets = Vec::with_capacity(identifiers.len());
+            for identifier in identifiers {
+                let identifier = identifier.as_str().filter(|id| !id.is_empty() && id.len()<=64)
+                    .ok_or_else(|| invalid("Invalid hosted zone resource ID"))?;
+                let identifier = identifier.strip_prefix("/hostedzone/").unwrap_or(identifier);
+                if identifier.is_empty() || identifier.contains('/') { return Err(invalid("Invalid hosted zone resource ID")); }
+                let (zone, private) = load(db,ctx,identifier)?;
+                sets.push(json!({"ResourceType":"hostedzone","ResourceId":id(required(&zone,"Id")?),"Tags":private["Tags"]}));
+            }
+            ("ListTagsForResources",json!({"ResourceTagSets":sets}))
+        }
+        ("POST", ["tags", kind]) => return Err(if *kind == "healthcheck" {
+            Error::unsupported("Route 53 health-check tags")
+        } else { invalid("ResourceType must be hostedzone or healthcheck") }),
         ("GET" | "POST", ["tags", "hostedzone", identifier]) => {
             let (zone, mut private) = load(db, ctx, identifier)?;
             if method == Method::POST {
