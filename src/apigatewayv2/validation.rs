@@ -207,9 +207,11 @@ pub(super) fn validate(kind: &str, value: &Value) -> Result<(), Error> {
                 }
             }
             "corsConfiguration" => cors(v)?,
-            "defaultRouteSettings" | "routeSettings" => {
-                if !v.is_object() || !v.as_object().expect("object").is_empty() {
-                    return Err(Error::unsupported(key));
+            "defaultRouteSettings" => route_settings(v)?,
+            "routeSettings" => {
+                for (key, settings) in v.as_object().ok_or_else(|| invalid("Invalid routeSettings"))? {
+                    route(key)?;
+                    route_settings(settings)?;
                 }
             }
             _ => {
@@ -381,6 +383,18 @@ pub(super) fn lambda_arn(uri: &str) -> Result<&str, Error> {
         return Err(invalid("Expected a Lambda function ARN"));
     }
     Ok(arn)
+}
+fn route_settings(value: &Value) -> Result<(), Error> {
+    for (key, value) in value.as_object().ok_or_else(|| invalid("Invalid route settings"))? {
+        match key.as_str() {
+            "throttlingBurstLimit" if value.as_u64().is_some_and(|v| v <= i32::MAX as u64) => {},
+            "throttlingRateLimit" if value.as_f64().is_some_and(|v| v >= 0.0) => {},
+            "throttlingBurstLimit" | "throttlingRateLimit" => return Err(invalid("Invalid route throttle")),
+            "detailedMetricsEnabled" if value == false => {},
+            _ => return Err(Error::unsupported(key)),
+        }
+    }
+    Ok(())
 }
 fn route(key: &str) -> Result<(), Error> {
     if key == "$default" {

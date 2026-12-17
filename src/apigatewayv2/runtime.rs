@@ -77,6 +77,11 @@ pub async fn invoke_discovered(
             return Ok(response);
         }
         let (route,parameters) = select_route(snapshot["routes"].as_array().ok_or_else(missing)?,method,route_path)?.ok_or_else(missing)?;
+        if let Err(error) = throttle(store, api_id, &stage, route) {
+            let mut response = error_response(error);
+            if let Some(cors) = cors { cors_headers(&mut response, cors, headers, false); }
+            return Ok(response);
+        }
         let mut request = Request{ctx,api:api_id.into(),stage,route:route.clone(),parameters,authorization:None,raw_path,route_path,peer,method,uri,headers,body,id:id.clone()};
         if route["authorizationType"] == "JWT" || route["authorizationType"] == "CUSTOM" {
             let config = snapshot["authorizers"].as_array().and_then(|values| values.iter().find(|v|v["authorizerId"]==route["authorizerId"])).ok_or_else(||failure(StatusCode::INTERNAL_SERVER_ERROR,"Authorizer is unavailable"))?;
@@ -131,6 +136,38 @@ pub async fn invoke_discovered(
         *response.body_mut() = axum::body::Body::empty();
     }
     response
+}
+fn throttle(store: &Store, api: &str, stage: &Value, route: &Value) -> Result<(), Error> {
+    let key = required(route, "routeKey")?;
+    let defaults = &stage["defaultRouteSettings"];
+    let settings = &stage["routeSettings"][key];
+    let burst = settings.get("throttlingBurstLimit").or_else(|| defaults.get("throttlingBurstLimit"));
+    let rate = settings.get("throttlingRateLimit").or_else(|| defaults.get("throttlingRateLimit"));
+    if burst.is_none() && rate.is_none() {
+        return Ok(());
+    }
+    let burst = burst.and_then(Value::as_f64).unwrap_or(5000.0);
+    let rate = rate.and_then(Value::as_f64).unwrap_or(10000.0);
+    let stage = required(stage, "stageName")?;
+    let millis = chrono::Utc::now().timestamp_millis();
+    let db = store.lock()?;
+    let saved: Option<(f64, i64)> = db.query_row(
+        "SELECT tokens,updated FROM apigateway_throttle WHERE api=?1 AND stage=?2 AND route=?3",
+        params![api, stage, key], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let tokens = saved.map(|(tokens, at)| {
+        (tokens + millis.saturating_sub(at).max(0) as f64 * rate / 1000.0).min(burst)
+    }).unwrap_or(burst);
+    if tokens < 1.0 {
+        let mut error = Error::new("TooManyRequestsException", "Too Many Requests");
+        error.status = StatusCode::TOO_MANY_REQUESTS;
+        return Err(error);
+    }
+    db.execute(
+        "INSERT INTO apigateway_throttle(api,stage,route,tokens,updated) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(api,stage,route) DO UPDATE SET tokens=excluded.tokens,updated=excluded.updated",
+        params![api, stage, key, tokens - 1.0, millis],
+    )?;
+    Ok(())
 }
 fn failure(status: StatusCode, message: &str) -> Error {
     let mut e = Error::new("GatewayException", message);

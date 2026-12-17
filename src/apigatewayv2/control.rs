@@ -89,6 +89,15 @@ pub(super) fn dispatch(
     } else {
         let api_id = path.get(2).ok_or_else(missing)?;
         let mut api_value = api(db, ctx, api_id)?;
+        if path.len() == 4 && path[3] == "cors" && *method == Method::DELETE {
+            api_value.as_object_mut().expect("object").remove("corsConfiguration");
+            db.execute(
+                "UPDATE apigateway_apis SET document=?2 WHERE id=?1",
+                params![api_id, api_value.to_string()],
+            )?;
+            auto_deploy(db, api_id)?;
+            return Ok((StatusCode::NO_CONTENT, json!({})));
+        }
         if path.len() == 3 {
             match method.as_str() {
                 "GET" => endpoint(ctx, api_value),
@@ -153,6 +162,20 @@ pub(super) fn dispatch(
             }
         } else {
             let kind = &path[3];
+            if path.len() == 7
+                && kind == "stages"
+                && path[5] == "routesettings"
+                && *method == Method::DELETE
+            {
+                let mut stage = resource(db, api_id, "stages", &path[4])?;
+                if let Some(settings) = stage["routeSettings"].as_object_mut() {
+                    settings.remove(&path[6]);
+                }
+                stage["lastUpdatedDate"] = json!(now());
+                save(db, api_id, "stages", &path[4], &stage)?;
+                db.execute("DELETE FROM apigateway_throttle WHERE api=?1 AND stage=?2 AND route=?3", params![api_id, path[4], path[6]])?;
+                return Ok((StatusCode::NO_CONTENT, json!({})));
+            }
             let key = match kind.as_str() {
                 "integrations" => "integrationId",
                 "routes" => "routeId",
@@ -253,6 +276,9 @@ pub(super) fn dispatch(
                         relations(db, ctx, api_id, kind, id, &value, input, zones)?;
                         if kind == "stages" {
                             value["lastUpdatedDate"] = json!(now());
+                            if input.get("routeSettings").is_some() || input.get("defaultRouteSettings").is_some() {
+                                db.execute("DELETE FROM apigateway_throttle WHERE api=?1 AND stage=?2", params![api_id, id])?;
+                            }
                         }
                         save(db, api_id, kind, id, &value)?;
                         if kind != "deployments" {
@@ -284,6 +310,7 @@ pub(super) fn dispatch(
                         }
                         if kind == "stages" {
                             db.execute("DELETE FROM apigateway_authorizer_generations WHERE api=?1 AND stage=?2", params![api_id,id])?;
+                            db.execute("DELETE FROM apigateway_throttle WHERE api=?1 AND stage=?2", params![api_id,id])?;
                         }
                         db.execute(
                             "DELETE FROM apigateway_resources WHERE api=?1 AND kind=?2 AND id=?3",

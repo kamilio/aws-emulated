@@ -182,7 +182,7 @@ def test_standalone_http_proxy_and_disabled_lambda_persistence(emulator, backend
     assert requests.get(created['ApiEndpoint'], timeout=5).json()['path'] == '/standalone'
     with sqlite3.connect(database) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert tables == {'apigateway_apis', 'apigateway_resources', 'apigateway_jwks', 'apigateway_authorizer_generations', 'apigateway_authorizer_cache', 'apigateway_vpc_links', 'apigateway_networks', 'apigateway_remote_listeners', 'apigateway_remote_cloudmap', 'apigateway_lambda_backends', 'apigateway_cognito_backends', 'discovered_credentials'}
+    assert tables == {'apigateway_apis', 'apigateway_resources', 'apigateway_jwks', 'apigateway_authorizer_generations', 'apigateway_authorizer_cache', 'apigateway_throttle', 'apigateway_vpc_links', 'apigateway_networks', 'apigateway_remote_listeners', 'apigateway_remote_cloudmap', 'apigateway_lambda_backends', 'apigateway_cognito_backends', 'discovered_credentials'}
 
 
 def test_last_route_deletion_releases_empty_snapshot_and_preserves_manual_stage(emulator, backend):
@@ -245,3 +245,74 @@ def test_quick_create_target_and_route_updates_preserve_snapshots_and_rollback(e
     assert integration['IntegrationType'] == 'AWS_PROXY' and integration['PayloadFormatVersion'] == '2.0' and integration['IntegrationMethod'] == 'POST'
     api.update_api(ApiId=aid, Target=backend + '/restored')
     assert requests.post(url + '/new', timeout=5).json()['path'] == '/restored'
+
+
+def test_delete_cors_configuration_preserves_manual_deployment(emulator, backend):
+    from test_apigatewayv2 import error
+    process, endpoint, _ = emulator()
+    api = client(endpoint, 'apigatewayv2')
+    created, _, route = setup(api, backend + '/cors')
+    aid, url = created['ApiId'], created['ApiEndpoint']
+    api.update_route(ApiId=aid, RouteId=route['RouteId'], RouteKey='GET /resource')
+    api.update_api(ApiId=aid, CorsConfiguration={'AllowOrigins': ['https://app.example'], 'AllowMethods': ['GET']})
+    automatic = api.create_stage(ApiId=aid, StageName='$default', AutoDeploy=True)
+    old = automatic['DeploymentId']
+    api.create_stage(ApiId=aid, StageName='manual', DeploymentId=old)
+    headers = {'Origin': 'https://app.example'}
+    preflight = {**headers, 'Access-Control-Request-Method': 'GET'}
+    assert requests.options(url + '/resource', headers=preflight, timeout=5).status_code == 204
+    response = api.delete_cors_configuration(ApiId=aid)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 204
+    assert 'CorsConfiguration' not in api.get_api(ApiId=aid)
+    assert api.get_stage(ApiId=aid, StageName='$default')['DeploymentId'] != old
+    assert api.get_stage(ApiId=aid, StageName='manual')['DeploymentId'] == old
+    process.kill(); process.wait(timeout=10); emulator()
+    assert 'Access-Control-Allow-Origin' not in requests.get(url + '/resource', headers=headers, timeout=5).headers
+    assert requests.options(url + '/resource', headers=preflight, timeout=5).status_code == 404
+    assert requests.options(url + '/manual/resource', headers=preflight, timeout=5).status_code == 204
+    assert requests.get(url + '/manual/resource', headers=headers, timeout=5).headers['Access-Control-Allow-Origin'] == headers['Origin']
+    api.create_deployment(ApiId=aid, StageName='manual')
+    assert requests.options(url + '/manual/resource', headers=preflight, timeout=5).status_code == 404
+    error('NotFoundException', api.delete_cors_configuration, ApiId='missing')
+    other = client(endpoint, 'apigatewayv2', region='eu-west-1')
+    error('NotFoundException', other.delete_cors_configuration, ApiId=aid)
+
+
+def test_delete_route_settings_restores_default_throttle_without_redeployment(emulator, backend):
+    from test_apigatewayv2 import error
+    process, endpoint, _ = emulator()
+    api = client(endpoint, 'apigatewayv2')
+    created, integration, _ = setup(api, backend + '/throttled')
+    aid, url = created['ApiId'], created['ApiEndpoint']
+    key = 'GET /orders/{id}'
+    api.create_route(ApiId=aid, RouteKey=key, Target='integrations/' + integration['IntegrationId'])
+    defaults = {'ThrottlingBurstLimit': 1, 'ThrottlingRateLimit': 0.0}
+    settings = {key: {'ThrottlingBurstLimit': 0}, 'ANY /{proxy+}': {'ThrottlingBurstLimit': 0}}
+    stage = api.create_stage(ApiId=aid, StageName='$default', AutoDeploy=True, DefaultRouteSettings=defaults, RouteSettings=settings)
+    api.create_stage(ApiId=aid, StageName='manual', DeploymentId=stage['DeploymentId'], DefaultRouteSettings=defaults, RouteSettings=settings)
+    count = len(api.get_deployments(ApiId=aid)['Items'])
+    assert requests.get(url + '/orders/1', timeout=5).status_code == 429
+    response = api.delete_route_settings(ApiId=aid, StageName='$default', RouteKey=key)
+    assert response['ResponseMetadata']['HTTPStatusCode'] == 204
+    updated = api.get_stage(ApiId=aid, StageName='$default')
+    assert updated['RouteSettings'] == {'ANY /{proxy+}': settings['ANY /{proxy+}']}
+    assert updated['DefaultRouteSettings'] == defaults
+    assert updated['DeploymentId'] == stage['DeploymentId']
+    assert updated['LastUpdatedDate'] >= stage['LastUpdatedDate']
+    assert len(api.get_deployments(ApiId=aid)['Items']) == count
+    assert requests.get(url + '/orders/1', timeout=5).status_code == 201
+    assert requests.get(url + '/orders/2', timeout=5).status_code == 429
+    assert requests.get(url + '/other', timeout=5).status_code == 429
+    assert requests.get(url + '/manual/orders/1', timeout=5).status_code == 429
+    process.kill(); process.wait(timeout=10); emulator()
+    assert key not in api.get_stage(ApiId=aid, StageName='$default')['RouteSettings']
+    assert requests.get(url + '/orders/3', timeout=5).status_code == 429
+    api.update_stage(ApiId=aid, StageName='$default', DefaultRouteSettings={'ThrottlingBurstLimit': 1, 'ThrottlingRateLimit': 10.0})
+    assert requests.get(url + '/orders/1', timeout=5).status_code == 201
+    time.sleep(0.15)
+    assert requests.get(url + '/orders/2', timeout=5).status_code == 201
+    error('NotFoundException', api.delete_route_settings, ApiId=aid, StageName='missing', RouteKey=key)
+    error('NotFoundException', api.delete_route_settings, ApiId='missing', StageName='$default', RouteKey=key)
+    other = client(endpoint, 'apigatewayv2', account='111222333444')
+    error('NotFoundException', other.delete_route_settings, ApiId=aid, StageName='$default', RouteKey=key)
+    error('BadRequestException', api.update_stage, ApiId=aid, StageName='$default', DefaultRouteSettings={'ThrottlingRateLimit': -1.0})
