@@ -1,4 +1,5 @@
 //! Service Quotas catalogs, request history, applied values and native local outcomes.
+mod auto_management;
 mod reports;
 mod requests;
 mod tags;
@@ -55,6 +56,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
             CREATE TABLE IF NOT EXISTS servicequotas_quotas(account TEXT NOT NULL,region TEXT NOT NULL,service TEXT NOT NULL,quota TEXT NOT NULL,value REAL,tags TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(account,region,service,quota));
             CREATE TABLE IF NOT EXISTS servicequotas_reports(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,generated INTEGER NOT NULL,quotas TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS servicequotas_expiry ON servicequotas_reports(generated);
+            CREATE TABLE IF NOT EXISTS servicequotas_auto_management(account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region));
             CREATE TABLE IF NOT EXISTS servicequotas_template_associations(account TEXT PRIMARY KEY,associated INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS servicequotas_templates(account TEXT NOT NULL,service TEXT NOT NULL,quota TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,service,quota,region));")?;
         if legacy {
@@ -406,9 +408,7 @@ pub fn handle(
         | "StopAutoManagement"
         | "UpdateAutoManagement"
         | "GetAutoManagementConfiguration" => {
-            return Err(Error::unsupported(
-                "Service Quotas utilization monitoring and User Notifications",
-            ));
+            auto_management::handle(&tx, ctx, action, input, standard_vcpus)?
         }
         "StartQuotaUtilizationReport" => reports::start(&tx, ctx, standard_vcpus)?,
         "GetQuotaUtilizationReport" => reports::get(&tx, ctx, input)?,
