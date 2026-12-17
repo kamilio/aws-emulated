@@ -177,18 +177,35 @@ impl Local {
     pub(super) fn validate_service(&self, store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<(), Error> {
         if !matches!(action, "CreateService" | "UpdateService") { return Ok(()); }
         let db = store.lock()?;
-        if input["serviceRegistries"].as_array().is_some_and(|v| !v.is_empty())
+        if (discovery::configured(input) && discovery::source(&db, None)? != "local")
             || (balancers::configured(input) && (balancers::source(&db, None)? != "local"
                 || input["loadBalancers"].as_array().into_iter().flatten().any(|v| v.get("advancedConfiguration").is_some()))) {
-            return Err(Error::unsupported("Local ECS remote load balancers, advanced deployments and service discovery"));
+            return Err(Error::unsupported("Local ECS remote load balancers, advanced deployments and remote service discovery"));
         }
         let current = if action == "UpdateService" {
             let cluster = cluster(&db, ctx, input["cluster"].as_str().unwrap_or("default"))?;
-            Some(services::load(&db, ctx, required(&cluster,"clusterArn")?, required(input, "service")?)?.0)
+            let (service, saved) = services::load(&db, ctx, required(&cluster,"clusterArn")?, required(input, "service")?)?;
+            if discovery::configured(&service) && discovery::remote(&saved) {
+                return Err(Error::unsupported("Local ECS remote service discovery"));
+            }
+            Some(service)
         } else { None };
         let selected = input.get("taskDefinition").or_else(|| current.as_ref().and_then(|v| v.get("taskDefinition")));
         let Some(selected) = selected.and_then(Value::as_str) else { return Ok(()) };
         let definition = definitions::load(&db, ctx, selected)?;
+        let registries = input.get("serviceRegistries").or_else(|| current.as_ref().and_then(|v|v.get("serviceRegistries")));
+        for registry in registries.and_then(Value::as_array).into_iter().flatten() {
+            let port = registry.get("port").or_else(||registry.get("containerPort"));
+            if !definition["containerDefinitions"].as_array().into_iter().flatten().any(|container|
+                container["essential"] != false
+                    && registry.get("containerName").is_none_or(|name| name == &container["name"])
+                    && container["portMappings"].as_array().into_iter().flatten().any(|mapping|
+                        mapping["protocol"] == "tcp" && mapping["hostPort"] == mapping["containerPort"]
+                            && mapping["hostPort"].as_u64().is_some_and(|value| value > 0)
+                            && port.is_none_or(|port| port == &mapping["containerPort"]))) {
+                return Err(Error::unsupported("Local ECS service discovery requires a declared fixed TCP runtime port"));
+            }
+        }
         if !definition["containerDefinitions"].as_array().into_iter().flatten().any(|v| v["portMappings"].as_array().is_some_and(|ports| !ports.is_empty())) { return Ok(()); }
         if input.get("desiredCount").or_else(|| current.as_ref().and_then(|v|v.get("desiredCount"))).and_then(Value::as_u64).unwrap_or(0) > 1 {
             return Err(Error::unsupported("Local ECS fixed ports support one service task on this host"));
@@ -425,12 +442,21 @@ impl Local {
             if stopped {
                 known.remove(&arn);
                 credentials::revoke(&tx, &arn)?;
+                discovery::remove(&tx, &task)?;
                 if internal["network"].is_object() {
                     network::release(&tx, &task, &internal["network"])?;
                 }
                 internal["cleaned"] = json!(true);
             }
             balancers::register(&tx, &task, &internal)?;
+            if discovery::configured(&internal) {
+                tx.execute_batch("SAVEPOINT local_registry")?;
+                if let Err(error) = discovery::sync(&tx, &task, &internal) {
+                    tx.execute_batch("ROLLBACK TO local_registry")?;
+                    tracing::warn!(%arn, %error, "Local ECS Cloud Map registration will retry");
+                }
+                tx.execute_batch("RELEASE local_registry")?;
+            }
             if latest != task {
                 task["version"] = json!(latest["version"].as_u64().unwrap_or(0) + 1);
                 runtime::save_task(&tx, &task)?;

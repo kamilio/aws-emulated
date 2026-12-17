@@ -32,6 +32,10 @@ fn attributes(task: &Value, internal: &Value) -> Result<Value, Error> {
     let ctx = context(task);
     let binding = &internal["serviceRegistries"][0];
     let mut attrs = json!({"AWS_INSTANCE_IPV4":internal["network"]["privateIp"],"AVAILABILITY_ZONE":task["availabilityZone"],"REGION":ctx.region,"ECS_SERVICE_NAME":required(internal,"serviceArn")?.rsplit('/').next().expect("service name"),"ECS_CLUSTER_NAME":required(task,"clusterArn")?.rsplit('/').next().expect("cluster name"),"ECS_TASK_DEFINITION_FAMILY":internal["definition"]["family"]});
+    if internal["local"] == true {
+        // Installed programs share this host; virtual ENI addresses are metadata only.
+        attrs["AWS_INSTANCE_IPV4"] = json!("127.0.0.1");
+    }
     if let Some(port) = binding.get("port").or_else(|| binding.get("containerPort")) {
         attrs["AWS_INSTANCE_PORT"] = json!(
             port.as_u64()

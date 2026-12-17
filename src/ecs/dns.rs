@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 const IMAGE: &str = "aws-emulated-ecs-dns:1";
 
 pub(super) fn allocate(tasks: &Tasks, ctx: &Context, internal: &mut Value) -> Result<(), Error> {
-    if tasks.dns_bind.is_some() {
+    if tasks.dns_bind.is_some() && tasks.local.is_none() {
         upstream(&tasks.runtime_endpoint(&ctx.endpoint)?)?;
         internal["network"]["dns"] = json!(true);
     }

@@ -344,9 +344,9 @@ impl Tasks {
                     }
                 }
 
-                if self.local.is_some() && (service_registries.as_array().is_some_and(|v| !v.is_empty())
+                if self.local.is_some() && ((service_registries.as_array().is_some_and(|v| !v.is_empty()) && registry_source != "local")
                     || (service_balancers.as_array().is_some_and(|v| !v.is_empty()) && balancer_source != "local")) {
-                    return Err(Error::unsupported("Local ECS remote load balancers and service discovery"));
+                    return Err(Error::unsupported("Local ECS remote load balancers and remote service discovery"));
                 }
                 let mut counts = vec![0; strategy.len()];
                 if service {
