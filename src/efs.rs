@@ -1,15 +1,20 @@
-//! Persistent EFS metadata control plane. Mount targets do not serve NFS.
+//! Persistent EFS metadata and native directory replication. Mount targets do not serve NFS.
 use crate::{Context, Error, Store};
 use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 mod wire;
+mod replication;
+pub use replication::{native_path,reconcile};
 pub use wire::{http, is_request, router};
 
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS efs_resources(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,parent TEXT,token TEXT,document TEXT NOT NULL,settings TEXT NOT NULL,PRIMARY KEY(account,region,id),UNIQUE(account,region,kind,token));
         CREATE INDEX IF NOT EXISTS efs_children ON efs_resources(account,region,parent);
         CREATE TABLE IF NOT EXISTS efs_cursors(token TEXT PRIMARY KEY,scope TEXT NOT NULL,cursor TEXT NOT NULL);")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS efs_replications(account TEXT NOT NULL,source_region TEXT NOT NULL,source_id TEXT NOT NULL,destination_region TEXT NOT NULL,destination_id TEXT NOT NULL,document TEXT NOT NULL,signature TEXT NOT NULL DEFAULT '',PRIMARY KEY(account,source_region,source_id),UNIQUE(account,destination_region,destination_id));
+        CREATE TABLE IF NOT EXISTS efs_deletions(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(account,region,id));
+        CREATE TABLE IF NOT EXISTS efs_preferences(account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region));")?;
     Ok(())
 }
 fn bad(message: impl Into<String>) -> Error {
@@ -417,9 +422,21 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     if !input.is_object() {
         return Err(bad("Request must be a JSON object."));
     }
+    if matches!(action,"CreateReplicationConfiguration"|"DeleteReplicationConfiguration"|"DescribeReplicationConfigurations") {return replication::handle(store,ctx,action,input);}
+    let _replication_lock=if matches!(action,"DeleteFileSystem"|"UpdateFileSystemProtection") {replication::lock(store,true)?}else{None};
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let output = match action {
+        "DescribeAccountPreferences" | "PutAccountPreferences" => {
+            if action=="PutAccountPreferences" {
+                if required(input,"ResourceIdType")?!="LONG_ID" {return Err(bad("SHORT_ID preferences are no longer supported; use LONG_ID"));}
+                tx.execute("INSERT INTO efs_preferences(account,region,document) VALUES(?1,?2,?3) ON CONFLICT(account,region) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,json!({"ResourceIdType":"LONG_ID","Resources":["FILE_SYSTEM","MOUNT_TARGET"]}).to_string()])?;
+            }
+            if text(input,"NextToken")?.is_some() {return Err(bad("Invalid NextToken"));}
+            if input.get("MaxResults").is_some_and(|v|!v.as_u64().is_some_and(|n|n>0)) {return Err(bad("Invalid MaxResults"));}
+            let stored:Option<String>=tx.query_row("SELECT document FROM efs_preferences WHERE account=?1 AND region=?2",params![ctx.account,ctx.region],|r|r.get(0)).optional()?;
+            json!({"ResourceIdPreference":stored.map(|s|serde_json::from_str::<Value>(&s)).transpose()?.unwrap_or(json!({"ResourceIdType":"LONG_ID","Resources":["FILE_SYSTEM","MOUNT_TARGET"]}))})
+        }
         "CreateFileSystem" => {
             let token = text(input, "CreationToken")?
                 .map(str::to_owned)
@@ -460,6 +477,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 &doc,
                 json!({"BackupPolicy":{"Status":if backup {"ENABLED"} else {"DISABLED"}},"LifecyclePolicies":[]}),
             )?;
+            replication::create_root(&tx,ctx,&id)?;
             doc
         }
         "DescribeFileSystems" | "DescribeMountTargets" | "DescribeAccessPoints" => {
@@ -475,8 +493,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 if let Some(value) = enumeration(
                     input,
                     "ReplicationOverwriteProtection",
-                    &["ENABLED", "DISABLED", "REPLICATING"],
+                    &["ENABLED", "DISABLED"],
                 )? {
+                    if doc["FileSystemProtection"]["ReplicationOverwriteProtection"]=="REPLICATING" {return Err(error("FileSystemInUse",StatusCode::CONFLICT,"Delete replication before changing destination protection"));}
                     doc["FileSystemProtection"] = json!({"ReplicationOverwriteProtection":value});
                 }
                 doc["FileSystemProtection"].clone()
@@ -486,8 +505,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         "DeleteFileSystem" => {
             let id = required(input, "FileSystemId")?;
+            if replication::in_use(&tx,ctx,id)? || replication::mounted(&tx,ctx,id)? {return Err(error("FileSystemInUse",StatusCode::CONFLICT,"File system participates in replication or is mounted by an active native task"));}
             filesystem(&tx, ctx, id)?;
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM efs_resources WHERE account=?1 AND region=?2 AND kind='mt' AND parent=?3)",params![ctx.account,ctx.region,id],|r|r.get::<_,bool>(0))? {return Err(error("FileSystemInUse",StatusCode::CONFLICT,format!("File system {id} is in use.")));}
+            tx.execute("INSERT OR IGNORE INTO efs_deletions(account,region,id) VALUES(?1,?2,?3)",params![ctx.account,ctx.region,id])?;
             tx.execute(
                 "DELETE FROM efs_resources WHERE account=?1 AND region=?2 AND (id=?3 OR parent=?3)",
                 params![ctx.account, ctx.region, id],
@@ -694,5 +715,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         _ => return Err(Error::unsupported(&format!("EFS {action}"))),
     };
     tx.commit()?;
+    drop(db);
+    if action=="DeleteFileSystem" {replication::delete_root(store,ctx,required(input,"FileSystemId")?)?;}
     Ok(output)
 }

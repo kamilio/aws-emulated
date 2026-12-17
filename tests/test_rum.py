@@ -217,7 +217,7 @@ def test_wire_errors_and_empty_update_delete_responses(rum):
     response=requests.get(endpoint+'/appmonitor/wire',headers=headers,timeout=3)
     assert response.status_code==404 and response.json()['resourceName']=='wire' and response.json()['resourceType']=='AppMonitor'
     response=requests.post(endpoint+'/appmonitors/01234567-89ab-cdef-0123-456789abcdef/',headers=headers,json={},timeout=3)
-    assert response.status_code==501  # No fake success for unimplemented telemetry ingestion.
+    assert response.status_code==400 and response.json()['__type']=='ValidationException'
 
 
 def test_standalone_stack_restarts_with_same_endpoint(tmp_path,monkeypatch):

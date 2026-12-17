@@ -9,8 +9,13 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+mod events;
+mod metrics;
+
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS rum_monitors(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,name));")?;
+    events::migrate(db)?;
+    metrics::migrate(db)?;
     Ok(())
 }
 fn invalid(message: impl Into<String>) -> Error {
@@ -289,6 +294,15 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let output = match action {
+        "PutRumMetricsDestination"
+        | "DeleteRumMetricsDestination"
+        | "ListRumMetricsDestinations"
+        | "BatchCreateRumMetricDefinitions"
+        | "BatchDeleteRumMetricDefinitions"
+        | "BatchGetRumMetricDefinitions"
+        | "UpdateRumMetricDefinition" => metrics::handle(&tx, ctx, action, input)?,
+        "PutRumEvents" => events::put(&tx, ctx, input)?,
+        "GetAppMonitorData" => events::query(&tx, ctx, input)?,
         "CreateAppMonitor" => {
             let monitor = text(input, "Name")?;
             name(monitor)?;
@@ -322,7 +336,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         "DeleteAppMonitor" => {
             let monitor = text(input, "Name")?;
-            get(&tx, ctx, monitor)?;
+            let document = get(&tx, ctx, monitor)?;
+            metrics::delete(&tx, ctx, text(&document, "Id")?)?;
+            tx.execute(
+                "DELETE FROM rum_events WHERE account=?1 AND region=?2 AND monitor=?3",
+                params![ctx.account, ctx.region, text(&document, "Id")?],
+            )?;
             tx.execute(
                 "DELETE FROM rum_monitors WHERE account=?1 AND region=?2 AND name=?3",
                 params![ctx.account, ctx.region, monitor],
@@ -487,6 +506,75 @@ pub fn http(
                 }
             }
             "ListAppMonitors"
+        } else if method == Method::POST
+            && uri.path().starts_with("/appmonitors/")
+            && uri.path().ends_with('/')
+        {
+            input["Id"] = json!(
+                uri.path()
+                    .trim_start_matches("/appmonitors/")
+                    .trim_end_matches('/')
+            );
+            "PutRumEvents"
+        } else if method == Method::POST
+            && uri.path().starts_with("/appmonitor/")
+            && uri.path().ends_with("/data")
+        {
+            input["Name"] = json!(
+                percent_encoding::percent_decode_str(
+                    uri.path()
+                        .trim_start_matches("/appmonitor/")
+                        .trim_end_matches("/data")
+                )
+                .decode_utf8()
+                .map_err(|_| invalid("Invalid Name encoding"))?
+            );
+            "GetAppMonitorData"
+        } else if let Some(resource) = uri.path().strip_prefix("/rummetrics/") {
+            let (monitor, operation) = resource
+                .rsplit_once('/')
+                .ok_or_else(|| invalid("Invalid metric path"))?;
+            input["AppMonitorName"] = json!(
+                percent_encoding::percent_decode_str(monitor)
+                    .decode_utf8()
+                    .map_err(|_| invalid("Invalid monitor encoding"))?
+            );
+            for (key, value) in
+                url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            {
+                match key.as_ref() {
+                    "metricDefinitionIds" => {
+                        if input.get("MetricDefinitionIds").is_none() {
+                            input["MetricDefinitionIds"] = json!([]);
+                        }
+                        input["MetricDefinitionIds"]
+                            .as_array_mut()
+                            .ok_or_else(|| invalid("Invalid metricDefinitionIds"))?
+                            .push(json!(value));
+                    }
+                    "destination" => input["Destination"] = json!(value),
+                    "destinationArn" => input["DestinationArn"] = json!(value),
+                    "nextToken" => input["NextToken"] = json!(value),
+                    "maxResults" => {
+                        input["MaxResults"] = json!(
+                            value
+                                .parse::<u64>()
+                                .map_err(|_| invalid("Invalid maxResults"))?
+                        )
+                    }
+                    _ => {}
+                }
+            }
+            match (method, operation) {
+                (&Method::POST, "metricsdestination") => "PutRumMetricsDestination",
+                (&Method::GET, "metricsdestination") => "ListRumMetricsDestinations",
+                (&Method::DELETE, "metricsdestination") => "DeleteRumMetricsDestination",
+                (&Method::POST, "metrics") => "BatchCreateRumMetricDefinitions",
+                (&Method::GET, "metrics") => "BatchGetRumMetricDefinitions",
+                (&Method::DELETE, "metrics") => "BatchDeleteRumMetricDefinitions",
+                (&Method::PATCH, "metrics") => "UpdateRumMetricDefinition",
+                _ => return Err(Error::unsupported("RUM metrics HTTP operation")),
+            }
         } else if let Some(resource) = uri.path().strip_prefix("/tags/") {
             input["ResourceArn"] = json!(
                 percent_encoding::percent_decode_str(resource)

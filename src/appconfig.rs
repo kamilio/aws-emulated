@@ -1,5 +1,6 @@
 //! Persistent AppConfig applications, hosted configurations and deployments.
 mod deployments;
+mod extensions;
 mod experiments;
 mod exposure;
 mod feature_flags;
@@ -281,6 +282,7 @@ fn dispatch(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, Error> {
+    if matches!(p.first(), Some(&"extensions" | &"extensionassociations")) { return extensions::http(db,ctx,method,p,q,headers,body); }
     if p == ["settings"] { return settings::http(db,ctx,method,&input(body)?); }
     match p {
         ["experimentdefinitions"] | ["applications", _, "experimentdefinitions"]
@@ -418,4 +420,13 @@ pub(crate) fn configuration(
     let result = retrieval::data(&tx, ctx, action, input)?;
     tx.commit()?;
     Ok(result)
+}
+
+/// Advance elapsed deployment bake periods and deliver completion notifications.
+pub fn tick(store: &Store) -> Result<(), Error> {
+    let mut db=store.lock()?;
+    let tx=db.transaction()?;
+    deployments::tick(&tx)?;
+    tx.commit()?;
+    Ok(())
 }

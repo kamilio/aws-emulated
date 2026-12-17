@@ -42,6 +42,11 @@ fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<(&'static str, Val
         .split('/')
         .collect();
     let (action, field, id, status) = match (method.as_str(), parts.as_slice()) {
+        ("GET",["account-preferences"]) => ("DescribeAccountPreferences",None,None,200),
+        ("PUT",["account-preferences"]) => ("PutAccountPreferences",None,None,200),
+        ("GET",["file-systems","replication-configurations"]) => ("DescribeReplicationConfigurations",None,None,200),
+        ("POST",["file-systems",id,"replication-configuration"]) => ("CreateReplicationConfiguration",Some("SourceFileSystemId"),Some(*id),200),
+        ("DELETE",["file-systems",id,"replication-configuration"]) => ("DeleteReplicationConfiguration",Some("SourceFileSystemId"),Some(*id),204),
         ("POST", ["file-systems"]) => ("CreateFileSystem", None, None, 201),
         ("GET", ["file-systems"]) => ("DescribeFileSystems", None, None, 200),
         ("PUT", ["file-systems", id]) => ("UpdateFileSystem", Some("FileSystemId"), Some(*id), 202),
@@ -124,6 +129,7 @@ fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<(&'static str, Val
     let mut tag_keys = Vec::new();
     for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
         match key.as_ref() {
+            "deletionMode" => input["DeletionMode"]=json!(value),
             "tagKeys" => tag_keys.push(value.into_owned()),
             "MaxItems" | "MaxResults" => {
                 input[key.as_ref()] = json!(

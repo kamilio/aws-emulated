@@ -7,8 +7,13 @@ pub(super) fn validate(definition: &Value) -> Result<(), Error> {
             container["mountPoints"].as_array().into_iter().flatten().any(|mount| mount["sourceVolume"] == volume["name"])) { continue; }
         if volume["configuredAtLaunch"] == true
             || volume["host"]["sourcePath"].as_str().is_some_and(|p| !p.is_empty())
-            || ["dockerVolumeConfiguration", "efsVolumeConfiguration", "s3filesVolumeConfiguration", "fsxWindowsFileServerVolumeConfiguration"].iter().any(|key| volume.get(*key).is_some()) {
+            || ["dockerVolumeConfiguration", "s3filesVolumeConfiguration", "fsxWindowsFileServerVolumeConfiguration"].iter().any(|key| volume.get(*key).is_some()) {
             return Err(Error::unsupported("Local ECS supports anonymous task volumes only"));
+        }
+        if let Some(config)=volume.get("efsVolumeConfiguration") {
+            if !cfg!(feature="efs") {return Err(Error::unsupported("Local ECS EFS volumes require the EFS module in the same process"));}
+            if config["authorizationConfig"].get("accessPointId").is_some() || config["authorizationConfig"]["iam"]=="ENABLED" {return Err(Error::unsupported("Local ECS EFS access points and IAM mount authorization"));}
+            if config["rootDirectory"].as_str().is_some_and(|p|p!="/" && !clean(p)) {return Err(invalid("EFS rootDirectory must be normalized and absolute"));}
         }
     }
     for container in definition["containerDefinitions"].as_array().into_iter().flatten() {
@@ -75,4 +80,22 @@ pub(super) fn prepare(container: &Value, root: &Path) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature="efs")]
+pub(super) fn efs(tasks:&runtime::Tasks,task:&Value,internal:&Value,container:&Value,root:&Path)->Result<(),Error> {
+    let arn=required(task,"taskArn")?;
+    let ctx=Context{account:arn.split(':').nth(4).unwrap().into(),region:arn.split(':').nth(3).unwrap().into(),endpoint:String::new(),identity:None,access_key:String::new()};
+    for volume in internal["definition"]["volumes"].as_array().into_iter().flatten() {
+        let Some(config)=volume.get("efsVolumeConfiguration") else {continue};
+        if !container["mountPoints"].as_array().into_iter().flatten().any(|mount|mount["sourceVolume"]==volume["name"]) {continue;}
+        let path=crate::efs::native_path(&tasks.store,&ctx,required(config,"fileSystemId")?,true)?;
+        let relative=config["rootDirectory"].as_str().unwrap_or("/").trim_start_matches('/');
+        let path=path.join(relative);
+        if !path.is_dir() {return Err(invalid("EFS rootDirectory does not exist"));}
+        let mount=root.join("volumes").join(required(volume,"name")?);
+        fs::create_dir_all(mount.parent().unwrap()).map_err(io)?;
+        if let Ok(target)=fs::read_link(&mount) {if target!=path {return Err(invalid("EFS mount target changed"));}}
+        else {std::os::unix::fs::symlink(path,mount).map_err(io)?;}
+    }Ok(())
 }

@@ -143,6 +143,16 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS appconfig_resources(
             account TEXT NOT NULL,region TEXT NOT NULL,path TEXT NOT NULL,parent TEXT,kind TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,sequence INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(account,region,path),FOREIGN KEY(account,region,parent) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS appconfig_extension_versions(
+                account TEXT NOT NULL,region TEXT NOT NULL,extension TEXT NOT NULL,number INTEGER NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY(account,region,extension,number),
+                FOREIGN KEY(account,region,extension) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS appconfig_extension_links(
+                account TEXT NOT NULL,region TEXT NOT NULL,association TEXT NOT NULL,extension TEXT NOT NULL,version INTEGER NOT NULL,
+                PRIMARY KEY(account,region,association),
+                FOREIGN KEY(account,region,association) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE,
+                FOREIGN KEY(account,region,extension,version) REFERENCES appconfig_extension_versions(account,region,extension,number));
+            CREATE INDEX IF NOT EXISTS appconfig_extension_links_version ON appconfig_extension_links(account,region,extension,version);
             CREATE TABLE IF NOT EXISTS appconfig_runs(
                 account TEXT NOT NULL,region TEXT NOT NULL,definition TEXT NOT NULL,run INTEGER NOT NULL,
                 document TEXT NOT NULL,events TEXT NOT NULL,tags TEXT NOT NULL DEFAULT '{}',
@@ -167,6 +177,8 @@ impl Store {
             PRIMARY KEY(account,region,profile,number),FOREIGN KEY(account,region,profile) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS appconfig_deployments(account TEXT NOT NULL,region TEXT NOT NULL,environment TEXT NOT NULL,number INTEGER NOT NULL,profile TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,
             PRIMARY KEY(account,region,environment,number),FOREIGN KEY(account,region,environment) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);
+            CREATE INDEX IF NOT EXISTS appconfig_baking ON appconfig_deployments(account,region,environment)
+                WHERE json_extract(document,'$.State')='BAKING';
             CREATE TABLE IF NOT EXISTS appconfig_active(account TEXT NOT NULL,region TEXT NOT NULL,environment TEXT NOT NULL,profile TEXT NOT NULL,version TEXT NOT NULL,
             PRIMARY KEY(account,region,environment,profile),FOREIGN KEY(account,region,environment) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE,
             FOREIGN KEY(account,region,profile) REFERENCES appconfig_resources(account,region,path) ON DELETE CASCADE);")?;

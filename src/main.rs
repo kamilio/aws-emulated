@@ -528,6 +528,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_balancer_network_monitor = tokio::spawn(elbv2::network_catalog::reconcile(Arc::downgrade(&app)));
     #[cfg(feature = "elbv2")]
     let load_balancer_role_monitor = tokio::spawn(elbv2::role::monitor(Arc::downgrade(&app)));
+    #[cfg(feature = "appconfig")]
+    let deployment_monitor = {
+        let store = Arc::downgrade(&app.store);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(store) = store.upgrade() else { break };
+                if let Err(error) = aws_mock::appconfig::tick(&store) {
+                    tracing::warn!(%error, "AppConfig deployment completion will retry");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "efs")]
+    let efs_monitor = {
+        let store = Arc::downgrade(&app.store);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(store) = store.upgrade() else { break };
+                match tokio::task::spawn_blocking(move || aws_mock::efs::reconcile(&store)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%error, "EFS replication will retry"),
+                    Err(error) => tracing::error!(%error, "EFS replication worker failed"),
+                }
+            }
+        })
+    };
     #[cfg(feature = "cloudfront")]
     let cloudfront_certificate_monitor = {
         let app = Arc::downgrade(&app);
@@ -1694,6 +1726,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         notification_http_worker.abort();
         let _ = notification_worker.await;
         let _ = notification_http_worker.await;
+    }
+    #[cfg(feature = "appconfig")]
+    {
+        deployment_monitor.abort();
+        let _ = deployment_monitor.await;
+    }
+    #[cfg(feature = "efs")]
+    {
+        efs_monitor.abort();
+        let _ = efs_monitor.await;
     }
     #[cfg(feature = "cloudfront")]
     {

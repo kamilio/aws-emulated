@@ -27,10 +27,26 @@ fn list(db: &Connection, ctx: &Context, env: &str) -> Result<Vec<Value>, Error> 
         })?
         .map(|v| Ok(serde_json::from_str(&v?)?))
         .collect::<Result<Vec<Value>, Error>>()?;
-    for v in &mut rows {
-        refresh(v)?;
-    }
+    for v in &mut rows { refresh_saved(db,ctx,env,v)?; }
     Ok(rows)
+}
+fn refresh_saved(db: &Connection, ctx: &Context, env: &str, v: &mut Value) -> Result<(), Error> {
+    let baking = v["State"] == "BAKING";
+    refresh(v)?;
+    if baking && v["State"] == "COMPLETE" {
+        extensions::notify(db,ctx,v,"ON_DEPLOYMENT_COMPLETE")?;
+        db.execute("UPDATE appconfig_deployments SET document=?5 WHERE account=?1 AND region=?2 AND environment=?3 AND number=?4",params![ctx.account,ctx.region,env,v["DeploymentNumber"].as_i64(),v.to_string()])?;
+    }
+    Ok(())
+}
+pub(super) fn tick(db: &Connection) -> Result<(), Error> {
+    let mut stmt=db.prepare("SELECT account,region,environment,document FROM appconfig_deployments WHERE json_extract(document,'$.State')='BAKING' AND julianday(json_extract(document,'$.StartedAt')) + COALESCE(json_extract(document,'$.FinalBakeTimeInMinutes'),0)/1440.0 <= julianday('now')")?;
+    let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
+    for (account,region,env,raw) in rows {
+        let ctx=Context { account,region,endpoint:String::new(),identity:None,access_key:String::new() };
+        refresh_saved(db,&ctx,&env,&mut serde_json::from_str(&raw)?)?;
+    }
+    Ok(())
 }
 fn active(v: &Value) -> bool {
     matches!(
@@ -63,6 +79,7 @@ pub(super) fn validate_exposure(
     Ok(())
 }
 pub(super) fn validate_input(input: &Value) -> Result<Value, Error> {
+    if input.get("DynamicExtensionParameters").is_some() { return Err(Error::unsupported("AppConfig dynamic extension parameters")); }
     if input.get("KmsKeyIdentifier").is_some() {
         return Err(Error::unsupported("AppConfig KMS encryption"));
     }
@@ -117,6 +134,7 @@ pub(super) fn http(
                 "",
                 required(input, "DeploymentStrategyId")?,
             )?;
+            extensions::check(db,ctx,&[app,&env_path,&profile_path],false)?;
             let number:i64=db.query_row("UPDATE appconfig_resources SET sequence=sequence+1 WHERE account=?1 AND region=?2 AND path=?3 RETURNING sequence",params![ctx.account,ctx.region,env_path],|r|r.get(0))?;
             let mut v = json!({"ApplicationId":env["ApplicationId"],"EnvironmentId":id(env),"ConfigurationProfileId":id(&profile),"ConfigurationName":profile["Name"],"ConfigurationLocationUri":profile["LocationUri"],"ConfigurationVersion":version,"DeploymentNumber":number,"DeploymentStrategyId":id(&strategy),"PercentageComplete":100.0,"StartedAt":timestamp(),"EventLog":[]});
             for key in [
@@ -138,6 +156,9 @@ pub(super) fn http(
             }
             db.execute("INSERT INTO appconfig_deployments(account,region,environment,number,profile,document,tags) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![ctx.account,ctx.region,env_path,number,profile_path,v.to_string(),tags.to_string()])?;
             db.execute("INSERT INTO appconfig_active(account,region,environment,profile,version) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,environment,profile) DO UPDATE SET version=excluded.version",params![ctx.account,ctx.region,env_path,profile_path,version])?;
+            extensions::notify(db,ctx,&v,"ON_DEPLOYMENT_START")?;
+            extensions::notify(db,ctx,&v,"ON_DEPLOYMENT_STEP")?;
+            extensions::notify(db,ctx,&v,if v["State"] == "BAKING" {"ON_DEPLOYMENT_BAKING"} else {"ON_DEPLOYMENT_COMPLETE"})?;
             Ok(json_response(201, v))
         }
         ("GET", None) => Ok(json_response(
@@ -196,6 +217,7 @@ pub(super) fn http(
                     app,
                     v["ConfigurationProfileId"].as_str().unwrap(),
                 );
+                extensions::check(db,ctx,&[app,&env_path,&profile_path],false)?;
                 if !exposure::active(db, ctx, &env_path, &profile_path)?.is_empty() {
                     return Err(conflict("Stop active experiments before reverting this deployment"));
                 }
@@ -211,6 +233,7 @@ pub(super) fn http(
                 v["State"] = json!(if completed { "REVERTED" } else { "ROLLED_BACK" });
                 v["CompletedAt"] = json!(timestamp());
                 v["PercentageComplete"] = json!(0.0);
+                extensions::notify(db,ctx,&v,"ON_DEPLOYMENT_ROLLED_BACK")?;
             }
             db.execute("UPDATE appconfig_deployments SET document=?5 WHERE account=?1 AND region=?2 AND environment=?3 AND number=?4",params![ctx.account,ctx.region,env_path,number,v.to_string()])?;
             Ok(json_response(

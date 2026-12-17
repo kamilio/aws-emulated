@@ -353,7 +353,7 @@ impl Local {
                         "UPDATE ecs_tasks SET internal=json_set(internal,'$.localStarted',json('true'),'$.localTaskStarted',json('true')) WHERE arn=?1",
                         params![arn],
                     )?;
-                    match self.spawn(&task, &internal, &container, &process_directory) {
+                    match self.spawn(tasks, &task, &internal, &container, &process_directory) {
                         Ok(process) => {
                             internal["localPid"] = json!(process.pid);
                             internal["localStartTime"] = json!(start_time(process.pid));
@@ -528,7 +528,7 @@ impl Local {
         }
         Ok(())
     }
-    fn spawn(&self, task: &Value, internal: &Value, container: &Value, directory: &Path) -> Result<Process, Error> {
+    fn spawn(&self, tasks: &runtime::Tasks, task: &Value, internal: &Value, container: &Value, directory: &Path) -> Result<Process, Error> {
         let image = self.images.get(required(container, "image")?).ok_or_else(|| {
             invalid("ECS image is not registered in the local runtime manifest")
         })?;
@@ -550,6 +550,10 @@ impl Local {
             .map_err(io)?;
         let id = required(task, "taskArn")?.rsplit('/').next().expect("task id");
         let task_directory = self.root.join(id);
+        #[cfg(feature="efs")]
+        mounts::efs(tasks,task,internal,container,&task_directory)?;
+        #[cfg(not(feature="efs"))]
+        let _=tasks;
         mounts::prepare(container, &task_directory)?;
         let mut command = Command::new(&image.entry_point[0]);
         if let Some(entry) = image.entry_point(container)? {

@@ -88,6 +88,7 @@ pub(super) fn http(
                 if db.query_row("SELECT EXISTS(SELECT 1 FROM appconfig_versions WHERE account=?1 AND region=?2 AND profile=?3 AND json_extract(document,'$.VersionLabel')=?4)",params![ctx.account,ctx.region,profile_path,label],|r|r.get::<_,bool>(0))? {return Err(conflict("VersionLabel already exists"));}
                 v["VersionLabel"] = json!(label);
             }
+            extensions::check(db,ctx,&[app,&profile_path],true)?;
             let response = response(201, &v, body.to_vec())?;
             db.execute("INSERT INTO appconfig_versions(account,region,profile,number,document,content) VALUES(?1,?2,?3,?4,?5,?6)",params![ctx.account,ctx.region,profile_path,number,v.to_string(),body])?;
             db.execute("UPDATE appconfig_resources SET sequence=?4 WHERE account=?1 AND region=?2 AND path=?3",params![ctx.account,ctx.region,profile_path,number])?;

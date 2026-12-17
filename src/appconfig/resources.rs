@@ -247,7 +247,10 @@ pub(super) fn tags(
     let key = arn.strip_prefix(&prefix).ok_or_else(missing)?;
     let deployment = key.rsplit_once("/deployment/");
     let run = key.rsplit_once("/experimentrun/");
-    let raw: String = if let Some((environment, number)) = deployment {
+    let extension = key.strip_prefix("extension/").and_then(|_| key.rsplit_once('/'));
+    let raw: String = if let Some((extension, number)) = extension {
+        db.query_row("SELECT tags FROM appconfig_extension_versions WHERE account=?1 AND region=?2 AND extension=?3 AND number=?4",params![ctx.account,ctx.region,extension,number],|r|r.get(0)).optional()?.ok_or_else(missing)?
+    } else if let Some((environment, number)) = deployment {
         db.query_row("SELECT tags FROM appconfig_deployments WHERE account=?1 AND region=?2 AND environment=?3 AND number=?4",params![ctx.account,ctx.region,environment,number],|r|r.get(0)).optional()?.ok_or_else(missing)?
     } else if let Some((definition, number)) = run {
         db.query_row("SELECT tags FROM appconfig_runs WHERE account=?1 AND region=?2 AND definition=?3 AND run=?4",
@@ -285,7 +288,9 @@ pub(super) fn tags(
         }
         _ => return Err(Error::unsupported("AppConfig tags method")),
     }
-    if let Some((environment, number)) = deployment {
+    if let Some((extension, number)) = extension {
+        db.execute("UPDATE appconfig_extension_versions SET tags=?5 WHERE account=?1 AND region=?2 AND extension=?3 AND number=?4",params![ctx.account,ctx.region,extension,number,tags.to_string()])?;
+    } else if let Some((environment, number)) = deployment {
         db.execute("UPDATE appconfig_deployments SET tags=?5 WHERE account=?1 AND region=?2 AND environment=?3 AND number=?4",params![ctx.account,ctx.region,environment,number,tags.to_string()])?;
     } else if let Some((definition, number)) = run {
         db.execute("UPDATE appconfig_runs SET tags=?5 WHERE account=?1 AND region=?2 AND definition=?3 AND run=?4",

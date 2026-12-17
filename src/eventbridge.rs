@@ -16,7 +16,7 @@ use crate::event_pattern as pattern;
 pub use discovered::tick as tick_discovered;
 mod schedule;
 mod targets;
-#[cfg(any(feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs"))]
+#[cfg(any(feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig"))]
 pub(crate) use targets::route;
 pub use targets::tick;
 
@@ -195,7 +195,7 @@ fn bus_name(ctx: &Context, value: Option<&Value>) -> Result<String, Error> {
     if selected.starts_with("aws.partner/") {partners::valid_name(selected)?;} else {name(selected, 256)?;}
     Ok(selected.into())
 }
-fn default_bus(db: &Connection, ctx: &Context) -> Result<(), Error> {
+pub(crate) fn default_bus(db: &Connection, ctx: &Context) -> Result<(), Error> {
     let document = json!({"Name":"default","Arn":arn(ctx,"event-bus/default"),"CreationTime":now(),"LastModifiedTime":now()});
     db.execute("INSERT OR IGNORE INTO eventbridge_buses(account,region,name,document,tags) VALUES(?1,?2,'default',?3,'{}')",params![ctx.account,ctx.region,document.to_string()])?;
     Ok(())
