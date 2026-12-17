@@ -188,6 +188,9 @@ pub(super) async fn dispatch(
         return Ok(result);
     }
     validate(input, action)?;
+    if text(input, "Description").is_some_and(|value| value.chars().count() > 255) {
+        return Err(invalid("Description must not exceed 255 characters"));
+    }
     let name = name(input, "ServerlessCacheName")?;
     if name.len() > 40 {
         return Err(invalid("ServerlessCacheName must not exceed 40 characters"));
