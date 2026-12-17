@@ -272,6 +272,7 @@ impl Store {
         );")?;
         #[cfg(feature = "ecs")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_clusters (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
+            CREATE TABLE IF NOT EXISTS ecs_account_settings (account TEXT NOT NULL,region TEXT NOT NULL,principal TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(account,region,principal,name));
             CREATE TABLE IF NOT EXISTS ecs_task_definitions (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,family TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,region,arn),UNIQUE(account,region,family,revision));
             CREATE TABLE IF NOT EXISTS ecs_services (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,region,cluster,arn));
             CREATE TABLE IF NOT EXISTS ecs_deployment_events(id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,available REAL NOT NULL);

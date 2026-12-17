@@ -9,6 +9,7 @@ mod balancers;
 mod alarms;
 mod capacity;
 mod scaling;
+mod settings;
 pub use scaling::handle as scaling_capacity;
 mod credentials;
 #[cfg(all(feature = "scheduler", feature = "discovery"))]
@@ -88,6 +89,7 @@ fn handle_checked(
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let result = match action {
+        "PutAccountSetting" | "PutAccountSettingDefault" | "DeleteAccountSetting" | "ListAccountSettings" => settings::handle(&tx,ctx,action,input)?,
         "CreateCluster" => {
             let name = cluster_name(input)?;
             let arn = arn(ctx, "cluster", name);
@@ -104,7 +106,8 @@ fn handle_checked(
                 }
                 json!({"cluster":existing})
             } else {
-                let cluster = new_cluster(ctx, input)?;
+                let mut cluster = new_cluster(ctx, input)?;
+                settings::cluster_defaults(&tx,ctx,&mut cluster)?;
                 save_cluster(&tx, ctx, &cluster)?;
                 tx.execute("UPDATE ecs_clusters SET role_token=?1 WHERE account=?2 AND region=?3 AND arn=?4",params![role_token,ctx.account,ctx.region,arn])?;
                 json!({"cluster":cluster})
