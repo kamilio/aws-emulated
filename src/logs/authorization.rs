@@ -305,7 +305,7 @@ fn targets(
         | "DeleteQueryDefinition" => return Ok(vec![("*".into(), None)]),
         "StartQuery" => {
             let dynamic = insights::source_groups(db,ctx,input["queryString"].as_str().unwrap_or_default())?;
-            let mut names = dynamic.as_ref().map(|(names,_)|names.clone()).unwrap_or_default();
+            let mut names = dynamic.as_ref().map(|(groups,_)|groups.iter().map(|(_,name)|name.clone()).collect::<Vec<_>>()).unwrap_or_default();
             if let Some(name) = input["logGroupName"].as_str() {
                 names.push(name.to_owned());
             }

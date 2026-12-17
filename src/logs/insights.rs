@@ -78,7 +78,7 @@ pub(super) fn group_identifier(name: &str) -> &str {
 }
 // Resolve the supported SOURCE form once, so execution and listing share a
 // durable source snapshot instead of reselecting groups while a query runs.
-pub(super) fn source_groups<'a>(db: &Connection, ctx: &Context, source: &'a str) -> Result<Option<(Vec<String>, &'a str)>, Error> {
+pub(super) fn source_groups<'a>(db: &Connection, ctx: &Context, source: &'a str) -> Result<Option<(Vec<(String, String)>, &'a str)>, Error> {
     if !source.trim_start().split_whitespace().next().is_some_and(|word| word.eq_ignore_ascii_case("SOURCE")) { return Ok(None); }
     let syntax = regex::Regex::new(r#"(?is)^\s*SOURCE\s+logGroups\s*\(\s*namePrefix\s*:\s*\[([^\]]*)\]\s*\)\s*(?:\|\s*(.*))?$"#).expect("SOURCE grammar");
     let parts = syntax.captures(source).ok_or_else(|| Error::unsupported("SOURCE supports only logGroups(namePrefix: [...]) with local groups"))?;
@@ -94,8 +94,8 @@ pub(super) fn source_groups<'a>(db: &Connection, ctx: &Context, source: &'a str)
         prefixes.push(prefix.to_owned());
     }
     if prefixes.is_empty() || prefixes.len() > 5 { return Err(invalid("SOURCE supports one to five name prefixes")); }
-    let mut stmt = db.prepare("SELECT name FROM logs_groups WHERE account=?1 AND region=?2 AND coalesce(json_extract(document,'$.logGroupClass'),'STANDARD')='STANDARD' AND EXISTS(SELECT 1 FROM json_each(?3) WHERE substr(name,1,length(value))=value) ORDER BY name LIMIT 10001")?;
-    let names = stmt.query_map(params![ctx.account,ctx.region,json!(prefixes).to_string()],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+    let mut stmt = db.prepare("SELECT id,name FROM logs_groups WHERE account=?1 AND region=?2 AND coalesce(json_extract(document,'$.logGroupClass'),'STANDARD')='STANDARD' AND EXISTS(SELECT 1 FROM json_each(?3) WHERE substr(name,1,length(value))=value) ORDER BY name LIMIT 10001")?;
+    let names = stmt.query_map(params![ctx.account,ctx.region,json!(prefixes).to_string()],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
     if names.len()>10000 { return Err(invalid("SOURCE matched more than 10000 log groups")); }
     Ok(Some((names,parts.get(2).map_or("fields @timestamp, @message", |part|part.as_str()))))
 }
@@ -135,40 +135,46 @@ fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> 
             "Specify exactly one logGroupName, logGroupNames or logGroupIdentifiers",
         ));
     }
-    let selector = selectors.first().copied().unwrap_or("SOURCE");
-    let names: Vec<_> = if let Some((names,_)) = &dynamic {
-        names.iter().map(String::as_str).collect()
-    } else if selector == "logGroupName" {
-        vec![required(input, selector)?]
-    } else {
-        input[selector]
-            .as_array()
-            .ok_or_else(|| invalid("Log group selectors must be arrays"))?
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .ok_or_else(|| invalid("Invalid log group selector"))
-            })
-            .collect::<Result<_, _>>()?
-    };
-    if dynamic.is_none() && (names.is_empty() || names.len() > 50) {
-        return Err(invalid("Specify between 1 and 50 log groups"));
-    }
     let mut ids = Vec::new();
     let mut groups = Vec::new();
-    for name in names {
-        if name.is_empty() || name.trim().is_empty() {
-            return Err(invalid("Invalid log group selector"));
+    if let Some((selected,_)) = &dynamic {
+        // The selection SQL already deduplicates and returns persisted IDs.
+        for (id,name) in selected {
+            ids.push(id.clone());
+            groups.push(json!(name));
         }
-        let name = if selector == "logGroupIdentifiers" {
-            group_identifier(name)
+    } else {
+        let selector = selectors.first().copied().unwrap_or("SOURCE");
+        let names: Vec<_> = if selector == "logGroupName" {
+            vec![required(input, selector)?]
         } else {
-            name
+            input[selector]
+                .as_array()
+                .ok_or_else(|| invalid("Log group selectors must be arrays"))?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .ok_or_else(|| invalid("Invalid log group selector"))
+                })
+                .collect::<Result<_, _>>()?
         };
-        let (id, document) = group(db, ctx, name)?;
-        if !ids.contains(&id) {
-            ids.push(id);
-            groups.push(document["logGroupName"].clone());
+        if names.is_empty() || names.len() > 50 {
+            return Err(invalid("Specify between 1 and 50 log groups"));
+        }
+        for name in names {
+            if name.is_empty() || name.trim().is_empty() {
+                return Err(invalid("Invalid log group selector"));
+            }
+            let name = if selector == "logGroupIdentifiers" {
+                group_identifier(name)
+            } else {
+                name
+            };
+            let (id, document) = group(db, ctx, name)?;
+            if !ids.contains(&id) {
+                ids.push(id);
+                groups.push(document["logGroupName"].clone());
+            }
         }
     }
     let active: i64 = db.query_row("SELECT COUNT(*) FROM logs_queries WHERE account=?1 AND region=?2 AND status IN ('Scheduled','Running')", params![ctx.account,ctx.region], |r|r.get(0))?;
@@ -181,7 +187,8 @@ fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> 
     let maximum: i64 = db.query_row("SELECT COALESCE(MAX(id),0) FROM logs_events", [], |r| {
         r.get(0)
     })?;
-    let request = json!({"executionQuery":dynamic.as_ref().map_or(source,|(_,query)|*query),"queryString":source,"logGroupNames":groups,"groups":ids,"start":start,"end":end,"limit":limit,"maximum":maximum});
+    let mut request = json!({"queryString":source,"logGroupNames":groups,"groups":ids,"start":start,"end":end,"limit":limit,"maximum":maximum});
+    if let Some((_,execution)) = dynamic { request["executionQuery"] = json!(execution); }
     let id = uuid::Uuid::new_v4().to_string();
     db.execute("INSERT INTO logs_queries(id,account,region,created,expires,status,request,statistics) VALUES(?1,?2,?3,?4,?5,'Scheduled',?6,?7)",
         params![id,ctx.account,ctx.region,now(),now()+RETENTION,request.to_string(),statistics(0,0,0).to_string()])?;
