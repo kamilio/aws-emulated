@@ -12,6 +12,7 @@ mod addresses;
 mod defaults;
 mod dhcp;
 mod egress;
+mod transit;
 mod endpoints;
 pub(crate) mod privatelink;
 pub(crate) mod flow_logs;
@@ -330,6 +331,10 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
         action if prefix_lists::handles(action) => prefix_lists::control(&tx, ctx, action, input),
         action if dhcp::handles(action) => dhcp::control(&tx, ctx, action, input),
         action if endpoints::handles(action) => endpoints::control(&tx, ctx, action, input),
+        "CreateTransitGateway" | "ModifyTransitGateway" | "DeleteTransitGateway"
+        | "DescribeTransitGateways" | "CreateTransitGatewayRouteTable"
+        | "DeleteTransitGatewayRouteTable" | "DescribeTransitGatewayRouteTables" =>
+            transit::control(&tx, ctx, action, input),
         action if egress::handles(action) => egress::control(&tx, ctx, action, input),
         action if peering::handles(action) => peering::control(&tx, ctx, action, input),
         action if nat::handles(action) => nat::control(&tx, ctx, action, input),
@@ -1769,6 +1774,21 @@ fn selected(
             .map(|v| glob::Pattern::new(&v).map_err(|_| invalid("Invalid filter pattern")))
             .collect::<Result<Vec<_>, _>>()?;
         let key = match name {
+            "transit-gateway-id" => "transitGatewayId",
+            "transit-gateway-route-table-id" => "transitGatewayRouteTableId",
+            "default-association-route-table" => "defaultAssociationRouteTable",
+            "default-propagation-route-table" => "defaultPropagationRouteTable",
+            name if kind == "transit-gateway" && name.starts_with("options.") => match name {
+                "options.amazon-side-asn" => "amazonSideAsn",
+                "options.association-default-route-table-id" => "associationDefaultRouteTableId",
+                "options.propagation-default-route-table-id" => "propagationDefaultRouteTableId",
+                "options.auto-accept-shared-attachments" => "autoAcceptSharedAttachments",
+                "options.default-route-table-association" => "defaultRouteTableAssociation",
+                "options.default-route-table-propagation" => "defaultRouteTablePropagation",
+                "options.dns-support" => "dnsSupport",
+                "options.vpn-ecmp-support" => "vpnEcmpSupport",
+                _ => return Err(invalid("Unsupported transit gateway option filter")),
+            },
             "fleet-id" if kind == "fleet" => "fleetId",
             "fleet-state" if kind == "fleet" => "fleetState",
             "type" if kind == "fleet" => "type",
@@ -1943,7 +1963,10 @@ fn selected(
             }
         };
         rows.retain(|row| {
-            let candidates: Vec<String> = if let Some(tag) = key.strip_prefix("tag:") {
+            let candidates: Vec<String> = if kind == "transit-gateway" && name.starts_with("options.") {
+                let value = &row["options"][key];
+                vec![value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())]
+            } else if let Some(tag) = key.strip_prefix("tag:") {
                 row["tagSet"]
                     .as_array()
                     .into_iter()
