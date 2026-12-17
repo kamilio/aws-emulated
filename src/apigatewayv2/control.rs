@@ -100,6 +100,7 @@ pub(super) fn dispatch(
     } else {
         let api_id = path.get(2).ok_or_else(missing)?;
         let mut api_value = api(db, ctx, api_id)?;
+        let websocket = api_value["protocolType"] == "WEBSOCKET";
         if path.len() == 4 && path[3] == "cors" && *method == Method::DELETE {
             api_value.as_object_mut().expect("object").remove("corsConfiguration");
             db.execute(
@@ -157,6 +158,7 @@ pub(super) fn dispatch(
                         }
                         if let Some(key) = input.get("routeKey") {
                             route["routeKey"] = key.clone();
+                            validation::validate("routes", &route)?;
                             relations(db, ctx, api_id, "routes", &route_id, &route, input, zones)?;
                             save(db, api_id, "routes", &route_id, &route)?;
                         }
@@ -183,14 +185,31 @@ pub(super) fn dispatch(
             }
         } else {
             let kind = &path[3];
+            if path.len() >= 6 && matches!((kind.as_str(), path[5].as_str()),
+                ("routes", "routeresponses" | "requestparameters") | ("integrations", "integrationresponses"))
+            {
+                if !websocket {
+                    return Err(invalid("Response resources require a WebSocket API"));
+                }
+                let result = responses::dispatch(db, ctx, method, uri, &path, input)?;
+                if *method != Method::GET {
+                    auto_deploy(db, api_id)?;
+                }
+                return Ok(result);
+            }
+            let validate = if websocket && matches!(kind.as_str(), "routes" | "integrations") {
+                validation::websocket
+            } else {
+                validation::validate
+            };
             if kind == "models" {
                 if api_value["protocolType"] != "WEBSOCKET" {
                     return Err(invalid("Models are only supported for WebSocket APIs"));
                 }
                 return models::dispatch(db, ctx, method, uri, &path, input);
             }
-            if api_value["protocolType"] == "WEBSOCKET" {
-                return Err(Error::unsupported("WebSocket resources other than models"));
+            if websocket && !matches!(kind.as_str(), "routes" | "integrations" | "deployments" | "stages") {
+                return Err(Error::unsupported(kind));
             }
             if path.len() == 7
                 && kind == "stages"
@@ -230,7 +249,7 @@ pub(super) fn dispatch(
             if path.len() == 4 && *method == Method::GET {
                 page(ctx, uri, resources(db, api_id, kind)?)?
             } else if path.len() == 4 && *method == Method::POST {
-                validation::validate(kind, input)?;
+                validate(kind, input)?;
                 let id = if kind == "stages" {
                     required(input, "stageName")?.into()
                 } else {
@@ -242,8 +261,11 @@ pub(super) fn dispatch(
                 let mut value = match kind.as_str() {
                     "integrations" => {
                         required(input, "integrationType")?;
-                        required(input, "integrationUri")?;
-                        json!({"connectionType":"INTERNET","timeoutInMillis":30000,"payloadFormatVersion":"1.0"})
+                        if websocket {
+                            json!({"connectionType":"INTERNET","timeoutInMillis":29000})
+                        } else {
+                            json!({"connectionType":"INTERNET","timeoutInMillis":30000,"payloadFormatVersion":"1.0"})
+                        }
                     }
                     "authorizers" => {
                         required(input, "authorizerType")?;
@@ -263,6 +285,7 @@ pub(super) fn dispatch(
                 };
                 merge(&mut value, input);
                 value[key] = json!(id);
+                validate(kind, &value)?;
                 relations(db, ctx, api_id, kind, &id, &value, input, zones)?;
                 if kind == "deployments" {
                     let snapshot = snapshot(db, api_id)?;
@@ -290,7 +313,7 @@ pub(super) fn dispatch(
                 match method.as_str() {
                     "GET" => value,
                     "PATCH" => {
-                        validation::validate(kind, input)?;
+                        validate(kind, input)?;
                         if input.get(key).is_some() {
                             return Err(invalid("Resource identifier cannot be changed"));
                         }
@@ -303,6 +326,7 @@ pub(super) fn dispatch(
                             patch["jwtConfiguration"] = merged;
                         }
                         merge(&mut value, &patch);
+                        validate(kind, &value)?;
                         relations(db, ctx, api_id, kind, id, &value, input, zones)?;
                         if kind == "stages" {
                             value["lastUpdatedDate"] = json!(now());
@@ -342,6 +366,11 @@ pub(super) fn dispatch(
                             db.execute("DELETE FROM apigateway_api_mappings WHERE api=?1 AND json_extract(document,'$.stage')=?2", params![api_id,id])?;
                             db.execute("DELETE FROM apigateway_authorizer_generations WHERE api=?1 AND stage=?2", params![api_id,id])?;
                             db.execute("DELETE FROM apigateway_throttle WHERE api=?1 AND stage=?2", params![api_id,id])?;
+                        }
+                        if matches!(kind.as_str(), "routes" | "integrations") && websocket {
+                            let prefix = if kind == "routes" { "routeresponses" } else { "integrationresponses" };
+                            db.execute("DELETE FROM apigateway_resources WHERE api=?1 AND kind=?2",
+                                params![api_id, format!("{prefix}/{id}")])?;
                         }
                         db.execute(
                             "DELETE FROM apigateway_resources WHERE api=?1 AND kind=?2 AND id=?3",
@@ -398,7 +427,10 @@ fn relations(
     input: &Value,
     zones: &[Value],
 ) -> Result<(), Error> {
-    validation::validate(kind, value)?;
+
+    if kind == "integrations" && value["integrationType"] != "MOCK" {
+        required(value, "integrationUri")?;
+    }
     if kind == "integrations" && value["connectionType"] == "VPC_LINK" {
         vpc_links::validate(db, ctx, value, zones)?;
     }
@@ -499,7 +531,19 @@ fn snapshot(db: &Connection, api_id: &str) -> Result<Value, Error> {
         [api_id],
         |r| r.get(0),
     )?;
-    let value = json!({"api":serde_json::from_str::<Value>(&doc)?,"routes":resources(db,api_id,"routes")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"integrations":resources(db,api_id,"integrations")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"authorizers":resources(db,api_id,"authorizers")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>()});
+    let mut value = json!({"api":serde_json::from_str::<Value>(&doc)?,"routes":resources(db,api_id,"routes")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"integrations":resources(db,api_id,"integrations")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>(),"authorizers":resources(db,api_id,"authorizers")?.into_iter().map(|(_,v)|v).collect::<Vec<_>>()});
+    if value["api"]["protocolType"] == "WEBSOCKET" {
+        let mut statement = db.prepare(
+            "SELECT kind,document FROM apigateway_resources WHERE api=?1 AND
+             (kind GLOB 'routeresponses/*' OR kind GLOB 'integrationresponses/*') ORDER BY kind,id",
+        )?;
+        let mut rows = statement.query([api_id])?;
+        let mut responses = std::collections::BTreeMap::<String, Vec<Value>>::new();
+        while let Some(row) = rows.next()? {
+            responses.entry(row.get(0)?).or_default().push(serde_json::from_str(&row.get::<_, String>(1)?)?);
+        }
+        value["responses"] = json!(responses);
+    }
     if value["integrations"].as_array().expect("integrations").iter().any(|v| v["integrationType"] == "AWS_PROXY")
         || value["routes"].as_array().expect("routes").iter().any(|v| v["authorizationType"] == "CUSTOM")
     {

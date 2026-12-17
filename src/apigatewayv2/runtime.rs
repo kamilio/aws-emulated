@@ -74,6 +74,9 @@ pub async fn invoke_discovered(
             let snapshot: String = db.query_row("SELECT snapshot FROM apigateway_resources WHERE api=?1 AND kind='deployments' AND id=?2",params![api_id,deployment],|r|r.get(0)).optional()?.ok_or_else(missing)?;
             (api_id,raw_path,Context{account:row.0,region:row.1,endpoint:endpoint.into(),identity:None,access_key:String::new()},stage,serde_json::from_str::<Value>(&snapshot)?,serde_json::from_str::<Value>(&row.2)?)
         };
+        if current_api["protocolType"] == "WEBSOCKET" {
+            return Err(Error::unsupported("WebSocket message delivery"));
+        }
         if domain.is_none() && current_api["disableExecuteApiEndpoint"] == true { return Err(failure(StatusCode::FORBIDDEN,"Forbidden")); }
         let raw_path = if floci && stage["stageName"] == "$default" {
             raw_path[1..].find('/').map(|i| &raw_path[i+1..]).unwrap_or("/")

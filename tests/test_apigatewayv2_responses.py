@@ -99,3 +99,70 @@ def test_response_validation_and_route_request_parameter_deletion(emulator):
     error('BadRequestException', api.create_integration_response, ApiId=http, IntegrationId=http_iid, IntegrationResponseKey='$default')
     error('BadRequestException', api.get_integration_responses, ApiId=http, IntegrationId=http_iid)
     error('BadRequestException', api.delete_route_request_parameter, ApiId=http, RouteId=http_rid, RequestParameterKey='route.request.header.version')
+
+
+def test_response_deployment_isolation_and_parent_cleanup(emulator):
+    import json
+    import sqlite3
+
+    _, endpoint, database = emulator()
+    api = client(endpoint, 'apigatewayv2')
+    aid = websocket(api)
+    iid = api.create_integration(ApiId=aid, IntegrationType='MOCK',
+                                 RequestTemplates={'application/json': '{"statusCode":200}'})['IntegrationId']
+    rid = api.create_route(ApiId=aid, RouteKey='message', Target=f'integrations/{iid}',
+                           RouteResponseSelectionExpression='$default')['RouteId']
+    api.create_stage(ApiId=aid, StageName='live', AutoDeploy=True)
+    live = lambda: api.get_stage(ApiId=aid, StageName='live')['DeploymentId']
+    initial = live()
+    api.create_route_response(ApiId=aid, RouteId=rid, RouteResponseKey='$default')
+    routed = live()
+    assert routed != initial
+    response = api.create_integration_response(ApiId=aid, IntegrationId=iid, IntegrationResponseKey='$default',
+                                               ResponseTemplates={'application/json': 'original'})
+    first = live()
+    assert first != routed
+    api.create_stage(ApiId=aid, StageName='pinned', DeploymentId=first)
+    api.update_integration_response(ApiId=aid, IntegrationId=iid,
+                                    IntegrationResponseId=response['IntegrationResponseId'],
+                                    ResponseTemplates={'application/json': 'updated'})
+    updated = live()
+    assert first != updated
+    assert api.get_stage(ApiId=aid, StageName='pinned')['DeploymentId'] == first
+    error('ConflictException', api.delete_integration, ApiId=aid, IntegrationId=iid)
+    assert live() == updated
+    api.delete_route(ApiId=aid, RouteId=rid)
+    api.delete_integration(ApiId=aid, IntegrationId=iid)
+    with sqlite3.connect(database) as db:
+        for deployment, expected in [(first, 'original'), (updated, 'updated')]:
+            raw, = db.execute("SELECT snapshot FROM apigateway_resources WHERE api=? AND kind='deployments' AND id=?",
+                              (aid, deployment)).fetchone()
+            responses = json.loads(raw)['responses']
+            assert responses[f'integrationresponses/{iid}'][0]['responseTemplates']['application/json'] == expected
+            assert responses[f'routeresponses/{rid}'][0]['routeResponseKey'] == '$default'
+        assert db.execute("SELECT count(*) FROM apigateway_resources WHERE api=? AND kind IN (?,?)",
+                          (aid, f'integrationresponses/{iid}', f'routeresponses/{rid}')).fetchone() == (0,)
+
+
+def test_websocket_mapping_updates_are_atomic(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint, 'apigatewayv2')
+    aid = websocket(api)
+    integration = api.create_integration(ApiId=aid, IntegrationType='HTTP', IntegrationMethod='POST',
+                                         IntegrationUri=endpoint + '/local', TimeoutInMillis=29000,
+                                         TemplateSelectionExpression='$request.body.action',
+                                         RequestTemplates={'ping': '{"message":"ping"}'})
+    target = dict(ApiId=aid, IntegrationId=integration['IntegrationId'])
+    error('BadRequestException', api.update_integration, **target, TimeoutInMillis=29001,
+          RequestTemplates={'ping': 'discard'})
+    assert api.get_integration(**target)['RequestTemplates'] == integration['RequestTemplates']
+    api.update_integration(**target, RequestTemplates={'ping': 'updated'})
+    assert api.get_integration(**target)['RequestTemplates'] == {'ping': 'updated'}
+    route = api.create_route(ApiId=aid, RouteKey='$connect', Target='integrations/' + target['IntegrationId'])
+    parent = dict(ApiId=aid, RouteId=route['RouteId'])
+    api.update_route(**parent, RequestParameters={'route.request.querystring.name': {'Required': True}})
+    error('NotFoundException', api.delete_route_request_parameter, **parent, RequestParameterKey='missing')
+    assert api.get_route(**parent)['RequestParameters']['route.request.querystring.name']['Required']
+    api.create_route(ApiId=aid, RouteKey='$disconnect')
+    error('ConflictException', api.update_route, **parent, RouteKey='$disconnect')
+    assert api.get_route(**parent)['RouteKey'] == '$connect'
