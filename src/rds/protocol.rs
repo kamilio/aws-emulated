@@ -89,6 +89,7 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "AvailableCapacityPerAvailabilityZoneList" => "AvailableCapacityPerAvailabilityZone",
                 "DBInstanceAutomatedBackupsReplications" => "DBInstanceAutomatedBackupsReplication",
                 "Events" => "Event",
+                "ExportTasks" => "ExportTask",
                 "EventSubscriptionsList" => "EventSubscription",
                 "SourceIdsList" => "SourceId",
                 "EventCategoriesList" => "EventCategory",

@@ -21,6 +21,7 @@ mod backups;
 mod maintenance;
 mod capacity_reservations;
 mod shard_groups;
+mod exports;
 pub use protocol::{respond, router};
 
 #[cfg(any(feature = "discovery", all(feature = "secretsmanager", feature = "kms")))]
@@ -67,6 +68,7 @@ fn handle_checked(
     network::recheck(&tx, ctx, prepared)?;
     capacity_reservations::refresh(&tx, ctx)?;
     let result = match action {
+        "StartExportTask" | "CancelExportTask" | "DescribeExportTasks" => exports::handle(&tx, ctx, action, input)?,
         "CreateDBShardGroup" | "DescribeDBShardGroups" | "ModifyDBShardGroup" | "DeleteDBShardGroup" | "RebootDBShardGroup" => shard_groups::handle(&tx, ctx, action, input)?,
         "CreateDBCapacityReservation" | "DescribeDBCapacityReservations" | "ModifyDBCapacityReservation" | "CancelDBCapacityReservation" => capacity_reservations::handle(&tx, ctx, action, input)?,
         "DescribePendingMaintenanceActions" | "ApplyPendingMaintenanceAction" => maintenance::handle(&tx,ctx,action,input)?,
