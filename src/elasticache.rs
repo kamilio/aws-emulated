@@ -420,6 +420,7 @@ fn parameter_change(
         check_group_use(db, ctx, "parametergroup", &name)?;
     }
     save(db, ctx, "parametergroup", &name, &doc)?;
+    global::parameters::changed(db,ctx,&doc)?;
     for mut cluster in list(db, ctx, "cluster")? {
         if cluster["CacheParameterGroup"]["CacheParameterGroupName"] == name {
             cluster["CacheParameterGroup"]["ParameterApplyStatus"] = json!("applying");

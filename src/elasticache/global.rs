@@ -2,6 +2,7 @@
 use super::{runtime::*, *};
 use std::collections::HashMap;
 use tokio::process::Child;
+pub(super) mod parameters;
 const KIND: &str = "globalreplicationgroup";
 fn state(message: &str) -> Error {
     Error::new("InvalidGlobalReplicationGroupState", message)
@@ -178,7 +179,21 @@ pub(super) fn attach(
     let Some(id) = text(input, "GlobalReplicationGroupId") else {
         return Ok(());
     };
-    find(db, ctx, id)?;
+    let (_, global) = find(db, ctx, id)?;
+    let (_, source) = primary(db, &global, ctx)?;
+    for field in [
+        "Engine",
+        "EngineVersion",
+        "CacheNodeType",
+        "AtRestEncryptionEnabled",
+        "AutomaticFailover",
+    ] {
+        if group[field] != source[field] {
+            return Err(state(
+                "Global primary configuration changed while creating the secondary; retry creation",
+            ));
+        }
+    }
     let existing = members(db, ctx, id)?;
     if existing.len() >= 3
         || existing
@@ -196,16 +211,15 @@ pub(super) fn attach(
     Ok(())
 }
 fn view(db: &Connection, ctx: &Context, mut global: Value, details: bool) -> Result<Value, Error> {
+    let groups = members(db, ctx, required(&global, "GlobalReplicationGroupId")?)?;
+    let available = groups.iter().all(|group| group["Status"] == "available");
+    global["Status"] = json!(if available { "available" } else { "modifying" });
     if details {
-        let groups = members(db, ctx, required(&global, "GlobalReplicationGroupId")?)?;
-        let mut available = true;
         global["Members"]=Value::Array(groups.iter().map(|group|{
-            available&=group["Status"]=="available";
             json!({"ReplicationGroupId":group["ReplicationGroupId"],"ReplicationGroupRegion":context(group).expect("group scope").region,
                 "Role":group["GlobalReplicationGroupInfo"]["GlobalReplicationGroupMemberRole"],"AutomaticFailover":group["AutomaticFailover"],
                 "Status":if group["Status"]=="available"{"associated"}else{"associating"}})
         }).collect());
-        global["Status"] = json!(if available { "available" } else { "modifying" });
     }
     Ok(public(global))
 }
@@ -286,16 +300,17 @@ pub(super) async fn dispatch(
             "Global cluster-mode shard redistribution",
         ));
     }
+    let mut retire = None;
     if action == "FailoverGlobalReplicationGroup" {
-        let (source, target) = {
+        let (source, target, initialized) = {
             let db = store.lock()?;
             let (_, global) = find(&db, ctx, required(input, "GlobalReplicationGroupId")?)?;
-            let (owner, group) = primary(&db, &global, ctx)?;
+            let (owner, source_group) = primary(&db, &global, ctx)?;
             let source = load(
                 &db,
                 &owner,
                 "cluster",
-                required(&group["Local"], "Primary")?,
+                required(&source_group["Local"], "Primary")?,
             )?;
             let mut owner = ctx.clone();
             owner.region = required(input, "PrimaryRegion")?.into();
@@ -305,32 +320,58 @@ pub(super) async fn dispatch(
                 "replicationgroup",
                 required(input, "PrimaryReplicationGroupId")?,
             )?;
-            (
-                source,
-                load(
-                    &db,
-                    &owner,
-                    "cluster",
-                    required(&group["Local"], "Primary")?,
-                )?,
-            )
+            if group["Local"]["Global"] != global["GlobalReplicationGroupId"]
+                || group["GlobalReplicationGroupInfo"]["GlobalReplicationGroupMemberRole"]
+                    != "SECONDARY"
+                || !matches!(group["Status"].as_str(), Some("available" | "modifying"))
+            {
+                return Err(state(
+                    "Failover target must be an initialized secondary member",
+                ));
+            }
+            let target = load(
+                &db,
+                &owner,
+                "cluster",
+                required(&group["Local"], "Primary")?,
+            )?;
+            let initialized = group["Local"]["GlobalSynced"] == target["Local"]["Id"]
+                && group["Local"]["GlobalNeedsRejoin"] != true;
+            (source, target, initialized)
         };
-        let offset = super::replication::info(caches, &source)
-            .await?
-            .get("master_repl_offset")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(u64::MAX);
         let observed = super::replication::info(caches, &target).await?;
-        if !super::replication::synced(&observed)
+        if !initialized
+            || observed.get("role").is_none_or(|role| role != "slave")
             || observed
-                .get("slave_repl_offset")
-                .and_then(|v| v.parse::<u64>().ok())
-                .is_none_or(|v| v < offset)
+                .get("master_sync_in_progress")
+                .is_none_or(|value| value != "0")
+            || !super::replication::persisted(caches, &target).await?
         {
             return Err(state(
-                "Secondary has not caught up with the primary replication offset",
+                "Secondary must have completed and persisted an initial synchronization",
             ));
         }
+        match super::replication::info(caches, &source).await {
+            Ok(source_info) => {
+                let offset = source_info
+                    .get("master_repl_offset")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX);
+                if !super::replication::synced(&observed)
+                    || observed
+                        .get("slave_repl_offset")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .is_none_or(|value| value < offset)
+                {
+                    return Err(state(
+                        "Secondary has not caught up with the primary replication offset",
+                    ));
+                }
+            }
+            Err(error) if error.code == "CacheRuntimeError" => {}
+            Err(error) => return Err(error),
+        }
+        retire = Some(source);
     }
     let mut promote = None;
     let result = {
@@ -392,6 +433,8 @@ pub(super) async fn dispatch(
                     "Primary must be available and not associated with a global datastore",
                 ));
             }
+            let parameter_template = parameters::template(&tx, ctx, &group)?;
+            parameters::bind(&tx, ctx, &id, &group, &parameter_template)?;
             group["Local"]["Global"] = json!(id);
             group["GlobalReplicationGroupInfo"] =
                 json!({"GlobalReplicationGroupId":id,"GlobalReplicationGroupMemberRole":"PRIMARY"});
@@ -439,10 +482,63 @@ pub(super) async fn dispatch(
                         }
                     }
                 }
+                let (_, source_group) = primary(&tx, &global, ctx)?;
+                let source_owner = context(&source_group)?;
+                let previous_template = parameters::template(&tx, &source_owner, &source_group)?;
+                let mut parameter_template =
+                    if let Some(name) = text(input, "CacheParameterGroupName") {
+                        load(&tx, ctx, "parametergroup", name)?
+                    } else {
+                        parameters::template(&tx, &source_owner, &source_group)?
+                    };
+                if input.get("Engine").is_some() || input.get("EngineVersion").is_some() {
+                    let engine = text(input, "Engine").unwrap_or(required(&global, "Engine")?);
+                    let version =
+                        text(input, "EngineVersion").unwrap_or(required(&global, "EngineVersion")?);
+                    let family = super::engine::family(engine, version)?;
+                    if input.get("CacheParameterGroupName").is_some() {
+                        if parameter_template["CacheParameterGroupFamily"] != family {
+                            return Err(invalid(
+                                "Supply a parameter group matching the target engine family",
+                            ));
+                        }
+                        for (name, value) in previous_template["Parameters"]
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                        {
+                            if value["ChangeType"] == "requires-reboot"
+                                && parameter_template["Parameters"][name]["ParameterValue"]
+                                    != value["ParameterValue"]
+                            {
+                                return Err(invalid(
+                                    "Static parameters must match during a global engine migration",
+                                ));
+                            }
+                        }
+                    } else {
+                        if global["Engine"] == "redis"
+                            && engine == "valkey"
+                            && previous_template["Local"]["GlobalCustom"] == true
+                        {
+                            return Err(invalid(
+                                "A custom Valkey parameter template is required to migrate custom global Redis parameters",
+                            ));
+                        }
+                        parameter_template["CacheParameterGroupFamily"] = json!(family);
+                    }
+                }
                 if regional.as_object().unwrap().len() > 1 {
                     for group in members(&tx, ctx, &id)? {
                         let owner = context(&group)?;
                         regional["ReplicationGroupId"] = group["ReplicationGroupId"].clone();
+                        regional["CacheParameterGroupName"] = json!(parameters::bind(
+                            &tx,
+                            &owner,
+                            &id,
+                            &group,
+                            &parameter_template
+                        )?);
                         let group = super::replication::modify(&tx, &owner, &regional)?;
                         for field in ["Engine", "EngineVersion", "CacheNodeType"] {
                             global[field] = group[field].clone();
@@ -465,6 +561,7 @@ pub(super) async fn dispatch(
                 {
                     return Err(state("Only a secondary member can be disassociated"));
                 }
+                parameters::detach(&tx, &member, &group)?;
                 group["Local"].as_object_mut().unwrap().remove("Global");
                 group
                     .as_object_mut()
@@ -491,7 +588,7 @@ pub(super) async fn dispatch(
                 if group["Local"]["Global"] != id
                     || group["GlobalReplicationGroupInfo"]["GlobalReplicationGroupMemberRole"]
                         != "SECONDARY"
-                    || group["Status"] != "available"
+                    || !matches!(group["Status"].as_str(), Some("available" | "modifying"))
                 {
                     return Err(state(
                         "Failover target must be an available secondary member",
@@ -514,6 +611,7 @@ pub(super) async fn dispatch(
                             "SECONDARY"
                         });
                     member["Status"] = json!("modifying");
+                    member["Local"]["GlobalNeedsRejoin"] = json!(member["ARN"] != group["ARN"]);
                     save(
                         &tx,
                         &owner,
@@ -533,6 +631,7 @@ pub(super) async fn dispatch(
                     ));
                 }
                 let (owner, mut group) = primary(&tx, &global, ctx)?;
+                parameters::detach(&tx, &owner, &group)?;
                 group["Local"].as_object_mut().unwrap().remove("Global");
                 group
                     .as_object_mut()
@@ -556,6 +655,25 @@ pub(super) async fn dispatch(
         tx.commit()?;
         result
     };
+    if let Some(previous) = retire {
+        // The new role intent is durable. Stop the former writer before exposing its replacement.
+        let owner = context(&previous)?;
+        let group = load(
+            &*store.lock()?,
+            &owner,
+            "replicationgroup",
+            required(&previous, "ReplicationGroupId")?,
+        )?;
+        if let Some(endpoints) = caches.endpoints.lock().await.get(required(&group, "ARN")?) {
+            endpoints.close_connections();
+        }
+        if let Some(mut child) = live.remove(required(&previous["Local"], "Id")?) {
+            child
+                .kill()
+                .await
+                .map_err(|error| runtime_error(error.to_string()))?;
+        }
+    }
     if let Some(primary) = promote {
         command(
             caches,

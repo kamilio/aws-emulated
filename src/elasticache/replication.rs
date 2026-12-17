@@ -205,6 +205,7 @@ pub(super) async fn reconcile(
                 pending["NodeGroups"][0]["Status"] = json!("modifying");
                 save_group(store, &pending)?;
             }
+            if super::global::owns(&pending) { close_connections(caches,&pending).await?; }
             tracing::warn!(%error,%id,"Redis replication reconciliation will retry");
         }
     }
@@ -357,9 +358,13 @@ async fn reconcile_group(
         if observed.get("master_host").is_none_or(|value|value!=host) || observed.get("master_port").is_none_or(|value|value!=&port) {
             command(caches,&primary,&["REPLICAOF".into(),host.into(),port]).await?;
             global_ready=false;
-        } else { global_ready=synced(&observed); }
+        } else { global_ready=synced(&observed) && persisted(caches,&primary).await?; }
     } else if observed.get("role").is_none_or(|v| v != "master") {
         command(caches,&primary,&["REPLICAOF".into(),"NO".into(),"ONE".into()]).await?;
+    }
+    if super::global::owns(&group) && global_ready && observed.get("role").is_some_and(|role|role=="slave") {
+        group["Local"]["GlobalSynced"]=primary["Local"]["Id"].clone();
+        group["Local"].as_object_mut().unwrap().remove("GlobalNeedsRejoin");
     }
     let address = &primary["CacheNodes"][0]["Endpoint"];
     let primary_target = super::endpoints::address(address)?;
@@ -422,7 +427,8 @@ async fn reconcile_group(
         }
     }
     if let Some(endpoints) = caches.endpoints.lock().await.get(required(&group, "ARN")?) {
-        endpoints.update(vec![primary_target], readers);
+        if group["Local"]["GlobalNeedsRejoin"]==true && !global_ready { endpoints.close_connections(); }
+        else { endpoints.update(vec![primary_target], readers); }
     }
     super::rbac::reconcile(store, caches, live, &mut group).await?;
     remove_clusters(store, caches, live, &ctx, removing(&group)).await?;
@@ -462,6 +468,8 @@ pub(super) async fn dispatch(
             let (mut group, clusters) = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
+                let inherited=super::global::parameters::inherit(&tx,ctx,input)?;
+                let input=&inherited;
                 let (mut group, mut clusters) = create(&tx, ctx, input, prepared)?;
                 super::rbac::create(&tx, ctx, &mut group, &mut clusters, input)?;
                 super::global::attach(&tx, ctx, input, &mut group)?;

@@ -382,6 +382,7 @@ impl Caches {
             self.encrypted.ensure().await.map_err(runtime_error)?;
         }
         let mut live = self.children.lock().await;
+        super::global::parameters::recover(store)?;
         let clusters = all_clusters(store)?;
         for mut doc in clusters {
             let ctx = context(&doc)?;
