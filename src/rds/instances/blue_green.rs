@@ -212,15 +212,12 @@ fn supported(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
     if doc["BackupRetentionPeriod"].as_u64().unwrap_or(0) == 0 {
         return Err(state("Automated backups must be enabled on the source"));
     }
-    if list(db, ctx, "db-proxy")?
+    if list(db, ctx, "cluster-endpoint")?
         .iter()
-        .any(|p| p["Local"]["Target"]["Id"] == doc["Local"]["Id"])
-        || list(db, ctx, "cluster-endpoint")?
-            .iter()
-            .any(|e| e["Local"]["ClusterId"] == doc["Local"]["Id"])
+        .any(|e| e["Local"]["ClusterId"] == doc["Local"]["Id"])
     {
         return Err(Error::unsupported(
-            "Blue/green with RDS Proxy or custom endpoint attachments",
+            "Blue/green with custom endpoint attachments",
         ));
     }
     Ok(())
@@ -247,7 +244,7 @@ fn copy(runtime: &Databases, ctx: &Context, source: &Value, n: &str) -> Result<V
     }] = json!(chrono::Utc::now().to_rfc3339());
     doc["Local"] =
         json!({"Id":uuid::Uuid::new_v4().to_string(),"Parameters":source["Local"]["Parameters"]});
-    for k in ["DatabaseName", "PublicEndpoint"] {
+    for k in ["DatabaseName", "PublicEndpoint", "ProxyHosts"] {
         if let Some(v) = source["Local"].get(k) {
             doc["Local"][k] = v.clone();
         }
@@ -521,6 +518,7 @@ async fn finish_switch(
         let saved_pairs = pairs_from_values(store, ctx, bg, &blue, &green)?;
         let mut db = store.lock()?;
         let tx = db.transaction()?;
+        proxies::retarget(&tx, ctx, &blue, &green)?;
         for (b, g) in saved_pairs {
             save_db(&tx, ctx, &b)?;
             save_db(&tx, ctx, &g)?;
@@ -540,6 +538,7 @@ async fn finish_switch(
             "SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF",
         )
         .await?;
+    proxies::refresh_target(store, runtime, ctx, &green).await?;
     bg["Local"].as_object_mut().unwrap().remove("Stage");
     bg["Local"].as_object_mut().unwrap().remove("Original");
     bg["Local"].as_object_mut().unwrap().remove("OldNames");
@@ -909,8 +908,8 @@ pub(super) async fn dispatch(
         .unwrap_or("300")
         .parse::<i32>()
         .ok()
-        .filter(|v| *v >= 30)
-        .ok_or_else(|| invalid("SwitchoverTimeout must be at least 30 seconds"))?;
+        .filter(|v| (30..=3600).contains(v))
+        .ok_or_else(|| invalid("SwitchoverTimeout must be 30 to 3600 seconds"))?;
     let mut pairs = pairs(store, ctx, &bg)?;
     supported(&*store.lock()?, ctx, &pairs[0].0)?;
     supported(&*store.lock()?, ctx, &pairs[0].1)?;

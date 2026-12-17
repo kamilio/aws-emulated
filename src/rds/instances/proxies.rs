@@ -280,6 +280,30 @@ async fn reconcile_one(
     doc["Tags"] = load(&db, ctx, "db-proxy", required(&doc["Local"], "Id")?)?["Tags"].clone();
     save_proxy(&db, ctx, doc)
 }
+/// Move preregistered proxies in the same transaction as the committed blue/green cutover.
+pub(super) fn retarget(db: &Connection, ctx: &Context, blue: &Value, green: &Value) -> Result<(), Error> {
+    for mut doc in list(db, ctx, "db-proxy")? {
+        if doc["Local"]["Target"]["Id"] != blue["Local"]["Id"] { continue; }
+        let cluster = green.get("DBClusterArn").is_some();
+        doc["Local"]["Target"] = json!({"Kind":if cluster {"cluster"}else{"db"},
+            "Name":green[if cluster {"DBClusterIdentifier"}else{"DBInstanceIdentifier"}],
+            "Id":green["Local"]["Id"],"Arn":green[if cluster {"DBClusterArn"}else{"DBInstanceArn"}]});
+        doc["Local"]["CertificateReady"] = json!(false);
+        doc["UpdatedDate"] = json!(chrono::Utc::now().to_rfc3339());
+        save_proxy(db, ctx, &doc)?;
+    }
+    Ok(())
+}
+pub(super) async fn refresh_target(store: &Store, runtime: &Databases, ctx: &Context, target: &Value) -> Result<(), Error> {
+    let rows = list(&*store.lock()?, ctx, "db-proxy")?;
+    for mut doc in rows {
+        if doc["Local"]["Target"]["Id"] == target["Local"]["Id"] {
+            reconcile_one(store, runtime, ctx, &mut doc).await?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn reconcile(store: &Store, runtime: &Databases) -> Result<(), Error> {
     let rows = {
         let db = store.lock()?;

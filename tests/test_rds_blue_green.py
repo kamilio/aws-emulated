@@ -142,7 +142,8 @@ def test_validation_parameter_copy_tags_and_scope(emulator,mysql):
     import boto3
     raw=boto3.client('rds',endpoint_url=endpoint,region_name='us-east-1',aws_access_key_id='test',aws_secret_access_key='test',config=Config(parameter_validation=False,retries={'max_attempts':0}))
     error('InvalidParameterValue',raw.switchover_blue_green_deployment,BlueGreenDeploymentIdentifier=bg['BlueGreenDeploymentIdentifier'],SwitchoverTimeout=29)
-    switched=api.switchover_blue_green_deployment(BlueGreenDeploymentIdentifier=bg['BlueGreenDeploymentIdentifier'],SwitchoverTimeout=3601)['BlueGreenDeployment']
+    error('InvalidParameterValue',raw.switchover_blue_green_deployment,BlueGreenDeploymentIdentifier=bg['BlueGreenDeploymentIdentifier'],SwitchoverTimeout=3601)
+    switched=api.switchover_blue_green_deployment(BlueGreenDeploymentIdentifier=bg['BlueGreenDeploymentIdentifier'],SwitchoverTimeout=3600)['BlueGreenDeployment']
     assert switched['Status']=='SWITCHOVER_COMPLETED'
     assert sql(mysql,state,address(blue),'SELECT @@max_connections')=='73'
     api.delete_blue_green_deployment(BlueGreenDeploymentIdentifier=bg['BlueGreenDeploymentIdentifier'])
