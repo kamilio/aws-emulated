@@ -433,14 +433,14 @@ pub(super) fn stop_child(db: &Connection, child: &str, parent: &str) -> Result<(
         return Ok(());
     }
     if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM stepfunctions_executions WHERE arn=?1 AND status='RUNNING')",
+        "SELECT EXISTS(SELECT 1 FROM stepfunctions_executions WHERE arn=?1 AND status IN ('RUNNING','PENDING_REDRIVE'))",
         [child],
         |row| row.get::<_, bool>(0),
     )? {
         return Ok(());
     }
     let rows = {
-        let mut statement = db.prepare("WITH RECURSIVE descendants(arn) AS (SELECT ?1 UNION SELECT t.child FROM stepfunctions_tasks t JOIN descendants d ON t.execution=d.arn JOIN stepfunctions_executions c ON c.arn=t.child WHERE json_extract(c.snapshot,'$.type')='STANDARD') SELECT e.arn,e.document,e.runtime,(SELECT t.execution FROM stepfunctions_tasks t WHERE t.child=e.arn AND t.execution IN (SELECT arn FROM descendants) LIMIT 1) FROM stepfunctions_executions e JOIN descendants d ON d.arn=e.arn WHERE e.status='RUNNING'")?;
+        let mut statement = db.prepare("WITH RECURSIVE descendants(arn) AS (SELECT ?1 UNION SELECT t.child FROM stepfunctions_tasks t JOIN descendants d ON t.execution=d.arn JOIN stepfunctions_executions c ON c.arn=t.child WHERE json_extract(c.snapshot,'$.type')='STANDARD') SELECT e.arn,e.document,e.runtime,(SELECT t.execution FROM stepfunctions_tasks t WHERE t.child=e.arn AND t.execution IN (SELECT arn FROM descendants) LIMIT 1) FROM stepfunctions_executions e JOIN descendants d ON d.arn=e.arn WHERE e.status IN ('RUNNING','PENDING_REDRIVE')")?;
         statement
             .query_map([child], |row| {
                 Ok((

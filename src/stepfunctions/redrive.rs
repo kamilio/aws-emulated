@@ -7,13 +7,14 @@ fn reason(
     runtime: &Value,
     snapshot: &Value,
     clock: f64,
+    map_child: bool,
 ) -> Result<Option<String>, Error> {
-    let reason = if doc.get("mapRunArn").is_some() {
-        Some("Distributed Map child redrive is not implemented locally".into())
+    let reason = if doc.get("mapRunArn").is_some() && !map_child {
+        Some("Distributed Map children must be redriven through their parent Map Run".into())
     } else if !matches!(
         doc["status"].as_str(),
         Some("FAILED" | "ABORTED" | "TIMED_OUT")
-    ) {
+    ) && !(map_child && doc["status"]=="PENDING_REDRIVE") {
         Some(format!(
             "Execution is {} and cannot be redriven",
             doc["status"].as_str().unwrap_or("unknown")
@@ -32,7 +33,9 @@ fn reason(
         Some("Execution history event limit exceeded".into())
     } else {
         let definition: Value = serde_json::from_str(required(snapshot, "definition")?)?;
-        if matches!(
+        if !map_child && map_runs::distributed(&definition["States"][required(runtime,"state")?]) {
+            map_runs::redrive_reason(db,doc,runtime)?
+        } else if matches!(
             definition["States"][required(runtime, "state")?]["Type"].as_str(),
             Some("Map" | "Parallel")
         ) {
@@ -47,6 +50,14 @@ fn reason(
 }
 
 pub(super) fn describe(db: &Connection, doc: &mut Value) -> Result<(), Error> {
+    if let Some(map_run)=doc["mapRunArn"].as_str() {
+        let resumable:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM stepfunctions_map_runs WHERE arn=?1 AND json_extract(document,'$.status') IN ('FAILED','ABORTED'))",[map_run],|r|r.get(0))?;
+        if resumable && child_reason(db,doc)?.is_none() {
+            doc["redriveStatus"]=json!("REDRIVABLE_BY_MAP_RUN");
+            doc.as_object_mut().expect("execution").remove("redriveStatusReason");
+            return Ok(());
+        }
+    }
     let (runtime, snapshot): (String, String) = db.query_row(
         "SELECT runtime,snapshot FROM stepfunctions_executions WHERE arn=?1",
         [required(doc, "executionArn")?],
@@ -58,6 +69,7 @@ pub(super) fn describe(db: &Connection, doc: &mut Value) -> Result<(), Error> {
         &serde_json::from_str(&runtime)?,
         &serde_json::from_str(&snapshot)?,
         now(),
+        false,
     )? {
         Some(reason) => {
             doc["redriveStatus"] = json!("NOT_REDRIVABLE");
@@ -74,6 +86,18 @@ pub(super) fn describe(db: &Connection, doc: &mut Value) -> Result<(), Error> {
 }
 
 pub(super) fn handle(db: &Connection, doc: &mut Value, input: &Value) -> Result<Value, Error> {
+    resume(db,doc,input,false)
+}
+pub(super) fn child_reason(db:&Connection,doc:&Value)->Result<Option<String>,Error>{
+    let (runtime,snapshot):(String,String)=db.query_row("SELECT runtime,snapshot FROM stepfunctions_executions WHERE arn=?1",[required(doc,"executionArn")?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    reason(db,doc,&serde_json::from_str(&runtime)?,&serde_json::from_str(&snapshot)?,now(),true)
+}
+pub(super) fn child(db:&Connection,execution:&str)->Result<(),Error>{
+    let raw:String=db.query_row("SELECT document FROM stepfunctions_executions WHERE arn=?1",[execution],|r|r.get(0))?;
+    resume(db,&mut serde_json::from_str(&raw)?,&json!({}),true)?;
+    Ok(())
+}
+fn resume(db: &Connection, doc: &mut Value, input: &Value, map_child:bool) -> Result<Value, Error> {
     let token = match input.get("clientToken") {
         None => uuid::Uuid::new_v4().to_string(),
         Some(value) => value
@@ -107,8 +131,12 @@ pub(super) fn handle(db: &Connection, doc: &mut Value, input: &Value) -> Result<
     if let Some(entry) = tokens.iter().find(|entry| entry["token"] == token) {
         return Ok(json!({"redriveDate":entry["date"]}));
     }
-    if let Some(reason) = reason(db, doc, &runtime, &snapshot, clock)? {
+    if let Some(reason) = reason(db, doc, &runtime, &snapshot, clock,map_child)? {
         return Err(Error::new("ExecutionNotRedrivable", reason));
+    }
+    let definition:Value=serde_json::from_str(required(&snapshot,"definition")?)?;
+    if !map_child && map_runs::distributed(&definition["States"][required(&runtime,"state")?]) {
+        map_runs::redrive(db,doc,&mut runtime)?;
     }
     tokens.push(json!({"token":token,"date":clock}));
     if tokens.len() > 10 {

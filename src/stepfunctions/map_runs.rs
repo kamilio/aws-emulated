@@ -35,6 +35,7 @@ fn counts(db: &Connection, id: &str, total: usize) -> Result<Value, Error> {
             "FAILED" => "failed",
             "TIMED_OUT" => "timedOut",
             "ABORTED" => "aborted",
+            "PENDING_REDRIVE" => "pendingRedrive",
             _ => continue,
         };
         count[key] = json!(n);
@@ -88,7 +89,14 @@ pub(super) fn handle(
         if input.get("statusFilter").is_some_and(|v| {
             !matches!(
                 v.as_str(),
-                Some("RUNNING" | "SUCCEEDED" | "FAILED" | "TIMED_OUT" | "ABORTED")
+                Some(
+                    "RUNNING"
+                        | "SUCCEEDED"
+                        | "FAILED"
+                        | "TIMED_OUT"
+                        | "ABORTED"
+                        | "PENDING_REDRIVE"
+                )
             )
         }) {
             return Err(invalid("Invalid statusFilter"));
@@ -190,7 +198,7 @@ pub(super) fn cancel(db: &Connection, id: &str) -> Result<(), Error> {
 fn abort_children(db: &Connection, id: &str, parent: &str) -> Result<(), Error> {
     loop {
         let children = {
-            let mut stmt=db.prepare("SELECT c.execution FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND e.status='RUNNING' LIMIT 100")?;
+            let mut stmt=db.prepare("SELECT c.execution FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND e.status IN ('RUNNING','PENDING_REDRIVE') LIMIT 100")?;
             stmt.query_map([id], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?
         };
@@ -247,7 +255,7 @@ pub(super) fn run(
                 return Err(Error::new("States.Runtime", format!("Invalid {key}")));
             }
         }
-        let internal = json!({"items":items,"next":0,"input":input,"has_toleratedFailureCount":state.get("ToleratedFailureCount").or_else(||state.get("ToleratedFailureCountPath")).is_some(),"has_toleratedFailurePercentage":state.get("ToleratedFailurePercentage").or_else(||state.get("ToleratedFailurePercentagePath")).is_some()});
+        let internal = json!({"state":runtime["state"],"items":items,"next":0,"input":input,"has_toleratedFailureCount":state.get("ToleratedFailureCount").or_else(||state.get("ToleratedFailureCountPath")).is_some(),"has_toleratedFailurePercentage":state.get("ToleratedFailurePercentage").or_else(||state.get("ToleratedFailurePercentagePath")).is_some()});
         doc["itemCounts"] = counts(db, &run_arn, items.len())?;
         doc["executionCounts"] = doc["itemCounts"].clone();
         db.execute("INSERT INTO stepfunctions_map_runs(arn,account,region,parent,document,runtime,created) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![run_arn,ctx.account,ctx.region,required(parent,"executionArn")?,doc.to_string(),internal.to_string(),clock])?;
@@ -292,7 +300,7 @@ pub(super) fn run(
     }
     let mut next = internal["next"].as_u64().unwrap() as usize;
     let active = count["running"].as_u64().unwrap() as usize;
-    if next == total as usize && active == 0 {
+    if next == total as usize && active == 0 && count["pendingRedrive"] == 0 {
         let mut outputs = Vec::new();
         let mut bytes = 2usize;
         let mut stmt=db.prepare("SELECT json_extract(e.document,'$.output') FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND e.status='SUCCEEDED' ORDER BY c.item")?;
@@ -319,10 +327,20 @@ pub(super) fn run(
     }
     let max = doc["maxConcurrency"].as_u64().unwrap() as usize;
     let limit = if max == 0 { 10000 } else { max };
-    let slots = limit
+    let mut slots = limit
         .saturating_sub(active)
         .min(100)
         .min(budget.steps as usize);
+    let pending = {
+        let mut stmt=db.prepare("SELECT c.execution FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND e.status='PENDING_REDRIVE' ORDER BY c.item LIMIT ?2")?;
+        stmt.query_map(params![id, slots as i64], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for child in pending {
+        redrive::child(db, &child)?;
+        slots -= 1;
+        budget.steps = budget.steps.saturating_sub(1);
+    }
     for _ in 0..slots {
         if next == total as usize {
             break;
@@ -477,4 +495,69 @@ fn list(
         ));
     }
     Ok(result)
+}
+
+fn previous_run(
+    db: &Connection,
+    parent: &Value,
+    runtime: &Value,
+) -> Result<Option<(Value, Value)>, Error> {
+    let row:Option<(String,String)>=db.query_row("SELECT document,runtime FROM stepfunctions_map_runs WHERE parent=?1 AND json_extract(runtime,'$.state')=?2 ORDER BY created DESC,arn DESC LIMIT 1",params![required(parent,"executionArn")?,required(runtime,"state")?],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    row.map(|(doc, internal)| {
+        Ok((
+            serde_json::from_str(&doc)?,
+            serde_json::from_str(&internal)?,
+        ))
+    })
+    .transpose()
+}
+pub(super) fn redrive_reason(
+    db: &Connection,
+    parent: &Value,
+    runtime: &Value,
+) -> Result<Option<String>, Error> {
+    if parent["error"] == "States.DataLimitExceeded" {
+        return Ok(Some("Distributed Map redrive after States.DataLimitExceeded requires rerunning all children and is not implemented locally".into()));
+    }
+    if parent["status"] == "FAILED" && parent["error"] != "States.ExceedToleratedFailureThreshold" {
+        return Ok(Some(
+            "Redrive of this Distributed Map failure is not implemented locally".into(),
+        ));
+    }
+    let Some((doc, _)) = previous_run(db, parent, runtime)? else {
+        return Ok(Some("No resumable Distributed Map run exists".into()));
+    };
+    if !matches!(doc["status"].as_str(), Some("FAILED" | "ABORTED"))
+        || doc["redriveCount"].as_u64().unwrap_or(0) >= 1000
+    {
+        return Ok(Some("Map Run is not redrivable".into()));
+    }
+    let mut stmt=db.prepare("SELECT e.document FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND e.status!='SUCCEEDED'")?;
+    for row in stmt.query_map([required(&doc, "mapRunArn")?], |r| r.get::<_, String>(0))? {
+        let child: Value = serde_json::from_str(&row?)?;
+        if let Some(reason) = redrive::child_reason(db, &child)? {
+            return Ok(Some(format!("Map child cannot be redriven: {reason}")));
+        }
+    }
+    Ok(None)
+}
+pub(super) fn redrive(db: &Connection, parent: &Value, runtime: &mut Value) -> Result<(), Error> {
+    let (mut doc, internal) = previous_run(db, parent, runtime)?
+        .ok_or_else(|| Error::new("ExecutionNotRedrivable", "Map Run no longer exists"))?;
+    let id = required(&doc, "mapRunArn")?.to_owned();
+    db.execute("UPDATE stepfunctions_executions SET status='PENDING_REDRIVE',document=json_set(document,'$.status','PENDING_REDRIVE') WHERE arn IN (SELECT execution FROM stepfunctions_map_children WHERE map_run=?1) AND status!='SUCCEEDED'",[&id])?;
+    doc["status"] = json!("RUNNING");
+    doc.as_object_mut().unwrap().remove("stopDate");
+    doc["redriveCount"] = json!(doc["redriveCount"].as_u64().unwrap_or(0) + 1);
+    doc["redriveDate"] = json!(now());
+    refresh(db, &mut doc, &internal)?;
+    save(db, &doc, &internal)?;
+    runtime["mapRun"] = json!(id);
+    executions::history(
+        db,
+        required(parent, "executionArn")?,
+        "MapRunRedriven",
+        json!({"mapRunArn":id,"redriveCount":doc["redriveCount"]}),
+    )?;
+    Ok(())
 }
