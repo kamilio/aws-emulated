@@ -6,6 +6,7 @@ mod indexing;
 mod sampling;
 mod statistics;
 mod traces;
+mod search;
 use crate::{Context, Error, Store};
 use axum::{
     body::Bytes,
@@ -88,6 +89,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "CreateGroup" | "DeleteGroup" | "GetGroup" | "GetGroups" | "UpdateGroup" => {
             groups::handle(&tx, ctx, action, input)
         }
+        "GetTraceSegmentDestination" | "UpdateTraceSegmentDestination" | "StartTraceRetrieval" | "ListRetrievedTraces" | "GetRetrievedTracesGraph" | "CancelTraceRetrieval" => search::handle(&tx,ctx,action,input),
         "PutTraceSegments" => traces::put(&tx, ctx, input),
         "BatchGetTraces" => traces::batch(&tx, ctx, input),
         "GetTimeSeriesServiceStatistics" => statistics::handle(&tx, ctx, input),
@@ -152,6 +154,12 @@ pub fn http(
             "/GetGroup" => "GetGroup",
             "/Groups" => "GetGroups",
             "/UpdateGroup" => "UpdateGroup",
+            "/GetTraceSegmentDestination" => "GetTraceSegmentDestination",
+            "/UpdateTraceSegmentDestination" => "UpdateTraceSegmentDestination",
+            "/StartTraceRetrieval" => "StartTraceRetrieval",
+            "/ListRetrievedTraces" => "ListRetrievedTraces",
+            "/GetRetrievedTracesGraph" => "GetRetrievedTracesGraph",
+            "/CancelTraceRetrieval" => "CancelTraceRetrieval",
             "/TraceSegments" => "PutTraceSegments",
             "/Traces" => "BatchGetTraces",
             "/TraceSummaries" => "GetTraceSummaries",

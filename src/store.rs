@@ -540,8 +540,15 @@ impl Store {
             CREATE TABLE IF NOT EXISTS discovery_requests(account TEXT NOT NULL,region TEXT NOT NULL,action TEXT NOT NULL,token TEXT NOT NULL,input TEXT NOT NULL,output TEXT NOT NULL,PRIMARY KEY(account,region,action,token));")?;
         #[cfg(feature = "servicediscovery")]
         crate::servicediscovery::remote::migrate(&connection)?;
+        #[cfg(all(feature = "xray", feature = "logs"))]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS xray_span_events(
+            event INTEGER PRIMARY KEY REFERENCES logs_events(id) ON DELETE CASCADE,
+            account TEXT NOT NULL,region TEXT NOT NULL,trace TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS xray_span_lookup ON xray_span_events(account,region,trace,event);")?;
         #[cfg(feature = "xray")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS xray_indexing_rules(account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region));
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS xray_destinations(account TEXT NOT NULL,region TEXT NOT NULL,PRIMARY KEY(account,region));
+            CREATE TABLE IF NOT EXISTS xray_retrievals(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,created REAL NOT NULL,status TEXT NOT NULL,request TEXT NOT NULL,cutoff INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS xray_indexing_rules(account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region));
             CREATE TABLE IF NOT EXISTS xray_traces(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,start REAL NOT NULL,end REAL NOT NULL,PRIMARY KEY(account,region,id));
             CREATE INDEX IF NOT EXISTS xray_trace_window ON xray_traces(account,region,start DESC,id);
             CREATE INDEX IF NOT EXISTS xray_trace_expiry ON xray_traces(account,region,end);

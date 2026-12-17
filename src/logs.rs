@@ -281,12 +281,7 @@ fn dispatch_prepared(
             let protected = boolean(input, "deletionProtectionEnabled", false)?;
             let tags = input.get("tags").cloned().unwrap_or(json!({}));
             valid_tags(&tags)?;
-            let arn = arn(ctx, name);
-            let mut document = json!({"logGroupName":name,"creationTime":now(),"arn":format!("{arn}:*"),"logGroupArn":arn,"metricFilterCount":0,"storedBytes":0,"logGroupClass":class,"deletionProtectionEnabled":protected});
-            if let Some(key) = key {
-                document["kmsKeyId"] = json!(key);
-            }
-            if db.execute("INSERT OR IGNORE INTO logs_groups(id,account,region,name,document,tags,kms_remote) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,document.to_string(),tags.to_string(),validated.is_some_and(|v|v.remote)])?==0 {return Err(Error::new("ResourceAlreadyExistsException","Log group already exists"));}
+            create_group(db, ctx, name, class, protected, key, &tags, validated.is_some_and(|v|v.remote))?;
             json!({})
         }
         "AssociateKmsKey" | "DisassociateKmsKey" => {
@@ -806,6 +801,56 @@ fn boolean(input: &Value, key: &str, default: bool) -> Result<bool, Error> {
         .transpose()
         .map(|v| v.unwrap_or(default))
 }
+fn create_group(
+    db: &Connection,
+    ctx: &Context,
+    name: &str,
+    class: &str,
+    protected: bool,
+    key: Option<String>,
+    tags: &Value,
+    remote: bool,
+) -> Result<(), Error> {
+    let arn = arn(ctx, name);
+    let mut document = json!({"logGroupName":name,"creationTime":now(),"arn":format!("{arn}:*"),"logGroupArn":arn,"metricFilterCount":0,"storedBytes":0,"logGroupClass":class,"deletionProtectionEnabled":protected});
+    if let Some(key) = key {
+        document["kmsKeyId"] = json!(key);
+    }
+    if db.execute("INSERT OR IGNORE INTO logs_groups(id,account,region,name,document,tags,kms_remote) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![uuid::Uuid::new_v4().to_string(),ctx.account,ctx.region,name,document.to_string(),tags.to_string(),remote])?==0 {return Err(Error::new("ResourceAlreadyExistsException","Log group already exists"));}
+    Ok(())
+}
+
+#[cfg(feature = "xray")]
+pub(crate) fn ensure_spans(db: &Connection, ctx: &Context) -> Result<(), Error> {
+    let name = "aws/spans";
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM logs_groups WHERE account=?1 AND region=?2 AND name=?3)",
+        params![ctx.account, ctx.region, name],
+        |r| r.get::<_, bool>(0),
+    )? {
+        create_group(db, ctx, name, "STANDARD", false, None, &json!({}), false)?;
+    }
+    let (id, group) = group(db, ctx, name)?;
+    if group.get("kmsKeyId").is_some() {
+        return Err(Error::unsupported(
+            "Encrypted transaction search log groups",
+        ));
+    }
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM logs_streams WHERE group_id=?1 AND name='xray')",
+        [id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        dispatch(
+            db,
+            ctx,
+            "CreateLogStream",
+            &json!({"logGroupName":name,"logStreamName":"xray"}),
+        )?;
+    }
+    Ok(())
+}
+
 fn valid_group(name: &str) -> Result<(), Error> {
     if name.is_empty()
         || name.len() > 512

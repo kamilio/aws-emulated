@@ -47,6 +47,7 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         return Err(invalid("TraceSegmentDocuments must contain JSON strings"));
     }
     let mut rejected = Vec::new();
+    let mut search = search::Ingestion::new(db, ctx)?;
     let mut affected = BTreeSet::new();
     for document in documents {
         let raw = document.as_str().expect("document string");
@@ -66,6 +67,9 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         let id = required(&node, "id")?;
         let start = number(&node, "start_time")?;
         let end = node["end_time"].as_f64().unwrap_or(start);
+        if !search.accept(trace, raw) {
+            continue;
+        }
         db.execute(
             "INSERT OR IGNORE INTO xray_traces(account,region,id,start,end) VALUES(?1,?2,?3,?4,?5)",
             params![ctx.account, ctx.region, trace, start, end],
@@ -73,6 +77,7 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         db.execute("INSERT INTO xray_segments(account,region,trace,id,start,end,document) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,region,trace,id) DO UPDATE SET start=excluded.start,end=excluded.end,document=excluded.document",params![ctx.account,ctx.region,trace,id,start,end,raw])?;
         affected.insert(trace.to_owned());
     }
+    search.flush(db, ctx)?;
     let has_groups: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM xray_groups WHERE account=?1 AND region=?2 AND name!='Default')",params![ctx.account,ctx.region],|r|r.get(0))?;
     let mut ingested = Vec::new();
     for trace in affected {
@@ -96,7 +101,7 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
     db.execute("DELETE FROM xray_traces WHERE account=?1 AND region=?2 AND id IN (SELECT id FROM xray_traces WHERE account=?1 AND region=?2 ORDER BY start DESC,id LIMIT -1 OFFSET 10000)",params![ctx.account,ctx.region])?;
     Ok(json!({"UnprocessedTraceSegments":rejected}))
 }
-fn ids(input: &Value, max: usize) -> Result<Vec<&str>, Error> {
+pub(super) fn ids(input: &Value, max: usize) -> Result<Vec<&str>, Error> {
     list(input, "TraceIds", max)?
         .iter()
         .map(|v| {
@@ -189,15 +194,18 @@ pub(super) fn nodes(db: &Connection, ctx: &Context, id: &str) -> Result<Vec<Segm
         .into_iter()
         .map(|(_, raw)| serde_json::from_str::<Value>(&raw))
         .collect::<Result<Vec<_>, _>>()?;
+    Ok(flatten(&documents))
+}
+pub(super) fn flatten(documents: &[Value]) -> Vec<Segment> {
     // A separately submitted subsegment replaces its whole older embedded subtree.
     let explicit = documents.iter().filter_map(|v| v["id"].as_str()).collect();
     let mut out = BTreeMap::new();
-    for document in &documents {
+    for document in documents {
         collect(document, "", &explicit, &mut out)
     }
     let mut nodes = out.into_values().collect::<Vec<_>>();
     nodes.sort_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
-    Ok(nodes)
+    nodes
 }
 fn summary(id: &str, start: f64, end: f64, nodes: &[Segment]) -> Value {
     let entry = nodes.iter().find(|n| n.parent.is_empty());
