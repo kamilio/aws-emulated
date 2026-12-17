@@ -7,8 +7,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub(super) fn update(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn update(app: &Arc<App>, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let arn = required(input, "clusterArn")?;
+    let broker_type=action=="UpdateBrokerType";
     // Register work under the same lock used by deletion before releasing it.
     let mut tasks = app
         .brokers
@@ -22,7 +23,7 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Val
         super::serverless::provisioned(&info)?;
         if info["state"] != "ACTIVE" {
             return Err(bad(
-                "The cluster must be ACTIVE before updating its configuration",
+                "The cluster must be ACTIVE before updating",
             ));
         }
         if info["currentVersion"] != required(input, "currentVersion")? {
@@ -30,12 +31,28 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Val
                 "The supplied currentVersion does not match the cluster",
             ));
         }
-        let target = input
-            .get("configurationInfo")
-            .filter(|v| v.is_object())
-            .ok_or_else(|| bad("configurationInfo is required"))?;
-        let properties = configuration_properties(&tx, ctx, Some(target))?;
         let previous = configuration_properties(&tx, ctx, info.get("configurationInfo"))?;
+        let (target,source,properties)=if broker_type {
+            let target=required(input,"targetInstanceType")?;
+            let parts=target.split('.').collect::<Vec<_>>();
+            if parts.len()!=3 || parts[0]!="kafka" || !parts[1..].iter().all(|v|!v.is_empty() && v.bytes().all(|b|b.is_ascii_alphanumeric())) {
+                return Err(bad("Invalid targetInstanceType"));
+            }
+            let supported=parts[1]=="t3" && parts[2]=="small" || matches!(parts[1],"m5"|"m7g") && matches!(parts[2],"large"|"xlarge"|"2xlarge"|"4xlarge"|"8xlarge"|"12xlarge"|"16xlarge") || parts[1]=="m5" && parts[2]=="24xlarge";
+            if !supported {
+                if matches!(parts[1],"t3"|"m5"|"m7g") {return Err(bad("Invalid targetInstanceType size for its broker family"));}
+                return Err(Error::unsupported("MSK broker type; local standard types are kafka.t3.small and kafka.m5/m7g sizes"));
+            }
+            let source=required(&info["brokerNodeGroupInfo"],"instanceType")?;
+            if source==target {return Err(bad("Target broker type must differ from the current type"));}
+            (json!({"instanceType":target}),json!({"instanceType":source}),previous.clone())
+        } else {
+            let target=input.get("configurationInfo").filter(|v|v.is_object()).ok_or_else(||bad("configurationInfo is required"))?;
+            let properties=configuration_properties(&tx,ctx,Some(target))?;
+            let mut source=json!({});
+            if let Some(configuration)=info.get("configurationInfo") {source["configurationInfo"]=configuration.clone();}
+            (json!({"configurationInfo":target}),source,properties)
+        };
         let saved: String = tx.query_row(
             "SELECT brokers FROM msk_clusters WHERE arn=?1",
             [arn],
@@ -47,14 +64,10 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Val
             arn.replacen(":cluster/", ":cluster-operation/", 1),
             uuid::Uuid::new_v4()
         );
-        let mut source = json!({});
-        if let Some(configuration) = info.get("configurationInfo") {
-            source["configurationInfo"] = configuration.clone();
-        }
         let operation = json!({"operationArn":operation_arn,"clusterArn":arn,
             "creationTime":timestamp(),"operationState":"UPDATE_IN_PROGRESS",
-            "operationType":"UPDATE_CLUSTER_CONFIGURATION","sourceClusterInfo":source,
-            "targetClusterInfo":{"configurationInfo":target}});
+            "operationType":if broker_type {"UPDATE_BROKER_TYPE"}else{"UPDATE_CLUSTER_CONFIGURATION"},"sourceClusterInfo":source,
+            "targetClusterInfo":target});
         tx.execute("INSERT INTO msk_operations(account,region,arn,cluster_arn,info) VALUES (?1,?2,?3,?4,?5)",
             params![ctx.account,ctx.region,operation_arn,arn,operation.to_string()])?;
         info["state"] = json!("UPDATING");
@@ -74,8 +87,22 @@ pub(super) fn update(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Val
     let task_arn = arn.to_owned();
     let task_operation = operation_arn.clone();
     let task = tokio::spawn(async move {
-        let result = task_app.brokers.configure(&brokers, &properties).await;
-        let usable = if result.is_err() {
+        let result = if broker_type {
+            // Local types model the AWS control plane, not new host CPU/memory
+            // allocations. Require every actual broker to be ready before success.
+            tracing::info!(arn=%task_arn,"MSK broker type uses best-effort local CPU/memory sizing; native processes and data stay in place");
+            async {
+                if brokers.is_empty() {return Err(runtime_error("No native brokers are registered"));}
+                for broker in &brokers {
+                    let response=task_app.brokers.http.get(format!("http://127.0.0.1:{}/v1/status/ready",broker.admin))
+                        .send().await.and_then(reqwest::Response::error_for_status).map_err(runtime_error)?;
+                    let ready:Value=response.json().await.map_err(runtime_error)?;
+                    if ready["status"]!="ready" {return Err(runtime_error("Native broker is not ready for a type update"));}
+                }
+                Ok(())
+            }.await
+        } else {task_app.brokers.configure(&brokers, &properties).await};
+        let usable = if result.is_err() && broker_type {false} else if result.is_err() {
             task_app
                 .brokers
                 .configure(&brokers, &previous)
@@ -311,6 +338,8 @@ pub(super) fn finish(
             if operation["operationType"] == "UPDATE_BROKER_COUNT" {
                 info["numberOfBrokerNodes"] =
                     operation["targetClusterInfo"]["numberOfBrokerNodes"].clone();
+            } else if operation["operationType"] == "UPDATE_BROKER_TYPE" {
+                info["brokerNodeGroupInfo"]["instanceType"]=operation["targetClusterInfo"]["instanceType"].clone();
             } else if operation["operationType"] == "UPDATE_SECURITY" {
                 for field in ["clientAuthentication", "encryptionInfo"] {
                     if let Some(value) = operation["targetClusterInfo"].get(field) {
@@ -334,7 +363,7 @@ pub(super) fn finish(
             operation["errorInfo"] = json!({"errorCode":error.code,"errorString":error.message});
             info["state"] = json!(if usable { "ACTIVE" } else { "FAILED" });
             if !usable {
-                info["stateInfo"] = json!({"code":if operation["operationType"] == "UPDATE_SECURITY" {"SECURITY_UPDATE_FAILED"} else {"CONFIGURATION_UPDATE_FAILED"},"message":error.message});
+                info["stateInfo"] = json!({"code":if operation["operationType"] == "UPDATE_SECURITY" {"SECURITY_UPDATE_FAILED"} else if operation["operationType"]=="UPDATE_BROKER_TYPE" {"BROKER_TYPE_UPDATE_FAILED"} else {"CONFIGURATION_UPDATE_FAILED"},"message":error.message});
             }
         }
     }

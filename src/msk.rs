@@ -634,7 +634,7 @@ pub async fn handle(
             scram::batch(app, ctx, action, &input).await
         }
         "ListScramSecrets" => scram::list(app, ctx, &input),
-        "UpdateClusterConfiguration" => operations::update(app, ctx, &input),
+        "UpdateClusterConfiguration" | "UpdateBrokerType" => operations::update(app, ctx, action, &input),
         "UpdateBrokerCount" => operations::scale(app, ctx, &input),
         "UpdateMonitoring" => logging::update(app, ctx, &input).await,
         "UpdateSecurity" => security::update(app, ctx, &input),
