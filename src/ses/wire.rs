@@ -206,6 +206,19 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
         }
     }
     let action = match (method.as_str(), parts.as_slice()) {
+        ("POST", ["contact-lists"]) => "CreateContactList",
+        ("GET", ["contact-lists"]) => "ListContactLists",
+        (method, ["contact-lists", name]) => {
+            input["ContactListName"] = json!(name);
+            match method { "GET" => "GetContactList", "PUT" => "UpdateContactList", "DELETE" => "DeleteContactList", _ => return Err(Error::unsupported("SES contact list method")) }
+        }
+        ("POST", ["contact-lists", name, "contacts"]) => { input["ContactListName"] = json!(name); "CreateContact" },
+        ("POST", ["contact-lists", name, "contacts", "list"]) => { input["ContactListName"] = json!(name); "ListContacts" },
+        (method, ["contact-lists", name, "contacts", email]) => {
+            input["ContactListName"] = json!(name);
+            input["EmailAddress"] = json!(email);
+            match method { "GET" => "GetContact", "PUT" => "UpdateContact", "DELETE" => "DeleteContact", _ => return Err(Error::unsupported("SES contact method")) }
+        }
         ("POST", ["tenants"]) => "CreateTenant",
         ("POST", ["tenants","get"]) => "GetTenant",
         ("POST", ["tenants","delete"]) => "DeleteTenant",

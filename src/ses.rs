@@ -5,6 +5,7 @@ mod cognito;
 mod tenants;
 mod suppression;
 mod endpoints;
+mod contacts;
 pub use cognito::deliver as deliver_cognito_email;
 use crate::{Context, Error, Store};
 use base64::{
@@ -250,6 +251,7 @@ pub fn dispatch(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
+        "CreateContactList" | "UpdateContactList" | "GetContactList" | "DeleteContactList" | "ListContactLists" | "CreateContact" | "UpdateContact" | "GetContact" | "DeleteContact" | "ListContacts" => contacts::handle(db,ctx,action,input),
         "CreateTenant"|"GetTenant"|"DeleteTenant"|"ListTenants"|"CreateTenantResourceAssociation"|"DeleteTenantResourceAssociation"|"ListTenantResources"|"ListResourceTenants" => tenants::handle(db,ctx,action,input),
         "PutConfigurationSetSuppressionOptions"|"PutTenantSuppressionAttributes"|"PutAccountSuppressionAttributes"|"PutSuppressedDestination"|"GetSuppressedDestination"|"DeleteSuppressedDestination"|"ListSuppressedDestinations" => suppression::handle(db,ctx,action,input),
         "CreateMultiRegionEndpoint"|"GetMultiRegionEndpoint"|"DeleteMultiRegionEndpoint"|"ListMultiRegionEndpoints" => endpoints::handle(db,ctx,action,input),
@@ -676,7 +678,7 @@ pub fn dispatch(
             let (kind, n) = supplied
                 .strip_prefix(&prefix)
                 .and_then(|s| s.split_once('/'))
-                .filter(|(k, _)| ["identity", "configuration-set", "template", "tenant", "multi-region-endpoint"].contains(k))
+                .filter(|(k, _)| ["identity", "configuration-set", "template", "tenant", "multi-region-endpoint", "contact-list"].contains(k))
                 .ok_or_else(|| invalid("Invalid resource ARN"))?;
             let n=if kind=="tenant" {n.split_once('/').map(|(name,_)|name).ok_or_else(||invalid("Invalid tenant ARN"))?}else{n};
             let mut v = load(db, ctx, kind, n)?;
