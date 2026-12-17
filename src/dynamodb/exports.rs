@@ -89,11 +89,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             )));
         }
     }
-    for field in [
-        "IncrementalExportSpecification",
-        "FilterSpecification",
-        "S3SseKmsKeyId",
-    ] {
+    for field in ["IncrementalExportSpecification", "S3SseKmsKeyId"] {
         if input.get(field).is_some() {
             return Err(Error::unsupported(&format!("DynamoDB export {field}")));
         }
@@ -125,6 +121,69 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             "ExportTime must be within the restorable time range",
         ));
     }
+    let filter = input
+        .get("FilterSpecification")
+        .map(|spec| {
+            let map = spec
+                .as_object()
+                .ok_or_else(|| invalid("FilterSpecification must be an object"))?;
+            if map.keys().any(|key| {
+                ![
+                    "KeyConditionExpression",
+                    "FilterExpression",
+                    "ProjectionExpression",
+                    "ExpressionAttributeNames",
+                    "ExpressionAttributeValues",
+                ]
+                .contains(&key.as_str())
+            }) {
+                return Err(Error::unsupported("DynamoDB export filter field"));
+            }
+            expressions::validate_bindings(
+                spec,
+                &[
+                    "KeyConditionExpression",
+                    "FilterExpression",
+                    "ProjectionExpression",
+                ],
+            )?;
+            let key_condition = if spec.get("KeyConditionExpression").is_some() {
+                let schema = table.description["KeySchema"].as_array().expect("schema");
+                let hash = schema
+                    .iter()
+                    .find(|key| key["KeyType"] == "HASH")
+                    .expect("hash")["AttributeName"]
+                    .as_str()
+                    .expect("name");
+                let range = schema
+                    .iter()
+                    .find(|key| key["KeyType"] == "RANGE")
+                    .and_then(|key| key["AttributeName"].as_str());
+                Some(query::key_condition(&table, spec, hash, range)?.0)
+            } else {
+                None
+            };
+            let condition = expressions::parse(spec, "FilterExpression")?;
+            if key_condition.is_some() {
+                let mut attributes = BTreeSet::new();
+                if let Some(condition) = &condition {
+                    query::attributes(condition, &mut attributes);
+                }
+                if table.description["KeySchema"]
+                    .as_array()
+                    .expect("schema")
+                    .iter()
+                    .any(|key| attributes.contains(key["AttributeName"].as_str().expect("name")))
+                {
+                    return Err(invalid(
+                        "Filters with key conditions cannot reference primary key attributes",
+                    ));
+                }
+            }
+            let projection = expressions::projection_paths(spec)?;
+            Ok::<_, Error>((key_condition, condition, projection))
+        })
+        .transpose()?;
     let bucket = required(input, "S3Bucket")?;
     let prefix = request["S3Prefix"]
         .as_str()
@@ -173,13 +232,36 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     }
     db.execute("INSERT INTO dynamodb_exports(account,region,arn,table_arn,created,token,request,description) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![ctx.account,ctx.region,arn,table_arn,at,token,request.to_string(),description.to_string()])?;
     let job = db.last_insert_rowid();
-    db.execute(
+    if let Some((key_condition, condition, projection)) = filter {
+        let mut statement = db.prepare(pitr::ITEMS_AT)?;
+        let mut rows = statement.query(params![table.id, export_time])?;
+        let mut insert =
+            db.prepare("INSERT INTO dynamodb_export_items(export_id,item,size) VALUES(?1,?2,?3)")?;
+        while let Some(row) = rows.next()? {
+            let item: String = row.get(1)?;
+            let item: Value = serde_json::from_str(&item)?;
+            if key_condition.as_ref().is_some_and(|c| !c.evaluate(&item))
+                || condition.as_ref().is_some_and(|c| !c.evaluate(&item))
+            {
+                continue;
+            }
+            let mut item = projection
+                .as_ref()
+                .map(|paths| expressions::project(&item, paths))
+                .unwrap_or(item);
+            let size = values::item(&mut item)?;
+            insert.execute(params![job, item.to_string(), size as i64])?;
+        }
+        description["FilterSpecification"] = input["FilterSpecification"].clone();
+    } else {
+        db.execute(
         &format!(
             "INSERT INTO dynamodb_export_items(export_id,item,size) SELECT ?3,item,size FROM ({})",
             pitr::ITEMS_AT
         ),
         params![table.id, export_time, job],
     )?;
+    }
     let (count, size): (i64, i64) = db.query_row(
         "SELECT count(*),coalesce(sum(size),0) FROM dynamodb_export_items WHERE export_id=?1",
         [job],

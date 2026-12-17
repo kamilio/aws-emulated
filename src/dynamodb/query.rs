@@ -25,83 +25,7 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
         .iter()
         .find(|field| field["KeyType"] == "RANGE")
         .and_then(|field| field["AttributeName"].as_str());
-    let condition = condition(input)?;
-    let mut predicates = Vec::new();
-    split(&condition, &mut predicates);
-    if predicates.len() > 2 {
-        return Err(invalid(
-            "Query requires a HASH equality and optional RANGE condition",
-        ));
-    }
-    let mut hash_value = None;
-    let mut range_seen = false;
-    for predicate in predicates {
-        let (path, operation, operands) = match predicate {
-            Condition::Compare(Operand::Path(path), op, value) => (path, op.as_str(), vec![value]),
-            Condition::Between(Operand::Path(path), low, high) => {
-                (path, "BETWEEN", vec![low, high])
-            }
-            Condition::Function(name, args) if name == "begins_with" => {
-                let Operand::Path(path) = &args[0] else {
-                    return Err(invalid("Invalid key condition"));
-                };
-                (path, "begins_with", vec![&args[1]])
-            }
-            _ => return Err(invalid("Invalid key condition")),
-        };
-        let [Part::Name(name)] = path.as_slice() else {
-            return Err(invalid("Key conditions require top-level key attributes"));
-        };
-        let expected = table.description["AttributeDefinitions"]
-            .as_array()
-            .expect("definitions")
-            .iter()
-            .find(|definition| definition["AttributeName"] == name.as_str())
-            .and_then(|definition| definition["AttributeType"].as_str())
-            .ok_or_else(|| invalid("Key condition names a non-key attribute"))?;
-        for value in &operands {
-            let Operand::Literal(value) = value else {
-                return Err(invalid("Key conditions require value placeholders"));
-            };
-            values::key_attribute(value, expected, if name == hash { 2048 } else { 1024 })?;
-        }
-        if name == hash {
-            if operation != "=" || hash_value.is_some() {
-                return Err(invalid(
-                    "Partition key requires exactly one equality condition",
-                ));
-            }
-            let Operand::Literal(value) = operands[0] else {
-                unreachable!()
-            };
-            hash_value = Some(value.clone());
-        } else if Some(name.as_str()) == range {
-            if range_seen
-                || !matches!(
-                    operation,
-                    "=" | "<" | "<=" | ">" | ">=" | "BETWEEN" | "begins_with"
-                )
-            {
-                return Err(invalid("Invalid sort key condition"));
-            }
-            if operation == "begins_with" && expected == "N" {
-                return Err(invalid("begins_with cannot compare numeric keys"));
-            }
-            if operation == "BETWEEN" {
-                let (Operand::Literal(low), Operand::Literal(high)) = (operands[0], operands[1])
-                else {
-                    unreachable!()
-                };
-                if expressions::compare(low, high) == Some(Ordering::Greater) {
-                    return Err(invalid("BETWEEN lower bound exceeds upper bound"));
-                }
-            }
-            range_seen = true;
-        } else {
-            return Err(invalid("Key condition names a non-key attribute"));
-        }
-    }
-    let hash_value = hash_value.ok_or_else(|| invalid("Partition key equality is required"))?;
+    let (condition, hash_value) = key_condition(table, input, hash, range)?;
     let filter = expressions::parse(input, "FilterExpression")?
         .or(super::legacy::conditions(input, "QueryFilter")?);
     let mut filter_attributes = BTreeSet::new();
@@ -271,6 +195,92 @@ pub(super) fn handle(db: &Connection, table: &Table, input: &Value) -> Result<Va
     }
     Ok(result)
 }
+pub(super) fn key_condition(
+    table: &Table,
+    input: &Value,
+    hash: &str,
+    range: Option<&str>,
+) -> Result<(Condition, Value), Error> {
+    let condition = condition(input)?;
+    let mut predicates = Vec::new();
+    split(&condition, &mut predicates);
+    if predicates.len() > 2 {
+        return Err(invalid(
+            "Query requires a HASH equality and optional RANGE condition",
+        ));
+    }
+    let mut hash_value = None;
+    let mut range_seen = false;
+    for predicate in predicates {
+        let (path, operation, operands) = match predicate {
+            Condition::Compare(Operand::Path(path), op, value) => (path, op.as_str(), vec![value]),
+            Condition::Between(Operand::Path(path), low, high) => {
+                (path, "BETWEEN", vec![low, high])
+            }
+            Condition::Function(name, args) if name == "begins_with" => {
+                let Operand::Path(path) = &args[0] else {
+                    return Err(invalid("Invalid key condition"));
+                };
+                (path, "begins_with", vec![&args[1]])
+            }
+            _ => return Err(invalid("Invalid key condition")),
+        };
+        let [Part::Name(name)] = path.as_slice() else {
+            return Err(invalid("Key conditions require top-level key attributes"));
+        };
+        let expected = table.description["AttributeDefinitions"]
+            .as_array()
+            .expect("definitions")
+            .iter()
+            .find(|definition| definition["AttributeName"] == name.as_str())
+            .and_then(|definition| definition["AttributeType"].as_str())
+            .ok_or_else(|| invalid("Key condition names a non-key attribute"))?;
+        for value in &operands {
+            let Operand::Literal(value) = value else {
+                return Err(invalid("Key conditions require value placeholders"));
+            };
+            values::key_attribute(value, expected, if name == hash { 2048 } else { 1024 })?;
+        }
+        if name == hash {
+            if operation != "=" || hash_value.is_some() {
+                return Err(invalid(
+                    "Partition key requires exactly one equality condition",
+                ));
+            }
+            let Operand::Literal(value) = operands[0] else {
+                unreachable!()
+            };
+            hash_value = Some(value.clone());
+        } else if Some(name.as_str()) == range {
+            if range_seen
+                || !matches!(
+                    operation,
+                    "=" | "<" | "<=" | ">" | ">=" | "BETWEEN" | "begins_with"
+                )
+            {
+                return Err(invalid("Invalid sort key condition"));
+            }
+            if operation == "begins_with" && expected == "N" {
+                return Err(invalid("begins_with cannot compare numeric keys"));
+            }
+            if operation == "BETWEEN" {
+                let (Operand::Literal(low), Operand::Literal(high)) = (operands[0], operands[1])
+                else {
+                    unreachable!()
+                };
+                if expressions::compare(low, high) == Some(Ordering::Greater) {
+                    return Err(invalid("BETWEEN lower bound exceeds upper bound"));
+                }
+            }
+            range_seen = true;
+        } else {
+            return Err(invalid("Key condition names a non-key attribute"));
+        }
+    }
+    let hash_value = hash_value.ok_or_else(|| invalid("Partition key equality is required"))?;
+    Ok((condition, hash_value))
+}
+
 fn split<'a>(condition: &'a Condition, predicates: &mut Vec<&'a Condition>) {
     match condition {
         Condition::And(left, right) => {

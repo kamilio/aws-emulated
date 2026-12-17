@@ -154,7 +154,7 @@ def test_restart_checkpoint_snapshot_survives_source_deletion(emulator):
         assert db.execute('SELECT count(*) FROM dynamodb_export_items').fetchone()[0] == 0
 
 
-@pytest.mark.parametrize('options', [{'ExportFormat': 'ION'}, {'ExportType': 'INCREMENTAL_EXPORT'}, {'S3SseAlgorithm': 'KMS'}, {'S3SseKmsKeyId': 'key'}, {'FilterSpecification': {'FilterExpression': 'attribute_exists(pk)'}}])
+@pytest.mark.parametrize('options', [{'ExportFormat': 'ION'}, {'ExportType': 'INCREMENTAL_EXPORT'}, {'S3SseAlgorithm': 'KMS'}, {'S3SseKmsKeyId': 'key'}])
 def test_unsupported_modes_are_explicit(emulator, options):
     _, endpoint, _ = emulator()
     ddb, _, arn = setup(endpoint)
@@ -213,3 +213,49 @@ def test_practical_throughput_for_5000_items(emulator):
     assert time.monotonic()-began < 8
     items, files = contents(s3, result)
     assert len(items) == 5000 and len(files) == 20
+
+
+def test_historical_export_filter_keys_and_nested_projection(emulator):
+    _, endpoint, _ = emulator()
+    ddb, s3, _ = setup(endpoint)
+    arn = table(ddb, name='sorted', sort=True)['TableArn']
+    enable(ddb, 'sorted')
+    for key, sort, keep in [('a', '1', False), ('a', '2', True), ('a', '3', True), ('b', '2', True)]:
+        ddb.put_item(TableName='sorted', Item={'pk': {'S': key}, 'sk': {'N': sort}, 'keep': {'BOOL': keep}, 'data': {'M': {'nested': {'L': [{'S': 'first'}, {'S': 'second'}]}, 'omit': {'S': 'private'}}}})
+    at = recovery(ddb, 'sorted')['LatestRestorableDateTime']
+    ddb.delete_item(TableName='sorted', Key={'pk': {'S': 'a'}, 'sk': {'N': '2'}})
+    spec = {'KeyConditionExpression': '#pk=:pk AND sk BETWEEN :lo AND :hi', 'FilterExpression': '#keep = :yes', 'ProjectionExpression': 'sk, #data.nested[1]', 'ExpressionAttributeNames': {'#pk': 'pk', '#keep': 'keep', '#data': 'data'}, 'ExpressionAttributeValues': {':pk': {'S': 'a'}, ':lo': {'N': '1'}, ':hi': {'N': '2'}, ':yes': {'BOOL': True}}}
+    result = wait(ddb, start(ddb, arn, ExportTime=at, FilterSpecification=spec))
+    items, _ = contents(s3, result)
+    assert items == [{'sk': {'N': '2'}, 'data': {'M': {'nested': {'L': [{'S': 'second'}]}}}}]
+    assert result['FilterSpecification'] == spec
+    empty = wait(ddb, start(ddb, arn, FilterSpecification=spec))
+    assert contents(s3, empty)[0] == []
+    # Without a key condition, a scan-style filter can refer to primary keys.
+    spec = {'FilterExpression': 'pk=:pk', 'ProjectionExpression': 'pk, sk', 'ExpressionAttributeValues': {':pk': {'S': 'b'}}}
+    result = wait(ddb, start(ddb, arn, FilterSpecification=spec))
+    assert contents(s3, result)[0] == [{'pk': {'S': 'b'}, 'sk': {'N': '2'}}]
+
+
+@pytest.mark.parametrize('spec', [
+    {'FilterExpression': ''},
+    {'FilterExpression': 'pk=:missing'},
+    {'FilterExpression': '#missing=:v', 'ExpressionAttributeValues': {':v': {'S': 'v'}}},
+    {'FilterExpression': 'pk=:v', 'ExpressionAttributeValues': {':v': {'S': 'v'}, ':unused': {'S': 'v'}}},
+    {'ProjectionExpression': 'pk,pk'},
+    {'ProjectionExpression': '#name', 'ExpressionAttributeNames': {'#name': ''}},
+    {'KeyConditionExpression': 'pk<>:v', 'ExpressionAttributeValues': {':v': {'S': 'v'}}},
+    {'KeyConditionExpression': 'other=:v', 'ExpressionAttributeValues': {':v': {'S': 'v'}}},
+    {'KeyConditionExpression': 'pk=:v', 'ExpressionAttributeValues': {':v': {'N': '1'}}},
+    {'KeyConditionExpression': 'pk=:v', 'FilterExpression': 'attribute_exists(pk)', 'ExpressionAttributeValues': {':v': {'S': 'v'}}},
+    {'ExpressionAttributeNames': {'#unused': 'pk'}},
+    {'ExpressionAttributeValues': {}},
+])
+def test_filter_validation_does_not_create_partial_export(emulator, spec):
+    _, endpoint, _ = emulator()
+    ddb, s3, arn = setup(endpoint)
+    with pytest.raises(ClientError) as error:
+        start(ddb, arn, FilterSpecification=spec)
+    assert error.value.response['Error']['Code'] == 'ValidationException'
+    assert not ddb.list_exports()['ExportSummaries']
+    assert not s3.list_objects_v2(Bucket='exports').get('Contents')
