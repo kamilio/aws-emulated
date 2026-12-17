@@ -28,14 +28,29 @@ impl Endpoint {
             loop {
                 tokio::select! {
                     _=connections.join_next(),if !connections.is_empty()=>{},
-                    changed=selected.changed()=>{if changed.is_err(){break;}connections.abort_all();},
+                    changed=selected.changed()=>{if changed.is_err(){break;}},
                     accepted=listener.accept()=>{
                         let Ok((mut client,_))=accepted else{break};
                         if client.set_nodelay(true).is_err() { continue; }
                         let target={let current=selected.borrow();if current.is_empty(){None}else{let target=current[next%current.len()];next=next.wrapping_add(1);Some(target)}};
-                        if let Some(target)=target {connections.spawn(async move{
-                            if let Ok(Ok(mut upstream))=tokio::time::timeout(Duration::from_secs(2),TcpStream::connect(target)).await{if upstream.set_nodelay(true).is_err(){return;}let _=tokio::io::copy_bidirectional(&mut client,&mut upstream).await;}
-                        });}
+                        if let Some(target)=target {
+                            let mut routing=selected.clone();
+                            connections.spawn(async move{
+                                if let Ok(Ok(mut upstream))=tokio::time::timeout(Duration::from_secs(2),TcpStream::connect(target)).await{
+                                    if upstream.set_nodelay(true).is_err(){return;}
+                                    let transfer=tokio::io::copy_bidirectional(&mut client,&mut upstream);
+                                    tokio::pin!(transfer);
+                                    loop {
+                                        // Adding readers must not interrupt subscriptions or blocked stream reads.
+                                        if !routing.borrow_and_update().contains(&target) { break; }
+                                        tokio::select! {
+                                            _=&mut transfer=>break,
+                                            changed=routing.changed()=>{if changed.is_err(){break;}}
+                                        }
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
             }
