@@ -48,7 +48,6 @@ def test_http_post_request_and_selected_response_templates(emulator, http_backen
         ApiId=aid, IntegrationType='HTTP', IntegrationMethod='POST',
         IntegrationUri=backend + '/message',
         RequestTemplates={'application/json': '$input.body'},
-        IntegrationResponseSelectionExpression='$integration.response.statuscode',
     )['IntegrationId']
     rid = api.create_route(
         ApiId=aid, RouteKey='message', Target=f'integrations/{iid}',
@@ -105,7 +104,7 @@ def test_http_connect_disconnect_and_rejected_connection(emulator, http_backend)
         iid = api.create_integration(
             ApiId=aid, IntegrationType='HTTP', IntegrationMethod='POST',
             IntegrationUri=backend + '/' + route[1:],
-            RequestTemplates={'application/json': route},
+            RequestTemplates={'application/json': '$context.routeKey'},
         )['IntegrationId']
         integrations[route] = iid
         api.create_route(ApiId=aid, RouteKey=route, Target=f'integrations/{iid}')

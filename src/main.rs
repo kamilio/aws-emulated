@@ -2144,6 +2144,8 @@ async fn dispatch(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    #[cfg(feature = "apigatewayv2")]
+    socket: Result<axum::extract::WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
     body: Bytes,
 ) -> Response {
     if let Err(error) = aws_mock::cloudtrail_capture::configure(&app.store, app.services.as_ref()) {
@@ -2280,6 +2282,7 @@ async fn dispatch(
             &uri,
             &headers,
             body,
+            socket.ok(),
             app.services.as_ref(),
         )
         .await;

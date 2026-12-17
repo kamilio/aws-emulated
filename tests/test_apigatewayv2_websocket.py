@@ -91,3 +91,51 @@ def test_pinned_and_automatic_stages_across_reconnect_and_restart(emulator):
             with connect(f'{url}/{name}', open_timeout=5, close_timeout=5, proxy=None) as socket:
                 socket.send('{"action":"hello"}')
                 assert socket.recv(timeout=5) == expected
+
+
+def test_fragmented_message_limits_and_connection_context(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint, 'apigatewayv2')
+    aid = websocket(api)
+    mock_route(api, aid, '$default', '$context.stage:$context.routeKey:$context.connectionId')
+    api.create_stage(ApiId=aid, StageName='live', AutoDeploy=True)
+    url = endpoint.replace('http://', 'ws://') + f'/_aws/apigateway/{aid}/live'
+    ids = set()
+    for oversized in ['x' * 32769, ['x' * 32768] * 4 + ['x']]:
+        with connect(url, proxy=None, close_timeout=2) as socket:
+            socket.send(['x' * 32768] * 4)
+            response = socket.recv(timeout=5)
+            assert response.startswith('live:$default:')
+            ids.add(response)
+            socket.send('again')
+            assert socket.recv(timeout=5) == response
+            socket.send(oversized)
+            with pytest.raises(ConnectionClosed) as closed:
+                socket.recv(timeout=5)
+            assert closed.value.rcvd.code == 1009
+    assert len(ids) == 2
+
+
+def test_composite_route_and_json_mapping_recover_from_unmatched_messages(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint, 'apigatewayv2')
+    aid = api.create_api(Name='composite', ProtocolType='WEBSOCKET',
+                         RouteSelectionExpression='${request.body.op}/${request.body.scope.name}')['ApiId']
+    iid = api.create_integration(
+        ApiId=aid, IntegrationType='MOCK', TemplateSelectionExpression='$request.body.op',
+        RequestTemplates={'read': '''{"statusCode":201,"result":$input.json('$.value')}'''}
+    )['IntegrationId']
+    api.create_integration_response(
+        ApiId=aid, IntegrationId=iid, IntegrationResponseKey='/2[0-9][0-9]/',
+        TemplateSelectionExpression='$integration.response.statuscode',
+        ResponseTemplates={'201': """$context.routeKey:$input.path('$.result')"""})
+    rid = api.create_route(ApiId=aid, RouteKey='read/item', Target=f'integrations/{iid}',
+                           RouteResponseSelectionExpression='$default')['RouteId']
+    api.create_route_response(ApiId=aid, RouteId=rid, RouteResponseKey='$default')
+    api.create_stage(ApiId=aid, StageName='live', AutoDeploy=True)
+    url = endpoint.replace('http://', 'ws://') + f'/_aws/apigateway/{aid}/live'
+    with connect(url, proxy=None, close_timeout=2) as socket:
+        socket.send('unmatched')
+        assert 'Not Found' in socket.recv(timeout=5)
+        socket.send('{"op":"read","scope":{"name":"item"},"value":"hello"}')
+        assert socket.recv(timeout=5) == 'read/item:hello'

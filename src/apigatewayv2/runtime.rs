@@ -2,6 +2,8 @@ use super::*;
 mod authorizer;
 mod lambda;
 mod proxy;
+mod mapping;
+mod websocket;
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 const LIMIT: usize = 10 * 1024 * 1024;
@@ -35,7 +37,7 @@ pub async fn invoke(
     body: Bytes,
 ) -> Response {
     invoke_discovered(store, #[cfg(feature = "ecs")] tasks, #[cfg(feature = "lambda")] runtimes,
-        endpoint, peer, method, uri, headers, body, #[cfg(feature = "discovery")] None).await
+        endpoint, peer, method, uri, headers, body, None, #[cfg(feature = "discovery")] None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -49,6 +51,7 @@ pub async fn invoke_discovered(
     uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
+    socket: Option<axum::extract::WebSocketUpgrade>,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
@@ -74,10 +77,11 @@ pub async fn invoke_discovered(
             let snapshot: String = db.query_row("SELECT snapshot FROM apigateway_resources WHERE api=?1 AND kind='deployments' AND id=?2",params![api_id,deployment],|r|r.get(0)).optional()?.ok_or_else(missing)?;
             (api_id,raw_path,Context{account:row.0,region:row.1,endpoint:endpoint.into(),identity:None,access_key:String::new()},stage,serde_json::from_str::<Value>(&snapshot)?,serde_json::from_str::<Value>(&row.2)?)
         };
-        if current_api["protocolType"] == "WEBSOCKET" {
-            return Err(Error::unsupported("WebSocket message delivery"));
-        }
         if domain.is_none() && current_api["disableExecuteApiEndpoint"] == true { return Err(failure(StatusCode::FORBIDDEN,"Forbidden")); }
+        if current_api["protocolType"] == "WEBSOCKET" {
+            let upgrade = socket.ok_or_else(|| failure(StatusCode::UPGRADE_REQUIRED, "Expected WebSocket upgrade"))?;
+            return websocket::open(upgrade, snapshot, &stage, uri, headers).await;
+        }
         let raw_path = if floci && stage["stageName"] == "$default" {
             raw_path[1..].find('/').map(|i| &raw_path[i+1..]).unwrap_or("/")
         } else { raw_path };
