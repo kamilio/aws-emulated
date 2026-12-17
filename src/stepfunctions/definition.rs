@@ -60,7 +60,7 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
                     | "sendTaskFailure"
                     | "sendTaskHeartbeat"
             )
-            | ("ecs", "runTask" | "runTask.sync")
+            | ("ecs", "runTask" | "runTask.sync" | "runTask.waitForTaskToken")
             | ("ecs", "describeTasks" | "stopTask")
             | ("sqs", "sendMessage" | "sendMessage.waitForTaskToken")
             | ("sns", "publish" | "publish.waitForTaskToken")

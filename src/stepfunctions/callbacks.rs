@@ -138,7 +138,6 @@ pub(super) fn pending(db: &Connection, task: &str) -> Result<bool, Error> {
         |row| row.get(0),
     )?)
 }
-#[cfg(feature = "lambda")]
 pub(super) fn submitted(
     db: &Connection,
     ctx: &Context,

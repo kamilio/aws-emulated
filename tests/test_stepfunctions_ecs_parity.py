@@ -98,8 +98,10 @@ def test_native_cancellation_stops_owned_process_only(cleanup, cancel):
     {'Name': 'absent', 'Command': ['unexpected']},
     {'Name': 'worker', 'Environment': [{'Name': 'OVERSIZED', 'Value': 'x' * 8192}]},
 ])
-def test_invalid_overrides_fail_before_admission_and_are_catchable(cleanup, override):
+@pytest.mark.parametrize('pattern', ['sync', 'waitForTaskToken'])
+def test_invalid_overrides_fail_before_admission_and_are_catchable(cleanup, override, pattern):
     api, ecs, state, data, _ = cleanup
+    state['Resource'] = 'arn:aws:states:::ecs:runTask.' + pattern
     state['Parameters']['Overrides']['ContainerOverrides'] = [override]
     state.pop('End')
     state['Next'] = 'Caught'

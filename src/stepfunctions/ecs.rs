@@ -49,7 +49,7 @@ pub(super) fn schedule(
 ) -> Result<String, Error> {
     let id = tasks::schedule(db, execution, resource, input, deadline)?;
     let mut request = members(input, false);
-    if resource.ends_with(":runTask") || resource.ends_with(":runTask.sync") {
+    if resource.ends_with(":runTask") || resource.ends_with(":runTask.sync") || callbacks::is_callback(resource) {
         request
             .as_object_mut()
             .ok_or_else(|| invalid("ECS parameters must be an object"))?
@@ -190,6 +190,11 @@ impl EcsTask {
             Ok(result) => json!({"result":result}),
             Err(error) => json!({"error":{"code":error.code,"message":error.message}}),
         };
+        if callbacks::is_callback(&self.resource) {
+            return callbacks::submitted(
+                db, &self.ctx, &self.execution, &self.resource, &self.id, &outcome, now(),
+            );
+        }
         db.execute("UPDATE stepfunctions_tasks SET outcome=?2,completed=?3 WHERE id=?1 AND outcome IS NULL", params![self.id,outcome.to_string(),now()])?;
         db.execute(
             "UPDATE stepfunctions_executions SET available=?2 WHERE arn=?1 AND status='RUNNING'",
@@ -271,7 +276,7 @@ impl EcsTask {
             let action = format!(
                 "{}{}",
                 action[..1].to_ascii_uppercase(),
-                action[1..].trim_end_matches(".sync")
+                action[1..].split('.').next().expect("action")
             );
             if sync && self.request.get("count").is_some_and(|v| v != 1) {
                 return self.finish(store, Err(Error::new("AmazonECS.InvalidParameterException", "RunTask.sync requires a single task; use a Map state for bounded parallel jobs")));
@@ -321,15 +326,20 @@ impl EcsTask {
             self.response = Some(response);
         }
         let response = self.response.as_ref().expect("persisted ECS response");
+        let failed = response["failures"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty());
         if !sync {
+            if callbacks::is_callback(&self.resource) && failed {
+                return self.finish(store, Err(Error::new(
+                    "AmazonECS.Unknown", response["failures"].to_string(),
+                )));
+            }
             return self.finish(store, Ok(members(response, true)));
         }
         let admitted = response["tasks"]
             .as_array()
             .ok_or_else(|| Error::internal("ECS response omitted tasks"))?;
-        let failed = response["failures"]
-            .as_array()
-            .is_some_and(|v| !v.is_empty());
         let cancelled = !self.live(&*store.lock()?)?;
         if failed || cancelled {
             for task in admitted {

@@ -1058,25 +1058,18 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                     runtime["task"] = json!(id);
                     return Ok(deadline);
                 }
-                if service == "ecs" {
+                if matches!(service, "ecs" | "lambda") {
                     let deadline = clock + timeout as f64;
-                    let id = ecs::schedule(db, ctx, required(doc, "executionArn")?, resource, &input, deadline)?;
-                    runtime["task"] = json!(id);
-                    return Ok(deadline);
-                }
-                if service == "lambda" {
-                    let deadline = clock + timeout as f64;
-                    let id = tasks::schedule(
-                        db,
-                        required(doc, "executionArn")?,
-                        resource,
-                        &input,
-                        deadline,
-                    )?;
+                    let execution = required(doc, "executionArn")?;
+                    let id = if service == "ecs" {
+                        ecs::schedule(db, ctx, execution, resource, &input, deadline)?
+                    } else {
+                        tasks::schedule(db, execution, resource, &input, deadline)?
+                    };
                     if callbacks::is_callback(resource) {
                         callbacks::register(
                             db,
-                            required(doc, "executionArn")?,
+                            execution,
                             &id,
                             required(runtime, "token")?,
                             heartbeat,
