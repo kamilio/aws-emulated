@@ -218,7 +218,8 @@ impl Store {
             connection.execute_batch("ALTER TABLE eks_log_sources ADD COLUMN pod_collected_at REAL NOT NULL DEFAULT 0")?;
         }
         #[cfg(feature = "ecr")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS ecr_repositories (
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS ecr_repository_templates ( account TEXT NOT NULL,region TEXT NOT NULL,prefix TEXT NOT NULL,document TEXT NOT NULL, PRIMARY KEY(account,region,prefix));
+            CREATE TABLE IF NOT EXISTS ecr_repositories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
             document TEXT NOT NULL,tags TEXT NOT NULL,policy TEXT,UNIQUE(account,region,name));
             CREATE TABLE IF NOT EXISTS ecr_lifecycle (repository INTEGER PRIMARY KEY REFERENCES ecr_repositories(id) ON DELETE CASCADE,document TEXT NOT NULL,evaluated REAL NOT NULL DEFAULT 0);
@@ -494,7 +495,9 @@ impl Store {
         #[cfg(feature = "cloudfront")]
         crate::cloudfront::realtime_logs::migrate(&connection)?;
         #[cfg(feature = "route53")]
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_cidr_collections(account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,blocks TEXT NOT NULL,PRIMARY KEY(account,id),UNIQUE(account,reference));
+            CREATE TABLE IF NOT EXISTS route53_cidr_pages(token TEXT PRIMARY KEY,account TEXT NOT NULL,scope TEXT NOT NULL,position INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
             CREATE TABLE IF NOT EXISTS route53_delegation_sets(account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,id),UNIQUE(account,reference));
             CREATE INDEX IF NOT EXISTS route53_zone_delegation ON route53_zones(account,json_extract(internal,'$.DelegationSet.Id')) WHERE json_extract(internal,'$.DelegationSet.Id') IS NOT NULL;
             CREATE TABLE IF NOT EXISTS route53_health_checks(account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,id),UNIQUE(account,reference));

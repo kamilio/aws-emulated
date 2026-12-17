@@ -70,10 +70,10 @@ fn page(
         db.query_row(
             "SELECT position FROM route53_cidr_pages WHERE token=?1 AND account=?2 AND scope=?3",
             params![token.as_str().unwrap_or_default(), ctx.account, scope],
-            |r| r.get::<_, usize>(0),
+            |r| r.get::<_, u32>(0),
         )
         .optional()?
-        .ok_or_else(|| invalid("Invalid NextToken"))?
+        .ok_or_else(|| invalid("Invalid NextToken"))? as usize
     } else {
         0
     };
@@ -96,8 +96,6 @@ pub(super) fn dispatch(
     query: &Value,
     input: &Value,
 ) -> Result<(StatusCode, &'static str, Value), Error> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS route53_cidr_collections(account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,blocks TEXT NOT NULL,PRIMARY KEY(account,id),UNIQUE(account,reference));
-        CREATE TABLE IF NOT EXISTS route53_cidr_pages(token TEXT PRIMARY KEY,account TEXT NOT NULL,scope TEXT NOT NULL,position INTEGER NOT NULL);")?;
     if let Some(identifier) = parts.get(1) {
         if uuid::Uuid::parse_str(identifier).is_err() {
             return Err(invalid("Invalid CIDR collection UUID"));

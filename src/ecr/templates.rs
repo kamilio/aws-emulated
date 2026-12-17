@@ -23,11 +23,6 @@ pub(super) fn api(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ecr_repository_templates (
-        account TEXT NOT NULL,region TEXT NOT NULL,prefix TEXT NOT NULL,document TEXT NOT NULL,
-        PRIMARY KEY(account,region,prefix));",
-    )?;
     if action == "DescribeRepositoryCreationTemplates" {
         let prefixes = input.get("prefixes");
         if let Some(prefixes) = prefixes {
