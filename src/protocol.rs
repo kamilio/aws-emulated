@@ -100,7 +100,7 @@ impl Request {
             });
         }
         #[cfg(feature = "msk")]
-        if (uri.path().starts_with("/v1/") || uri.path().starts_with("/api/v2/"))
+        if (uri.path().starts_with("/v1/") || uri.path().starts_with("/api/v2/") || uri.path().starts_with("/replication/v1/"))
             && let Some(request) = msk::request(method, uri, body)?
         {
             return Ok(request);

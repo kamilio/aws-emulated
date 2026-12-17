@@ -118,6 +118,13 @@ pub fn is_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
     }
     if uri.path().starts_with("/v1/")
         || uri.path().starts_with("/api/v2/")
+        || (uri.path().starts_with("/replication/v1/")
+            && (header(headers, "authorization").contains("/kafka/aws4_request")
+                || uri.query().is_some_and(|query| {
+                    url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
+                        key == "X-Amz-Credential" && value.split('/').nth(3) == Some("kafka")
+                    })
+                })))
         || headers.contains_key("x-amz-target")
         || header(headers, "smithy-protocol") == "rpc-v2-cbor"
     {

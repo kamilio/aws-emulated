@@ -41,6 +41,59 @@ pub(super) fn request(method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
         }
     }
     let action = match (method.as_str(), p.as_slice()) {
+        ("POST", ["replication", "v1", "replicators"]) => "CreateReplicator",
+        ("GET", ["replication", "v1", "replicators"]) => "ListReplicators",
+        (method @ ("GET" | "DELETE"), ["replication", "v1", "replicators", arn]) => {
+            input["replicatorArn"] = json!(arn);
+            if method == "GET" {
+                "DescribeReplicator"
+            } else {
+                "DeleteReplicator"
+            }
+        }
+        ("PUT", ["replication", "v1", "replicators", arn, "replication-info"]) => {
+            input["replicatorArn"] = json!(arn);
+            "UpdateReplicationInfo"
+        }
+        ("GET", ["v1", "compatible-kafka-versions"]) => "GetCompatibleKafkaVersions",
+        (method @ ("GET" | "POST"), ["v1", "clusters", arn, "channels"]) => {
+            input["clusterArn"] = json!(arn);
+            if method == "GET" {
+                "ListChannels"
+            } else {
+                "CreateChannel"
+            }
+        }
+        (method @ ("GET" | "PUT" | "DELETE"), ["v1", "clusters", arn, "channels", channel]) => {
+            input["clusterArn"] = json!(arn);
+            input["channelArn"] = json!(channel);
+            match method {
+                "GET" => "DescribeChannel",
+                "PUT" => "UpdateChannel",
+                _ => "DeleteChannel",
+            }
+        }
+        ("GET", ["v1", "clusters", arn, "topics", topic, "partitions"]) => {
+            input["clusterArn"] = json!(arn);
+            input["topicName"] = json!(topic);
+            "DescribeTopicPartitions"
+        }
+        (
+            "PUT",
+            [
+                "v1",
+                "clusters",
+                arn,
+                operation @ ("version" | "rebalancing"),
+            ],
+        ) => {
+            input["clusterArn"] = json!(arn);
+            if *operation == "version" {
+                "UpdateClusterKafkaVersion"
+            } else {
+                "UpdateRebalancing"
+            }
+        }
         ("POST", ["api", "v2", "clusters"]) => "CreateClusterV2",
         ("GET", ["api", "v2", "clusters"]) => "ListClustersV2",
         ("GET", ["api", "v2", "clusters", arn]) => {
