@@ -512,7 +512,14 @@ pub fn dispatch(
                 v["ConfigurationSet"] = json!({"Name":n});
                 v["ReputationOptions"]["SendingEnabled"] =
                     v["SendingOptions"]["SendingEnabled"].clone();
-                v.as_object_mut().unwrap().remove("Tags");
+                let attributes = if input.get("ConfigurationSetAttributeNames").is_some() {
+                    strings(input, "ConfigurationSetAttributeNames")?
+                } else { Vec::new() };
+                v.as_object_mut().unwrap().retain(|key, _| key == "ConfigurationSet" || attributes.iter().any(|attribute| {
+                    matches!((*attribute, key.as_str()),
+                        ("eventDestinations", "EventDestinations") | ("trackingOptions", "TrackingOptions") |
+                        ("deliveryOptions", "DeliveryOptions") | ("reputationOptions", "ReputationOptions"))
+                }));
             }
             Ok(v)
         }

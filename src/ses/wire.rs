@@ -383,7 +383,7 @@ pub fn http_context(
         if inbox {
             return inspect(store, &ctx, method, uri);
         }
-        let input = if v2 {
+        let mut input = if v2 {
             let parsed = rest(method, uri, body)?;
             action = parsed.0;
             parsed.1
@@ -405,7 +405,19 @@ pub fn http_context(
             }
             query(body)?
         };
+        if !v2 && matches!(action.as_str(), "CreateConfigurationSetEventDestination" | "UpdateConfigurationSetEventDestination") {
+            let destination = &mut input["EventDestination"];
+            destinations::classic(destination, true)?;
+            let name = destination.as_object_mut().and_then(|v| v.remove("Name"))
+                .ok_or_else(|| invalid("EventDestination.Name is required"))?;
+            input["EventDestinationName"] = name;
+        }
         let mut output = handle(store, &ctx, &action, &input)?;
+        if !v2 && action == "DescribeConfigurationSet" {
+            if let Some(rows) = output["EventDestinations"].as_array_mut() {
+                for row in rows { destinations::classic(row, false)?; }
+            }
+        }
         if v2 && action == "ListConfigurationSets" {
             output["ConfigurationSets"] = json!(
                 output["ConfigurationSets"]
@@ -462,7 +474,8 @@ pub fn http_context(
                     "ConfigurationSetSendingPausedException" | "AccountSendingPausedException" => {
                         "SendingPausedException"
                     }
-                    "ConfigurationSetDoesNotExist" | "TemplateDoesNotExist" => "NotFoundException",
+                    "ConfigurationSetDoesNotExist" | "TemplateDoesNotExist" | "EventDestinationDoesNotExist" => "NotFoundException",
+                    "EventDestinationAlreadyExists" => "AlreadyExistsException",
                     other => other,
                 };
                 let status = if code == "NotFoundException" {

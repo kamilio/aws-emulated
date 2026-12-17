@@ -1,4 +1,4 @@
-//! Configuration-set event destination metadata; no external event delivery.
+//! Shared configuration-set event destinations for SES and SESv2.
 use super::*;
 
 fn definition(input: &Value) -> Result<Value, Error> {
@@ -70,10 +70,10 @@ pub(super) fn handle(db: &Connection, ctx: &Context, action: &str, input: &Value
     let mut rows = set.get("EventDestinations").and_then(Value::as_array).cloned().unwrap_or_default();
     let position = rows.iter().position(|row| row["Name"] == destination_name);
     if action == "CreateConfigurationSetEventDestination" && position.is_some() {
-        return Err(Error::new("AlreadyExistsException", "Event destination already exists"));
+        return Err(Error::new("EventDestinationAlreadyExists", "Event destination already exists"));
     }
     if action != "CreateConfigurationSetEventDestination" && position.is_none() {
-        return Err(Error::new("NotFoundException", "Event destination does not exist"));
+        return Err(Error::new("EventDestinationDoesNotExist", "Event destination does not exist"));
     }
     if action == "DeleteConfigurationSetEventDestination" {
         rows.remove(position.unwrap());
@@ -86,4 +86,30 @@ pub(super) fn handle(db: &Connection, ctx: &Context, action: &str, input: &Value
     set["EventDestinations"] = json!(rows);
     save(db, ctx, "configuration-set", set_name, &set)?;
     Ok(json!({}))
+}
+
+// Classic SES uses different names for the same persisted destination fields.
+pub(super) fn classic(destination: &mut Value, to_v2: bool) -> Result<(), Error> {
+    let object = destination.as_object_mut().ok_or_else(|| invalid("EventDestination must be an object"))?;
+    let (from, to) = if to_v2 { ("SNSDestination", "SnsDestination") } else { ("SnsDestination", "SNSDestination") };
+    if let Some(value) = object.remove(from) { object.insert(to.into(), value); }
+    if let Some(events) = destination["MatchingEventTypes"].as_array_mut() {
+        for event in events {
+            let pairs = [("send", "SEND"), ("reject", "REJECT"), ("bounce", "BOUNCE"),
+                ("complaint", "COMPLAINT"), ("delivery", "DELIVERY"), ("open", "OPEN"),
+                ("click", "CLICK"), ("renderingFailure", "RENDERING_FAILURE")];
+            if let Some((old, new)) = pairs.iter().find(|(old, new)| *event == if to_v2 { *old } else { *new }) {
+                *event = json!(if to_v2 { new } else { old });
+            } else if to_v2 { return Err(invalid("Invalid MatchingEventTypes")); }
+        }
+    }
+    if let Some(dimensions) = destination.get_mut("CloudWatchDestination").and_then(|v| v.get_mut("DimensionConfigurations")).and_then(Value::as_array_mut) {
+        for dimension in dimensions {
+            let pairs = [("messageTag", "MESSAGE_TAG"), ("emailHeader", "EMAIL_HEADER"), ("linkTag", "LINK_TAG")];
+            if let Some((old, new)) = pairs.iter().find(|(old, new)| dimension["DimensionValueSource"] == if to_v2 { *old } else { *new }) {
+                dimension["DimensionValueSource"] = json!(if to_v2 { new } else { old });
+            } else if to_v2 { return Err(invalid("Invalid DimensionValueSource")); }
+        }
+    }
+    Ok(())
 }
