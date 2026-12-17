@@ -85,7 +85,7 @@ fn filtered(input: &Value, values: Vec<Value>, executions: bool) -> Result<Vec<V
                 "TIMED_OUT",
                 "CANCELLING",
                 "CANCELLED",
-                "SKIPPED_OVER",
+                "SKIPPED_OVERLAPPING",
             ]
             .contains(&value)
             {

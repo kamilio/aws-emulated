@@ -98,16 +98,3 @@ def test_history_isolation_missing_and_invalid_filters(history):
         ssm.describe_maintenance_window_executions(WindowId=window, NextToken="invalid")
     with pytest.raises(ClientError):
         ssm.cancel_maintenance_window_execution(**args)
-
-
-def test_cancel_running_history(history):
-    ssm, _, database, _, executions, _, _ = history
-    execution = executions[0]
-    execution["Status"] = "IN_PROGRESS"
-    execution.pop("EndTime")
-    with sqlite3.connect(database) as db:
-        db.execute("UPDATE ssm_window_executions SET document=? WHERE execution_id=?",
-                   (json.dumps(execution), execution["WindowExecutionId"]))
-    args = dict(WindowExecutionId=execution["WindowExecutionId"])
-    assert ssm.cancel_maintenance_window_execution(**args)["WindowExecutionId"] == execution["WindowExecutionId"]
-    assert ssm.get_maintenance_window_execution(**args)["Status"] in ("CANCELLING", "CANCELLED")

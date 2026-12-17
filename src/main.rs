@@ -1055,6 +1055,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else { break };
+                if let Err(error) = ssm::maintenance_windows::tick(&app.store, &app.endpoint) {
+                    tracing::error!(%error, "Maintenance window execution failed");
+                }
                 if let Err(error) = ssm::events::deliver_discovered(&app.store, app.services.as_ref()).await {
                     tracing::error!(%error, "SSM event delivery failed");
                 }

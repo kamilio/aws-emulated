@@ -9,7 +9,7 @@ mod public;
 mod settings;
 mod documents;
 mod inventory;
-mod maintenance_windows;
+pub mod maintenance_windows;
 mod ops_metadata;
 mod ops_items;
 mod authorization;
@@ -83,7 +83,11 @@ fn handle_inner(
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
-        "CreateMaintenanceWindow" | "GetMaintenanceWindow" | "UpdateMaintenanceWindow" | "DeleteMaintenanceWindow" | "DescribeMaintenanceWindows" | "DescribeMaintenanceWindowsForTarget" | "RegisterTargetWithMaintenanceWindow" | "DeregisterTargetFromMaintenanceWindow" | "UpdateMaintenanceWindowTarget" | "DescribeMaintenanceWindowTargets" | "RegisterTaskWithMaintenanceWindow" | "GetMaintenanceWindowTask" | "DescribeMaintenanceWindowTasks" | "UpdateMaintenanceWindowTask" | "DeregisterTaskFromMaintenanceWindow" => maintenance_windows::handle(&tx, ctx, action, input)?,
+        "GetMaintenanceWindowExecution" | "GetMaintenanceWindowExecutionTask"
+        | "GetMaintenanceWindowExecutionTaskInvocation" | "DescribeMaintenanceWindowExecutions"
+        | "DescribeMaintenanceWindowExecutionTasks" | "DescribeMaintenanceWindowExecutionTaskInvocations"
+        | "CancelMaintenanceWindowExecution" => maintenance_windows::history::handle(&tx, ctx, action, input)?,
+        "DescribeMaintenanceWindowSchedule" | "CreateMaintenanceWindow" | "GetMaintenanceWindow" | "UpdateMaintenanceWindow" | "DeleteMaintenanceWindow" | "DescribeMaintenanceWindows" | "DescribeMaintenanceWindowsForTarget" | "RegisterTargetWithMaintenanceWindow" | "DeregisterTargetFromMaintenanceWindow" | "UpdateMaintenanceWindowTarget" | "DescribeMaintenanceWindowTargets" | "RegisterTaskWithMaintenanceWindow" | "GetMaintenanceWindowTask" | "DescribeMaintenanceWindowTasks" | "UpdateMaintenanceWindowTask" | "DeregisterTaskFromMaintenanceWindow" => maintenance_windows::handle(&tx, ctx, action, input)?,
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" if input["ResourceType"] == "MaintenanceWindow" => maintenance_windows::handle(&tx, ctx, action, input)?,
         "PutInventory" | "GetInventory" | "GetInventorySchema" | "ListInventoryEntries" | "DeleteInventory" | "DescribeInventoryDeletions" => inventory::handle(&tx, ctx, action, input)?,
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" if input["ResourceType"] == "Document" => documents::tags(&tx,ctx,action,input)?,

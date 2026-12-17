@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -42,7 +43,7 @@ def invocation(ssm, run, arn, status):
     assert len(tasks) == 1, tasks
     task = tasks[0]
     assert task["TaskArn"] == arn
-    assert task["Type"] == "STEP_FUNCTIONS"
+    assert task["TaskType"] == "STEP_FUNCTIONS"
     assert task["Status"] == status
     assert run["TaskIds"] == [task["TaskExecutionId"]]
     args["TaskId"] = task["TaskExecutionId"]
@@ -125,3 +126,65 @@ def test_cancel_window_stops_running_stepfunctions_execution(emulator):
     result = invocation(ssm, run, arn, "CANCELLED")
     assert result["ExecutionId"] == workflow_arn
     finished(sfn, workflow_arn, status="ABORTED")
+
+
+def test_running_stepfunctions_resumes_before_lower_priority_task(emulator):
+    process, endpoint, _ = emulator()
+    ssm, sfn = client(endpoint), client(endpoint, service="stepfunctions")
+    slow = machine(sfn, {"Wait": {"Type": "Wait", "Seconds": 5, "End": True}}, name="first")["stateMachineArn"]
+    fast = machine(sfn, name="second")["stateMachineArn"]
+    window, task = schedule(ssm, slow, {"first": True})
+    ssm.update_maintenance_window_task(WindowId=window, WindowTaskId=task, Priority=1)
+    ssm.register_task_with_maintenance_window(WindowId=window, TaskArn=fast,
+                                              TaskType="STEP_FUNCTIONS", Priority=2)
+    run = execution(ssm, window, "IN_PROGRESS")
+    workflows = sfn.list_executions(stateMachineArn=slow)["executions"]
+    assert len(workflows) == 1
+    wait_for_history(sfn, workflows[0]["executionArn"], "WaitStateEntered")
+    assert sfn.list_executions(stateMachineArn=fast)["executions"] == []
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    restored = execution(ssm, window, "SUCCESS")
+    assert restored["WindowExecutionId"] == run["WindowExecutionId"]
+    assert restored["TaskIds"] == run["TaskIds"] and len(restored["TaskIds"]) == 2
+    assert len(sfn.list_executions(stateMachineArn=slow)["executions"]) == 1
+    later = sfn.list_executions(stateMachineArn=fast)["executions"]
+    assert len(later) == 1 and later[0]["status"] == "SUCCEEDED"
+
+
+def test_cutoff_keeps_running_workflow_and_blocks_pending_task(emulator):
+    _, endpoint, state = emulator()
+    ssm, sfn = client(endpoint), client(endpoint, service="stepfunctions")
+    slow = machine(sfn, {"Wait": {"Type": "Wait", "Seconds": 3, "End": True}}, name="running")["stateMachineArn"]
+    pending = machine(sfn, name="pending")["stateMachineArn"]
+    window, task = schedule(ssm, slow, {})
+    ssm.update_maintenance_window_task(WindowId=window, WindowTaskId=task, Priority=1,
+                                       CutoffBehavior="CANCEL_TASK")
+    ssm.register_task_with_maintenance_window(WindowId=window, TaskArn=pending,
+                                              TaskType="STEP_FUNCTIONS", Priority=2)
+    run = execution(ssm, window, "IN_PROGRESS")
+    # The minimum window duration is an hour. Move only its stored cutoff into the past.
+    with sqlite3.connect(state) as db:
+        db.execute("UPDATE ssm_window_executions SET document=json_set(document,'$._Cutoff',0) WHERE execution_id=?",
+                   (run["WindowExecutionId"],))
+    result = execution(ssm, window, "TIMED_OUT")
+    args = dict(WindowExecutionId=result["WindowExecutionId"])
+    tasks = ssm.describe_maintenance_window_execution_tasks(**args)["WindowExecutionTaskIdentities"]
+    assert {t["TaskArn"]: t["Status"] for t in tasks} == {slow: "SUCCESS", pending: "TIMED_OUT"}
+    assert not sfn.list_executions(stateMachineArn=pending)["executions"]
+    assert sfn.list_executions(stateMachineArn=slow)["executions"][0]["status"] == "SUCCEEDED"
+
+
+def test_missing_workflow_is_a_failed_invocation(emulator):
+    _, endpoint, _ = emulator()
+    ssm = client(endpoint)
+    arn = "arn:aws:states:us-east-1:000000000000:stateMachine:missing"
+    window, _ = schedule(ssm, arn, {})
+    run = execution(ssm, window, "FAILED")
+    args = dict(WindowExecutionId=run["WindowExecutionId"], TaskId=run["TaskIds"][0])
+    task = ssm.get_maintenance_window_execution_task(**args)
+    assert task["Status"] == "FAILED" and "StateMachineDoesNotExist" in task["StatusDetails"]
+    calls = ssm.describe_maintenance_window_execution_task_invocations(**args)
+    call, = calls["WindowExecutionTaskInvocationIdentities"]
+    assert call["Status"] == "FAILED" and "ExecutionId" not in call

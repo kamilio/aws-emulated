@@ -118,7 +118,9 @@ fn validate(action: &str, input: &Value) -> Result<(), Error> {
     }
     if matches!(
         action,
-        "RegisterTargetWithMaintenanceWindow" | "DescribeMaintenanceWindowsForTarget"
+        "RegisterTargetWithMaintenanceWindow"
+            | "DescribeMaintenanceWindowsForTarget"
+            | "DescribeMaintenanceWindowSchedule"
     ) && let Some(v) = input.get("ResourceType")
     {
         if v != "INSTANCE" && v != "RESOURCE_GROUP" {
@@ -309,12 +311,18 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
         save(db, ctx, &doc)?;
         return Ok(json!({"WindowId":id}));
     }
+    let schedule = action == "DescribeMaintenanceWindowSchedule";
     if matches!(
         action,
         "DescribeMaintenanceWindows" | "DescribeMaintenanceWindowsForTarget"
-    ) {
-        let by_target = action == "DescribeMaintenanceWindowsForTarget";
-        let filters = filters(input, false)?;
+    ) || (schedule && input.get("WindowId").is_none())
+    {
+        let by_target = action != "DescribeMaintenanceWindows";
+        let filters = if schedule {
+            vec![]
+        } else {
+            filters(input, false)?
+        };
         if by_target && (input.get("Targets").is_none() || input.get("ResourceType").is_none()) {
             return Err(invalid("Targets and ResourceType are required"));
         }
@@ -357,7 +365,11 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
                                 )
                         });
                 if found {
-                    values.push(project(&doc, &["WindowId", "Name"]));
+                    values.push(if schedule {
+                        doc
+                    } else {
+                        project(&doc, &["WindowId", "Name"])
+                    });
                 }
             } else {
                 timing::annotate(&mut doc)?;
@@ -365,8 +377,6 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
                     .expect("document")
                     .retain(|k, _| !k.starts_with('_'));
                 for key in [
-                    "_Targets",
-                    "_Tasks",
                     "Tags",
                     "CreatedDate",
                     "ModifiedDate",
@@ -376,6 +386,9 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
                 }
                 values.push(doc);
             }
+        }
+        if schedule {
+            return timing::describe(ctx, input, &values);
         }
         return paginate(ctx, action, input, values, "WindowIdentities");
     }
@@ -399,14 +412,12 @@ fn execute(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
         return tasks::handle(db, ctx, action, input, &mut doc);
     }
     match action {
-        "DescribeMaintenanceWindowSchedule" => timing::describe(ctx, input, &doc),
+        "DescribeMaintenanceWindowSchedule" => timing::describe(ctx, input, &[doc]),
         "GetMaintenanceWindow" => {
             timing::annotate(&mut doc)?;
             doc.as_object_mut()
                 .expect("document")
                 .retain(|k, _| !k.starts_with('_'));
-            doc.as_object_mut().expect("document").remove("_Targets");
-            doc.as_object_mut().expect("document").remove("_Tasks");
             doc.as_object_mut().expect("document").remove("Tags");
             Ok(doc)
         }

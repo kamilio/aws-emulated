@@ -54,3 +54,21 @@ def test_invalid_schedule(emulator, schedule, extra):
     with pytest.raises(ClientError) as error:
         create(client(endpoint), schedule, **extra)
     assert error.value.response["Error"]["Code"] == "ValidationException"
+
+
+def test_schedule_by_target_pages_simultaneous_windows(emulator):
+    _, endpoint, _ = emulator()
+    ssm = client(endpoint)
+    when = datetime.now(timezone.utc) + timedelta(days=1)
+    schedule = f"at({when:%Y-%m-%dT%H:%M:%S})"
+    target = dict(ResourceType="INSTANCE", Targets=[dict(Key="tag:Group", Values=["cleanup"])])
+    ids = [create(ssm, schedule) for _ in range(3)]
+    for window in ids[:2]:
+        ssm.register_target_with_maintenance_window(WindowId=window, **target)
+    first = ssm.describe_maintenance_window_schedule(**target, MaxResults=1)
+    second = ssm.describe_maintenance_window_schedule(**target, MaxResults=1, NextToken=first["NextToken"])
+    assert "NextToken" not in second
+    assert [row["WindowId"] for page in (first, second)
+            for row in page["ScheduledWindowExecutions"]] == sorted(ids[:2])
+    with pytest.raises(ClientError):
+        ssm.describe_maintenance_window_schedule(WindowId=ids[2], NextToken=first["NextToken"])

@@ -2127,6 +2127,16 @@ impl Store {
                 account TEXT NOT NULL, region TEXT NOT NULL, window_id TEXT NOT NULL, document TEXT NOT NULL,
                 PRIMARY KEY(account,region,window_id)
             );
+            CREATE INDEX IF NOT EXISTS ssm_window_due ON ssm_maintenance_windows(
+                CASE WHEN json_type(document,'$._Due') IS NULL THEN 0 ELSE json_extract(document,'$._Due') END) WHERE json_extract(document,'$.Enabled')=1;
+            CREATE TABLE IF NOT EXISTS ssm_window_executions(
+                account TEXT NOT NULL, region TEXT NOT NULL, window_id TEXT NOT NULL,
+                execution_id TEXT NOT NULL, document TEXT NOT NULL,
+                PRIMARY KEY(account,region,execution_id)
+            );
+            CREATE INDEX IF NOT EXISTS ssm_window_history ON ssm_window_executions(account,region,window_id);
+            CREATE INDEX IF NOT EXISTS ssm_window_active ON ssm_window_executions(json_extract(document,'$.Status'))
+                WHERE json_extract(document,'$.Status') IN ('IN_PROGRESS','CANCELLING');
             CREATE TABLE IF NOT EXISTS ssm_maintenance_window_tokens(
                 account TEXT NOT NULL, region TEXT NOT NULL, action TEXT NOT NULL, token TEXT NOT NULL,
                 request TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(account,region,action,token)

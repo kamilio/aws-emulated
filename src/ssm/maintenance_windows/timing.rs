@@ -80,8 +80,9 @@ pub(crate) fn next(window: &Value, after: f64) -> Result<Option<f64>, Error> {
         };
         match schedule {
             Schedule::Rate(seconds) => {
-                let anchor =
-                    start.unwrap_or_else(|| window["CreatedDate"].as_f64().unwrap_or(after));
+                let anchor = start
+                    .unwrap_or_else(|| window["CreatedDate"].as_f64().unwrap_or(after))
+                    .floor();
                 let count = ((lower - anchor) / seconds).floor() + 1.0;
                 Some(anchor + count.max(0.0) * seconds)
             }
@@ -132,7 +133,7 @@ pub(super) fn annotate(window: &mut Value) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn describe(ctx: &Context, input: &Value, window: &Value) -> Result<Value, Error> {
+pub(super) fn describe(ctx: &Context, input: &Value, windows: &[Value]) -> Result<Value, Error> {
     let mut lower = timestamp();
     let mut upper = lower + 365.0 * 86400.0;
     if let Some(filters) = input.get("Filters") {
@@ -158,24 +159,71 @@ pub(super) fn describe(ctx: &Context, input: &Value, window: &Value) -> Result<V
             }
         }
     }
-    let mut values = Vec::new();
-    while values.len() < 10000 {
-        let Some(value) = next(window, lower)? else {
-            break;
+    let limit = match input.get("MaxResults") {
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("Invalid MaxResults"))?
+            .min(100),
+        None => 100,
+    };
+    let binding = json!([
+        ctx.account,
+        ctx.region,
+        input["WindowId"],
+        input["ResourceType"],
+        input["Targets"],
+        input["Filters"]
+    ]);
+    let mut last = "";
+    let cursor: Value;
+    if let Some(token) = input.get("NextToken") {
+        let bad = || Error::new("InvalidNextToken", "Invalid schedule cursor");
+        let bytes = STANDARD
+            .decode(token.as_str().ok_or_else(bad)?)
+            .map_err(|_| bad())?;
+        cursor = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        if cursor["Query"] != binding {
+            return Err(bad());
+        }
+        lower = cursor["Time"]
+            .as_f64()
+            .filter(|t| *t > 0.0 && *t < 253402300800.0)
+            .ok_or_else(bad)?;
+        last = cursor["WindowId"].as_str().ok_or_else(bad)?;
+    }
+    // Page by time and window ID so simultaneous schedules survive page boundaries.
+    let mut queue = BTreeSet::new();
+    for (index, window) in windows.iter().enumerate() {
+        let after = if !last.is_empty() && required(window, "WindowId")? > last {
+            lower - 0.001
+        } else {
+            lower
         };
-        if value >= upper {
+        if let Some(t) = next(window, after)?.filter(|t| *t < upper) {
+            queue.insert(((t * 1000.0).round() as i64, index));
+        }
+    }
+    let mut values = Vec::new();
+    let mut result = json!({});
+    while let Some((time, index)) = queue.pop_first() {
+        let window = &windows[index];
+        let time = time as f64 / 1000.0;
+        values.push(json!({"WindowId":window["WindowId"],"Name":window["Name"],"ExecutionTime":formatted(time)}));
+        if let Some(t) = next(window, time)?.filter(|t| *t < upper) {
+            queue.insert(((t * 1000.0).round() as i64, index));
+        }
+        if values.len() as u64 == limit {
+            if !queue.is_empty() {
+                result["NextToken"] = json!(STANDARD.encode(serde_json::to_vec(
+                    &json!({"Time":time,"WindowId":window["WindowId"],"Query":binding})
+                )?));
+            }
             break;
         }
-        values.push(json!({"WindowId":window["WindowId"], "Name":window["Name"], "ExecutionTime":formatted(value)}));
-        lower = value;
     }
-    paginate(
-        ctx,
-        "DescribeMaintenanceWindowSchedule",
-        input,
-        values,
-        "ScheduledWindowExecutions",
-    )
+    result["ScheduledWindowExecutions"] = Value::Array(values);
+    Ok(result)
 }
 
 #[cfg(test)]
