@@ -553,7 +553,7 @@ pub(super) fn task_failure(
                         .as_f64()
                         .unwrap_or(2.0)
                         .powf(attempt as f64))
-                .min(retry["MaxDelaySeconds"].as_f64().unwrap_or(99999999.0));
+                .min(retry["MaxDelaySeconds"].as_f64().unwrap_or(f64::INFINITY));
                 if retry["JitterStrategy"] == "FULL" {
                     delay *= uuid::Uuid::new_v4().as_u128() as f64 / u128::MAX as f64;
                 }

@@ -342,8 +342,8 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
                                 .map_err(|e| bad(e.message))?;
                             }
                         } else {
-                            for key in ["IntervalSeconds", "MaxDelaySeconds"] {
-                                if entry.get(key).is_some_and(|v| !positive(v, 99999999)) {
+                            for (key, maximum) in [("IntervalSeconds", 99999999), ("MaxDelaySeconds", 31622400)] {
+                                if entry.get(key).is_some_and(|v| !positive(v, maximum)) {
                                     return Err(bad(format!("Invalid {key}")));
                                 }
                             }
