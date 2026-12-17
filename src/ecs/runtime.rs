@@ -1868,6 +1868,9 @@ pub(super) fn validate_run(db: &Connection, ctx: &Context, input: &Value, defini
         if !overrides.is_object() {
             return Err(invalid("Invalid overrides"));
         }
+        if overrides.to_string().chars().count() > 8192 {
+            return Err(invalid("Overrides must not exceed 8192 characters"));
+        }
         if overrides
             .as_object()
             .expect("object")
@@ -1887,6 +1890,11 @@ pub(super) fn validate_run(db: &Connection, ctx: &Context, input: &Value, defini
                 .as_array()
                 .ok_or_else(|| invalid("Invalid container overrides"))?
             {
+                // ECS allows an empty override; a name is required only when
+                // overriding container settings.
+                if container.as_object().is_some_and(|v| v.is_empty()) {
+                    continue;
+                }
                 for field in ["cpu", "memory", "memoryReservation"] {
                     if let Some(v) = container.get(field)
                         && !v.as_u64().is_some_and(|v| field == "cpu" || v > 0)
