@@ -906,6 +906,10 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(bucket,key,version)
             );
+            CREATE TABLE IF NOT EXISTS s3_renames (
+                bucket TEXT NOT NULL REFERENCES s3_buckets(name) ON DELETE CASCADE,
+                token TEXT NOT NULL, request TEXT NOT NULL, PRIMARY KEY(bucket,token)
+            );
             CREATE TABLE IF NOT EXISTS s3_annotations (
                 object_id INTEGER NOT NULL REFERENCES s3_objects(id) ON DELETE CASCADE,
                 name TEXT NOT NULL, body BLOB NOT NULL, size INTEGER NOT NULL,

@@ -3,6 +3,7 @@ mod audit;
 mod acl;
 mod annotations;
 mod storage;
+mod rename;
 mod torrent;
 mod select;
 mod chunked;
@@ -339,9 +340,13 @@ fn dispatch(
                 &location
             };
             let mut configuration = json!({"identity":uuid::Uuid::new_v4().to_string(), "kms_source":encryption::owner(&tx)?});
+            if bucket.ends_with("--x-s3") && body.is_empty() {
+                return Err(invalid("Directory buckets require a zone and bucket configuration"));
+            }
             acl::create(&ctx.account, headers, &mut configuration)?;
             if !body.is_empty() {
                 let document = xml(body)?;
+                rename::configure(bucket, &document, headers, &mut configuration)?;
                 if document.descendants().any(|n| n.has_tag_name("Tags")) {
                     validate_tags(&document, 50)?;
                     configuration["tagging"] = json!(format!(
@@ -370,6 +375,12 @@ fn dispatch(
         let before=metrics::before_delete(&tx,method,bucket,key,&query,&config)?;
         let operation = if method == Method::OPTIONS {
             cors::preflight(&config, headers)
+        } else if query.contains_key("renameObject") {
+            if method != Method::PUT || !body.is_empty() || query.keys().any(|k| k != "renameObject" && !auth_query(k)) {
+                Err(invalid("Invalid RenameObject request"))
+            } else {
+                rename::apply(&tx, bucket, key, &config, headers)
+            }
         } else if key.is_empty() {
             bucket_operation(
                 &tx, ctx, method, bucket, &region, &query, headers, &config, body,
@@ -658,6 +669,9 @@ fn bucket_operation(
             } else {
                 let document = xml(body)?;
                 match operation {
+                    "object-lock" | "versioning" if config.get("directory_zone").is_some() => {
+                        return Err(invalid("Directory buckets do not support versioning or object lock"));
+                    }
                     "object-lock" => object_lock::configuration(&config, body)?,
                     "versioning" => {
                         object_lock::prevent_suspension(&config, text(&document, "Status"))?;
@@ -1229,7 +1243,7 @@ fn object_operation(
         let source = copy.then(|| copy_source(db, bucket, headers, true, prepared)).transpose()?;
         let copied_annotations=source.as_ref().map(|source|annotations::snapshot(db,headers,bucket,key,source)).transpose()?.flatten();
         let data = if let Some(source) = &source {
-            if !headers.contains_key(storage::HEADER) {
+            if !stored_headers.contains_key(storage::HEADER) {
                 if let Some(class) = source.headers.get(storage::HEADER) { stored_headers.insert(storage::HEADER.into(), class.clone()); }
             }
             if header(headers, "x-amz-metadata-directive") != "REPLACE" {
@@ -1716,7 +1730,14 @@ fn metadata(
     if let Some(location) = stored.get("x-amz-website-redirect-location") {
         website::validate_object_redirect(location)?;
     }
-    if headers.contains_key(storage::HEADER) { stored.insert(storage::HEADER.into(), storage::normalize(header(headers, storage::HEADER))?); }
+    if config.get("directory_zone").is_some() {
+        if headers.contains_key(storage::HEADER) && header(headers, storage::HEADER) != "EXPRESS_ONEZONE" {
+            return Err(s3_error(StatusCode::BAD_REQUEST, "InvalidStorageClass", "Expected EXPRESS_ONEZONE"));
+        }
+        stored.insert(storage::HEADER.into(), "EXPRESS_ONEZONE".into());
+    } else if headers.contains_key(storage::HEADER) {
+        stored.insert(storage::HEADER.into(), storage::normalize(header(headers, storage::HEADER))?);
+    }
     object_lock::metadata(headers, config, &mut stored)?;
     stored
         .entry("content-type".into())
@@ -2564,7 +2585,8 @@ fn bucket_key<'a>(
     let virtual_bucket = endpoint
         .host_str()
         .and_then(|base| host.strip_suffix(&format!(".{base}")))
-        .or_else(|| host.split_once(".s3.").map(|(bucket, _)| bucket));
+        .or_else(|| host.split_once(".s3.").map(|(bucket, _)| bucket))
+        .or_else(|| host.split_once(".s3express-").map(|(bucket, _)| bucket));
     let (bucket, key) = if let Some(bucket) = virtual_bucket {
         (bucket, path)
     } else {
