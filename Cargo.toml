@@ -74,7 +74,7 @@ rdsdata = ["dep:ipnet", "dep:bigdecimal", "dep:mysql_async", "discovery", "dep:t
 rds = ["dep:sha2", "dep:tokio-rustls", "dep:base64", "dep:quick-xml", "dep:chrono", "dep:nix", "tokio/process"]
 logs = ["dep:csv", "dep:chrono-tz", "dep:croner", "axum/http2", "dep:crc", "dep:futures-util", "dep:ipnet", "dep:flate2", "dep:sha2", "dep:base64", "dep:chrono", "dep:regex", "dep:bigdecimal", "serde_json/arbitrary_precision"]
 
-cloudwatch = ["dep:regex", "dep:chrono-tz", "dep:croner", "dep:prost", "dep:base64", "dep:chrono", "dep:sha2", "dep:flate2", "dep:ciborium"]
+cloudwatch = ["dep:regex", "dep:chrono-tz", "dep:croner", "dep:prost", "dep:base64", "dep:chrono", "dep:sha2", "dep:flate2", "dep:ciborium", "dep:png", "dep:font8x8"]
 
 eventbridge = ["dep:croner", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision"]
 
@@ -120,6 +120,8 @@ serde_json_path = { version = "0.7", optional = true }
 croner = { version = "5", optional = true }
 ciborium = { version = "0.2", optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
+font8x8 = { version = "0.3", optional = true }
+png = { version = "0.18", optional = true }
 axum = "0.8"
 hyper = { version = "1", features = ["client", "http1"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }

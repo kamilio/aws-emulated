@@ -9,6 +9,7 @@ pub mod alarms;
 pub mod cbor;
 pub(crate) mod contributors;
 mod dashboards;
+mod widget;
 mod query_definitions;
 mod insights;
 mod logs;
@@ -157,6 +158,7 @@ pub fn handle_discovered(
 }
 
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    if action == "GetMetricWidgetImage" { return widget::handle(store,ctx,input); }
     if !input.is_object() {
         return Err(invalid("Input must be an object"));
     }

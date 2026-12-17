@@ -208,17 +208,43 @@ pub(super) fn handle(
                 return Err(Error::unsupported("X-Ray sampling boost statistics"));
             }
             let records = list(input, "SamplingStatisticsDocuments", 25)?;
+            db.execute("DELETE FROM xray_sampling_statistics WHERE account=?1 AND region=?2 AND timestamp<?3",params![ctx.account,ctx.region,clock-300.0])?;
             let mut targets = Vec::new();
             let mut rejected = Vec::new();
             for record in records {
                 let name = required(record, "RuleName")?;
-                for key in ["RequestCount", "SampledCount", "BorrowCount"] {
-                    if record.get(key).is_some() && record[key].as_u64().is_none() {
-                        return Err(invalid(format!("{key} must be nonnegative")));
-                    }
+                let client = required(record, "ClientID")?;
+                if client.len() != 24 || !client.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(invalid("ClientID must contain 24 hexadecimal characters"));
                 }
+                let timestamp = number(record, "Timestamp")?;
+                if timestamp < 0.0 || timestamp > clock + 60.0 {
+                    return Err(invalid("Invalid sampling statistics timestamp"));
+                }
+                let requests = record["RequestCount"]
+                    .as_i64()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| invalid("RequestCount must be nonnegative"))?;
+                let sampled = record["SampledCount"]
+                    .as_i64()
+                    .filter(|n| *n >= 0 && *n <= requests)
+                    .ok_or_else(|| invalid("SampledCount must be between zero and RequestCount"))?;
+                let borrowed = record
+                    .get("BorrowCount")
+                    .map(|v| {
+                        v.as_i64()
+                            .filter(|n| *n >= 0 && *n <= sampled)
+                            .ok_or_else(|| {
+                                invalid("BorrowCount must be between zero and SampledCount")
+                            })
+                    })
+                    .transpose()?
+                    .unwrap_or(0);
                 match load(db,ctx,name) {
-                    Ok(record)=>targets.push(json!({"RuleName":name,"FixedRate":record["SamplingRule"]["FixedRate"],"ReservoirQuota":record["SamplingRule"]["ReservoirSize"],"ReservoirQuotaTTL":clock+10.0,"Interval":10})),
+                    Ok(rule)=>{
+                        if timestamp>=clock-300.0 {db.execute("INSERT INTO xray_sampling_statistics(account,region,rule,client,timestamp,requests,sampled,borrowed) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(account,region,rule,client,timestamp) DO UPDATE SET requests=excluded.requests,sampled=excluded.sampled,borrowed=excluded.borrowed",params![ctx.account,ctx.region,name,client,timestamp,requests,sampled,borrowed])?;}
+                        targets.push(json!({"RuleName":name,"FixedRate":rule["SamplingRule"]["FixedRate"],"ReservoirQuota":rule["SamplingRule"]["ReservoirSize"],"ReservoirQuotaTTL":clock+10.0,"Interval":10}));
+                    },
                     Err(error) if error.code=="InvalidRequestException"=>rejected.push(json!({"RuleName":name,"ErrorCode":"RuleNotFound","Message":"Sampling rule does not exist"})),
                     Err(error)=>return Err(error),
                 }
@@ -227,6 +253,47 @@ pub(super) fn handle(
             Ok(
                 json!({"SamplingTargetDocuments":targets,"UnprocessedStatistics":rejected,"LastRuleModification":modified}),
             )
+        }
+        "GetSamplingStatisticSummaries" => {
+            // The console reports 10-second windows. Keep the latest five minutes locally.
+            let scope = json!([ctx.account, ctx.region, "sampling-statistics"]);
+            let after = cursor(input, &scope)?;
+            let at = after
+                .as_ref()
+                .map(|v| v["at"].as_f64().ok_or_else(|| invalid("Invalid NextToken")))
+                .transpose()?
+                .unwrap_or(clock);
+            if !at.is_finite() || at > clock + 60.0 {
+                return Err(invalid("Invalid NextToken"));
+            }
+            let boundary = after
+                .as_ref()
+                .map(|v| {
+                    v["window"]
+                        .as_i64()
+                        .ok_or_else(|| invalid("Invalid NextToken"))
+                })
+                .transpose()?;
+            let name = after
+                .as_ref()
+                .map(|v| {
+                    v["name"]
+                        .as_str()
+                        .ok_or_else(|| invalid("Invalid NextToken"))
+                })
+                .transpose()?;
+            let mut stmt=db.prepare("SELECT rule,CAST(timestamp/10 AS INTEGER)*10 AS window,sum(requests),sum(sampled),sum(borrowed) FROM xray_sampling_statistics WHERE account=?1 AND region=?2 AND timestamp>=?3 AND timestamp<=?4 GROUP BY rule,window HAVING (?5 IS NULL OR window<?5 OR (window=?5 AND rule>?6)) ORDER BY window DESC,rule LIMIT 101")?;
+            let rows=stmt.query_map(params![ctx.account,ctx.region,at-300.0,at,boundary,name],|r|Ok(json!({"RuleName":r.get::<_,String>(0)?,"Timestamp":r.get::<_,i64>(1)?,"RequestCount":r.get::<_,i64>(2)?,"SampledCount":r.get::<_,i64>(3)?,"BorrowCount":r.get::<_,i64>(4)?})))?.collect::<Result<Vec<_>,_>>()?;
+            let mut result =
+                json!({"SamplingStatisticSummaries":rows.iter().take(100).collect::<Vec<_>>()});
+            if rows.len() > 100 {
+                let last = &rows[99];
+                result["NextToken"] = token(
+                    &scope,
+                    &json!({"at":at,"window":last["Timestamp"],"name":last["RuleName"]}),
+                );
+            }
+            Ok(result)
         }
         "TagResource" | "UntagResource" | "ListTagsForResource" => {
             let resource = required(input, "ResourceARN")?;

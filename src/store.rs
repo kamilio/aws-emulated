@@ -491,7 +491,14 @@ impl Store {
             CREATE INDEX IF NOT EXISTS xray_group_trace_lookup ON xray_group_traces(account,region,trace);
             CREATE TABLE IF NOT EXISTS xray_segments(account TEXT NOT NULL,region TEXT NOT NULL,trace TEXT NOT NULL,id TEXT NOT NULL,start REAL NOT NULL,end REAL NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,trace,id),FOREIGN KEY(account,region,trace) REFERENCES xray_traces(account,region,id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS xray_sampling_state(account TEXT NOT NULL,region TEXT NOT NULL,modified REAL NOT NULL,PRIMARY KEY(account,region));
-            CREATE TABLE IF NOT EXISTS xray_sampling_rules(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,name));")?;
+            CREATE TABLE IF NOT EXISTS xray_sampling_rules(account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(account,region,name));
+            CREATE TABLE IF NOT EXISTS xray_sampling_statistics(
+                account TEXT NOT NULL,region TEXT NOT NULL,rule TEXT NOT NULL,client TEXT NOT NULL,
+                timestamp REAL NOT NULL,requests INTEGER NOT NULL,sampled INTEGER NOT NULL,borrowed INTEGER NOT NULL,
+                PRIMARY KEY(account,region,rule,client,timestamp),
+                FOREIGN KEY(account,region,rule) REFERENCES xray_sampling_rules(account,region,name) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS xray_sampling_window ON xray_sampling_statistics(account,region,timestamp);")?;
         #[cfg(feature = "ses")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ses_resources(account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(account,region,kind,name));
             CREATE TABLE IF NOT EXISTS ses_messages(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);

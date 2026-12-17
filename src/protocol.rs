@@ -29,7 +29,25 @@ pub struct Request {
     pub cbor: bool,
 }
 
+#[cfg(feature = "cloudwatch")]
+pub fn widget_png(body: &Value) -> Response {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    match body["MetricWidgetImage"].as_str().and_then(|s| STANDARD.decode(s).ok()) {
+        Some(bytes) => ([
+            ("content-type", "image/png".to_owned()),
+            ("x-amzn-requestid", crate::request_metadata::id()),
+        ], bytes).into_response(),
+        None => respond("cloudwatch", "GetMetricWidgetImage", true, Err(Error::internal("Invalid metric widget image"))),
+    }
+}
+
 impl Request {
+    #[cfg(feature = "cloudwatch")]
+    pub fn raw_widget(&self) -> bool {
+        self.query && self.service == "cloudwatch" && self.action == "GetMetricWidgetImage"
+            && self.input["OutputFormat"] == "image/png"
+    }
+
     pub fn parse(
         method: &Method,
         uri: &Uri,

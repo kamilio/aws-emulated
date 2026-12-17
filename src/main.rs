@@ -2235,6 +2235,9 @@ async fn dispatch(
         if let Err(error) = aws_mock::cloudtrail_capture::management(&app.store, &context, "cloudwatch", &request.action, result.as_ref().err()) {
             tracing::error!(%error, "CloudTrail CloudWatch GET capture failed");
         }
+        if request.raw_widget() && let Ok(body) = &result {
+            return protocol::widget_png(body);
+        }
         return protocol::respond("cloudwatch", &request.action, true, result);
     }
     #[cfg(feature = "lambda")]
@@ -2393,11 +2396,17 @@ async fn dispatch(
         }
     };
     let credentials = context.resolve_credentials(&app.store, &headers, &uri);
+    #[cfg(feature = "cloudwatch")]
+    let raw_widget = request.raw_widget();
     let respond = |result: Result<serde_json::Value, aws_mock::Error>| {
         #[cfg(feature = "ecs")]
         let result = result.map(|value| if app.native_aws {
             aws_mock::ecs::endpoints::present(&request.service, &context, value)
         } else { value });
+        #[cfg(feature = "cloudwatch")]
+        if raw_widget && let Ok(body) = &result {
+            return protocol::widget_png(body);
+        }
         #[cfg(feature = "cloudwatch")]
         if request.cbor {
             return aws_mock::cloudwatch::cbor::respond(&request.action, result);

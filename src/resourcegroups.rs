@@ -9,6 +9,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+mod query;
+
 const RESOURCE: &str = "AWS::EC2::CapacityReservation";
 const POOL: &str = "AWS::EC2::CapacityReservationPool";
 const GENERIC: &str = "AWS::ResourceGroups::Generic";
@@ -168,12 +170,21 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     if !valid_name(name) || name.to_ascii_lowercase().starts_with("aws") {
         return Err(bad("Invalid or reserved group name"));
     }
-    for field in ["ResourceQuery", "Criticality", "Owner", "DisplayName"] {
+    for field in ["Criticality", "Owner", "DisplayName"] {
         if input.get(field).is_some() {
             return Err(bad("Unsupported parameter for this operation"));
         }
     }
-    let configuration = configuration(&input["Configuration"])?;
+    let resource_query = input.get("ResourceQuery");
+    if resource_query.is_some() && input.get("Configuration").is_some() {
+        return Err(bad("Specify ResourceQuery or Configuration, not both"));
+    }
+    let configuration = if let Some(query) = resource_query {
+        query::parse(query)?;
+        None
+    } else {
+        Some(configuration(&input["Configuration"])?)
+    };
     let tags = tags(input.get("Tags"))?;
     let mut group = json!({"Name":name,"GroupArn":arn(ctx,name)});
     if input.get("Description").is_some() {
@@ -195,7 +206,14 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         return Err(bad("A resource group with this name already exists"));
     }
     let generation = uuid::Uuid::new_v4().to_string();
-    let response = json!({"Group":group,"Tags":tags,"GroupConfiguration":{"Configuration":configuration,"Status":"UPDATE_COMPLETE"}});
+    let mut response = json!({"Group":group,"Tags":tags});
+    if let Some(configuration) = configuration {
+        response["GroupConfiguration"] =
+            json!({"Configuration":configuration,"Status":"UPDATE_COMPLETE"});
+    }
+    if let Some(query) = resource_query {
+        response["ResourceQuery"] = query.clone();
+    }
     let mut doc = response.clone();
     doc["generation"] = json!(generation);
     doc["members"] = json!([]);
@@ -428,10 +446,83 @@ pub async fn handle(
     if !input.is_object() {
         return Err(bad("A JSON object is required"));
     }
+    if action == "SearchResources" || action == "ListGroupResources" {
+        let doc = if action == "ListGroupResources" {
+            Some(selected(&*store.lock()?, ctx, input)?)
+        } else {
+            None
+        };
+        let resource_query = if let Some(doc) = &doc {
+            doc.get("ResourceQuery")
+        } else {
+            Some(&input["ResourceQuery"])
+        };
+        if let Some(resource_query) = resource_query {
+            let parsed = query::parse(resource_query)?;
+            let mut rows = query::search(store, ctx, &parsed, discovery).await?;
+            if let Some(filters) = input.get("Filters") {
+                let filters = filters
+                    .as_array()
+                    .ok_or_else(|| bad("Filters must be an array"))?;
+                for filter in filters {
+                    if filter["Name"] != "resource-type"
+                        || !filter["Values"]
+                            .as_array()
+                            .is_some_and(|v| !v.is_empty() && v.iter().all(Value::is_string))
+                    {
+                        return Err(bad("Invalid resource-type filter"));
+                    }
+                    rows.retain(|r| {
+                        filter["Values"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&r["ResourceType"])
+                    });
+                }
+            }
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            if let Some(original) = &doc {
+                let current = selected(&tx, ctx, input)?;
+                if current["generation"] != original["generation"]
+                    || current["ResourceQuery"] != original["ResourceQuery"]
+                {
+                    return Err(bad("Group query changed during lookup"));
+                }
+            }
+            let scope = json!([
+                action,
+                doc.as_ref().map(|d| &d["generation"]),
+                parsed,
+                input.get("Filters")
+            ])
+            .to_string();
+            let mut result = query::response(
+                query::page(&tx, ctx, &scope, input, rows)?,
+                "ResourceIdentifiers",
+            );
+            if action == "ListGroupResources" {
+                result["Resources"] = json!(
+                    result["ResourceIdentifiers"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|id| json!({"Identifier":id}))
+                        .collect::<Vec<_>>()
+                );
+            }
+            result["QueryErrors"] = json!([]);
+            tx.commit()?;
+            return Ok(result);
+        }
+    }
     if action == "GroupResources" {
         text(input, "Group")?;
         let arns = resource_arns(input)?;
         let original = selected(&*store.lock()?, ctx, input)?;
+        if original.get("ResourceQuery").is_some() {
+            return Err(bad("Query group membership is managed by resource tags"));
+        }
         let mut succeeded = Vec::new();
         let mut failed = Vec::new();
         for arn in arns {
@@ -482,17 +573,27 @@ pub async fn handle(
     let result = match action {
         "CreateGroup" => create(&tx, ctx, input)?,
         "GetGroup" => json!({"Group":selected(&tx,ctx,input)?["Group"]}),
-        "GetGroupQuery" => {
-            selected(&tx, ctx, input)?;
-            return Err(bad(
-                "A service-configured capacity pool has no resource query",
-            ));
+        "ListGroups" => query::groups(&tx, ctx, input)?,
+        "GetGroupQuery" | "UpdateGroupQuery" => {
+            let mut doc = selected(&tx, ctx, input)?;
+            if doc.get("ResourceQuery").is_none() {
+                return Err(bad("Service-configured groups have no resource query"));
+            }
+            if action == "UpdateGroupQuery" {
+                query::parse(&input["ResourceQuery"])?;
+                doc["ResourceQuery"] = input["ResourceQuery"].clone();
+                save(&tx, ctx, &doc)?;
+            }
+            json!({"GroupQuery":{"GroupName":doc["Group"]["Name"],"ResourceQuery":doc["ResourceQuery"]}})
         }
         "GetGroupConfiguration" => {
             json!({"GroupConfiguration":selected(&tx,ctx,input)?["GroupConfiguration"]})
         }
         "PutGroupConfiguration" => {
             let mut doc = selected(&tx, ctx, input)?;
+            if doc.get("ResourceQuery").is_some() {
+                return Err(bad("Query groups cannot have a service configuration"));
+            }
             doc["GroupConfiguration"]["Configuration"] = configuration(&input["Configuration"])?;
             save(&tx, ctx, &doc)?;
             json!({})
@@ -557,6 +658,9 @@ pub async fn handle(
             text(input, "Group")?;
             let requested = resource_arns(input)?;
             let mut doc = selected(&tx, ctx, input)?;
+            if doc.get("ResourceQuery").is_some() {
+                return Err(bad("Query group membership is managed by resource tags"));
+            }
             let members = doc["members"].as_array_mut().expect("members");
             let mut succeeded = Vec::new();
             let mut failed = Vec::new();
@@ -628,6 +732,23 @@ pub async fn http(
         if !input.is_object() {
             return Err(bad("The request must contain a JSON object"));
         }
+        if uri.path() == "/groups-list" {
+            for (key, value) in
+                url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            {
+                match key.as_ref() {
+                    "maxResults" => {
+                        input["MaxResults"] = json!(
+                            value
+                                .parse::<u64>()
+                                .map_err(|_| bad("Invalid maxResults"))?
+                        )
+                    }
+                    "nextToken" => input["NextToken"] = json!(value),
+                    _ => {}
+                }
+            }
+        }
         let action = if let Some(encoded) = uri
             .path()
             .strip_prefix("/resources/")
@@ -649,6 +770,9 @@ pub async fn http(
             }
             match uri.path() {
                 "/groups" => "CreateGroup",
+                "/groups-list" => "ListGroups",
+                "/resources/search" => "SearchResources",
+                "/update-group-query" => "UpdateGroupQuery",
                 "/get-group" => "GetGroup",
                 "/delete-group" => "DeleteGroup",
                 "/group-resources" => "GroupResources",

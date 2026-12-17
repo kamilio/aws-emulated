@@ -299,7 +299,8 @@ def test_query_get_signing_scope_overrides_json_targets_and_preserves_xml_errors
     status, root = call({'Action': 'GetMetricStatistics', 'StartTime': 'invalid'})
     assert status == 400
     assert root.tag.endswith('ErrorResponse')
-    # A modeled operation stays explicitly unsupported until it is implemented.
+    # Implemented operations preserve XML validation errors for missing inputs.
     status, root = call({'Action': 'GetMetricWidgetImage'})
-    assert status == 501
-    assert [node.text for node in root.iter() if node.tag.endswith('}Code')] == ['NotImplemented']
+    assert status == 400
+    assert [node.text for node in root.iter() if node.tag.endswith('}Code')] == ['InvalidParameterValue']
+    assert [node.text for node in root.iter() if node.tag.endswith('}Message')] == ['MetricWidget is required']

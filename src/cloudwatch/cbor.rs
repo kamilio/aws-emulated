@@ -114,7 +114,11 @@ fn encode(value: Value, timestamp: bool) -> Result<Cbor, Error> {
                             key.as_str(),
                             "StartTime" | "EndTime" | "Timestamps" | "LastModified" | "CreatedAt" | "UpdatedAt" | "CreationDate" | "LastUpdateDate" | "StartDate" | "ExpireDate"
                         );
-                    Ok((Cbor::Text(key), encode(value, timestamp)?))
+                    let encoded = if key == "MetricWidgetImage" {
+                        use base64::Engine;
+                        Cbor::Bytes(base64::engine::general_purpose::STANDARD.decode(value.as_str().ok_or_else(||Error::internal("Invalid metric widget image"))?).map_err(|_|Error::internal("Invalid metric widget PNG encoding"))?)
+                    } else { encode(value,timestamp)? };
+                    Ok((Cbor::Text(key), encoded))
                 })
                 .collect::<Result<_, Error>>()?,
         ),

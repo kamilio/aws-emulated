@@ -3,6 +3,7 @@ mod filter;
 mod graph;
 mod groups;
 mod sampling;
+mod statistics;
 mod traces;
 use crate::{Context, Error, Store};
 use axum::{
@@ -87,6 +88,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         "PutTraceSegments" => traces::put(&tx, ctx, input),
         "BatchGetTraces" => traces::batch(&tx, ctx, input),
+        "GetTimeSeriesServiceStatistics" => statistics::handle(&tx, ctx, input),
         "GetTraceSummaries" => traces::summaries(&tx, ctx, input),
         "GetServiceGraph" | "GetTraceGraph" => traces::graph(&tx, ctx, action, input),
         "CreateSamplingRule"
@@ -94,6 +96,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         | "DeleteSamplingRule"
         | "GetSamplingRules"
         | "GetSamplingTargets"
+        | "GetSamplingStatisticSummaries"
         | "TagResource"
         | "UntagResource"
         | "ListTagsForResource" => sampling::handle(&tx, ctx, action, input),
@@ -150,6 +153,8 @@ pub fn http(
             "/TraceSummaries" => "GetTraceSummaries",
             "/ServiceGraph" => "GetServiceGraph",
             "/TraceGraph" => "GetTraceGraph",
+            "/TimeSeriesServiceStatistics" => "GetTimeSeriesServiceStatistics",
+            "/SamplingStatisticSummaries" => "GetSamplingStatisticSummaries",
             "/SamplingTargets" => "GetSamplingTargets",
             "/TelemetryRecords" => "PutTelemetryRecords",
             "/CreateSamplingRule" => "CreateSamplingRule",

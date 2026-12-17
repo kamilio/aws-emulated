@@ -14,3 +14,4 @@ protobuf==6.33.5
 amazon.ion==0.16.0
 redis==7.4.1
 psycopg==3.3.9
+Pillow==13.0.0

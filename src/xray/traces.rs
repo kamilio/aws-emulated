@@ -184,7 +184,7 @@ fn collect(
         }
     }
 }
-fn nodes(db: &Connection, ctx: &Context, id: &str) -> Result<Vec<Segment>, Error> {
+pub(super) fn nodes(db: &Connection, ctx: &Context, id: &str) -> Result<Vec<Segment>, Error> {
     let documents = documents(db, ctx, id)?
         .into_iter()
         .map(|(_, raw)| serde_json::from_str::<Value>(&raw))
@@ -252,7 +252,7 @@ fn summary(id: &str, start: f64, end: f64, nodes: &[Segment]) -> Value {
     }
     summary
 }
-fn window(input: &Value) -> Result<(f64, f64), Error> {
+pub(super) fn window(input: &Value) -> Result<(f64, f64), Error> {
     let start = number(input, "StartTime")?;
     let end = number(input, "EndTime")?;
     if end <= start {
@@ -360,38 +360,13 @@ pub(super) fn graph(
     if input.get("NextToken").is_some() {
         return Err(invalid("Invalid NextToken"));
     }
-    let group = if input.get("GroupName").is_some() || input.get("GroupARN").is_some() {
-        Some(groups::load(db, ctx, input)?)
-    } else {
-        None
-    };
     let mut result = json!({});
     let selected = if action == "GetServiceGraph" {
         let (start, end) = window(input)?;
         result = json!({"StartTime":start,"EndTime":end,"ContainsOldGroupVersions":false});
-        if let Some(group) = group.as_ref().filter(|g| g["GroupName"] != "Default") {
-            let mut stmt = db.prepare("SELECT t.id,m.version!=g.version FROM xray_group_traces m JOIN xray_traces t ON t.account=m.account AND t.region=m.region AND t.id=m.trace JOIN xray_groups g ON g.account=m.account AND g.region=m.region AND g.name=m.group_name WHERE m.account=?1 AND m.region=?2 AND m.group_name=?3 AND t.start<=?5 AND t.end>=?4 AND t.end>=?6 ORDER BY t.start DESC,t.id")?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        ctx.account,
-                        ctx.region,
-                        group["GroupName"].as_str(),
-                        start,
-                        end,
-                        now() - RETENTION
-                    ],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            result["ContainsOldGroupVersions"] = json!(rows.iter().any(|(_, old)| *old));
-            rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
-        } else {
-            within(db, ctx, start, end)?
-                .into_iter()
-                .map(|(id, _, _)| id)
-                .collect::<Vec<_>>()
-        }
+        let (ids, old) = selected(db, ctx, input, start, end)?;
+        result["ContainsOldGroupVersions"] = json!(!old.is_empty());
+        ids
     } else {
         let ids = ids(input, 5)?;
         if ids.is_empty() {
@@ -405,4 +380,48 @@ pub(super) fn graph(
     };
     result["Services"] = graph::build(selected.into_iter().map(|id| nodes(db, ctx, &id)))?;
     Ok(result)
+}
+
+pub(super) fn selected(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    start: f64,
+    end: f64,
+) -> Result<(Vec<String>, BTreeSet<String>), Error> {
+    let group = if input.get("GroupName").is_some() || input.get("GroupARN").is_some() {
+        Some(groups::load(db, ctx, input)?)
+    } else {
+        None
+    };
+    if let Some(group) = group.as_ref().filter(|g| g["GroupName"] != "Default") {
+        let mut stmt = db.prepare("SELECT t.id,m.version!=g.version FROM xray_group_traces m JOIN xray_traces t ON t.account=m.account AND t.region=m.region AND t.id=m.trace JOIN xray_groups g ON g.account=m.account AND g.region=m.region AND g.name=m.group_name WHERE m.account=?1 AND m.region=?2 AND m.group_name=?3 AND t.start<=?5 AND t.end>=?4 AND t.end>=?6 ORDER BY t.start DESC,t.id")?;
+        let rows = stmt
+            .query_map(
+                params![
+                    ctx.account,
+                    ctx.region,
+                    group["GroupName"].as_str(),
+                    start,
+                    end,
+                    now() - RETENTION
+                ],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let old = rows
+            .iter()
+            .filter(|(_, old)| *old)
+            .map(|(id, _)| id.clone())
+            .collect();
+        Ok((rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>(), old))
+    } else {
+        Ok((
+            within(db, ctx, start, end)?
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect::<Vec<_>>(),
+            BTreeSet::new(),
+        ))
+    }
 }

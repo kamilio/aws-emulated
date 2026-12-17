@@ -2,7 +2,7 @@ use super::traces::Segment;
 use super::*;
 use sha2::{Digest, Sha256};
 const BUCKETS: [f64; 9] = [0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0];
-struct Counts {
+pub(super) struct Counts {
     start: f64,
     end: f64,
     ok: u64,
@@ -10,10 +10,11 @@ struct Counts {
     throttle: u64,
     fault: u64,
     total_time: f64,
+    longest: f64,
     buckets: [u64; 9],
 }
 impl Counts {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             start: f64::INFINITY,
             end: f64::NEG_INFINITY,
@@ -22,13 +23,15 @@ impl Counts {
             throttle: 0,
             fault: 0,
             total_time: 0.0,
+            longest: 0.0,
             buckets: [0; 9],
         }
     }
-    fn add(&mut self, node: &Segment) {
+    pub(super) fn add(&mut self, node: &Segment) {
         self.start = self.start.min(node.start);
         self.end = self.end.max(node.end);
         self.total_time += node.end - node.start;
+        self.longest = self.longest.max(node.end - node.start);
         if node.fault {
             self.fault += 1
         } else if node.throttle {
@@ -43,6 +46,22 @@ impl Counts {
                 self.buckets[index] += 1
             }
         }
+    }
+    pub(super) fn series(&self, timestamp: i64, service: bool) -> Value {
+        let summary = self.value("ResponseTimeHistogram")["SummaryStatistics"].clone();
+        let mut histogram = Vec::new();
+        let mut previous = 0;
+        for (upper, count) in BUCKETS.iter().zip(self.buckets) {
+            if count > previous {
+                histogram.push(json!({"Value":upper,"Count":count-previous}));
+            }
+            previous = count;
+        }
+        let total = self.ok + self.error + self.throttle + self.fault;
+        if total > previous {
+            histogram.push(json!({"Value":self.longest,"Count":total-previous}));
+        }
+        json!({"Timestamp":timestamp,if service {"ServiceSummaryStatistics"} else {"EdgeSummaryStatistics"}:summary,"ResponseTimeHistogram":histogram})
     }
     fn value(&self, histogram: &str) -> Value {
         json!({"StartTime":self.start,"EndTime":self.end,"SummaryStatistics":{"OkCount":self.ok,"ErrorStatistics":{"ThrottleCount":self.throttle,"OtherCount":self.error,"TotalCount":self.error+self.throttle},"FaultStatistics":{"OtherCount":self.fault,"TotalCount":self.fault},"TotalCount":self.ok+self.error+self.throttle+self.fault,"TotalResponseTime":self.total_time},histogram:BUCKETS.iter().zip(self.buckets).map(|(v,count)|json!({"Value":v,"Count":count})).collect::<Vec<_>>()})
