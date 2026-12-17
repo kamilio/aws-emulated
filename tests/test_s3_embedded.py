@@ -42,7 +42,7 @@ def test_embedded_s3_router_serves_website_and_rest_without_other_services(tmp_p
         assert s3.get_object(Bucket='local-website',Key='index.html')['Body'].read()==b'<h1>Local website</h1>'
         with sqlite3.connect(database) as db:
             tables=[r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-            assert tables and all(t.startswith(('s3_','sqlite_')) for t in tables),tables
+            assert tables and all(t.startswith(('s3_','sqlite_')) or t in {'service_metric_owners','service_metric_pending'} for t in tables),tables
         process.kill();process.wait(timeout=10);start()
         assert browser(endpoint).text=='<h1>Local website</h1>'
         rejected(s3.delete_object,Bucket='embedded-lock',Key='protected',VersionId=locked)

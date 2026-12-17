@@ -121,9 +121,6 @@ pub(super) fn emit(
     new: Option<&Value>,
     ttl: bool,
 ) -> Result<(), Error> {
-    if table.description["StreamSpecification"]["StreamEnabled"] != true {
-        return Ok(());
-    }
     let unchanged = match (
         old.and_then(Value::as_object),
         new.and_then(Value::as_object),
@@ -139,6 +136,10 @@ pub(super) fn emit(
         _ => false,
     };
     if unchanged {
+        return Ok(());
+    }
+    super::kinesis::emit(db, table, key, old, new, ttl)?;
+    if table.description["StreamSpecification"]["StreamEnabled"] != true {
         return Ok(());
     }
     let (stream, region, doc): (i64, String, String) = db.query_row(

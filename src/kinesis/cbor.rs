@@ -87,7 +87,7 @@ fn from_cbor(value: Cbor, depth: usize) -> Result<Value, Error> {
     })
 }
 pub(super) fn encode(value: Value, key: &str, records: bool) -> Result<Cbor, Error> {
-    if key.ends_with("Timestamp")
+    if (key.ends_with("Timestamp") || matches!(key,"StartedAt"|"EndedAt"|"EarliestAllowedEndAt"))
         && let Some(number) = value.as_f64()
     {
         return Ok(Cbor::Tag(1, Box::new(Cbor::Float(number))));

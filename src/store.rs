@@ -336,10 +336,12 @@ impl Store {
         }
         #[cfg(feature = "kinesis")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS kinesis_streams (id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,tags TEXT NOT NULL,UNIQUE(account,region,name));
+            CREATE TABLE IF NOT EXISTS kinesis_account_settings(account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region));
             CREATE TABLE IF NOT EXISTS kinesis_source_identities(stream INTEGER PRIMARY KEY REFERENCES kinesis_streams(id) ON DELETE CASCADE,identity TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS kinesis_shards (stream INTEGER NOT NULL REFERENCES kinesis_streams(id) ON DELETE CASCADE,shard TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(stream,shard));
             CREATE TABLE IF NOT EXISTS kinesis_records (seq INTEGER PRIMARY KEY AUTOINCREMENT,stream INTEGER NOT NULL,shard TEXT NOT NULL,partition_key TEXT NOT NULL,data BLOB NOT NULL,arrival REAL NOT NULL,FOREIGN KEY(stream,shard) REFERENCES kinesis_shards(stream,shard) ON DELETE CASCADE);
             CREATE INDEX IF NOT EXISTS kinesis_records_stream_shard ON kinesis_records(stream,shard,seq);
+            CREATE INDEX IF NOT EXISTS kinesis_records_stream_seq ON kinesis_records(stream,seq);
             CREATE INDEX IF NOT EXISTS kinesis_records_retention ON kinesis_records(stream,arrival);
             CREATE TABLE IF NOT EXISTS kinesis_tokens (token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,document TEXT NOT NULL,expires REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS kinesis_tokens_expiry ON kinesis_tokens(expires);
@@ -362,6 +364,12 @@ impl Store {
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('kinesis_records') WHERE name='kms_key')",[],|r|r.get::<_,bool>(0))? {
             connection.execute_batch("ALTER TABLE kinesis_records ADD COLUMN kms_key TEXT;")?;
         }
+        #[cfg(feature = "kinesis")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('kinesis_streams') WHERE name='warm_ready')", [], |r| r.get::<_, bool>(0))? {
+            connection.execute("ALTER TABLE kinesis_streams ADD COLUMN warm_ready REAL", [])?;
+        }
+        #[cfg(feature = "kinesis")]
+        connection.execute("CREATE INDEX IF NOT EXISTS kinesis_warm_updates ON kinesis_streams(account,region,warm_ready) WHERE warm_ready IS NOT NULL", [])?;
         #[cfg(feature = "kinesis")]
         for table in ["kinesis_streams", "kinesis_records"] {
             if !connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='kms_remote')"), [], |r|r.get::<_,bool>(0))? {
@@ -672,6 +680,12 @@ impl Store {
                 headers TEXT NOT NULL,
                 tags TEXT NOT NULL,
                 UNIQUE(bucket,key,version)
+            );
+            CREATE TABLE IF NOT EXISTS s3_annotations (
+                object_id INTEGER NOT NULL REFERENCES s3_objects(id) ON DELETE CASCADE,
+                name TEXT NOT NULL, body BLOB NOT NULL, size INTEGER NOT NULL,
+                modified INTEGER NOT NULL, etag TEXT NOT NULL, headers TEXT NOT NULL,
+                PRIMARY KEY(object_id,name)
             );
             CREATE INDEX IF NOT EXISTS s3_object_keys ON s3_objects(bucket,key,id);
             CREATE TABLE IF NOT EXISTS s3_uploads (
@@ -1174,6 +1188,17 @@ impl Store {
                 tags TEXT NOT NULL,
                 UNIQUE(account,region,name)
             );
+            CREATE TABLE IF NOT EXISTS dynamodb_kinesis_destinations (
+                table_id INTEGER PRIMARY KEY REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
+                stream_arn TEXT NOT NULL, stream_id INTEGER NOT NULL, status TEXT NOT NULL, precision TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '', pending_precision TEXT, last_attempt INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS dynamodb_kinesis_records (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                table_id INTEGER NOT NULL REFERENCES dynamodb_kinesis_destinations(table_id) ON DELETE CASCADE,
+                stream_arn TEXT NOT NULL, stream_id INTEGER NOT NULL, partition_key TEXT NOT NULL, document TEXT NOT NULL, created REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS dynamodb_kinesis_records_delivery ON dynamodb_kinesis_records(table_id,stream_id,seq);
             CREATE TABLE IF NOT EXISTS dynamodb_items (
                 table_id INTEGER NOT NULL REFERENCES dynamodb_tables(id) ON DELETE CASCADE,
                 key TEXT NOT NULL,

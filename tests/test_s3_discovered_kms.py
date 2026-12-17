@@ -48,6 +48,7 @@ def independent(services,emulator,tmp_path):
     'copy_reencrypts_and_alias_updates_preserve_old_objects',
     'invalid_encryption_requests_preserve_existing_data',
     'multipart_copy_reencrypts_with_destination_key',
+    'annotations_inherit_parent_key_and_copy_uses_destination_encryption',
 ])
 def test_existing_object_contracts_with_independent_keys(independent,case):
     getattr(combined,'test_'+case)(independent.encrypted)

@@ -159,7 +159,7 @@ def test_unsupported_bucket_deletion_does_not_disable_versioning(bucket):
     base = s3.meta.endpoint_url
     for query in ("versioning", "inventory", "prefix=retained"):
         response = requests.delete(f"{base}/{bucket}?{query}", timeout=5)
-        assert response.status_code == 501, response.text
+        assert response.status_code == (400 if query == "inventory" else 501), response.text
     assert s3.get_bucket_versioning(Bucket=bucket)["Status"] == "Enabled"
     s3.delete_object(Bucket=bucket, Key="retained")
     assert s3.get_object(Bucket=bucket, Key="retained", VersionId=old)["Body"].read() == b"old"

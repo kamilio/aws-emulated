@@ -1,6 +1,7 @@
 //! Persistent Kinesis streams and ordered shard records.
 pub mod cbor;
 mod consumers;
+mod capacity;
 #[cfg(feature = "discovery")]
 pub(crate) mod discovered;
 pub(crate) mod encryption;
@@ -258,6 +259,7 @@ struct Stream {
     kms_remote: bool,
 }
 fn load(db: &Connection, ctx: &Context, input: &Value) -> Result<Stream, Error> {
+    capacity::settle(db,ctx)?;
     if input.get("StreamId").is_some() {
         return Err(Error::unsupported("Kinesis StreamId addressing"));
     }
@@ -361,8 +363,14 @@ fn stream_mode(input: &Value) -> Result<&str, Error> {
     }
 }
 
+#[cfg(feature = "dynamodb")]
+pub(crate) fn stream_description(db: &Connection, ctx: &Context, input: &Value) -> Result<(i64, Value), Error> {
+    let stream=load(db,ctx,input)?;
+    Ok((stream.id,stream.doc))
+}
+
 /// Insert a record in the caller's transaction, together with its delivery acknowledgement.
-#[cfg(any(feature = "eventbridge", feature = "scheduler", feature = "logs"))]
+#[cfg(any(feature = "eventbridge", feature = "scheduler", feature = "logs", feature = "dynamodb"))]
 pub(crate) fn put_record(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     records::put(db, ctx, &load(db, ctx, input)?, "PutRecord", input)
 }
@@ -371,14 +379,8 @@ fn validate_request(input: &Value) -> Result<(), Error> {
     if !input.is_object() {
         return Err(invalid("Expected an object"));
     }
-    for field in [
-        "WarmThroughputMiBps",
-        "RecordDistributionStrategy",
-        "DryRun",
-    ] {
-        if input.get(field).is_some() {
-            return Err(Error::unsupported(&format!("Kinesis {field}")));
-        }
+    if input.get("DryRun").is_some() {
+        return Err(Error::unsupported("Kinesis DryRun"));
     }
     Ok(())
 }
@@ -400,6 +402,7 @@ fn handle_prepared(
         "DELETE FROM kinesis_tokens WHERE expires<?1",
         [now() - 86400.0],
     )?;
+    capacity::settle(&tx,ctx)?;
     let result = match action {
         "CreateStream" => {
             let name = required(input, "StreamName")?;
@@ -431,7 +434,12 @@ fn handle_prepared(
                     .ok_or_else(|| invalid("Tags must be a map"))?,
             };
             validate_tags(&tags)?;
-            let doc = json!({"StreamName":name,"StreamARN":format!("arn:{}:kinesis:{}:{}:stream/{name}",ctx.partition(),ctx.region,ctx.account),"StreamStatus":"ACTIVE","StreamModeDetails":{"StreamMode":mode},"RetentionPeriodHours":24,"StreamCreationTimestamp":(now()*1000.0).floor()/1000.0,"EnhancedMonitoring":[{"ShardLevelMetrics":[]}],"EncryptionType":"NONE","OpenShardCount":count,"ConsumerCount":0,"MaxRecordSizeInKiB":max_record_size});
+            let mut doc = json!({"StreamName":name,"StreamARN":format!("arn:{}:kinesis:{}:{}:stream/{name}",ctx.partition(),ctx.region,ctx.account),"StreamStatus":"ACTIVE","StreamModeDetails":{"StreamMode":mode},"RetentionPeriodHours":24,"StreamCreationTimestamp":(now()*1000.0).floor()/1000.0,"EnhancedMonitoring":[{"ShardLevelMetrics":[]}],"EncryptionType":"NONE","OpenShardCount":count,"ConsumerCount":0,"MaxRecordSizeInKiB":max_record_size});
+            doc["RecordDistributionStrategy"] = json!(capacity::strategy(input,mode)?);
+            if input.get("WarmThroughputMiBps").is_some() {
+                let warm=capacity::warm(&tx,ctx,mode,input)?;
+                doc["WarmThroughput"]=json!({"CurrentMiBps":warm,"TargetMiBps":warm});
+            }
             tx.execute("INSERT INTO kinesis_streams(account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,name,doc.to_string(),serde_json::to_string(&tags)?])?;
             let id = tx.last_insert_rowid();
             let created = doc["StreamCreationTimestamp"]
@@ -491,6 +499,8 @@ fn handle_prepared(
             }
             result
         }
+        "DescribeAccountSettings" => json!({"MinimumThroughputBillingCommitment":capacity::account(&tx,ctx)?}),
+        "UpdateAccountSettings" => capacity::update_account(&tx,ctx,input)?,
         "DescribeLimits" => {
             json!({"ShardLimit":10000,"OpenShardCount":tx.query_row("SELECT count(*) FROM kinesis_shards JOIN kinesis_streams ON stream=id WHERE account=?1 AND region=?2 AND closed IS NULL",params![ctx.account,ctx.region],|r|r.get::<_,i64>(0))?,"OnDemandStreamCount":tx.query_row("SELECT count(*) FROM kinesis_streams WHERE account=?1 AND region=?2 AND json_extract(document,'$.StreamModeDetails.StreamMode')='ON_DEMAND'",params![ctx.account,ctx.region],|r|r.get::<_,i64>(0))?,"OnDemandStreamCountLimit":50})
         }
@@ -520,8 +530,12 @@ fn handle_prepared(
                 "SplitShard" | "MergeShards" | "UpdateShardCount" => {
                     resharding::handle(&tx, &mut stream, action, input)?
                 }
-                "DescribeStreamSummary" => json!({"StreamDescriptionSummary":stream.doc}),
+                "DescribeStreamSummary" => {
+                    capacity::describe(&tx,ctx,&mut stream.doc)?;
+                    json!({"StreamDescriptionSummary":stream.doc})
+                },
                 "DescribeStream" => {
+                    capacity::describe(&tx,ctx,&mut stream.doc)?;
                     let limit = number(input, "Limit", 100, 1, 10000)? as usize;
                     let all = shards(&tx, stream.id)?;
                     let start = input["ExclusiveStartShardId"].as_str().unwrap_or_default();
@@ -573,6 +587,25 @@ fn handle_prepared(
                     save(&tx, &stream)?;
                     json!({})
                 }
+                "UpdateStreamRecordDistributionStrategy" => {
+                    required(input,"StreamARN")?;
+                    required(input,"RecordDistributionStrategy")?;
+                    stream.doc["RecordDistributionStrategy"]=json!(capacity::strategy(input,required(&stream.doc["StreamModeDetails"],"StreamMode")?)?);
+                    save(&tx,&stream)?;
+                    json!({})
+                }
+                "UpdateStreamWarmThroughput" => {
+                    let warm=capacity::warm(&tx,ctx,required(&stream.doc["StreamModeDetails"],"StreamMode")?,input)?;
+                    if stream.doc["StreamStatus"] == "UPDATING" {
+                        return Err(Error::new("ResourceInUseException","Warm throughput update is in progress"));
+                    }
+                    let current=stream.doc["WarmThroughput"]["CurrentMiBps"].as_u64().unwrap_or(4);
+                    stream.doc["WarmThroughput"]=json!({"CurrentMiBps":current,"TargetMiBps":warm});
+                    stream.doc["StreamStatus"]=json!("UPDATING");
+                    save(&tx,&stream)?;
+                    tx.execute("UPDATE kinesis_streams SET warm_ready=?1 WHERE id=?2",params![now()+1.0,stream.id])?;
+                    json!({"StreamARN":stream.doc["StreamARN"],"StreamName":stream.doc["StreamName"],"WarmThroughput":stream.doc["WarmThroughput"]})
+                }
                 "UpdateMaxRecordSize" => {
                     stream.doc["MaxRecordSizeInKiB"] =
                         json!(number(input, "MaxRecordSizeInKiB", 0, 1024, 10240)?);
@@ -581,7 +614,11 @@ fn handle_prepared(
                 }
                 "UpdateStreamMode" => {
                     required(&input["StreamModeDetails"], "StreamMode")?;
-                    stream.doc["StreamModeDetails"] = json!({"StreamMode":stream_mode(input)?});
+                    let mode=stream_mode(input)?;
+                    if mode=="PROVISIONED" && stream.doc["RecordDistributionStrategy"]=="AUTO" {
+                        return Err(invalid("Switch to USER_PARTITION_KEY before provisioned mode"));
+                    }
+                    stream.doc["StreamModeDetails"] = json!({"StreamMode":mode});
                     save(&tx, &stream)?;
                     json!({})
                 }

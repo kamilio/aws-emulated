@@ -1,6 +1,7 @@
 #[cfg(feature = "discovery")]
 mod audit;
 mod acl;
+mod annotations;
 mod storage;
 mod chunked;
 pub mod cloudfront;
@@ -1104,6 +1105,11 @@ fn object_operation(
                 | "acl"
                 | "restore"
                 | "tagging"
+                | "annotation"
+                | "annotationName"
+                | "annotation-prefix"
+                | "max-annotation-results"
+                | "continuation-token"
                 | "attributes"
                 | "retention"
                 | "legal-hold"
@@ -1121,6 +1127,7 @@ fn object_operation(
     }) {
         return Err(Error::unsupported("S3 object subresource"));
     }
+    if query.contains_key("annotation") {return annotations::handle(db,method,bucket,key,query,headers,body,prepared);}
     if query.contains_key("restore") {
         return storage::restore(db, method, bucket, key, query, body);
     }
@@ -1188,6 +1195,7 @@ fn object_operation(
         let mut tags = tag_header(header(headers, "x-amz-tagging"))?;
         let copy = !header(headers, "x-amz-copy-source").is_empty();
         let source = copy.then(|| copy_source(db, bucket, headers, true, prepared)).transpose()?;
+        let copied_annotations=source.as_ref().map(|source|annotations::snapshot(db,headers,bucket,key,source)).transpose()?.flatten();
         let data = if let Some(source) = &source {
             if !headers.contains_key(storage::HEADER) {
                 if let Some(class) = source.headers.get(storage::HEADER) { stored_headers.insert(storage::HEADER.into(), class.clone()); }
@@ -1288,6 +1296,7 @@ fn object_operation(
             modified,
             prepared,
         )?;
+        annotations::copy(db,bucket,key,&version,copied_annotations.as_ref(),&stored_headers,prepared)?;
         notifications::emit(
             db,
             bucket,
@@ -2314,6 +2323,11 @@ fn byte_range(value: &str, size: usize) -> Result<(usize, usize), Error> {
 fn digest(algorithm: &str, body: &[u8]) -> Result<String, Error> {
     Ok(match algorithm {
         "sha256" => STANDARD.encode(sha2::Sha256::digest(body)),
+        "sha512" => STANDARD.encode(sha2::Sha512::digest(body)),
+        "md5" => STANDARD.encode(Md5::digest(body)),
+        "xxhash64" => STANDARD.encode(xxhash_rust::xxh64::xxh64(body,0).to_be_bytes()),
+        "xxhash3" => STANDARD.encode(xxhash_rust::xxh3::xxh3_64(body).to_be_bytes()),
+        "xxhash128" => STANDARD.encode(xxhash_rust::xxh3::xxh3_128(body).to_be_bytes()),
         "sha1" => STANDARD.encode(sha1::Sha1::digest(body)),
         "crc32" => STANDARD.encode(
             crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC)

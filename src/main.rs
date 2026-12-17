@@ -1172,7 +1172,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tracing::error!(%error,"DynamoDB TTL expiration failed");
                 }
                 let export_app = app.clone();
-                match tokio::task::spawn_blocking(move || aws_mock::dynamodb::export_pending(&export_app.store)).await {
+                match tokio::task::spawn_blocking(move || {
+                    #[cfg(feature = "kinesis")]
+                    // Release the store between batches and leave time for exports during bursts.
+                    for _ in 0..10 {
+                        match aws_mock::dynamodb::deliver_kinesis_pending(&export_app.store) {
+                            Ok(100..) => continue,
+                            Ok(_) => break,
+                            Err(error) => {
+                                tracing::error!(%error,"DynamoDB Kinesis delivery failed; will retry");
+                                break;
+                            }
+                        }
+                    }
+                    aws_mock::dynamodb::export_pending(&export_app.store)
+                }).await {
                     Ok(Ok(())) => {},
                     Ok(Err(error)) => tracing::error!(%error,"DynamoDB export progress failed; will retry"),
                     Err(error) => tracing::error!(%error,"DynamoDB export worker failed"),

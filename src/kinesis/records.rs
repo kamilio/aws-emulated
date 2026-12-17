@@ -93,10 +93,15 @@ pub(super) fn entries(
                 .is_none()
         })
         .collect();
+    let automatic=stream.doc["RecordDistributionStrategy"]=="AUTO";
+    let previous: Option<String> = if automatic {
+        db.query_row("SELECT shard FROM kinesis_records WHERE stream=?1 ORDER BY seq DESC LIMIT 1",[stream.id],|r|r.get(0)).optional()?
+    } else {None};
+    let offset=previous.as_ref().and_then(|previous|shards.iter().position(|s|s["ShardId"]==*previous)).map(|i|i+1).unwrap_or(0);
     let mut entries = vec![];
     let mut size = 0;
     for entry in batch {
-        let key = required(entry, "PartitionKey")?;
+        let key = if automatic && entry.get("PartitionKey").is_none() { "auto" } else {required(entry, "PartitionKey")?};
         if key.chars().count() > 256 {
             return Err(invalid("PartitionKey exceeds 256 characters"));
         }
@@ -114,7 +119,7 @@ pub(super) fn entries(
             ));
         }
         size += bytes;
-        let hash = if let Some(hash) = entry.get("ExplicitHashKey") {
+        let hash = if automatic { 0 } else if let Some(hash) = entry.get("ExplicitHashKey") {
             let hash = hash
                 .as_str()
                 .ok_or_else(|| invalid("Invalid ExplicitHashKey"))?;
@@ -126,7 +131,9 @@ pub(super) fn entries(
         } else {
             u128::from_be_bytes(Md5::digest(key.as_bytes()).into())
         };
-        let shard = shards
+        let shard = if automatic {
+            shards.get((offset+entries.len()) % shards.len().max(1))
+        } else { shards
             .iter()
             .find(|s| {
                 s["HashKeyRange"]["StartingHashKey"]
@@ -137,7 +144,7 @@ pub(super) fn entries(
                         .as_str()
                         .and_then(|v| v.parse::<u128>().ok())
                         .is_some_and(|v| hash <= v)
-            })
+            }) }
             .ok_or_else(|| Error::internal("No writable shard"))?;
         let shard = required(shard, "ShardId")?;
         if let Some(previous) = entry.get("SequenceNumberForOrdering") {

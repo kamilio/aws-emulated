@@ -374,7 +374,8 @@ def test_s3_lifecycle_embedded_s3_router_expires_without_cli_or_other_services(t
         with sqlite3.connect(database) as db:
             assert db.execute('SELECT count(*) FROM s3_objects').fetchone()[0]==1
             tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            assert all(table.startswith(('s3_','sqlite_')) for table in tables)
+            # S3 request metrics use the shared durable metric outbox.
+            assert all(table.startswith(('s3_','sqlite_')) or table in {'service_metric_owners','service_metric_pending'} for table in tables)
         with pytest.raises(ClientError,match='NoSuchKey'):s3.get_object(Bucket=name,Key='old')
         with sqlite3.connect(database) as db:assert db.execute('SELECT count(*) FROM s3_objects').fetchone()[0]==0
     finally:

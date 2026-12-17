@@ -5,6 +5,9 @@ mod exports;
 pub use exports::export_pending;
 mod expressions;
 mod indexes;
+mod kinesis;
+#[cfg(feature = "kinesis")]
+pub use kinesis::deliver_pending as deliver_kinesis_pending;
 mod legacy;
 mod pitr;
 mod partiql;
@@ -275,6 +278,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 "DescribeContinuousBackups" | "UpdateContinuousBackups" => {
                     pitr::handle(&tx, &table, action, input)?
                 }
+                "EnableKinesisStreamingDestination" | "DescribeKinesisStreamingDestination" | "UpdateKinesisStreamingDestination" | "DisableKinesisStreamingDestination" => kinesis::handle(&tx, &table, action, input)?,
                 "Scan" => scan(&tx, &table, input)?,
                 "Query" => query::handle(&tx, &table, input, None)?,
                 "UpdateItem" => update::handle(&tx, &table, input)?,

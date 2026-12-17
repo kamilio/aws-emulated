@@ -304,3 +304,18 @@ def test_empty_objects_and_multipart_with_encryption_discovery(emulator, tmp_pat
         assert response['ContentLength'] == 0
         assert response['Body'].read() == b''
     assert s3.get_object(Bucket=bucket, Key='empty', VersionId=first['VersionId'])['Body'].read() == b''
+
+
+def test_annotations_inherit_parent_key_and_copy_uses_destination_encryption(encrypted):
+    s3, kms, key, bucket, _, database = encrypted
+    s3.put_object(Bucket=bucket,Key='annotated',Body=b'parent')
+    s3.put_bucket_encryption(Bucket=bucket,ServerSideEncryptionConfiguration={'Rules':[{'ApplyServerSideEncryptionByDefault':{'SSEAlgorithm':'AES256'}}]})
+    annotation=dict(Bucket=bucket,Key='annotated',AnnotationName='description')
+    assert s3.put_object_annotation(**annotation,AnnotationPayload=b'annotation text')['ServerSideEncryption']=='aws:kms'
+    assert s3.get_object_annotation(**annotation)['AnnotationPayload'].read()==b'annotation text'
+    with sqlite3.connect(database) as db:
+        payload=db.execute('SELECT body FROM s3_annotations').fetchone()[0]
+        assert b'annotation text' not in payload
+    s3.copy_object(Bucket=bucket,Key='copy',CopySource={'Bucket':bucket,'Key':'annotated'})
+    copied=s3.get_object_annotation(**{**annotation,'Key':'copy'})
+    assert copied['AnnotationPayload'].read()==b'annotation text' and copied['ServerSideEncryption']=='AES256'

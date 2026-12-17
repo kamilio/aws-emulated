@@ -72,6 +72,16 @@ fn object_key(
     read_key(db, bucket, key, &object.headers, &prefix)
 }
 
+fn annotation_keys(db:&Connection,bucket:&str,key:&str,object:&Object,name:Option<&str>)->Result<Vec<ReadKey>,Error> {
+    let mut stmt=db.prepare("SELECT a.headers,substr(a.body,1,6152) FROM s3_annotations a JOIN s3_objects o ON o.id=a.object_id WHERE o.bucket=?1 AND o.key=?2 AND o.version=?3 AND (?4 IS NULL OR a.name=?4)")?;
+    let mut reads=Vec::new();
+    for row in stmt.query_map(params![bucket,key,object.version,name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?)))? {
+        let (raw,prefix)=row?;
+        if let Some(read)=read_key(db,bucket,key,&serde_json::from_str(&raw)?,&prefix)? {reads.push(read);}
+    }
+    Ok(reads)
+}
+
 fn response_key(ctx: &Context, response: &Value) -> Result<String, Error> {
     let arn = response["KeyId"]
         .as_str()
@@ -152,16 +162,27 @@ pub(in crate::s3) async fn prepare(
                 false,
                 None,
             )? {
+                if query.contains_key("annotation") {
+                    if let Some(name)=query.get("annotationName") {
+                        reads.extend(annotation_keys(&db,bucket,key,&object,Some(name))?);
+                        remember(&db,&mut prepared,bucket)?;
+                    }
+                } else {
                 if !object.deleted { storage::readable(&object.headers, object.restored_until)?; }
                 if let Some(read) = object_key(&db, bucket, key, &object)? {
                     reads.push(read);
                     remember(&db, &mut prepared, bucket)?;
+                }
                 }
             }
         }
         if *method == Method::PUT && headers.contains_key("x-amz-copy-source") {
             let object = copy_source(&db, bucket, headers, false, None)?;
             let (source_bucket, source_key, _) = copy_location(headers)?;
+            if header(headers,"x-amz-object-annotation-directive")!="EXCLUDE" && header(headers,"x-amz-annotation-directive")!="EXCLUDE" {
+                reads.extend(annotation_keys(&db,&source_bucket,&source_key,&object,None)?);
+            }
+
             if let Some(read) = object_key(&db, &source_bucket, &source_key, &object)? {
                 reads.push(read);
                 remember(&db, &mut prepared, &source_bucket)?;
@@ -213,7 +234,9 @@ pub(in crate::s3) async fn prepare(
             && (*method == Method::PUT
                 || *method == Method::POST && (upload.is_some() || query.contains_key("uploads")))
         {
-            let selected = if let Some(upload) = &upload {
+            let selected = if query.contains_key("annotation") {
+                load_object(&db,bucket,key,query.get("versionId").map(String::as_str),false,None)?.filter(|o|!o.deleted).map(|o|o.headers).unwrap_or_default()
+            } else if let Some(upload) = &upload {
                 upload.headers.clone()
             } else {
                 settings(headers, &config)?

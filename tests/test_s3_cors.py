@@ -135,8 +135,8 @@ def test_s3_cors_virtual_host_presigned_requests_and_independent_build(emulator,
     assert preflight(endpoint,name).status_code==200
     with sqlite3.connect(database) as db:
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        # The CLI's existing discovery layer tracks remote credential identities.
-        assert all(table.startswith(('s3_','sqlite_')) or table=='discovered_credentials' for table in tables)
+        # S3 owns the shared metric outbox; CLI discovery tracks credential identities.
+        assert all(table.startswith(('s3_','sqlite_')) or table in {'discovered_credentials','service_metric_owners','service_metric_pending'} for table in tables)
         assert db.execute('SELECT count(*) FROM discovered_credentials').fetchone()[0]==0
 
 
@@ -154,6 +154,6 @@ def test_s3_cors_embedded_router_preflight_and_object_errors(tmp_path,name):
         response=requests.get(endpoint+'/'+name+'/absent',headers={'Origin':'https://app.example.com'},timeout=5)
         assert response.status_code==404 and response.headers['access-control-allow-origin']=='https://app.example.com'
         with sqlite3.connect(database) as db:
-            assert all(r[0].startswith(('s3_','sqlite_')) for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'"))
+            assert all(r[0].startswith(('s3_','sqlite_')) or r[0] in {'service_metric_owners','service_metric_pending'} for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'"))
     finally:
         process.terminate();process.wait(timeout=10)
