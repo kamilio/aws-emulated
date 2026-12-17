@@ -459,7 +459,7 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
                 "Repository was replaced during the upload",
             ));
         }
-        let (digest, _) = images::put(
+        let (digest, _, _) = images::put(
             &tx,
             repo,
             &document,

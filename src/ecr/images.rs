@@ -151,7 +151,7 @@ pub(super) fn put(
     media: Option<&str>,
     image_tag: Option<&str>,
     expected: Option<&str>,
-) -> Result<(String, String), Error> {
+) -> Result<(String, String, bool), Error> {
     if manifest.len() > 4 * 1024 * 1024 {
         return Err(invalid("Image manifest exceeds 4 MiB"));
     }
@@ -241,6 +241,7 @@ pub(super) fn put(
                 .ok_or_else(|| invalid("Image size overflow"))?;
         }
     }
+    let mut unchanged = false;
     if let Some(tag) = image_tag {
         if !self::tag(tag) {
             return Err(invalid("Invalid image tag"));
@@ -252,6 +253,7 @@ pub(super) fn put(
                 |r| r.get(0),
             )
             .optional()?;
+        unchanged = old.as_ref() == Some(&digest);
         if old.as_ref().is_some_and(|old| old != &digest) && immutable(repository, tag) {
             return Err(Error::new(
                 "ImageTagAlreadyExistsException",
@@ -259,11 +261,15 @@ pub(super) fn put(
             ));
         }
     }
-    db.execute("INSERT OR IGNORE INTO ecr_images(repository,digest,media_type,manifest,size,pushed) VALUES(?1,?2,?3,?4,?5,?6)",params![id,digest,kind,manifest,size,now()])?;
+    let inserted = db.execute("INSERT OR IGNORE INTO ecr_images(repository,digest,media_type,manifest,size,pushed) VALUES(?1,?2,?3,?4,?5,?6)",params![id,digest,kind,manifest,size,now()])?;
     if let Some(tag) = image_tag {
         db.execute("INSERT INTO ecr_image_tags(repository,tag,digest) VALUES(?1,?2,?3) ON CONFLICT(repository,tag) DO UPDATE SET digest=excluded.digest",params![id,tag,digest])?;
     }
-    Ok((digest, kind.into()))
+    Ok((
+        digest,
+        kind.into(),
+        unchanged || (image_tag.is_none() && inserted == 0),
+    ))
 }
 pub(super) fn remove(db: &Connection, repository: i64, digest: &str) -> Result<(), Error> {
     remove_local(db, repository, digest)?;
@@ -477,7 +483,13 @@ pub(super) fn api(
                 .get("imageDigest")
                 .map(|_| required(input, "imageDigest"))
                 .transpose()?;
-            let (digest, media) = put(db, id, &repository, manifest, media, tag, expected)?;
+            let (digest, media, unchanged) = put(db, id, &repository, manifest, media, tag, expected)?;
+            if unchanged {
+                return Err(Error::new(
+                    "ImageAlreadyExistsException",
+                    "The image manifest and tag have not changed",
+                ));
+            }
             replication::push(db, ctx, name, id, &digest, tag)?;
             let mut image_id = json!({"imageDigest":digest});
             if let Some(tag) = tag {

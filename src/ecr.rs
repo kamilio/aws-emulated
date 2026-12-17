@@ -226,10 +226,10 @@ fn tags(value: Option<&Value>) -> Result<BTreeMap<String, String>, Error> {
     Ok(tags)
 }
 fn mutability(input: &Value, document: &mut Value) -> Result<(), Error> {
-    let mode = input
-        .get("imageTagMutability")
-        .and_then(Value::as_str)
-        .unwrap_or("MUTABLE");
+    let mode = match input.get("imageTagMutability") {
+        Some(_) => required(input, "imageTagMutability")?,
+        None => "MUTABLE",
+    };
     if !matches!(
         mode,
         "MUTABLE" | "IMMUTABLE" | "MUTABLE_WITH_EXCLUSION" | "IMMUTABLE_WITH_EXCLUSION"
@@ -242,7 +242,10 @@ fn mutability(input: &Value, document: &mut Value) -> Result<(), Error> {
         .unwrap_or(json!([]));
     let values = filters
         .as_array()
-        .filter(|v| v.len() <= 5)
+        .filter(|v| {
+            v.len() <= 5
+                && (!v.is_empty() || input.get("imageTagMutabilityExclusionFilters").is_none())
+        })
         .ok_or_else(|| invalid("Invalid imageTagMutabilityExclusionFilters"))?;
     if mode.ends_with("_WITH_EXCLUSION") != !values.is_empty() {
         return Err(invalid("Exclusion modes require 1 to 5 exclusion filters"));
@@ -252,6 +255,9 @@ fn mutability(input: &Value, document: &mut Value) -> Result<(), Error> {
         if filter["filterType"] != "WILDCARD"
             || pattern.len() > 128
             || pattern.matches('*').count() > 4
+            || !pattern
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'*' | b'-'))
         {
             return Err(invalid("Invalid tag mutability exclusion filter"));
         }
@@ -470,11 +476,23 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "PutImageTagMutability" | "PutImageScanningConfiguration" => {
             let (id, mut document) = repository(&tx, ctx, required(input, "repositoryName")?)?;
             if action == "PutImageTagMutability" {
+                required(input, "imageTagMutability")?;
                 mutability(input, &mut document)?;
             } else {
                 document["imageScanningConfiguration"] = scanning(input)?;
             }
             save(&tx, id, &document)?;
+            document.as_object_mut().expect("repository").retain(|key, _| {
+                matches!(key.as_str(), "registryId" | "repositoryName")
+                    || if action == "PutImageTagMutability" {
+                        matches!(
+                            key.as_str(),
+                            "imageTagMutability" | "imageTagMutabilityExclusionFilters"
+                        )
+                    } else {
+                        key == "imageScanningConfiguration"
+                    }
+            });
             document
         }
         "TagResource" | "UntagResource" | "ListTagsForResource" => {
