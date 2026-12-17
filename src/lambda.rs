@@ -42,6 +42,20 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+const API_PREFIXES: &[&str] = &[
+    "/2015-03-31/",
+    "/2016-08-19/",
+    "/2017-03-31/",
+    "/2017-10-31/",
+    "/2018-10-31/",
+    "/2019-09-30/",
+    "/2019-09-25/",
+    "/2020-06-30/",
+    "/2021-07-20/",
+    "/2021-10-31/",
+    "/2024-08-31/",
+];
+
 pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
     if url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
         .any(|(key, _)| key == "AWSAccessKeyId")
@@ -59,28 +73,15 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
                 .find(|(key, _)| key == "X-Amz-Credential")
                 .map(|(_, value)| value.into_owned())
         });
-    if credential
+    if let Some(service) = credential
         .as_deref()
         .and_then(|value| value.split('/').nth(3))
-        .is_some_and(|service| service != "lambda")
     {
-        return false;
+        return service == "lambda";
     }
-    [
-        "/2015-03-31/",
-        "/2016-08-19/",
-        "/2017-03-31/",
-        "/2017-10-31/",
-        "/2018-10-31/",
-        "/2019-09-30/",
-        "/2019-09-25/",
-        "/2020-06-30/",
-        "/2021-07-20/",
-        "/2021-10-31/",
-        "/2024-08-31/",
-    ]
-    .iter()
-    .any(|prefix| uri.path().starts_with(prefix))
+    API_PREFIXES
+        .iter()
+        .any(|prefix| uri.path().starts_with(prefix))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -325,6 +326,12 @@ async fn dispatch(
     body: &[u8],
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Response, Error> {
+    if !API_PREFIXES
+        .iter()
+        .any(|prefix| uri.path().starts_with(prefix))
+    {
+        return Err(Error::unsupported("Lambda API version"));
+    }
     let parts = path_parts(uri)?;
     let query: std::collections::BTreeMap<String, String> =
         url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
