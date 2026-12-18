@@ -90,6 +90,13 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
         return Err(fail("Unsupported record type"));
     }
     let multivalue = boolean(input, "MultiValueAnswer", false)?;
+    if input.get("GeoLocation").is_some()
+        && (matches!(kind, "NS" | "SOA")
+            || ["Weight", "Failover", "CidrRoutingConfig", "GeoProximityLocation", "Region"]
+                .iter().any(|key| input.get(*key).is_some()))
+    {
+        return Err(fail("Invalid geolocation routing combination"));
+    }
     if input.get("GeoProximityLocation").is_some()
         && (matches!(kind, "NS" | "SOA")
             || ["Weight", "Failover", "CidrRoutingConfig", "GeoLocation", "Region"]
@@ -133,6 +140,7 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             "Region",
             "HealthCheckId",
             "GeoProximityLocation",
+            "GeoLocation",
         ]
         .contains(&key.as_str())
         {
@@ -149,6 +157,13 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             })?;
         doc["SetIdentifier"] = json!(identifier);
         doc["MultiValueAnswer"] = json!(true);
+    } else if let Some(location) = input.get("GeoLocation") {
+        let identifier = input["SetIdentifier"]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.chars().count() <= 128)
+            .ok_or_else(|| fail("Geolocation records require a SetIdentifier of 1 to 128 characters"))?;
+        doc["SetIdentifier"] = json!(identifier);
+        doc["GeoLocation"] = geo::canonical(location)?;
     } else if let Some(location) = input.get("GeoProximityLocation") {
         let identifier = input["SetIdentifier"]
             .as_str()
@@ -331,6 +346,7 @@ fn equivalent(a: &Value, b: &Value) -> bool {
         || a["Weight"] != b["Weight"]
         || a["Region"] != b["Region"]
         || a["GeoProximityLocation"] != b["GeoProximityLocation"]
+        || a["GeoLocation"] != b["GeoLocation"]
         || (a["MultiValueAnswer"] == true) != (b["MultiValueAnswer"] == true)
         || a["HealthCheckId"] != b["HealthCheckId"]
     {
@@ -501,12 +517,24 @@ pub(super) fn batch(
                         || r.get("Failover").is_some() != record.get("Failover").is_some()
                         || r.get("Region").is_some() != record.get("Region").is_some()
                         || r.get("GeoProximityLocation").is_some() != record.get("GeoProximityLocation").is_some()
+                        || r.get("GeoLocation").is_some() != record.get("GeoLocation").is_some()
                         || (r["MultiValueAnswer"] == true) != (record["MultiValueAnswer"] == true)
                 }) {
                     return Err(Error::new(
                         "InvalidChangeBatch",
                         "Different routing policies cannot share a name and type",
                     ));
+                }
+                if let Some(location) = record.get("GeoLocation") {
+                    if siblings.iter().any(|r| {
+                        r["SetIdentifier"] != record["SetIdentifier"]
+                            && &r["GeoLocation"] == location
+                    }) {
+                        return Err(Error::new(
+                            "InvalidChangeBatch",
+                            "Geolocation records require distinct locations",
+                        ));
+                    }
                 }
                 if let Some(location) = record.get("GeoProximityLocation") {
                     if siblings.iter().any(|r| {

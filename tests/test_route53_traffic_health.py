@@ -158,6 +158,47 @@ def test_latency_health_prefers_nearest_available_region_on_udp_tcp_and_api(emul
         assert api.test_dns_answer(HostedZoneId=zone, RecordName=name, RecordType='A')['RecordData'] == [expected]
 
 
+def test_geo_health_falls_back_through_matching_locations_on_udp_tcp_and_api(emulator):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='geo')['HostedZone']['Id']
+    alarm(cloudwatch(endpoint))
+    checks = {key: create(api, reference=key, Disabled=True)['Id']
+              for key in ['state', 'country', 'continent', 'default']}
+    addresses = dict(state='192.0.2.1', country='192.0.2.2',
+                     continent='192.0.2.3', default='192.0.2.4')
+    # Local queries originate in Virginia. Input order must not choose the match.
+    locations = [dict(Country='*', EndpointReference='default'),
+                 dict(Continent='NA', EndpointReference='continent'),
+                 dict(Country='US', EndpointReference='country'),
+                 dict(Country='US', Subdivision='VA', EndpointReference='state')]
+    for location in locations:
+        location['HealthCheck'] = checks[location['EndpointReference']]
+    doc = dict(AWSPolicyFormatVersion='2015-10-01', RecordType='A', StartRule='geo',
+               Endpoints={key: dict(Type='value', Value=address)
+                          for key, address in addresses.items()},
+               Rules={'geo': dict(RuleType='geo', Locations=locations)})
+    policy = api.create_traffic_policy(Name='geo', Document=json.dumps(doc))['TrafficPolicy']
+    instance(api, zone, policy)
+    # Fail through state -> country -> continent -> default; if all are unhealthy,
+    # Route 53 returns the most specific matching location anyway.
+    for unavailable, expected in [([], 'state'), (['state'], 'country'),
+                                  (['state', 'country'], 'continent'),
+                                  (['state', 'country', 'continent'], 'default'),
+                                  (list(checks), 'state'), ([], 'state')]:
+        for key, check in checks.items():
+            api.update_health_check(HealthCheckId=check, Inverted=key in unavailable)
+            assert healthy(api, check) is (key not in unavailable)
+        for tcp in (False, True):
+            response = query(host, port, 'app.traffic.test', tcp=tcp)
+            assert response.rcode() == dns.rcode.NOERROR
+            assert values(response) == {addresses[expected]}
+        response = api.test_dns_answer(
+            HostedZoneId=zone, RecordName='app.traffic.test', RecordType='A')
+        assert response['ResponseCode'] == 'NOERROR'
+        assert response['RecordData'] == [addresses[expected]]
+
+
 def test_geoproximity_local_zone_groups_health_and_bias(emulator):
     _, endpoint, _, host, port = start(emulator)
     api = client(endpoint)

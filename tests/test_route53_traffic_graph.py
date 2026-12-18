@@ -334,3 +334,89 @@ def test_invalid_geoproximity_locations_leave_no_policy(emulator, version, locat
           Name='invalid-proximity', Document=json.dumps(doc))
     assert api.list_traffic_policies()['TrafficPolicySummaries'] == []
     assert api.get_traffic_policy_instance_count()['TrafficPolicyInstanceCount'] == 0
+
+
+@pytest.mark.parametrize('version', ['2015-10-01', '2023-05-09'])
+@pytest.mark.parametrize('nested', [False, True])
+def test_geo_selection_materialization_and_lifecycle(emulator, version, nested):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='geo')['HostedZone']['Id']
+    before = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    locations = [{'EndpointReference': 'fallback', 'IsDefault': True},
+                 {'EndpointReference': 'country', 'Country': 'US', 'IsDefault': False},
+                 {'EndpointReference': 'state', 'Country': 'US', 'Subdivision': 'VA'},
+                 {'EndpointReference': 'continent', 'Continent': 'NA'}]
+    doc = dict(AWSPolicyFormatVersion=version, RecordType='A', StartRule='geo',
+               Endpoints={name: {'Type': 'value', 'Value': f'192.0.2.{i}'}
+                          for i, name in enumerate(['fallback', 'country', 'state', 'continent'], 1)},
+               Rules={'geo': {'RuleType': 'geo', 'Locations': locations}})
+    if nested:
+        locations[2].pop('EndpointReference')
+        locations[2]['RuleReference'] = 'child'
+        locations[2]['EvaluateTargetHealth'] = True
+        doc['Rules']['child'] = {'RuleType': 'weighted', 'Items': [
+            {'EndpointReference': 'state', 'Weight': 1}]}
+    policy = api.create_traffic_policy(Name='geo', Document=json.dumps(doc))['TrafficPolicy']
+    item = instance(api, zone, policy)['TrafficPolicyInstance']
+    rows = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    managed = [row for row in rows if row.get('TrafficPolicyInstanceId') == item['Id']]
+    assert len(managed) == (5 if nested else 4)
+    parents = [row for row in managed if row['Name'] == 'app.traffic.test.']
+    assert len({row['SetIdentifier'] for row in parents}) == 4
+    assert [row['GeoLocation'] for row in parents] == [
+        {'CountryCode': '*'}, {'CountryCode': 'US'},
+        {'CountryCode': 'US', 'SubdivisionCode': 'VA'}, {'ContinentCode': 'NA'}]
+    if nested:
+        state = next(row for row in parents if row['GeoLocation'].get('SubdivisionCode') == 'VA')
+        assert state['AliasTarget']['EvaluateTargetHealth'] is True
+        child = next(row for row in managed if row['Name'] == state['AliasTarget']['DNSName'])
+        assert child['ResourceRecords'] == [{'Value': '192.0.2.3'}]
+    for tcp in [False, True]:
+        assert values(query(host, port, 'app.traffic.test', tcp=tcp)) == {'192.0.2.3'}
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName='app.traffic.test',
+                               RecordType='A')['RecordData'] == ['192.0.2.3']
+    # Remove the more specific matches so the default handles the local US/VA origin.
+    doc['Rules']['geo']['Locations'] = [{'EndpointReference': 'fallback', 'Country': '*'},
+                                       {'EndpointReference': 'country', 'Country': 'FR'}]
+    api.create_traffic_policy_version(Id=policy['Id'], Document=json.dumps(doc))
+    api.update_traffic_policy_instance(Id=item['Id'], TTL=91,
+                                      TrafficPolicyId=policy['Id'], TrafficPolicyVersion=2)
+    for tcp in [False, True]:
+        answer = query(host, port, 'app.traffic.test', tcp=tcp)
+        assert values(answer) == {'192.0.2.1'}
+        assert all(rrset.ttl == 91 for rrset in answer.answer)
+    api.delete_traffic_policy_instance(Id=item['Id'])
+    assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] == before
+    for policy_version in [1, 2]:
+        api.delete_traffic_policy(Id=policy['Id'], Version=policy_version)
+    assert api.list_traffic_policies()['TrafficPolicySummaries'] == []
+
+
+@pytest.mark.parametrize('locations', [
+    [], [{}], [{'IsDefault': False}], [{'IsDefault': 'true'}],
+    [{'Country': 'XX'}], [{'Country': 1}], [{'Continent': 'XX'}],
+    [{'Subdivision': 'VA'}], [{'Country': 'FR', 'Subdivision': 'VA'}],
+    [{'Country': 'US', 'Subdivision': 'XX'}], [{'Country': 'US', 'Continent': 'NA'}],
+    [{'Country': '*', 'Subdivision': 'VA'}], [{'IsDefault': True, 'Country': 'US'}],
+    [{'Country': 'US'}, {'Country': 'US'}],
+    [{'Continent': 'NA'}, {'Continent': 'NA'}],
+    [{'Country': 'US', 'Subdivision': 'VA'}, {'Country': 'US', 'Subdivision': 'VA'}],
+    [{'IsDefault': True}, {'Country': '*'}],
+    [{'IsDefault': True}, {'IsDefault': True}],
+], ids=['empty', 'missing', 'false-without-location', 'non-boolean-default',
+        'unknown-country', 'non-string-country', 'unknown-continent', 'state-without-country',
+        'state-outside-us', 'unknown-state', 'country-and-continent', 'default-with-state',
+        'default-with-country', 'duplicate-country', 'duplicate-continent', 'duplicate-state',
+        'duplicate-default-star', 'duplicate-default'])
+def test_invalid_geo_locations_leave_no_policy(emulator, locations):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    doc = dict(AWSPolicyFormatVersion='2015-10-01', RecordType='A', StartRule='geo',
+               Endpoints={'target': {'Type': 'value', 'Value': '192.0.2.1'}},
+               Rules={'geo': {'RuleType': 'geo', 'Locations': [
+                   dict(location, EndpointReference='target') for location in locations]}})
+    error('InvalidTrafficPolicyDocument', api.create_traffic_policy,
+          Name='invalid-geo', Document=json.dumps(doc))
+    assert api.list_traffic_policies()['TrafficPolicySummaries'] == []
+    assert api.get_traffic_policy_instance_count()['TrafficPolicyInstanceCount'] == 0

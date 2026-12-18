@@ -417,3 +417,183 @@ pub(super) fn list_locations(query: &Value) -> Result<Value, Error> {
     }
     Ok(result)
 }
+
+pub(super) fn canonical(location: &Value) -> Result<Value, Error> {
+    let bad = || {
+        Error::new(
+            "InvalidChangeBatch",
+            "Specify a valid continent, country or US subdivision",
+        )
+    };
+    let fields = location.as_object().ok_or_else(bad)?;
+    let country = text(location, "CountryCode");
+    let valid = match (fields.len(), country) {
+        (1, "") => entries(CONTINENTS).any(|(code, _)| code == location["ContinentCode"]),
+        (1, code) => code == "*" || entries(COUNTRIES).any(|(c, _)| c == code),
+        (2, "US") => entries(STATES).any(|(code, _)| code == location["SubdivisionCode"]),
+        _ => false,
+    };
+    if !valid {
+        return Err(bad());
+    }
+    Ok(location.clone())
+}
+
+#[derive(Default)]
+pub(super) struct Origin {
+    country: String,
+    state: String,
+    continent: &'static str,
+}
+
+impl Origin {
+    fn new(country: &str, state: &str) -> Self {
+        let continent = match country {
+            "AO" | "BF" | "BI" | "BJ" | "BW" | "CD" | "CF" | "CG" | "CI" | "CM" | "CV" | "DJ"
+            | "DZ" | "EG" | "EH" | "ER" | "ET" | "GA" | "GH" | "GM" | "GN" | "GQ" | "GW" | "KE"
+            | "KM" | "LR" | "LS" | "LY" | "MA" | "MG" | "ML" | "MR" | "MU" | "MW" | "MZ" | "NA"
+            | "NE" | "NG" | "RE" | "RW" | "SC" | "SD" | "SH" | "SL" | "SN" | "SO" | "SS" | "ST"
+            | "SZ" | "TD" | "TG" | "TN" | "TZ" | "UG" | "YT" | "ZA" | "ZM" | "ZW" => "AF",
+            "AQ" | "BV" | "GS" | "HM" | "TF" => "AN",
+            "AE" | "AF" | "AM" | "AZ" | "BD" | "BH" | "BN" | "BT" | "CC" | "CN" | "CX" | "CY"
+            | "GE" | "HK" | "ID" | "IL" | "IN" | "IO" | "IQ" | "IR" | "JO" | "JP" | "KG" | "KH"
+            | "KP" | "KR" | "KW" | "KZ" | "LA" | "LB" | "LK" | "MM" | "MN" | "MO" | "MV" | "MY"
+            | "NP" | "OM" | "PH" | "PK" | "PS" | "QA" | "SA" | "SG" | "SY" | "TH" | "TJ" | "TL"
+            | "TM" | "TR" | "TW" | "UZ" | "VN" | "YE" => "AS",
+            "AD" | "AL" | "AT" | "AX" | "BA" | "BE" | "BG" | "BY" | "CH" | "CZ" | "DE" | "DK"
+            | "EE" | "ES" | "FI" | "FO" | "FR" | "GB" | "GG" | "GI" | "GR" | "HR" | "HU" | "IE"
+            | "IM" | "IS" | "IT" | "JE" | "LI" | "LT" | "LU" | "LV" | "MC" | "MD" | "ME" | "MK"
+            | "MT" | "NL" | "NO" | "PL" | "PT" | "RO" | "RS" | "RU" | "SE" | "SI" | "SJ" | "SK"
+            | "SM" | "UA" | "VA" => "EU",
+            "AG" | "AI" | "AW" | "BB" | "BL" | "BM" | "BQ" | "BS" | "BZ" | "CA" | "CR" | "CU"
+            | "CW" | "DM" | "DO" | "GD" | "GL" | "GP" | "GT" | "HN" | "HT" | "JM" | "KN" | "KY"
+            | "LC" | "MF" | "MQ" | "MS" | "MX" | "NI" | "PA" | "PM" | "PR" | "SV" | "SX" | "TC"
+            | "TT" | "US" | "VC" | "VG" | "VI" => "NA",
+            "AS" | "AU" | "CK" | "FJ" | "FM" | "GU" | "KI" | "MH" | "MP" | "NC" | "NF" | "NR"
+            | "NU" | "NZ" | "PF" | "PG" | "PN" | "PW" | "SB" | "TK" | "TO" | "TV" | "UM" | "VU"
+            | "WF" | "WS" => "OC",
+            "AR" | "BO" | "BR" | "CL" | "CO" | "EC" | "FK" | "GF" | "GY" | "PE" | "PY" | "SR"
+            | "UY" | "VE" => "SA",
+            _ => "",
+        };
+        Self {
+            country: country.into(),
+            state: state.into(),
+            continent,
+        }
+    }
+
+    pub(super) fn rank(&self, location: &Value) -> u8 {
+        if location["CountryCode"] == "*" {
+            return 1;
+        }
+        if location["ContinentCode"] == self.continent {
+            return 2;
+        }
+        if location["CountryCode"] != self.country {
+            return 0;
+        }
+        if location.get("SubdivisionCode").is_none() {
+            return 3;
+        }
+        if location["SubdivisionCode"] == self.state {
+            4
+        } else {
+            0
+        }
+    }
+}
+
+// RFC 8805 country and subdivision columns. Never infer a location more
+// specific than the resolver's EDNS client subnet prefix.
+pub(super) fn origin(region: &str, subnet: Option<ipnet::IpNet>) -> &'static Origin {
+    static FEED: std::sync::LazyLock<BTreeMap<ipnet::IpNet, Origin>> =
+        std::sync::LazyLock::new(|| {
+            let mut entries = BTreeMap::new();
+            if let Some(path) = std::env::var_os("AWS_MOCK_ROUTE53_GEOFEED") {
+                let data = match std::fs::read_to_string(path) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        eprintln!("Cannot load AWS_MOCK_ROUTE53_GEOFEED: {error}");
+                        return entries;
+                    }
+                };
+                for line in data.lines() {
+                    let mut fields = line.split(',').map(str::trim);
+                    let Some(net) = fields.next().and_then(|s| s.parse::<ipnet::IpNet>().ok())
+                    else {
+                        continue;
+                    };
+                    let Some(country) = fields.next() else {
+                        continue;
+                    };
+                    let state = fields
+                        .next()
+                        .and_then(|s| s.strip_prefix("US-"))
+                        .unwrap_or("");
+                    entries.insert(net.trunc(), Origin::new(country, state));
+                }
+            }
+            entries
+        });
+    static UNKNOWN: std::sync::LazyLock<Origin> = std::sync::LazyLock::new(Origin::default);
+    if let Some(mut network) = subnet {
+        while !FEED.is_empty() {
+            if let Some(origin) = FEED.get(&network) {
+                return origin;
+            }
+            let Some(parent) = network.supernet() else {
+                break;
+            };
+            network = parent;
+        }
+        return &UNKNOWN;
+    }
+    static REGIONS: std::sync::LazyLock<BTreeMap<&str, Origin>> = std::sync::LazyLock::new(|| {
+        [
+            ("us-east-1", "US", "VA"),
+            ("us-east-2", "US", "OH"),
+            ("us-west-1", "US", "CA"),
+            ("us-west-2", "US", "OR"),
+            ("us-gov-east-1", "US", "VA"),
+            ("us-gov-west-1", "US", "OR"),
+            ("ca-central-1", "CA", ""),
+            ("ca-west-1", "CA", ""),
+            ("mx-central-1", "MX", ""),
+            ("af-south-1", "ZA", ""),
+            ("sa-east-1", "BR", ""),
+            ("ap-east-1", "HK", ""),
+            ("ap-east-2", "TW", ""),
+            ("ap-northeast-1", "JP", ""),
+            ("ap-northeast-2", "KR", ""),
+            ("ap-northeast-3", "JP", ""),
+            ("ap-south-1", "IN", ""),
+            ("ap-south-2", "IN", ""),
+            ("ap-southeast-1", "SG", ""),
+            ("ap-southeast-2", "AU", ""),
+            ("ap-southeast-3", "ID", ""),
+            ("ap-southeast-4", "AU", ""),
+            ("ap-southeast-5", "MY", ""),
+            ("ap-southeast-6", "NZ", ""),
+            ("ap-southeast-7", "TH", ""),
+            ("cn-north-1", "CN", ""),
+            ("cn-northwest-1", "CN", ""),
+            ("eu-central-1", "DE", ""),
+            ("eu-central-2", "CH", ""),
+            ("eu-north-1", "SE", ""),
+            ("eu-south-1", "IT", ""),
+            ("eu-south-2", "ES", ""),
+            ("eu-west-1", "IE", ""),
+            ("eu-west-2", "GB", ""),
+            ("eu-west-3", "FR", ""),
+            ("eusc-de-east-1", "DE", ""),
+            ("il-central-1", "IL", ""),
+            ("me-central-1", "AE", ""),
+            ("me-south-1", "BH", ""),
+        ]
+        .into_iter()
+        .map(|(r, c, s)| (r, Origin::new(c, s)))
+        .collect()
+    });
+    REGIONS.get(region).unwrap_or(&UNKNOWN)
+}

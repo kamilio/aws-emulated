@@ -49,6 +49,7 @@ pub(crate) fn visible_zones(
 struct Resolver<'a> {
     region: &'a str,
     first_zone: std::cell::OnceCell<String>,
+    origin: std::cell::OnceCell<&'static geo::Origin>,
     db: &'a Connection,
     account: &'a str,
     vpc: Option<&'a (String, String)>,
@@ -56,6 +57,11 @@ struct Resolver<'a> {
     subnet: Option<ipnet::IpNet>,
 }
 impl Resolver<'_> {
+    fn geo_rank(&self, record: &Value) -> u8 {
+        self.origin.get_or_init(|| geo::origin(self.region, self.subnet))
+            .rank(&record["GeoLocation"])
+    }
+
     fn healthy(
         &self,
         record: &Value,
@@ -104,7 +110,10 @@ impl Resolver<'_> {
         )?;
         let mut rows = stmt.query(params![zone, name, kind])?;
         while let Some(row) = rows.next()? {
-            let child = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            let child: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            if child.get("GeoLocation").is_some() && self.geo_rank(&child) == 0 {
+                continue;
+            }
             if self.healthy(&child, zone, checks, depth + 1)? {
                 checks.insert(key, true);
                 return Ok(true);
@@ -149,7 +158,8 @@ impl Resolver<'_> {
                 } else if target == "*" {
                     routed.entry(key).or_insert(record);
                 }
-            } else if record.get("GeoProximityLocation").is_some()
+            } else if record.get("GeoLocation").is_some()
+                || record.get("GeoProximityLocation").is_some()
                 || record.get("Region").is_some()
                 || record.get("Weight").is_some()
                 || record.get("Failover").is_some()
@@ -168,8 +178,31 @@ impl Resolver<'_> {
         }
         records.extend(routed.into_values());
         let mut checks = BTreeMap::new();
-        for ((owner, _), mut group) in groups {
-            if owner == name || owner.starts_with("*.") && name.ends_with(&owner[1..]) {
+        for ((owner, kind), mut group) in groups {
+            let queried = owner == name || owner.starts_with("*.") && name.ends_with(&owner[1..]);
+            if group[0].get("GeoLocation").is_some() {
+                // Walk subdivision, country, continent and default in that order.
+                // If all matching checks fail, use the most specific match.
+                group.retain(|record| self.geo_rank(record) > 0);
+                if group.is_empty() {
+                    // Preserve the owner for NODATA and wildcard suppression.
+                    records.push(json!({"Name":owner,"UnmatchedGeoType":kind}));
+                    continue;
+                }
+                group.sort_by_key(|record| std::cmp::Reverse(self.geo_rank(record)));
+                let mut selected = 0;
+                if queried {
+                    for (index, record) in group.iter().enumerate() {
+                        if self.healthy(record, &id, &mut checks, 0)? {
+                            selected = index;
+                            break;
+                        }
+                    }
+                }
+                records.push(group.swap_remove(selected));
+                continue;
+            }
+            if queried {
                 // If every check fails, fall back to the original group.
                 let mut eligible = 0;
                 for index in 0..group.len() {
@@ -441,7 +474,7 @@ impl Resolver<'_> {
         };
         let owned = records
             .iter()
-            .filter(|r| r["Name"] == owner)
+            .filter(|r| r["Name"] == owner && r.get("Type").is_some())
             .collect::<Vec<_>>();
         let selected = owned
             .iter()
@@ -475,6 +508,12 @@ impl Resolver<'_> {
                 self.negative(&zone, &records, response)?
             }
             return Ok(());
+        }
+        if records.iter().any(|r| r["Name"] == owner
+            && (r["UnmatchedGeoType"] == kind.to_string() || r["UnmatchedGeoType"] == "CNAME"
+                || kind == RecordType::ANY && r.get("UnmatchedGeoType").is_some()))
+        {
+            return self.negative(&zone, &records, response);
         }
         if forced.is_some() && depth > 0 {
             return Err(Error::internal("Alias target has no matching record type"));
@@ -544,6 +583,7 @@ pub(super) fn test_answer(db: &Connection, ctx: &Context, query: &Value) -> Resu
     }
     let resolver = Resolver {
         first_zone: Default::default(),
+        origin: Default::default(),
         db,
         account: &ctx.account,
         region: &ctx.region,
@@ -591,6 +631,7 @@ pub(crate) fn lookup(
     };
     let resolver = Resolver {
         first_zone: Default::default(),
+        origin: Default::default(),
         db,
         subnet,
         region: vpc.map_or("us-east-1", |(region, _)| region.as_str()),

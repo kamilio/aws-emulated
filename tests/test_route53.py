@@ -119,6 +119,70 @@ def test_route53_geoproximity_records_bias_validation_and_restart(emulator):
     api.delete_hosted_zone(Id=zone)
 
 
+def test_route53_geolocation_specificity_validation_aliases_and_restart(emulator):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='geo.test', CallerReference='geo')['HostedZone']['Id']
+    locations = [('default', {'CountryCode': '*'}), ('continent', {'ContinentCode': 'NA'}),
+        ('country', {'CountryCode': 'US'}), ('state', {'CountryCode': 'US', 'SubdivisionCode': 'VA'})]
+    entries = [{**record('app.geo.test', values=(f'192.0.2.{index + 10}',)),
+        'SetIdentifier': identifier, 'GeoLocation': location}
+        for index, (identifier, location) in enumerate(locations)]
+    change(api, zone, *(('CREATE', entry) for entry in entries))
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName='app.geo.test', RecordType='A')['RecordData'] == ['192.0.2.13']
+    before = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    assert {r['SetIdentifier']: r['GeoLocation'] for r in before if 'GeoLocation' in r} == dict(locations)
+    state = entries[-1]
+    marker = record('rollback.geo.test')
+    invalid = [
+        {**state, 'SetIdentifier': 'duplicate'},
+        {**state, 'GeoLocation': {}},
+        {**state, 'GeoLocation': {'CountryCode': 'ZZ'}},
+        {**state, 'GeoLocation': {'ContinentCode': 'XX'}},
+        {**state, 'GeoLocation': {'SubdivisionCode': 'VA'}},
+        {**state, 'GeoLocation': {'CountryCode': 'US', 'SubdivisionCode': 'XX'}},
+        {**state, 'GeoLocation': {'CountryCode': '*', 'SubdivisionCode': 'VA'}},
+        {**state, 'GeoLocation': {'CountryCode': 'US', 'ContinentCode': 'NA'}},
+        {key: value for key, value in state.items() if key != 'SetIdentifier'},
+        {**state, 'SetIdentifier': 'x' * 129},
+        {**state, 'Weight': 1},
+        {**state, 'Failover': 'PRIMARY'},
+        {**state, 'Region': 'us-east-1'},
+        {**state, 'MultiValueAnswer': True},
+        {**state, 'GeoProximityLocation': {'AWSRegion': 'us-east-1'}},
+        {**state, 'CidrRoutingConfig': {'CollectionId': 'missing', 'LocationName': '*'}},
+        {**record('ns.geo.test', 'NS', ('ns.example.test.',)), 'SetIdentifier': 'ns', 'GeoLocation': {'CountryCode': '*'}},
+        record(state['Name']),
+        {**record(state['Name']), 'SetIdentifier': 'weighted', 'Weight': 1},
+    ]
+    for entry in invalid:
+        error('InvalidChangeBatch', lambda: change(api, zone, ('CREATE', marker), ('UPSERT', entry)))
+        assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] == before
+    error('InvalidChangeBatch', lambda: change(api, zone, ('DELETE', {**state,
+        'GeoLocation': {'CountryCode': 'US', 'SubdivisionCode': 'CA'}})))
+    state = {**state, 'ResourceRecords': [{'Value': '192.0.2.30'}]}
+    entries[-1] = state
+    change(api, zone, ('UPSERT', state))
+    alias = {'Name': 'alias.geo.test', 'Type': 'A', 'SetIdentifier': 'default',
+        'GeoLocation': {'CountryCode': '*'},
+        'AliasTarget': {'HostedZoneId': zone.split('/')[-1], 'DNSName': state['Name'], 'EvaluateTargetHealth': False}}
+    unmatched = {**record('unmatched.geo.test'), 'SetIdentifier': 'eu', 'GeoLocation': {'ContinentCode': 'EU'}}
+    change(api, zone, ('CREATE', alias), ('CREATE', unmatched))
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=alias['Name'], RecordType='A')['RecordData'] == ['192.0.2.30']
+    answer = api.test_dns_answer(HostedZoneId=zone, RecordName=unmatched['Name'], RecordType='A')
+    assert answer['ResponseCode'] == 'NOERROR' and answer['RecordData'] == []
+    before = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    process.terminate(); process.wait(timeout=10)
+    emulator()
+    assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] == before
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=alias['Name'], RecordType='A')['RecordData'] == ['192.0.2.30']
+    for entry, expected in zip(reversed(entries[1:]), ['192.0.2.12', '192.0.2.11', '192.0.2.10']):
+        change(api, zone, ('DELETE', entry))
+        assert api.test_dns_answer(HostedZoneId=zone, RecordName='app.geo.test', RecordType='A')['RecordData'] == [expected]
+    change(api, zone, ('DELETE', entries[0]), ('DELETE', alias), ('DELETE', unmatched))
+    api.delete_hosted_zone(Id=zone)
+
+
 def test_route53_zones_records_tags_global_scope_restart_and_delete(emulator):
     process,endpoint,_=emulator();api=client(endpoint)
     response=api.create_hosted_zone(Name='Example.TEST',CallerReference='first-zone',HostedZoneConfig={'Comment':'local & persistent'})

@@ -85,6 +85,7 @@ pub(super) fn compile(
             .ok_or_else(|| bad("Missing RuleType"))?;
         let fields: &[&str] = match policy {
             "latency" => &["RuleType", "Regions"],
+            "geo" => &["RuleType", "Locations"],
             "geoproximity" => &["RuleType", "GeoproximityLocations"],
             "failover" => &["RuleType", "Primary", "Secondary"],
             "multivalue" if kind == "CNAME" => {
@@ -104,6 +105,7 @@ pub(super) fn compile(
         } else {
             rule[match policy {
                 "latency" => "Regions",
+                "geo" => "Locations",
                 "geoproximity" => "GeoproximityLocations",
                 _ => "Items",
             }]
@@ -130,6 +132,7 @@ pub(super) fn compile(
                     "Location" => {
                         policy != "geoproximity" || doc["AWSPolicyFormatVersion"] != "2023-05-09"
                     }
+                    "Continent" | "Country" | "Subdivision" | "IsDefault" => policy != "geo",
                     "Bias" => policy != "geoproximity",
                     "Weight" => policy != "weighted",
                     "EvaluateTargetHealth" => policy == "multivalue",
@@ -190,6 +193,32 @@ pub(super) fn compile(
                         return Err(bad("Latency destinations require distinct AWS regions"));
                     }
                     record["Region"] = json!(region);
+                }
+                "geo" => {
+                    let mut location = json!({});
+                    for (field, code) in [
+                        ("Continent", "ContinentCode"),
+                        ("Country", "CountryCode"),
+                        ("Subdivision", "SubdivisionCode"),
+                    ] {
+                        if let Some(value) = item.get(field) {
+                            location[code] = value.clone();
+                        }
+                    }
+                    if item.get("IsDefault").is_some_and(|v| !v.is_boolean()) {
+                        return Err(bad("IsDefault must be boolean"));
+                    }
+                    if item["IsDefault"] == true {
+                        if location != json!({}) && location != json!({"CountryCode":"*"}) {
+                            return Err(bad("Default location cannot specify a geographic location"));
+                        }
+                        location = json!({"CountryCode":"*"});
+                    }
+                    let location = geo::canonical(&location).map_err(|e| bad(e.message))?;
+                    if rows.iter().any(|row: &Value| row["GeoLocation"] == location) {
+                        return Err(bad("Geolocation destinations require distinct locations"));
+                    }
+                    record["GeoLocation"] = location;
                 }
                 "multivalue" => record["MultiValueAnswer"] = json!(true),
                 "geoproximity" => {
