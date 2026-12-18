@@ -484,64 +484,144 @@ pub(super) async fn export(
     store: &Store,
     caches: &Caches,
     ctx: &Context,
+    action: &str,
     input: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
-    validate_fields(input, &["ServerlessCacheSnapshotName", "S3BucketName"])?;
+    let serverless = action == "ExportServerlessCacheSnapshot";
+    if serverless {
+        validate_fields(input, &["ServerlessCacheSnapshotName", "S3BucketName"])?;
+    } else {
+        if !tags(input)?.is_empty() {
+            return Err(Error::unsupported("ElastiCache S3 snapshot export tags"));
+        }
+        validate_fields(
+            input,
+            &["SourceSnapshotName", "TargetSnapshotName", "TargetBucket"],
+        )?;
+    }
     #[cfg(not(feature = "s3"))]
     {
         let _ = (store, caches, ctx);
         #[cfg(feature = "discovery")]
         let _ = services;
-        return Err(Error::unsupported("Serverless snapshot export requires native S3 support"));
+        return Err(Error::unsupported(
+            "Snapshot export requires native S3 support",
+        ));
     }
     #[cfg(feature = "s3")]
     {
-        let invalid = |message| Error::new("InvalidParameterValue", message);
-        let name = required(input, "ServerlessCacheSnapshotName").map_err(|e|invalid(e.message))?;
-        let bucket = required(input, "S3BucketName").map_err(|e|invalid(e.message))?;
+        let (source_key, bucket_key) = if serverless {
+            ("ServerlessCacheSnapshotName", "S3BucketName")
+        } else {
+            ("SourceSnapshotName", "TargetBucket")
+        };
+        let id = required(input, source_key)
+            .map_err(|e| invalid(e.message))?
+            .to_lowercase();
+        let bucket = required(input, bucket_key).map_err(|e| invalid(e.message))?;
+        let lookup = |db: &Connection| {
+            let doc = if serverless {
+                serverless_snapshot(db, ctx, &id)?
+            } else {
+                let doc = load(db, ctx, "snapshot", &id)?;
+                if doc.get("ServerlessCacheSnapshotName").is_some() {
+                    return Err(Error::new("SnapshotNotFoundFault", "Snapshot not found"));
+                }
+                doc
+            };
+            ready(&doc)?;
+            Ok(doc)
+        };
         let snapshot = {
             let db = store.lock()?;
-            let snapshot = serverless_snapshot(&db,ctx,name)?;
-            ready(&snapshot)?;
-            if !matches!(snapshot["Engine"].as_str(),Some("redis"|"valkey")) {
-                return Err(invalid("Only Valkey and Redis OSS snapshots can be exported".to_owned()));
+            let snapshot = lookup(&db)?;
+            if !matches!(snapshot["Engine"].as_str(), Some("redis" | "valkey")) {
+                return Err(invalid(
+                    "Only Valkey and Redis OSS snapshots can be exported",
+                ));
             }
-            crate::s3::destination_bucket(&db,ctx,bucket).map_err(|e|invalid(e.message))?;
+            crate::s3::destination_bucket(&db, ctx, bucket).map_err(|e| invalid(e.message))?;
             snapshot
         };
-        // The serverless runtime has one native shard. Do not silently export a
-        // partial archive if a future topology introduces multiple shards.
-        if snapshot["NodeSnapshots"].as_array().is_none_or(|nodes|nodes.len()!=1) {
-            return Err(Error::unsupported("Multi-shard serverless snapshot export"));
+        let target = if serverless {
+            required(&snapshot, "ServerlessCacheSnapshotName")?.to_owned()
+        } else {
+            name(input, "TargetSnapshotName")?
+        };
+        let count = snapshot["NodeSnapshots"].as_array().map_or(0, Vec::len);
+        if count == 0 || (serverless && count != 1) {
+            return Err(state(&snapshot, "Unexpected snapshot shard count"));
         }
-        let key = format!("{}-0001.rdb",required(&snapshot,"ServerlessCacheSnapshotName")?);
-        let path = caches.directory(&snapshot)?.join(archive_name(&snapshot,0));
-        let expected = required(source(&snapshot,0),"ArchiveSHA256")?.to_owned();
-        let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>,Error> {
-            let data = fs::read(path).map_err(runtime_error)?;
-            if format!("{:x}",Sha256::digest(&data)) != expected {
-                return Err(runtime_error("Snapshot archive changed; refusing to export inconsistent data"));
-            }
-            Ok(data)
-        }).await.map_err(runtime_error)??;
-        #[cfg(feature = "discovery")]
-        let prepared = if let Some(services) = services {
-            Some(crate::s3::prepare_delivery_object(store,services,ctx,bucket,&key,None,None).await.map_err(|e|invalid(e.message))?)
-        } else { None };
-        #[cfg(not(feature = "discovery"))]
-        let prepared = None;
+        let mut objects = Vec::with_capacity(count);
+        for index in 0..count {
+            let key = format!("{target}-{:04}.rdb", index + 1);
+            let path = caches
+                .directory(&snapshot)?
+                .join(archive_name(&snapshot, index));
+            let expected = required(source(&snapshot, index), "ArchiveSHA256")?.to_owned();
+            let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
+                let data = fs::read(path).map_err(runtime_error)?;
+                if format!("{:x}", Sha256::digest(&data)) != expected {
+                    return Err(runtime_error(
+                        "Snapshot archive changed; refusing to export inconsistent data",
+                    ));
+                }
+                Ok(data)
+            })
+            .await
+            .map_err(runtime_error)??;
+            #[cfg(feature = "discovery")]
+            let prepared = if let Some(services) = services {
+                Some(
+                    crate::s3::prepare_delivery_object(
+                        store, services, ctx, bucket, &key, None, None,
+                    )
+                    .await
+                    .map_err(|e| invalid(e.message))?,
+                )
+            } else {
+                None
+            };
+            #[cfg(not(feature = "discovery"))]
+            let prepared = None;
+            objects.push((key, data, prepared));
+        }
+        let mut headers = crate::s3::delivery_headers(None, None)?;
+        if !serverless {
+            headers.insert("if-none-match", "*".parse().unwrap());
+        }
         let mut db = store.lock()?;
         let tx = db.transaction()?;
-        let current = serverless_snapshot(&tx,ctx,name)?;
-        ready(&current)?;
+        let current = lookup(&tx)?;
         if current["Local"]["Id"] != snapshot["Local"]["Id"] {
-            return Err(state(&current,"Snapshot was replaced during export"));
+            return Err(state(&current, "Snapshot was replaced during export"));
         }
-        // Ordinary S3 object persistence and its notifications commit together.
-        crate::s3::put_delivery_object(&tx,ctx,bucket,&key,&data,None,None,prepared.as_ref()).map_err(|e|invalid(e.message))?;
+        // Commit all shard objects and their notifications together.
+        for (key, data, prepared) in objects {
+            crate::s3::put_delivery_object_with_headers(
+                &tx,
+                ctx,
+                bucket,
+                &key,
+                &data,
+                &headers,
+                prepared.as_ref(),
+            )
+            .map_err(|e| {
+                if e.code == "PreconditionFailed" {
+                    Error::new("SnapshotAlreadyExistsFault", "Export already exists")
+                } else {
+                    invalid(e.message)
+                }
+            })?;
+        }
         tx.commit()?;
-        Ok(json!({"ServerlessCacheSnapshot":serverless_public(current)}))
+        if serverless {
+            Ok(json!({"ServerlessCacheSnapshot":serverless_public(current)}))
+        } else {
+            Ok(json!({"Snapshot":public(current)}))
+        }
     }
 }
 

@@ -1013,8 +1013,8 @@ async fn dispatch_checked(
     if caches.encrypted.exists() || boolean(input, "AtRestEncryptionEnabled", false)? {
         caches.encrypted.ensure().await.map_err(runtime_error)?;
     }
-    if action == "ExportServerlessCacheSnapshot" {
-        return super::snapshots::export(store, caches, ctx, input,
+    if action == "ExportServerlessCacheSnapshot" || (action == "CopySnapshot" && input.get("TargetBucket").is_some()) {
+        return super::snapshots::export(store, caches, ctx, action, input,
             #[cfg(feature = "discovery")] services,
         ).await;
     }

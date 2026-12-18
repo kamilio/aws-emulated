@@ -946,7 +946,7 @@ pub(crate) fn put_delivery_object_with_headers(
     Ok(())
 }
 
-fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderMap, Error> {
+pub(crate) fn delivery_headers(encoding: Option<&str>, kms: Option<&str>) -> Result<HeaderMap, Error> {
     let mut headers = HeaderMap::new();
     headers.insert(
         "content-type",

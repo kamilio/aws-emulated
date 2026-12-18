@@ -5,6 +5,7 @@ import sqlite3
 import time
 
 import pytest
+import requests
 from test_elasticache import runtime, create as cluster, redis
 from test_elasticache_replication import create, ready, primary
 from test_elasticache_rbac import users, login, PASSWORD
@@ -102,7 +103,8 @@ def test_standalone_snapshot_validation_tags_scope_and_pagination(emulator):
     failure('SnapshotAlreadyExistsFault',api.create_snapshot,SnapshotName='base',CacheClusterId='cache')
     failure('SnapshotNotFoundFault',api.describe_snapshots,SnapshotName='missing')
     assert client(endpoint,'elasticache',region='eu-west-1').describe_snapshots()['Snapshots'] == []
-    failure('NotImplemented',api.copy_snapshot,SourceSnapshotName='base',TargetSnapshotName='export',TargetBucket='bucket')
+    services = requests.get(endpoint + '/health', timeout=5).json()['services']
+    failure('InvalidParameterValue' if 's3' in services else 'NotImplemented',api.copy_snapshot,SourceSnapshotName='base',TargetSnapshotName='export',TargetBucket='bucket')
     for i in range(20): api.copy_snapshot(SourceSnapshotName='base',TargetSnapshotName=f'copy-{i:02}')
     page = api.describe_snapshots(MaxRecords=20,SnapshotSource='manual')
     assert len(page['Snapshots']) == 20 and page['Marker']
