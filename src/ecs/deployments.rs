@@ -170,6 +170,10 @@ pub(super) fn record(db: &Connection, ctx: &Context, service: &Value) -> Result<
                 ] {
                     revision[key] = service[key].clone();
                 }
+                if let Some(connectors) = service.get("gatewayConnectors") {
+                    revision["gatewayConnectors"] = connectors.clone();
+                    revision["ecsManagedResources"] = json!({"gatewayConnections":service["gatewayConnections"]});
+                }
                 let sources = active
                     .iter()
                     .filter(|v| v["id"] != deployment["id"])

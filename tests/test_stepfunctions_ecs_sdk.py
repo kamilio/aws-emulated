@@ -130,11 +130,9 @@ def test_ecs_sdk_read_resources_match_model(emulator):
     _, endpoint, _ = emulator()
     api = client(endpoint)
     model = service(endpoint, 'ecs').meta.service_model
-    gateways = {'DescribeExpressGatewayService', 'DescribeGateway', 'DescribeGatewayResources',
-                'DescribeGatewayRoute', 'ListGatewayClusterAssociations', 'ListGatewayRoutes', 'ListGateways'}
     states = {}
     for name in model.operation_names:
-        if not name.startswith(('List', 'Get', 'Describe')) or name in gateways:
+        if not name.startswith(('List', 'Get', 'Describe')) or name == 'DescribeExpressGatewayService':
             continue
         if states:
             states[next(reversed(states))]['Next'] = name
@@ -255,3 +253,29 @@ def test_ecs_sdk_namespace_and_external_task_sets(emulator):
     })
     assert result['listServicesByNamespace']['ServiceArns'] == [server['serviceArn']]
     assert result['describeTaskSets']['TaskSets'][0]['TaskSetArn'] == group['taskSetArn']
+
+
+def test_ecs_sdk_gateway_catalog(emulator):
+    from test_ecs_gateways import gateway
+    from test_ecs_service_connect import setup
+
+    _, endpoint, _ = emulator('--docker', '/nonexistent/docker')
+    ecs, _ = setup(endpoint)
+    arn = gateway(ecs)['gatewayArn']
+    ecs.associate_gateway_with_cluster(gateway=arn, cluster='app')
+    ecs.create_service(cluster='app', serviceName='web', taskDefinition='app', desiredCount=0,
+                       gatewayConnectors=[{'portName': 'http'}])
+    result = read_catalog(client(endpoint), {
+        'listGateways': {},
+        'describeGateway': {'Gateway.$': '$.listGateways.Gateways[0].GatewayArn'},
+        'listGatewayClusterAssociations': {'Cluster': 'app'},
+        'listGatewayRoutes': {'Gateway': arn, 'Service': 'web'},
+        'describeGatewayRoute': {'GatewayRouteArn.$': '$.listGatewayRoutes.GatewayRoutes[0].GatewayRouteArn'},
+        'describeGatewayResources': {'Gateway': arn},
+    })
+    assert result['describeGateway']['Gateway']['GatewayArn'] == arn
+    assert result['listGatewayClusterAssociations']['GatewayClusterAssociations'][0]['GatewayArn'] == arn
+    route = result['describeGatewayRoute']['GatewayRoute']
+    assert route['ServiceContainerPortName'] == 'http'
+    resources = result['describeGatewayResources']['GatewayResources']['Resources']['HostSharedAlb']
+    assert resources[0]['GatewayRouteArns'] == [route['GatewayRouteArn']]

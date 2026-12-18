@@ -41,6 +41,8 @@ mod role;
 #[cfg(feature = "discovery")]
 pub use role::reconcile as reconcile_roles;
 mod secrets;
+mod gateways;
+mod gateway_routes;
 pub(crate) mod services;
 mod service_connect;
 mod volumes;
@@ -101,7 +103,15 @@ fn handle_checked(
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let result = match action {
+    let mut result = match action {
+        "CreateGateway" | "DescribeGateway" | "DeleteGateway" | "ListGateways" | "UpdateGateway" =>
+            gateways::handle(&tx, ctx, action, input)?,
+        "TagResource" | "UntagResource" | "ListTagsForResource"
+            if input["resourceArn"].as_str().is_some_and(|arn| arn.contains(":gateway/")) =>
+            gateways::handle(&tx, ctx, action, input)?,
+        "AssociateGatewayWithCluster" | "DisassociateGatewayFromCluster" | "ListGatewayClusterAssociations"
+        | "DescribeGatewayResources" | "DescribeGatewayRoute" | "ListGatewayRoutes" =>
+            gateway_routes::handle(&tx, ctx, action, input)?,
         "RegisterContainerInstance"|"DescribeContainerInstances"|"ListContainerInstances"|"UpdateContainerInstancesState"|"DeregisterContainerInstance"|"PutAttributes"|"ListAttributes"|"DeleteAttributes"=>instances::handle(&tx,ctx,action,input)?,
         "DescribeCapacityProviders" => capacity::describe(&tx,ctx,input)?,
         "CreateCapacityProvider" | "UpdateCapacityProvider" | "DeleteCapacityProvider" => capacity::change(&tx,ctx,action,input)?,
@@ -294,6 +304,7 @@ fn handle_checked(
                 "DELETE FROM ecs_requests WHERE cluster=?1",
                 [required(&cluster, "clusterArn")?],
             )?;
+            tx.execute("DELETE FROM ecs_gateway_clusters WHERE cluster=?1", [required(&cluster, "clusterArn")?])?;
             cluster["status"] = json!("INACTIVE");
             save_cluster(&tx, ctx, &cluster)?;
             tx.execute("UPDATE ecs_clusters SET role_token=NULL WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,required(&cluster,"clusterArn")?])?;
@@ -426,6 +437,20 @@ fn handle_checked(
             required(&result["service"], "serviceArn")?,
             discovery,
         )?;
+    }
+    // ECS exposes connector details on service revisions, not the service itself.
+    if matches!(action, "CreateService" | "UpdateService" | "DescribeServices" | "DeleteService") {
+        let services = if action == "DescribeServices" {
+            result["services"].as_array_mut().expect("services").as_mut_slice()
+        } else {
+            std::slice::from_mut(&mut result["service"])
+        };
+        for service in services {
+            if let Some(fields) = service.as_object_mut() {
+                fields.remove("gatewayConnectors");
+                fields.remove("gatewayConnections");
+            }
+        }
     }
     tx.commit()?;
     Ok(result)

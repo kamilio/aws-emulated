@@ -87,6 +87,9 @@ pub(crate) fn handle(
             let mut settings = input.clone();
             settings["capacityProviderStrategy"] = capacity::resolve(db, ctx, &cluster, input)?;
             update(db, ctx, &mut doc, &settings, &definition)?;
+            if doc.get("gatewayConnectors").is_some() {
+                gateway_routes::refresh(db, ctx, &mut doc)?;
+            }
             secrets::validate_sources(db, &definition, discovered)?;
             credentials::validate_source(db, &definition, discovered)?;
             let network = network::checked(db, &definition, network)?;
@@ -189,6 +192,9 @@ pub(crate) fn handle(
                 capacity::validate(db, ctx, &cluster, strategy)?;
             }
             update(db, ctx, &mut doc, input, &definition)?;
+            if action == "UpdateService" && doc.get("gatewayConnectors").is_some() {
+                gateway_routes::refresh(db, ctx, &mut doc)?;
+            }
             if traffic::configured(&before) != traffic::configured(&doc) {
                 return Err(Error::unsupported("Changing between rolling and traffic shifting strategies on an existing service"));
             }
@@ -214,6 +220,8 @@ pub(crate) fn handle(
                     "platformVersion",
                     "loadBalancers",
                     "serviceRegistries",
+                    "gatewayConnectors",
+                    "gatewayConnections",
                 ]
                 .iter()
                 .any(|field| before[*field] != doc[*field])
@@ -250,6 +258,9 @@ pub(crate) fn handle(
             }
             service_connect::deployment(db,&mut doc,input["serviceConnectConfiguration"]["enabled"] == false)?;
             save(db, ctx, &doc, &internal)?;
+            if before["gatewayConnections"] != doc["gatewayConnections"] {
+                gateway_routes::finish(db, cluster_arn)?;
+            }
             Ok(json!({"service":doc}))
         }
         "DeleteService" => {
@@ -279,13 +290,42 @@ fn doc_count(input: &Value, doc: &Value) -> Result<Value, Error> {
     }
     Ok(value.clone())
 }
+fn validate_connector(connector: &Value, definition: &Value) -> Result<(), Error> {
+    let name = required(connector, "portName")?;
+    if !definition["containerDefinitions"].as_array().into_iter().flatten()
+        .flat_map(|c| c["portMappings"].as_array().into_iter().flatten())
+        .any(|p| p["name"] == name && p["protocol"] != "udp") {
+        return Err(invalid("Gateway connector requires a named TCP port"));
+    }
+    if let Some(filters) = connector.get("filters") {
+        if !filters.is_object() { return Err(invalid("Invalid gateway connector filters")); }
+        if let Some(types) = filters.get("accessTypes") {
+            let values = strings(types, 2)?;
+            if values.iter().any(|v| !matches!(v.as_str(), "PUBLIC" | "PRIVATE"))
+                || values.len() == 2 && values[0] == values[1] {
+                return Err(invalid("Invalid gateway connector access types"));
+            }
+        }
+    }
+    if let Some(delay) = connector.get("deregistrationDelay")
+        && (!delay.is_object() || delay.get("timeoutSeconds").is_some_and(|v| v.as_u64().is_none_or(|n| n > 3600))) {
+        return Err(invalid("Invalid gateway deregistration delay"));
+    }
+    if let Some(check) = connector.get("healthCheck")
+        && (!check.is_object()
+            || check.get("healthCheckProtocol").is_some_and(|v| !matches!(v.as_str(), Some("HTTP" | "HTTPS")))
+            || check.get("healthCheckPort").is_some_and(|v| v.as_u64().is_none_or(|n| !(1..=65535).contains(&n)))) {
+        return Err(invalid("Invalid gateway health check"));
+    }
+    Ok(())
+}
+
 fn update(db: &Connection, ctx: &Context, doc: &mut Value, input: &Value, definition: &Value) -> Result<(), Error> {
     for field in [
         "placementConstraints",
         "placementStrategy",
         "volumeConfigurations",
         "vpcLatticeConfigurations",
-        "gatewayConnectors",
     ] {
         if input
             .get(field)
@@ -380,6 +420,16 @@ fn update(db: &Connection, ctx: &Context, doc: &mut Value, input: &Value, defini
             if let Some(value) = config.get(field) {
                 doc["deploymentConfiguration"][field] = value.clone();
             }
+        }
+    }
+    if let Some(connectors) = input.get("gatewayConnectors") {
+        doc["gatewayConnectors"] = connectors.clone();
+    }
+    if let Some(connectors) = doc.get("gatewayConnectors") {
+        let connectors = connectors.as_array().filter(|v| v.len() <= 1)
+            .ok_or_else(|| invalid("A service supports at most one gateway connector"))?;
+        if let Some(connector) = connectors.first() {
+            validate_connector(connector, definition)?;
         }
     }
     service_connect::configure(db,ctx,doc,input,definition)?;
@@ -520,6 +570,9 @@ pub(super) fn save(db: &Connection, ctx: &Context, doc: &Value, internal: &Value
     deployments::record(db, ctx, doc)?;
     traffic::record(db, ctx, doc, internal)?;
     db.execute("INSERT INTO ecs_services(account,region,cluster,arn,document,internal) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,region,cluster,arn) DO UPDATE SET document=excluded.document,internal=excluded.internal",params![ctx.account,ctx.region,required(doc,"clusterArn")?,required(doc,"serviceArn")?,doc.to_string(),internal.to_string()])?;
+    if doc.get("gatewayConnectors").is_some() && doc["status"] == "INACTIVE" {
+        gateway_routes::finish(db, required(doc, "clusterArn")?)?;
+    }
     Ok(())
 }
 

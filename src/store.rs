@@ -329,6 +329,16 @@ impl Store {
         );")?;
         #[cfg(feature = "ecs")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecs_clusters (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
+            CREATE TABLE IF NOT EXISTS ecs_gateways (
+                account TEXT NOT NULL, region TEXT NOT NULL, arn TEXT PRIMARY KEY, name TEXT NOT NULL,
+                document TEXT NOT NULL, token TEXT, fingerprint TEXT, UNIQUE(account,region,name)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ecs_gateway_tokens ON ecs_gateways(account,region,token) WHERE token IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS ecs_gateway_clusters (
+                gateway TEXT NOT NULL REFERENCES ecs_gateways(arn) ON DELETE CASCADE,
+                cluster TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', PRIMARY KEY(gateway,cluster)
+            );
+            CREATE INDEX IF NOT EXISTS ecs_gateway_cluster ON ecs_gateway_clusters(cluster,status);
             CREATE TABLE IF NOT EXISTS ecs_container_instances (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn),FOREIGN KEY(account,region,cluster) REFERENCES ecs_clusters(account,region,arn));
             CREATE INDEX IF NOT EXISTS ecs_container_instance_cluster ON ecs_container_instances(account,region,cluster);
             CREATE TABLE IF NOT EXISTS ecs_capacity_providers (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));

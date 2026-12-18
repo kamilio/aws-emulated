@@ -58,7 +58,9 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
         action
     };
     if sdk && service == "ecs" && matches!(action,
-        "describeCapacityProviders" | "describeClusters" | "describeContainerInstances"
+        "describeGateway" | "describeGatewayResources" | "describeGatewayRoute"
+        | "listGatewayClusterAssociations" | "listGatewayRoutes" | "listGateways"
+        | "describeCapacityProviders" | "describeClusters" | "describeContainerInstances"
         | "describeDaemon" | "describeDaemonDeployments" | "describeDaemonRevisions"
         | "describeDaemonTaskDefinition" | "describeServiceDeployments" | "describeServiceRevisions"
         | "describeServices" | "describeTaskDefinition" | "describeTaskSets" | "describeTasks"
