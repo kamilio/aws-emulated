@@ -2,7 +2,7 @@ use super::*;
 
 // Resolve names through the public or source VPC's DNS view. The native transport
 // always connects to loopback, never to an arbitrary answer or the host resolver.
-pub(super) fn reachable(store: &Store, account: &str, config: &Value) -> Result<bool, Error> {
+pub(super) fn failure(store: &Store, account: &str, config: &Value) -> Result<Option<&'static str>, Error> {
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
     let db = store.lock()?;
     let scope = if let Some(source_id) = config.get("HealthCheckSourceId") {
@@ -13,7 +13,7 @@ pub(super) fn reachable(store: &Store, account: &str, config: &Value) -> Result<
         params![account,source_id.as_str()],
         |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?;
         let Some((vpc, remote)) = source else {
-            return Ok(false);
+            return Ok(Some("health check source unavailable"));
         };
         let region = match remote {
             Some(region) => region,
@@ -27,8 +27,8 @@ pub(super) fn reachable(store: &Store, account: &str, config: &Value) -> Result<
     } else {
         None
     };
-    if let Some(address) = config.get("IPAddress") {
-        return Ok(address == "127.0.0.1");
+    if config.get("IPAddress").is_some() {
+        return Ok(None);
     }
     let mut name = Name::from_ascii(required(config, "FullyQualifiedDomainName")?)
         .map_err(|_| invalid("Invalid DNS name"))?;
@@ -45,8 +45,14 @@ pub(super) fn reachable(store: &Store, account: &str, config: &Value) -> Result<
         &request,
         &mut answer,
     )?;
-    Ok(answer
-        .answers
-        .iter()
-        .any(|r| matches!(&r.data,RData::A(a) if a.0==std::net::Ipv4Addr::LOCALHOST)))
+    let mut reason = "DNS resolution failed";
+    for record in answer.answers {
+        if let RData::A(address) = record.data {
+            if address.0 == std::net::Ipv4Addr::LOCALHOST {
+                return Ok(None);
+            }
+            reason = "resolved address outside local checker range";
+        }
+    }
+    Ok(Some(reason))
 }

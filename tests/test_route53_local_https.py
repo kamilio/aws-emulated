@@ -149,3 +149,9 @@ def test_https_response_deadlines(emulator, local_https, path):
         ResourcePath=path, FailureThreshold=1, SearchString='ready'))['HealthCheck']['Id']
     wait_health(api, identifier, False)
     assert local_https.requests == [(path, f'127.0.0.1:{local_https.server_port}')]
+    report = api.get_health_check_last_failure_reason(
+        HealthCheckId=identifier)['HealthCheckObservations'][0]['StatusReport']
+    reason = 'response timed out' if path == '/slow-headers' else 'response body timed out'
+    assert reason in report['Status']
+    assert api.get_health_check_status(
+        HealthCheckId=identifier)['HealthCheckObservations'][0]['StatusReport'] == report

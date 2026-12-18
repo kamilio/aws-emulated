@@ -590,14 +590,23 @@ pub(super) fn dispatch(
             let ok = healthy(db, ctx, identifier)?;
             let (doc, internal) = load(db, ctx, identifier)?;
             let failure = *operation == "lastfailurereason";
-            let observations = if internal.get("CheckedTime").is_none()
-                || failure && internal.get("LastFailureTime").is_none()
-            {
+            let time = &internal[if failure { "LastFailureTime" } else { "CheckedTime" }];
+            let observations = if time.is_null() {
                 vec![]
             } else {
-                vec![
-                    json!({"IPAddress":doc["HealthCheckConfig"]["IPAddress"],"Region":doc["HealthCheckConfig"]["AlarmIdentifier"]["Region"],"StatusReport":{"Status":if !failure && ok {"Success: local health check is healthy"}else{"Failure: local health check is unhealthy"},"CheckedTime":internal[if failure{"LastFailureTime"}else{"CheckedTime"}]}}),
-                ]
+                let status = if !failure && ok {
+                    "Success: local health check is healthy"
+                } else if failure || internal["LastFailureTime"] == *time {
+                    internal["LastFailureReason"].as_str().unwrap_or("Failure: local health check is unhealthy")
+                } else {
+                    "Failure: local health check is unhealthy"
+                };
+                let config = &doc["HealthCheckConfig"];
+                vec![json!({
+                    "IPAddress": if config.get("Port").is_some() { json!("127.0.0.1") } else { Value::Null },
+                    "Region": config["AlarmIdentifier"]["Region"],
+                    "StatusReport": {"Status": status, "CheckedTime": time}
+                })]
             };
             (
                 if failure {

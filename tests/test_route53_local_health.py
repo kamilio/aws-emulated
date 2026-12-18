@@ -74,8 +74,9 @@ def test_local_tcp_connect_failure_and_recovery(emulator, local_http):
         closed.bind(('127.0.0.1', 0))
         api.update_health_check(HealthCheckId=identifier, Port=closed.getsockname()[1])
         wait_health(api, identifier, False)
-        assert api.get_health_check_last_failure_reason(
-            HealthCheckId=identifier)['HealthCheckObservations']
+        report = api.get_health_check_last_failure_reason(
+            HealthCheckId=identifier)['HealthCheckObservations'][0]['StatusReport']
+        assert 'connection failed' in report['Status']
     api.update_health_check(HealthCheckId=identifier, Port=local_http.server_port)
     wait_health(api, identifier, True)
 
@@ -96,11 +97,25 @@ def test_public_name_only_health_follows_dns_changes(emulator, local_http, kind)
     assert 'IPAddress' not in check['HealthCheckConfig']
     identifier = check['Id']
     wait_health(api, identifier, False)
+    observation = api.get_health_check_last_failure_reason(
+        HealthCheckId=identifier)['HealthCheckObservations'][0]
+    assert observation['IPAddress'] == '127.0.0.1'
+    failure = observation['StatusReport']
+    assert 'DNS resolution failed' in failure['Status']
+    assert failure['CheckedTime']
     # DNS changes alone must affect subsequent samples, without updating the check.
     for address, expected in [('127.0.0.1', True), ('192.0.2.1', False),
                               ('127.0.0.1', True)]:
         change(api, zone, ('UPSERT', record(name, values=(address,))))
         wait_health(api, identifier, expected, timeout=15)
+        report = api.get_health_check_last_failure_reason(
+            HealthCheckId=identifier)['HealthCheckObservations'][0]['StatusReport']
+        if expected:
+            assert report == failure
+        else:
+            assert 'outside local checker range' in report['Status']
+            assert report['CheckedTime'] > failure['CheckedTime']
+            failure = report
         if expected and kind != 'TCP':
             assert local_http.host == f'{name}:{local_http.server_port}'
 
@@ -121,6 +136,10 @@ def test_local_http_status_body_and_recovery(emulator, local_http, kind):
         local_http.status, local_http.body = status, body
         api.update_health_check(HealthCheckId=identifier, Inverted=False)
         wait_health(api, identifier, expected)
+        if not expected:
+            report = api.get_health_check_last_failure_reason(
+                HealthCheckId=identifier)['HealthCheckObservations'][0]['StatusReport']
+            assert (f'HTTP {status}' if status >= 400 else 'string match failed') in report['Status']
 
 
 def test_local_health_drives_real_dns_failover_and_recovery(emulator, local_http):
@@ -156,9 +175,14 @@ def test_consecutive_samples_survive_restart_and_recover_without_updates(emulato
         RequestInterval=10, FailureThreshold=2))['HealthCheck']['Id']
     wait_health(api, identifier, True)
     assert local_http.paths == ['/']
+    failure = api.get_health_check_last_failure_reason(
+        HealthCheckId=identifier)['HealthCheckObservations'][0]['StatusReport']
+    assert 'HTTP 503' in failure['Status']
     process.terminate()
     process.wait(timeout=10)
     emulator()
+    assert api.get_health_check_last_failure_reason(
+        HealthCheckId=identifier)['HealthCheckObservations'][0]['StatusReport'] == failure
     wait_health(api, identifier, False, timeout=14)
     assert local_http.paths == ['/'] * 2
     local_http.status = 200

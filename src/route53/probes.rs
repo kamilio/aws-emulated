@@ -10,7 +10,18 @@ use tokio_rustls::{
 
 type ProbeError = Box<dyn std::error::Error + Send + Sync>;
 
-async fn probe(connector: &TlsConnector, config: &Value) -> Result<bool, ProbeError> {
+async fn probe(
+    connector: &TlsConnector,
+    store: &Store,
+    account: &str,
+    config: &Value,
+) -> Result<(), ProbeError> {
+    if (config.get("HealthCheckSourceId").is_some() || config.get("IPAddress").is_none())
+        && let Some(reason) = source_network::failure(store, account, config)
+            .map_err(|_| "health check source lookup failed")?
+    {
+        return Err(reason.into());
+    }
     let port = config["Port"].as_u64().unwrap() as u16;
     let address = (std::net::Ipv4Addr::LOCALHOST, port);
     let tcp = config["Type"] == "TCP";
@@ -18,9 +29,11 @@ async fn probe(connector: &TlsConnector, config: &Value) -> Result<bool, ProbeEr
         Duration::from_secs(if tcp { 10 } else { 4 }),
         TcpStream::connect(address),
     )
-    .await??;
+    .await
+    .map_err(|_| "connection timed out")?
+    .map_err(|_| "connection failed")?;
     if tcp {
-        return Ok(true);
+        return Ok(());
     }
     let tls = matches!(config["Type"].as_str(), Some("HTTPS" | "HTTPS_STR_MATCH"));
     let host = config["FullyQualifiedDomainName"]
@@ -71,18 +84,31 @@ async fn probe(connector: &TlsConnector, config: &Value) -> Result<bool, ProbeEr
         }
         send_request(stream, request).await
     };
-    let response = timeout(Duration::from_secs(2), send).await??;
+    let response = timeout(Duration::from_secs(2), send)
+        .await
+        .map_err(|_| "response timed out")?
+        .map_err(|_| {
+            if tls {
+                "HTTPS request failed"
+            } else {
+                "HTTP request failed"
+            }
+        })?;
     if !response.status().is_success() && !response.status().is_redirection() {
-        return Ok(false);
+        return Err(format!("HTTP {}", response.status()).into());
     }
-    let Some(needle) = config["SearchString"].as_str() else {
-        return Ok(true);
-    };
-    Ok(timeout(
-        Duration::from_secs(2),
-        matches_body(response.into_body(), needle.as_bytes()),
-    )
-    .await??)
+    if let Some(needle) = config["SearchString"].as_str()
+        && !timeout(
+            Duration::from_secs(2),
+            matches_body(response.into_body(), needle.as_bytes()),
+        )
+        .await
+        .map_err(|_| "response body timed out")?
+        .map_err(|_| "response body read failed")?
+    {
+        return Err("string match failed".into());
+    }
+    Ok(())
 }
 
 async fn send_request(
@@ -134,7 +160,13 @@ fn due(store: &Store) -> Result<Vec<(String, Value)>, Error> {
     Ok(checks)
 }
 
-fn record(store: &Store, account: &str, doc: &Value, ok: bool) -> Result<(), Error> {
+fn record(
+    store: &Store,
+    account: &str,
+    doc: &Value,
+    result: Result<(), ProbeError>,
+) -> Result<(), Error> {
+    let ok = result.is_ok();
     let db = store.lock()?;
     let id = required(doc, "Id")?;
     // A concurrent update or deletion supersedes this sample. Preserve tag changes.
@@ -155,7 +187,8 @@ fn record(store: &Store, account: &str, doc: &Value, ok: bool) -> Result<(), Err
     state["NextCheck"] =
         json!(now.timestamp_millis() + config["RequestInterval"].as_i64().unwrap() * 1000);
     state["CheckedTime"] = json!(now.to_rfc3339());
-    if !ok {
+    if let Err(error) = result {
+        state["LastFailureReason"] = json!(format!("Failure: {error}"));
         state["LastFailureTime"] = state["CheckedTime"].clone();
     }
     db.execute(
@@ -198,11 +231,8 @@ pub async fn monitor(store: Arc<Store>) {
                     let store = store.clone();
                     tasks.spawn(async move {
                         let config = &doc["HealthCheckConfig"];
-                        let reachable = (config.get("HealthCheckSourceId").is_none()
-                            && config.get("IPAddress").is_some())
-                            || source_network::reachable(&store, &account, config).unwrap_or(false);
-                        let ok = reachable && probe(&client, config).await.unwrap_or(false);
-                        if let Err(error) = record(&store, &account, &doc, ok) {
+                        let result = probe(&client, &store, &account, config).await;
+                        if let Err(error) = record(&store, &account, &doc, result) {
                             tracing::warn!(%error,"Failed to store Route 53 health check");
                         }
                         key
