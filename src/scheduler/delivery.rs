@@ -3,6 +3,7 @@ mod discovered;
 mod queue;
 mod messages;
 mod events;
+mod streams;
 
 use super::*;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -11,6 +12,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 fn universal(ctx: &Context, arn: &str) -> Option<&'static str> {
     match arn.strip_prefix(&format!("arn:{}:scheduler:::aws-sdk:", ctx.partition()))? {
         "eventbridge:putEvents" => Some("events"),
+        "kinesis:putRecord" | "kinesis:putRecords" => Some("kinesis"),
         "ecs:runTask" => Some("ecs"),
         "sfn:startExecution" => Some("states"),
         "sqs:sendMessage" => Some("sqs"),
@@ -163,7 +165,9 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
     if service == "sns" && arn.ends_with(".fifo") {
         return Err(Error::unsupported("Scheduler SNS FIFO targets"));
     }
-    if service == "kinesis" {
+    if universal(ctx, arn) == Some("kinesis") {
+        streams::validate(ctx, target, arn.ends_with(":putRecords"))?;
+    } else if service == "kinesis" {
         if required(&target["KinesisParameters"], "PartitionKey")?
             .chars()
             .count()
@@ -283,7 +287,7 @@ fn payload(
             ("<aws.scheduler.attempt-number>", &attempt),
         ];
         let mut expanded=substitute(input,&context);
-        if let Some(kind) = universal(ctx, required(&schedule["Target"], "Arn")?) {
+        if let Some(kind @ ("sqs" | "sns" | "states" | "events")) = universal(ctx, required(&schedule["Target"], "Arn")?) {
             let mut request: Value=serde_json::from_str(&expanded)?;
             if kind == "events" {
                 events::expand(&mut request, &context)?;
@@ -348,7 +352,7 @@ fn request(ctx: &Context, target: &Value, payload: &str) -> Result<Value, Error>
     let arn = required(target, "Arn")?;
     Ok(match service(ctx, arn)? {
         "ecs" if universal(ctx, arn).is_some() => super::ecs::universal_request(payload)?,
-        "sqs" | "sns" | "events" if universal(ctx, arn).is_some() => serde_json::from_str(payload)?,
+        "sqs" | "sns" | "events" | "kinesis" if universal(ctx, arn).is_some() => serde_json::from_str(payload)?,
         "ecs" => super::ecs::request(target, payload)?,
         "sqs" => {
             let name = arn.rsplit(':').next().expect("ARN");
@@ -437,7 +441,7 @@ fn send(
         ),
         #[cfg(feature = "kinesis")]
         "kinesis" => {
-            crate::kinesis::put_record(_db, ctx, _request)?;
+            crate::kinesis::put_records(_db, ctx, streams::action(_request), _request)?;
             Ok(())
         }
         #[cfg(feature = "eventbridge")]
@@ -839,7 +843,7 @@ pub async fn tick_discovered(
                         "kinesis" => crate::kinesis::discovered::prepare_put(
                             store,
                             &ctx,
-                            "PutRecord",
+                            streams::action(&request),
                             &request,
                             services,
                         )

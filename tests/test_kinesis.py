@@ -168,3 +168,26 @@ def test_kinesis_large_record_configuration_and_read_byte_pages(emulator):
     process.terminate();process.wait(timeout=10);emulator()
     assert api.describe_stream_summary(StreamName='events')['StreamDescriptionSummary']['MaxRecordSizeInKiB']==1024
     assert api.get_records(ShardIterator=iterator(api,shard))['Records'][0]['Data']==payload
+
+
+def test_stream_and_resource_tags_share_state_across_restart(emulator):
+    process, endpoint, _ = emulator()
+    api = client(endpoint, 'kinesis')
+    arn = create(api, Tags={'team': 'initial'})['StreamARN']
+    api.add_tags_to_stream(StreamName='events', Tags={'team': 'orders', 'stage': 'test'})
+    api.tag_resource(ResourceARN=arn, Tags={'stage': 'local', 'job': 'cleanup'})
+    process.terminate()
+    process.wait(timeout=20)
+    emulator()
+
+    def tags():
+        by_arn = api.list_tags_for_resource(ResourceARN=arn)['Tags']
+        by_name = api.list_tags_for_stream(StreamName='events')['Tags']
+        assert by_arn == by_name
+        return {item['Key']: item['Value'] for item in by_arn}
+
+    assert tags() == {'team': 'orders', 'stage': 'local', 'job': 'cleanup'}
+    api.remove_tags_from_stream(StreamName='events', TagKeys=['job', 'absent'])
+    assert tags() == {'team': 'orders', 'stage': 'local'}
+    api.untag_resource(ResourceARN=arn, TagKeys=['stage', 'team'])
+    assert tags() == {}

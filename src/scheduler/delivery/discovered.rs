@@ -175,7 +175,16 @@ async fn send(
             services.json(ctx, "lambda", "AwsEmulatedLambda.EnqueueServiceEvent",
                 &json!({"FunctionArn":target["Arn"],"Payload":request["Payload"],"ChainDepth":0})).await?;
         }
-        "kinesis" => { services.json(ctx, "kinesis", "Kinesis_20131202.PutRecord", request).await?; }
+        "kinesis" => {
+            let method = format!("Kinesis_20131202.{}", streams::action(request));
+            let result = services.json(ctx, "kinesis", &method, request).await?;
+            if result["FailedRecordCount"].as_u64().is_some_and(|n| n > 0) {
+                let failure = result["Records"].as_array()
+                    .and_then(|records| records.iter().find(|r| r.get("ErrorCode").is_some()))
+                    .ok_or_else(|| Error::internal("Missing PutRecords failure details"))?;
+                return Err(Error::new(required(failure, "ErrorCode")?, required(failure, "ErrorMessage")?));
+            }
+        }
         "states" => { services.json(ctx, "states", "AwsEmulatedStates.StartServiceExecution", &service_input(ctx, document, request)?).await?; }
         "events" => {
             let response = services.json(ctx, "events", "AWSEvents.PutEvents", request).await?;
