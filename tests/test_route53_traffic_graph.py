@@ -8,6 +8,83 @@ from test_route53_dns import query, start, values
 from test_route53_traffic import instance
 
 
+@pytest.mark.parametrize('nested', [False, True])
+def test_latency_regions_selection_materialization_and_lifecycle(emulator, nested):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='latency')['HostedZone']['Id']
+    before = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    doc = dict(AWSPolicyFormatVersion='2015-10-01', RecordType='A', StartRule='latency',
+               Endpoints={'east': {'Type': 'value', 'Value': '192.0.2.1'},
+                          'west': {'Type': 'value', 'Value': '192.0.2.2'}},
+               Rules={'latency': {'RuleType': 'latency', 'Regions': [
+                   {'Region': 'eu-west-1', 'EndpointReference': 'west'},
+                   {'Region': 'us-east-1', 'EndpointReference': 'east'}]}})
+    if nested:
+        doc['Rules']['latency']['Regions'][1] = {'Region': 'us-east-1', 'RuleReference': 'child'}
+        doc['Rules']['child'] = {'RuleType': 'weighted', 'Items': [
+            {'EndpointReference': 'east', 'Weight': 1}]}
+    policy = api.create_traffic_policy(Name='latency', Document=json.dumps(doc))['TrafficPolicy']
+    item = instance(api, zone, policy)['TrafficPolicyInstance']
+    rows = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    managed = [row for row in rows if row.get('TrafficPolicyInstanceId') == item['Id']]
+    assert len(managed) == (3 if nested else 2)
+    parents = [row for row in managed if row['Name'] == 'app.traffic.test.']
+    assert {row['Region'] for row in parents} == {'us-east-1', 'eu-west-1'}
+    assert len({row['SetIdentifier'] for row in parents}) == 2
+    east = next(row for row in parents if row['Region'] == 'us-east-1')
+    if nested:
+        child = next(row for row in managed if row['Name'] == east['AliasTarget']['DNSName'])
+        assert child['ResourceRecords'] == [{'Value': '192.0.2.1'}]
+        assert child['Weight'] == 1
+        assert east['AliasTarget']['HostedZoneId'] == zone.split('/')[-1]
+    else:
+        assert east['ResourceRecords'] == [{'Value': '192.0.2.1'}]
+    answer = api.test_dns_answer(HostedZoneId=zone, RecordName='app.traffic.test', RecordType='A')
+    assert answer['ResponseCode'] == 'NOERROR' and answer['RecordData'] == ['192.0.2.1']
+    doc['Endpoints']['east']['Value'] = '192.0.2.3'
+    api.create_traffic_policy_version(Id=policy['Id'], Document=json.dumps(doc))
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName='app.traffic.test',
+                               RecordType='A')['RecordData'] == ['192.0.2.1']
+    api.update_traffic_policy_instance(Id=item['Id'], TTL=91,
+                                      TrafficPolicyId=policy['Id'], TrafficPolicyVersion=2)
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName='app.traffic.test',
+                               RecordType='A')['RecordData'] == ['192.0.2.3']
+    rows = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    managed = [row for row in rows if row.get('TrafficPolicyInstanceId') == item['Id']]
+    assert len(managed) == (3 if nested else 2)
+    assert all(row['TTL'] == 91 for row in managed if 'AliasTarget' not in row)
+    api.delete_traffic_policy_instance(Id=item['Id'])
+    assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] == before
+    assert api.get_traffic_policy_instance_count()['TrafficPolicyInstanceCount'] == 0
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName='app.traffic.test',
+                               RecordType='A')['ResponseCode'] == 'NXDOMAIN'
+    for version in [1, 2]:
+        api.delete_traffic_policy(Id=policy['Id'], Version=version)
+    assert api.list_traffic_policies()['TrafficPolicySummaries'] == []
+
+
+@pytest.mark.parametrize('regions', [
+    [],
+    [{'EndpointReference': 'east'}],
+    [{'Region': 'invalid-region', 'EndpointReference': 'east'}],
+    [{'Region': 1, 'EndpointReference': 'east'}],
+    [{'Region': 'us-east-1', 'EndpointReference': 'east'},
+     {'Region': 'us-east-1', 'EndpointReference': 'west'}],
+], ids=['empty', 'missing-region', 'unknown-region', 'non-string-region', 'duplicate-region'])
+def test_invalid_latency_regions_leave_no_policy(emulator, regions):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    doc = dict(AWSPolicyFormatVersion='2015-10-01', RecordType='A', StartRule='latency',
+               Endpoints={'east': {'Type': 'value', 'Value': '192.0.2.1'},
+                          'west': {'Type': 'value', 'Value': '192.0.2.2'}},
+               Rules={'latency': {'RuleType': 'latency', 'Regions': regions}})
+    error('InvalidTrafficPolicyDocument', api.create_traffic_policy,
+          Name='invalid-latency', Document=json.dumps(doc))
+    assert api.list_traffic_policies()['TrafficPolicySummaries'] == []
+    assert api.get_traffic_policy_instance_count()['TrafficPolicyInstanceCount'] == 0
+
+
 @pytest.mark.parametrize('rules', [
     {'root': {'RuleType': 'weighted', 'Items': [
         {'RuleReference': 'missing', 'Weight': 1}]}},

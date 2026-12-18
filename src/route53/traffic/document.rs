@@ -84,6 +84,7 @@ pub(super) fn compile(
             .as_str()
             .ok_or_else(|| bad("Missing RuleType"))?;
         let fields: &[&str] = match policy {
+            "latency" => &["RuleType", "Regions"],
             "failover" => &["RuleType", "Primary", "Secondary"],
             "multivalue" if kind == "CNAME" => {
                 return Err(bad("Multivalue CNAME is not supported"));
@@ -100,18 +101,20 @@ pub(super) fn compile(
         let items: Vec<_> = if policy == "failover" {
             vec![&rule["Primary"], &rule["Secondary"]]
         } else {
-            rule["Items"]
+            rule[if policy == "latency" { "Regions" } else { "Items" }]
                 .as_array()
                 .filter(|items| (1..=100).contains(&items.len()))
                 .ok_or_else(|| bad("Rules require 1 to 100 items"))?
                 .iter()
                 .collect()
         };
+        let mut regions = std::collections::BTreeSet::new();
         for (i, item) in items.into_iter().enumerate() {
             if item.as_object().is_none_or(|v| {
                 v.keys().any(|k| match k.as_str() {
                     "EndpointReference" | "HealthCheck" => false,
                     "RuleReference" => policy == "multivalue",
+                    "Region" => policy != "latency",
                     "Weight" => policy != "weighted",
                     "EvaluateTargetHealth" => policy == "multivalue",
                     _ => true,
@@ -164,6 +167,13 @@ pub(super) fn compile(
             match policy {
                 "failover" => {
                     record["Failover"] = json!(if i == 0 { "PRIMARY" } else { "SECONDARY" })
+                }
+                "latency" => {
+                    let region = text(item, "Region");
+                    if region_center(region).is_none() || !regions.insert(region) {
+                        return Err(bad("Latency destinations require distinct AWS regions"));
+                    }
+                    record["Region"] = json!(region);
                 }
                 "multivalue" => record["MultiValueAnswer"] = json!(true),
                 _ => {

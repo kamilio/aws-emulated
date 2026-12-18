@@ -47,6 +47,7 @@ pub(crate) fn visible_zones(
     .collect()
 }
 struct Resolver<'a> {
+    region: &'a str,
     first_zone: std::cell::OnceCell<String>,
     db: &'a Connection,
     account: &'a str,
@@ -148,7 +149,8 @@ impl Resolver<'_> {
                 } else if target == "*" {
                     routed.entry(key).or_insert(record);
                 }
-            } else if record.get("Weight").is_some()
+            } else if record.get("Region").is_some()
+                || record.get("Weight").is_some()
                 || record.get("Failover").is_some()
                 || record["MultiValueAnswer"] == true
             {
@@ -193,6 +195,21 @@ impl Resolver<'_> {
             if group[0].get("Failover").is_some() {
                 let primary = group.iter().position(|r| r["Failover"] == "PRIMARY");
                 records.push(group.swap_remove(primary.unwrap_or(0)));
+                continue;
+            }
+            if group[0].get("Region").is_some() {
+                // Prefer the local region, then the closest healthy regional center.
+                let (lat, lon) = region_center(self.region).unwrap_or((39.0, -77.0));
+                let nearest = group.into_iter().min_by_key(|record| {
+                    let region = text(record, "Region");
+                    let (a, b) = region_center(region).unwrap_or((lat, lon));
+                    // Haversine is monotonic in great-circle distance.
+                    let distance = ((lat - a).to_radians() / 2.0).sin().powi(2)
+                        + lat.to_radians().cos() * a.to_radians().cos()
+                            * ((lon - b).to_radians() / 2.0).sin().powi(2);
+                    (region != self.region, (distance * 1e12) as u64)
+                });
+                records.extend(nearest);
                 continue;
             }
             let total: u64 = group.iter().filter_map(|r| r["Weight"].as_u64()).sum();
@@ -524,6 +541,7 @@ pub(super) fn test_answer(db: &Connection, ctx: &Context, query: &Value) -> Resu
         first_zone: Default::default(),
         db,
         account: &ctx.account,
+        region: &ctx.region,
         vpc: None,
         private_zones: false,
         subnet,
@@ -570,6 +588,7 @@ pub(crate) fn lookup(
         first_zone: Default::default(),
         db,
         subnet,
+        region: vpc.map_or("us-east-1", |(region, _)| region.as_str()),
         account,
         vpc,
         private_zones,

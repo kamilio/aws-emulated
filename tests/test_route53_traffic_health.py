@@ -133,3 +133,26 @@ def test_traffic_failover_to_weighted_health_versions_rollback_restart_and_delet
         api.delete_traffic_policy(Id=policy['Id'], Version=version)
     for identifier in [primary_check, secondary_check]:
         api.delete_health_check(HealthCheckId=identifier)
+
+
+def test_latency_health_prefers_nearest_available_region_on_udp_tcp_and_api(emulator):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='regional')['HostedZone']['Id']
+    alarm(cloudwatch(endpoint))
+    check = create(api, Disabled=True)['Id']
+    doc = dict(AWSPolicyFormatVersion='2015-10-01', RecordType='A', StartRule='route',
+               Endpoints={key: {'Type': 'value', 'Value': address} for key, address in
+                          [('far', '192.0.2.3'), ('near', '192.0.2.2'), ('local', '192.0.2.1')]},
+               Rules={'route': {'RuleType': 'latency', 'Regions': [
+                   {'Region': 'ap-southeast-2', 'EndpointReference': 'far'},
+                   {'Region': 'us-east-2', 'EndpointReference': 'near'},
+                   {'Region': 'us-east-1', 'EndpointReference': 'local', 'HealthCheck': check}]}})
+    policy = api.create_traffic_policy(Name='regional', Document=json.dumps(doc))['TrafficPolicy']
+    instance(api, zone, policy)
+    name = 'app.traffic.test'
+    for inverted, expected in [(False, '192.0.2.1'), (True, '192.0.2.2'), (False, '192.0.2.1')]:
+        api.update_health_check(HealthCheckId=check, Inverted=inverted)
+        for tcp in (False, True):
+            assert values(query(host, port, name, tcp=tcp)) == {expected}
+        assert api.test_dns_answer(HostedZoneId=zone, RecordName=name, RecordType='A')['RecordData'] == [expected]

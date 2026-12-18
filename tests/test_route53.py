@@ -18,6 +18,52 @@ def record(name,kind='A',values=('192.0.2.10',),ttl=60):
     return {'Name':name,'Type':kind,'TTL':ttl,'ResourceRecords':[{'Value':v} for v in values]}
 
 
+def test_route53_latency_records_regions_updates_aliases_and_rollback(emulator):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='latency.test', CallerReference='latency')['HostedZone']['Id']
+    east = {**record('app.latency.test'), 'SetIdentifier': 'east', 'Region': 'us-east-1'}
+    west = {**record('app.latency.test', values=('192.0.2.20',)), 'SetIdentifier': 'west', 'Region': 'eu-west-1'}
+    change(api, zone, ('CREATE', west), ('CREATE', east))
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=east['Name'], RecordType='A')['RecordData'] == ['192.0.2.10']
+    before = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    assert {r['Region'] for r in before if 'Region' in r} == {'us-east-1', 'eu-west-1'}
+    marker = record('rollback.latency.test')
+    invalid = [
+        {**east, 'SetIdentifier': 'duplicate'},
+        {**east, 'ResourceRecords': [{'Value': '192.0.2.1'}, {'Value': '192.0.2.2'}]},
+        {**west, 'Region': 'us-east-1'},
+        {**east, 'Region': 'invalid-region'},
+        {key: value for key, value in east.items() if key != 'SetIdentifier'},
+        {**east, 'Weight': 1},
+        {**east, 'Failover': 'PRIMARY'},
+        {**east, 'MultiValueAnswer': True},
+        {**east, 'CidrRoutingConfig': {'CollectionId': 'missing', 'LocationName': '*'}},
+        {**east, 'GeoLocation': {'CountryCode': 'US'}},
+        record('app.latency.test'),
+    ]
+    for entry in invalid:
+        error('InvalidChangeBatch', lambda: change(api, zone, ('CREATE', marker), ('UPSERT', entry)))
+        assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] == before
+    error('InvalidChangeBatch', lambda: change(api, zone, ('DELETE', {**east, 'Region': 'us-west-2'})))
+    east = {**east, 'ResourceRecords': [{'Value': '192.0.2.30'}]}
+    west = {**west, 'Region': 'us-west-2'}
+    change(api, zone, ('UPSERT', east), ('UPSERT', west))
+    assert next(r for r in api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+        if r.get('SetIdentifier') == 'west')['Region'] == 'us-west-2'
+    alias = {'Name': 'alias.latency.test', 'Type': 'A', 'SetIdentifier': 'east', 'Region': 'us-east-1',
+        'AliasTarget': {'HostedZoneId': zone.split('/')[-1], 'DNSName': east['Name'], 'EvaluateTargetHealth': False}}
+    change(api, zone, ('CREATE', alias))
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=alias['Name'], RecordType='A')['RecordData'] == ['192.0.2.30']
+    process.terminate(); process.wait(timeout=10)
+    emulator()
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=alias['Name'], RecordType='A')['RecordData'] == ['192.0.2.30']
+    change(api, zone, ('DELETE', east))
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=west['Name'], RecordType='A')['RecordData'] == ['192.0.2.20']
+    change(api, zone, ('DELETE', west), ('DELETE', alias))
+    api.delete_hosted_zone(Id=zone)
+
+
 def test_route53_zones_records_tags_global_scope_restart_and_delete(emulator):
     process,endpoint,_=emulator();api=client(endpoint)
     response=api.create_hosted_zone(Name='Example.TEST',CallerReference='first-zone',HostedZoneConfig={'Comment':'local & persistent'})

@@ -90,6 +90,14 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
         return Err(fail("Unsupported record type"));
     }
     let multivalue = boolean(input, "MultiValueAnswer", false)?;
+    if input.get("Region").is_some()
+        && (matches!(kind, "NS" | "SOA")
+            || ["Weight", "Failover", "CidrRoutingConfig", "GeoLocation", "GeoProximityLocation"]
+                .iter()
+                .any(|key| input.get(*key).is_some()))
+    {
+        return Err(fail("Invalid latency routing combination"));
+    }
     if multivalue
         && (matches!(kind, "CNAME" | "NS" | "SOA")
             || ["Weight", "Failover", "CidrRoutingConfig", "AliasTarget", "Region",
@@ -115,6 +123,7 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             "SetIdentifier",
             "Weight",
             "Failover",
+            "Region",
             "HealthCheckId",
         ]
         .contains(&key.as_str())
@@ -162,6 +171,19 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             })?;
         doc["SetIdentifier"] = json!(identifier);
         doc["Failover"] = json!(role);
+    } else if let Some(region) = input.get("Region") {
+        let region = region
+            .as_str()
+            .filter(|region| super::region_center(region).is_some())
+            .ok_or_else(|| fail("Invalid latency routing region"))?;
+        let identifier = input["SetIdentifier"]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.chars().count() <= 128)
+            .ok_or_else(|| {
+                fail("Latency records require a SetIdentifier of 1 to 128 characters")
+            })?;
+        doc["SetIdentifier"] = json!(identifier);
+        doc["Region"] = json!(region);
     } else if input.get("SetIdentifier").is_some() || input.get("Weight").is_some() {
         let identifier = input["SetIdentifier"]
             .as_str()
@@ -241,6 +263,9 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
             .as_array()
             .filter(|v| !v.is_empty() && v.len() <= 1000)
             .ok_or_else(|| fail("ResourceRecords must contain 1 to 1000 values"))?;
+        if input.get("Region").is_some() && values.len() != 1 {
+            return Err(fail("Latency records require exactly one resource value"));
+        }
         if input.get("Weight").is_some() && values.len() != 1 {
             return Err(fail("Weighted records require exactly one resource value"));
         }
@@ -289,6 +314,7 @@ fn equivalent(a: &Value, b: &Value) -> bool {
         || a["CidrRoutingConfig"] != b["CidrRoutingConfig"]
         || a["Failover"] != b["Failover"]
         || a["Weight"] != b["Weight"]
+        || a["Region"] != b["Region"]
         || (a["MultiValueAnswer"] == true) != (b["MultiValueAnswer"] == true)
         || a["HealthCheckId"] != b["HealthCheckId"]
     {
@@ -457,11 +483,23 @@ pub(super) fn batch(
                 if siblings.iter().any(|r| {
                     r.get("Weight").is_some() != record.get("Weight").is_some()
                         || r.get("Failover").is_some() != record.get("Failover").is_some()
+                        || r.get("Region").is_some() != record.get("Region").is_some()
                         || (r["MultiValueAnswer"] == true) != (record["MultiValueAnswer"] == true)
                 }) {
                     return Err(Error::new(
                         "InvalidChangeBatch",
                         "Different routing policies cannot share a name and type",
+                    ));
+                }
+                if record.get("Region").is_some()
+                    && siblings.iter().any(|r| {
+                        r["Region"] == record["Region"]
+                            && r["SetIdentifier"] != record["SetIdentifier"]
+                    })
+                {
+                    return Err(Error::new(
+                        "InvalidChangeBatch",
+                        "Latency records require distinct regions",
                     ));
                 }
                 if record.get("Failover").is_some()
