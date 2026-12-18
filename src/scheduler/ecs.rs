@@ -161,6 +161,18 @@ fn task_tags(parameters: &Value) -> Result<(), Error> {
     }
     Ok(())
 }
+#[cfg(any(feature = "ecs", feature = "discovery"))]
+pub(super) fn check(request: &Value, response: &Value) -> Result<(), Error> {
+    if response["failures"].as_array().is_some_and(|v| !v.is_empty()) {
+        return Err(Error::new("TaskAdmissionFailed", response["failures"].to_string()));
+    }
+    let count = request["count"].as_u64().unwrap_or(1);
+    if response["tasks"].as_array().is_none_or(|tasks| tasks.len() as u64 != count) {
+        return Err(Error::internal("ECS did not return the requested tasks"));
+    }
+    Ok(())
+}
+
 pub(super) fn request(target: &Value, payload: &str) -> Result<Value, Error> {
     let parameters = &target["EcsParameters"];
     let mut request =
@@ -361,7 +373,8 @@ pub(super) fn validate_universal(ctx: &Context, target: &Value) -> Result<(), Er
     for (field, limit) in [("clientToken", 64), ("startedBy", 128)] {
         if request.get(field).is_some_and(|v| {
             !v.as_str()
-                .is_some_and(|v| !v.is_empty() && v.len() <= limit && v.is_ascii())
+                .is_some_and(|v| !v.is_empty() && v.len() <= limit && v.is_ascii()
+                        && (field != "clientToken" || v.bytes().all(|b| b.is_ascii_graphic())))
         }) {
             return Err(invalid(format!("Invalid ECS {field}")));
         }

@@ -204,12 +204,7 @@ async fn send(
         }
         "ecs" => {
             let response = services.json(ctx, "ecs", "AmazonEC2ContainerServiceV20141113.RunTask", request).await?;
-            if response["failures"].as_array().is_some_and(|v| !v.is_empty()) {
-                return Err(Error::new("TaskAdmissionFailed", response["failures"].to_string()));
-            }
-            if !response["tasks"].as_array().is_some_and(|v| v.len() as u64 == request["count"].as_u64().unwrap_or(1)) {
-                return Err(Error::internal("ECS did not return the requested tasks"));
-            }
+            crate::scheduler::ecs::check(request, &response)?;
         }
         _ => return Err(Error::new("ServiceDisabled", "Unknown independent Scheduler target")),
     }

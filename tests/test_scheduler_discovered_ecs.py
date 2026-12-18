@@ -293,3 +293,35 @@ def test_public_ip_requires_fargate_on_create_and_update(scheduled):
     # Omitted launch type delegates to the cluster capacity-provider strategy.
     parameters.pop('LaunchType');s.api.update_schedule(**request)
     assert 'LaunchType' not in s.api.get_schedule(Name='job')['Target']['EcsParameters']
+
+
+def test_placement_failure_retries_then_dead_letters_last_attempt(scheduled, services, monkeypatch):
+    s = scheduled
+    _, endpoint, _ = services('sqs')
+    sqs = client(endpoint, 'sqs')
+    url, arn = queue(sqs, 'placement')
+    request = target(s)
+    request['Target'].update(DeadLetterConfig={'Arn': arn}, RetryPolicy={'MaximumRetryAttempts': 1})
+    original = requests.post
+
+    def reject(url, **kwargs):
+        if url == s.destination and kwargs['headers']['x-amz-target'].endswith('.RunTask'):
+            reply = requests.Response()
+            reply.status_code = 200
+            reply._content = b'{"failures":[{"reason":"RESOURCE:MEMORY"}]}'
+            return reply
+        return original(url, **kwargs)
+
+    monkeypatch.setattr(requests, 'post', reject)
+    with cw_delay(s, services, 'RunTask', service='ecs', first_only=True) as (_, release, calls):
+        release.set()
+        s.api.create_schedule(**request)
+        message = messages(sqs, url)[0]
+        drained(s)
+    assert len(calls) == 2 and calls[0]['clientToken'] != calls[1]['clientToken']
+    assert not tasks(s)
+    attributes = message['MessageAttributes']
+    assert attributes['ERROR_CODE']['StringValue'] == 'TaskAdmissionFailed'
+    assert 'RESOURCE:MEMORY' in attributes['ERROR_MESSAGE']['StringValue']
+    assert attributes['RETRY_ATTEMPTS']['StringValue'] == '1'
+    assert json.loads(message['Body']) == calls[1]

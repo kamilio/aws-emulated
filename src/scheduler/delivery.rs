@@ -469,13 +469,7 @@ fn send(
         #[cfg(feature = "ecs")]
         "ecs" => {
             let result = tasks.request(_db, ctx, "RunTask", _request, false)?;
-            if result["failures"].as_array().is_some_and(|v| !v.is_empty()) {
-                return Err(Error::new(
-                    "TaskAdmissionFailed",
-                    result["failures"].to_string(),
-                ));
-            }
-            Ok(())
+            super::ecs::check(_request, &result)
         }
         #[cfg(feature = "sqs")]
         "sqs" => {
@@ -866,7 +860,7 @@ fn deliver_one(
                                         false,
                                         Some(&p),
                                     )
-                                    .map(|_| ()),
+                                    .and_then(|response| super::ecs::check(&request, &response)),
                             }
                         } else {
                             local()

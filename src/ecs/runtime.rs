@@ -9,6 +9,26 @@ use std::{
 
 type StopRequest = tokio::task::JoinHandle<Result<(), Error>>;
 
+// RunTask tokens expire after 24 hours or one hour after the last task stops.
+// Use the same indexed lookup before remote preparation and at commit, including
+// for requests persisted by older versions with only the 24-hour deadline.
+pub(super) fn prior_run(
+    db: &Connection, ctx: &Context, cluster: &str, token: &str,
+) -> Result<Option<(String, String)>, Error> {
+    if !(1..=64).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid("Invalid clientToken"));
+    }
+    Ok(db.query_row(
+        "SELECT fingerprint,tasks FROM ecs_requests r
+         WHERE account=?1 AND region=?2 AND cluster=?3 AND token=?4 AND expires>?5
+         AND EXISTS (SELECT 1 FROM json_each(r.tasks) ids JOIN ecs_tasks t ON t.arn=ids.value
+                     WHERE json_extract(t.document,'$.lastStatus')!='STOPPED'
+                        OR coalesce(json_extract(t.document,'$.stoppedAt'),?5)>?5-3600)",
+        params![ctx.account,ctx.region,cluster,token,now()],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()?)
+}
+
 pub struct Tasks {
     pub(super) local: Option<local::Local>,
     pub(super) native: Option<native::Native>,
@@ -265,7 +285,6 @@ impl Tasks {
                     .get("clientToken")
                     .map(|v| {
                         v.as_str()
-                            .filter(|v| !v.is_empty() && v.len() <= 64)
                             .ok_or_else(|| invalid("Invalid clientToken"))
                     })
                     .transpose()?;
@@ -279,19 +298,25 @@ impl Tasks {
                 let fingerprint =
                     format!("{:x}", Sha256::digest(parameters.to_string().as_bytes()));
                 if let Some(token) = token {
-                    let previous:Option<(String,String)>=tx.query_row("SELECT fingerprint,tasks FROM ecs_requests WHERE account=?1 AND region=?2 AND cluster=?3 AND token=?4 AND expires>?5",params![ctx.account,ctx.region,cluster_arn,token,now()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-                    if let Some((previous, ids)) = previous {
+                    if let Some((previous, ids)) = prior_run(tx, ctx, cluster_arn, token)? {
+                        let ids: Vec<String> = serde_json::from_str(&ids)?;
                         if previous != fingerprint {
-                            return Err(Error::new(
+                            let mut error = Error::new(
                                 "ConflictException",
                                 "The clientToken was used with different parameters",
-                            ));
+                            );
+                            error.details.insert("resourceIds".into(), json!(ids));
+                            return Err(error);
                         }
-                        let ids: Vec<String> = serde_json::from_str(&ids)?;
-                        let tasks = ids
-                            .iter()
-                            .map(|id| load_task(tx, ctx, cluster_arn, id))
-                            .collect::<Result<Vec<_>, _>>()?;
+                        let mut tasks = Vec::with_capacity(ids.len());
+                        for id in ids {
+                            let task = load_task(tx, ctx, cluster_arn, &id)?;
+                            tasks.push(if task["lastStatus"] == "STOPPED" {
+                                json!({"taskArn":id,"lastStatus":"STOPPED","desiredStatus":task["desiredStatus"]})
+                            } else {
+                                task
+                            });
+                        }
                         return Ok(json!({"tasks":tasks,"failures":[]}));
                     }
                 }

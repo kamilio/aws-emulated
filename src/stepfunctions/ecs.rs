@@ -343,13 +343,17 @@ impl EcsTask {
         }
         // RunTask permits a failures-only response. There is no task to poll or cancel.
         let admitted = response["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
+        // A replay for an already stopped task omits clusterArn. DescribeTasks
+        // still needs the original non-default cluster to recover exit codes.
+        let cluster = |task: &Value| task["clusterArn"].as_str()
+            .or_else(|| self.request["cluster"].as_str()).unwrap_or("default").to_owned();
         let cancelled = !self.live(&*store.lock()?)?;
         if failed || cancelled {
             for task in admitted {
                 // Only ARNs returned by this attempt are eligible for cancellation.
                 if let Err(error) = call!(
                     "StopTask",
-                    &json!({"cluster":task["clusterArn"],"task":task["taskArn"],"reason":"Step Functions task cancelled"})
+                    &json!({"cluster":cluster(task),"task":task["taskArn"],"reason":"Step Functions task cancelled"})
                 ) {
                     // Cancellation is best effort. Retry ambiguous transport failures,
                     // but a permanent rejection must not strand the execution.
@@ -375,7 +379,7 @@ impl EcsTask {
         };
         let current = call!(
             "DescribeTasks",
-            &json!({"cluster":task["clusterArn"],"tasks":[task["taskArn"]]})
+            &json!({"cluster":cluster(task),"tasks":[task["taskArn"]]})
         )?;
         // ECS describes are eventually consistent; absence is not completion.
         let Some(task) = current["tasks"].as_array().and_then(|v| v.first()) else {

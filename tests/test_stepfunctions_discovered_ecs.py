@@ -48,6 +48,10 @@ def test_ambiguous_admission_does_not_duplicate_tasks(workflow,services,failure)
         machine(s.api,name='other')
         s.ecs.deregister_task_definition(taskDefinition='app:1')
         definition(s.ecs,networkMode='bridge')
+        if failure=='lost-response':
+            # The replay now returns only ARN and statuses. Resolve the original
+            # cluster and recover the detailed container result via DescribeTasks.
+            observe_stop(s.target_database,before[0]['taskArn'])
         if failure=='source-crash':s.process.kill();s.process.wait(timeout=10)
         release.set()
         if failure=='source-crash':s.restart()
@@ -57,8 +61,11 @@ def test_ambiguous_admission_does_not_duplicate_tasks(workflow,services,failure)
             execute(s.database,'DROP TRIGGER fail_ack')
         wait_for_history(s.api,execution,'TaskSubmitted')
         assert len(calls)>=2 and all(v==calls[0] for v in calls)
-        observe_stop(s.target_database,before[0]['taskArn'])
-        assert json.loads(finished(s.api,execution)['output'])['TaskArn']==before[0]['taskArn']
+        if failure!='lost-response':
+            observe_stop(s.target_database,before[0]['taskArn'])
+        output=json.loads(finished(s.api,execution)['output'])
+        assert output['TaskArn']==before[0]['taskArn']
+        assert output['Containers'][0]['ExitCode']==0
     assert len(admitted(s.target_database))==1
     assert records(s.target_database,'SELECT count(*) FROM ecs_requests')==[(1,)]
 

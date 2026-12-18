@@ -93,6 +93,7 @@ def test_universal_ecs_validation_preserves_existing_schedule(emulator, tmp_path
     original = describe(scheduler, Name='existing')
     invalid = [None, [], {}, {'TaskDefinition': 3}, {'taskDefinition': definition},
         {'TaskDefinition': definition, 'Unknown': True},
+        {'TaskDefinition': definition, 'ClientToken': 'with space'},
         {'TaskDefinition': definition, 'Count': 0},
         {'TaskDefinition': definition, 'Count': '1'},
         {'TaskDefinition': definition, 'Overrides': []},

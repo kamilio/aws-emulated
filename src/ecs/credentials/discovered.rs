@@ -22,10 +22,10 @@ impl Tasks {
             let cluster_arn = required(&cluster, "clusterArn")?;
             // Admission itself validates the token and returns the original tasks.
             // Replays never depend on IAM, STS or the original definition surviving.
-            if let Some(token) = input["clientToken"].as_str() {
-                if db.query_row("SELECT EXISTS(SELECT 1 FROM ecs_requests WHERE account=?1 AND region=?2 AND cluster=?3 AND token=?4 AND expires>?5)", params![ctx.account,ctx.region,cluster_arn,token,now()], |r| r.get::<_,bool>(0))? {
-                    return Ok(None);
-                }
+            if let Some(token) = input["clientToken"].as_str()
+                && runtime::prior_run(&db, ctx, cluster_arn, token)?.is_some()
+            {
+                return Ok(None);
             }
             let definition = definitions::load(&db, ctx, required(input, "taskDefinition")?)?;
             let role = definition["taskRoleArn"].as_str().unwrap_or("");
@@ -83,8 +83,10 @@ impl Tasks {
             let guard = self.network_operations.clone().lock_owned().await;
             // Another request with this token may have committed while waiting
             // for network preparation. Let admission replay/conflict handling decide.
-            if let Some(token) = input["clientToken"].as_str() {
-                if self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM ecs_requests WHERE account=?1 AND region=?2 AND cluster=?3 AND token=?4 AND expires>?5)",params![ctx.account,ctx.region,plan.cluster,token,now()],|r|r.get::<_,bool>(0))? { return Ok(None); }
+            if let Some(token) = input["clientToken"].as_str()
+                && runtime::prior_run(&*self.store.lock()?, ctx, &plan.cluster, token)?.is_some()
+            {
+                return Ok(None);
             }
             plan.networks = Some(network::acquire(self, ctx, input, &plan.tasks).await?);
             plan.network_guard = Some(guard);
