@@ -11,6 +11,7 @@ pub(crate) mod remote;
 #[cfg(feature = "discovery")]
 pub use remote::deliver;
 pub(crate) mod instances;
+pub(crate) mod limits;
 mod namespaces;
 mod services;
 mod wire;
@@ -220,6 +221,13 @@ fn owner(ctx: &Context, input: &Value) -> Result<(), Error> {
 }
 /// Handle a Cloud Map action in the selected local account and region.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    if matches!(action, "DiscoverInstances" | "DiscoverInstancesRevision") {
+        store
+            .discovery_limits
+            .lock()
+            .map_err(|_| Error::internal("Cloud Map rate limit lock poisoned"))?
+            .check(&ctx.account, &ctx.region, action, std::time::Instant::now())?;
+    }
     if !input.is_object() {
         return Err(invalid("Expected request object"));
     }

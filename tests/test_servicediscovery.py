@@ -271,7 +271,12 @@ def test_service_instance_capacity_replay_replacement_and_released_slot(emulator
     for i in range(1, 1000):
         api.register_instance(ServiceId=service['Id'], InstanceId=f'task-{i}', Attributes={'version': 'one'})
     assert api.get_service(Id=service['Id'])['Service']['InstanceCount'] == 1000
-    revision = api.discover_instances_revision(NamespaceName=name, ServiceName='worker')['InstancesRevision']
+    lookup = dict(NamespaceName=name, ServiceName='worker')
+    revision = api.discover_instances_revision(**lookup)['InstancesRevision']
+    for options, expected in [({}, 100), ({'MaxResults': 1}, 1), ({'MaxResults': 1000}, 1000)]:
+        response = api.discover_instances(**lookup, **options)
+        assert response['InstancesRevision'] == revision
+        assert len({item['InstanceId'] for item in response['Instances']}) == expected
     rejected = dict(ServiceId=service['Id'], InstanceId='overflow',
                     CreatorRequestId='retry-after-service-capacity', Attributes={'version': 'one'})
     with pytest.raises(ClientError, match='ResourceLimitExceeded'):
@@ -378,3 +383,49 @@ def test_instance_attribute_quotas_preserve_previous_registration(emulator):
         with pytest.raises(ClientError, match='InvalidInput'):
             api.register_instance(**key, Attributes=attrs)
         assert api.get_instance(**key)['Instance']['Attributes'] == full
+
+
+@pytest.mark.parametrize('action', ['discover_instances', 'discover_instances_revision'])
+def test_discovery_distinguishes_missing_namespace_and_service(emulator, action):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    args = dict(NamespaceName='workers', ServiceName='api')
+    with pytest.raises(ClientError, match='NamespaceNotFound'):
+        getattr(api, action)(**args)
+    namespace(api, 'workers')
+    with pytest.raises(ClientError, match='ServiceNotFound'):
+        getattr(api, action)(**args)
+    with pytest.raises(ClientError, match='InvalidInput'):
+        getattr(api, action)(**(args | {'ServiceName': 'bad name'}))
+
+
+def test_discovery_health_precedes_optional_filters_and_truncation(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    ns = namespace(api, 'workers')
+    svc = api.create_service(Name='api', NamespaceId=ns['Id'],
+                             HealthCheckCustomConfig={'FailureThreshold': 1})['Service']
+    for instance, version, location, status in [
+            ('preferred', 'v1', 'east', 'UNHEALTHY'), ('other', 'v2', 'east', 'HEALTHY'),
+            ('live-a', 'v1', 'west', 'HEALTHY'), ('live-b', 'v1', 'west', 'HEALTHY')]:
+        api.register_instance(ServiceId=svc['Id'], InstanceId=instance,
+                              Attributes={'version': version, 'location': location,
+                                          'AWS_INIT_HEALTH_STATUS': status})
+    args = dict(NamespaceName='workers', ServiceName='api', QueryParameters={'version': 'v1'},
+                OptionalParameters={'location': 'east'})
+
+    def discover(status, maximum=100):
+        result = api.discover_instances(**args, HealthStatus=status, MaxResults=maximum)
+        return {item['InstanceId'] for item in result['Instances']}
+
+    for status in ['HEALTHY', 'HEALTHY_OR_ELSE_ALL']:
+        assert discover(status) == {'live-a', 'live-b'}
+    assert set.union(*(discover('HEALTHY', 1) for _ in range(40))) == {'live-a', 'live-b'}
+    for status in ['UNHEALTHY', 'ALL']:
+        assert discover(status) == {'preferred'}
+    for instance in ['live-a', 'live-b']:
+        api.update_instance_custom_health_status(ServiceId=svc['Id'], InstanceId=instance, Status='UNHEALTHY')
+    assert discover('HEALTHY') == set()
+    assert discover('HEALTHY_OR_ELSE_ALL') == {'preferred'}
+    args['OptionalParameters'] = {'location': 'absent'}
+    assert discover('HEALTHY_OR_ELSE_ALL') == {'preferred', 'live-a', 'live-b'}

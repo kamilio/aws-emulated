@@ -52,6 +52,23 @@ fn dns_config(value: &Value, namespace: &Value, previous: Option<&Value>) -> Res
     }
     Ok(json!({"NamespaceId":namespace["Id"],"RoutingPolicy":policy,"DnsRecords":normalized}))
 }
+pub(super) fn validate_name(name: &str) -> Result<(), Error> {
+    if name.len() > 127
+        || name.split('.').any(|part| {
+            part.is_empty()
+                || part.len() > 63
+                || part.starts_with('-')
+                || part.ends_with('-')
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        })
+    {
+        return Err(invalid("Invalid service name"));
+    }
+    Ok(())
+}
+
 pub(super) fn attributes(value: &Value, max: usize) -> Result<Value, Error> {
     let attrs = value
         .as_object()
@@ -81,19 +98,7 @@ pub(super) fn handle(
             let namespace = namespace(db, ctx, namespace_id)?;
             let ns = required(&namespace, "Id")?;
             let name = required(input, "Name")?;
-            if name.len() > 127
-                || name.split('.').any(|part| {
-                    part.is_empty()
-                        || part.len() > 63
-                        || part.starts_with('-')
-                        || part.ends_with('-')
-                        || !part
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                })
-            {
-                return Err(invalid("Invalid service name"));
-            }
+            validate_name(name)?;
             let name = if namespace["Type"] == "HTTP" {
                 name.to_owned()
             } else {

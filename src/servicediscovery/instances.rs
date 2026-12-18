@@ -124,13 +124,18 @@ fn validate(service: &Value, id: &str, attributes: &Value) -> Result<(), Error> 
 fn discover(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let name = required(input, "NamespaceName")?;
     let service_name = required(input, "ServiceName")?;
-    let found:Option<String>=db.query_row("SELECT s.id FROM discovery_services s JOIN discovery_namespaces n ON n.id=s.namespace WHERE n.account=?1 AND n.region=?2 AND json_extract(n.document,'$.Properties.HttpProperties.HttpName')=?3 AND s.name=?4",params![ctx.account,ctx.region,name,service_name],|r|r.get(0)).optional()?;
-    let id = found.ok_or_else(|| missing("Service"))?;
-    let revision: i64 = db.query_row(
-        "SELECT revision FROM discovery_services WHERE id=?1",
-        [&id],
-        |r| r.get(0),
-    )?;
+    if name.len() > 1024 || !name.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid("Invalid namespace name"));
+    }
+    services::validate_name(service_name)?;
+    let (id, revision, custom): (Option<String>, Option<i64>, bool) = db.query_row(
+        "SELECT s.id,s.revision,json_type(s.document,'$.HealthCheckCustomConfig') IS NOT NULL
+         FROM discovery_namespaces n LEFT JOIN discovery_services s ON s.namespace=n.id AND s.name=?4
+         WHERE n.account=?1 AND n.region=?2 AND json_extract(n.document,'$.Properties.HttpProperties.HttpName')=?3",
+        params![ctx.account,ctx.region,name,service_name],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?.ok_or_else(|| missing("Namespace"))?;
+    let id = id.ok_or_else(|| missing("Service"))?;
     if action == "DiscoverInstancesRevision" {
         return Ok(json!({"InstancesRevision":revision}));
     }
@@ -153,13 +158,6 @@ fn discover(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
             .iter()
             .all(|(k, v)| doc["Attributes"].get(k) == Some(v))
     };
-    let mut rows = rows(db, &id)?
-        .into_iter()
-        .filter(|(doc, _)| matches(doc, &query))
-        .collect::<Vec<_>>();
-    if rows.iter().any(|(doc, _)| matches(doc, &optional)) {
-        rows.retain(|(doc, _)| matches(doc, &optional));
-    }
     let status = input
         .get("HealthStatus")
         .map(|v| v.as_str().ok_or_else(|| invalid("Invalid HealthStatus")))
@@ -171,28 +169,47 @@ fn discover(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
     ) {
         return Err(invalid("Invalid HealthStatus"));
     }
-    let service = service(db, ctx, &id)?;
-    let status = if service.get("HealthCheckCustomConfig").is_some() {
-        status
+    let status = if custom { status } else { "ALL" };
+    // Randomize before truncating. Read only as many documents as needed for
+    // a full preferred result, retaining one fallback set for opportunistic filters.
+    let limit = if input.get("QueryParameters").is_none()
+        && input.get("OptionalParameters").is_none()
+        && status != "HEALTHY_OR_ELSE_ALL"
+    {
+        max as i64
     } else {
-        "ALL"
+        -1
     };
-    match status {
-        "HEALTHY" => rows.retain(|(_, health)| health != "UNHEALTHY"),
-        "UNHEALTHY" => rows.retain(|(_, health)| health == "UNHEALTHY"),
-        "HEALTHY_OR_ELSE_ALL" => {
-            if rows.iter().any(|(_, health)| health != "UNHEALTHY") {
-                rows.retain(|(_, health)| health != "UNHEALTHY");
+    let mut stmt = db.prepare_cached(
+        "SELECT document,health FROM discovery_instances WHERE service=?1
+         AND (?2 IN ('ALL','HEALTHY_OR_ELSE_ALL') OR health=?2) ORDER BY random() LIMIT ?3",
+    )?;
+    let mut rows = stmt.query(params![id, status, limit])?;
+    let mut instances = Vec::new();
+    let mut best = (false, false);
+    while let Some(row) = rows.next()? {
+        let health: String = row.get(1)?;
+        let doc: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        if !matches(&doc, &query) {
+            continue;
+        }
+        let preference = (
+            status != "HEALTHY_OR_ELSE_ALL" || health == "HEALTHY",
+            matches(&doc, &optional),
+        );
+        if preference > best {
+            best = preference;
+            instances.clear();
+        }
+        if preference == best && instances.len() < max {
+            instances.push(json!({"InstanceId":doc["Id"],"NamespaceName":name,
+                "ServiceName":service_name,"HealthStatus":health,"Attributes":doc["Attributes"]}));
+            if instances.len() == max && best == (true, true) {
+                break;
             }
         }
-        "ALL" => {}
-        _ => return Err(invalid("Invalid HealthStatus")),
     }
-    rows.sort_by_cached_key(|_| uuid::Uuid::new_v4());
-    rows.truncate(max);
-    Ok(
-        json!({"InstancesRevision":revision,"Instances":rows.into_iter().map(|(doc,health)|json!({"InstanceId":doc["Id"],"NamespaceName":name,"ServiceName":service_name,"HealthStatus":health,"Attributes":doc["Attributes"]})).collect::<Vec<_>>()}),
-    )
+    Ok(json!({"InstancesRevision":revision,"Instances":instances}))
 }
 pub(crate) fn handle(
     db: &Connection,
