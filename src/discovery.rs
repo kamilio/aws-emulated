@@ -16,6 +16,7 @@ pub use credentials::{verify_eks_token, verify_function_url_request, verify_msk_
     feature = "msk",
     feature = "rds",
     feature = "elasticache",
+    all(feature = "kinesis", feature = "s3"),
     feature = "route53resolver"
 ))]
 mod logs;
@@ -28,6 +29,7 @@ mod logs;
     feature = "msk",
     feature = "rds",
     feature = "elasticache",
+    all(feature = "kinesis", feature = "s3"),
     feature = "route53resolver"
 ))]
 pub use logs::deliver as deliver_logs;

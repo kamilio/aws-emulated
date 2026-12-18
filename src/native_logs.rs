@@ -179,6 +179,7 @@ mod tests {
     feature = "lambda",
     feature = "ec2",
     feature = "rds",
+    all(feature = "kinesis", feature = "s3"),
     feature = "elasticache"
 ))]
 pub fn write(

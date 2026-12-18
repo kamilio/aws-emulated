@@ -166,8 +166,8 @@ def test_channel_failed_destination_rolls_back_archive_and_cursor(emulator):
     eventually(lambda: api.describe_channel(ChannelARN=arn), lambda r: r['ChannelDescription']['ChannelStatus'] == 'ACTIVE')
     assert len(s3.list_objects_v2(Bucket='archive-records')['Contents']) == 1
     assert len(s3.list_objects_v2(Bucket='missing-records')['Contents']) == 1
-    with pytest.raises(ClientError, match='NotImplemented'):
-        channel(api, source, name='logging', LoggingConfiguration={'CloudWatchLogs': {'Enabled': True}})
+    with pytest.raises(ClientError, match='LimitExceededException'):
+        channel(api, source, name='duplicate')
 
 
 def test_queue_batch_errors_pagination_starting_positions_and_dlq_ack(emulator):

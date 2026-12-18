@@ -25,6 +25,7 @@ mod eks_identity;
             feature = "lambda",
             feature = "ec2",
             feature = "rds",
+            all(feature = "kinesis", feature = "s3"),
             feature = "elasticache"
         )
     )

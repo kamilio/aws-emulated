@@ -25,12 +25,27 @@ fn logging(input: Option<&Value>, name: &str, id: &str) -> Result<Value, Error> 
     if !logs["Enabled"].is_boolean() {
         return Err(invalid("CloudWatchLogs.Enabled is required"));
     }
-    if logs["Enabled"] == true {
-        return Err(Error::unsupported("Kinesis channel CloudWatch logging"));
+    if logs["Enabled"] == true && !cfg!(any(feature = "logs", feature = "discovery")) {
+        return Err(Error::unsupported("Kinesis channel logging requires CloudWatch Logs"));
     }
-    Ok(
-        json!({"CloudWatchLogs":{"Enabled":false,"LogGroupName":logs.get("LogGroupName").cloned().unwrap_or(json!(format!("/aws/kinesis/{name}/{id}"))),"LogStreamName":logs.get("LogStreamName").cloned().unwrap_or(json!("DestinationDelivery"))}}),
-    )
+    if let Some(group) = logs.get("LogGroupName")
+        && !group.as_str().is_some_and(|name| (1..=512).contains(&name.len())
+            && !name.starts_with("aws/")
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_/#".contains(&c)))
+    {
+        return Err(invalid("Invalid CloudWatch Logs group name"));
+    }
+    if let Some(stream) = logs.get("LogStreamName")
+        && !stream.as_str().is_some_and(|name| (1..=512).contains(&name.chars().count())
+            && !name.contains([':', '*']))
+    {
+        return Err(invalid("Invalid CloudWatch Logs stream name"));
+    }
+    Ok(json!({"CloudWatchLogs":{
+        "Enabled":logs["Enabled"],
+        "LogGroupName":logs.get("LogGroupName").cloned().unwrap_or(json!(format!("/aws/kinesis/{name}/{id}"))),
+        "LogStreamName":logs.get("LogStreamName").cloned().unwrap_or(json!("DestinationDelivery"))
+    }}))
 }
 #[cfg(feature = "s3")]
 fn bucket<'a>(ctx: &Context, config: &'a Value) -> Result<&'a str, Error> {
@@ -327,13 +342,55 @@ pub(super) fn handle(
 }
 
 #[cfg(feature = "s3")]
+#[derive(Default)]
+struct Batch {
+    count: usize,
+    invalid: usize,
+    bytes_in: usize,
+    bytes_out: usize,
+    oldest: Option<f64>,
+    next: Option<f64>,
+}
+
+#[cfg(feature = "s3")]
+fn publish(db: &Connection, ctx: &Context, doc: &Value, batch: &Batch) -> Result<(), Error> {
+    let success = doc["ChannelStatus"] == "ACTIVE";
+    let stream = required(&doc["StreamConfigurationList"][0], "StreamARN")?
+        .rsplit('/').next().expect("stream name");
+    let dimensions = json!([
+        {"Name":"ChannelName","Value":doc["ChannelName"]},
+        {"Name":"ChannelId","Value":doc["ChannelId"]},
+        {"Name":"StreamName","Value":stream}
+    ]);
+    let timestamp = now();
+    let oldest = if success { batch.next } else { batch.oldest };
+    let failed = if success { batch.invalid } else { batch.count };
+    let data: Vec<_> = [
+        ("DataFreshness", "Seconds", oldest.map_or(0.0, |t| (timestamp - t).max(0.0))),
+        ("BytesIn", "Bytes", batch.bytes_in as f64),
+        ("BytesProcessed", "Bytes", batch.bytes_in as f64),
+        ("BytesOut", "Bytes", if success { batch.bytes_out as f64 } else { 0.0 }),
+        ("RecordCount", "Count", batch.count as f64),
+        ("SuccessfulRecordCount", "Count", (batch.count - failed) as f64),
+        ("FailedRecordCount", "Count", failed as f64),
+        ("DeliverySuccess", "Count", if success && batch.count > batch.invalid { 1.0 } else { 0.0 }),
+        ("DLQDeliverySuccess", "Count", if success { batch.invalid as f64 } else { 0.0 }),
+    ].into_iter().map(|(name,unit,value)| json!({
+        "MetricName":format!("DeliveryToS3.{name}"), "Dimensions":dimensions,
+        "Unit":unit, "Value":value, "Timestamp":timestamp
+    })).collect();
+    crate::service_metrics::enqueue(db, ctx, &json!({"Namespace":"AWS/Kinesis","MetricData":data}))
+}
+
+#[cfg(feature = "s3")]
 fn deliver(
     db: &Connection,
     ctx: &Context,
     arn: &str,
     doc: &Value,
     cursor: i64,
-) -> Result<(usize, bool), Error> {
+    batch: &mut Batch,
+) -> Result<(), Error> {
     use base64::Engine;
     use std::io::Write;
     let stream = load(db, ctx, &doc["StreamConfigurationList"][0])?;
@@ -342,7 +399,7 @@ fn deliver(
             "Channel reads of independently encrypted streams",
         ));
     }
-    let mut stmt=db.prepare("SELECT seq,partition_key,data,arrival,kms_key,shard FROM kinesis_records WHERE stream=?1 AND seq>?2 AND arrival>=?3 ORDER BY seq LIMIT 1000")?;
+    let mut stmt=db.prepare("SELECT seq,partition_key,data,arrival,kms_key,shard FROM kinesis_records WHERE stream=?1 AND seq>?2 AND arrival>=?3 ORDER BY seq LIMIT 1001")?;
     let rows = stmt.query_map(
         params![
             stream.id,
@@ -367,14 +424,14 @@ fn deliver(
     let mut body = vec![];
     let mut errors = vec![];
     let mut last = cursor;
-    let mut count = 0;
-    let mut full = false;
     for row in rows {
         let (seq, partition, data, arrival, key, shard) = row?;
-        if count > 0 && body.len() + errors.len() + data.len() > 5 * 1024 * 1024 {
-            full = true;
+        if batch.count == 1000 || (batch.count > 0 && body.len() + errors.len() + data.len() > 5 * 1024 * 1024) {
+            batch.next = Some(arrival);
             break;
         }
+        batch.oldest.get_or_insert(arrival);
+        batch.count += 1;
         let data = encryption::decrypt_prepared(
             db,
             ctx,
@@ -386,6 +443,7 @@ fn deliver(
             key.as_deref(),
             None,
         )?;
+        batch.bytes_in += data.len();
         let valid = match format {
             "JSON" => serde_json::from_slice::<Value>(&data).is_ok(),
             "STRING" => std::str::from_utf8(&data).is_ok(),
@@ -397,15 +455,15 @@ fn deliver(
                 body.push(b'\n');
             }
         } else {
+            batch.invalid += 1;
             let record = json!({"errorCode":"InvalidRecord","errorMessage":format!("Record is not valid {format}"),"rawData":base64::engine::general_purpose::STANDARD.encode(&data),"arrivalTimestamp":arrival,"sequenceNumber":seq.to_string()});
             errors.extend_from_slice(record.to_string().as_bytes());
             errors.push(b'\n');
         }
         last = seq;
-        count += 1;
     }
-    if count == 0 {
-        return Ok((0, false));
+    if batch.count == 0 {
+        return Ok(());
     }
     let dest = &doc["S3DestinationConfiguration"];
     let id = required(doc, "ChannelId")?;
@@ -450,6 +508,7 @@ fn deliver(
             ),
             _ => (body, ""),
         };
+        batch.bytes_out = body.len();
         let key = format!("{id}/{cursor}-{last}{suffix}");
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
@@ -477,7 +536,7 @@ fn deliver(
         "UPDATE kinesis_channels SET cursor=?2 WHERE arn=?1",
         params![arn, last],
     )?;
-    Ok((count, full || count == 1000))
+    Ok(())
 }
 
 #[cfg(feature = "s3")]
@@ -504,33 +563,59 @@ pub fn deliver_channels(store: &Store) -> Result<usize, Error> {
             identity: None,
             access_key: String::new(),
         };
-        let tx = db.transaction()?;
-        let outcome = deliver(&tx, &ctx, &arn, &doc, cursor);
-        let delay = match outcome {
-            Ok((count, more)) => {
-                tx.commit()?;
-                delivered += count;
+        let mut tx = db.transaction()?;
+        // Keep the failure diagnostic when rolling back partial S3 writes.
+        let mut batch = Batch::default();
+        let delivery = tx.savepoint()?;
+        let (delay, event) = match deliver(&delivery, &ctx, &arn, &doc, cursor, &mut batch) {
+            Ok(()) => {
+                delivery.commit()?;
+                delivered += batch.count;
                 doc["ChannelStatus"] = json!("ACTIVE");
                 doc.as_object_mut().unwrap().remove("ChannelStatusReason");
-                if more {
-                    0.0
-                } else {
-                    doc["S3DestinationConfiguration"]["DataFreshnessInSeconds"]
-                        .as_f64()
-                        .unwrap_or(300.0)
-                }
+                let delay = if batch.next.is_some() { 0.0 } else {
+                    doc["S3DestinationConfiguration"]["DataFreshnessInSeconds"].as_f64().unwrap_or(300.0)
+                };
+                (delay, (batch.count > 0).then(|| json!({
+                    "channelArn":arn, "status":"SUCCEEDED", "recordCount":batch.count,
+                    "invalidRecordCount":batch.invalid
+                })))
             }
             Err(error) => {
-                drop(tx);
+                drop(delivery);
                 doc["ChannelStatus"] = json!("FAILED");
                 doc["ChannelStatusReason"] = json!(format!("{}: {}", error.code, error.message));
-                1.0
+                (1.0, Some(json!({
+                    "channelArn":arn, "status":"FAILED","recordCount":batch.count,
+                    "errorCode":error.code, "errorMessage":error.message
+                })))
             }
         };
-        db.execute(
+        tx.execute(
             "UPDATE kinesis_channels SET document=?2,next_delivery=?3 WHERE arn=?1",
             params![arn, doc.to_string(), now() + delay],
         )?;
+        if batch.count > 0 {
+            publish(&tx, &ctx, &doc, &batch)?;
+        }
+        #[cfg(any(feature = "logs", feature = "discovery"))]
+        if let logs = &doc["LoggingConfiguration"]["CloudWatchLogs"]
+            && logs["Enabled"] == true && let Some(event) = event
+        {
+            // Logging failures must not prevent data delivery or advance a failed batch.
+            let log = tx.savepoint()?;
+            match crate::native_logs::write(
+                &log, &ctx, required(logs, "LogGroupName")?, required(logs, "LogStreamName")?,
+                &[json!({"timestamp":(now() * 1000.0) as i64,"message":event.to_string()})],
+                !cfg!(feature = "logs"),
+            ) {
+                Ok(()) => log.commit()?,
+                Err(error) => tracing::warn!(%error, %arn, "Kinesis channel logging failed"),
+            }
+        }
+        #[cfg(not(any(feature = "logs", feature = "discovery")))]
+        let _ = event;
+        tx.commit()?;
     }
     Ok(delivered)
 }

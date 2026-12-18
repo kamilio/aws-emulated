@@ -895,7 +895,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(any(feature = "cloudfront", feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache", feature = "route53resolver"))]
+    #[cfg(any(feature = "cloudfront", feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache", all(feature = "kinesis", feature = "s3"), feature = "route53resolver"))]
     let native_log_delivery = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1865,7 +1865,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     redrive_worker.abort();
     #[cfg(feature = "sqs")]
     let _ = redrive_worker.await;
-    #[cfg(any(feature = "cloudfront", feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache", feature = "route53resolver"))]
+    #[cfg(any(feature = "cloudfront", feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache", all(feature = "kinesis", feature = "s3"), feature = "route53resolver"))]
     {
         native_log_delivery.abort();
         let _ = native_log_delivery.await;
