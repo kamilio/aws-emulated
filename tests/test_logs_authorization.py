@@ -192,11 +192,15 @@ def test_delayed_policy_lookup_does_not_lock_logs_and_rechecks_expiry(services,t
 
 
 def test_unmask_and_subscription_passrole_are_additional_permissions(owners,services):
-    logs,_=caller(owners);root=owners['logs'];setup(root);put(root,'application',['plain'])
+    from test_logs_masking import policy as masking_policy
+    logs,_=caller(owners);root=owners['logs'];setup(root)
+    root.put_data_protection_policy(logGroupIdentifier='application',policyDocument=masking_policy())
+    put(root,'application',['ORD-123456'])
     permission(owners,grant(['logs:GetLogEvents','logs:PutSubscriptionFilter'],arn('application')+':*'))
+    assert logs.get_log_events(logGroupName='application',logStreamName='app')['events'][0]['message']=='**********'
     denied(logs.get_log_events,logGroupName='application',logStreamName='app',unmask=True)
     permission(owners,grant(['logs:GetLogEvents','logs:PutSubscriptionFilter','logs:Unmask'],arn('application')+':*'))
-    with pytest.raises(ClientError,match='NotImplemented'):logs.get_log_events(logGroupName='application',logStreamName='app',unmask=True)
+    assert logs.get_log_events(logGroupName='application',logStreamName='app',unmask=True)['events'][0]['message']=='ORD-123456'
     endpoint=services('kinesis')[1] if owners['independent'] else root.meta.endpoint_url
     stream=api('kinesis',endpoint);stream.create_stream(StreamName='destination',ShardCount=1)
     destination=stream.describe_stream_summary(StreamName='destination')['StreamDescriptionSummary']['StreamARN']

@@ -38,6 +38,9 @@ fn call(store: &Store, action: &str, input: Value) -> Value {
 }
 fn request(kind: &str, name: &str, selection: Option<&str>) -> Value {
     let mut v = json!({"policyName":name,"policyType":kind,"policyDocument":"{}"});
+    if kind == "FIELD_INDEX_POLICY" {
+        v["policyDocument"] = json!(r#"{"Fields":["requestId"]}"#);
+    }
     if let Some(selection) = selection {
         v["selectionCriteria"] = json!(selection);
     }
@@ -66,7 +69,9 @@ fn lifecycle_preserves_documents_and_scope_across_restart_and_deletion() {
     let dir = Directory::new();
     let store = dir.open();
     for kind in TYPES {
-        let raw = if kind == "TRANSFORMER_POLICY" {
+        let raw = if kind == "FIELD_INDEX_POLICY" {
+            r#"{ "Fields": ["requestId"] }"#
+        } else if kind == "TRANSFORMER_POLICY" {
             "[ {\"parseJSON\": {}} ]"
         } else {
             "{ \"marker\": \"雪 🦀\" }"

@@ -1384,6 +1384,15 @@ impl Store {
                 group_id TEXT PRIMARY KEY REFERENCES logs_groups(id) ON DELETE CASCADE,
                 created INTEGER NOT NULL, modified INTEGER NOT NULL, document TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS logs_data_protection (
+                group_id TEXT PRIMARY KEY REFERENCES logs_groups(id) ON DELETE CASCADE,
+                document TEXT NOT NULL, updated INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS logs_original_events (
+                event_id INTEGER PRIMARY KEY REFERENCES logs_events(id) ON DELETE CASCADE,
+                message TEXT NOT NULL, kms_key TEXT, ciphertext BLOB, encryption_id TEXT,
+                message_bytes INTEGER, kms_remote INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS logs_transformed_events (
                 event_id INTEGER PRIMARY KEY REFERENCES logs_events(id) ON DELETE CASCADE,
                 message TEXT NOT NULL, kms_key TEXT, ciphertext BLOB, encryption_id TEXT,

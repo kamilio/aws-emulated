@@ -97,6 +97,9 @@ pub(super) fn handle_bound(
             "policyDocument must contain a JSON object."
         }));
     }
+    if kind == "DATA_PROTECTION_POLICY" && parsed.get("Statement").is_some() {
+        super::masking::compile(raw)?;
+    }
     if kind == "FIELD_INDEX_POLICY" { super::indexes::fields(raw)?; }
     let scope = text(input, "scope")?.unwrap_or("ALL");
     if scope != "ALL" {

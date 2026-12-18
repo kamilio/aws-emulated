@@ -154,9 +154,9 @@ async fn put(
         let key = required(&pending.group, "kmsKeyId")?;
         let mut stored = Vec::with_capacity(pending.accepted.len());
         let mut records = Vec::with_capacity(pending.accepted.len());
-        for (timestamp, message) in &pending.accepted {
+        for (timestamp, message) in pending.records() {
             let id = uuid::Uuid::new_v4().to_string();
-            records.push(json!({"KeyId":key,"Plaintext":STANDARD.encode(message.as_bytes()),"EncryptionContext":encryption::context(required(&pending.group,"logGroupArn")?, &pending.stream, &id, *timestamp, pending.now)}));
+            records.push(json!({"KeyId":key,"Plaintext":STANDARD.encode(message.as_bytes()),"EncryptionContext":encryption::context(required(&pending.group,"logGroupArn")?, &pending.stream, &id, timestamp, pending.now)}));
             stored.push(Stored {
                 key: Some(key.to_owned()),
                 ciphertext: None,
@@ -165,6 +165,7 @@ async fn put(
                 remote: true,
             });
         }
+        let primary_count = stored.len();
         for ((timestamp,_),message) in pending.accepted.iter().zip(&pending.transformed) {
             if let Some(message)=message {
                 let id=uuid::Uuid::new_v4().to_string();
@@ -206,7 +207,7 @@ async fn put(
                 );
             }
         }
-        let mut extra=stored.split_off(pending.accepted.len()).into_iter();
+        let mut extra=stored.split_off(primary_count).into_iter();
         let transformed_stored=pending.transformed.iter().map(|message|message.as_ref().map(|_|extra.next().expect("encrypted transformed record"))).collect();
         let result = {
             let mut db = store.lock()?;

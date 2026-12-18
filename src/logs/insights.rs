@@ -387,7 +387,7 @@ pub(super) fn select_record(
     ctx: &Context,
     input: &Value,
 ) -> Result<(Row, encryption::Stored), Error> {
-    boolean(input, "unmask", false)?;
+    let unmask = boolean(input, "unmask", false)?;
     let pointer = required(input, "logRecordPointer")?;
     let pointer: (String, i64) = serde_json::from_slice(
         &URL_SAFE_NO_PAD
@@ -395,7 +395,8 @@ pub(super) fn select_record(
             .map_err(|_| invalid("Invalid logRecordPointer"))?,
     )
     .map_err(|_| invalid("Invalid logRecordPointer"))?;
-    let selected = db.query_row("SELECT e.id,e.stream_id,e.timestamp,e.ingested,coalesce(t.message,e.message),g.name,s.name,g.account,coalesce(t.kms_key,e.kms_key),coalesce(t.ciphertext,e.ciphertext),coalesce(t.encryption_id,e.encryption_id),coalesce(t.message_bytes,e.message_bytes),coalesce(t.kms_remote,e.kms_remote),e.entity FROM logs_events e LEFT JOIN logs_transformed_events t ON t.event_id=e.id JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE e.id=?1 AND e.stream_id=?2 AND g.account=?3 AND g.region=?4",
+    let records = if unmask { "logs_original_events" } else { "logs_transformed_events" };
+    let selected = db.query_row(&format!("SELECT e.id,e.stream_id,e.timestamp,e.ingested,coalesce(t.message,e.message),g.name,s.name,g.account,coalesce(t.kms_key,e.kms_key),coalesce(t.ciphertext,e.ciphertext),coalesce(t.encryption_id,e.encryption_id),coalesce(t.message_bytes,e.message_bytes),coalesce(t.kms_remote,e.kms_remote),e.entity FROM logs_events e LEFT JOIN {records} t ON t.event_id=e.id JOIN logs_streams s ON s.id=e.stream_id JOIN logs_groups g ON g.id=s.group_id WHERE e.id=?1 AND e.stream_id=?2 AND g.account=?3 AND g.region=?4"),
         params![pointer.1,pointer.0,ctx.account,ctx.region], |r| Ok((read_row(r)?, encryption::Stored::read(r, 8)?))).optional()?.ok_or_else(missing)?;
     Ok(selected)
 }

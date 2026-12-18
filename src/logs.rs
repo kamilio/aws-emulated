@@ -15,6 +15,7 @@ mod destinations;
 mod discovered;
 mod encryption;
 mod events;
+mod masking;
 mod transformers;
 mod indexes;
 mod exports;
@@ -500,19 +501,8 @@ fn dispatch_prepared(
         | "UpdateDeliveryConfiguration" | "DeleteDelivery" | "DescribeDeliveries" => {
             delivery::handle(db, ctx, action, input)?
         }
-        "GetDataProtectionPolicy" => {
-            // Floci deliberately reports no policy even for a missing group.
-            // Account-level policies do not create a group-level policy here.
-            let mut result = json!({});
-            if let Some(identifier) = data_protection_identifier(input) {
-                let name = identifier
-                    .split_once(":log-group:")
-                    .map(|(_, name)| name.strip_suffix(":*").unwrap_or(name))
-                    .unwrap_or(&identifier);
-                result["logGroupIdentifier"] = json!(name);
-            }
-            result
-        }
+        "GetDataProtectionPolicy" | "PutDataProtectionPolicy" | "DeleteDataProtectionPolicy" =>
+            masking::handle(db, ctx, action, input)?,
         "GetLogRecord" => insights::record(db, ctx, input, prepared)?,
         "GetLogEvents" | "FilterLogEvents" => events::read(db, ctx, action, input, prepared)?,
         _ => return Err(Error::unsupported(action)),
@@ -666,8 +656,12 @@ fn describe_groups(
     // Count payload bytes only for the returned page. Pattern searches omit these
     // fields, so skip their aggregates entirely.
     if !listing && pattern.is_none() {
+        let inherited = !account_policies::list(db, ctx, "DATA_PROTECTION_POLICY")?.is_empty();
         for value in result["logGroups"].as_array_mut().expect("log groups") {
             let (id, _) = group(db, ctx, required(value, "logGroupName")?)?;
+            if inherited {
+                value["inheritedProperties"] = json!(["ACCOUNT_DATA_PROTECTION"]);
+            }
             let size:i64=db.query_row("SELECT COALESCE(SUM(COALESCE(message_bytes,length(CAST(message AS BLOB)))),0) FROM logs_events e JOIN logs_streams s ON s.id=e.stream_id WHERE s.group_id=?1",[&id],|r|r.get(0))?;
             value["storedBytes"] = json!(size);
             value["metricFilterCount"] = json!(db.query_row(
