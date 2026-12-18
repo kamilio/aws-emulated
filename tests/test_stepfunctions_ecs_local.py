@@ -39,7 +39,7 @@ sys.exit(75 if attempt == 1 else 0)
     images.write_text(json.dumps({'cleanup:local': {
         'entryPoint': [sys.executable, str(script)], 'workingDirectory': str(tmp_path),
     }}))
-    process, endpoint, _ = emulator('--ecs-local', str(images), '--docker', '/nonexistent/docker')
+    process, endpoint, database = emulator('--ecs-local', str(images), '--docker', '/nonexistent/docker')
     ecs, scheduler, iam = [service(endpoint, name) for name in ['ecs', 'scheduler', 'iam']]
     api = client(endpoint)
     execution_role(endpoint)
@@ -91,6 +91,13 @@ sys.exit(75 if attempt == 1 else 0)
     assert len(api.list_executions(stateMachineArn=arn)['executions']) == 1
     tasks = ecs.list_tasks(cluster='cleanup', desiredStatus='STOPPED')['taskArns']
     assert len(tasks) == 2
+    from test_stepfunctions_integration_metrics import metrics, assert_counts
+    from test_scheduler import records
+    wait(lambda: not records(database, 'SELECT 1 FROM service_metric_pending LIMIT 1'))
+    points = metrics(service(endpoint, 'cloudwatch'), 'arn:aws:states:::ecs:runTask.sync',
+                     int(result['startDate'].timestamp()) - 60)
+    assert_counts(points, 2, 2, 1, 1)
+    assert sum(point['SampleCount'] for point in points['ServiceIntegrationRunTime']) == 2
     stopped = ecs.describe_tasks(cluster='cleanup', tasks=tasks)['tasks']
     assert sorted(task['containers'][0]['exitCode'] for task in stopped) == [0,75]
     with sqlite3.connect(data) as db:

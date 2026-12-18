@@ -48,6 +48,7 @@ fn claim(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> 
         "UPDATE stepfunctions_callbacks SET submitted=?2,heartbeat=?3 WHERE task=?1",
         params![task, clock, heartbeat.map(|seconds| clock + seconds as f64)],
     )?;
+    metrics::claimed(db, ctx, &task, activity)?;
     executions::task_history(
         db,
         &execution,

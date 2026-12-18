@@ -69,3 +69,78 @@ pub(super) fn emit(db: &Connection, doc: &Value) -> Result<(), Error> {
         &json!({"Namespace":"AWS/States","MetricData":data}),
     )
 }
+
+pub(super) fn task(
+    db: &Connection,
+    ctx: &Context,
+    resource: &str,
+    phase: &str,
+    scheduled: Option<f64>,
+    started: Option<f64>,
+    at: f64,
+) -> Result<(), Error> {
+    let activity = activities::is_activity(resource);
+    let (counter, duration, dimension) = if activity {
+        ("Activities", "Activity", "ActivityArn")
+    } else if resource.split(':').nth(2) == Some("lambda") {
+        ("LambdaFunctions", "LambdaFunction", "LambdaFunctionArn")
+    } else {
+        (
+            "ServiceIntegrations",
+            "ServiceIntegration",
+            "ServiceIntegrationResourceArn",
+        )
+    };
+    let mut data = Vec::new();
+    let mut point = |name: String, value: f64, unit: &str| {
+        data.push(
+            json!({"MetricName":name,"Value":value,"Unit":unit,"Timestamp":at,
+            "Dimensions":[{"Name":dimension,"Value":resource}]}),
+        );
+    };
+    let phase = if phase == "HeartbeatTimedOut" {
+        if activity {
+            point("ActivitiesHeartbeatTimedOut".into(), 1., "Count");
+        }
+        "TimedOut"
+    } else {
+        phase
+    };
+    point(format!("{counter}{phase}"), 1., "Count");
+    let elapsed = |from: f64| ((at - from).max(0.) * 1000.).round();
+    if let Some(from) = scheduled {
+        let suffix = if phase == "Started" {
+            "ScheduleTime"
+        } else {
+            "Time"
+        };
+        point(format!("{duration}{suffix}"), elapsed(from), "Milliseconds");
+    }
+    if let Some(from) = started {
+        point(format!("{duration}RunTime"), elapsed(from), "Milliseconds");
+    }
+    crate::service_metrics::enqueue(
+        db,
+        ctx,
+        &json!({"Namespace":"AWS/States","MetricData":data}),
+    )
+}
+
+// A recovered worker may reclaim the same task. Only the first claim starts
+// its run clock, even when parallel branches share the same resource ARN.
+pub(super) fn claimed(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+    resource: &str,
+) -> Result<(), Error> {
+    let at = now();
+    let row = db.query_row(
+        "UPDATE stepfunctions_tasks SET started_at=?2 WHERE id=?1 AND started_at IS NULL RETURNING scheduled_at",
+        params![id,at], |row|row.get::<_,Option<f64>>(0)
+    ).optional()?;
+    if let Some(scheduled) = row {
+        task(db, ctx, resource, "Started", scheduled, None, at)?;
+    }
+    Ok(())
+}

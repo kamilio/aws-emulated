@@ -2781,6 +2781,11 @@ impl Store {
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_tasks') WHERE name='child')", [], |row|row.get::<_,bool>(0))? {
                 connection.execute("ALTER TABLE stepfunctions_tasks ADD COLUMN child TEXT", [])?;
             }
+            for column in ["scheduled_at", "started_at"] {
+                if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_tasks') WHERE name=?1)", [column], |row|row.get::<_,bool>(0))? {
+                    connection.execute(&format!("ALTER TABLE stepfunctions_tasks ADD COLUMN {column} REAL"), [])?;
+                }
+            }
             connection.execute("CREATE INDEX IF NOT EXISTS stepfunctions_tasks_child ON stepfunctions_tasks(child)", [])?;
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('stepfunctions_callbacks') WHERE name='submitted')", [], |row|row.get::<_,bool>(0))? {
                 connection.execute("ALTER TABLE stepfunctions_callbacks ADD COLUMN submitted REAL DEFAULT 0", [])?;

@@ -20,7 +20,7 @@ pub(super) fn schedule(
     deadline: f64,
 ) -> Result<String, Error> {
     let id = uuid::Uuid::new_v4().to_string();
-    db.execute("INSERT INTO stepfunctions_tasks(id,execution,resource,input,deadline) VALUES(?1,?2,?3,?4,?5)",params![id,execution,resource,input.to_string(),deadline])?;
+    db.execute("INSERT INTO stepfunctions_tasks(id,execution,resource,input,deadline,scheduled_at) VALUES(?1,?2,?3,?4,?5,?6)",params![id,execution,resource,input.to_string(),deadline,now()])?;
     Ok(id)
 }
 pub(super) fn ready(db: &Connection, id: &str, clock: f64, available: f64) -> Result<bool, Error> {
@@ -42,7 +42,7 @@ pub(super) fn cancel(db: &Connection, id: &str) -> Result<(), Error> {
     db.execute("DELETE FROM stepfunctions_tasks WHERE id=?1", [id])?;
     Ok(())
 }
-pub(super) fn poll(db: &Connection, id: &str, clock: f64) -> Result<Poll, Error> {
+pub(super) fn poll(db: &Connection, id: &str, clock: f64, runtime: &mut Value) -> Result<Poll, Error> {
     let (deadline, outcome, completed, resource, parent, child): (f64, Option<String>, Option<f64>,String,String,Option<String>) = db.query_row(
         "SELECT deadline,outcome,completed,resource,execution,child FROM stepfunctions_tasks WHERE id=?1",
         [id],
@@ -89,7 +89,14 @@ pub(super) fn poll(db: &Connection, id: &str, clock: f64) -> Result<Poll, Error>
     } else {
         return Ok(Poll::Pending(deadline));
     };
-    db.execute("DELETE FROM stepfunctions_tasks WHERE id=?1", [id])?;
+    let (scheduled, started): (Option<f64>, Option<f64>) = db.query_row(
+        "DELETE FROM stepfunctions_tasks WHERE id=?1 RETURNING scheduled_at,started_at",
+        [id], |r| Ok((r.get(0)?,r.get(1)?)),
+    )?;
+    if let (Some(scheduled), Some(started)) = (scheduled, started) {
+        runtime["taskScheduledAt"] = json!(scheduled);
+        runtime["taskStartedAt"] = json!(started);
+    }
     Ok(Poll::Finished(result))
 }
 #[cfg(feature = "lambda")]
@@ -144,6 +151,7 @@ pub fn claim_task(store: &Store, endpoint: &str) -> Result<Option<Task>, Error> 
         json!({}),
         &task.ctx,
     )?;
+    metrics::claimed(&tx, &task.ctx, &task.id, &task.resource)?;
     tx.commit()?;
     Ok(Some(task))
 }

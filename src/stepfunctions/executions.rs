@@ -1125,7 +1125,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                 ));
             }
             let result = if let Some(id) = cached {
-                match tasks::poll(db, &id, clock)? {
+                match tasks::poll(db, &id, clock, runtime)? {
                     tasks::Poll::Pending(deadline) => return Ok(deadline),
                     tasks::Poll::Finished(result) => {
                         runtime.as_object_mut().expect("runtime").remove("task");
@@ -1148,6 +1148,10 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                 }
                 let poll = runtime.as_object_mut().expect("runtime").remove("sqsPoll");
                 if poll.is_none() {
+                    let at = now();
+                    runtime["taskScheduledAt"] = json!(at);
+                    runtime.as_object_mut().unwrap().remove("taskStartedAt");
+                    metrics::task(db, ctx, resource, "Scheduled", None, None, at)?;
                     let mut scheduled =
                         json!({"parameters":input.to_string(),"timeoutInSeconds":timeout});
                     if let Some(heartbeat) = heartbeat {
@@ -1209,6 +1213,9 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                     return Ok(deadline);
                 }
                 if poll.is_none() {
+                    let at = now();
+                    runtime["taskStartedAt"] = json!(at);
+                    metrics::task(db, ctx, resource, "Started", runtime["taskScheduledAt"].as_f64(), None, at)?;
                     task_history(
                         db,
                         required(doc, "executionArn")?,
@@ -1305,6 +1312,16 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                     Err(error) => Err(error),
                 }
             };
+            let phase = match &result {
+                Ok(_) => "Succeeded",
+                Err(e) if e.code == "States.HeartbeatTimeout" => "HeartbeatTimedOut",
+                Err(e) if e.code == "States.Timeout" => "TimedOut",
+                Err(_) => "Failed",
+            };
+            metrics::task(
+                db, ctx, resource, phase,
+                runtime["taskScheduledAt"].as_f64(), runtime["taskStartedAt"].as_f64(), now(),
+            )?;
             match result {
                 Ok(result) => {
                     size(&result)?;
@@ -1333,14 +1350,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                         db,
                         required(doc, "executionArn")?,
                         resource,
-                        if matches!(
-                            error.code.as_str(),
-                            "States.Timeout" | "States.HeartbeatTimeout"
-                        ) {
-                            "TimedOut"
-                        } else {
-                            "Failed"
-                        },
+                        if phase == "HeartbeatTimedOut" { "TimedOut" } else { phase },
                         json!({"error":error.code,"cause":error.message}),
                         ctx,
                     )?;

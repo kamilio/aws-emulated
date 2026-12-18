@@ -140,6 +140,7 @@ pub fn claim_ecs_task(store: &Store, endpoint: &str) -> Result<Option<EcsTask>, 
             tx.commit()?;
             return Ok(None);
         }
+        metrics::claimed(&tx, &task.ctx, &task.id, &task.resource)?;
     }
     tx.execute(
         "UPDATE stepfunctions_ecs SET claimed=1,dispatched=1 WHERE id=?1",
