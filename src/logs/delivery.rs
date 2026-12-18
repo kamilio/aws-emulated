@@ -1,4 +1,4 @@
-//! Vended-log delivery configuration. CloudFront consumes these bindings for local v2 access logs.
+//! Vended-log delivery configuration. CloudFront and EventBridge consume these bindings locally.
 use super::*;
 mod templates;
 mod validation;

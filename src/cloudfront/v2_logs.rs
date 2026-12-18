@@ -1,6 +1,7 @@
 //! Snapshot local Logs deliveries when the distribution is selected. Each
 //! destination gets its own retryable entry in the standard log queue.
 use super::*;
+use crate::logs::vended;
 
 pub(super) fn snapshot(
     db: &Connection,
@@ -10,33 +11,19 @@ pub(super) fn snapshot(
 ) -> Result<(), Error> {
     let id = text(doc, "Id");
     let arn = format!("arn:{partition}:cloudfront::{account}:distribution/{id}");
-    // Fix the join order so the viewer path starts with this distribution's
-    // indexed sources, including when the account has many unrelated deliveries.
-    let mut stmt=db.prepare_cached("SELECT s.region,d.document,t.document
-        FROM logs_delivery_resources s
-        CROSS JOIN logs_delivery_resources d INDEXED BY logs_delivery_pair ON d.account=s.account AND d.region=s.region
-          AND d.kind='delivery' AND json_extract(d.document,'$.deliverySourceName')=json_extract(s.document,'$.name')
-        CROSS JOIN logs_delivery_resources t ON t.account=s.account AND t.region=s.region
-          AND t.kind='delivery-destination'
-          AND t.name=substr(json_extract(d.document,'$.deliveryDestinationArn'),
-                            length('arn:'||?3||':logs:'||s.region||':'||s.account||':delivery-destination:')+1)
-          AND json_extract(t.document,'$.arn')=json_extract(d.document,'$.deliveryDestinationArn')
-        WHERE s.account=?1 AND s.kind='delivery-source'
-          AND json_extract(s.document,'$.resourceArns[0]')=?2
-          AND json_extract(s.document,'$.logType')='ACCESS_LOGS'")?;
-    let mut rows = stmt.query(params![account, arn, partition])?;
     let mut targets = vec![];
-    while let Some(row) = rows.next()? {
+    for (region, log_type, delivery, dest) in vended::bindings(db, account, partition, &arn)? {
+        if log_type != "ACCESS_LOGS" {
+            continue;
+        }
         let mut ctx = standard_logs::context(partition, account.into());
-        ctx.region = row.get(0)?;
+        ctx.region = region;
         if ctx.partition() != partition {
             continue;
         }
-        let delivery: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        let dest: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
         let arn = &dest["deliveryDestinationConfiguration"]["destinationResourceArn"];
         let kind = text(&delivery, "deliveryDestinationType");
-        if !arn.is_string() || dest["deliveryDestinationType"] != kind {
+        if !arn.is_string() {
             continue;
         }
         let format =
@@ -132,7 +119,7 @@ fn render(batch: &[standard_logs::Pending]) -> Result<Payload, Error> {
         .map(|(record, (fields, timestamp))| project(&record.target, fields, timestamp));
     if target["Format"] == "parquet" && target["Kind"] == "S3" {
         let rows = rows.collect::<Result<Vec<_>, _>>()?;
-        return super::v2_sinks::parquet(&rows)
+        return parquet(&rows)
             .map(Payload::Object)
             .map_err(|e| Error::internal(e.to_string()));
     }
@@ -157,7 +144,7 @@ fn render(batch: &[standard_logs::Pending]) -> Result<Payload, Error> {
         _ => Err(Error::unsupported("CloudFront v2 delivery format")),
     }?;
     if target["Kind"] == "S3" {
-        super::v2_sinks::gzip(target, &message).map(Payload::Object)
+        vended::gzip(target, &message).map(Payload::Object)
     } else {
         Ok(Payload::Text(message))
     }
@@ -182,35 +169,62 @@ pub(super) fn deliver(
         return Ok(());
     }
     match payload {
-        Payload::Object(data) => super::v2_sinks::s3(&tx, &ctx, target, &data)?,
+        Payload::Object(data) => vended::s3(&tx, &ctx, target, &data)?,
         Payload::Text(message) if target["Kind"] == "FH" => {
-            super::v2_sinks::firehose(&tx, &ctx, target, &message)?
+            vended::firehose(&tx, &ctx, target, &message)?
         }
         Payload::Text(message) if target["Kind"] == "CWL" => {
-            let prefix = format!(
-                "arn:{}:logs:{}:{}:log-group:",
-                ctx.partition(),
-                ctx.region,
-                ctx.account
-            );
-            let group = required(target, "Arn")?
-                .strip_prefix(&prefix)
-                .ok_or_else(|| invalid("Expected local log group ARN"))?
-                .trim_end_matches(":*");
             let stream = format!("CloudFront/{}", required(target, "DistributionId")?);
-            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM logs_streams s JOIN logs_groups g ON g.id=s.group_id WHERE g.account=?1 AND g.region=?2 AND g.name=?3 AND s.name=?4)",params![ctx.account,ctx.region,group,stream],|r|r.get::<_,bool>(0))? {
-                crate::logs::dispatch(&tx,&ctx,"CreateLogStream",&json!({"logGroupName":group,"logStreamName":stream}))?;
-            }
-            crate::logs::dispatch(
-                &tx,
-                &ctx,
-                "PutLogEvents",
-                &json!({"logGroupName":group,"logStreamName":stream,
-            "logEvents":[{"timestamp":target["Timestamp"],"message":message}]}),
-            )?;
+            vended::cloudwatch(&tx, &ctx, target, &stream, &message)?;
         }
         _ => return Err(Error::unsupported("CloudFront v2 delivery destination")),
     }
     tx.commit()?;
     Ok(())
+}
+
+// Keep the selected field order and literal CloudFront names, including
+// parentheses. Values use the same string representation as JSON delivery.
+fn parquet(rows: &[Vec<(&str, &str)>]) -> parquet::errors::Result<Vec<u8>> {
+    use parquet::{
+        basic::{Compression, LogicalType, Repetition, Type as PhysicalType},
+        data_type::{ByteArray, ByteArrayType},
+        file::{properties::WriterProperties, writer::SerializedFileWriter},
+        schema::types::Type,
+    };
+    let columns = rows[0]
+        .iter()
+        .map(|(name, _)| {
+            Type::primitive_type_builder(name, PhysicalType::BYTE_ARRAY)
+                .with_repetition(Repetition::REQUIRED)
+                .with_logical_type(Some(LogicalType::String))
+                .build()
+                .map(std::sync::Arc::new)
+        })
+        .collect::<parquet::errors::Result<Vec<_>>>()?;
+    let schema = Type::group_type_builder("cloudfront")
+        .with_fields(columns)
+        .build()?;
+    let properties = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .set_dictionary_enabled(false)
+        .build();
+    let mut writer = SerializedFileWriter::new(Vec::new(), schema.into(), properties.into())?;
+    let mut group = writer.next_row_group()?;
+    for index in 0..rows[0].len() {
+        let mut column = group.next_column()?.expect("one column per selected field");
+        let values = rows
+            .iter()
+            .map(|row| {
+                let text = percent_encoding::percent_decode_str(row[index].1).decode_utf8_lossy();
+                ByteArray::from(text.as_ref())
+            })
+            .collect::<Vec<_>>();
+        column
+            .typed::<ByteArrayType>()
+            .write_batch(&values, None, None)?;
+        column.close()?;
+    }
+    group.close()?;
+    writer.into_inner()
 }

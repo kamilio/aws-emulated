@@ -300,15 +300,19 @@ pub(crate) fn route(
     forwarded: bool,
     chain_depth: u32,
 ) -> Result<(), Error> {
-    route_selected(db,ctx,selected,event,forwarded,chain_depth,None)
+    route_selected(db,ctx,selected,event,forwarded,chain_depth,None,None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn route_selected(
     db: &Connection, ctx: &Context, selected: &str, event: &Value,
-    forwarded: bool, chain_depth: u32, filters: Option<&Vec<Value>>,
+    forwarded: bool, chain_depth: u32, filters: Option<&Vec<Value>>, _request:Option<&str>,
 ) -> Result<(), Error> {
     super::archives::capture(db,ctx,selected,event)?;
+    #[cfg(feature="logs")]
+    let trace=bus_logs::ingest(db,ctx,selected,event,_request);
+    #[cfg(feature="logs")]
+    let mut matched=false;
     // Publishing to a nonexistent bus succeeds but has no recipients, as on AWS.
     let mut stmt=db.prepare("SELECT document FROM eventbridge_rules WHERE account=?1 AND region=?2 AND bus=?3 ORDER BY name")?;
     let rules = stmt
@@ -325,10 +329,15 @@ pub(super) fn route_selected(
         {
             continue;
         }
-        enqueue(db, ctx, selected, &rule, event, forwarded, chain_depth)?;
+        #[cfg(feature="logs")]
+        {matched=true;}
+        enqueue(db, ctx, selected, &rule, event, forwarded, chain_depth, #[cfg(feature="logs")] trace.as_ref())?;
     }
+    #[cfg(feature="logs")]
+    if !matched && let Some(trace)=trace {trace.emit("NO_STANDARD_RULES_MATCHED",json!({}),None);}
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn enqueue(
     db: &Connection,
     ctx: &Context,
@@ -337,8 +346,11 @@ pub(super) fn enqueue(
     event: &Value,
     forwarded: bool,
     chain_depth: u32,
+    #[cfg(feature="logs")] trace:Option<&bus_logs::Trace>,
 ) -> Result<(), Error> {
     let created = now();
+    #[cfg(feature="logs")]
+    let mut matched=Vec::new();
     let mut stmt=db.prepare("SELECT document FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 ORDER BY id")?;
     for target in stmt.query_map(
         params![ctx.account, ctx.region, selected, required(rule, "Name")?],
@@ -364,8 +376,19 @@ pub(super) fn enqueue(
             if !resources.contains(endpoint){resources.push(endpoint.clone());}
             &replicated
         } else {event};
+        #[cfg(feature="logs")]
+        if let Some(trace)=trace {
+            let id=uuid::Uuid::new_v4().to_string();
+            matched.push((target["Arn"].clone(),id.clone()));
+            target["_BusLog"]=json!({"request":trace.request,"invocation":id});
+        }
         let target=target.to_string();
         db.execute("INSERT INTO eventbridge_deliveries(account,region,rule,target,event,created,available,chain_depth) VALUES(?1,?2,?3,?4,?5,?6,?6,?7)",params![ctx.account,ctx.region,rule.to_string(),target,event.to_string(),created,chain_depth])?;
+    }
+    #[cfg(feature="logs")]
+    if let Some(trace)=trace {
+        let (targets,ids):(Vec<_>,Vec<_>)=matched.into_iter().unzip();
+        trace.emit("RULE_MATCH",json!({"rule_arn":rule["Arn"],"target_arns":targets,"invocation_ids":ids}),None);
     }
     Ok(())
 }
@@ -671,6 +694,8 @@ impl Delivery {
     }
 
     pub fn acknowledge(&self, db: &Connection) -> Result<(), Error> {
+        #[cfg(feature="logs")]
+        bus_logs::completed(db,self);
         db.execute("DELETE FROM eventbridge_deliveries WHERE id=?1", [self.id])?;
         Ok(())
     }
@@ -698,7 +723,10 @@ impl Delivery {
                 error.code.as_str(),
                 "ThrottlingException" | "TooManyRequestsException" | "ResourceInUseException" | "RequestThrottled"
             );
-        if self.terminal.is_some() || expired || !retryable || self.attempts >= limit {
+        let terminal=self.terminal.is_some() || expired || !retryable || self.attempts >= limit;
+        #[cfg(feature="logs")]
+        if self.terminal.is_none() {bus_logs::failed(db,self,error,terminal);}
+        if terminal {
             let condition = self
                 .terminal
                 .as_ref()
@@ -742,8 +770,12 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
     let clock = now();
     super::archives::tick(&tx, clock)?;
     super::schedule::tick(&tx, clock)?;
+    #[cfg(feature="logs")]
+    bus_logs::drain(&tx)?;
     let mut sent = 0;
     for mut delivery in due(&tx, clock)? {
+        #[cfg(feature="logs")]
+        bus_logs::started(&tx,&delivery);
         tx.execute_batch("SAVEPOINT eventbridge_delivery")?;
         let outcome = delivery.payload(clock).and_then(|payload| {
             send(

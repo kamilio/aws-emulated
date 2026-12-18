@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 #[cfg(feature = "discovery")]
 mod discovered;
 mod input;
+#[cfg(feature="logs")]
+mod bus_logs;
 mod archives;
 mod partners;
 mod endpoints;
@@ -17,7 +19,7 @@ use crate::event_pattern as pattern;
 pub use discovered::tick as tick_discovered;
 mod schedule;
 mod targets;
-#[cfg(any(feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig", feature = "autoscaling", feature = "resourcegroups", feature = "ses", feature = "xray"))]
+#[cfg(any(feature = "logs", feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig", feature = "autoscaling", feature = "resourcegroups", feature = "ses", feature = "xray"))]
 pub(crate) use targets::route;
 pub use targets::tick;
 
@@ -355,12 +357,31 @@ fn unsupported_bus_fields(input: &Value) -> Result<(), Error> {
     for field in [
         "KmsKeyIdentifier",
         "DeadLetterConfig",
-        "LogConfig",
     ] {
         if input.get(field).is_some() {
             return Err(Error::unsupported(&format!("EventBridge bus {field}")));
         }
     }
+    Ok(())
+}
+fn log_config(input: &Value, document: &mut Value) -> Result<(), Error> {
+    let mut config = document.get("LogConfig").cloned()
+        .unwrap_or_else(|| json!({"Level":"OFF","IncludeDetail":"NONE"}));
+    if let Some(value) = input.get("LogConfig") {
+        let fields = value.as_object().ok_or_else(|| invalid("LogConfig must be an object"))?;
+        for (key, value) in fields {
+            let valid = match key.as_str() {
+                "Level" => value.as_str().is_some_and(|v| matches!(v, "OFF" | "ERROR" | "INFO" | "TRACE")),
+                "IncludeDetail" => value.as_str().is_some_and(|v| matches!(v, "NONE" | "FULL")),
+                _ => continue,
+            };
+            if !valid {
+                return Err(invalid(&format!("Invalid LogConfig {key}")));
+            }
+            config[key] = value.clone();
+        }
+    }
+    document["LogConfig"] = config;
     Ok(())
 }
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
@@ -403,20 +424,29 @@ pub(crate) fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Val
             };
             if action=="CreateEventBus" && input.get("EventSourceName").is_some() {partners::associate(db,ctx,input)?;}
             description(input, &mut document)?;
+            log_config(input, &mut document)?;
             document["LastModifiedTime"] = json!(now());
             let initial_tags = tags(input.get("Tags"))?;
             db.execute("INSERT INTO eventbridge_buses(account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,selected,document.to_string(),serde_json::to_string(&initial_tags)?])?;
             if action == "CreateEventBus" {
-                let mut result = json!({"EventBusArn":document["Arn"]});
+                let mut result = json!({"EventBusArn":document["Arn"],"LogConfig":document["LogConfig"]});
                 if let Some(v) = document.get("Description") {
                     result["Description"] = v.clone();
                 }
                 Ok(result)
             } else {
-                Ok(document)
+                let mut result = json!({"Arn":document["Arn"],"Name":document["Name"],"LogConfig":document["LogConfig"]});
+                if let Some(value) = document.get("Description") {
+                    result["Description"] = value.clone();
+                }
+                Ok(result)
             }
         }
-        "DescribeEventBus" => bus(db, ctx, &bus_name(ctx, input.get("Name"))?),
+        "DescribeEventBus" => {
+            let mut document = bus(db, ctx, &bus_name(ctx, input.get("Name"))?)?;
+            log_config(&json!({}), &mut document)?;
+            Ok(document)
+        },
         "DeleteEventBus" => {
             let selected = bus_name(ctx, Some(&json!(required(input, "Name")?)))?;
             if selected == "default" {
@@ -449,8 +479,9 @@ pub(crate) fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Val
             for row in
                 stmt.query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))?
             {
-                let value: Value = serde_json::from_str(&row?)?;
+                let mut value: Value = serde_json::from_str(&row?)?;
                 if value["Name"].as_str().expect("name").starts_with(prefix) {
+                    value.as_object_mut().unwrap().remove("LogConfig");
                     values.push(value);
                 }
             }
@@ -801,6 +832,7 @@ fn put_events_inner(db:&Connection,ctx:&Context,input:&Value,chain_depth:u32,fro
     }
     let mut results = Vec::new();
     let mut failed = 0;
+    let request = uuid::Uuid::new_v4().to_string();
     for entry in entries {
         let prepared = (|| {
             let source = required(entry, "Source")
@@ -857,10 +889,14 @@ fn put_events_inner(db:&Connection,ctx:&Context,input:&Value,chain_depth:u32,fro
         })();
         match prepared {
             Ok((destination, deliver, selected, id, event)) => {
-                if deliver {targets::route(db, &destination, &selected, &event, false, chain_depth)?;}
+                if deliver {targets::route_selected(db, &destination, &selected, &event, false, chain_depth,None,Some(&request))?;}
                 results.push(json!({"EventId":id}));
             }
             Err(error) => {
+                #[cfg(feature="logs")]
+                if !partner && let Ok(selected)=bus_name(ctx,entry.get("EventBusName")) {
+                    bus_logs::rejected(db,ctx,&selected,entry,&request,&error);
+                }
                 failed += 1;
                 results.push(json!({"ErrorCode":error.code,"ErrorMessage":error.message}));
             }

@@ -457,6 +457,7 @@ pub(super) fn tick(db: &Connection, clock: f64) -> Result<(), Error> {
                     doc["Destination"]["FilterArns"]
                         .as_array()
                         .filter(|v| !v.is_empty()),
+                    None,
                 )?;
             }
             if let Some((sequence, time, _)) = rows.last() {

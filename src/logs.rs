@@ -8,6 +8,8 @@ mod anomalies;
 mod authorization;
 mod definitions;
 mod delivery;
+#[cfg(any(feature="cloudfront",feature="eventbridge"))]
+pub(crate) mod vended;
 mod destinations;
 #[cfg(feature = "discovery")]
 mod discovered;

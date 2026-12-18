@@ -85,6 +85,8 @@ pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
         let clock = now();
         super::archives::tick(&tx, clock)?;
         super::schedule::tick(&tx, clock)?;
+        #[cfg(feature="logs")]
+        bus_logs::drain(&tx)?;
         let rows = targets::due(&tx, clock)?;
         tx.commit()?;
         rows
@@ -96,6 +98,8 @@ pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
     )?;
     let mut sent = 0;
     for mut delivery in rows {
+        #[cfg(feature="logs")]
+        bus_logs::started(&*store.lock()?,&delivery);
         let clock = now();
         let outcome = match delivery.payload(clock) {
             Err(error) => Err(error),

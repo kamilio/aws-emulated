@@ -10,8 +10,6 @@ mod monitoring;
 pub(crate) mod standard_logs;
 #[cfg(feature = "logs")]
 mod v2_logs;
-#[cfg(feature = "logs")]
-mod v2_sinks;
 pub(crate) mod realtime_logs;
 pub use functions::reconcile as reconcile_functions;
 pub use standard_logs::deliver as deliver_standard_logs;

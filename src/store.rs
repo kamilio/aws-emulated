@@ -2370,6 +2370,11 @@ impl Store {
                 execution TEXT NOT NULL, request TEXT NOT NULL
             );")?;
         }
+        #[cfg(all(feature = "eventbridge", feature = "logs"))]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS eventbridge_log_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, region TEXT NOT NULL,
+                destination TEXT NOT NULL, record TEXT NOT NULL
+            );")?;
         #[cfg(feature = "eventbridge")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS eventbridge_xray_receipts(
