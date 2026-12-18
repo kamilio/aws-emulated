@@ -21,6 +21,7 @@ pub(crate) mod keyvaluestore;
 pub use certificates::reconcile as reconcile_certificates;
 pub(crate) mod origins;
 mod policies;
+mod ranges;
 mod serving;
 mod signed;
 mod tenants;

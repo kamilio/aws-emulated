@@ -284,6 +284,11 @@ def test_cached_object_remains_until_invalidation(emulator):
     objects.put_object(Bucket=bucket, Key='asset', Body=b'updated', CacheControl='max-age=600')
     cached = requests.get(target, timeout=5)
     assert cached.content == b'first' and cached.headers['X-Cache'] == 'Hit from cloudfront'
+    conditional = requests.get(target, headers={'If-None-Match': cached.headers['ETag']}, timeout=5)
+    assert conditional.status_code == 304 and conditional.headers['X-Cache'] == 'Hit from cloudfront'
+    partial = requests.get(target, headers={'Range': 'bytes=1-3'}, timeout=5)
+    assert partial.status_code == 206 and partial.content == b'irs'
+    assert partial.headers['Content-Range'] == 'bytes 1-3/5'
     api.create_invalidation(DistributionId=doc['Id'], InvalidationBatch={
         'CallerReference': 'updated', 'Paths': {'Quantity': 1, 'Items': ['/asset']}})
     assert requests.get(target, timeout=5).content == b'updated'

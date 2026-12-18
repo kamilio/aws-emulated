@@ -20,6 +20,7 @@ struct Key {
     path: String,
     options: bool,
     variant: [u8; 32],
+    range: Option<String>,
 }
 
 struct Entry {
@@ -51,6 +52,33 @@ impl Default for Cache {
     }
 }
 
+fn not_modified(viewer: &HeaderMap, cached: &HeaderMap) -> bool {
+    if viewer.contains_key("if-none-match") {
+        let etag = cached
+            .get("etag")
+            .map(|v| v.as_bytes().strip_prefix(b"W/").unwrap_or(v.as_bytes()));
+        return viewer.get_all("if-none-match").iter().any(|value| {
+            let mut quoted = false;
+            value
+                .as_bytes()
+                .split(|&b| {
+                    if b == b'"' {
+                        quoted = !quoted;
+                    }
+                    !quoted && b == b','
+                })
+                .any(|part| {
+                    let tag = part.trim_ascii();
+                    tag == b"*" || etag == Some(tag.strip_prefix(b"W/").unwrap_or(tag))
+                })
+        });
+    }
+    let date = |h: &HeaderMap, key: &str| {
+        chrono::DateTime::parse_from_rfc2822(h.get(key)?.to_str().ok()?).ok()
+    };
+    matches!((date(cached, "last-modified"), date(viewer, "if-modified-since")), (Some(last), Some(since)) if last <= since)
+}
+
 impl Cache {
     pub(super) fn invalidate(&mut self, id: &str, paths: &[Value]) {
         // An older origin stream must not repopulate an invalidated object.
@@ -69,23 +97,15 @@ impl Cache {
         });
     }
 
-    fn hit(&mut self, key: &Key, method: &Method) -> Option<Response> {
-        if let Some(entry) = self.entries.get_mut(key) {
-            let age = entry.age.saturating_add(entry.inserted.elapsed().as_secs());
-            if age < entry.ttl {
-                entry.used = Instant::now();
-                let mut result = Response::new(if method == Method::HEAD {
-                    Body::empty()
-                } else {
-                    Body::from(entry.body.clone())
-                });
-                *result.headers_mut() = entry.headers.clone();
-                result.headers_mut().insert("age", age.into());
-                return Some(result);
-            }
+    fn hit(&mut self, key: &Key) -> Option<(HeaderMap, Bytes, u64)> {
+        let entry = self.entries.get_mut(key)?;
+        let age = entry.age.saturating_add(entry.inserted.elapsed().as_secs());
+        if age >= entry.ttl {
             self.bytes -= self.entries.remove(key).unwrap().body.len();
+            return None;
         }
-        None
+        entry.used = Instant::now();
+        Some((entry.headers.clone(), entry.body.clone(), age))
     }
 
     fn put(&mut self, key: Key, entry: Entry) {
@@ -105,6 +125,32 @@ impl Cache {
         self.bytes += entry.body.len();
         self.entries.insert(key, entry);
     }
+}
+
+fn serve(
+    (headers, body, age): (HeaderMap, Bytes, u64),
+    key: &Key,
+    method: &Method,
+    viewer: &HeaderMap,
+) -> Lookup {
+    let mut result = Response::new(if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(body.clone())
+    });
+    *result.headers_mut() = headers;
+    result.headers_mut().insert("age", age.into());
+    if !key.options && not_modified(viewer, result.headers()) {
+        *result.status_mut() = StatusCode::NOT_MODIFIED;
+        *result.body_mut() = Body::empty();
+        result.headers_mut().remove("content-length");
+        result.headers_mut().remove("content-range");
+    } else if key.range.is_some() {
+        *result.status_mut() = StatusCode::PARTIAL_CONTENT;
+    } else if method == Method::GET && viewer.contains_key("range") {
+        ranges::apply(viewer, &mut result, &body);
+    }
+    Lookup::Hit(result)
 }
 
 pub(super) enum Lookup {
@@ -135,26 +181,36 @@ pub(super) async fn lookup(
             && items(&behavior["AllowedMethods"]["CachedMethods"])
                 .iter()
                 .any(|v| v == "OPTIONS"))
-        || [
-            "range",
-            "if-match",
-            "if-none-match",
-            "if-modified-since",
-            "if-unmodified-since",
-        ]
-        .iter()
-        .any(|h| headers.contains_key(*h))
+        || ["if-match", "if-unmodified-since"]
+            .iter()
+            .any(|h| headers.contains_key(*h))
         || number(&policy["MaxTTL"]).or_else(|| number(&behavior["MaxTTL"])) == Some(0)
     {
         return Lookup::Bypass;
     }
-    let Some(key) = cache_key(doc, behavior, policy, options, uri, headers) else {
+    let Some(mut key) = cache_key(doc, behavior, policy, options, uri, headers) else {
         return Lookup::Bypass;
     };
     let (gate, generation) = {
         let mut cache = store.edge_cache.lock().unwrap();
-        if let Some(result) = cache.hit(&key, method) {
-            return Lookup::Hit(result);
+        if let Some(result) = cache.hit(&key) {
+            drop(cache);
+            return serve(result, &key, method, headers);
+        }
+        if method == Method::GET
+            && let Some(range) = headers.get("range")
+        {
+            let Ok(spec) = range.to_str() else {
+                return Lookup::Bypass;
+            };
+            if headers.contains_key("if-range") || spec.contains(',') || spec.len() > 64 {
+                return Lookup::Bypass;
+            }
+            key.range = Some(spec.into());
+            if let Some(result) = cache.hit(&key) {
+                drop(cache);
+                return serve(result, &key, method, headers);
+            }
         }
         let gate = match cache.gates.get(&key).and_then(Weak::upgrade) {
             Some(gate) => gate,
@@ -174,8 +230,9 @@ pub(super) async fn lookup(
     };
     let guard = gate.lock_owned().await;
     let mut cache = store.edge_cache.lock().unwrap();
-    if let Some(result) = cache.hit(&key, method) {
-        return Lookup::Hit(result);
+    if let Some(result) = cache.hit(&key) {
+        drop(cache);
+        return serve(result, &key, method, headers);
     }
     if method == Method::HEAD {
         return Lookup::Bypass;
@@ -189,6 +246,17 @@ pub(super) async fn lookup(
 }
 
 impl Fill {
+    pub(super) fn accepts(&self, response: &Response) -> bool {
+        let Some(spec) = &self.key.range else {
+            return response.status() == StatusCode::OK
+                && !response.headers().contains_key("content-range");
+        };
+        let header = |name: &str| response.headers().get(name)?.to_str().ok();
+        response.status() == StatusCode::PARTIAL_CONTENT
+            && matches!((header("content-range"), header("content-length").and_then(|n| n.parse().ok())),
+                (Some(range), Some(length)) if ranges::matches_partial(spec, range, length))
+    }
+
     pub(super) fn capture(
         self,
         behavior: &Value,
@@ -388,5 +456,6 @@ fn cache_key(
         path,
         options,
         variant: hash.finalize().into(),
+        range: None,
     })
 }

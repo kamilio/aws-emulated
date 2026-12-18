@@ -539,7 +539,7 @@ async fn serve(
         miss => {
             let response = route(store,services,&ctx,&doc,behavior,method,uri,headers,body,peer,https,upgrade.is_some(),false).await?;
             let fill = match miss {
-                cache::Lookup::Miss(fill) if response.status()==StatusCode::OK => Some(fill),
+                cache::Lookup::Miss(fill) if fill.accepts(&response) => Some(fill),
                 _ => None,
             };
             (response, fill, false)
@@ -856,6 +856,8 @@ async fn fetch_origin(
         if forward("headers", key)
             || key == "authorization" && uncached
             || key == "content-type" && uncached
+            || matches!(key, "if-none-match" | "if-modified-since" | "if-match" | "if-unmodified-since")
+                && matches!(*method, Method::GET | Method::HEAD)
             || matches!(key, "range" | "if-range")
                 && headers.contains_key("range")
                 && matches!(*method, Method::GET | Method::HEAD)
