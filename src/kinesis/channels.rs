@@ -60,6 +60,75 @@ fn bucket<'a>(ctx: &Context, config: &'a Value) -> Result<&'a str, Error> {
         .ok_or_else(|| invalid("Invalid destination BucketARN"))
 }
 #[cfg(feature = "s3")]
+fn output_key(storage: &Value, name: &str, id: &str, stream: &str) -> Result<String, Error> {
+    const DEFAULT: &str = concat!(
+        "kinesis-channel/!{channel-name}/!{channel-id}/!{yyyy}/!{MM}/!{dd}/!{HH}/",
+        "!{channel-name}-!{channel-id}-!{yyyy}-!{MM}-!{dd}-!{HH}-!{mm}!{extension}"
+    );
+    let mut template = match storage.get("OutputKeyTemplate") {
+        None => DEFAULT,
+        Some(value) => value.as_str().filter(|s| (1..=1024).contains(&s.len()))
+            .ok_or_else(|| invalid("OutputKeyTemplate must contain 1 to 1024 characters"))?,
+    };
+    let compression = match required(storage, "CompressionType")? {
+        "GZIP" => ".gz",
+        "ZSTD" => ".zst",
+        _ => "",
+    };
+    let now = chrono::Utc::now();
+    let mut key = String::new();
+    let mut extension = None;
+    loop {
+        let (literal, rest) = template.split_once("!{").unwrap_or((template, ""));
+        if !literal.bytes().all(|c| c.is_ascii_alphanumeric() || b"!-_'.*()/=".contains(&c)) {
+            return Err(invalid("Invalid OutputKeyTemplate literal"));
+        }
+        key.push_str(literal);
+        if literal.len() == template.len() {
+            break;
+        }
+        let (variable, tail) = rest.split_once('}')
+            .ok_or_else(|| invalid("Unclosed OutputKeyTemplate variable"))?;
+        match variable {
+            "channel-name" => key.push_str(name),
+            "channel-id" => key.push_str(id),
+            "stream-name" => key.push_str(stream),
+            "yyyy" => key.push_str(&now.format("%Y").to_string()),
+            "yy" => key.push_str(&now.format("%y").to_string()),
+            "MM" => key.push_str(&now.format("%m").to_string()),
+            "dd" => key.push_str(&now.format("%d").to_string()),
+            "HH" => key.push_str(&now.format("%H").to_string()),
+            "mm" => key.push_str(&now.format("%M").to_string()),
+            "extension" => extension = Some(compression),
+            _ => {
+                extension = Some(variable.strip_prefix("extension:")
+                    .filter(|s| s.starts_with('.') && s.len() > 1
+                        && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'.'))
+                    .ok_or_else(|| invalid("Invalid OutputKeyTemplate variable or extension"))?);
+            }
+        }
+        if extension.is_some() && !tail.is_empty() {
+            return Err(invalid("OutputKeyTemplate extension must be last"));
+        }
+        template = tail;
+    }
+    if extension.is_none() && !compression.is_empty() {
+        return Err(invalid("Compressed output requires an extension placeholder"));
+    }
+    let suffix = extension.unwrap_or_default();
+    // AWS reserves up to 38 characters for uniqueness, before the file extension.
+    if key.len() + suffix.len() > 986 {
+        return Err(invalid("Expanded OutputKeyTemplate exceeds 986 characters"));
+    }
+    if key.starts_with('/') || key.contains("//") || key.contains("..")
+        || key.split('/').any(|part| part == ".") || suffix.contains("..")
+    {
+        return Err(invalid("Invalid OutputKeyTemplate path"));
+    }
+    Ok(format!("{key}-{}{suffix}", uuid::Uuid::new_v4()))
+}
+
+#[cfg(feature = "s3")]
 fn destination(ctx: &Context, input: &Value) -> Result<Value, Error> {
     let mut dest = input.clone();
     let storage = &dest["StorageConfiguration"];
@@ -69,11 +138,6 @@ fn destination(ctx: &Context, input: &Value) -> Result<Value, Error> {
         "NONE" | "GZIP" | "ZSTD"
     ) {
         return Err(invalid("Invalid CompressionType"));
-    }
-    if storage.get("OutputKeyTemplate").is_some() {
-        return Err(Error::unsupported(
-            "Kinesis channel OutputKeyTemplate interpolation",
-        ));
     }
     if storage.get("StorageClass").is_some_and(|v| {
         !matches!(
@@ -154,6 +218,7 @@ pub(super) fn handle(
             let dest = destination(ctx, &input["S3DestinationConfiguration"])?;
             if db.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_channels WHERE account=?1 AND region=?2 AND name=?3)",params![ctx.account,ctx.region,name],|r|r.get::<_,bool>(0))?{return Err(Error::new("ResourceInUseException","Channel name already exists"));}
             let id = uuid::Uuid::new_v4().simple().to_string();
+            output_key(&dest["StorageConfiguration"], name, &id, required(&stream.doc, "StreamName")?)?;
             let arn = format!(
                 "arn:{}:kinesis:{}:{}:channel/{id}",
                 ctx.partition(),
@@ -486,30 +551,21 @@ fn deliver(
     }
     if !body.is_empty() {
         let storage = &dest["StorageConfiguration"];
-        let compression = required(storage, "CompressionType")?;
-        let (body, suffix) = match compression {
+        let key = output_key(storage, required(doc, "ChannelName")?, id, required(&stream.doc, "StreamName")?)?;
+        let body = match required(storage, "CompressionType")? {
             "GZIP" => {
                 let mut encoder =
                     flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
                 encoder
                     .write_all(&body)
                     .map_err(|e| Error::new("InternalFailure", e.to_string()))?;
-                (
-                    encoder
-                        .finish()
-                        .map_err(|e| Error::new("InternalFailure", e.to_string()))?,
-                    ".gz",
-                )
+                encoder.finish().map_err(|e| Error::new("InternalFailure", e.to_string()))?
             }
-            "ZSTD" => (
-                zstd::stream::encode_all(body.as_slice(), 0)
-                    .map_err(|e| Error::new("InternalFailure", e.to_string()))?,
-                ".zst",
-            ),
-            _ => (body, ""),
+            "ZSTD" => zstd::stream::encode_all(body.as_slice(), 0)
+                .map_err(|e| Error::new("InternalFailure", e.to_string()))?,
+            _ => body,
         };
         batch.bytes_out = body.len();
-        let key = format!("{id}/{cursor}-{last}{suffix}");
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             "content-type",

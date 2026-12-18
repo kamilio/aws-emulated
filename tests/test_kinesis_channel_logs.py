@@ -158,6 +158,7 @@ def test_workflow_creates_and_monitors_delivery(emulator):
             'StreamConfigurationList': [{'StreamARN': source, 'RecordConfiguration': {'RecordFormatType': 'JSON'}}],
             'S3DestinationConfiguration': {'DataFreshnessInSeconds': 1, 'StorageConfiguration': {
                 'BucketARN': 'arn:aws:s3:::cleanup-archive', 'ExpectedBucketOwner': '000000000000',
+                'OutputKeyTemplate': 'jobs/!{channel-name}/receipt!{extension:.json}',
                 'CompressionType': 'NONE'}},
             'LoggingConfiguration': {'CloudWatchLogs': {'Enabled': True, 'LogGroupName': group}},
         }, ResultPath='$.channel', Next='Publish'),
@@ -171,4 +172,5 @@ def test_workflow_creates_and_monitors_delivery(emulator):
     assert outcome['channelArn'] == result['ChannelDescription']['ChannelARN']
     assert outcome['recordCount'] == 1 and outcome['status'] == 'SUCCEEDED'
     key = s3.list_objects_v2(Bucket='cleanup-archive')['Contents'][0]['Key']
+    assert key.startswith('jobs/cleanup/receipt') and key.endswith('.json')
     assert s3.get_object(Bucket='cleanup-archive', Key=key)['Body'].read() == receipt.encode() + b'\n'
