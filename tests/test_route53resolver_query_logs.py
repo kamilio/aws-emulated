@@ -1,12 +1,128 @@
 """Resolver query log configuration and VPC association SDK lifecycles."""
 import pytest
 
+from test_discovered_logs import services, until, events
 from test_rds import client, error
+from test_route53resolver_dns import authority, rule, rpc
+from test_route53_dns import values
 
 
 GROUP = '/aws/route53resolver/queries'
 ARN = 'arn:aws:logs:us-east-1:000000000000:log-group:' + GROUP
 ROLE = 'arn:aws:iam::000000000000:role/firehose'
+
+
+@pytest.mark.parametrize('destination_type', ['logs', 's3', 'firehose'])
+def test_standalone_query_delivery_restart_disassociation_and_outage(services, authority, destination_type):
+    import gzip
+    import json
+    import time
+    import sqlite3
+
+    _, ec2_endpoint, _ = services('ec2')
+    destination_process, destination_endpoint, _ = services(destination_type)
+    bucket = 'standalone-resolver-queries'
+    if destination_type == 'logs':
+        logs = client(destination_endpoint, 'logs')
+        logs.create_log_group(logGroupName=GROUP)
+        destination = ARN
+    else:
+        s3_endpoint = destination_endpoint
+        if destination_type == 'firehose':
+            _, s3_endpoint, _ = services('s3')
+        s3 = client(s3_endpoint, 's3')
+        s3.create_bucket(Bucket=bucket)
+        destination = 'arn:aws:s3:::' + bucket
+        if destination_type == 'firehose':
+            destination = client(destination_endpoint, 'firehose').create_delivery_stream(
+                DeliveryStreamName='resolver-queries', DeliveryStreamType='DirectPut',
+                ExtendedS3DestinationConfiguration={
+                    'RoleARN': ROLE, 'BucketARN': destination,
+                    'BufferingHints': {'IntervalInSeconds': 1, 'SizeInMBs': 1},
+                    'CompressionFormat': 'UNCOMPRESSED'})['DeliveryStreamARN']
+
+    source, endpoint, database = services('route53resolver')
+    api = client(endpoint, 'route53resolver')
+    vpc = client(ec2_endpoint, 'ec2').create_vpc(CidrBlock='10.97.0.0/16')['Vpc']['VpcId']
+    target = authority()
+    rule(api, vpc, 'logged.internal', [target['target']])
+    config = create(api, DestinationArn=destination)
+    api.associate_resolver_query_log_config(ResolverQueryLogConfigId=config['Id'], ResourceId=vpc)
+
+    def query(name):
+        response, reply = rpc(endpoint, vpc, name + '.logged.internal')
+        assert response.status_code == 200
+        assert values(reply) == {'192.0.2.42'}
+        assert (name + '.logged.internal.', False) in target['queries']
+
+    def received():
+        if destination_type == 'logs':
+            return [json.loads(event['message']) for event in events(logs, GROUP)]
+        records = []
+        for page in s3.get_paginator('list_objects_v2').paginate(Bucket=bucket):
+            for obj in page.get('Contents', []):
+                data = s3.get_object(Bucket=bucket, Key=obj['Key'])['Body'].read()
+                if destination_type == 's3':
+                    assert obj['Key'].startswith('AWSLogs/000000000000/vpcdnsquerylogs/' + vpc + '/')
+                    assert data.startswith(b'\x1f\x8b')
+                    data = gzip.decompress(data)
+                records.extend(json.loads(line) for line in data.splitlines() if line)
+        return records
+
+    def delivered(name):
+        records = until(lambda: [record for record in received()
+                                if record['query_name'] == name + '.logged.internal.'])
+        for record in records:
+            assert record['account_id'] == '000000000000'
+            assert record['region'] == 'us-east-1' and record['vpc_id'] == vpc
+            assert record['query_type'] == 'A' and record['query_class'] == 'IN'
+            assert record['rcode'] == 'NOERROR' and record['transport'] == 'UDP'
+            assert record['query_timestamp']
+            assert record['answers'] == [{'Rdata': '192.0.2.42', 'Type': 'A', 'Class': 'IN'}]
+
+    query('before-restart')
+    delivered('before-restart')
+    source.kill()
+    source.wait(timeout=10)
+    source, endpoint, database = services('route53resolver')
+    api = client(endpoint, 'route53resolver')
+    query('after-restart')
+    delivered('after-restart')
+
+    api.disassociate_resolver_query_log_config(ResolverQueryLogConfigId=config['Id'], ResourceId=vpc)
+    query('disassociated')
+    api.associate_resolver_query_log_config(ResolverQueryLogConfigId=config['Id'], ResourceId=vpc)
+    query('reassociated')
+    delivered('reassociated')
+    time.sleep(1.3)
+    assert not any(record['query_name'] == 'disassociated.logged.internal.' for record in received())
+
+    destination_process.kill()
+    destination_process.wait(timeout=10)
+    query('during-outage')
+    if destination_type == 's3':
+        # Wait for a failed upload attempt, then append another event before restart.
+        def pending_key():
+            with sqlite3.connect(database) as db:
+                return db.execute('SELECT object_key FROM resolver_query_uploads').fetchone()
+        key, = until(pending_key)
+        query('later')
+    # Accepted query records must survive a Resolver crash while the target is down.
+    source.kill()
+    source.wait(timeout=10)
+    _, endpoint, _ = services('route53resolver')
+    _, destination_endpoint, _ = services(destination_type)
+    if destination_type == 'logs':
+        logs = client(destination_endpoint, 'logs')
+    elif destination_type == 's3':
+        s3 = client(destination_endpoint, 's3')
+    delivered('during-outage')
+    if destination_type == 's3':
+        delivered('later')
+        original = s3.get_object(Bucket=bucket, Key=key)['Body'].read()
+        assert json.loads(gzip.decompress(original))['query_name'] == 'during-outage.logged.internal.'
+    query('after-outage')
+    delivered('after-outage')
 
 
 def create(api, name='queries', **values):
@@ -299,3 +415,42 @@ def test_query_log_s3_restart_drains_bounded_batches_and_isolates_missing_bucket
     assert json.loads(gzip.decompress(data)) == {'query_name': 'retry.test.'}
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT count(*) FROM resolver_query_batches').fetchone() == (0,)
+
+
+def test_resolver_remote_s3_lost_ack_preserves_key_and_batch(services, authority, tmp_path):
+    import gzip
+    import json
+    from test_firehose_discovered_s3 import delayed_s3
+
+    _, ec2_endpoint, _ = services('ec2')
+    _, target, _ = services('s3')
+    process, endpoint, _ = services('route53resolver')
+    api = client(endpoint, 'route53resolver')
+    s3 = client(target, 's3')
+    bucket = 'resolver-ack'
+    s3.create_bucket(Bucket=bucket)
+    s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={'Status': 'Enabled'})
+    vpc = client(ec2_endpoint, 'ec2').create_vpc(CidrBlock='10.98.0.0/16')['Vpc']['VpcId']
+    rule(api, vpc, 'ack.internal', [authority()['target']])
+    config = create(api, DestinationArn='arn:aws:s3:::' + bucket)
+    api.associate_resolver_query_log_config(ResolverQueryLogConfigId=config['Id'], ResourceId=vpc)
+
+    with delayed_s3(services, tmp_path, target, 'PUT') as (accepted, release):
+        try:
+            assert values(rpc(endpoint, vpc, 'first.ack.internal')[1]) == {'192.0.2.42'}
+            assert accepted.wait(10)
+            original, = s3.list_object_versions(Bucket=bucket)['Versions']
+            assert values(rpc(endpoint, vpc, 'next.ack.internal')[1]) == {'192.0.2.42'}
+            process.kill()
+            process.wait(timeout=10)
+        finally:
+            release.set()
+    services('route53resolver')
+    until(lambda: len(s3.list_object_versions(Bucket=bucket)['Versions']) >= 3)
+    versions = s3.list_object_versions(Bucket=bucket)['Versions']
+    assert len(versions) == 3
+    assert sum(item['Key'] == original['Key'] for item in versions) == 2
+    for item in versions:
+        body = s3.get_object(Bucket=bucket, Key=item['Key'], VersionId=item['VersionId'])['Body'].read()
+        expected = 'first' if item['Key'] == original['Key'] else 'next'
+        assert json.loads(gzip.decompress(body))['query_name'] == expected + '.ack.internal.'

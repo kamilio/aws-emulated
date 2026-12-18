@@ -228,12 +228,13 @@ async fn query(
     vpc: &(String, String),
     request: &Message,
     depth: u8,
+    tcp: bool,
 ) -> Result<Message, Error> {
     if depth > 16 {
         return Err(Error::internal("DNS alias loop"));
     }
     let mut reply = if let Some(reply) =
-        super::resolver::reply(store, services, account, vpc, request).await?
+        super::resolver::reply(store, services, account, vpc, request, tcp).await?
     {
         reply
     } else if !enabled(store, account)? {
@@ -305,7 +306,7 @@ async fn query(
     {
         let mut next = request.clone();
         next.queries[0].name = target.0.clone();
-        let tail = Box::pin(query(store, services, account, vpc, &next, depth + 1)).await?;
+        let tail = Box::pin(query(store, services, account, vpc, &next, depth + 1, tcp)).await?;
         reply.answers = vec![record];
         if tail.metadata.response_code != ResponseCode::Refused {
             reply.answers.extend(tail.answers);
@@ -347,7 +348,7 @@ pub(super) async fn answer(
         return super::answer(store, account, Some(vpc), true, packet, tcp);
     }
     let mut reply = match tokio::time::timeout(Duration::from_secs(8), async {
-        query(store, services, account, vpc, &request, 0).await
+        query(store, services, account, vpc, &request, 0, tcp).await
     })
     .await
     {
@@ -359,8 +360,8 @@ pub(super) async fn answer(
             reply
         }
     };
-    #[cfg(all(feature = "route53resolver", any(feature = "logs", feature = "s3", feature = "firehose")))]
-    super::resolver::log_query(store, account, vpc, &request.queries[0], &reply, tcp, Some(_peer));
+    #[cfg(feature = "route53resolver")]
+    crate::route53resolver::dns::log_query(store, &super::resolver::context(account, vpc), &vpc.1, &request.queries[0], &reply, tcp, Some(_peer));
     reply.metadata.recursion_desired = request.metadata.recursion_desired;
     if request.edns.is_some() && reply.edns.is_none() {
         let mut edns = Edns::new();

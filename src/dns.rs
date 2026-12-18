@@ -197,13 +197,14 @@ async fn query(
     private_zones: bool,
     request: &Message,
     depth: u8,
+    tcp: bool,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Option<Message> {
     if depth > 16 {
         return None;
     }
     #[cfg(feature = "discovery")]
-    let forwarded = match resolver::reply(store, services, account, vpc, request)
+    let forwarded = match resolver::reply(store, services, account, vpc, request, tcp)
         .await
         .ok()?
     {
@@ -268,6 +269,7 @@ async fn query(
             private_zones,
             &next,
             depth + 1,
+            tcp,
             #[cfg(feature = "discovery")]
             services,
         ))
@@ -338,6 +340,7 @@ pub async fn resolve_discovered(
             private_zones,
             &request,
             0,
+            tcp,
             #[cfg(feature = "discovery")]
             services,
         ),
@@ -352,8 +355,8 @@ pub async fn resolve_discovered(
             reply
         }
     };
-    #[cfg(all(feature = "route53resolver", any(feature = "logs", feature = "s3", feature = "firehose")))]
-    resolver::log_query(store, account, vpc, &request.queries[0], &reply, tcp, None);
+    #[cfg(feature = "route53resolver")]
+    crate::route53resolver::dns::log_query(store, &resolver::context(account, vpc), &vpc.1, &request.queries[0], &reply, tcp, None);
     reply.metadata.authoritative = false;
     reply.metadata.recursion_available = true;
     reply.metadata.recursion_desired = request.metadata.recursion_desired;

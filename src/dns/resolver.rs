@@ -55,7 +55,7 @@ fn owner(
     )?;
     Ok(Some(source.into()))
 }
-fn context(account: &str, vpc: &(String, String)) -> Context {
+pub(super) fn context(account: &str, vpc: &(String, String)) -> Context {
     Context {
         account: account.into(),
         region: vpc.0.clone(),
@@ -78,7 +78,7 @@ async fn call(
     };
     if owner == "local" {
         #[cfg(feature = "route53resolver")]
-        return crate::route53resolver::dns::handle(store, &ctx, action, input)
+        return crate::route53resolver::dns::dispatch(store, &ctx, action, input, false)
             .await
             .map(Some);
         #[cfg(not(feature = "route53resolver"))]
@@ -105,6 +105,7 @@ pub(super) async fn reply(
     account: &str,
     vpc: &(String, String),
     request: &Message,
+    tcp: bool,
 ) -> Result<Option<Message>, Error> {
     // EC2's own DNS names must remain local even when a catch-all rule exists.
     let name = request.queries[0].name.to_ascii().to_ascii_lowercase();
@@ -129,7 +130,7 @@ pub(super) async fn reply(
         account,
         vpc,
         "ResolveVpcQuery",
-        &json!({"VpcId":vpc.1,"Packet":packet}),
+        &json!({"VpcId":vpc.1,"Packet":packet,"Tcp":tcp}),
     )
     .await?
     else {
@@ -188,126 +189,6 @@ pub(super) async fn domains(
             }
         })
         .collect())
-}
-
-#[cfg(all(
-    feature = "route53resolver",
-    any(feature = "logs", feature = "s3", feature = "firehose")
-))]
-pub(super) fn log_query(
-    store: &Store,
-    account: &str,
-    vpc: &(String, String),
-    query: &hickory_proto::op::Query,
-    reply: &Message,
-    tcp: bool,
-    peer: Option<SocketAddr>,
-) {
-    // A delivery failure must not change the DNS answer.
-    let deliver = || -> Result<(), Error> {
-        let db = store.lock()?;
-        let Some((id, arn, failed)) = db.prepare_cached(
-            "SELECT a.id,json_extract(c.document,'$.DestinationArn'),json_extract(a.document,'$.Status')='FAILED'
-             FROM resolver_resources a JOIN resolver_resources c
-               ON c.account=a.account AND c.region=a.region AND c.kind='resolver-query-log-config'
-              AND c.id=json_extract(a.document,'$.ResolverQueryLogConfigId')
-             WHERE a.account=?1 AND a.region=?2 AND a.kind='query-log-config-association'
-               AND json_extract(a.document,'$.ResourceId')=?3"
-        )?.query_row(params![account,vpc.0,vpc.1], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,bool>(2)?))).optional()?
-        else { return Ok(()) };
-        let ctx = context(account, vpc);
-        let now = chrono::Utc::now();
-        let answers = reply.answers.iter().map(|r| json!({
-            "Rdata":r.data.to_string(),"Type":r.record_type().to_string(),"Class":r.dns_class.to_string()
-        })).collect::<Vec<_>>();
-        let mut event = json!({
-            "version":"1.100000","account_id":account,"region":vpc.0,"vpc_id":vpc.1,
-            "query_timestamp":now.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
-            "query_name":query.name.to_ascii(),"query_type":query.query_type.to_string(),
-            "query_class":query.query_class.to_string(),"rcode":format!("{:?}",reply.metadata.response_code).to_ascii_uppercase(),
-            "answers":answers,"transport":if tcp {"TCP"} else {"UDP"}
-        });
-        if let Some(peer) = peer {
-            event["srcaddr"] = json!(peer.ip().to_string());
-            event["srcport"] = json!(peer.port().to_string());
-        }
-        let result = (|| -> Result<(), Error> {
-            match arn.split(':').nth(2) {
-                #[cfg(feature = "s3")]
-                Some("s3") => {
-                    let bucket = arn.rsplit(':').next().unwrap();
-                    crate::s3::destination_bucket(&db, &ctx, bucket)?;
-                    let prefix = format!(
-                        "AWSLogs/{account}/vpcdnsquerylogs/{}/{}/",
-                        vpc.1,
-                        now.format("%Y/%m/%d")
-                    );
-                    db.execute("INSERT INTO resolver_query_batches(account,region,bucket,prefix,message) VALUES(?1,?2,?3,?4,?5)",
-                        params![account,vpc.0,bucket,prefix,event.to_string()])?;
-                }
-                #[cfg(feature = "firehose")]
-                Some("firehose") => {
-                    crate::firehose::put_to_arn(&db, &ctx, &arn, format!("{event}\n").as_bytes())?;
-                }
-                #[cfg(feature = "logs")]
-                Some("logs") => {
-                    let group = arn.trim_end_matches(":*").rsplit(':').next().unwrap();
-                    let stream = format!("{}_{}", vpc.1, id);
-                    let exists = db.prepare_cached(
-                        "SELECT s.id IS NOT NULL FROM logs_groups g LEFT JOIN logs_streams s ON g.id=s.group_id AND s.name=?4
-                         WHERE g.account=?1 AND g.region=?2 AND g.name=?3",
-                    )?.query_row(params![account, vpc.0, group, stream], |row| row.get::<_,bool>(0)).optional()?
-                        .ok_or_else(|| Error::new("ResourceNotFoundException","Missing log group"))?;
-                    if !exists {
-                        crate::logs::dispatch(
-                            &db,
-                            &ctx,
-                            "CreateLogStream",
-                            &json!({"logGroupName":group,"logStreamName":stream}),
-                        )?;
-                    }
-                    crate::logs::dispatch(
-                        &db,
-                        &ctx,
-                        "PutLogEvents",
-                        &json!({
-                            "logGroupName":group,"logStreamName":stream,
-                            "logEvents":[{"timestamp":now.timestamp_millis(),"message":event.to_string()}]
-                        }),
-                    )?;
-                }
-                _ => {
-                    return Err(Error::unsupported(
-                        "Query logging destination module missing",
-                    ));
-                }
-            }
-            Ok(())
-        })();
-        if failed != result.is_err() {
-            let (status, code, message) = match &result {
-                Ok(()) => ("ACTIVE", "NONE", ""),
-                Err(e) => (
-                    "FAILED",
-                    match e.code.as_str() {
-                        "ResourceNotFoundException" | "NoSuchBucket" => "DESTINATION_NOT_FOUND",
-                        "AccessDenied" => "ACCESS_DENIED",
-                        _ => "INTERNAL_SERVICE_ERROR",
-                    },
-                    e.message.as_str(),
-                ),
-            };
-            db.execute(
-                "UPDATE resolver_resources SET document=json_set(document,'$.Status',?4,'$.Error',?5,'$.ErrorMessage',?6)
-                 WHERE account=?1 AND region=?2 AND kind='query-log-config-association' AND id=?3",
-                params![account,vpc.0,id,status,code,message],
-            )?;
-        }
-        result
-    };
-    if let Err(error) = deliver() {
-        tracing::warn!(code=%error.code, "Resolver query log delivery failed");
-    }
 }
 
 #[cfg(all(
@@ -660,7 +541,8 @@ mod tests {
                 None,
                 &ctx.account,
                 &(ctx.region.clone(), "vpc-one".into()),
-                &request
+                &request,
+                false
             )
             .await
             .unwrap()
@@ -673,7 +555,8 @@ mod tests {
                 None,
                 &ctx.account,
                 &(ctx.region.clone(), "vpc-two".into()),
-                &request
+                &request,
+                false
             )
             .await
             .unwrap()

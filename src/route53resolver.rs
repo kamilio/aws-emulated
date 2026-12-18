@@ -1,8 +1,10 @@
 //! Regional Route 53 Resolver resources, DNS rules and independently owned endpoints.
 mod endpoints;
 mod query_logs;
-#[cfg(feature = "s3")]
 mod query_s3;
+mod query_firehose;
+pub use query_firehose::flush_firehose;
+pub use query_s3::flush_remote;
 #[cfg(feature = "s3")]
 pub use query_s3::flush_query_logs;
 pub mod dns;
@@ -15,10 +17,16 @@ use sha2::{Digest, Sha256};
 pub use wire::router;
 
 pub(crate) fn schema(db: &Connection) -> Result<(), Error> {
-    #[cfg(feature = "s3")]
+    query_firehose::schema(db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS resolver_query_batches(
         id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT, region TEXT, bucket TEXT, prefix TEXT, message TEXT);
+        CREATE TABLE IF NOT EXISTS resolver_query_uploads(
+            first_id INTEGER PRIMARY KEY REFERENCES resolver_query_batches(id) ON DELETE CASCADE,
+            last_id INTEGER NOT NULL, object_key TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS resolver_batch_prefix ON resolver_query_batches(account,region,bucket,prefix,id);")?;
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('resolver_query_batches') WHERE name='remote')", [], |r| r.get::<_,bool>(0))? {
+        db.execute_batch("ALTER TABLE resolver_query_batches ADD COLUMN remote INTEGER NOT NULL DEFAULT 0")?;
+    }
     db.execute_batch("CREATE TABLE IF NOT EXISTS resolver_resources(
         account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,
         document TEXT NOT NULL,tags TEXT NOT NULL DEFAULT '{}',request TEXT NOT NULL DEFAULT '{}',
@@ -362,6 +370,9 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    if action == "CreateResolverQueryLogConfig" {
+        return query_logs::create(store, ctx, input, services).await;
+    }
     if action.contains("ResolverEndpoint") {
         return endpoints::handle(store, ctx, action, input, services).await;
     }
@@ -393,7 +404,7 @@ pub async fn handle(
 }
 fn control(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     match action {
-        "CreateResolverQueryLogConfig" | "GetResolverQueryLogConfig"
+        "GetResolverQueryLogConfig"
         | "DeleteResolverQueryLogConfig" | "ListResolverQueryLogConfigs"
         | "AssociateResolverQueryLogConfig" | "DisassociateResolverQueryLogConfig"
         | "GetResolverQueryLogConfigAssociation" | "ListResolverQueryLogConfigAssociations" => {

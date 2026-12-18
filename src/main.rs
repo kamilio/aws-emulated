@@ -895,7 +895,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(any(feature = "cloudfront", feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache"))]
+    #[cfg(any(feature = "cloudfront", feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache", feature = "route53resolver"))]
     let native_log_delivery = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -962,6 +962,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let app = app.clone();
         tokio::spawn(async move {
             loop {
+                if let Some(services) = app.services.as_ref() {
+                    let (s3, firehose) = tokio::join!(
+                        aws_mock::route53resolver::flush_remote(&app.store, services),
+                        aws_mock::route53resolver::flush_firehose(&app.store, services)
+                    );
+                    if let Err(error) = s3.and(firehose) {
+                        tracing::warn!(%error, "Resolver remote query log delivery will retry");
+                    }
+                }
                 #[cfg(feature = "s3")]
                 if let Err(error) = aws_mock::route53resolver::flush_query_logs(&app.store) {
                     tracing::warn!(%error, "Resolver query log delivery will retry");
@@ -1856,7 +1865,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     redrive_worker.abort();
     #[cfg(feature = "sqs")]
     let _ = redrive_worker.await;
-    #[cfg(any(feature = "cloudfront", feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache"))]
+    #[cfg(any(feature = "cloudfront", feature = "eks", feature = "ecs", feature = "lambda", feature = "ec2", feature = "msk", feature = "rds", feature = "elasticache", feature = "route53resolver"))]
     {
         native_log_delivery.abort();
         let _ = native_log_delivery.await;

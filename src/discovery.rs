@@ -15,7 +15,8 @@ pub use credentials::{verify_eks_token, verify_function_url_request, verify_msk_
     feature = "ec2",
     feature = "msk",
     feature = "rds",
-    feature = "elasticache"
+    feature = "elasticache",
+    feature = "route53resolver"
 ))]
 mod logs;
 #[cfg(any(
@@ -26,11 +27,12 @@ mod logs;
     feature = "ec2",
     feature = "msk",
     feature = "rds",
-    feature = "elasticache"
+    feature = "elasticache",
+    feature = "route53resolver"
 ))]
 pub use logs::deliver as deliver_logs;
 
-#[cfg(any(feature = "cloudtrail", feature = "firehose", feature = "msk", feature = "lambda"))]
+#[cfg(any(feature = "cloudtrail", feature = "firehose", feature = "msk", feature = "lambda", feature = "route53resolver"))]
 mod s3;
 
 #[derive(Clone)]

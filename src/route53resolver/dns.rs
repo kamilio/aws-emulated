@@ -174,6 +174,16 @@ pub async fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    dispatch(store, ctx, action, input, true).await
+}
+
+pub(crate) async fn dispatch(
+    store: &Store,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    forwarded: bool,
+) -> Result<Value, Error> {
     let vpc = required(input, "VpcId")?;
     match action {
         "GetVpcResolverDomains" => Ok(json!({"Domains":domains(store,ctx,vpc)?})),
@@ -184,12 +194,157 @@ pub async fn handle(
                 return Err(invalid("DNS packet exceeds 65535 bytes"));
             }
             let request = Message::from_vec(&packet).map_err(|_| invalid("Invalid DNS packet"))?;
-            let reply = resolve(store, ctx, vpc, &request)
-                .await?
+            let reply = resolve(store, ctx, vpc, &request).await?;
+            // An in-process caller records the final DNS reply at its listener.
+            if forwarded && let Some(answer) = &reply {
+                log_query(
+                    store,
+                    ctx,
+                    vpc,
+                    &request.queries[0],
+                    answer,
+                    input["Tcp"] == true,
+                    None,
+                );
+            }
+            let reply = reply
                 .map(|v| v.to_vec().map_err(|e| Error::internal(e.to_string())))
                 .transpose()?;
             Ok(json!({"Packet":reply}))
         }
         _ => Err(Error::unsupported(action)),
+    }
+}
+
+pub(crate) fn log_query(
+    store: &Store,
+    ctx: &Context,
+    vpc: &str,
+    query: &hickory_proto::op::Query,
+    reply: &Message,
+    tcp: bool,
+    peer: Option<SocketAddr>,
+) {
+    // A delivery failure must not change the DNS answer.
+    let deliver = || -> Result<(), Error> {
+        let account = &ctx.account;
+        let db = store.lock()?;
+        let Some((id, arn, failed, remote)) = db.prepare_cached(
+            "SELECT a.id,json_extract(c.document,'$.DestinationArn'),json_extract(a.document,'$.Status')='FAILED',c.network_owner='remote'
+             FROM resolver_resources a JOIN resolver_resources c
+               ON c.account=a.account AND c.region=a.region AND c.kind='resolver-query-log-config'
+              AND c.id=json_extract(a.document,'$.ResolverQueryLogConfigId')
+             WHERE a.account=?1 AND a.region=?2 AND a.kind='query-log-config-association'
+               AND json_extract(a.document,'$.ResourceId')=?3"
+        )?.query_row(params![account,ctx.region,vpc], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,bool>(2)?,row.get::<_,bool>(3)?))).optional()?
+        else { return Ok(()) };
+        let now = chrono::Utc::now();
+        let answers = reply.answers.iter().map(|r| json!({
+            "Rdata":r.data.to_string(),"Type":r.record_type().to_string(),"Class":r.dns_class.to_string()
+        })).collect::<Vec<_>>();
+        let mut event = json!({
+            "version":"1.100000","account_id":account,"region":ctx.region,"vpc_id":vpc,
+            "query_timestamp":now.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
+            "query_name":query.name.to_ascii(),"query_type":query.query_type.to_string(),
+            "query_class":query.query_class.to_string(),"rcode":format!("{:?}",reply.metadata.response_code).to_ascii_uppercase(),
+            "answers":answers,"transport":if tcp {"TCP"} else {"UDP"}
+        });
+        if let Some(peer) = peer {
+            event["srcaddr"] = json!(peer.ip().to_string());
+            event["srcport"] = json!(peer.port().to_string());
+        }
+        let result = (|| -> Result<(), Error> {
+            match arn.split(':').nth(2) {
+                Some("s3") => {
+                    let bucket = arn.rsplit(':').next().unwrap();
+                    if !remote {
+                        #[cfg(feature = "s3")]
+                        crate::s3::destination_bucket(&db, ctx, bucket)?;
+                        #[cfg(not(feature = "s3"))]
+                        return Err(Error::unsupported(
+                            "Restore local S3 for this query logging configuration",
+                        ));
+                    }
+                    let prefix = format!(
+                        "AWSLogs/{account}/vpcdnsquerylogs/{}/{}/",
+                        vpc,
+                        now.format("%Y/%m/%d")
+                    );
+                    db.execute("INSERT INTO resolver_query_batches(account,region,bucket,prefix,message,remote) VALUES(?1,?2,?3,?4,?5,?6)",
+                        params![account,ctx.region,bucket,prefix,event.to_string(),remote])?;
+                }
+                Some("logs") if remote => {
+                    let group = arn.trim_end_matches(":*").rsplit(':').next().unwrap();
+                    let stream = format!("{vpc}_{id}");
+                    let events =
+                        json!([{"timestamp":now.timestamp_millis(),"message":event.to_string()}]);
+                    db.execute("INSERT INTO native_log_deliveries(account,region,log_group,log_stream,events,recreate_destination,create_stream)
+                        VALUES(?1,?2,?3,?4,?5,0,1)",params![account,ctx.region,group,stream,events.to_string()])?;
+                }
+                Some("firehose") if remote => {
+                    return query_firehose::enqueue(&db, ctx, &arn, &event);
+                }
+                #[cfg(feature = "firehose")]
+                Some("firehose") => {
+                    crate::firehose::put_to_arn(&db, ctx, &arn, format!("{event}\n").as_bytes())?;
+                }
+                #[cfg(feature = "logs")]
+                Some("logs") => {
+                    let group = arn.trim_end_matches(":*").rsplit(':').next().unwrap();
+                    let stream = format!("{}_{}", vpc, id);
+                    let exists = db.prepare_cached(
+                        "SELECT s.id IS NOT NULL FROM logs_groups g LEFT JOIN logs_streams s ON g.id=s.group_id AND s.name=?4
+                         WHERE g.account=?1 AND g.region=?2 AND g.name=?3",
+                    )?.query_row(params![account, ctx.region, group, stream], |row| row.get::<_,bool>(0)).optional()?
+                        .ok_or_else(|| Error::new("ResourceNotFoundException","Missing log group"))?;
+                    if !exists {
+                        crate::logs::dispatch(
+                            &db,
+                            ctx,
+                            "CreateLogStream",
+                            &json!({"logGroupName":group,"logStreamName":stream}),
+                        )?;
+                    }
+                    crate::logs::dispatch(
+                        &db,
+                        ctx,
+                        "PutLogEvents",
+                        &json!({
+                            "logGroupName":group,"logStreamName":stream,
+                            "logEvents":[{"timestamp":now.timestamp_millis(),"message":event.to_string()}]
+                        }),
+                    )?;
+                }
+                _ => {
+                    return Err(Error::unsupported(
+                        "Query logging destination module missing",
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if failed != result.is_err() {
+            let (status, code, message) = match &result {
+                Ok(()) => ("ACTIVE", "NONE", ""),
+                Err(e) => (
+                    "FAILED",
+                    match e.code.as_str() {
+                        "ResourceNotFoundException" | "NoSuchBucket" => "DESTINATION_NOT_FOUND",
+                        "AccessDenied" => "ACCESS_DENIED",
+                        _ => "INTERNAL_SERVICE_ERROR",
+                    },
+                    e.message.as_str(),
+                ),
+            };
+            db.execute(
+                "UPDATE resolver_resources SET document=json_set(document,'$.Status',?4,'$.Error',?5,'$.ErrorMessage',?6)
+                 WHERE account=?1 AND region=?2 AND kind='query-log-config-association' AND id=?3",
+                params![account,ctx.region,id,status,code,message],
+            )?;
+        }
+        result
+    };
+    if let Err(error) = deliver() {
+        tracing::warn!(code=%error.code, "Resolver query log delivery failed");
     }
 }
