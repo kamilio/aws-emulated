@@ -42,10 +42,12 @@ fn save(db: &Connection, ctx: &Context, doc: &Value, internal: &Value) -> Result
 }
 fn config(input: &Value) -> Result<Value, Error> {
     let kind = required(input, "Type")?;
-    let network = matches!(kind, "TCP" | "HTTP" | "HTTP_STR_MATCH");
+    let tls = matches!(kind, "HTTPS" | "HTTPS_STR_MATCH");
+    let matching = matches!(kind, "HTTP_STR_MATCH" | "HTTPS_STR_MATCH");
+    let network = tls || matches!(kind, "TCP" | "HTTP" | "HTTP_STR_MATCH");
     if !network && !matches!(kind, "CLOUDWATCH_METRIC" | "CALCULATED") {
         return Err(Error::unsupported(
-            "Route53 supports local TCP, HTTP, HTTP_STR_MATCH, CLOUDWATCH_METRIC and CALCULATED health checks",
+            "Route53 supports local TCP, HTTP(S) with optional string matching, CLOUDWATCH_METRIC and CALCULATED health checks",
         ));
     }
     for key in input
@@ -63,8 +65,9 @@ fn config(input: &Value) -> Result<Value, Error> {
                         | "FailureThreshold"
                         | "FullyQualifiedDomainName"
                 ))
-            && !(matches!(kind, "HTTP" | "HTTP_STR_MATCH") && key == "ResourcePath")
-            && !(kind == "HTTP_STR_MATCH" && key == "SearchString")
+            && !(network && kind != "TCP" && key == "ResourcePath")
+            && !(matching && key == "SearchString")
+            && !(tls && key == "EnableSNI")
             && !(kind == "CALCULATED"
                 && matches!(key.as_str(), "HealthThreshold" | "ChildHealthChecks"))
             && !(kind == "CLOUDWATCH_METRIC"
@@ -88,7 +91,7 @@ fn config(input: &Value) -> Result<Value, Error> {
                 "Network health checks support only 127.0.0.1",
             ));
         }
-        let port = integer(input, "Port", 80, 65535)?;
+        let port = integer(input, "Port", if tls { 443 } else { 80 }, 65535)?;
         let interval = integer(input, "RequestInterval", 30, 30)?;
         let threshold = integer(input, "FailureThreshold", 3, 10)?;
         if port == 0 || threshold == 0 || !matches!(interval, 10 | 30) {
@@ -111,7 +114,10 @@ fn config(input: &Value) -> Result<Value, Error> {
                 out[key] = json!(value);
             }
         }
-        if kind == "HTTP_STR_MATCH" {
+        if tls {
+            out["EnableSNI"] = json!(boolean(input, "EnableSNI", false)?);
+        }
+        if matching {
             required(&out, "SearchString")?;
         }
         return Ok(out);
@@ -473,6 +479,7 @@ pub(super) fn dispatch(
                         | "ResourcePath"
                         | "FullyQualifiedDomainName"
                         | "SearchString"
+                        | "EnableSNI"
                         | "FailureThreshold"
                 ) {
                     return Err(Error::unsupported(&format!(
@@ -490,14 +497,10 @@ pub(super) fn dispatch(
                     let key = element
                         .as_str()
                         .ok_or_else(|| invalid("Invalid ResetElements"))?;
-                    let network = matches!(
-                        next["Type"].as_str(),
-                        Some("TCP" | "HTTP" | "HTTP_STR_MATCH")
-                    );
+                    let network = next.get("IPAddress").is_some();
                     if !((key == "ChildHealthChecks" && next["Type"] == "CALCULATED")
                         || (key == "FullyQualifiedDomainName" && network)
-                        || (key == "ResourcePath"
-                            && matches!(next["Type"].as_str(), Some("HTTP" | "HTTP_STR_MATCH"))))
+                        || (key == "ResourcePath" && network && next["Type"] != "TCP"))
                     {
                         return Err(invalid(
                             "Unsupported ResetElements value for this health check",

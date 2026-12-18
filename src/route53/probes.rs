@@ -1,44 +1,109 @@
 //! Native health checks for services running alongside the emulator.
 use super::*;
+use http_body_util::BodyExt;
 use std::{sync::Arc, time::Duration};
-use tokio::task::JoinSet;
+use tokio::{net::TcpStream, task::JoinSet, time::timeout};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{self, pki_types::ServerName},
+};
 
-async fn probe(client: &reqwest::Client, config: &Value) -> Result<bool, reqwest::Error> {
+type ProbeError = Box<dyn std::error::Error + Send + Sync>;
+
+async fn probe(connector: &TlsConnector, config: &Value) -> Result<bool, ProbeError> {
     let port = config["Port"].as_u64().unwrap() as u16;
-    if config["Type"] == "TCP" {
-        return Ok(
-            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
-                .await
-                .is_ok(),
-        );
+    let address = (std::net::Ipv4Addr::LOCALHOST, port);
+    let tcp = config["Type"] == "TCP";
+    let socket = timeout(
+        Duration::from_secs(if tcp { 10 } else { 4 }),
+        TcpStream::connect(address),
+    )
+    .await??;
+    if tcp {
+        return Ok(true);
     }
-    let mut url = reqwest::Url::parse("http://127.0.0.1/").unwrap();
-    url.set_port(Some(port)).unwrap();
+    let tls = matches!(config["Type"].as_str(), Some("HTTPS" | "HTTPS_STR_MATCH"));
+    let host = config["FullyQualifiedDomainName"]
+        .as_str()
+        .unwrap_or("127.0.0.1");
+    let default_port = if tls { 443 } else { 80 };
+    let authority = if port == default_port {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    };
     let path = text(config, "ResourcePath");
-    let (path, query) = path
-        .split_once('?')
-        .map_or((path, None), |(p, q)| (p, Some(q)));
-    url.set_path(path);
-    url.set_query(query);
-    let mut request = client.get(url);
-    if let Some(host) = config["FullyQualifiedDomainName"].as_str() {
-        let host = if port == 80 {
-            host.to_owned()
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    let request = hyper::Request::get(path.parse::<hyper::http::uri::PathAndQuery>()?)
+        .header("Host", authority)
+        .body(axum::body::Body::empty())?;
+    let send = async {
+        if !tls {
+            return send_request(socket, request).await;
+        }
+        let ip = ServerName::IpAddress(address.0.into());
+        let sni = config["EnableSNI"] == true;
+        let name = if sni {
+            ServerName::try_from(host.to_owned())?
         } else {
-            format!("{host}:{port}")
+            ip.clone()
         };
-        request = request.header("Host", host);
-    }
-    let mut response = request.send().await?;
+        let mut stream = connector.connect(name.clone(), socket).await?;
+        // Route 53 retries a name mismatch without SNI before issuing the HTTP request.
+        if matches!(name, ServerName::DnsName(_)) {
+            let certs = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .ok_or("Missing server certificate")?;
+            let cert = rustls::server::ParsedCertificate::try_from(certs)?;
+            if rustls::client::verify_server_name(&cert, &name).is_err() {
+                drop(stream);
+                stream = connector
+                    .connect(ip, TcpStream::connect(address).await?)
+                    .await?;
+            }
+        }
+        send_request(stream, request).await
+    };
+    let response = timeout(Duration::from_secs(2), send).await??;
     if !response.status().is_success() && !response.status().is_redirection() {
         return Ok(false);
     }
-    if config["Type"] != "HTTP_STR_MATCH" {
+    let Some(needle) = config["SearchString"].as_str() else {
         return Ok(true);
-    }
-    let needle = text(config, "SearchString").as_bytes();
+    };
+    Ok(timeout(
+        Duration::from_secs(2),
+        matches_body(response.into_body(), needle.as_bytes()),
+    )
+    .await??)
+}
+
+async fn send_request(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    request: hyper::Request<axum::body::Body>,
+) -> Result<hyper::Response<hyper::body::Incoming>, ProbeError> {
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
+    tokio::spawn(connection);
+    Ok(sender.send_request(request).await?)
+}
+
+async fn matches_body(
+    mut response: hyper::body::Incoming,
+    needle: &[u8],
+) -> Result<bool, hyper::Error> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(frame) = response.frame().await {
+        let Ok(chunk) = frame?.into_data() else {
+            continue;
+        };
         let start = body.len().saturating_sub(needle.len() - 1);
         body.extend_from_slice(&chunk[..chunk.len().min(5120 - body.len())]);
         if body[start..].windows(needle.len()).any(|w| w == needle) {
@@ -101,13 +166,13 @@ fn record(store: &Store, account: &str, doc: &Value, ok: bool) -> Result<(), Err
 }
 
 pub async fn monitor(store: Arc<Store>) {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(4))
-        .pool_max_idle_per_host(0)
-        .build()
-        .unwrap();
+    let client = match crate::backend_tls::connector() {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::error!(%error,"Unable to initialize Route 53 checks");
+            return;
+        }
+    };
     let mut tasks = JoinSet::new();
     let mut pending = std::collections::HashSet::new();
     loop {
@@ -133,15 +198,7 @@ pub async fn monitor(store: Arc<Store>) {
                     let store = store.clone();
                     tasks.spawn(async move {
                         let config = &doc["HealthCheckConfig"];
-                        let seconds = if config["Type"] == "TCP" { 10 } else { 6 };
-                        let ok = matches!(
-                            tokio::time::timeout(
-                                Duration::from_secs(seconds),
-                                probe(&client, config)
-                            )
-                            .await,
-                            Ok(Ok(true))
-                        );
+                        let ok = probe(&client, config).await.unwrap_or(false);
                         if let Err(error) = record(&store, &account, &doc, ok) {
                             tracing::warn!(%error,"Failed to store Route 53 health check");
                         }

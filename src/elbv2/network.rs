@@ -12,7 +12,7 @@ use tokio::{
 };
 use tokio_rustls::rustls::{
     self,
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    pki_types::ServerName,
 };
 
 pub(super) fn is_network(resource: &Value) -> bool {
@@ -103,18 +103,10 @@ async fn forward<I: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|_| Error::internal("Network target connection timed out"))?
         .map_err(|e| Error::internal(e.to_string()))?;
     if group["Protocol"] == "TLS" {
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| Error::internal(e.to_string()))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(BackendCertificate))
-        .with_no_client_auth();
         let name = ServerName::IpAddress(address.ip().into());
         let backend = tokio::time::timeout(
             Duration::from_secs(10),
-            tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, backend),
+            aws_mock::backend_tls::connector()?.connect(name, backend),
         )
         .await
         .map_err(|_| Error::internal("Network target TLS handshake timed out"))?
@@ -181,53 +173,5 @@ async fn relay<I: AsyncRead + AsyncWrite + Unpin, O: AsyncRead + AsyncWrite + Un
                 if healthy && selected.is_some_and(|t|t["health"]["State"]=="unhealthy") && attrs["target_health_state.unhealthy.connection_termination.enabled"]!="false" {return Ok(());}
             }
         }
-    }
-}
-
-// AWS NLB encrypts TLS target connections without validating the target's certificate.
-// Still verify the handshake signatures, so a peer must possess its advertised key.
-#[derive(Debug)]
-struct BackendCertificate;
-impl rustls::client::danger::ServerCertVerifier for BackendCertificate {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            signature,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
     }
 }

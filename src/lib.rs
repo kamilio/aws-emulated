@@ -208,6 +208,8 @@ mod gateway;
 #[cfg(feature = "acm")]
 pub mod acm;
 
+#[cfg(any(feature = "elbv2", feature = "route53"))]
+pub mod backend_tls;
 #[cfg(feature = "route53")]
 pub mod route53;
 
