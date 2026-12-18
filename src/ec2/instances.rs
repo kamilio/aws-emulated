@@ -3,7 +3,9 @@ use aws_mock::ec2_catalog::{
     instance_attributes as attributes, qmp, save_instance_attributes as save_attributes,
 };
 pub(super) mod credits;
+pub(super) mod hostnames;
 mod images;
+mod launch_data;
 pub(super) mod maintenance;
 mod requirements;
 mod snapshots;
@@ -490,6 +492,8 @@ pub fn handles(action: &str) -> bool {
                 | "DescribeInstanceAttribute"
                 | "ModifyInstanceAttribute"
                 | "ModifyInstanceCapacityReservationAttributes"
+                | "GetLaunchTemplateData"
+                | "ModifyPrivateDnsNameOptions"
                 | "ModifyInstanceMaintenanceOptions"
                 | "ModifyInstanceEventStartTime"
                 | "ModifyInstanceCpuOptions"
@@ -605,6 +609,7 @@ pub async fn handle(
             super::metadata::control_discovered(app, ctx, action, input).await
         }
         "ModifyInstanceAttribute"
+        | "ModifyPrivateDnsNameOptions"
         | "ModifyInstanceMaintenanceOptions"
         | "ModifyInstanceEventStartTime"
         | "ModifyInstanceCpuOptions"
@@ -1034,7 +1039,9 @@ async fn launch(
                     text(&interface, "networkInterfaceId"),
                     &interface,
                 )?;
-                let mut instance = json!({"instanceId":id,"reservationId":reservation,"amiLaunchIndex":index,"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":interface["sourceDestCheck"],"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":maintenance,"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":cpu,"tagSet":tags(input,"instance")?});
+                let mut instance = json!({"instanceId":id,"reservationId":reservation,"amiLaunchIndex":index,"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":interface["sourceDestCheck"],"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":maintenance,"cpuOptions":cpu,"tagSet":tags(input,"instance")?});
+                let dns = hostnames::launch(&subnet["privateDnsNameOptionsOnLaunch"], input)?;
+                hostnames::apply(&mut instance, &ctx.region, dns);
                 if fleet.is_some_and(|(_, _, lifecycle)| lifecycle == "spot") {
                     instance["instanceLifecycle"] = json!("spot");
                 }
@@ -1970,6 +1977,8 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             json!({"return":true})
         }
         "DescribeInstanceStatus" => maintenance::status(&tx, ctx, input)?,
+        "GetLaunchTemplateData" => launch_data::get(&tx, ctx, input)?,
+        "ModifyPrivateDnsNameOptions" => hostnames::modify(&tx, ctx, input)?,
         "ModifyInstanceMaintenanceOptions" => maintenance::modify(&tx, ctx, input)?,
         "ModifyInstanceEventStartTime" => maintenance::reschedule(&tx, ctx, input)?,
         "DescribeInstanceCreditSpecifications"
@@ -2242,9 +2251,9 @@ pub async fn seed(
                     .map(|key| json!([key]))
                     .unwrap_or_else(|| json!([]));
                 format!(
-                    "instance-id: {}\nlocal-hostname: ip-{}\npublic-keys: {}\n",
+                    "instance-id: {}\nlocal-hostname: {}\npublic-keys: {}\n",
                     parts[0],
-                    text(&instance, "privateIpAddress").replace('.', "-"),
+                    text(&instance, "privateDnsName").split('.').next().unwrap_or_default(),
                     keys
                 )
             }

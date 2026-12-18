@@ -524,6 +524,12 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                     subnet[key] = json!(value);
                 }
             }
+            subnet["privateDnsNameOptionsOnLaunch"] = instances::hostnames::options(
+                &subnet["privateDnsNameOptionsOnLaunch"],
+                input["PrivateDnsHostnameTypeOnLaunch"].as_str(),
+                input["EnableResourceNameDnsARecordOnLaunch.Value"].as_str(),
+                input["EnableResourceNameDnsAAAARecordOnLaunch.Value"].as_str(),
+            )?;
             save(&tx, ctx, "subnet", id, &subnet)?;
             Ok(json!({"return":true}))
         }

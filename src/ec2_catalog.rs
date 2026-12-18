@@ -181,16 +181,16 @@ pub fn reject_unsupported_interface_fields(input: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+pub fn private_dns_suffix(region: &str) -> String {
+    if region == "us-east-1" {
+        "ec2.internal".into()
+    } else {
+        format!("{region}.compute.internal")
+    }
+}
+
 pub fn private_dns(ip: &str, region: &str) -> String {
-    format!(
-        "ip-{}.{}",
-        ip.replace('.', "-"),
-        if region == "us-east-1" {
-            "ec2.internal".into()
-        } else {
-            format!("{region}.compute.internal")
-        }
-    )
+    format!("ip-{}.{}", ip.replace('.', "-"), private_dns_suffix(region))
 }
 
 pub fn public_dns(ip: &str, region: &str) -> String {

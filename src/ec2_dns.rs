@@ -1,15 +1,18 @@
 //! Amazon-provided instance names in the querying VPC and its direct peers.
 use crate::{
     Error,
-    ec2_catalog::{dns_enabled, private_dns, public_dns},
+    ec2_catalog::{dns_enabled, private_dns, private_dns_suffix, public_dns},
 };
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
-    rr::{RData, Record, RecordType, rdata::A},
+    rr::{
+        RData, Record, RecordType,
+        rdata::{A, AAAA},
+    },
 };
 use rusqlite::{Connection, params};
 use serde_json::Value;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 fn peers(db: &Connection, account: &str, vpc: &(String, String)) -> Result<Vec<Value>, Error> {
     let mut statement = db.prepare("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='vpc-peering-connection' AND json_extract(document,'$.status.code')='active'")?;
@@ -72,6 +75,7 @@ pub(crate) fn lookup(
         None => vec![],
     };
     let mut address = None;
+    let mut ipv6_address = None;
     if private && let Some(vpc) = vpc {
         let own = serde_json::json!({"ownerId":account,"region":vpc.0,"vpcId":vpc.1,"peeringOptions":{"allowDnsResolutionFromRemoteVpc":true}});
         if source_enabled {
@@ -84,6 +88,54 @@ pub(crate) fn lookup(
                     continue;
                 };
                 if !dns_enabled(&db, owner, region, id)? {
+                    continue;
+                }
+                if let Some((instance_id, suffix)) = name.split_once('.')
+                    && instance_id.starts_with("i-")
+                    && suffix == private_dns_suffix(region)
+                {
+                    let mut statement = db.prepare("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3 AND json_extract(document,'$.vpcId')=?4 AND json_extract(document,'$.instanceState.name') != 'terminated'")?;
+                    for row in statement
+                        .query_map(params![owner, region, instance_id, id], |r| {
+                            r.get::<_, String>(0)
+                        })?
+                    {
+                        let instance: Value = serde_json::from_str(&row?)?;
+                        let options = &instance["privateDnsNameOptions"];
+                        let ip = instance["privateIpAddress"]
+                            .as_str()
+                            .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+                        if options["enableResourceNameDnsARecord"] == true
+                            && (ip.is_some_and(|ip| ip.is_private())
+                                || scope["peeringOptions"]["allowDnsResolutionFromRemoteVpc"]
+                                    == true)
+                        {
+                            address = ip;
+                        }
+                        if options["enableResourceNameDnsAAAARecord"] == true
+                            && scope["peeringOptions"]["allowDnsResolutionFromRemoteVpc"] == true
+                        {
+                            let interfaces = instance["networkInterfaceSet"].as_array();
+                            let primary = interfaces.and_then(|interfaces| {
+                                interfaces
+                                    .iter()
+                                    .find(|interface| interface["attachment"]["deviceIndex"] == 0)
+                                    .or_else(|| interfaces.first())
+                            });
+                            let ips = primary
+                                .and_then(|interface| interface["ipv6AddressesSet"].as_array());
+                            ipv6_address = ips
+                                .and_then(|ips| {
+                                    ips.iter()
+                                        .find(|ip| ip["isPrimaryIpv6"] == true)
+                                        .or_else(|| ips.first())
+                                })
+                                .and_then(|ip| ip["ipv6Address"].as_str())
+                                .and_then(|ip| ip.parse::<Ipv6Addr>().ok());
+                        }
+                    }
+                }
+                if !name.starts_with("ip-") {
                     continue;
                 }
                 let mut statement = db.prepare("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND json_extract(document,'$.vpcId')=?3")?;
@@ -165,7 +217,17 @@ pub(crate) fn lookup(
                 RData::A(A(ip)),
             ));
         }
-    } else {
+    }
+    if let Some(ip) = ipv6_address
+        && matches!(question.query_type, RecordType::AAAA | RecordType::ANY)
+    {
+        reply.answers.push(Record::from_rdata(
+            question.name.clone(),
+            60,
+            RData::AAAA(AAAA(ip)),
+        ));
+    }
+    if address.is_none() && ipv6_address.is_none() {
         reply.metadata.response_code = ResponseCode::NXDomain;
     }
     Ok(Some(reply))

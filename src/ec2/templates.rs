@@ -159,6 +159,9 @@ fn validate_data(
                 | "KeyName"
                 | "UserData"
                 | "IamInstanceProfile"
+                | "PrivateDnsNameOptions"
+                | "EbsOptimized"
+                | "EnclaveOptions"
                 | "MetadataOptions"
                 | "Monitoring"
                 | "MaintenanceOptions"
@@ -195,6 +198,7 @@ fn validate_data(
     super::instances::credits::launch(data, data["InstanceType"].as_str())?;
     super::reservations::specification(data)?;
     super::instances::maintenance::launch(data)?;
+    super::instances::hostnames::launch(&Value::Null, data)?;
     for interface in indexed(data, "NetworkInterface") {
         connection_tracking(&Value::Null, &interface)?;
     }
@@ -225,6 +229,8 @@ fn validate_data(
         "DisableApiStop",
         "DisableApiTermination",
         "Monitoring.Enabled",
+        "EbsOptimized",
+        "EnclaveOptions.Enabled",
     ] {
         if let Some(value) = data[key].as_str() {
             boolean(value)?;
@@ -233,7 +239,7 @@ fn validate_data(
     Ok(())
 }
 // EC2 Query requests are flat; the XML response uses nested structures and named sets.
-fn response_data(input: &Value, parent: &str) -> Value {
+pub(super) fn response_data(input: &Value, parent: &str) -> Value {
     let fields = input
         .as_object()
         .into_iter()
