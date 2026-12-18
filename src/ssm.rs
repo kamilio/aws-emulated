@@ -89,7 +89,8 @@ fn handle_inner(
     let mut tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
-        "CreateAssociation" | "CreateAssociationBatch" | "UpdateAssociation" | "DeleteAssociation"
+        "DescribeEffectiveInstanceAssociations" | "DescribeInstanceAssociationsStatus" | "UpdateAssociationStatus"
+        | "CreateAssociation" | "CreateAssociationBatch" | "UpdateAssociation" | "DeleteAssociation"
         | "DescribeAssociation" | "ListAssociations" | "ListAssociationVersions" | "StartAssociationsOnce"
         | "DescribeAssociationExecutions" | "DescribeAssociationExecutionTargets" => associations::handle(&mut tx, ctx, action, input)?,
         "StartExecutionPreview" | "GetExecutionPreview" | "StartAutomationExecution" | "StopAutomationExecution" | "SendAutomationSignal"

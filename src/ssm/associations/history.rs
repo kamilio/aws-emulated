@@ -1,6 +1,11 @@
 use super::*;
 
-fn targets(db: &Connection, ctx: &Context, run: &Value) -> Result<Vec<Value>, Error> {
+pub(super) fn targets(
+    db: &Connection,
+    ctx: &Context,
+    run: &Value,
+    instance: Option<&str>,
+) -> Result<Vec<Value>, Error> {
     let mut values = Vec::new();
     let mut lookup = db.prepare_cached(
         "SELECT json_extract(document,'$.AutomationExecutionStatus'),
@@ -8,6 +13,9 @@ fn targets(db: &Connection, ctx: &Context, run: &Value) -> Result<Vec<Value>, Er
          FROM ssm_automations WHERE account=?1 AND region=?2 AND id=?3"
     )?;
     for target in run["_Targets"].as_array().into_iter().flatten() {
+        if instance.is_some_and(|id| target["ResourceId"] != id) {
+            continue;
+        }
         let mut value = target.clone();
         for key in ["AssociationId", "AssociationVersion", "ExecutionId"] {
             value[key] = run[key].clone();
@@ -48,7 +56,7 @@ fn targets(db: &Connection, ctx: &Context, run: &Value) -> Result<Vec<Value>, Er
 }
 
 pub(super) fn summary(db: &Connection, ctx: &Context, run: &Value) -> Result<Value, Error> {
-    let targets = targets(db, ctx, run)?;
+    let targets = targets(db, ctx, run, None)?;
     let mut counts = BTreeMap::<String, usize>::new();
     let mut last = run["CreatedTime"].as_f64().unwrap_or_default();
     for target in &targets {
@@ -155,7 +163,7 @@ pub(super) fn handle(
             "SELECT document FROM ssm_association_runs WHERE account=?1 AND region=?2 AND association=?3 AND id=?4",
             params![ctx.account, ctx.region, association, execution], |row| row.get(0),
         ).optional()?.ok_or_else(|| Error::new("AssociationExecutionDoesNotExist", execution))?;
-        targets(db, ctx, &serde_json::from_str(&raw)?)?
+        targets(db, ctx, &serde_json::from_str(&raw)?, None)?
     } else {
         let mut stmt = db.prepare("SELECT document FROM ssm_association_runs WHERE account=?1 AND region=?2 AND association=?3 ORDER BY json_extract(document,'$.CreatedTime') DESC,id")?;
         let rows = stmt.query_map(params![ctx.account, ctx.region, association], |row| {

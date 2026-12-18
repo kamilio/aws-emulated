@@ -156,3 +156,42 @@ def test_empty_selector_validates_runbook_and_later_resolves(emulator):
     api.start_associations_once(AssociationIds=[association_id])
     assert_targets(api, association_id, completed(api, association_id, 1)[0], {BLUE_TEST})
     assert api.get_execution_preview(ExecutionPreviewId=preview_id)['ExecutionPreview']['Automation']['TargetPreviews'] == []
+
+
+def test_instance_views_track_individual_results_and_current_membership(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    for instance in (BLUE_TEST, BLUE_PROD):
+        upload(api, instance, tags=[('Team', 'blue')])
+    content = {
+        'schemaVersion': '0.3',
+        'parameters': {'InstanceId': {'type': 'String'}},
+        'mainSteps': [
+            {'name': 'choose', 'action': 'aws:branch', 'inputs': {
+                'Choices': [{'Variable': '{{ InstanceId }}', 'StringEquals': BLUE_TEST, 'NextStep': 'ok'}],
+                'Default': 'fail'}},
+            {'name': 'fail', 'action': 'aws:sleep', 'inputs': {'Duration': 'invalid'}, 'isEnd': True},
+            {'name': 'ok', 'action': 'aws:sleep', 'inputs': {'Duration': 'PT0S'}},
+        ],
+    }
+    api.create_document(Name='inventory-association', DocumentType='Automation',
+                        TargetType='/AWS::EC2::Instance', Content=json.dumps(content))
+    association_id = association(api, [{'Key': 'tag:Team', 'Values': ['blue']}])
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        overview = api.describe_association(AssociationId=association_id)['AssociationDescription']['Overview']
+        if overview['Status'] == 'Failed':
+            break
+        time.sleep(.05)
+    assert overview['AssociationStatusAggregatedCount'] == {'Success': 1, 'Failed': 1}
+    for instance, expected in [(BLUE_TEST, 'Success'), (BLUE_PROD, 'Failed')]:
+        listed, = api.list_associations(AssociationFilterList=[{'key': 'InstanceId', 'value': instance}])['Associations']
+        assert listed['AssociationId'] == association_id
+        status, = api.describe_instance_associations_status(InstanceId=instance)['InstanceAssociationStatusInfos']
+        assert status['Status'] == expected and status['ExecutionDate']
+        effective, = api.describe_effective_instance_associations(InstanceId=instance)['Associations']
+        assert effective['AssociationId'] == association_id and json.loads(effective['Content']) == content
+    upload(api, BLUE_TEST, tags=[('Team', 'red')])
+    assert api.describe_effective_instance_associations(InstanceId=BLUE_TEST)['Associations'] == []
+    assert api.describe_instance_associations_status(InstanceId=BLUE_TEST)['InstanceAssociationStatusInfos'] == []
+    assert api.list_associations(AssociationFilterList=[{'key': 'InstanceId', 'value': BLUE_TEST}])['Associations'] == []

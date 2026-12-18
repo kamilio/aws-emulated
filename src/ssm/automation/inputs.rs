@@ -127,7 +127,7 @@ pub(in crate::ssm) fn prepare(
     )
 }
 
-pub(super) fn parameters(
+pub(in crate::ssm) fn parameters(
     book: &Value,
     supplied: Option<&Value>,
     unbound: Option<&str>,

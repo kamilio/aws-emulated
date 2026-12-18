@@ -16,7 +16,7 @@ fn kind(value: &Value) -> Result<&str, Error> {
             )
         })
 }
-fn node(input: &Value) -> Result<&str, Error> {
+pub(super) fn node(input: &Value) -> Result<&str, Error> {
     let id = required(input, "InstanceId")?;
     if !id.split_once('-').is_some_and(|(prefix, s)| {
         matches!((prefix, s.len()), ("mi", 17) | ("i", 8 | 17))

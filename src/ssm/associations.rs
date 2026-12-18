@@ -1,5 +1,6 @@
 use super::*;
 mod history;
+mod nodes;
 
 fn load(db: &Connection, ctx: &Context, id: &str, version: Option<&str>) -> Result<Value, Error> {
     let selected = version.filter(|v| *v != "$LATEST");
@@ -17,10 +18,22 @@ fn load(db: &Connection, ctx: &Context, id: &str, version: Option<&str>) -> Resu
     }
 }
 
+fn latest_run(db: &Connection, ctx: &Context, doc: &Value) -> Result<Option<Value>, Error> {
+    let raw:Option<String>=db.query_row(
+        "SELECT document FROM ssm_association_runs WHERE account=?1 AND region=?2 AND association=?3
+         AND json_extract(document,'$.AssociationVersion')=?4 ORDER BY rowid DESC LIMIT 1",
+        params![ctx.account,ctx.region,doc["AssociationId"].as_str(),doc["AssociationVersion"].as_str()],
+        |r|r.get(0)).optional()?;
+    raw.map(|raw| serde_json::from_str(&raw).map_err(Error::from))
+        .transpose()
+}
+
 fn describe(db: &Connection, ctx: &Context, mut doc: Value) -> Result<Value, Error> {
-    let raw:Option<String>=db.query_row("SELECT document FROM ssm_association_runs WHERE account=?1 AND region=?2 AND association=?3 AND json_extract(document,'$.AssociationVersion')=?4 ORDER BY rowid DESC LIMIT 1",params![ctx.account,ctx.region,doc["AssociationId"].as_str(),doc["AssociationVersion"].as_str()],|r|r.get(0)).optional()?;
-    if let Some(raw) = raw {
-        let summary = history::summary(db, ctx, &serde_json::from_str(&raw)?)?;
+    if doc.get("InstanceId").is_some() {
+        let status = required(&doc["Status"], "Name")?;
+        doc["Overview"] = json!({"Status":status,"DetailedStatus":status,"AssociationStatusAggregatedCount":{(status):1}});
+    } else if let Some(run) = latest_run(db, ctx, &doc)? {
+        let summary = history::summary(db, ctx, &run)?;
         let counts: Value = serde_json::from_str(required(&summary, "ResourceCountByStatus")?)?;
         doc["Overview"] = json!({"Status":summary["Status"],"DetailedStatus":summary["DetailedStatus"],"AssociationStatusAggregatedCount":counts});
         doc["LastExecutionDate"] = summary["LastExecutionDate"].clone();
@@ -157,6 +170,9 @@ fn execute(
     now: f64,
     validate_only: bool,
 ) -> Result<(), Error> {
+    if doc.get("InstanceId").is_some() {
+        return Err(Error::unsupported("Local SSM Agent execution"));
+    }
     let mut request = json!({"DocumentName":doc["Name"],"DocumentVersion":doc["DocumentVersion"]});
     let (mut rows, kind) =
         automation::targets(db, ctx, &request, doc, "AutomationTargetParameterName").map_err(
@@ -248,9 +264,18 @@ fn put(db: &Connection, ctx: &Context, input: &Value, update: bool) -> Result<Va
         .ok_or_else(|| invalid("Expected association"))?
         .keys()
     {
+        if input.get("InstanceId").is_some()
+            && !matches!(key.as_str(), "InstanceId" | "Name" | "Parameters")
+        {
+            return Err(Error::new(
+                "InvalidParameters",
+                format!("{key} cannot be used with InstanceId"),
+            ));
+        }
         if !matches!(
             key.as_str(),
             "AssociationId"
+                | "InstanceId"
                 | "AssociationVersion"
                 | "Name"
                 | "DocumentVersion"
@@ -274,6 +299,11 @@ fn put(db: &Connection, ctx: &Context, input: &Value, update: bool) -> Result<Va
     let (id, version, date) = if update {
         let id = required(input, "AssociationId")?;
         let old = load(db, ctx, id, None)?;
+        if old.get("InstanceId").is_some() {
+            return Err(Error::unsupported(
+                "Updating legacy association configuration",
+            ));
+        }
         if input
             .get("AssociationVersion")
             .is_some_and(|v| v != "$LATEST" && *v != old["AssociationVersion"])
@@ -303,13 +333,17 @@ fn put(db: &Connection, ctx: &Context, input: &Value, update: bool) -> Result<Va
         doc["DocumentVersion"] = json!("$DEFAULT");
     }
     let due = next(&doc, now)?;
-    execute(db, ctx, &doc, now, doc["ApplyOnlyAtCronInterval"] == true).map_err(|e| {
-        if e.code == "InvalidAutomationExecutionParametersException" {
-            Error::new("InvalidParameters", e.message)
-        } else {
-            e
-        }
-    })?;
+    if input.get("InstanceId").is_some() {
+        nodes::create(db, ctx, input, &mut doc, now)?;
+    } else {
+        execute(db, ctx, &doc, now, doc["ApplyOnlyAtCronInterval"] == true).map_err(|e| {
+            if e.code == "InvalidAutomationExecutionParametersException" {
+                Error::new("InvalidParameters", e.message)
+            } else {
+                e
+            }
+        })?;
+    }
     if update {
         db.execute("UPDATE ssm_associations SET due=NULL WHERE account=?1 AND region=?2 AND id=?3 AND due IS NOT NULL",params![ctx.account,ctx.region,id])?;
     }
@@ -368,19 +402,34 @@ fn list(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
             doc.as_object_mut().unwrap().retain(|k, _| {
                 !matches!(
                     k.as_str(),
-                    "LastUpdateAssociationDate" | "Date" | "AutomationTargetParameterName"
+                    "LastUpdateAssociationDate"
+                        | "Date"
+                        | "AutomationTargetParameterName"
+                        | "Status"
+                        | "InstanceId"
+                        | "LastExecutionDate"
+                        | "LastSuccessfulExecutionDate"
                 )
             });
             values.push(doc);
         }
     } else {
-        let mut stmt=db.prepare("SELECT document,max(version) FROM ssm_associations WHERE account=?1 AND region=?2 GROUP BY id ORDER BY id")?;
-        for raw in stmt.query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))? {
-            let mut doc = describe(db, ctx, serde_json::from_str(&raw?)?)?;
+        let filters = input["AssociationFilterList"]
+            .as_array()
+            .into_iter()
+            .flatten();
+        let instance = filters
+            .clone()
+            .find(|f| f["key"] == "InstanceId")
+            .map(|f| required(f, "value"))
+            .transpose()?;
+        for association in nodes::current(db, ctx, instance)? {
+            let mut doc = describe(db, ctx, association)?;
             doc.as_object_mut().unwrap().retain(|k, _| {
                 matches!(
                     k.as_str(),
                     "Name"
+                        | "InstanceId"
                         | "AssociationId"
                         | "AssociationVersion"
                         | "DocumentVersion"
@@ -395,14 +444,11 @@ fn list(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
             });
             values.push(doc);
         }
-        for filter in input["AssociationFilterList"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
+        for filter in filters {
             let key = required(filter, "key")?;
             let value = required(filter, "value")?;
             match key {
+                "InstanceId" => continue,
                 "Name" | "AssociationId" | "AssociationName" => values.retain(|v| v[key] == value),
                 "AssociationStatusName" => values.retain(|v| v["Overview"]["Status"] == value),
                 "LastExecutedBefore" | "LastExecutedAfter" => {
@@ -445,6 +491,10 @@ pub(super) fn handle(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
+        "DescribeEffectiveInstanceAssociations" | "DescribeInstanceAssociationsStatus" => {
+            return nodes::list(tx, ctx, action, input);
+        }
+        "UpdateAssociationStatus" => return nodes::report(tx, ctx, input),
         "ListAssociations" | "ListAssociationVersions" => return list(tx, ctx, action, input),
         "CreateAssociation" | "UpdateAssociation" => {
             return Ok(
@@ -485,8 +535,24 @@ pub(super) fn handle(
         }
         _ => {}
     }
-    let id = required(input, "AssociationId")?;
-    let doc = load(tx, ctx, id, input["AssociationVersion"].as_str())?;
+    let doc = if matches!(action, "DescribeAssociation" | "DeleteAssociation")
+        && (input.get("InstanceId").is_some() || input.get("Name").is_some())
+    {
+        if input.get("AssociationId").is_some() {
+            return Err(invalid(
+                "Specify either AssociationId or Name and InstanceId",
+            ));
+        }
+        nodes::find(tx, ctx, input)?
+    } else {
+        load(
+            tx,
+            ctx,
+            required(input, "AssociationId")?,
+            input["AssociationVersion"].as_str(),
+        )?
+    };
+    let id = required(&doc, "AssociationId")?;
     match action {
         "DescribeAssociation" => Ok(json!({"AssociationDescription":describe(tx,ctx,doc)?})),
         "DeleteAssociation" => {

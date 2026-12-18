@@ -3,14 +3,22 @@ use super::*;
 // Inventory is a metadata snapshot, not an agent heartbeat or registration record.
 // Do not synthesize ping, registration, association, or agent freshness fields.
 pub(super) fn nodes(db: &Connection, ctx: &Context) -> Result<BTreeMap<String, Value>, Error> {
+    selected(db, ctx, None)
+}
+
+pub(super) fn selected(
+    db: &Connection,
+    ctx: &Context,
+    id: Option<&str>,
+) -> Result<BTreeMap<String, Value>, Error> {
     let mut statement = db.prepare(
         "SELECT info.instance,info.document,tags.document FROM ssm_inventory AS info
          LEFT JOIN ssm_inventory AS tags ON tags.account=info.account AND tags.region=info.region
          AND tags.instance=info.instance AND tags.kind='AWS:Tag'
          WHERE info.account=?1 AND info.region=?2 AND info.kind='AWS:InstanceInformation'
-         ORDER BY info.instance",
+         AND (?3 IS NULL OR info.instance=?3) ORDER BY info.instance",
     )?;
-    let mut rows = statement.query(params![ctx.account, ctx.region])?;
+    let mut rows = statement.query(params![ctx.account, ctx.region, id])?;
     let mut result = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;

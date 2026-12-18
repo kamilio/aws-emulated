@@ -159,12 +159,10 @@ fn discover(
                 .collect();
         }
     }
-    let mut ec2 = kind == "AWS::EC2::Instance";
+    let ec2 = kind == "AWS::EC2::Instance";
     for selector in selectors {
         match required(selector, "Key")? {
-            "InstanceIds" | "AWS::EC2::Instance" if selector["Values"] == json!(["*"]) => {
-                ec2 |= selector["Key"] == "AWS::EC2::Instance";
-            }
+            "InstanceIds" | "AWS::EC2::Instance" if selector["Values"] == json!(["*"]) => {}
             "tag-key" => {}
             key if key.starts_with("tag:") && key.len() > 4 => {}
             _ => return Err(invalid("Unsupported inventory selector")),
@@ -176,22 +174,29 @@ fn discover(
             if ec2 && !id.starts_with("i-") {
                 return None;
             }
-            selectors
-                .iter()
-                .all(|selector| {
-                    let key = selector["Key"].as_str().unwrap();
-                    let values = selector["Values"].as_array().unwrap();
-                    if let Some(tag) = key.strip_prefix("tag:") {
-                        values.contains(&node["_Tags"][tag])
-                    } else if key == "tag-key" {
-                        values
-                            .iter()
-                            .any(|v| node["_Tags"].get(v.as_str().unwrap()).is_some())
-                    } else {
-                        true
-                    }
-                })
-                .then_some(id)
+            matches_node(selectors, &node).then_some(id)
         })
         .collect())
+}
+
+pub(in crate::ssm) fn matches_node(selectors: &[Value], node: &Value) -> bool {
+    selectors.iter().all(|selector| {
+        let key = selector["Key"].as_str().unwrap();
+        let values = selector["Values"].as_array().unwrap();
+        if key == "AWS::EC2::Instance" {
+            node["ResourceType"] == "EC2Instance"
+        } else if key == "ParameterValues" {
+            values.contains(&node["InstanceId"])
+        } else if key == "InstanceIds" {
+            values.iter().any(|v| v == "*" || *v == node["InstanceId"])
+        } else if let Some(tag) = key.strip_prefix("tag:") {
+            values.contains(&node["_Tags"][tag])
+        } else if key == "tag-key" {
+            values
+                .iter()
+                .any(|v| node["_Tags"].get(v.as_str().unwrap()).is_some())
+        } else {
+            false
+        }
+    })
 }

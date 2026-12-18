@@ -2,13 +2,13 @@ use super::*;
 mod actions;
 mod history;
 mod inputs;
-pub(super) use inputs::prepare;
+pub(super) use inputs::{parameters, prepare};
 mod preview;
 #[cfg(feature = "stepfunctions")]
 mod workflow;
 
 mod targets;
-pub(super) use targets::resolve as targets;
+pub(super) use targets::{matches_node, resolve as targets};
 
 pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     let raw: String = db
