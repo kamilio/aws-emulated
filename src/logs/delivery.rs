@@ -149,6 +149,16 @@ pub(super) fn handle(
             };
             let mut doc =
                 json!({"name":name,"arn":arn(ctx,DESTINATION,name),"deliveryDestinationType":kind});
+            if let Some(role) = input["roleArn"].as_str() {
+                if kind != "XRAY" {
+                    return Err(validation("roleArn is only supported for X-Ray delivery destinations."));
+                }
+                let prefix = format!("arn:{}:iam::{}:role/", ctx.partition(), ctx.account);
+                if !role.strip_prefix(&prefix).is_some_and(|name| !name.is_empty()) {
+                    return Err(validation("Expected a role ARN in the destination account."));
+                }
+                doc["roleArn"] = json!(role);
+            }
             if let Some(target) = target {
                 doc["deliveryDestinationConfiguration"] = json!({"destinationResourceArn":target});
             }
@@ -163,6 +173,12 @@ pub(super) fn handle(
         "UpdateDeliveryConfiguration" => {
             let id = input["id"].as_str().expect("validated id");
             let mut doc = get(db, ctx, DELIVERY, id)?;
+            if doc["deliveryDestinationType"] == "S3"
+                && let Some(suffix) = input["s3DeliveryConfiguration"]["suffixPath"].as_str()
+            {
+                let source = get(db, ctx, SOURCE, required(&doc, "deliverySourceName")?)?;
+                templates::check_suffix(&source, suffix)?;
+            }
             configure(&mut doc, input);
             put(db, ctx, DELIVERY, id, &doc, &json!({}))?;
             Ok(json!({}))
@@ -234,6 +250,11 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     };
     let mut doc = json!({"id":id,"arn":arn(ctx,DELIVERY,&id),"deliverySourceName":name,"deliveryDestinationArn":destination_arn,"deliveryDestinationType":destination["deliveryDestinationType"]});
     templates::apply(ctx, &source, &destination, &mut doc)?;
+    if doc["deliveryDestinationType"] == "S3"
+        && let Some(suffix) = input["s3DeliveryConfiguration"]["suffixPath"].as_str()
+    {
+        templates::check_suffix(&source, suffix)?;
+    }
     configure(&mut doc, input);
     put(db, ctx, DELIVERY, &id, &doc, input)?;
     Ok(json!({"delivery":doc}))

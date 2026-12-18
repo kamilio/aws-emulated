@@ -9,6 +9,47 @@ const SOURCES: &[(&str, &str, &[&str])] = &[
     ("cloudfront", "distribution", &["ACCESS_LOGS"]),
 ];
 
+fn suffix_fields(service: &str) -> &'static [&'static str] {
+    match service {
+        "events" => &[
+            "region",
+            "eventbusname",
+            "accountid",
+            "yyyy",
+            "MM",
+            "dd",
+            "HH",
+        ],
+        "cloudfront" => &[
+            "DistributionId",
+            "distributionid",
+            "yyyy",
+            "MM",
+            "dd",
+            "HH",
+            "accountid",
+        ],
+        _ => &[],
+    }
+}
+
+pub(super) fn check_suffix(source: &Value, suffix: &str) -> Result<(), Error> {
+    let fields = suffix_fields(source["service"].as_str().unwrap_or_default());
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let mut rest = suffix;
+    while let Some(start) = rest.find(['{', '}']) {
+        let (_, tail) = rest[start..]
+            .strip_prefix('{')
+            .and_then(|s| s.split_once('}'))
+            .filter(|(field, _)| fields.contains(field))
+            .ok_or_else(|| validation("Invalid S3 delivery suffix variable."))?;
+        rest = tail;
+    }
+    Ok(())
+}
+
 fn defaults(ctx: &Context, service: &str, kind: &str) -> Value {
     if service == "events" {
         return json!({
@@ -108,16 +149,10 @@ pub(super) fn describe(ctx: &Context, input: &Value) -> Result<Value, Error> {
                     formats.extend(["plain", "w3c", "raw"]);
                     if kind == "S3" {
                         formats.push("parquet");
-                        template["allowedSuffixPathFields"] = json!([
-                            "DistributionId",
-                            "distributionid",
-                            "yyyy",
-                            "MM",
-                            "dd",
-                            "HH",
-                            "accountid"
-                        ]);
                     }
+                }
+                if kind == "S3" {
+                    template["allowedSuffixPathFields"] = json!(suffix_fields(service));
                 }
                 template["allowedFields"] = Value::Array(fields);
                 template["allowedOutputFormats"] = json!(formats);

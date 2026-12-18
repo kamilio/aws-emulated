@@ -142,3 +142,46 @@ def test_incompatible_cloudfront_deliveries_leave_no_records(emulator):
             logs.create_delivery(deliverySourceName="cdn", deliveryDestinationArn=dest["arn"])
         assert error.value.response["Error"]["Code"] == "ValidationException"
     assert logs.describe_deliveries()["deliveries"] == []
+
+
+def test_s3_suffix_variables_checked_before_replacing_delivery(emulator):
+    _, endpoint, _ = emulator()
+    logs = client(endpoint, "logs")
+    destination = logs.put_delivery_destination(name="archive", deliveryDestinationConfiguration={
+        "destinationResourceArn": "arn:aws:s3:::archive"})["deliveryDestination"]
+    for service, arn, log_type, wrong in [
+        ("events", "arn:aws:events:us-east-1:000000000000:event-bus/orders", "TRACE_LOGS", "{DistributionId}"),
+        ("cloudfront", "arn:aws:cloudfront::000000000000:distribution/E1234", "ACCESS_LOGS", "{eventbusname}"),
+    ]:
+        template, = logs.describe_configuration_templates(
+            service=service, logTypes=[log_type], deliveryDestinationTypes=["S3"])["configurationTemplates"]
+        logs.put_delivery_source(name=service, resourceArn=arn, logType=log_type)
+        link = dict(deliverySourceName=service, deliveryDestinationArn=destination["arn"])
+        for invalid in [wrong, "{bad}", "{yyyy", "yyyy}", "{{dd}}"]:
+            with pytest.raises(ClientError, match="ValidationException"):
+                logs.create_delivery(**link, s3DeliveryConfiguration={"suffixPath": invalid})
+        suffix = "/".join("{" + key + "}" for key in template["allowedSuffixPathFields"])
+        delivery = logs.create_delivery(**link, s3DeliveryConfiguration={"suffixPath": suffix})["delivery"]
+        with pytest.raises(ClientError, match="ValidationException"):
+            logs.update_delivery_configuration(id=delivery["id"], recordFields=["changed"],
+                                               s3DeliveryConfiguration={"suffixPath": wrong})
+        assert logs.get_delivery(id=delivery["id"])["delivery"] == delivery
+
+
+def test_xray_delivery_role_round_trip_and_replacement(emulator):
+    process, endpoint, _ = emulator()
+    logs = client(endpoint, "logs")
+    role = "arn:aws:iam::000000000000:role/local/traces"
+    args = dict(name="traces", deliveryDestinationType="XRAY")
+    dest = logs.put_delivery_destination(**args, roleArn=role)["deliveryDestination"]
+    assert dest["roleArn"] == role
+    process.terminate()
+    process.wait(timeout=15)
+    emulator()
+    for invalid in [dict(args, roleArn="invalid"), dict(name="traces", roleArn=role,
+                    deliveryDestinationConfiguration={"destinationResourceArn": "arn:aws:s3:::archive"})]:
+        with pytest.raises(ClientError, match="ValidationException"):
+            logs.put_delivery_destination(**invalid)
+    assert logs.get_delivery_destination(name="traces")["deliveryDestination"] == dest
+    assert logs.describe_delivery_destinations(names=["traces"])["deliveryDestinations"] == [dest]
+    assert "roleArn" not in logs.put_delivery_destination(**args)["deliveryDestination"]

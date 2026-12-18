@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import pytest
 
 from test_eventbridge import client, event
+from test_eventbridge_bus_logs import NO_MATCH_TRACE
 from test_firehose import create, objects
 from test_sns import client as aws
 
@@ -71,3 +72,62 @@ def test_trace_records_reach_firehose_s3(emulator):
     assert records
     assert all(row['event_id'] == event_id for row in records)
     assert all(row['resource_arn'] == bus and row['event_bus_name'] == 'logged-bus' for row in records)
+
+
+def test_s3_delivery_updates_and_recreation_change_actual_records(emulator):
+    _, endpoint, _ = emulator()
+    api, logs, s3 = client(endpoint), aws(endpoint, 'logs'), aws(endpoint, 's3')
+    bucket = 'eventbridge-delivery-lifecycle'
+    s3.create_bucket(Bucket=bucket)
+    bus = delivery(api, logs, 'arn:aws:s3:::' + bucket + '/trace',
+                   s3DeliveryConfiguration={'suffixPath': 'before/{eventbusname}'})
+    binding = logs.describe_deliveries(deliverySourceNames=['bus-trace'])['deliveries'][0]
+    before = event(api, bus='logged-bus')
+    initial = objects(s3, bucket, count=len(NO_MATCH_TRACE))
+    assert len(initial) == len(NO_MATCH_TRACE)
+
+    fields = ['event_id', 'message_type']
+    logs.update_delivery_configuration(
+        id=binding['id'], recordFields=fields,
+        s3DeliveryConfiguration={'suffixPath': 'after/{eventbusname}',
+                                 'enableHiveCompatiblePath': True})
+    # Updating one member must retain the suffix and selected fields.
+    logs.update_delivery_configuration(
+        id=binding['id'], s3DeliveryConfiguration={'enableHiveCompatiblePath': False})
+    updated = logs.get_delivery(id=binding['id'])['delivery']
+    assert updated['recordFields'] == fields
+    assert updated['s3DeliveryConfiguration'] == {
+        'suffixPath': 'after/{eventbusname}', 'enableHiveCompatiblePath': False}
+    after = event(api, bus='logged-bus')
+    assert len(objects(s3, bucket, count=2 * len(NO_MATCH_TRACE))) == 2 * len(NO_MATCH_TRACE)
+
+    logs.delete_delivery(id=binding['id'])
+    assert logs.describe_deliveries(deliverySourceNames=['bus-trace'])['deliveries'] == []
+    disconnected = event(api, bus='logged-bus')
+    recreated = logs.create_delivery(
+        deliverySourceName='bus-trace', deliveryDestinationArn=binding['deliveryDestinationArn'],
+        s3DeliveryConfiguration={'suffixPath': 'recreated/{eventbusname}',
+                                 'enableHiveCompatiblePath': True})['delivery']
+    assert recreated['id'] != binding['id']
+    resumed = event(api, bus='logged-bus')
+
+    rows = {before: [], after: [], resumed: []}
+    prefixes = {before: 'trace/before/logged-bus/', after: 'trace/after/logged-bus/',
+                resumed: 'trace/recreated/eventbusname=logged-bus/'}
+    items = objects(s3, bucket, count=3 * len(NO_MATCH_TRACE))
+    assert len(items) == 3 * len(NO_MATCH_TRACE)
+    for item in items:
+        response = s3.get_object(Bucket=bucket, Key=item['Key'])
+        assert response['ContentEncoding'] == 'gzip'
+        row = json.loads(gzip.decompress(response['Body'].read()))
+        assert row['event_id'] != disconnected
+        assert item['Key'].startswith(prefixes[row['event_id']])
+        if row['event_id'] == after:
+            assert set(row) == set(fields)
+        else:
+            assert row['resource_arn'] == bus
+            assert row['event_bus_name'] == 'logged-bus'
+        rows[row['event_id']].append(row)
+    for records in rows.values():
+        assert len(records) == len(NO_MATCH_TRACE)
+        assert {row['message_type'] for row in records} == NO_MATCH_TRACE
