@@ -240,3 +240,99 @@ def test_mysql_event_id_filter_and_source_history(services, mysql):
     api.start_db_instance(DBInstanceIdentifier='application')
     api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
     assert messages(sqs, url, wait=2) == []
+
+
+@pytest.mark.parametrize('cluster', [False, True], ids=['db-snapshot', 'cluster-snapshot'])
+def test_manual_snapshot_lifecycle_reaches_default_bus(stack, cluster):
+    from test_rds_cluster_snapshots import snapshot as cluster_snapshot
+    from test_rds_copy import copy as copy_snapshot
+
+    api, events, sqs, _ = stack
+    kind = 'DB Cluster Snapshot' if cluster else 'DB Snapshot'
+    source_type = 'CLUSTER_SNAPSHOT' if cluster else 'SNAPSHOT'
+    url = listen(events, sqs, 'snapshot-events', {
+        'source': ['aws.rds'], 'detail-type': [f'RDS {kind} Event'],
+        'detail': {'SourceType': [source_type]},
+    })
+    if cluster:
+        create_cluster(api)
+        snapshot = cluster_snapshot(api)
+        arn = snapshot['DBClusterSnapshotArn']
+        expected = [('0074', 'backup', arn), ('0075', 'backup', arn)]
+    else:
+        create_instance(api)
+        snapshot = api.create_db_snapshot(DBSnapshotIdentifier='backup', DBInstanceIdentifier='application')['DBSnapshot']
+        arn = snapshot['DBSnapshotArn']
+        expected = [('0040', 'backup', arn), ('0042', 'backup', arn)]
+        copied = copy_snapshot(api)
+        expected += [('0196', 'copied', copied['DBSnapshotArn']), ('0197', 'copied', copied['DBSnapshotArn'])]
+        api.delete_db_snapshot(DBSnapshotIdentifier='backup')
+        expected.append(('0041', 'backup', arn))
+    delivered = [json.loads(message['Body']) for message in messages(sqs, url, count=len(expected), wait=4)]
+    assert sorted(event['detail']['EventID'] for event in delivered) == sorted(f'RDS-EVENT-{code}' for code, _, _ in expected)
+    for code, identifier, source_arn in expected:
+        event = next(event for event in delivered if event['detail']['EventID'] == f'RDS-EVENT-{code}')
+        assert event['version'] == '0'
+        assert event['id'] and event['time']
+        assert event['source'] == 'aws.rds'
+        assert event['detail-type'] == f'RDS {kind} Event'
+        assert event['account'] == account and event['region'] == region
+        assert event['resources'] == [source_arn]
+        detail = event['detail']
+        assert detail['SourceType'] == source_type
+        assert detail['SourceIdentifier'] == identifier
+        assert detail['SourceArn'] == source_arn
+        category = 'backup' if cluster else 'deletion' if code == '0041' else 'notification' if code in ['0196', '0197'] else 'creation'
+        assert detail['EventCategories'] == [category]
+        assert detail['Date'] and detail['Message']
+    assert len({event['id'] for event in delivered}) == len(expected)
+    assert messages(sqs, url, wait=1) == []
+    if cluster:
+        api.delete_db_cluster_snapshot(DBClusterSnapshotIdentifier='backup')
+        api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
+    else:
+        api.delete_db_snapshot(DBSnapshotIdentifier='copied')
+        api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
+
+
+def test_cross_region_snapshot_copy_and_restore_events(emulator, postgres):
+    from test_rds_copy import copy
+    from test_rds_restore import restore
+
+    _, endpoint, _ = emulator('--postgres-bin', str(postgres))
+    origin = client(endpoint, 'rds')
+    api, bus, sqs = [client(endpoint, service, region='eu-west-1') for service in ('rds', 'events', 'sqs')]
+    url = listen(bus, sqs, 'copy-events', {'source': ['aws.rds'], 'detail-type': ['RDS DB Snapshot Event']})
+    create_instance(origin)
+    source = origin.create_db_snapshot(DBInstanceIdentifier='application', DBSnapshotIdentifier='original')['DBSnapshot']
+    copied = copy(api, source=source['DBSnapshotArn'])
+    restore(api, snapshot='copied')
+    delivered = [json.loads(m['Body'])['detail'] for m in messages(sqs, url, count=3, wait=4)]
+    assert sorted(d['EventID'] for d in delivered) == ['RDS-EVENT-0043', 'RDS-EVENT-0059', 'RDS-EVENT-0060']
+    for detail in delivered:
+        assert detail['SourceArn'] == copied['DBSnapshotArn']
+        if detail['EventID'] == 'RDS-EVENT-0043':
+            assert detail['EventCategories'] == ['restoration']
+            assert detail['Message'] == 'Restored from snapshot copied.'
+        else:
+            assert 'original from region us-east-1' in detail['Message']
+    assert messages(sqs, url, wait=1) == []
+
+
+@pytest.mark.parametrize('kind,failed,canceled', [('snapshot', '0159', '0160'), ('cluster-snapshot', '0162', '0163')])
+def test_snapshot_export_terminal_events(emulator, kind, failed, canceled):
+    from test_rds_export_tasks import source, start, task
+
+    _, endpoint, state = emulator()
+    api, bus, sqs = [client(endpoint, service) for service in ('rds', 'events', 'sqs')]
+    arn = source(state, kind)
+    url = listen(bus, sqs, 'exports', {'source': ['aws.rds'], 'resources': [arn]})
+    start(api, arn)
+    api.cancel_export_task(ExportTaskIdentifier='local-export')
+    start(api, arn, 'unsupported-transfer')
+    until(lambda: task(api, 'unsupported-transfer')['Status'] == 'FAILED')
+    delivered = [json.loads(m['Body'])['detail'] for m in messages(sqs, url, count=2, wait=4)]
+    assert sorted(d['EventID'] for d in delivered) == ['RDS-EVENT-' + failed, 'RDS-EVENT-' + canceled]
+    assert all(d['SourceIdentifier'] == 'export-source' and d['SourceArn'] == arn for d in delivered)
+    assert all(d['EventCategories'] == ['notification'] for d in delivered)
+    assert messages(sqs, url, wait=1) == []

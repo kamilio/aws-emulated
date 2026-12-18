@@ -117,7 +117,8 @@ def test_copy_recovery_never_replays_published_bytes_and_rejects_source_name_reu
     assert control.read_bytes() == b'broken'
 
 
-def test_corrupt_copy_fails_and_source_deletion_cancels_pending_copy_atomically(emulator, postgres):
+@pytest.mark.parametrize('region', ['us-east-1', 'eu-west-1'])
+def test_corrupt_copy_fails_and_source_deletion_cancels_pending_copy_atomically(emulator, postgres, region):
     process,endpoint,state=start(emulator,postgres);api=client(endpoint);create(api)
     original=api.create_db_snapshot(DBSnapshotIdentifier='backup',DBInstanceIdentifier='application')['DBSnapshot']
     control=archive(state,'backup')/'global/pg_control'; content=control.read_bytes(); control.write_bytes(b'broken')
@@ -126,7 +127,11 @@ def test_corrupt_copy_fails_and_source_deletion_cancels_pending_copy_atomically(
     control.write_bytes(content)
     with sqlite3.connect(state) as db:
         db.execute("CREATE TRIGGER fail_copy_finish BEFORE UPDATE ON rds_resources WHEN json_extract(OLD.document,'$.Status')='copying' AND json_extract(NEW.document,'$.Status')='available' BEGIN SELECT RAISE(ABORT,'injected completion failure'); END")
-    remote=client(endpoint,region='eu-west-1')
+    remote=client(endpoint,region=region)
+    def cancellations(api, name):
+        events = api.describe_events(SourceType='db-snapshot', SourceIdentifier=name)['Events']
+        return [e['Message'] for e in events if e['Message'].startswith('Canceled snapshot copy')]
+    assert cancellations(api, 'corrupt') == []
     remote.copy_db_snapshot(SourceDBSnapshotIdentifier=original['DBSnapshotArn'],TargetDBSnapshotIdentifier='pending')
     deadline=time.monotonic()+30
     while not archive(state,'pending').exists():
@@ -136,12 +141,15 @@ def test_corrupt_copy_fails_and_source_deletion_cancels_pending_copy_atomically(
         db.execute("CREATE TRIGGER fail_source_delete BEFORE UPDATE ON rds_resources WHEN NEW.name='backup' AND json_extract(NEW.document,'$.Status')='deleting' BEGIN SELECT RAISE(ABORT,'injected deletion failure'); END")
     error('InternalError',api.delete_db_snapshot,DBSnapshotIdentifier='backup')
     assert document(state,'pending')['Status']=='copying' and document(state,'backup')['Status']=='available'
+    assert cancellations(remote, 'pending') == []
     with sqlite3.connect(state) as db: db.execute('DROP TRIGGER fail_source_delete')
     api.delete_db_snapshot(DBSnapshotIdentifier='backup')
     wait_copy(remote,'pending',expected='failed')
     process.kill();process.wait(timeout=15)
     with sqlite3.connect(state) as db: db.execute('DROP TRIGGER fail_copy_finish')
     start(emulator,postgres);wait_copy(remote,'pending',expected='failed')
+    direction = 'in' if region == 'us-east-1' else 'from'
+    assert cancellations(remote, 'pending') == [f'Canceled snapshot copy request of backup {direction} region us-east-1.']
     remote.delete_db_snapshot(DBSnapshotIdentifier='pending')
     assert not list(state.with_suffix('.rds').glob('*/backup'))
 

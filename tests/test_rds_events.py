@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+from test_discovered_logs import services
 from test_rds import client, error
 from test_rds_instances import postgres
 from test_rds_mysql import mysql, proxy_subnets
@@ -93,6 +94,67 @@ def test_postgres_history_filters_pagination_restart(emulator, postgres):
     with sqlite3.connect(state) as db:
         db.execute('UPDATE rds_events SET time=?', (int((datetime.now(timezone.utc)-timedelta(days=15)).timestamp()*1000),))
     assert events(api, Duration=20160) == []
+
+
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL')
+@pytest.mark.parametrize('deployment', ['combined', 'standalone'])
+def test_proxy_and_endpoint_lifecycle_reaches_default_bus(emulator, services, postgres, deployment):
+    from test_s3_eventbridge import listen, received
+    from test_sns import client as service_client, messages
+
+    if deployment == 'standalone':
+        _, events_endpoint, _ = services('events')
+        _, sqs_endpoint, _ = services('sqs')
+        _, endpoint, _ = services('rds', '--postgres-bin', str(postgres))
+    else:
+        _, endpoint, _ = emulator('--postgres-bin', str(postgres))
+        events_endpoint = sqs_endpoint = endpoint
+    api = client(endpoint)
+    bus = service_client(events_endpoint, 'events')
+    sqs = service_client(sqs_endpoint, 'sqs')
+    url = listen(bus, sqs, 'proxy-events', {
+        'source': ['aws.rds'], 'detail-type': ['RDS DB Proxy Event'],
+        'detail': {'SourceType': ['DB_PROXY']},
+    })
+    subnets = proxy_subnets(endpoint)
+    proxy = api.create_db_proxy(DBProxyName='application-proxy', EngineFamily='POSTGRESQL',
+        RoleArn='arn:aws:iam::000000000000:role/local-proxy', VpcSubnetIds=subnets,
+        Auth=[dict(AuthScheme='SECRETS', SecretArn='arn:aws:secretsmanager:us-east-1:000000000000:secret:local', IAMAuth='DISABLED')])['DBProxy']
+    delivered = [(received(sqs, url), '0203', 'creation')]
+    api.modify_db_proxy(DBProxyName='application-proxy', IdleClientTimeout=900)
+    delivered.append((received(sqs, url), '0204', 'configuration change'))
+    api.create_db_proxy_endpoint(DBProxyName='application-proxy', DBProxyEndpointName='custom', VpcSubnetIds=subnets)
+    delivered.append((received(sqs, url), '0206', 'creation'))
+    api.modify_db_proxy_endpoint(DBProxyEndpointName='custom', NewDBProxyEndpointName='renamed-custom')
+    delivered.append((received(sqs, url), '0207', 'configuration change'))
+    for _ in range(3):
+        api.describe_db_proxies()
+        api.describe_db_proxy_targets(DBProxyName='application-proxy')
+        api.describe_db_proxy_endpoints(DBProxyName='application-proxy')
+    api.add_tags_to_resource(ResourceName=proxy['DBProxyArn'], Tags=[{'Key': 'owner', 'Value': 'local'}])
+    api.modify_db_proxy(DBProxyName='application-proxy', IdleClientTimeout=900)
+    api.modify_db_proxy_endpoint(DBProxyEndpointName='renamed-custom', NewDBProxyEndpointName='renamed-custom')
+    assert messages(sqs, url, wait=1) == []
+    api.delete_db_proxy_endpoint(DBProxyEndpointName='renamed-custom')
+    delivered.append((received(sqs, url), '0208', 'deletion'))
+    api.delete_db_proxy(DBProxyName='application-proxy')
+    delivered.append((received(sqs, url), '0205', 'deletion'))
+    for event, code, category in delivered:
+        assert event['version'] == '0'
+        assert event['id'] and event['time']
+        assert event['source'] == 'aws.rds'
+        assert event['detail-type'] == 'RDS DB Proxy Event'
+        assert event['account'] == '000000000000' and event['region'] == 'us-east-1'
+        assert event['resources'] == [proxy['DBProxyArn']]
+        detail = event['detail']
+        assert detail['EventID'] == 'RDS-EVENT-' + code
+        assert detail['SourceType'] == 'DB_PROXY'
+        assert detail['SourceIdentifier'] == 'application-proxy'
+        assert detail['SourceArn'] == proxy['DBProxyArn']
+        assert detail['EventCategories'] == [category]
+        assert detail['Date'] and detail['Message']
+    assert len({event['id'] for event, _, _ in delivered}) == 6
+    assert messages(sqs, url, wait=1) == []
 
 
 @pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL')

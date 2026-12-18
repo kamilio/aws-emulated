@@ -99,7 +99,12 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
             };
             let current = format!("json_extract({row}.document,'$.{status}')");
             let prior = format!("json_extract(OLD.document,'$.{status}')");
-            let changed = if operation == "UPDATE" {
+            let changed = if operation == "UPDATE" && kind == "db-proxy" {
+                let config = "'$.DBProxyName','$.RoleArn','$.RequireTLS','$.IdleClientTimeout','$.DebugLogging','$.Auth','$.VpcSecurityGroupIds'";
+                format!(
+                    " AND ({current} IS NOT {prior} OR json_extract(NEW.document,{config}) IS NOT json_extract(OLD.document,{config}))"
+                )
+            } else if operation == "UPDATE" {
                 format!(" AND {current} IS NOT {prior}")
             } else {
                 String::new()
@@ -132,9 +137,24 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
                 WHEN {state}='failed' THEN 'failure'
                 WHEN {state}='available' THEN {available}
                 ELSE '{ordinary}' END");
-            // Emit one service event per completed operation. Intermediate states
-            // remain visible in history but have no AWS event ID.
+            // Only documented transitions receive an EventBridge ID.
             let code = match (kind, operation) {
+                ("db-proxy", "DELETE") => "205",
+                ("db-proxy", "UPDATE") => "CASE WHEN OLD.document->>'Status'='creating' AND NEW.document->>'Status'='available' THEN 203
+                    WHEN OLD.document->>'Status'='available' AND NEW.document->>'Status'='available' THEN 204 END",
+                ("snapshot", "INSERT") => "CASE NEW.document->>'Status'
+                    WHEN 'creating' THEN CASE NEW.document->>'SnapshotType' WHEN 'manual' THEN 40 WHEN 'automated' THEN 90 END
+                    WHEN 'copying' THEN CASE WHEN NEW.document->>'SourceRegion'=NEW.region THEN 196 ELSE 59 END END",
+                ("snapshot", "UPDATE") => "CASE (OLD.document->>'Status') || ':' || (NEW.document->>'Status')
+                    WHEN 'creating:available' THEN CASE NEW.document->>'SnapshotType' WHEN 'manual' THEN 42 WHEN 'automated' THEN 91 END
+                    WHEN 'copying:failed' THEN CASE WHEN NEW.document->>'$.Local.CopyCanceled'=1 THEN
+                        CASE WHEN NEW.document->>'SourceRegion'=NEW.region THEN 190 ELSE 61 END END
+                    WHEN 'copying:available' THEN CASE WHEN NEW.document->>'SourceRegion'=NEW.region THEN 197 ELSE 60 END END",
+                ("snapshot", "DELETE") => "CASE WHEN OLD.document->>'SnapshotType'='manual' THEN 41 END",
+                ("cluster-snapshot", "INSERT") => "CASE WHEN NEW.document->>'Status'='creating' THEN
+                    CASE NEW.document->>'SnapshotType' WHEN 'manual' THEN 74 WHEN 'automated' THEN 168 END END",
+                ("cluster-snapshot", "UPDATE") => "CASE WHEN OLD.document->>'Status'='creating' AND NEW.document->>'Status'='available' THEN
+                    CASE NEW.document->>'SnapshotType' WHEN 'manual' THEN 75 WHEN 'automated' THEN 169 END END",
                 ("db", "DELETE") => "3",
                 ("cluster", "DELETE") => "171",
                 ("db", "UPDATE") => "CASE (OLD.document->>'DBInstanceStatus') || ':' || (NEW.document->>'DBInstanceStatus')
@@ -166,25 +186,109 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
                 DELETE FROM rds_events WHERE time < CAST(unixepoch('subsec')*1000 AS INTEGER)-{RETENTION};
                 INSERT INTO rds_events(account,region,source,name,arn,time,category,message,pending_event)
                 SELECT {row}.account,{row}.region,'{source}',{name},COALESCE(json_extract({row}.document,'$.{arn}'),''),CAST(unixepoch('subsec')*1000 AS INTEGER),
-                    CASE code WHEN 6 THEN 'availability' ELSE {category} END,
+                    CASE WHEN code=6 THEN 'availability' WHEN code IN (59,60,61,190,196,197) THEN 'notification' ELSE {category} END,
                     CASE code
                         WHEN 3 THEN 'DB instance deleted.'
                         WHEN 5 THEN 'DB instance created.'
                         WHEN 6 THEN 'DB instance restarted.'
                         WHEN 13 THEN 'Multi-AZ instance failover started.'
+                        WHEN 40 THEN 'Creating manual snapshot.'
+                        WHEN 41 THEN 'Deleted user snapshot.'
+                        WHEN 42 THEN 'Manual snapshot created.'
                         WHEN 49 THEN 'Multi-AZ instance failover completed.'
+                        WHEN 59 THEN printf('Started copy of snapshot %s from region %s.',{row}.document->>'$.Local.CopySourceName',{row}.document->>'SourceRegion')
+                        WHEN 60 THEN printf('Finished copy of snapshot %s from region %s in %d minutes.',{row}.document->>'$.Local.CopySourceName',{row}.document->>'SourceRegion',(unixepoch()-unixepoch({row}.document->>'SnapshotCreateTime'))/60)
+                        WHEN 61 THEN printf('Canceled snapshot copy request of %s from region %s.',{row}.document->>'$.Local.CopySourceName',{row}.document->>'SourceRegion')
                         WHEN 71 THEN printf('Completed failover to DB instance: %s.',{target})
                         WHEN 72 THEN printf('Started same AZ failover to DB instance: %s.',{target})
                         WHEN 73 THEN printf('Started cross AZ failover to DB instance: %s.',{target})
+                        WHEN 74 THEN 'Creating manual cluster snapshot.'
+                        WHEN 75 THEN 'Manual cluster snapshot created.'
                         WHEN 87 THEN 'DB instance stopped.'
                         WHEN 88 THEN 'DB instance started.'
+                        WHEN 90 THEN 'Creating automated snapshot.'
+                        WHEN 91 THEN 'Automated snapshot created.'
                         WHEN 150 THEN 'DB cluster stopped.'
                         WHEN 151 THEN 'DB cluster started.'
+                        WHEN 168 THEN 'Creating automated cluster snapshot.'
+                        WHEN 169 THEN 'Automated cluster snapshot created.'
                         WHEN 170 THEN 'DB cluster created.'
                         WHEN 171 THEN 'DB cluster deleted.'
+                        WHEN 190 THEN printf('Canceled snapshot copy request of %s in region %s.',{row}.document->>'$.Local.CopySourceName',{row}.region)
+                        WHEN 196 THEN printf('Started copy of snapshot %s in region %s.',{row}.document->>'$.Local.CopySourceName',{row}.region)
+                        WHEN 197 THEN printf('Finished copy of snapshot %s in region %s.',{row}.document->>'$.Local.CopySourceName',{row}.region)
+                        WHEN 203 THEN printf('RDS created DB proxy %s.',{name})
+                        WHEN 204 THEN printf('RDS modified DB proxy %s.',{name})
+                        WHEN 205 THEN printf('RDS deleted DB proxy %s.',{name})
                         ELSE '{source} ' || {name} || ' ' || {state} END,code
                 FROM (SELECT {code} AS code); END;", trigger_kind=kind.replace('-',"_")))?;
         }
+    }
+    db.execute_batch("DROP TRIGGER IF EXISTS rds_snapshot_restored;
+        CREATE TRIGGER rds_snapshot_restored AFTER UPDATE ON rds_resources
+        WHEN NEW.kind='db' AND OLD.document->>'DBInstanceStatus'='creating'
+            AND NEW.document->>'DBInstanceStatus'='available' AND OLD.document->>'$.Local.RestoreSnapshotId' IS NOT NULL BEGIN
+        INSERT INTO rds_events(account,region,source,name,arn,time,category,message,pending_event)
+        SELECT account,region,'db-snapshot',name,document->>'DBSnapshotArn',CAST(unixepoch('subsec')*1000 AS INTEGER),
+            'restoration',printf('Restored from snapshot %s.',name),43
+        FROM rds_resources WHERE account=NEW.account AND region=NEW.region AND kind='snapshot'
+            AND document->>'$.Local.Id'=OLD.document->>'$.Local.RestoreSnapshotId';
+        END;")?;
+    for (kind, failed, canceled, label) in [
+        ("snapshot", 159, 160, "snapshot"),
+        ("cluster-snapshot", 162, 163, "cluster snapshot"),
+    ] {
+        db.execute_batch(&format!("DROP TRIGGER IF EXISTS rds_export_{key};
+            CREATE TRIGGER rds_export_{key} AFTER UPDATE ON rds_resources
+            WHEN NEW.kind='export-task' AND NEW.document->>'SourceArn' LIKE '%:{kind}:%'
+                AND OLD.document->>'Status' IS NOT NEW.document->>'Status'
+                AND NEW.document->>'Status' IN ('FAILED','CANCELED') BEGIN
+            INSERT INTO rds_events(account,region,source,name,arn,time,category,message,pending_event)
+            SELECT NEW.account,NEW.region,'db-{kind}',substr(arn,instr(arn,':{kind}:')+length(':{kind}:')),arn,
+                CAST(unixepoch('subsec')*1000 AS INTEGER),'notification',
+                CASE status WHEN 'FAILED' THEN 'The {label} export task failed.' ELSE 'The {label} export task was canceled.' END,
+                CASE status WHEN 'FAILED' THEN {failed} ELSE {canceled} END
+            FROM (SELECT NEW.document->>'SourceArn' AS arn,NEW.document->>'Status' AS status);
+            END;",key=kind.replace('-',"_")))?;
+    }
+    // Custom endpoints report under their parent, including after a proxy rename.
+    for (operation, code, category, message) in [
+        (
+            "INSERT",
+            206,
+            "creation",
+            "RDS created endpoint %s for DB proxy %s.",
+        ),
+        (
+            "UPDATE",
+            207,
+            "configuration change",
+            "RDS modified the end point of the DB proxy %s.",
+        ),
+        (
+            "DELETE",
+            208,
+            "deletion",
+            "RDS deleted endpoint %s for DB proxy %s.",
+        ),
+    ] {
+        let row = if operation == "DELETE" { "OLD" } else { "NEW" };
+        let (changed, args) = if operation == "UPDATE" {
+            (
+                " AND (OLD.document->>'DBProxyEndpointName' IS NOT NEW.document->>'DBProxyEndpointName' OR OLD.document->>'VpcSecurityGroupIds' IS NOT NEW.document->>'VpcSecurityGroupIds')",
+                String::new(),
+            )
+        } else {
+            ("", format!("{row}.document->>'DBProxyEndpointName',"))
+        };
+        db.execute_batch(&format!("DROP TRIGGER IF EXISTS rds_proxy_endpoint_{operation};
+            CREATE TRIGGER rds_proxy_endpoint_{operation} AFTER {operation} ON rds_resources
+            WHEN {row}.kind='db-proxy-endpoint' AND {row}.document->>'IsDefault'=0{changed} BEGIN
+            INSERT INTO rds_events(account,region,source,name,arn,time,category,message,pending_event)
+            SELECT account,region,'db-proxy',document->>'DBProxyName',document->>'DBProxyArn',
+                CAST(unixepoch('subsec')*1000 AS INTEGER),'{category}',printf('{message}',{args}document->>'DBProxyName'),{code}
+            FROM rds_resources WHERE account={row}.account AND region={row}.region AND kind='db-proxy' AND name={row}.document->>'$.Local.ProxyId';
+            END;"))?;
     }
     // Aurora data group events follow the identifier across cluster moves.
     // https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-data-groups-reference.html
@@ -409,6 +513,9 @@ pub(super) async fn publish(
                 "db-instance" => ("RDS DB Instance Event", "DB_INSTANCE"),
                 "db-cluster" => ("RDS DB Cluster Event", "DB_CLUSTER"),
                 "data-group" => ("RDS Data Group Event", "DATA_GROUP"),
+                "db-snapshot" => ("RDS DB Snapshot Event", "SNAPSHOT"),
+                "db-cluster-snapshot" => ("RDS DB Cluster Snapshot Event", "CLUSTER_SNAPSHOT"),
+                "db-proxy" => ("RDS DB Proxy Event", "DB_PROXY"),
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
             let event = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),

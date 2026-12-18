@@ -96,9 +96,20 @@ pub fn put_rds_event(store: &Store, ctx: &Context, event: &Value) -> Result<Valu
         "DATA_GROUP" if name.starts_with("dg-") => ("data-group", "RDS Data Group Event"),
         "DB_INSTANCE" => ("db", "RDS DB Instance Event"),
         "DB_CLUSTER" => ("cluster", "RDS DB Cluster Event"),
+        "SNAPSHOT" => ("snapshot", "RDS DB Snapshot Event"),
+        "CLUSTER_SNAPSHOT" => ("cluster-snapshot", "RDS DB Cluster Snapshot Event"),
+        "DB_PROXY" => ("db-proxy", "RDS DB Proxy Event"),
         _ => return Err(invalid("Invalid RDS event source")),
     };
-    let arn = format!("arn:{}:rds:{}:{}:{resource}:{name}", ctx.partition(), ctx.region, ctx.account);
+    // A proxy ARN uses its immutable resource ID, even when the public name changes.
+    let id = if resource == "db-proxy" {
+        required(detail, "SourceArn")?.rsplit(':').next()
+            .filter(|id| id.starts_with("prx-") && id.len() > 4)
+            .ok_or_else(|| invalid("Invalid RDS proxy ARN"))?
+    } else {
+        name
+    };
+    let arn = format!("arn:{}:rds:{}:{}:{resource}:{id}", ctx.partition(), ctx.region, ctx.account);
     if event["source"] != "aws.rds" || event["version"] != "0"
         || event["account"] != ctx.account || event["region"] != ctx.region
         || event["detail-type"] != kind

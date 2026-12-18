@@ -72,7 +72,7 @@ pub(super) async fn dispatch(
             let mut db = store.lock()?;
             let tx = db.transaction()?;
             tx.execute(
-                "UPDATE rds_resources SET document=json_set(document,'$.Status','failed') WHERE kind=?1 AND json_extract(document,'$.Status')='copying' AND json_extract(document,'$.Local.CopySnapshotId')=?2",
+                "UPDATE rds_resources SET document=json_set(document,'$.Status','failed','$.Local.CopyCanceled',1) WHERE kind=?1 AND json_extract(document,'$.Status')='copying' AND json_extract(document,'$.Local.CopySnapshotId')=?2",
                 params![kind, required(&doc["Local"], "Id")?],
             )?;
             save(&tx, ctx, kind, &name, &doc)?;
