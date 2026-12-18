@@ -1018,6 +1018,8 @@ impl Store {
             connection.execute("ALTER TABLE s3_objects ADD COLUMN restored_until INTEGER", [])?;
         }
         #[cfg(feature = "s3")]
+        connection.execute("CREATE INDEX IF NOT EXISTS s3_restore_expiry ON s3_objects(restored_until) WHERE restored_until IS NOT NULL", [])?;
+        #[cfg(feature = "s3")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('s3_objects') WHERE name='access_tier')", [], |row| row.get::<_, bool>(0))? {
             connection.execute("ALTER TABLE s3_objects ADD COLUMN access_tier TEXT", [])?;
         }

@@ -121,7 +121,9 @@ def test_legacy_storage_state_upgrade_preserves_objects_and_unfinished_uploads(e
     upload=api.create_multipart_upload(Bucket='storage-bucket',Key='pending')['UploadId']
     part=api.upload_part(Bucket='storage-bucket',Key='pending',UploadId=upload,PartNumber=1,Body=b'part')
     process.kill();process.wait(timeout=10)
-    with sqlite3.connect(database) as db: db.execute('ALTER TABLE s3_objects DROP COLUMN restored_until')
+    with sqlite3.connect(database) as db:
+        db.execute('DROP INDEX s3_restore_expiry')
+        db.execute('ALTER TABLE s3_objects DROP COLUMN restored_until')
     emulator()
     assert api.get_object(Bucket='storage-bucket',Key='data')['Body'].read()==b'old data'
     api.complete_multipart_upload(Bucket='storage-bucket',Key='pending',UploadId=upload,MultipartUpload={'Parts':[{'PartNumber':1,'ETag':part['ETag']}]})

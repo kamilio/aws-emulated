@@ -90,6 +90,10 @@ pub(super) fn parse(ctx: &Context, body: &[u8]) -> Result<(Vec<Target>, bool), E
                     | "s3:ObjectRemoved:*"
                     | "s3:ObjectRemoved:Delete"
                     | "s3:ObjectRemoved:DeleteMarkerCreated"
+                    | "s3:ObjectRestore:*"
+                    | "s3:ObjectRestore:Post"
+                    | "s3:ObjectRestore:Completed"
+                    | "s3:ObjectRestore:Delete"
                     | "s3:ObjectAnnotation:*"
                     | "s3:ObjectAnnotation:Put"
                     | "s3:ObjectAnnotation:Delete"
@@ -309,6 +313,8 @@ pub(super) fn configuration(
 pub(super) enum Event<'a> {
     Standard(&'a str),
     Copy(bool),
+    RestorePost(&'a str),
+    RestoreCompleted(&'a str, Option<i64>),
     PutAnnotation(&'a str, usize, &'a str),
     DeleteAnnotation(&'a str),
     Retention(Option<&'a str>, Option<&'a str>),
@@ -342,6 +348,8 @@ pub(super) fn emit(
     let (targets, eventbridge) = parse(&ctx, configuration.as_bytes())?;
     let event = match change {
         Event::Standard(name) => name,
+        Event::RestorePost(_) => "ObjectRestore:Post",
+        Event::RestoreCompleted(..) => "ObjectRestore:Completed",
         Event::Copy(_) => "ObjectCreated:Copy",
         Event::PutAnnotation(..) => "ObjectAnnotation:Put",
         Event::DeleteAnnotation(_) => "ObjectAnnotation:Delete",
@@ -381,7 +389,12 @@ pub(super) fn emit(
         record["lifecycleEventData"] = json!({"transitionEventData":{"destinationStorageClass":class}});
     }
     if let Some(tier) = &access_tier { record["intelligentTieringEventData"] = json!({"destinationAccessTier":tier}); }
-    if lifecycle || intelligent {
+    let restore = event.starts_with("ObjectRestore:");
+    if restore {
+        record["s3"]["object"].as_object_mut().unwrap().remove("sequencer");
+    }
+    let service_event = lifecycle || intelligent || matches!(event, "ObjectRestore:Completed" | "ObjectRestore:Delete");
+    if service_event {
         record["userIdentity"]["principalId"] = json!("s3.amazonaws.com");
         record["requestParameters"] = json!({"sourceIPAddress":"s3.amazonaws.com"});
     }
@@ -401,7 +414,14 @@ pub(super) fn emit(
         Event::Retention(mode, until) => {
             record["objectRetentionEventData"] = json!({"mode":mode,"retainUntilDate":until});
         }
-        Event::Standard(_) => {}
+        Event::RestoreCompleted(source, expiry) => {
+            let mut data = json!({"lifecycleRestoreStorageClass":source});
+            if let Some(until) = expiry {
+                data["lifecycleRestorationExpiryTime"] = json!(timestamp(until));
+            }
+            record["glacierEventData"] = json!({"restoreEventData":data});
+        }
+        Event::RestorePost(_) | Event::Standard(_) => {}
     }
     if eventbridge {
         let deleted = event.starts_with("ObjectRemoved:") || event.starts_with("LifecycleExpiration:");
@@ -417,7 +437,7 @@ pub(super) fn emit(
             _ => "DeleteObject",
         };
         let mut detail = json!({"version":"0","bucket":{"name":bucket},"object":{"key":key,"sequencer":record["s3"]["object"]["sequencer"]},"request-id":record["responseElements"]["x-amz-request-id"],"requester":ctx.account,"reason":reason});
-        if lifecycle || intelligent {
+        if service_event {
             detail["requester"] = json!("s3.amazonaws.com");
         }
         if config.get("versioning").is_some() {
@@ -431,7 +451,11 @@ pub(super) fn emit(
             detail["destination-access-tier"] = json!(tier);
             detail.as_object_mut().expect("detail").remove("reason");
         }
-        if tagging || matches!(change, Event::Retention(..)) {
+        if restore {
+            detail["event-version"] = json!("1.3");
+            detail["object"].as_object_mut().unwrap().remove("sequencer");
+        }
+        if tagging || restore || matches!(change, Event::Retention(..)) {
             detail.as_object_mut().expect("detail").remove("reason");
         }
         if let Some(class) = &storage_class {
@@ -465,6 +489,18 @@ pub(super) fn emit(
                 detail["object-retention-event-data"] = json!({"mode":mode,"retain-until-date":until});
                 "Object Retention Updated"
             }
+            Event::RestorePost(source) => {
+                detail["source-storage-class"] = json!(source);
+                "Object Restore Initiated"
+            }
+            Event::RestoreCompleted(source, expiry) => {
+                detail["source-storage-class"] = json!(source);
+                if let Some(until) = expiry {
+                    detail["restore-expiry-time"] = json!(timestamp(until));
+                }
+                "Object Restore Completed"
+            }
+            Event::Standard("ObjectRestore:Delete") => "Object Restore Expired",
             _ if deleted => "Object Deleted",
             _ if transition => "Object Storage Class Changed",
             _ if intelligent => "Object Access Tier Changed",

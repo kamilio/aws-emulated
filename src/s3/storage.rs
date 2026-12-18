@@ -161,6 +161,7 @@ pub(super) fn restore(
     method: &Method,
     bucket: &str,
     key: &str,
+    config: &Value,
     query: &BTreeMap<String, String>,
     body: &[u8],
 ) -> Result<Response, Error> {
@@ -222,11 +223,17 @@ pub(super) fn restore(
         }
         return Ok(result);
     }
-    let days = restore_days(body, class(&object.headers))?;
+    let source = class(&object.headers);
+    let days = restore_days(body, source)?;
+    let emit = |change| notifications::emit(
+        db, bucket, key, config, change, &object.version, Some((object.size, &object.etag)),
+    );
     if class(&object.headers) == "INTELLIGENT_TIERING" && tiering::archived(object.access_tier.as_deref()) {
         let document=xml(body)?;
         if object.access_tier.as_deref()==Some("DEEP_ARCHIVE_ACCESS") && document.descendants().any(|n|n.has_tag_name("Tier")&&n.text()==Some("Expedited")) {return Err(invalid("Expedited retrievals are not supported for deep archive access"));}
+        emit(notifications::Event::RestorePost(source))?;
         tiering::access(db,bucket,key,&object)?;
+        emit(notifications::Event::RestoreCompleted(source, None))?;
         return response(StatusCode::ACCEPTED,&[],Vec::new());
     }
     if !matches!(class(&object.headers), "GLACIER" | "DEEP_ARCHIVE") {
@@ -246,17 +253,70 @@ pub(super) fn restore(
     if chrono::DateTime::from_timestamp(until, 0).is_none() {
         return Err(malformed());
     }
+    let active = object.restored_until.is_some_and(|expiry| expiry > at.timestamp());
+    if !active {
+        if object.restored_until.is_some() {
+            emit(notifications::Event::Standard("ObjectRestore:Delete"))?;
+        }
+        emit(notifications::Event::RestorePost(source))?;
+    }
     db.execute(
         "UPDATE s3_objects SET restored_until=?4 WHERE bucket=?1 AND key=?2 AND version=?3",
         params![bucket, key, object.version, until],
     )?;
-    let status = if object
-        .restored_until
-        .is_some_and(|until| until > at.timestamp())
-    {
+    let status = if active {
         StatusCode::OK
     } else {
+        emit(notifications::Event::RestoreCompleted(source, Some(until)))?;
         StatusCode::ACCEPTED
     };
     response(status, &[("x-amz-version-id", object.version)], Vec::new())
+}
+
+/// Clear expired temporary copies and enqueue their notifications atomically.
+pub(super) fn expire_restores(db: &Connection) -> Result<(), Error> {
+    let mut tx = db.unchecked_transaction()?;
+    let rows = {
+        let mut statement = tx.prepare(
+            "SELECT id,bucket,key,version,coalesce(size,length(body)),etag FROM s3_objects WHERE restored_until IS NOT NULL AND restored_until<=?1 AND deleted=0 ORDER BY restored_until LIMIT 256",
+        )?;
+        statement
+            .query_map([now()], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut failure = None;
+    for (id, bucket, key, version, size, etag) in rows {
+        let configuration: String = tx.query_row(
+            "SELECT configuration FROM s3_buckets WHERE name=?1",
+            [&bucket],
+            |row| row.get(0),
+        )?;
+        let config: Value = serde_json::from_str(&configuration)?;
+        let item = tx.savepoint()?;
+        if let Err(error) = notifications::emit(
+            &item,
+            &bucket,
+            &key,
+            &config,
+            notifications::Event::Standard("ObjectRestore:Delete"),
+            &version,
+            Some((size as usize, &etag)),
+        ) {
+            failure.get_or_insert(error);
+            continue;
+        }
+        item.execute("UPDATE s3_objects SET restored_until=NULL WHERE id=?1", [id])?;
+        item.commit()?;
+    }
+    tx.commit()?;
+    failure.map_or(Ok(()), Err)
 }

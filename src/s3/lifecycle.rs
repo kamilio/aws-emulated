@@ -440,7 +440,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
         names
     };
     let mut count = 0;
-    let mut failure = None;
+    let mut failure = storage::expire_restores(&*store.lock()?).err();
     for bucket in buckets {
         // Roll back failed notifications and object mutations together. Other
         // buckets can still make progress and the next tick retries the failure.

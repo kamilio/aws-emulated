@@ -1225,7 +1225,7 @@ fn object_operation(
     }
     if query.contains_key("annotation") {return annotations::handle(db,method,bucket,key,config,query,headers,body,prepared);}
     if query.contains_key("restore") {
-        return storage::restore(db, method, bucket, key, query, body);
+        return storage::restore(db, method, bucket, key, config, query, body);
     }
     if query.contains_key("acl") {
         return acl::object(db, method, bucket, key, query, headers, config, body);
