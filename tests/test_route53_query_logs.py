@@ -94,3 +94,27 @@ def test_private_zone_rejected_and_public_subnet_logged(emulator):
     assert values(dns.query.udp(request, host, port=port, timeout=5))
     events = logs.get_log_events(logGroupName=GROUP, logStreamName=public + '/LOC1')['events']
     assert len(events) == 1 and events[0]['message'].endswith(' 192.0.2.0/24')
+
+
+def test_public_query_log_only_receives_retried_names(emulator):
+    from test_route53_fallback import resolve
+
+    _, endpoint, _ = emulator()
+    api, logs = client(endpoint), sdk(endpoint, 'logs')
+    logs.create_log_group(logGroupName=GROUP)
+    vpc = {'VPCId': sdk(endpoint, 'ec2').create_vpc(CidrBlock='10.88.0.0/16')['Vpc']['VpcId'],
+           'VPCRegion': 'us-east-1'}
+    public = zone(api, 'split.test')
+    api.create_query_logging_config(HostedZoneId=public, CloudWatchLogsLogGroupArn=ARN)
+    private = api.create_hosted_zone(Name='split.test', CallerReference='internal', VPC=vpc,
+        HostedZoneConfig={'HostedZoneTier': 'ADVANCED'}, EnablePublicDNSFallback=True)['HostedZone']['Id']
+    change(api, private, ('CREATE', record('internal.split.test')),
+           ('CREATE', record('alias.split.test', 'CNAME', ('target.split.test.',))))
+    change(api, public, ('CREATE', record('target.split.test')))
+    assert values(resolve(endpoint, vpc, 'internal.split.test')) == {'192.0.2.10'}
+    assert not values(resolve(endpoint, vpc, 'internal.split.test', 'AAAA'))
+    assert values(resolve(endpoint, vpc, 'alias.split.test')) == {'target.split.test.', '192.0.2.10'}
+    assert not values(resolve(endpoint, vpc, 'missing.split.test'))
+    rows = logs.get_log_events(logGroupName=GROUP, logStreamName=public + '/LOC1')['events']
+    assert [row['message'].split()[3:6] for row in rows] == [
+        ['target.split.test', 'A', 'NOERROR'], ['missing.split.test', 'A', 'NXDOMAIN']]

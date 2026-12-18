@@ -284,8 +284,8 @@ async fn query(
     Some(reply)
 }
 
-/// Resolve in a VPC, using the host's DNS servers only outside visible zones.
-/// Private negative answers never fall back to public DNS. No answers are cached.
+/// Resolve in a VPC. Public lookups use local public zones before host DNS.
+/// Only private NXDOMAIN can opt into public fallback. No answers are cached.
 pub async fn resolve(
     store: &Store,
     account: &str,

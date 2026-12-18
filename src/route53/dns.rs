@@ -48,9 +48,17 @@ pub(crate) fn visible_zones(
     })
     .collect()
 }
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Normal,
+    Public,
+    Zone(&'a str),
+}
+
 struct Resolver<'a> {
     region: &'a str,
-    first_zone: std::cell::OnceCell<String>,
+    #[cfg(feature = "logs")]
+    first_public_zone: std::cell::OnceCell<(String, Name)>,
     origin: std::cell::OnceCell<&'static geo::Origin>,
     db: &'a Connection,
     account: &'a str,
@@ -127,15 +135,15 @@ impl Resolver<'_> {
     fn zone(
         &self,
         name: &str,
-        forced: Option<&str>,
-    ) -> Result<Option<(String, Vec<Value>)>, Error> {
-        let Some((id, zone_name, _)) = selected_zone(
+        scope: Scope<'_>,
+    ) -> Result<Option<(String, Vec<Value>, bool)>, Error> {
+        let Some((id, zone_name, doc)) = selected_zone(
             self.db,
             self.account,
             self.vpc,
-            self.private_zones,
+            self.private_zones && !matches!(scope, Scope::Public),
             name,
-            forced,
+            match scope { Scope::Zone(id) => Some(id), _ => None },
         )?
         else {
             return Ok(None);
@@ -292,8 +300,16 @@ impl Resolver<'_> {
             selected.truncate(if policy == "MULTIVALUE" { 8 } else { 1 });
             records.extend(selected.into_iter().map(|v| v["record"].clone()));
         }
-        let _ = self.first_zone.set(id);
-        Ok(Some((zone_name, records)))
+        #[cfg(feature = "logs")]
+        if doc["Config"]["PrivateZone"] != true && self.first_public_zone.get().is_none() {
+            let owner = Name::from_ascii(name).map_err(|_| invalid("Invalid DNS name"))?;
+            let _ = self.first_public_zone.set((id, owner));
+        }
+        let fallback = self.vpc.is_some()
+            && matches!(scope, Scope::Normal)
+            && doc["Config"]["PrivateZone"] == true
+            && doc["Features"]["PublicDNSFallbackStatus"] == "ENABLED";
+        Ok(Some((zone_name, records, fallback)))
     }
     fn negative(&self, zone: &str, records: &[Value], response: &mut Message) -> Result<(), Error> {
         if let Some(soa) = records
@@ -334,7 +350,7 @@ impl Resolver<'_> {
                 &Name::from_ascii(target_name)
                     .map_err(|_| Error::internal("Invalid alias target"))?,
                 kind,
-                Some(zone),
+                Scope::Zone(zone),
                 response,
                 depth + 1,
             )?;
@@ -404,7 +420,7 @@ impl Resolver<'_> {
         &self,
         name: &Name,
         kind: RecordType,
-        forced: Option<&str>,
+        scope: Scope<'_>,
         response: &mut Message,
         depth: u8,
     ) -> Result<(), Error> {
@@ -412,8 +428,8 @@ impl Resolver<'_> {
             return Err(Error::internal("DNS alias or CNAME chain exceeds 16 links"));
         }
         let query = format!("{}.", name.to_lowercase().to_ascii().trim_end_matches('.'));
-        let Some((zone, records)) = self.zone(&query, forced)? else {
-            if forced.is_some() {
+        let Some((zone, records, fallback)) = self.zone(&query, scope)? else {
+            if matches!(scope, Scope::Zone(_)) {
                 return Err(Error::internal("Missing alias target zone"));
             }
             if response.answers.is_empty() {
@@ -518,7 +534,7 @@ impl Resolver<'_> {
         {
             return self.negative(&zone, &records, response);
         }
-        if forced.is_some() && depth > 0 {
+        if matches!(scope, Scope::Zone(_)) && depth > 0 {
             return Err(Error::internal("Alias target has no matching record type"));
         }
         if kind != RecordType::CNAME
@@ -533,10 +549,14 @@ impl Resolver<'_> {
                 Some(RData::CNAME(c)) => c.0.clone(),
                 _ => return Err(Error::internal("Invalid CNAME")),
             };
-            self.resolve(&target, kind, None, response, depth + 1)?;
+            self.resolve(&target, kind, Scope::Normal, response, depth + 1)?;
             return Ok(());
         }
         if !exists(&query) && owned.is_empty() {
+            // Only NXDOMAIN retries public DNS. A CNAME target starts a fresh VPC lookup.
+            if fallback {
+                return self.resolve(name, kind, Scope::Public, response, depth);
+            }
             response.metadata.response_code = ResponseCode::NXDomain;
         }
         self.negative(&zone, &records, response)
@@ -585,7 +605,8 @@ pub(super) fn test_answer(db: &Connection, ctx: &Context, query: &Value) -> Resu
         return Err(invalid("Invalid RecordType"));
     }
     let resolver = Resolver {
-        first_zone: Default::default(),
+        #[cfg(feature = "logs")]
+        first_public_zone: Default::default(),
         origin: Default::default(),
         db,
         account: &ctx.account,
@@ -602,7 +623,7 @@ pub(super) fn test_answer(db: &Connection, ctx: &Context, query: &Value) -> Resu
     resolver.resolve(
         &Name::from_ascii(&name).map_err(|_| invalid("Invalid record name"))?,
         kind,
-        Some(id(identifier)),
+        Scope::Zone(id(identifier)),
         &mut response,
         0,
     )?;
@@ -633,7 +654,8 @@ pub(crate) fn lookup(
         _ => None,
     };
     let resolver = Resolver {
-        first_zone: Default::default(),
+        #[cfg(feature = "logs")]
+        first_public_zone: Default::default(),
         origin: Default::default(),
         db,
         subnet,
@@ -643,11 +665,13 @@ pub(crate) fn lookup(
         private_zones,
     };
     let query = &request.queries[0];
-    let result = resolver.resolve(&query.name, query.query_type, None, response, 0);
+    let result = resolver.resolve(&query.name, query.query_type, Scope::Normal, response, 0);
     #[cfg(feature = "logs")]
-    if let Some(zone) = resolver.first_zone.get() {
+    if let Some((zone, owner)) = resolver.first_public_zone.get() {
+        let mut query = query.clone();
+        query.name = owner.clone();
         let code = if result.is_err() { ResponseCode::ServFail } else { response.metadata.response_code };
-        if let Err(error) = query_logs::record(db, account, zone, query, code, tcp, subnet) {
+        if let Err(error) = query_logs::record(db, account, zone, &query, code, tcp, subnet) {
             tracing::debug!(%error, "DNS query log delivery failed");
         }
     }

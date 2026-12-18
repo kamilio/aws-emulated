@@ -28,6 +28,11 @@ fn zone_view(db: &Connection, zone: &Value) -> Result<Value, Error> {
     if zone["Config"].get("HostedZoneTier").is_none() {
         set_tier(&mut zone,"STANDARD")?;
     }
+    if zone["Config"]["PrivateZone"] == true
+        && zone["Features"].get("PublicDNSFallbackStatus").is_none()
+    {
+        zone["Features"]["PublicDNSFallbackStatus"] = json!("DISABLED");
+    }
     if let Some(start) = zone["Features"]["ChangeHistory"]["RetentionStartsAt"].as_str() {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(365)).to_rfc3339_opts(chrono::SecondsFormat::Millis,true);
         if start < cutoff.as_str() {
@@ -768,6 +773,13 @@ pub(crate) fn dispatch(
             let mut zone = json!({"Id":format!("/hostedzone/{identifier}"),"Name":name,"CallerReference":reference,"Config":{"PrivateZone":vpc.is_some(),"Comment":text(&input["HostedZoneConfig"],"Comment")},"ResourceRecordSetCount":2});
             let tier = input["HostedZoneConfig"]["HostedZoneTier"].as_str().unwrap_or("STANDARD");
             set_tier(&mut zone,tier)?;
+            let fallback = boolean(input, "EnablePublicDNSFallback", false)?;
+            if fallback && (vpc.is_none() || tier != "ADVANCED") {
+                return Err(invalid("Public DNS fallback requires an ADVANCED private hosted zone"));
+            }
+            if vpc.is_some() {
+                zone["Features"]["PublicDNSFallbackStatus"] = json!(if fallback { "ENABLED" } else { "DISABLED" });
+            }
             let delegation = if input.get("DelegationSetId").is_some() {
                 delegation::for_zone(db, ctx, required(input, "DelegationSetId")?, &name)?
             } else {
@@ -813,6 +825,11 @@ pub(crate) fn dispatch(
             let (mut zone, private) = load(db, ctx, identifier)?;
             let tier = required(input,"HostedZoneTier")?;
             if boolean(input,"DryRun",false)? { return Err(Error::unsupported("UpdateHostedZoneTier DryRun")); }
+            if tier == "STANDARD"
+                && matches!(text(&zone["Features"], "PublicDNSFallbackStatus"), "ENABLED" | "ENABLING" | "DISABLING")
+            {
+                return Err(invalid("Disable public DNS fallback before changing to STANDARD"));
+            }
             if zone["Config"]["HostedZoneTier"] != tier {
                 set_tier(&mut zone,tier)?;
                 if tier == "STANDARD" {
@@ -830,12 +847,32 @@ pub(crate) fn dispatch(
             "ListResourceRecordSetChanges",history::read(db,ctx,identifier,None,true,query)?),
         ("POST", ["hostedzone", identifier, "features"]) => {
             let (mut zone, private) = load(db, ctx, identifier)?;
-            if zone["Config"]["PrivateZone"] == true || input.get("EnableAcceleratedRecovery").is_none() {
-                return Err(invalid("Specify EnableAcceleratedRecovery for a public hosted zone"));
+            if input.get("ChangeGuardrails").is_some() {
+                return Err(Error::unsupported("Route 53 change guardrails"));
             }
-            let enabled = boolean(input, "EnableAcceleratedRecovery", false)?;
+            if boolean(input, "DryRun", false)? {
+                return Err(Error::unsupported("UpdateHostedZoneFeatures DryRun"));
+            }
+            if input.get("EnableAcceleratedRecovery").is_none()
+                && input.get("EnablePublicDNSFallback").is_none()
+            {
+                return Err(invalid("Specify a hosted zone feature to update"));
+            }
+            if input.get("EnableAcceleratedRecovery").is_some() {
+                if zone["Config"]["PrivateZone"] == true {
+                    return Err(invalid("Accelerated recovery requires a public hosted zone"));
+                }
+                let enabled = boolean(input, "EnableAcceleratedRecovery", false)?;
+                zone["Features"]["AcceleratedRecoveryStatus"] = json!(if enabled { "ENABLED" } else { "DISABLED" });
+            }
+            if input.get("EnablePublicDNSFallback").is_some() {
+                if zone["Config"]["PrivateZone"] != true || zone["Config"]["HostedZoneTier"] != "ADVANCED" {
+                    return Err(invalid("Public DNS fallback requires an ADVANCED private hosted zone"));
+                }
+                let enabled = boolean(input, "EnablePublicDNSFallback", false)?;
+                zone["Features"]["PublicDNSFallbackStatus"] = json!(if enabled { "ENABLED" } else { "DISABLED" });
+            }
             // Local changes commit synchronously in the single Route 53 store.
-            zone["Features"]["AcceleratedRecoveryStatus"] = json!(if enabled { "ENABLED" } else { "DISABLED" });
             save(db, &zone, &private)?;
             ("UpdateHostedZoneFeatures", json!({}))
         }

@@ -277,3 +277,32 @@ def test_shared_zone_answers_follow_the_vpc_owner_across_restarts(services, tmp_
     guest.disassociate_vpc_from_hosted_zone(HostedZoneId=zone, VPC=remote)
     assert not resolve()
     assert resolve(accounts[0], home) == {'192.0.2.99'}
+
+
+def test_private_fallback_applies_to_later_vpc_associations(independent, services):
+    import dns.message
+    import dns.rcode
+    from test_ecs_discovered_dns import rpc
+
+    api, ec2, source, target, _, _, _ = independent
+    home, other = vpc(ec2), vpc(ec2)
+    zone = api.create_hosted_zone(Name='split.test', CallerReference='private', VPC=home,
+        HostedZoneConfig={'HostedZoneTier': 'ADVANCED'}, EnablePublicDNSFallback=True)['HostedZone']
+    assert zone['Features']['PublicDNSFallbackStatus'] == 'ENABLED'
+    public = api.create_hosted_zone(Name='split.test', CallerReference='public')['HostedZone']['Id']
+    change(api, public, ('CREATE', record('www.split.test')))
+    api.associate_vpc_with_hosted_zone(HostedZoneId=zone['Id'], VPC=other)
+    target.terminate()
+    target.wait(timeout=10)
+    source.terminate()
+    source.wait(timeout=10)
+    _, address, _ = services('route53')
+
+    def lookup(network):
+        response = rpc(address, 'ResolveVpcDns', network['VPCId'], 'www.split.test').json()
+        assert response['Zone'] == {'Name': 'split.test.', 'PrivateZone': True}
+        return dns.message.from_wire(bytes(response['Packet']))
+
+    assert values(lookup(home)) == values(lookup(other)) == {'192.0.2.10'}
+    client(address).update_hosted_zone_features(HostedZoneId=zone['Id'], EnablePublicDNSFallback=False)
+    assert lookup(home).rcode() == lookup(other).rcode() == dns.rcode.NXDOMAIN

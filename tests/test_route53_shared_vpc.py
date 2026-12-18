@@ -175,3 +175,24 @@ def test_pending_authorization_quota_and_cursor_after_deletion(shared_vpc):
     assert second['VPCs'] == [target(i) for i in range(50, 100)]
     owner.create_vpc_association_authorization(HostedZoneId=zone, VPC=target(1000))
     assert owner.list_vpc_association_authorizations(HostedZoneId=other)['VPCs'] == []
+
+
+def test_shared_private_zone_fallback_uses_vpc_accounts_public_catalog(shared_vpc):
+    import dns.message
+    from test_ecs_discovered_dns import rpc
+    from test_route53 import change, record
+    from test_route53_dns import values
+
+    _, owner, guest, zone, home, remote = shared_vpc
+    owner.update_hosted_zone_tier(HostedZoneId=zone, HostedZoneTier='ADVANCED')
+    owner.update_hosted_zone_features(HostedZoneId=zone, EnablePublicDNSFallback=True)
+    owner.create_vpc_association_authorization(HostedZoneId=zone, VPC=remote)
+    guest.associate_vpc_with_hosted_zone(HostedZoneId=zone, VPC=remote)
+    for api, network, account, address in [(owner, home, '111111111111', '192.0.2.1'),
+                                           (guest, remote, '222222222222', '192.0.2.2')]:
+        public = api.create_hosted_zone(Name='shared.internal', CallerReference='public')['HostedZone']['Id']
+        change(api, public, ('CREATE', record('www.shared.internal', values=(address,))))
+        result = rpc(api.meta.endpoint_url, 'ResolveVpcDns', network['VPCId'], 'www.shared.internal',
+                     account=account).json()
+        assert result['Zone']['PrivateZone']
+        assert values(dns.message.from_wire(bytes(result['Packet']))) == {address}
