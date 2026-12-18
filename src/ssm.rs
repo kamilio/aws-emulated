@@ -11,6 +11,8 @@ mod documents;
 mod calendar;
 mod automation;
 mod inventory;
+mod sync;
+mod inventory_export;
 mod instances;
 pub mod maintenance_windows;
 mod ops_metadata;
@@ -83,7 +85,7 @@ fn handle_inner(
 ) -> Result<Value, Error> {
     let decrypt = input["WithDecryption"] == true && !defer_decryption;
     let mut db = store.lock()?;
-    let tx = db.transaction()?;
+    let mut tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
         "StartAutomationExecution" | "StopAutomationExecution" | "SendAutomationSignal"
@@ -96,6 +98,7 @@ fn handle_inner(
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" if input["ResourceType"] == "MaintenanceWindow" => maintenance_windows::handle(&tx, ctx, action, input)?,
         "ListNodes" | "ListNodesSummary" => instances::list(&tx, ctx, action, input)?,
         "DescribeInstanceInformation" => instances::describe(&tx, ctx, input)?,
+        "CreateResourceDataSync" | "ListResourceDataSync" | "UpdateResourceDataSync" | "DeleteResourceDataSync" => sync::handle(&tx,ctx,action,input)?,
         "PutInventory" | "GetInventory" | "GetInventorySchema" | "ListInventoryEntries" | "DeleteInventory" | "DescribeInventoryDeletions" => inventory::handle(&tx, ctx, action, input)?,
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" if input["ResourceType"] == "Document" => documents::tags(&tx,ctx,action,input)?,
         "GetCalendarState" => calendar::state(&tx, ctx, input)?,
@@ -379,6 +382,9 @@ fn handle_inner(
         }
         _ => return Err(Error::unsupported(action)),
     };
+    if action == "PutInventory" || (action == "CreateResourceDataSync" && input.get("S3Destination").is_some()) {
+        inventory_export::deliver(&mut tx, ctx, input)?;
+    }
     tx.commit()?;
     Ok(result)
 }

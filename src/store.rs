@@ -2225,6 +2225,10 @@ impl Store {
                 account TEXT NOT NULL, region TEXT NOT NULL, action TEXT NOT NULL, token TEXT NOT NULL,
                 request TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(account,region,action,token)
             );
+            CREATE TABLE IF NOT EXISTS ssm_syncs(
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+                document TEXT NOT NULL, PRIMARY KEY(account,region,name,kind)
+            );
             CREATE TABLE IF NOT EXISTS ssm_inventory(
                 account TEXT NOT NULL, region TEXT NOT NULL, instance TEXT NOT NULL, kind TEXT NOT NULL,
                 document TEXT NOT NULL, PRIMARY KEY(account,region,instance,kind)
