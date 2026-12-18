@@ -96,3 +96,33 @@ def test_autoclaim_resumes_after_each_bounded_batch(streams, protocol):
     pending = connection.xpending_range(key, 'workers', '-', '+', 5)
     assert [row['message_id'] for row in pending] == ids
     assert all(row['consumer'] == b'replacement' and row['times_delivered'] == 2 for row in pending)
+
+
+@pytest.mark.parametrize('protocol', [2, 3])
+def test_autoclaim_resumes_after_empty_scan_batch(streams, protocol):
+    connection = streams['connect'](protocol)
+    key = '{jobs}:sparse-recovery'
+    connection.xgroup_create(key, 'workers', id='0', mkstream=True)
+    ids = [connection.xadd(key, {'job': i}, id=f'{i}-0') for i in range(1, 12)]
+    connection.xreadgroup('workers', 'lost', {key: '>'}, count=11)
+    # Only the last entry is old enough to claim; JUSTID preserves its counter.
+    assert connection.xclaim(key, 'workers', 'lost', 0, [ids[-1]],
+                             idle=600000, justid=True) == [ids[-1]]
+    # COUNT 1 scans at most ten pending entries, even when none is eligible.
+    cursor, entries, deleted = connection.xautoclaim(
+        key, 'workers', 'replacement', min_idle_time=300000, count=1)
+    assert cursor == ids[-1]
+    assert entries == [] and deleted == []
+    pending = connection.xpending_range(key, 'workers', '-', '+', 11)
+    assert [row['message_id'] for row in pending] == ids
+    assert all(row['consumer'] == b'lost' and row['times_delivered'] == 1 for row in pending)
+
+    cursor, entries, deleted = connection.xautoclaim(
+        key, 'workers', 'replacement', min_idle_time=300000, start_id=cursor, count=1)
+    assert cursor == b'0-0'
+    assert entries == [(ids[-1], {b'job': b'11'})] and deleted == []
+    pending = connection.xpending_range(key, 'workers', '-', '+', 11)
+    assert [row['message_id'] for row in pending] == ids
+    assert all(row['consumer'] == b'lost' and row['times_delivered'] == 1 for row in pending[:-1])
+    assert pending[-1]['consumer'] == b'replacement'
+    assert pending[-1]['times_delivered'] == 2
