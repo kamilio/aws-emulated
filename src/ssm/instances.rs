@@ -1,7 +1,7 @@
 use super::*;
 
 // Inventory is a metadata snapshot, not an agent heartbeat or registration record.
-// Do not synthesize ping, registration, association, or agent freshness fields.
+// Do not synthesize ping, registration, or agent freshness fields.
 pub(super) fn nodes(db: &Connection, ctx: &Context) -> Result<BTreeMap<String, Value>, Error> {
     selected(db, ctx, None)
 }
@@ -59,29 +59,161 @@ pub(super) fn selected(
     Ok(result)
 }
 
-pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    if input.get("Filters").is_some() && input.get("InstanceInformationFilterList").is_some() {
-        return Err(invalid(
-            "Filters and InstanceInformationFilterList cannot be combined",
-        ));
+fn compare(field: &str, actual: &str, op: &str, expected: &str) -> bool {
+    match op {
+        "BeginWith" => actual.starts_with(expected),
+        "LessThan" | "GreaterThan" => {
+            let ordering = if field == "AgentVersion" {
+                let version = |s: &str| {
+                    s.split('.')
+                        .map(str::parse::<u32>)
+                        .collect::<Result<Vec<_>, _>>()
+                };
+                let (Ok(a), Ok(b)) = (version(actual), version(expected)) else {
+                    return false;
+                };
+                a.cmp(&b)
+            } else {
+                actual.cmp(expected)
+            };
+            if op == "LessThan" {
+                ordering.is_lt()
+            } else {
+                ordering.is_gt()
+            }
+        }
+        _ => actual == expected,
     }
-    let legacy = input.get("InstanceInformationFilterList").is_some();
+}
+
+fn properties(node: &mut Value) {
+    for key in [
+        "SourceLocation",
+        "AvailabilityZone",
+        "Architecture",
+        "InstanceType",
+        "InstanceState",
+        "KeyName",
+    ] {
+        if node.get(key).is_none()
+            && let Some(value) = node["_NodeInfo"].get(key).cloned()
+        {
+            node[key] = value;
+        }
+    }
+    if let Some(name) = node["_Tags"].get("Name").cloned() {
+        node["Name"] = name;
+    }
+}
+
+#[cfg(feature = "ec2")]
+fn ec2_properties(
+    db: &Connection,
+    ctx: &Context,
+    nodes: &mut BTreeMap<String, Value>,
+) -> Result<(), Error> {
+    let mut query=db.prepare_cached(
+        "SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND id=?3"
+    )?;
+    for (id, node) in nodes {
+        if !id.starts_with("i-") {
+            continue;
+        }
+        let Some(raw) = query
+            .query_row(params![ctx.account, ctx.region, id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        else {
+            continue;
+        };
+        let instance: Value = serde_json::from_str(&raw)?;
+        for (key, value) in [
+            ("InstanceType", &instance["instanceType"]),
+            ("InstanceState", &instance["instanceState"]["name"]),
+            ("Architecture", &instance["architecture"]),
+            ("KeyName", &instance["keyName"]),
+            (
+                "AvailabilityZone",
+                &instance["placement"]["availabilityZone"],
+            ),
+        ] {
+            if value.is_string() {
+                node[key] = value.clone();
+            }
+        }
+        if let Some(time) = instance["launchTime"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        {
+            node["LaunchTime"] = json!(time.timestamp_millis() as f64 / 1000.);
+        }
+        for tag in instance["tagSet"].as_array().into_iter().flatten() {
+            if let (Some(key), Some(value)) = (tag["key"].as_str(), tag["value"].as_str()) {
+                node["_Tags"][key] = json!(value);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn describe(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let props = action == "DescribeInstanceProperties";
+    let (old, new, output, maximum) = if props {
+        (
+            "InstancePropertyFilterList",
+            "FiltersWithOperator",
+            "InstanceProperties",
+            1000,
+        )
+    } else {
+        (
+            "InstanceInformationFilterList",
+            "Filters",
+            "InstanceInformationList",
+            50,
+        )
+    };
+    let legacy = input.get(old).is_some();
+    if legacy && input.get(new).is_some() {
+        return Err(invalid("Cannot combine both filter lists"));
+    }
     let mut filters = Vec::new();
     let mut keys = BTreeSet::new();
     let mut tag_filters = false;
     let mut other_filters = false;
     let bad = || {
         Error::new(
-            "InvalidInstanceInformationFilterValue",
+            if props {
+                "InvalidInstancePropertyFilterValue"
+            } else {
+                "InvalidInstanceInformationFilterValue"
+            },
             "Invalid instance information filter",
         )
     };
-    if let Some(entries) = input.get(if legacy {
-        "InstanceInformationFilterList"
-    } else {
-        "Filters"
-    }) {
-        for filter in entries.as_array().ok_or_else(bad)? {
+    if let Some(entries) = input.get(if legacy { old } else { new }) {
+        for filter in entries
+            .as_array()
+            .filter(|v| !props || (1..=40).contains(&v.len()))
+            .ok_or_else(bad)?
+        {
+            let op = if props && !legacy {
+                filter["Operator"].as_str().unwrap_or("Equal")
+            } else {
+                "Equal"
+            };
+            if !matches!(
+                op,
+                "Equal" | "NotEqual" | "BeginWith" | "GreaterThan" | "LessThan"
+            ) {
+                return Err(bad());
+            }
             let key = filter[if legacy { "key" } else { "Key" }]
                 .as_str()
                 .ok_or_else(bad)?;
@@ -89,7 +221,7 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
                 .as_array()
                 .filter(|values| {
                     !values.is_empty()
-                        && values.len() <= 100
+                        && values.len() <= if props { 40 } else { 100 }
                         && values
                             .iter()
                             .all(|value| value.as_str().is_some_and(|s| !s.is_empty()))
@@ -105,9 +237,17 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
                 "ResourceType" => "ResourceType",
                 "SourceIds" if !legacy => "SourceId",
                 "SourceTypes" if !legacy => "SourceType",
-                "PingStatus" | "ActivationIds" | "IamRole" | "AssociationStatus" => {
+                "AssociationStatus" => key,
+                "DocumentName" if props => key,
+                "Name" | "InstanceType" | "InstanceState" | "Architecture" | "AvailabilityZone"
+                | "ComputerName" | "PlatformName" | "PlatformVersion" | "IPAddress"
+                    if props && !legacy =>
+                {
+                    key
+                }
+                "PingStatus" | "ActivationIds" | "IamRole" => {
                     return Err(Error::unsupported(
-                        "Inventory snapshots do not provide agent connectivity, activation, IAM role, or association status",
+                        "Inventory snapshots do not provide agent connectivity, activation or IAM role",
                     ));
                 }
                 "tag-key" if !legacy => key,
@@ -143,32 +283,68 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
             {
                 return Err(bad());
             }
-            filters.push((field, values));
+            if props
+                && key == "InstanceIds"
+                && op != "BeginWith"
+                && values
+                    .iter()
+                    .any(|v| !inventory::valid_node(v.as_str().unwrap()))
+            {
+                return Err(Error::new("InvalidInstanceId", "Invalid managed node ID"));
+            }
+            filters.push((field, op, values));
         }
     }
-    if tag_filters && other_filters {
+    if !props && tag_filters && other_filters {
         return Err(invalid(
             "Tag filters cannot be combined with other filter types",
         ));
     }
     let mut values = Vec::new();
-    for mut node in nodes(db, ctx)?.into_values() {
-        if !filters.iter().all(|(field, expected)| {
-            expected.iter().any(|value| {
-                if *field == "tag-key" {
-                    node["_Tags"].get(value.as_str().unwrap()).is_some()
-                } else if let Some(key) = field.strip_prefix("tag:") {
-                    node["_Tags"][key] == *value
+    let mut all = nodes(db, ctx)?;
+    associations::enrich(db, ctx, &mut all)?;
+    if props {
+        #[cfg(feature = "ec2")]
+        if !all.is_empty() {
+            ec2_properties(db, ctx, &mut all)?;
+        }
+        for node in all.values_mut() {
+            properties(node);
+        }
+    }
+    for mut node in all.into_values() {
+        if !filters.iter().all(|&(field, op, expected)| {
+            let found = expected.iter().any(|value| {
+                let check = |actual: &str| compare(field, actual, op, value.as_str().unwrap());
+                if field == "tag-key" {
+                    node["_Tags"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .any(|key| check(key))
+                } else if field == "DocumentName" {
+                    node["_Documents"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .any(check)
                 } else {
-                    node[*field] == *value
+                    let actual = if let Some(key) = field.strip_prefix("tag:") {
+                        &node["_Tags"][key]
+                    } else {
+                        &node[field]
+                    };
+                    actual.as_str().is_some_and(check)
                 }
-            })
+            });
+            found != (op == "NotEqual")
         }) {
             continue;
         }
-        node.as_object_mut().expect("node").remove("_Tags");
-        node.as_object_mut().expect("node").remove("_CaptureTime");
-        node.as_object_mut().expect("node").remove("_NodeInfo");
+        node.as_object_mut()
+            .unwrap()
+            .retain(|k, _| !k.starts_with('_'));
         values.push(node);
     }
     let mut paging = input.clone();
@@ -176,10 +352,10 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
         paging["MaxResults"] = json!(10);
     }
     if paging["MaxResults"].as_u64().is_none_or(|n| n < 5) {
-        return Err(invalid("MaxResults must be between 5 and 50"));
+        return Err(invalid("MaxResults must be at least 5"));
     }
-    let mut result = super::page(ctx, "DescribeInstanceInformation", &paging, values, 50)?;
-    result["InstanceInformationList"] = result
+    let mut result = super::page(ctx, action, &paging, values, maximum)?;
+    result[output] = result
         .as_object_mut()
         .expect("page")
         .remove("Parameters")

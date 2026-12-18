@@ -163,6 +163,11 @@ fn discover(
     for selector in selectors {
         match required(selector, "Key")? {
             "InstanceIds" | "AWS::EC2::Instance" if selector["Values"] == json!(["*"]) => {}
+            "InstanceIds"
+                if selector["Values"].as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .all(|id| id.as_str().is_some_and(inventory::valid_node))
+                }) => {}
             "tag-key" => {}
             key if key.starts_with("tag:") && key.len() > 4 => {}
             _ => return Err(invalid("Unsupported inventory selector")),

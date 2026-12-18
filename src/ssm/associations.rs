@@ -2,6 +2,8 @@ use super::*;
 mod history;
 mod nodes;
 
+pub(super) use nodes::enrich;
+
 pub(super) fn load(
     db: &Connection,
     ctx: &Context,

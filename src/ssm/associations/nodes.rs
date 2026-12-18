@@ -108,6 +108,20 @@ pub(super) fn report(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
 }
 
 fn status(db: &Connection, ctx: &Context, doc: &Value, id: &str) -> Result<Value, Error> {
+    let target = if doc.get("Status").is_none() {
+        match latest_run(db, ctx, doc)? {
+            Some(run) => history::targets(db, ctx, &run, Some(id))?
+                .into_iter()
+                .next(),
+            None => None,
+        }
+    } else {
+        None
+    };
+    Ok(node_status(doc, id, target.as_ref()))
+}
+
+fn node_status(doc: &Value, id: &str, target: Option<&Value>) -> Value {
     let mut result = json!({"InstanceId":id,"Status":"Pending"});
     for key in [
         "AssociationId",
@@ -127,17 +141,141 @@ fn status(db: &Connection, ctx: &Context, doc: &Value, id: &str) -> Result<Value
         if let Some(date) = doc.get("LastExecutionDate") {
             result["ExecutionDate"] = date.clone();
         }
-    } else if let Some(run) = latest_run(db, ctx, doc)? {
-        if let Some(target) = history::targets(db, ctx, &run, Some(id))?
-            .into_iter()
-            .next()
-        {
-            result["Status"] = target["Status"].clone();
-            result["DetailedStatus"] = target["DetailedStatus"].clone();
-            result["ExecutionDate"] = target["LastExecutionDate"].clone();
+    } else if let Some(target) = target {
+        result["Status"] = target["Status"].clone();
+        result["DetailedStatus"] = target["DetailedStatus"].clone();
+        result["ExecutionDate"] = target["LastExecutionDate"].clone();
+    }
+    result
+}
+
+fn target_type(db: &Connection, ctx: &Context, doc: &Value) -> Result<Value, Error> {
+    if doc.get("InstanceId").is_some() || doc["Targets"].as_array().is_none() {
+        return Ok(Value::Null);
+    }
+    let info = documents::handle(
+        db,
+        ctx,
+        "DescribeDocument",
+        &json!({"Name":doc["Name"],"DocumentVersion":doc["DocumentVersion"]}),
+    )?;
+    Ok(info["Document"]["TargetType"].clone())
+}
+
+fn selects(doc: &Value, node: &Value) -> bool {
+    doc["InstanceId"] == node["InstanceId"]
+        || doc["Targets"]
+            .as_array()
+            .is_some_and(|selectors| automation::matches_node(selectors, node))
+}
+
+fn matches_type(doc: &Value, kind: &Value, node: &Value) -> bool {
+    if doc["InstanceId"] == node["InstanceId"] {
+        return true;
+    }
+    match kind.as_str() {
+        Some("/AWS::EC2::Instance") => node["ResourceType"] == "EC2Instance",
+        Some("/AWS::SSM::ManagedInstance") => true,
+        _ => false,
+    }
+}
+
+pub(in crate::ssm) fn enrich(
+    db: &Connection,
+    ctx: &Context,
+    nodes: &mut BTreeMap<String, Value>,
+) -> Result<(), Error> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    for doc in current(db, ctx, None)? {
+        let selected: Vec<_> = if let Some(id) = doc["InstanceId"].as_str() {
+            nodes.get_mut(id).into_iter().collect()
+        } else {
+            nodes
+                .values_mut()
+                .filter(|node| selects(&doc, node))
+                .collect()
+        };
+        if selected.is_empty() {
+            continue;
+        }
+        let kind = target_type(db, ctx, &doc)?;
+        let run = if doc.get("Status").is_none() {
+            latest_run(db, ctx, &doc)?
+        } else {
+            None
+        };
+        let targets: BTreeMap<String, Value> = match run {
+            Some(run) => history::targets(db, ctx, &run, None)?
+                .into_iter()
+                .map(|target| Ok((required(&target, "ResourceId")?.to_owned(), target)))
+                .collect::<Result<_, Error>>()?,
+            None => BTreeMap::new(),
+        };
+        for node in selected {
+            let id = required(node, "InstanceId")?.to_owned();
+            if !matches_type(&doc, &kind, node) {
+                continue;
+            }
+            let status = node_status(&doc, &id, targets.get(&id));
+            let state = required(&status, "Status")?;
+            if node.get("AssociationOverview").is_none() {
+                node["AssociationOverview"] =
+                    json!({"InstanceAssociationStatusAggregatedCount":{}});
+                node["_Documents"] = json!([]);
+            }
+            let counts =
+                &mut node["AssociationOverview"]["InstanceAssociationStatusAggregatedCount"];
+            counts[state] = json!(counts[state].as_u64().unwrap_or(0) + 1);
+            let documents = node["_Documents"].as_array_mut().unwrap();
+            if !documents.contains(&doc["Name"]) {
+                documents.push(doc["Name"].clone());
+            }
+            for (key, date) in [
+                ("LastAssociationExecutionDate", &status["ExecutionDate"]),
+                (
+                    "LastSuccessfulAssociationExecutionDate",
+                    if state == "Success" {
+                        &status["ExecutionDate"]
+                    } else if doc["InstanceId"] == id {
+                        &doc["LastSuccessfulExecutionDate"]
+                    } else {
+                        &Value::Null
+                    },
+                ),
+            ] {
+                if let Some(date) = date.as_f64()
+                    && node[key].as_f64().is_none_or(|old| date > old)
+                {
+                    node[key] = json!(date);
+                }
+            }
         }
     }
-    Ok(result)
+    for node in nodes.values_mut() {
+        let Some(counts) =
+            node["AssociationOverview"]["InstanceAssociationStatusAggregatedCount"].as_object()
+        else {
+            continue;
+        };
+        let status = if counts.contains_key("InProgress") {
+            "InProgress"
+        } else if counts.contains_key("Pending") {
+            if counts.len() == 1 {
+                "Pending"
+            } else {
+                "InProgress"
+            }
+        } else if counts.contains_key("Failed") || counts.contains_key("Skipped") {
+            "Failed"
+        } else {
+            "Success"
+        };
+        node["AssociationStatus"] = json!(status);
+        node["AssociationOverview"]["DetailedStatus"] = json!(status);
+    }
+    Ok(())
 }
 
 pub(super) fn current(
@@ -151,25 +289,9 @@ pub(super) fn current(
     for raw in stmt.query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))? {
         let doc: Value = serde_json::from_str(&raw?)?;
         if let Some(node) = node.as_ref()
-            && doc["InstanceId"] != node["InstanceId"]
+            && (!selects(&doc, node) || !matches_type(&doc, &target_type(db, ctx, &doc)?, node))
         {
-            let Some(selectors) = doc["Targets"].as_array() else {
-                continue;
-            };
-            if !automation::matches_node(selectors, node) {
-                continue;
-            }
-            let info = documents::handle(
-                db,
-                ctx,
-                "DescribeDocument",
-                &json!({"Name":doc["Name"],"DocumentVersion":doc["DocumentVersion"]}),
-            )?;
-            match info["Document"]["TargetType"].as_str() {
-                Some("/AWS::EC2::Instance") if node["ResourceType"] == "EC2Instance" => {}
-                Some("/AWS::SSM::ManagedInstance") => {}
-                _ => continue,
-            }
+            continue;
         }
         values.push(doc);
     }

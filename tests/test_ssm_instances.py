@@ -91,7 +91,7 @@ def test_instance_description_filter_validation_and_metadata_limits(emulator):
           Filters=[dict(Key='PlatformTypes', Values=['Other'])])
     error('InvalidInstanceInformationFilterValue', api.describe_instance_information,
           Filters=[dict(Key='InstanceIds', Values=['i-0123456789abcdef0'])] * 2)
-    for key, value in [('PingStatus', 'Online'), ('AssociationStatus', 'Success'),
+    for key, value in [('PingStatus', 'Online'),
                        ('IamRole', 'role'), ('ActivationIds', 'activation')]:
         error('NotImplemented', api.describe_instance_information,
               Filters=[dict(Key=key, Values=[value])])
