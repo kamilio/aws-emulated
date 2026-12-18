@@ -22,7 +22,7 @@ mod targets;
 mod connections;
 mod destinations;
 pub use destinations::tick as tick_api_destinations;
-#[cfg(any(feature = "acm", feature = "logs", feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig", feature = "autoscaling", feature = "resourcegroups", feature = "ses", feature = "xray", feature = "ecr"))]
+#[cfg(any(feature = "acm", feature = "logs", feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig", feature = "autoscaling", feature = "resourcegroups", feature = "ses", feature = "xray", feature = "ecr", feature = "rds"))]
 pub(crate) use targets::route;
 pub use targets::tick;
 
@@ -83,6 +83,31 @@ pub fn put_xray_event(store: &Store, ctx: &Context, event: &Value) -> Result<Val
         default_bus(&tx, ctx)?;
         targets::route(&tx, ctx, "default", event, false, 0)?;
     }
+    tx.commit()?;
+    Ok(json!({}))
+}
+
+/// Receive Aurora data group notifications from the standalone RDS process.
+#[doc(hidden)]
+pub fn put_rds_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value, Error> {
+    let detail = &event["detail"];
+    let name = required(detail, "SourceIdentifier")?;
+    let arn = format!("arn:{}:rds:{}:{}:data-group:{name}", ctx.partition(), ctx.region, ctx.account);
+    if event["source"] != "aws.rds" || event["version"] != "0"
+        || event["account"] != ctx.account || event["region"] != ctx.region
+        || event["detail-type"] != "RDS Data Group Event"
+        || uuid::Uuid::parse_str(required(event, "id")?).is_err()
+        || chrono::DateTime::parse_from_rfc3339(required(event, "time")?).is_err()
+        || detail["SourceType"] != "DATA_GROUP" || detail["SourceArn"] != arn
+        || event["resources"] != json!([arn]) || !name.starts_with("dg-")
+        || !required(detail, "EventID")?.starts_with("RDS-EVENT-")
+    {
+        return Err(invalid("Invalid RDS data group event"));
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    default_bus(&tx, ctx)?;
+    targets::route(&tx, ctx, "default", event, false, 0)?;
     tx.commit()?;
     Ok(json!({}))
 }

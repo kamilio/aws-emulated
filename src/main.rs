@@ -2869,6 +2869,8 @@ async fn dispatch(
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutXrayEvent" => aws_mock::eventbridge::put_xray_event(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
+        "AwsEmulatedEvents" if request.action == "PutRdsEvent" => aws_mock::eventbridge::put_rds_event(&app.store, &context, &request.input),
+        #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutSsmEvent" => aws_mock::eventbridge::put_ssm_event(&app.store, &context, &request.input),
         #[cfg(feature = "eventbridge")]
         "AwsEmulatedEvents" if request.action == "PutS3Event" => aws_mock::eventbridge::put_s3_event(&app.store, &context, &request.input),

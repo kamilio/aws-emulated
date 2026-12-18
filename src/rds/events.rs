@@ -130,6 +130,15 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
                 VALUES({row}.account,{row}.region,'{source}',{name},COALESCE(json_extract({row}.document,'$.{arn}'),''),CAST(unixepoch('subsec')*1000 AS INTEGER),{category},'{source} ' || {name} || ' ' || {state}); END;", trigger_kind=kind.replace('-',"_")))?;
         }
     }
+    // Existing history must never be replayed when upgrading a local database.
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('rds_events') WHERE name='pending_event')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.execute_batch("ALTER TABLE rds_events ADD COLUMN pending_event INTEGER")?;
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS rds_pending_events ON rds_events(id) WHERE pending_event IS NOT NULL")?;
     // Aurora data group events follow the identifier across cluster moves.
     // https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-data-groups-reference.html
     db.execute_batch(&format!("
@@ -137,30 +146,35 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         CREATE TRIGGER rds_data_group_update AFTER UPDATE ON rds_resources
         WHEN NEW.kind='data-group' AND OLD.document->>'Status' IS NOT NEW.document->>'Status' BEGIN
             DELETE FROM rds_events WHERE time < CAST(unixepoch('subsec')*1000 AS INTEGER)-{RETENTION};
-            INSERT INTO rds_events(account,region,source,name,arn,time,category,message)
+            INSERT INTO rds_events(account,region,source,name,arn,time,category,message,pending_event)
             SELECT NEW.account,NEW.region,'data-group',NEW.name,NEW.document->>'DataGroupArn',
                 CAST(unixepoch('subsec')*1000 AS INTEGER),
-                CASE transition WHEN 'creating:active' THEN 'creation'
-                    WHEN 'move-in-progress:ready-to-move' THEN 'failure' ELSE 'notification' END,
-                CASE transition
-                    WHEN 'creating:active' THEN 'Data group created'
-                    WHEN 'active:preparing-for-move' THEN printf('Started data group prepare-move from %s to %s',NEW.document->>'DBClusterIdentifier',NEW.document->>'TargetDBClusterIdentifier')
-                    WHEN 'preparing-for-move:ready-to-move' THEN 'Data group ready for move (prepare complete)'
-                    WHEN 'move-in-progress:active' THEN 'Data group move complete - execute done'
-                    WHEN 'move-in-progress:ready-to-move' THEN 'RDS-EVENT-0534: Move interrupted before all databases were copied. Changes rolled back.'
-                    WHEN 'preparing-for-move:cancelling-move' THEN cancelled
-                    WHEN 'ready-to-move:cancelling-move' THEN cancelled
-                END AS detail
-            FROM (SELECT (OLD.document->>'Status') || ':' || (NEW.document->>'Status') AS transition,
-                printf('Data group prepare-move from %s to %s was cancelled',OLD.document->>'DBClusterIdentifier',OLD.document->>'TargetDBClusterIdentifier') AS cancelled)
-            WHERE detail IS NOT NULL;
+                CASE code WHEN 515 THEN 'creation' WHEN 534 THEN 'failure' ELSE 'notification' END,
+                CASE code
+                    WHEN 515 THEN 'Data group created'
+                    WHEN 531 THEN printf('Started data group prepare-move from %s to %s',NEW.document->>'DBClusterIdentifier',NEW.document->>'TargetDBClusterIdentifier')
+                    WHEN 532 THEN 'Data group ready for move (prepare complete)'
+                    WHEN 533 THEN 'Data group move complete - execute done'
+                    WHEN 534 THEN 'RDS-EVENT-0534: Move interrupted before all databases were copied. Changes rolled back.'
+                    WHEN 535 THEN printf('Data group prepare-move from %s to %s was cancelled',OLD.document->>'DBClusterIdentifier',OLD.document->>'TargetDBClusterIdentifier')
+                END, code
+            FROM (SELECT CASE (OLD.document->>'Status') || ':' || (NEW.document->>'Status')
+                    WHEN 'creating:active' THEN 515
+                    WHEN 'active:preparing-for-move' THEN 531
+                    WHEN 'preparing-for-move:ready-to-move' THEN 532
+                    WHEN 'move-in-progress:active' THEN 533
+                    WHEN 'move-in-progress:ready-to-move' THEN 534
+                    WHEN 'preparing-for-move:cancelling-move' THEN 535
+                    WHEN 'ready-to-move:cancelling-move' THEN 535
+                END AS code)
+            WHERE code IS NOT NULL;
         END;
         DROP TRIGGER IF EXISTS rds_data_group_delete;
         CREATE TRIGGER rds_data_group_delete AFTER DELETE ON rds_resources
         WHEN OLD.kind='data-group' BEGIN
-            INSERT INTO rds_events(account,region,source,name,arn,time,category,message)
+            INSERT INTO rds_events(account,region,source,name,arn,time,category,message,pending_event)
             VALUES(OLD.account,OLD.region,'data-group',OLD.name,OLD.document->>'DataGroupArn',
-                CAST(unixepoch('subsec')*1000 AS INTEGER),'deletion','Data group deleted');
+                CAST(unixepoch('subsec')*1000 AS INTEGER),'deletion','Data group deleted',536);
         END;"))?;
     super::subscriptions::initialize(db)?;
     Ok(())
@@ -170,17 +184,19 @@ pub(super) fn data_group_failure(
     db: &Connection,
     ctx: &Context,
     group: &Value,
+    code: u16,
     message: &str,
 ) -> Result<(), Error> {
     db.execute(
-        "INSERT INTO rds_events(account,region,source,name,arn,time,category,message)
-        VALUES(?1,?2,'data-group',?3,?4,CAST(unixepoch('subsec')*1000 AS INTEGER),'failure',?5)",
+        "INSERT INTO rds_events(account,region,source,name,arn,time,category,message,pending_event)
+        VALUES(?1,?2,'data-group',?3,?4,CAST(unixepoch('subsec')*1000 AS INTEGER),'failure',?5,?6)",
         params![
             ctx.account,
             ctx.region,
             required(group, "DataGroupIdentifier")?,
             required(group, "DataGroupArn")?,
-            message
+            message,
+            code
         ],
     )?;
     Ok(())
@@ -310,6 +326,89 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
         }))?));
     }
     Ok(result)
+}
+
+// RDS service notifications are best effort. Claim each event once, independently
+// of SNS subscriptions, and never hold the database lock across discovery IPC.
+#[cfg(any(feature = "eventbridge", feature = "discovery"))]
+pub(super) async fn publish(
+    store: &Store,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<(), Error> {
+    const CLAIM: &str =
+        "UPDATE rds_events SET pending_event=NULL WHERE id=?1 AND pending_event IS NOT NULL";
+    let rows = {
+        let db = store.lock()?;
+        let mut stmt = db.prepare_cached(
+            "SELECT id,account,region,name,arn,category,message,pending_event,
+                strftime('%Y-%m-%dT%H:%M:%fZ',time/1000.0,'unixepoch')
+                FROM rds_events WHERE pending_event IS NOT NULL ORDER BY id LIMIT 100",
+        )?;
+        stmt.query_map([], |row| {
+            let ctx = Context {
+                account: row.get(1)?,
+                region: row.get(2)?,
+                endpoint: String::new(),
+                identity: None,
+                access_key: String::new(),
+            };
+            let name: String = row.get(3)?;
+            let arn: String = row.get(4)?;
+            let category: String = row.get(5)?;
+            let message: String = row.get(6)?;
+            let code: u16 = row.get(7)?;
+            let date: String = row.get(8)?;
+            let event = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),
+                    "source":"aws.rds","detail-type":"RDS Data Group Event",
+                    "account":ctx.account,"region":ctx.region,"time":date,"resources":[arn],
+                    "detail":{"EventCategories":[category],"SourceType":"DATA_GROUP",
+                    "SourceArn":arn,"Date":date,"Message":message,"SourceIdentifier":name,
+                    "EventID":format!("RDS-EVENT-{code:04}")}});
+            Ok((row.get::<_, i64>(0)?, ctx, event))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "eventbridge")]
+    {
+        #[cfg(feature = "discovery")]
+        let _ = services;
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        for (id, ctx, event) in rows {
+            if tx.execute(CLAIM, [id])? == 1 {
+                crate::eventbridge::default_bus(&tx, &ctx)?;
+                crate::eventbridge::route(&tx, &ctx, "default", &event, false, 0)?;
+            }
+        }
+        tx.commit()?;
+    }
+    #[cfg(not(feature = "eventbridge"))]
+    {
+        let services = services.filter(|s| s.endpoint("events").is_ok());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+        for (id, ctx, event) in rows {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            if store.lock()?.execute(CLAIM, [id])? == 1
+                && let Some(services) = services
+            {
+                let send = services.json(&ctx, "events", "AwsEmulatedEvents.PutRdsEvent", &event);
+                match tokio::time::timeout_at(deadline, send).await {
+                    Ok(Ok(_)) => (),
+                    Ok(Err(error)) => tracing::warn!(%error, id, "RDS EventBridge delivery failed"),
+                    Err(_) => {
+                        tracing::warn!(id, "RDS EventBridge delivery timed out");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

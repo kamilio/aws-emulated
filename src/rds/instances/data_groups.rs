@@ -324,6 +324,7 @@ pub(super) async fn dispatch(
                         &*store.lock()?,
                         ctx,
                         &doc,
+                        537,
                         "Data group not empty and cannot be deleted",
                     )?;
                 }

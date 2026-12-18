@@ -54,6 +54,7 @@ pub(super) async fn transfer(
                 &*store.lock()?,
                 ctx,
                 doc,
+                534,
                 &format!("RDS-EVENT-0534: {reason}"),
             )?;
             return Err(invalid(reason));

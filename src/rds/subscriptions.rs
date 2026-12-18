@@ -395,5 +395,12 @@ pub async fn deliver(
             }
         }
     }
+    #[cfg(any(feature = "eventbridge", feature = "discovery"))]
+    events::publish(
+        store,
+        #[cfg(feature = "discovery")]
+        services,
+    )
+    .await?;
     Ok(count)
 }
