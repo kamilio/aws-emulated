@@ -121,6 +121,9 @@ fn begin_rollback(doc: &mut Value, state: &mut Value, reason: &str) {
     doc["Status"] = json!("RollbackInProgress");
     doc["StatusReason"] = json!(reason);
     state["reversing"] = json!(true);
+    if let Some(details) = doc.get("ProgressDetails") {
+        state["forwardProgress"] = details.clone();
+    }
 }
 
 fn alarm_failure(
@@ -265,10 +268,11 @@ pub(super) fn handle(
     }
     let (request, template) = catalog::template(db, ctx, &selected, checked)?;
     let template = json!({"LaunchTemplateId":template["launchTemplateId"],"LaunchTemplateName":template["launchTemplateName"],"Version":template["version"]});
-    let queue = members_to_replace(
+    let (queue, warm) = members_to_replace(
         db,
         ctx,
         &group,
+        &internal,
         &template,
         &request,
         prefs["SkipMatching"] == true,
@@ -280,6 +284,10 @@ pub(super) fn handle(
         doc["DesiredConfiguration"] = desired;
     }
     let mut state = json!({"total":queue.len(),"done":0,"pending":queue,"template":template,"explicitMaximum":input.get("Preferences.MaxHealthyPercentage").is_some()});
+    if group["WarmPoolConfiguration"].is_object() {
+        state["warm"] = json!({"pending":warm,"total":warm.len(),"done":0});
+        progress(&mut doc, &state);
+    }
     if doc.get("DesiredConfiguration").is_some()
         && (group["LaunchConfigurationName"].is_string()
             || group["LaunchTemplate"]["Version"]
@@ -306,41 +314,48 @@ fn members_to_replace(
     db: &Connection,
     ctx: &Context,
     group: &Value,
+    internal: &Value,
     template: &Value,
     request: &Value,
     skip_matching: bool,
     checked: &Value,
-) -> Result<Vec<Value>, Error> {
-    let mut queue = Vec::new();
-    for member in group["Instances"].as_array().expect("instances") {
-        let matching_type = if skip_matching {
-            match catalog::resource(
-                db,
-                ctx,
-                "instance",
-                required(member, "InstanceId")?,
-                checked,
-            ) {
-                Ok(instance) => {
-                    instance["instanceType"]
-                        == request["InstanceType"].as_str().unwrap_or("t3.micro")
+) -> Result<(Vec<Value>, Vec<Value>), Error> {
+    let mut live = Vec::new();
+    let mut warm = Vec::new();
+    for (members, queue) in [
+        (&group["Instances"], &mut live),
+        (&internal["warm"], &mut warm),
+    ] {
+        for member in members.as_array().into_iter().flatten() {
+            let matching_type = if skip_matching {
+                match catalog::resource(
+                    db,
+                    ctx,
+                    "instance",
+                    required(member, "InstanceId")?,
+                    checked,
+                ) {
+                    Ok(instance) => {
+                        instance["instanceType"]
+                            == request["InstanceType"].as_str().unwrap_or("t3.micro")
+                    }
+                    Err(error) if error.code == "InvalidInstanceID.NotFound" => false,
+                    Err(error) => return Err(error),
                 }
-                Err(error) if error.code == "InvalidInstanceID.NotFound" => false,
-                Err(error) => return Err(error),
+            } else {
+                false
+            };
+            if !matching_type
+                || (template["LaunchTemplateId"].is_null()
+                    && member["LaunchConfigurationName"] != group["LaunchConfigurationName"])
+                || member["LaunchTemplate"]["LaunchTemplateId"] != template["LaunchTemplateId"]
+                || member["LaunchTemplate"]["Version"] != template["Version"]
+            {
+                queue.push(member["InstanceId"].clone());
             }
-        } else {
-            false
-        };
-        if !matching_type
-            || (template["LaunchTemplateId"].is_null()
-                && member["LaunchConfigurationName"] != group["LaunchConfigurationName"])
-            || member["LaunchTemplate"]["LaunchTemplateId"] != template["LaunchTemplateId"]
-            || member["LaunchTemplate"]["Version"] != template["Version"]
-        {
-            queue.push(member["InstanceId"].clone());
         }
     }
-    Ok(queue)
+    Ok((live, warm))
 }
 pub(super) fn ready(
     db: &Connection,
@@ -375,6 +390,122 @@ fn waiting(doc: &mut Value, state: &mut Value, now: i64, reason: &str) {
         fail(doc, state, reason);
     }
 }
+fn progress(doc: &mut Value, state: &Value) {
+    let counts = |pool: &Value| {
+        let total = pool["total"].as_u64().unwrap_or(0);
+        (total, pool["done"].as_u64().unwrap_or(0).min(total))
+    };
+    let (live, active_done) = counts(state);
+    let (warm, warm_done) = counts(&state["warm"]);
+    let total = live + warm;
+    let done = active_done + warm_done;
+    let rollback = doc["Status"] == "RollbackInProgress"
+        || doc["Status"] == "RollbackSuccessful"
+        || doc["Status"] == "RollbackFailed";
+    let percent = |total: u64, done: u64, before: &Value| {
+        if rollback {
+            (before.as_u64().unwrap_or(0) * (total - done))
+                .checked_div(total)
+                .unwrap_or(0)
+        } else {
+            (done * 100).checked_div(total).unwrap_or(100)
+        }
+    };
+    if state["warm"].is_object() {
+        for (name, n, d) in [
+            ("LivePoolProgress", live, active_done),
+            ("WarmPoolProgress", warm, warm_done),
+        ] {
+            let before = &state["forwardProgress"][name];
+            doc["ProgressDetails"][name] = json!({
+                "InstancesToUpdate":before["InstancesToUpdate"].as_u64().unwrap_or(n-d),
+                "PercentageComplete":percent(n,d,&before["PercentageComplete"])
+            });
+        }
+    }
+    if !rollback {
+        doc["InstancesToUpdate"] = json!(total - done);
+    }
+    doc["PercentageComplete"] = json!(percent(
+        total,
+        done,
+        &doc["RollbackDetails"]["PercentageCompleteOnRollback"]
+    ));
+}
+
+// A stopped replacement is healthy in the warm pool. It must finish its launch
+// hooks and reach the configured pool state before advancing to the next member.
+fn plan_warm(
+    group: &Value,
+    internal: &Value,
+    state: &mut Value,
+    doc: &mut Value,
+    now: i64,
+) -> Option<Value> {
+    let warm = state.get_mut("warm")?;
+    let members = internal["warm"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let target = warm_pool::desired(group) as usize;
+    let wait = json!({"kind":"wait"});
+    if let Some(id) = warm["new"].as_str() {
+        if let Some(member) = members.iter().find(|m| m["InstanceId"] == id) {
+            if lifecycle::waiting(internal, id) || internal["lifecycleAbandoned"][id] == true {
+                waiting(doc, state, now, "Waiting for warm pool launch hooks");
+                return Some(wait);
+            }
+            if group["WarmPoolConfiguration"]["PoolState"] == "Stopped"
+                && member["LifecycleState"] == "Warmed:Running"
+            {
+                return Some(json!({"kind":"stop","instance":id,"warm":true}));
+            }
+            if group["WarmPoolConfiguration"]["PoolState"] == "Running"
+                && member["LifecycleState"] == "Warmed:Stopped"
+            {
+                return Some(json!({"kind":"start","instance":id,"warm":true}));
+            }
+            if !matches!(
+                text(member, "LifecycleState"),
+                "Warmed:Stopped" | "Warmed:Running"
+            ) {
+                return Some(wait);
+            }
+        } else {
+            warm.as_object_mut()?.remove("new");
+            return Some(wait);
+        }
+        warm.as_object_mut()?.remove("new");
+        if let Some(queue) = warm["pending"].as_array_mut().filter(|q| !q.is_empty()) {
+            queue.remove(0);
+        }
+        warm["done"] = json!(warm["done"].as_u64().unwrap_or(0) + 1);
+        state.as_object_mut()?.remove("blockedSince");
+        return Some(wait);
+    }
+    if let Some(old) = warm["pending"][0].as_str() {
+        if members.iter().any(|m| m["InstanceId"] == old) {
+            if lifecycle::waiting(internal, old) {
+                waiting(doc, state, now, "Waiting for an existing warm pool hook");
+                return Some(wait);
+            }
+            return Some(json!({"kind":"terminate","instance":old,"warm":true}));
+        }
+        // Retain the old ID until its replacement finishes. An abandoned
+        // launch must retry this slot before another warm instance is removed.
+        if members.len() >= target {
+            warm["pending"].as_array_mut()?.remove(0);
+            warm["done"] = json!(warm["done"].as_u64().unwrap_or(0) + 1);
+            return Some(wait);
+        }
+    }
+    if members.len() < target {
+        return Some(json!({"kind":"launch","warm":true}));
+    }
+    warm["done"] = warm["total"].clone();
+    None
+}
+
 /// Select one durable native operation. A wait reserves the group's reconciliation
 /// until its replacement is healthy, preventing ordinary scale-in from deleting a surge.
 pub(super) fn plan(
@@ -416,6 +547,19 @@ pub(super) fn plan(
             .as_u64()
             .unwrap_or(0)
             .saturating_sub(group["Instances"].as_array().expect("instances").len() as u64);
+        if state["warm"].is_object() {
+            let members = internal["warm"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let ids: Vec<_> = members
+                .iter()
+                .filter(|m| changed[text(m, "InstanceId")] == true)
+                .map(|m| m["InstanceId"].clone())
+                .collect();
+            let missing = (warm_pool::desired(group) as usize).saturating_sub(members.len());
+            state["warm"] = json!({"pending":ids,"total":ids.len()+missing,"done":0});
+        }
         state["pending"] = json!(pending);
         state["total"] = json!(pending.len() as u64 + deficit);
         state["done"] = json!(0);
@@ -448,6 +592,7 @@ pub(super) fn plan(
     let configuration = doc["DesiredConfiguration"]["LaunchTemplate"].clone();
     if !rolling_back
         && state.get("current").is_none()
+        && !state["warm"]["new"].is_string()
         && configuration.is_object()
         && matches!(
             configuration["Version"].as_str().unwrap_or("$Default"),
@@ -473,7 +618,11 @@ pub(super) fn plan(
             // A symbolic desired version is a moving target. Finish any accepted
             // replacement first, then revisit every member that is now outdated,
             // including replacements completed before the pointer changed.
-            let pending = members_to_replace(db, ctx, group, &template, &request, true, checked)?;
+            let (pending, warm) =
+                members_to_replace(db, ctx, group, internal, &template, &request, true, checked)?;
+            if state["warm"].is_object() {
+                state["warm"] = json!({"pending":warm,"total":warm.len(),"done":0});
+            }
             state["total"] = json!(pending.len());
             state["done"] = json!(0);
             state["pending"] = json!(pending);
@@ -658,6 +807,8 @@ pub(super) fn plan(
                 "Waiting for excess instance protection to be removed",
             );
         }
+    } else if let Some(next) = plan_warm(group, internal, &mut state, &mut doc, now) {
+        intent = next;
     } else if rolling_back {
         terminal(
             &mut doc,
@@ -687,18 +838,7 @@ pub(super) fn plan(
             );
         }
     }
-    let total = state["total"].as_u64().unwrap_or(0);
-    let done = state["done"].as_u64().unwrap_or(0).min(total);
-    if rolling_back {
-        let initial = doc["RollbackDetails"]["PercentageCompleteOnRollback"]
-            .as_u64()
-            .unwrap_or(0);
-        doc["PercentageComplete"] =
-            json!((initial * (total - done)).checked_div(total).unwrap_or(0));
-    } else {
-        doc["InstancesToUpdate"] = json!(total - done);
-        doc["PercentageComplete"] = json!((done * 100).checked_div(total).unwrap_or(100));
-    }
+    progress(&mut doc, &state);
     if state["reversing"] == true
         || matches!(
             text(&doc, "Status"),
@@ -708,7 +848,7 @@ pub(super) fn plan(
         intent = json!({"kind":"wait"});
     }
     if intent["kind"] != "wait" {
-        let process = if intent["kind"] == "launch" {
+        let process = if intent["kind"] != "terminate" {
             "Launch"
         } else {
             "Terminate"
@@ -754,7 +894,9 @@ pub(super) fn delivered(
         {
             state["changedIds"][instance] = json!(true);
         }
-        if state.get("current").is_some() {
+        if task["warm"] == true {
+            state["warm"]["new"] = json!(instance);
+        } else if state.get("current").is_some() {
             state["current"]["new"] = json!(instance);
         }
     }

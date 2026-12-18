@@ -626,12 +626,6 @@ fn handle_checked(
         return Err(error);
     }
     protect_managed(&tx, ctx, action, input)?;
-    if action == "StartInstanceRefresh" {
-        let (group, _) = load(&tx, ctx, required(input, "AutoScalingGroupName")?)?;
-        if group["WarmPoolConfiguration"].is_object() {
-            return Err(Error::unsupported("Instance refresh with a warm pool"));
-        }
-    }
     let result = match action {
         "PutWarmPool" | "DescribeWarmPool" | "DeleteWarmPool" => warm_pool::handle(&tx,ctx,action,input)?,
         "TerminateInstanceInAutoScalingGroup" => membership::terminate(&tx, ctx, input)?,

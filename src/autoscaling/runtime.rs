@@ -649,6 +649,9 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                     match prepare_launch(&tx, &ctx, &selected, &internal, &id, now, &checked) {
                         Ok(mut task) => {
                             task["refresh"] = intent["refresh"].clone();
+                            if intent["warm"] == true {
+                                task["warm"] = json!(true);
+                            }
                             if intent.get("warmup").is_some() {
                                 task["warmup"] = intent["warmup"].clone();
                             }
@@ -665,6 +668,13 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                             None
                         }
                     }
+                }
+                "terminate" | "stop" | "start" if intent["warm"] == true => {
+                    let iid = required(&intent, "instance")?;
+                    Some(
+                        json!({"kind":intent["kind"],"id":id,"instance":iid,"warm":true,
+                        "request":{"InstanceId.1":iid},"refresh":intent["refresh"]}),
+                    )
                 }
                 "terminate" => {
                     let iid = required(&intent, "instance")?;

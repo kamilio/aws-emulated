@@ -160,7 +160,12 @@ pub(super) async fn prepare(
                 Value::Null,
             )
         } else {
-            load(&db, ctx, name)?
+            let current = load(&db, ctx, name)?;
+            // Local refresh validation reads the group and EC2 in one transaction.
+            if action == "StartInstanceRefresh" && !remote(&db, &current.1)? {
+                return Ok(Value::Null);
+            }
+            current
         }
     };
     if internal["eks"].is_object() {
