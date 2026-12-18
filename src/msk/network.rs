@@ -57,6 +57,7 @@ pub(super) async fn prepare(
             &json!({"owner":arn,"configs":configs}),
         )
         .await?;
+    input["vpcId"] = result["interfaces"][0]["vpcId"].clone();
     if input.get("serverless").is_some() {
         input["serverless"]["vpcConfigs"] = result["configs"].clone();
     } else {

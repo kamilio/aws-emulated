@@ -111,17 +111,27 @@ pub(super) fn configuration(
                 .unwrap()
                 .remove("ProvisionedPollerConfig");
         } else {
-            if fields.contains_key("PollerGroupName") {
-                return Err(Error::unsupported("MSK shared poller groups"));
-            }
-            let min = fields.get("MinimumPollers").map_or(Some(1), Value::as_u64);
-            let max = fields
-                .get("MaximumPollers")
-                .map_or(Some(200), Value::as_u64);
+            let old = &doc["ProvisionedPollerConfig"];
+            let value = |key: &str| fields.get(key).or_else(|| old.get(key));
+            let group = value("PollerGroupName")
+                .map_or(Some(""), Value::as_str)
+                .filter(|name| {
+                    name.len() <= 128
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                })
+                .ok_or_else(|| invalid("Invalid PollerGroupName"))?;
+            let min = value("MinimumPollers").map_or(Some(1), Value::as_u64);
+            let max = value("MaximumPollers").map_or(Some(200), Value::as_u64);
             if !matches!(min, Some(1..=200)) || !matches!(max, Some(1..=2000)) || min > max {
                 return Err(invalid("Invalid MSK poller limits"));
             }
-            doc["ProvisionedPollerConfig"] = json!({"MinimumPollers":min,"MaximumPollers":max});
+            let mut config = json!({"MinimumPollers":min,"MaximumPollers":max});
+            if !group.is_empty() {
+                config["PollerGroupName"] = json!(group);
+            }
+            doc["ProvisionedPollerConfig"] = config;
         }
     }
     let retries = doc
@@ -281,6 +291,34 @@ pub(super) fn configuration(
         return Err(invalid(
             "MSK event-source functions must have a timeout of at most 840 seconds",
         ));
+    }
+    if input.get("ProvisionedPollerConfig").is_some() {
+        let config = &doc["ProvisionedPollerConfig"];
+        if let Some(group) = config["PollerGroupName"].as_str() {
+            let vpc = source["VpcId"]
+                .as_str()
+                .ok_or_else(|| invalid("Missing MSK source VPC for poller group"))?;
+            let pool = format!("{}:{}:{vpc}:{group}", ctx.account, ctx.region);
+            let (members, total): (i64,i64) = db.query_row(
+                "SELECT count(*),coalesce(sum(json_extract(document,'$.ProvisionedPollerConfig.MaximumPollers')),0)
+                 FROM lambda_kafka_groups g JOIN lambda_mappings m ON m.id=g.mapping
+                 WHERE g.pool=?1 AND g.mapping<>?2",
+                params![pool,id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            if members >= 100
+                || total + config["MaximumPollers"].as_i64().expect("poller limit") > 2000
+            {
+                return Err(invalid(
+                    "A poller group supports at most 100 mappings and 2000 maximum pollers",
+                ));
+            }
+            db.execute(
+                "INSERT INTO lambda_kafka_groups(mapping,pool) VALUES(?1,?2)
+                        ON CONFLICT(mapping) DO UPDATE SET pool=excluded.pool,demand=0",
+                params![id, pool],
+            )?;
+        } else {
+            db.execute("DELETE FROM lambda_kafka_groups WHERE mapping=?1", [id])?;
+        }
     }
     doc["FunctionArn"] = function["FunctionArn"].clone();
     doc["LastModified"] = json!(now());

@@ -97,12 +97,15 @@ fn polled(
             metric(db, &job.ctx, &job.id, "FilteredOutEventCount", rejected)?;
         }
     }
-    if metric_enabled(&job.document, "KafkaMetrics") {
+    let lag_metrics = metric_enabled(&job.document, "KafkaMetrics");
+    if lag_metrics || job.document["ProvisionedPollerConfig"]["PollerGroupName"].is_string() {
         // Use the latest fetch for each partition, without extra broker requests.
         db.execute(
             "UPDATE lambda_kafka_partitions SET high_watermark=?3 WHERE mapping=?1 AND partition=?2",
             params![job.id, partition, watermark],
         )?;
+    }
+    if lag_metrics {
         let (max, sum): (i64, i64) = db.query_row(
             "SELECT MAX(lag),SUM(lag) FROM (SELECT MAX(high_watermark-checkpoint,0) AS lag
              FROM lambda_kafka_partitions WHERE mapping=?1)",
@@ -307,6 +310,23 @@ async fn poll(
             .as_i64()
             .unwrap_or(1)
             .min(8);
+        let grouped = job.document["ProvisionedPollerConfig"]["PollerGroupName"].is_string();
+        let pollers = if grouped {
+            // Ten pollers share one EPU by default. Grow the pool on observed partition lag.
+            tx.execute("UPDATE lambda_kafka_groups SET demand=min(?2,(SELECT count(*) FROM lambda_kafka_partitions
+                        WHERE mapping=?1 AND high_watermark>checkpoint)) WHERE mapping=?1",
+                        params![job.id,pollers])?;
+            let (demand,busy): (i64,i64) = tx.query_row(
+                "SELECT sum(max(g.demand,json_extract(m.document,'$.ProvisionedPollerConfig.MinimumPollers'))),
+                        sum(CASE WHEN m.claimed AND m.id<>?1 THEN g.busy ELSE 0 END)
+                 FROM lambda_kafka_groups g JOIN lambda_mappings m ON m.id=g.mapping
+                 WHERE g.pool=(SELECT pool FROM lambda_kafka_groups WHERE mapping=?1)
+                   AND json_extract(m.document,'$.State')='Enabled'",
+                 [&job.id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            pollers.min((((demand + 9) / 10) * 10 - busy).max(0))
+        } else {
+            pollers
+        };
         let selected = {
             let mut stmt = tx.prepare("SELECT partition,checkpoint,pending FROM lambda_kafka_partitions WHERE mapping=?1 AND next_poll<=?2 ORDER BY next_poll,partition LIMIT ?3")?;
             stmt.query_map(params![job.id, now(), pollers], |r| {
@@ -318,6 +338,12 @@ async fn poll(
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
+        if grouped {
+            tx.execute(
+                "UPDATE lambda_kafka_groups SET busy=?2 WHERE mapping=?1",
+                params![job.id, selected.len() as i64],
+            )?;
+        }
         for (partition, _, _) in &selected {
             tx.execute(
                 "UPDATE lambda_kafka_partitions SET next_poll=?3 WHERE mapping=?1 AND partition=?2",

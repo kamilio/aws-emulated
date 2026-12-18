@@ -600,6 +600,9 @@ pub fn claim_mapping(store: &Store, endpoint: &str) -> Result<Option<Mapping>, E
         "UPDATE lambda_mappings SET claimed=1 WHERE id=?1",
         [&job.id],
     )?;
+    if job.document["ProvisionedPollerConfig"]["PollerGroupName"].is_string() {
+        tx.execute("UPDATE lambda_kafka_groups SET busy=0 WHERE mapping=?1", [&job.id])?;
+    }
     tx.commit()?;
     Ok(Some(job))
 }

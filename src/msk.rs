@@ -867,7 +867,7 @@ fn validate_admission(
     if cfg!(feature = "ec2") || app.services.is_none() {
         #[cfg(feature = "ec2")]
         if serverless {
-            serverless::validate(db, ctx, &mut info["serverless"])?;
+            info["vpcId"] = json!(serverless::validate(db, ctx, &mut info["serverless"])?);
         } else {
             let subnets = info["brokerNodeGroupInfo"]["clientSubnets"]
                 .as_array()
@@ -880,7 +880,7 @@ fn validate_admission(
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            validate_network(db, ctx, subnets, groups)?;
+            info["vpcId"] = json!(validate_network(db, ctx, subnets, groups)?);
         }
         #[cfg(not(feature = "ec2"))]
         return Err(Error::new(

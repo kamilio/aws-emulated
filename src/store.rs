@@ -1469,6 +1469,10 @@ impl Store {
         lambda_mapping_topics(&connection)?;
         #[cfg(feature = "lambda")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS lambda_kafka_sources(mapping TEXT PRIMARY KEY REFERENCES lambda_mappings(id) ON DELETE CASCADE,topic_id TEXT,window REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS lambda_kafka_groups(
+                mapping TEXT PRIMARY KEY REFERENCES lambda_mappings(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+                pool TEXT NOT NULL, demand INTEGER NOT NULL DEFAULT 0, busy INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS lambda_kafka_pool ON lambda_kafka_groups(pool);
             CREATE TABLE IF NOT EXISTS lambda_kafka_partitions(mapping TEXT NOT NULL REFERENCES lambda_kafka_sources(mapping) ON DELETE CASCADE,partition INTEGER NOT NULL,checkpoint INTEGER,next_poll REAL NOT NULL DEFAULT 0,pending TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(mapping,partition));")?;
         #[cfg(feature = "lambda")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_kafka_partitions') WHERE name='high_watermark')", [], |r| r.get::<_, bool>(0))? {

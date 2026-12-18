@@ -90,6 +90,16 @@ pub(crate) fn lambda_source(db: &Connection, ctx: &Context, arn: &str) -> Result
     if brokers.is_empty() {
         return Err(invalid("MSK cluster has no brokers"));
     }
+    let vpc = info["vpcId"].as_str().map(str::to_owned);
+    #[cfg(feature = "ec2")]
+    let vpc = if vpc.is_none() {
+        // Clusters created before poller groups only persisted their subnet IDs.
+        let subnet = info["brokerNodeGroupInfo"]["clientSubnets"][0].as_str()
+            .or_else(|| info["serverless"]["vpcConfigs"][0]["subnetIds"][0].as_str());
+        db.query_row("SELECT json_extract(document,'$.vpcId') FROM ec2_resources
+                      WHERE account=?1 AND region=?2 AND kind='subnet' AND id=?3",
+                     params![ctx.account,ctx.region,subnet], |r| r.get(0)).optional()?
+    } else { vpc };
     let brokers: Vec<Value> = brokers
         .into_iter()
         .map(|broker| {
@@ -112,6 +122,6 @@ pub(crate) fn lambda_source(db: &Connection, ctx: &Context, arn: &str) -> Result
         })
         .collect();
     Ok(
-        serde_json::json!({"ClusterARN":arn,"Endpoint":ctx.endpoint,"Info":{"state":info["state"],"clusterType":info["clusterType"],"brokerNodeGroupInfo":{"clientSubnets":info["brokerNodeGroupInfo"]["clientSubnets"]}},"Brokers":brokers}),
+        serde_json::json!({"ClusterARN":arn,"Endpoint":ctx.endpoint,"VpcId":vpc,"Info":{"state":info["state"],"clusterType":info["clusterType"],"brokerNodeGroupInfo":{"clientSubnets":info["brokerNodeGroupInfo"]["clientSubnets"]}},"Brokers":brokers}),
     )
 }

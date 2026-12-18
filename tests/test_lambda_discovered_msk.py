@@ -268,7 +268,7 @@ def test_independent_scram_rotation_outage_and_remote_binding_upgrade(source,ser
 
 @pytest.mark.parametrize('source',['iam','serverless'],indirect=True)
 def test_independent_iam_and_serverless_sources(source):
-    s=source;item=attach(s)
+    s=source;item=attach(s,ProvisionedPollerConfig={'PollerGroupName':'independent'})
     send(s,b'IAM source')
     event=receive(s.sqs,s.audit)
     assert values(event)==[b'IAM source'] and event['bootstrapServers']==s.bootstrap

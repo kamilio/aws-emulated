@@ -39,7 +39,7 @@ pub(super) fn validate(
     db: &Connection,
     ctx: &Context,
     serverless: &mut Value,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
     if serverless["clientAuthentication"]["sasl"]["iam"]["enabled"] != true {
         return Err(bad("MSK Serverless requires SASL/IAM authentication"));
     }
@@ -48,6 +48,7 @@ pub(super) fn validate(
         .filter(|configs| !configs.is_empty() && configs.len() <= 5)
         .ok_or_else(|| bad("vpcConfigs must contain 1 to 5 VPC configurations"))?;
     let mut vpcs = HashSet::new();
+    let mut source_vpc = String::new();
     for config in configs {
         let subnets = config["subnetIds"]
             .as_array()
@@ -68,6 +69,9 @@ pub(super) fn validate(
             subnets,
             groups.map(Vec::as_slice).unwrap_or_default(),
         )?;
+        if source_vpc.is_empty() {
+            source_vpc = vpc.clone();
+        }
         if !vpcs.insert(vpc.clone()) {
             return Err(bad("A VPC may appear only once in vpcConfigs"));
         }
@@ -77,7 +81,7 @@ pub(super) fn validate(
                 json!([group.ok_or_else(|| bad("The VPC has no default security group"))?]);
         }
     }
-    Ok(())
+    Ok(source_vpc)
 }
 
 pub(super) fn provisioned(info: &Value) -> Result<(), Error> {
