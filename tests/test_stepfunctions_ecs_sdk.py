@@ -132,7 +132,7 @@ def test_ecs_sdk_read_resources_match_model(emulator):
     model = service(endpoint, 'ecs').meta.service_model
     states = {}
     for name in model.operation_names:
-        if not name.startswith(('List', 'Get', 'Describe')) or name == 'DescribeExpressGatewayService':
+        if not name.startswith(('List', 'Get', 'Describe')):
             continue
         if states:
             states[next(reversed(states))]['Next'] = name

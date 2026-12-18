@@ -41,6 +41,7 @@ mod role;
 #[cfg(feature = "discovery")]
 pub use role::reconcile as reconcile_roles;
 mod secrets;
+mod express;
 mod gateways;
 mod gateway_routes;
 pub(crate) mod services;
@@ -104,6 +105,8 @@ fn handle_checked(
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let mut result = match action {
+        "CreateExpressGatewayService" | "DescribeExpressGatewayService" | "UpdateExpressGatewayService" | "DeleteExpressGatewayService" =>
+            express::handle(&tx, ctx, action, input, discovery)?,
         "CreateGateway" | "DescribeGateway" | "DeleteGateway" | "ListGateways" | "UpdateGateway" =>
             gateways::handle(&tx, ctx, action, input)?,
         "TagResource" | "UntagResource" | "ListTagsForResource"

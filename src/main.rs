@@ -2541,6 +2541,12 @@ async fn dispatch(
         return logs::start_live_tail(app.store.clone(), &context, &request.input, app.services.as_ref()).await.unwrap_or_else(|error| error.json_response());
     }
     tracing::debug!(service = %request.service, action = %request.action, region = %context.region, "AWS request");
+    #[cfg(all(feature="ecs",feature="ec2"))]
+    if request.service == "ecs" && request.action == "CreateExpressGatewayService"
+        && request.input["networkConfiguration"].get("subnets").is_none()
+        && let Err(error) = ec2::defaults::initialize(&app, &context) {
+        return respond(Err(error));
+    }
     let result = match request.service.as_str() {
         #[cfg(feature = "logs")]
         "AwsEmulatedLogs" if request.action == "CreateLogStream" => aws_mock::logs::handle_discovered(&app.store, app.services.as_ref(), &context, &request.action, &request.input).await,

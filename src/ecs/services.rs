@@ -915,6 +915,12 @@ async fn reconcile_one(tasks: &Tasks, ctx: &Context, cluster: &str, arn: &str) -
                     .as_u64()
                     .unwrap_or(100) as usize)
                 .div_ceil(100);
+            // Installed Express workers share a host port. Drain the old process before rebinding it.
+            let (minimum, maximum) = if tasks.local.is_some() && internal["express"].is_object() {
+                (0, desired)
+            } else {
+                (minimum, maximum)
+            };
             let older = live
                 .iter()
                 .copied()

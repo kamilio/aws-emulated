@@ -127,7 +127,7 @@ pub(super) fn handle(
     )
 }
 
-fn revision_arn(service: &Value, deployment: &Value) -> Result<String, Error> {
+pub(super) fn revision_arn(service: &Value, deployment: &Value) -> Result<String, Error> {
     Ok(format!(
         "{}/{}",
         required(service, "serviceArn")?.replacen(":service/", ":service-revision/", 1),

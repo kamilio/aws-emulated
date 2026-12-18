@@ -9,7 +9,7 @@ use aws_mock::ec2_catalog::{
 pub(crate) use aws_mock::ec2_catalog::{list, load, save};
 mod acls;
 mod addresses;
-mod defaults;
+pub(crate) mod defaults;
 mod dhcp;
 mod egress;
 mod transit;
