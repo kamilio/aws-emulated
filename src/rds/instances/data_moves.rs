@@ -3,6 +3,9 @@ use super::*;
 
 pub(super) async fn transfer(
     runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    doc: &mut Value,
     source: &Value,
     target: &Value,
     name: &str,
@@ -21,11 +24,13 @@ pub(super) async fn transfer(
         ));
     }
     let rows = runtime.sql(&source_data, source_port, &format!(
-        "SELECT COALESCE(json_agg(json_build_object('name',d.datname,'owner',pg_get_userbyid(d.datdba),'limit',d.datconnlimit,'encoding',pg_encoding_to_char(d.encoding),'collate',d.datcollate,'ctype',d.datctype,'provider',d.datlocprovider,'template',d.datistemplate,'allow',d.datallowconn)), '[]'::json) FROM pg_database d JOIN pg_tablespace t ON t.oid=d.dattablespace WHERE t.spcname={}", quote(name)
+        "SELECT COALESCE(json_agg(json_build_object('oid',d.oid::bigint,'name',d.datname,'owner',pg_get_userbyid(d.datdba),'limit',d.datconnlimit,'encoding',pg_encoding_to_char(d.encoding),'collate',d.datcollate,'ctype',d.datctype,'provider',d.datlocprovider,'template',d.datistemplate,'allow',d.datallowconn)), '[]'::json) FROM pg_database d JOIN pg_tablespace t ON t.oid=d.dattablespace WHERE t.spcname={}", quote(name)
     )).await?;
     let databases: Vec<Value> = serde_json::from_str(rows.trim())?;
-    if databases.is_empty() {
-        return Ok(());
+    if space_id(runtime, target, name).await?.is_some() {
+        return Err(invalid(
+            "A tablespace with this name already exists on the target",
+        ));
     }
     for database in &databases {
         if database["template"] == true
@@ -48,19 +53,22 @@ pub(super) async fn transfer(
             )));
         }
     }
-    let staging = source_data
-        .parent()
-        .unwrap()
-        .join(format!("data-move-{}", uuid::Uuid::new_v4()));
-    private_directory(&staging).map_err(runtime_error)?;
-    let mut guarded = Vec::new();
-    let mut created = Vec::new();
-    let mut removing = false;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let space = format!("dg_{token}");
+    let staging = runtime
+        .directory(source)?
+        .join(format!("data-move-{token}"));
+    let id = required(doc, "DataGroupIdentifier")?.to_owned();
+    doc["Status"] = json!("move-in-progress");
+    doc["Local"]["Move"] = json!({"Token":token,"SourceId":source["Local"]["Id"],"Databases":databases,
+        "SourceSpace":space_id(runtime,source,name).await?.ok_or_else(||invalid("Missing data group tablespace"))?});
+    save(&*store.lock()?, ctx, "data-group", &id, doc)?;
     let result: Result<(), Error> = async {
+        private_directory(&staging).map_err(runtime_error)?;
+        data_groups::create_space(runtime,target,&space).await?;
         for database in &databases {
             let db_name = required(database, "name")?;
             runtime.sql(&source_data, source_port, &format!("ALTER DATABASE {} CONNECTION LIMIT 0", identifier(db_name))).await?;
-            guarded.push(database);
             runtime.sql(&source_data, source_port, &format!(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname={};", quote(db_name)
             )).await?;
@@ -77,9 +85,8 @@ pub(super) async fn transfer(
             runtime.sql(&target_data, target_port, &format!(
                 "CREATE DATABASE {} WITH TEMPLATE template0 OWNER {} ENCODING {} LC_COLLATE {} LC_CTYPE {} TABLESPACE {} CONNECTION LIMIT 0",
                 identifier(db_name), identifier(required(database,"owner")?), quote(required(database,"encoding")?),
-                quote(required(database,"collate")?), quote(required(database,"ctype")?), identifier(name)
+                quote(required(database,"collate")?), quote(required(database,"ctype")?), identifier(&space)
             )).await?;
-            created.push(database);
             let mut restore = runtime.command("pg_restore");
             restore.current_dir(&target_data)
                 .args(["--host=/proc/self/cwd", "--username=rdsadmin", "--exit-on-error", "--single-transaction"])
@@ -89,56 +96,224 @@ pub(super) async fn transfer(
                 .arg(&archive);
             run(&mut restore).await?;
         }
-        // From this point every source has a complete destination copy. Never
-        // delete destination databases on a partial source-removal failure.
-        removing = true;
-        for database in &databases {
-            runtime.sql(&source_data, source_port, &format!("DROP DATABASE {}", identifier(required(database,"name")?))).await?;
+        // Only a durable checkpoint can authorize removing the originals.
+        let target_space=space_id(runtime,target,&space).await?.ok_or_else(||invalid("Missing staging tablespace"))?;
+        let copies=contents(runtime,target,target_space).await?;
+        if copies.len()!=databases.len() || databases.iter().any(|db|!copies.contains_key(db["name"].as_str().unwrap())){
+            return Err(invalid("Destination databases changed during move"));
         }
+        doc["Local"]["Move"]["TargetSpace"]=json!(target_space);
+        doc["Local"]["Move"]["Copies"]=json!(copies);
+        save(&*store.lock()?,ctx,"data-group",&id,doc)?;
         Ok(())
-    }.await;
-    let mut cleanup_error = None;
-    for database in &guarded {
-        let db_name = required(database, "name")?;
-        // A successfully removed database no longer needs its limit restored.
-        let statement = format!(
-            "SELECT format('ALTER DATABASE %I CONNECTION LIMIT %s', datname, {}) FROM pg_database WHERE datname={}\n\\gexec",
-            database["limit"],
-            quote(db_name)
-        );
-        if let Err(error) = runtime.sql(&source_data, source_port, &statement).await {
-            cleanup_error = Some(error);
-        }
     }
-    for database in &created {
-        let db_name = required(database, "name")?;
-        let statement = if removing {
-            format!(
-                "ALTER DATABASE {} CONNECTION LIMIT {}",
-                identifier(db_name),
-                database["limit"]
-            )
-        } else {
-            format!("DROP DATABASE {}", identifier(db_name))
-        };
-        if let Err(error) = runtime.sql(&target_data, target_port, &statement).await {
-            cleanup_error = Some(error);
-        }
+    .await;
+    // Read the persisted decision even if writing the checkpoint failed.
+    *doc = finish(runtime, store, ctx, &id).await?;
+    result
+}
+
+async fn space_id(runtime: &Databases, cluster: &Value, name: &str) -> Result<Option<u64>, Error> {
+    let oid = runtime
+        .admin_sql(
+            cluster,
+            &format!(
+                "SELECT oid FROM pg_tablespace WHERE spcname={}",
+                quote(name)
+            ),
+        )
+        .await?;
+    if oid.trim().is_empty() {
+        return Ok(None);
     }
-    if let Err(error) = fs::remove_dir_all(&staging) {
-        cleanup_error = Some(runtime_error(error));
+    Ok(Some(oid.trim().parse().map_err(runtime_error)?))
+}
+
+async fn contents(
+    runtime: &Databases,
+    cluster: &Value,
+    oid: u64,
+) -> Result<BTreeMap<String, u64>, Error> {
+    let rows=runtime.admin_sql(cluster,&format!("SELECT COALESCE(json_object_agg(datname,oid::bigint),'{{}}'::json) FROM pg_database WHERE dattablespace={oid}")).await?;
+    Ok(serde_json::from_str(rows.trim())?)
+}
+
+async fn finish(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    id: &str,
+) -> Result<Value, Error> {
+    let mut doc = load(&*store.lock()?, ctx, "data-group", id)?;
+    let plan = &doc["Local"]["Move"];
+    let name = required(&doc, "DataGroupName")?;
+    let token = required(plan, "Token")?;
+    let space = format!("dg_{token}");
+    let source = load(
+        &*store.lock()?,
+        ctx,
+        "cluster",
+        required(&doc, "DBClusterIdentifier")?,
+    )?;
+    let target = load(
+        &*store.lock()?,
+        ctx,
+        "cluster",
+        required(&doc, "TargetDBClusterIdentifier")?,
+    )?;
+    if source["Local"]["Id"] != plan["SourceId"]
+        || target["Local"]["Id"] != doc["Local"]["TargetId"]
+    {
+        return Err(clusters::state_error(
+            "Original move participants were replaced",
+        ));
     }
-    match (result, cleanup_error) {
-        (Err(mut error), Some(cleanup)) => {
-            error.message.push_str(&format!(
-                "; migration cleanup also failed: {}",
-                cleanup.message
+    let staging = runtime
+        .directory(&source)?
+        .join(format!("data-move-{token}"));
+    if staging.exists() {
+        fs::remove_dir_all(staging).map_err(runtime_error)?;
+    }
+    let databases = plan["Databases"]
+        .as_array()
+        .ok_or_else(|| runtime_error("Missing move manifest"))?;
+    let original = plan["SourceSpace"]
+        .as_u64()
+        .ok_or_else(|| runtime_error("Missing source tablespace"))?;
+    let remaining = contents(runtime, &source, original).await?;
+    let temporary = space_id(runtime, &target, &space).await?;
+    let committed = plan["TargetSpace"].as_u64();
+    if let Some(oid) = committed {
+        if temporary.or(space_id(runtime, &target, name).await?) != Some(oid)
+            || json!(contents(runtime, &target, oid).await?) != plan["Copies"]
+        {
+            return Err(clusters::state_error(
+                "Target databases changed during move",
             ));
-            Err(error)
         }
-        (Err(error), None) | (Ok(()), Some(error)) => Err(error),
-        (Ok(()), None) => Ok(()),
+        if temporary.is_some() {
+            runtime
+                .admin_sql(
+                    &target,
+                    &format!(
+                        "ALTER TABLESPACE {} RENAME TO {}",
+                        identifier(&space),
+                        identifier(name)
+                    ),
+                )
+                .await?;
+        }
+        for database in databases {
+            let db = required(database, "name")?;
+            if let Some(oid) = remaining.get(db) {
+                if database["oid"] != *oid {
+                    return Err(clusters::state_error("Source database was replaced"));
+                }
+                runtime
+                    .admin_sql(&source, &format!("DROP DATABASE {}", identifier(db)))
+                    .await?;
+            }
+        }
+        if let Some(oid) = space_id(runtime, &source, name).await? {
+            if oid != original {
+                return Err(clusters::state_error("Source tablespace was replaced"));
+            }
+            data_groups::drop_space(runtime, &source, name).await?;
+        }
+    } else if let Some(oid) = temporary {
+        // Only remove our private staging databases, never a name collision.
+        let partial = contents(runtime, &target, oid).await?;
+        for database in databases {
+            let db = required(database, "name")?;
+            if partial.contains_key(db) {
+                runtime
+                    .admin_sql(&target, &format!("DROP DATABASE {}", identifier(db)))
+                    .await?;
+            }
+        }
+        data_groups::drop_space(runtime, &target, &space).await?;
     }
+    for database in databases {
+        let db = required(database, "name")?;
+        if committed.is_none() && remaining.get(db).copied() != database["oid"].as_u64() {
+            continue;
+        }
+        let owner = if committed.is_some() {
+            &target
+        } else {
+            &source
+        };
+        runtime
+            .admin_sql(
+                owner,
+                &format!(
+                    "ALTER DATABASE {} CONNECTION LIMIT {}",
+                    identifier(db),
+                    database["limit"]
+                ),
+            )
+            .await?;
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    doc["Local"].as_object_mut().unwrap().remove("Move");
+    if committed.is_some() {
+        doc["DBClusterIdentifier"] = doc
+            .as_object_mut()
+            .unwrap()
+            .remove("TargetDBClusterIdentifier")
+            .unwrap();
+        doc["Local"].as_object_mut().unwrap().remove("TargetId");
+        // Preserve independent tag updates made while the SQL tools were running.
+        let mut source = load(
+            &tx,
+            ctx,
+            "cluster",
+            required(&source, "DBClusterIdentifier")?,
+        )?;
+        let mut target = load(
+            &tx,
+            ctx,
+            "cluster",
+            required(&target, "DBClusterIdentifier")?,
+        )?;
+        data_groups::record(&tx, ctx, &mut source, &doc, false)?;
+        data_groups::record(&tx, ctx, &mut target, &doc, true)?;
+    } else {
+        doc["Status"] = json!("ready-to-move");
+    }
+    save(&tx, ctx, "data-group", id, &doc)?;
+    tx.commit()?;
+    Ok(doc)
+}
+
+pub(super) async fn recover(runtime: &Databases, store: &Store) -> Result<(), Error> {
+    let pending = {
+        let db = store.lock()?;
+        let mut query=db.prepare("SELECT account,region,name FROM rds_resources WHERE kind='data-group' AND json_extract(document,'$.Local.Move') IS NOT NULL")?;
+        query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (account, region, id) in pending {
+        let ctx = Context {
+            account,
+            region,
+            endpoint: String::new(),
+            identity: None,
+            access_key: String::new(),
+        };
+        if let Err(error) = finish(runtime, store, &ctx, &id).await {
+            tracing::warn!(%error,%id,"Data group move recovery will retry");
+        }
+    }
+    Ok(())
 }
 
 async fn run(command: &mut Command) -> Result<(), Error> {

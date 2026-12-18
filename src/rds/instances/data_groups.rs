@@ -107,13 +107,21 @@ fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Erro
     )
 }
 
-async fn create_space(runtime: &Databases, cluster: &Value, name: &str) -> Result<(), Error> {
+pub(super) async fn create_space(
+    runtime: &Databases,
+    cluster: &Value,
+    name: &str,
+) -> Result<(), Error> {
     let owner = identifier(required(cluster, "MasterUsername")?);
     runtime.admin_sql(cluster,&format!("SET allow_in_place_tablespaces=on;\nCREATE TABLESPACE {} LOCATION '';\nGRANT CREATE ON TABLESPACE {} TO {owner};",identifier(name),identifier(name))).await?;
     Ok(())
 }
 
-async fn drop_space(runtime: &Databases, cluster: &Value, name: &str) -> Result<(), Error> {
+pub(super) async fn drop_space(
+    runtime: &Databases,
+    cluster: &Value,
+    name: &str,
+) -> Result<(), Error> {
     runtime
         .admin_sql(cluster, &format!("DROP TABLESPACE {};", identifier(name)))
         .await
@@ -121,7 +129,7 @@ async fn drop_space(runtime: &Databases, cluster: &Value, name: &str) -> Result<
     Ok(())
 }
 
-fn record(
+pub(super) fn record(
     db: &Connection,
     ctx: &Context,
     cluster: &mut Value,
@@ -237,7 +245,6 @@ pub(super) async fn dispatch(
     let owner = required(&doc, CLUSTER)?.to_owned();
     let mut source = load(&*store.lock()?, ctx, "cluster", &owner)?;
     eligible(&source)?;
-    let mut target = None;
     let mut removed = false;
     match action {
         "CreateDataGroup" => {
@@ -269,7 +276,8 @@ pub(super) async fn dispatch(
                     let db = store.lock()?;
                     let destination = load(&db, ctx, "cluster", &to)?;
                     eligible(&destination)?;
-                    if source["DataGroupDomainIdentifier"] != destination["DataGroupDomainIdentifier"]
+                    if source["DataGroupDomainIdentifier"]
+                        != destination["DataGroupDomainIdentifier"]
                         || source["EngineVersion"] != destination["EngineVersion"]
                         || source["Port"] != destination["Port"]
                         || source["StorageEncrypted"] != destination["StorageEncrypted"]
@@ -303,19 +311,17 @@ pub(super) async fn dispatch(
                     if destination["Local"]["Id"] != doc["Local"]["TargetId"] {
                         return Err(state("The prepared target was replaced"));
                     }
-                    create_space(runtime, &destination, &name).await?;
-                    if let Err(error) =
-                        data_moves::transfer(runtime, &source, &destination, &name).await
-                    {
-                        let _ = drop_space(runtime, &destination, &name).await;
-                        return Err(error);
-                    }
-                    drop_space(runtime, &source, &name).await?;
-                    doc.as_object_mut().unwrap().remove(TARGET);
-                    doc[CLUSTER] = json!(to);
-                    doc["Status"] = json!("move-in-progress");
-                    target = Some(destination);
-                    removed = true;
+                    data_moves::transfer(
+                        runtime,
+                        store,
+                        ctx,
+                        &mut doc,
+                        &source,
+                        &destination,
+                        &name,
+                    )
+                    .await?;
+                    return Ok(json!({"DataGroup":public(doc)}));
                 }
                 "prepare-move" | "execute-move" | "cancel-move" => {
                     return Err(state("Invalid move state"));
@@ -330,20 +336,18 @@ pub(super) async fn dispatch(
     if create || removed {
         record(&tx, ctx, &mut source, &doc, create)?;
     }
-    if let Some(mut cluster) = target {
-        record(&tx, ctx, &mut cluster, &doc, true)?;
-    }
     save(&tx, ctx, KIND, &id, &doc)?;
     tx.commit()?;
     Ok(json!({"DataGroup":public(doc)}))
 }
 
 pub(super) async fn reconcile(runtime: &Databases, store: &Store) -> Result<(), Error> {
+    data_moves::recover(runtime, store).await?;
     data_endpoints::reconcile(runtime, store).await?;
     let db = store.lock()?;
     db.execute("UPDATE rds_resources AS dg SET document=json_set(document,'$.Status','active') WHERE kind='data-group' AND json_extract(document,'$.Status')='restoring' AND EXISTS(SELECT 1 FROM rds_resources c WHERE c.kind='cluster' AND c.account=dg.account AND c.region=dg.region AND c.name=json_extract(dg.document,'$.DBClusterIdentifier') AND json_extract(c.document,'$.Status')='available' AND json_array_length(c.document,'$.DBClusterMembers')>0)",[])?;
     db.execute("DELETE FROM rds_resources WHERE kind='data-group' AND json_extract(document,'$.Status')='deleting'",[])?;
-    db.execute("UPDATE rds_resources SET document=json_set(document,'$.Status',CASE json_extract(document,'$.Status') WHEN 'preparing-for-move' THEN 'ready-to-move' ELSE 'active' END) WHERE kind='data-group' AND json_extract(document,'$.Status') IN ('creating','modifying','preparing-for-move','cancelling-move','move-in-progress')",[])?;
+    db.execute("UPDATE rds_resources SET document=json_set(document,'$.Status',CASE json_extract(document,'$.Status') WHEN 'preparing-for-move' THEN 'ready-to-move' ELSE 'active' END) WHERE kind='data-group' AND json_extract(document,'$.Local.Move') IS NULL AND json_extract(document,'$.Status') IN ('creating','modifying','preparing-for-move','cancelling-move','move-in-progress')",[])?;
     Ok(())
 }
 

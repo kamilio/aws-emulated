@@ -932,6 +932,10 @@ pub(super) async fn dispatch(
         if matches!(action,"DeleteDBCluster"|"StopDBCluster"|"StartDBCluster"|"FailoverDBCluster"|"ModifyDBCluster"|"RebootDBCluster") {
             let current=load(&*store.lock()?,ctx,"cluster",&cluster_name(ctx,required(input,"DBClusterIdentifier")?)?)?;
             regional::guard(&current, action)?;
+            if matches!(action,"DeleteDBCluster"|"StopDBCluster") && list(&*store.lock()?,ctx,"data-group")?.iter().any(|group|
+                group["Local"].get("Move").is_some() && (group["Local"]["Move"]["SourceId"]==current["Local"]["Id"] || group["Local"]["TargetId"]==current["Local"]["Id"])) {
+                return Err(state_error("Data group move is still in progress"));
+            }
             if action == "DeleteDBCluster" && current.get("DBClusterGroupIdentifier").is_some() {
                 return Err(state_error("Remove the cluster from its group first"));
             }

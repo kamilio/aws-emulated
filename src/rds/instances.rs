@@ -1054,7 +1054,8 @@ pub async fn dispatch_discovered(
         return branches::dispatch(store, databases, ctx, action, input).await;
     }
     if matches!(action,"CreateDataGroup"|"ModifyDataGroup"|"DescribeDataGroups"|"DeleteDataGroup"|"MoveDataGroup"|"DescribeDBClusterSnapshotDataGroups"|"DescribeDataGroupRestoreWindows") {
-        let _live = databases.children.lock().await;
+        // Status queries must remain available while native move tools run.
+        let _live = if action.starts_with("Describe") { None } else { Some(databases.children.lock().await) };
         return data_groups::dispatch(store,databases,ctx,action,input).await;
     }
     if matches!(action, "CreateDBClusterGroupSnapshot" | "DescribeDBClusterGroupSnapshots" |
