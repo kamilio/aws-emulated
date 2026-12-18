@@ -5,9 +5,10 @@ import pytest
 
 from test_discovered_logs import services
 from test_route53 import change, client
+from test_route53_calculated import calculated
 from test_route53_dns import query, start, values
 from test_route53_failover import failover
-from test_route53_health import cloudwatch
+from test_route53_health import alarm, cloudwatch, create
 from test_route53_local_health import local_http, wait_health
 from test_route53_local_https import local_https
 
@@ -28,6 +29,29 @@ def wait_points(api, name, dimensions):
             return result
         assert time.monotonic() < deadline, (name, dimensions)
         time.sleep(0.05)
+
+
+def test_calculated_metrics_count_shared_children_without_health_reads(emulator):
+    _, endpoint, _ = emulator()
+    api, cw = client(endpoint), cloudwatch(endpoint)
+    alarm(cw)
+    missing = create(api, InsufficientDataHealthStatus='Unhealthy')['Id']
+    good = calculated(api, reference='good', threshold=0)['Id']
+    children = [good, missing]
+    left = calculated(api, reference='left', children=children)['Id']
+    impossible = calculated(api, reference='impossible', children=children, threshold=3)['Id']
+    zero = calculated(api, reference='zero', children=children, threshold=0)['Id']
+    parent = calculated(api, reference='parent', children=[good, left, impossible], threshold=2)['Id']
+    for identifier, count, status in [(good, 0, 1), (left, 1, 1), (impossible, 1, 0),
+                                      (zero, 1, 1), (parent, 2, 1)]:
+        dimensions = [dict(Name='HealthCheckId', Value=identifier)]
+        for point in wait_points(cw, 'ChildHealthCheckHealthyCount', dimensions):
+            assert point['Minimum'] == point['Maximum'] == count
+            assert point['Unit'] == 'Count'
+        for point in wait_points(cw, 'HealthCheckStatus', dimensions):
+            assert point['Minimum'] == point['Maximum'] == status
+    for point in wait_points(cw, 'HealthCheckStatus', [dict(Name='HealthCheckId', Value=missing)]):
+        assert point['Minimum'] == point['Maximum'] == 0
 
 
 @pytest.mark.parametrize('kind,fixture,timings', [
@@ -136,3 +160,41 @@ def test_pending_latency_survives_restart_before_cloudwatch_starts(services, loc
     assert wait_points(cw, 'TimeToFirstByte', dimensions)[0]['Minimum'] > 0
     assert wait_points(cw, 'HealthCheckStatus', dimensions)[0]['Minimum'] == 1
     assert local_http.paths == ['/'] * 8
+
+
+def test_calculated_minute_samples_survive_restart_and_follow_child_changes(emulator):
+    process, endpoint, _ = emulator()
+    api, cw = client(endpoint), cloudwatch(endpoint)
+    child = calculated(api, reference='changing', threshold=0)['Id']
+    parent = calculated(api, reference='parent', children=[child])['Id']
+    dimensions = [dict(Name='HealthCheckId', Value=parent)]
+    names = ['ChildHealthCheckHealthyCount', 'HealthCheckStatus']
+    for name in names:
+        assert wait_points(cw, name, dimensions)[0]['Minimum'] == 1
+    api.update_health_check(HealthCheckId=child, Inverted=True)
+    process.terminate()
+    assert process.wait(timeout=10) == 0
+    emulator()
+    started = time.monotonic()
+    for name in names:
+        while True:
+            samples = points(cw, name, dimensions)
+            if sum(p['SampleCount'] for p in samples) >= 2:
+                break
+            assert time.monotonic() - started < 75, samples
+            time.sleep(1)
+        assert time.monotonic() - started > 45, 'Restart duplicated a sample'
+        assert sum(p['SampleCount'] for p in samples) == 2
+        assert min(p['Minimum'] for p in samples) == 0
+        assert max(p['Maximum'] for p in samples) == 1
+
+
+def test_calculated_metrics_reach_standalone_cloudwatch(services):
+    _, destination, _ = services('cloudwatch')
+    _, endpoint, _ = services('route53')
+    api, cw = client(endpoint), cloudwatch(destination)
+    child = calculated(api, reference='child', threshold=0)['Id']
+    parent = calculated(api, reference='parent', children=[child], Inverted=True)['Id']
+    dimensions = [dict(Name='HealthCheckId', Value=parent)]
+    assert wait_points(cw, 'ChildHealthCheckHealthyCount', dimensions)[0]['Minimum'] == 1
+    assert wait_points(cw, 'HealthCheckStatus', dimensions)[0]['Maximum'] == 0

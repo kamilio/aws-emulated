@@ -264,13 +264,7 @@ fn record(store: &Store, account: &str, doc: &Value, samples: Vec<Sample>) -> Re
     let status = healthy ^ (config["Inverted"] == true);
     metrics.push(json!({"MetricName":"HealthCheckStatus","Value":u8::from(status),"Unit":"None","Timestamp":timestamp,"Dimensions":dimensions}));
     metrics.push(json!({"MetricName":"HealthCheckPercentageHealthy","Value":healthy_count as f64 * 100.0 / total as f64,"Unit":"Percent","Timestamp":timestamp,"Dimensions":dimensions}));
-    let ctx = Context {
-        account: account.to_owned(),
-        region: "us-east-1".into(),
-        endpoint: String::new(),
-        identity: None,
-        access_key: String::new(),
-    };
+    let ctx = metric_context(account.to_owned());
     crate::service_metrics::enqueue(
         &db,
         &ctx,
@@ -278,6 +272,16 @@ fn record(store: &Store, account: &str, doc: &Value, samples: Vec<Sample>) -> Re
     )?;
     db.commit()?;
     Ok(())
+}
+
+pub(super) fn metric_context(account: String) -> Context {
+    Context {
+        account,
+        region: "us-east-1".into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    }
 }
 
 pub async fn monitor(store: Arc<Store>) {
@@ -290,7 +294,14 @@ pub async fn monitor(store: Arc<Store>) {
     };
     let mut tasks = JoinSet::new();
     let mut pending = std::collections::HashSet::new();
+    let mut next_metrics = Instant::now();
     loop {
+        if Instant::now() >= next_metrics {
+            if let Err(error) = health::publish_metrics(&store) {
+                tracing::warn!(%error, "Failed to publish Route 53 health metrics");
+            }
+            next_metrics = Instant::now() + Duration::from_secs(1);
+        }
         while let Some(result) = tasks.try_join_next() {
             if let Ok(key) = result {
                 pending.remove(&key);

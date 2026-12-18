@@ -307,8 +307,15 @@ fn alarm(_db: &Connection, _ctx: &Context, _config: &Value) -> Result<Value, Err
 
 /// Evaluate stored metric data at most once per second per health check. No alarm mutation.
 pub(crate) fn healthy(db: &Connection, ctx: &Context, identifier: &str) -> Result<bool, Error> {
-    let mut evaluated = BTreeMap::new();
-    let root = id(identifier);
+    evaluate_tree(db, ctx, id(identifier), &mut BTreeMap::new())
+}
+
+fn evaluate_tree(
+    db: &Connection,
+    ctx: &Context,
+    root: &str,
+    evaluated: &mut BTreeMap<String, bool>,
+) -> Result<bool, Error> {
     let mut pending = vec![(root.to_owned(), None)];
     while let Some((current, saved)) = pending.pop() {
         if evaluated.contains_key(&current) {
@@ -339,11 +346,76 @@ pub(crate) fn healthy(db: &Connection, ctx: &Context, identifier: &str) -> Resul
                 continue;
             }
         }
-        let result = evaluate(db, ctx, &doc, internal, &evaluated)?;
+        let result = evaluate(db, ctx, &doc, internal, evaluated)?;
         evaluated.insert(current, result);
     }
     Ok(evaluated[root])
 }
+// A calculated check can have a constant result (threshold zero or above
+// its child count). Its CloudWatch count still needs every direct child.
+pub(super) fn publish_metrics(store: &Store) -> Result<(), Error> {
+    let mut connection = store.lock()?;
+    let db = connection.transaction()?;
+    let now = chrono::Utc::now().timestamp();
+    let due = {
+        let mut stmt = db.prepare(
+            "SELECT account,id,json_extract(document,'$.HealthCheckConfig.ChildHealthChecks')
+             FROM route53_health_checks
+             WHERE (json_extract(document,'$.HealthCheckConfig.Port') IS NULL
+                    OR json_extract(document,'$.HealthCheckConfig.Disabled'))
+               AND coalesce(json_extract(internal,'$.NextMetric'),0) <= ?1
+             ORDER BY account,id LIMIT 100",
+        )?;
+        stmt.query_map([now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+        })?.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut evaluated = BTreeMap::new();
+    let mut ctx = super::probes::metric_context(String::new());
+    for (account, identifier, raw) in due {
+        if account != ctx.account {
+            evaluated.clear();
+            ctx.account = account;
+        }
+        let children = raw.as_deref().map(serde_json::from_str::<Vec<String>>).transpose()?;
+        let sample = || -> Result<_, Error> {
+            let healthy = evaluate_tree(&db, &ctx, &identifier, &mut evaluated)?;
+            let dimensions = json!([{"Name":"HealthCheckId","Value":identifier}]);
+            let mut metrics = vec![json!({"MetricName":"HealthCheckStatus","Unit":"None",
+                "Value":u8::from(healthy),"Dimensions":dimensions,"Timestamp":now})];
+            if let Some(children) = children {
+                let mut count = 0;
+                for child in children {
+                    match evaluate_tree(&db, &ctx, &child, &mut evaluated) {
+                        Ok(healthy) => count += usize::from(healthy),
+                        Err(error) if error.code == "NoSuchHealthCheck" => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                metrics.push(json!({"MetricName":"ChildHealthCheckHealthyCount","Unit":"Count",
+                    "Value":count,"Dimensions":dimensions,"Timestamp":now}));
+            }
+            Ok(metrics)
+        };
+        let delay = match sample() {
+            Ok(metrics) => {
+                crate::service_metrics::enqueue(&db, &ctx,
+                    &json!({"Namespace":"AWS/Route53","MetricData":metrics}))?;
+                60
+            }
+            Err(error) => {
+                // A snapshot may refer to an alarm unavailable in this build.
+                tracing::warn!(%error, %identifier, "Health check metric sample will retry");
+                10
+            }
+        };
+        db.execute("UPDATE route53_health_checks SET internal=json_set(internal,'$.NextMetric',?3) WHERE account=?1 AND id=?2",
+            params![ctx.account,identifier,now+delay])?;
+    }
+    db.commit()?;
+    Ok(())
+}
+
 fn evaluate(
     db: &Connection,
     ctx: &Context,
