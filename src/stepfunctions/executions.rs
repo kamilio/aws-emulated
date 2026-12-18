@@ -1113,6 +1113,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                 || service == "cloudwatch" && cfg!(feature = "cloudwatch")
                 || service == "dynamodb" && cfg!(feature = "dynamodb")
                 || service == "kinesis" && cfg!(feature = "kinesis")
+                || service == "rdsdata" && cfg!(feature = "rdsdata")
                 || service == "lambda" && cfg!(feature = "lambda")
                 || service == "ecs" && cfg!(any(feature = "ecs", feature = "discovery"));
             if !enabled && cached.is_none() {
@@ -1221,7 +1222,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                     runtime["task"] = json!(id);
                     return Ok(deadline);
                 }
-                if matches!(service, "ecs" | "lambda") {
+                if matches!(service, "ecs" | "lambda" | "rdsdata") {
                     let deadline = clock + timeout as f64;
                     let execution = required(doc, "executionArn")?;
                     let id = if service == "ecs" {

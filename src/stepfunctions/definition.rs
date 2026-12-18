@@ -57,6 +57,12 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     } else {
         action
     };
+    if sdk && service == "rdsdata" && matches!(action,
+        "executeStatement" | "batchExecuteStatement" | "beginTransaction"
+        | "commitTransaction" | "rollbackTransaction"
+    ) {
+        return Ok((service, action, sdk));
+    }
     if sdk && service == "ecs" && matches!(action,
         "describeExpressGatewayService" | "describeGateway" | "describeGatewayResources" | "describeGatewayRoute"
         | "listGatewayClusterAssociations" | "listGatewayRoutes" | "listGateways"
