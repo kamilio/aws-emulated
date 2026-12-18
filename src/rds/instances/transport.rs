@@ -24,8 +24,7 @@ const SSL: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
 const GSS: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 48];
 const CANCEL: [u8; 8] = [0, 0, 0, 16, 4, 210, 22, 46];
 
-pub(super) fn register(runtime: &Databases, document: &Value) -> Result<(), Error> {
-    let directory = runtime.directory(document)?;
+pub(super) fn register(runtime: &Databases, document: &Value, directory: &Path) -> Result<(), Error> {
     let certificate =
         CertificateDer::from_pem_file(directory.join("server.crt")).map_err(runtime_error)?;
     let port = native_port(document)? as u16;
@@ -189,13 +188,14 @@ pub(super) async fn forward(
         return Ok(());
     }
     if !route_cancellation || (first != SSL && !direct) {
-        let Some(port) = selected else {
+        let Some(mut port) = selected else {
             return Ok(());
         };
         let _session = if let Some(budget) = budget {
             let Some(session) = members::borrow(budget, port, initialization.clone()).await else {
                 return timeout_error(&mut client).await;
             };
+            port = session.port;
             Some(session)
         } else { None };
         let mut upstream = connect(address, port).await?;
@@ -218,6 +218,15 @@ pub(super) async fn forward(
     let Some(port) = selected.or_else(|| cancel_ports.first().copied()) else {
         return Ok(());
     };
+    let mut session = if let Some(budget) = &budget {
+        members::try_borrow(budget, port, &initialization.borrow())
+    } else { None };
+    // With all readers temporarily offline there is no TLS identity to use yet.
+    if port == 0 && let Some(budget) = &budget {
+        session = members::borrow(budget.clone(), port, initialization.clone()).await;
+        if session.is_none() { return Ok(()); }
+    }
+    let port = session.as_ref().map_or(port, |s| s.port);
     let (connector, fallback) = {
         let identities = certificates
             .lock()
@@ -230,7 +239,6 @@ pub(super) async fn forward(
     // Match the live server certificate during rotation for channel binding.
     // At capacity, negotiate with the client first so CancelRequest can still
     // reach a busy backend and queued clients consume no database connections.
-    let mut session = budget.as_ref().and_then(|b| members::try_borrow(b, port, &initialization.borrow()));
     let upstream = if budget.is_some() && session.is_none() { None } else {
         Some(connect_tls(address, port, direct, connector.clone()).await?)
     };
@@ -275,7 +283,10 @@ pub(super) async fn forward(
     }
     let mut upstream = match upstream {
         Some(stream) => stream,
-        None => connect_tls(address, port, direct, connector).await?,
+        None => {
+            let target = session.as_ref().expect("reserved proxy connection").port;
+            connect_tls(address, target, direct, connector).await?
+        }
     };
     copy(
         &mut client,

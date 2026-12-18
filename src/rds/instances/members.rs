@@ -4,15 +4,24 @@ use tokio::task::{JoinHandle, JoinSet};
 
 // All endpoints of a proxy share counts by physical target. Each passthrough
 // connection pins a backend until its task ends, including on cancellation.
-pub(super) type Budget = tokio::sync::watch::Sender<BTreeMap<u16, usize>>;
+type Counts = tokio::sync::watch::Sender<BTreeMap<u16, usize>>;
 
-pub(super) struct Session(Budget, u16);
+#[derive(Clone)]
+pub(super) struct Budget {
+    counts: Counts,
+    route: tokio::sync::watch::Receiver<Vec<u16>>,
+}
+
+pub(super) struct Session {
+    counts: Counts,
+    pub(super) port: u16,
+}
 impl Drop for Session {
     fn drop(&mut self) {
-        self.0.send_modify(|active| {
-            if let Some(count) = active.get_mut(&self.1) {
+        self.counts.send_modify(|active| {
+            if let Some(count) = active.get_mut(&self.port) {
                 *count -= 1;
-                if *count == 0 { active.remove(&self.1); }
+                if *count == 0 { active.remove(&self.port); }
             }
         });
     }
@@ -20,26 +29,30 @@ impl Drop for Session {
 
 pub(super) fn try_borrow(budget: &Budget, port: u16, settings: &Value) -> Option<Session> {
     let limit = settings["Limit"].as_u64()? as usize;
-    let mut admitted = false;
-    budget.send_if_modified(|active| {
-        let count = active.entry(port).or_default();
-        if *count < limit {
-            *count += 1;
-            admitted = true;
+    let ports = budget.route.borrow();
+    let mut selected = None;
+    // Keep round-robin preference, but reserve a free slot on any current reader.
+    budget.counts.send_if_modified(|active| {
+        let available = |p: &u16| *p != 0 && active.get(p).copied().unwrap_or(0) < limit;
+        selected = ports.iter().copied().find(|p| *p == port && available(p))
+            .or_else(|| ports.iter().copied().find(available));
+        if let Some(port) = selected {
+            *active.entry(port).or_default() += 1;
         }
-        false // Only releases and settings changes can admit another waiter.
+        false // Only releases, routing and settings changes can admit another waiter.
     });
-    admitted.then(|| Session(budget.clone(), port))
+    selected.map(|port| Session { counts: budget.counts.clone(), port })
 }
 
 pub(super) async fn borrow(
-    budget: Budget, port: u16, mut settings: tokio::sync::watch::Receiver<Value>,
+    mut budget: Budget, port: u16, mut settings: tokio::sync::watch::Receiver<Value>,
 ) -> Option<Session> {
-    let mut released = budget.subscribe();
+    let mut released = budget.counts.subscribe();
     let seconds = settings.borrow()["ConnectionBorrowTimeout"].as_u64().unwrap_or(120);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
     loop {
         released.borrow_and_update();
+        if budget.route.borrow_and_update().is_empty() { return None; }
         if let Some(session) = try_borrow(&budget, port, &settings.borrow_and_update()) {
             return Some(session);
         }
@@ -47,13 +60,14 @@ pub(super) async fn borrow(
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => return None,
             _ = released.changed() => (),
+            result = budget.route.changed() => result.ok()?,
             result = settings.changed() => result.ok()?,
         }
     }
 }
 
 pub(super) struct Relay {
-    budget: Option<Budget>,
+    budget: Option<Counts>,
     task: JoinHandle<()>,
     initialization: tokio::sync::watch::Sender<Value>,
     pub(super) targets: tokio::sync::watch::Sender<Vec<u16>>,
@@ -140,7 +154,11 @@ pub(super) fn start(
     let mut relays = runtime.relays.lock().map_err(runtime_error)?;
     let id = required(&doc["Local"], "Id")?;
     if let Some(relay) = relays.get(id).filter(|relay| !relay.task.is_finished()) {
-        relay.targets.send_replace(ports);
+        relay.targets.send_if_modified(|current| {
+            if *current == ports { return false; }
+            *current = ports;
+            true
+        });
         relay.initialization.send_if_modified(|current| {
             if *current == initialization { return false; }
             *current = initialization;
@@ -200,7 +218,7 @@ pub(super) fn start(
                     if let Some(port) = selected { *active.entry(port).or_default() += 1; }
                     let certificates = certificates.clone();
                     let initialization = settings.clone();
-                    let budget = shared.clone();
+                    let budget = shared.clone().map(|counts| Budget { counts, route: route.clone() });
                     connections.spawn(async move {
                         if mysql {
                             let _ = mysql::transport::forward(client,address,selected,require_tls,certificates,initialization,budget).await;

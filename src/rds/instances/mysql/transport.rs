@@ -184,13 +184,14 @@ pub(in crate::rds::instances) async fn forward(
     settings: tokio::sync::watch::Receiver<Value>,
     budget: Option<members::Budget>,
 ) -> std::io::Result<()> {
-    let Some(port) = selected.filter(|port| *port != 0) else {
+    let Some(mut port) = selected.filter(|port| *port != 0 || budget.is_some()) else {
         return Ok(());
     };
     let _session = if let Some(budget) = budget {
         let Some(session) = members::borrow(budget, port, settings.clone()).await else {
             return send(&mut client, 0, b"\xff\x1d\x25#HY000Timed-out waiting to acquire database connection.").await;
         };
+        port = session.port;
         Some(session)
     } else { None };
     let settings = settings.borrow().clone();

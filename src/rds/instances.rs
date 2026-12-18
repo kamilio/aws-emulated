@@ -748,9 +748,10 @@ impl Databases {
     }
     fn configure(&self, document: &Value) -> Result<(), Error> {
         let data = self.directory(document)?.join("pgdata");
+        let tls = if Self::reader_tls(document) { "../../readers-tls" } else { ".." };
         let settings = &document["Local"]["Parameters"];
         let mut config = format!(
-            "listen_addresses = {}\nport = {}\nunix_socket_directories = '.'\npassword_encryption = 'scram-sha-256'\nssl = on\nssl_cert_file = '../server.crt'\nssl_key_file = '../server.key'\nlog_min_error_statement = panic\n",
+            "listen_addresses = {}\nport = {}\nunix_socket_directories = '.'\npassword_encryption = 'scram-sha-256'\nssl = on\nssl_cert_file = '{tls}/server.crt'\nssl_key_file = '{tls}/server.key'\nlog_min_error_statement = panic\n",
             quote(&self.bind.to_string()),
             native_port(document)?
         );
@@ -800,6 +801,11 @@ impl Databases {
         replace_configuration(&data.join("pg_hba.conf"),format!("local all all trust\nlocal replication rdsadmin trust\nhost all rdsadmin 0.0.0.0/0 reject\nhost all rdsadmin ::/0 reject\n{transport} all all 0.0.0.0/0 scram-sha-256\n{transport} all all ::/0 scram-sha-256\n").as_bytes())?;
         Ok(())
     }
+    // A queued proxy client can negotiate TLS before a reader becomes free.
+    // PostgreSQL channel binding requires the same certificate on either reader.
+    fn reader_tls(document: &Value) -> bool {
+        !mysql::engine(document) && document["Local"].get("SeparateStandby").is_some()
+    }
     async fn certificate(&self, document: &Value) -> Result<(), Error> {
         let mut hosts = vec![self.host.as_str()];
         if let Some(address) = document["Endpoint"].as_str().or_else(|| document["Endpoint"]["Address"].as_str()) { hosts.push(address); }
@@ -807,8 +813,12 @@ impl Databases {
         for field in ["ProxyHosts", "CustomEndpointHosts", "DataGroupHosts", "MemberEndpointHosts"] {
             hosts.extend(document["Local"][field].as_array().into_iter().flatten().filter_map(Value::as_str));
         }
-        crate::tls::ensure_certificate_for_hosts(&self.root, &self.directory(document)?, &hosts).await?;
-        transport::register(self, document)
+        let mut directory = self.directory(document)?;
+        if Self::reader_tls(document) {
+            directory.set_file_name("readers-tls");
+        }
+        crate::tls::ensure_certificate_for_hosts(&self.root, &directory, &hosts).await?;
+        transport::register(self, document, &directory)
     }
     async fn reload(&self, document: &Value) -> Result<(), Error> {
         if mysql::engine(document) { return mysql::reload(self, document).await; }

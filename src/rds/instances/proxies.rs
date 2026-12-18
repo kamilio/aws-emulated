@@ -250,6 +250,11 @@ async fn reconcile_one(
                         reader_ports.push(members::target_port(&selected, &member)?);
                     }
                 }
+                // An empty route fails immediately. Port zero keeps borrowers waiting
+                // when readers exist but none can currently serve a connection.
+                if reader_ports.is_empty() && members.iter().any(|m| m["IsClusterWriter"] == false) {
+                    reader_ports.push(0);
+                }
             }
             let vpc = if selected.get("DBClusterArn").is_some() {
                 &selected["Local"]["SubnetGroup"]["VpcId"]
@@ -292,6 +297,8 @@ async fn reconcile_one(
         );
         let target = if endpoint["TargetRole"] == "READ_ONLY" {
             reader_ports.clone()
+        } else if port == 0 {
+            Vec::new()
         } else {
             vec![port]
         };

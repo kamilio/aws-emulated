@@ -304,6 +304,14 @@ pub(super) async fn prune(
             .as_object_mut()
             .unwrap()
             .remove(&id);
+        if cluster["Local"]["Readers"].as_object().unwrap().is_empty()
+            && cluster["Local"].get("Reader").is_none() && !mysql::engine(cluster)
+        {
+            let tls = runtime.directory(cluster)?.join("readers-tls");
+            if tls.exists() {
+                fs::remove_dir_all(tls).map_err(runtime_error)?;
+            }
+        }
         save_database(store, ctx, cluster)?;
     }
     Ok(())
