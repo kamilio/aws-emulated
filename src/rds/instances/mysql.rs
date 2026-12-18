@@ -330,7 +330,13 @@ pub(super) async fn start(
             && document["Local"].get("Promotion").is_none()
             && sql(runtime, &directory, "SELECT count(*) FROM performance_schema.replication_connection_configuration").await?.trim() != "0"
         {
-            sql(runtime, &directory, "START REPLICA").await?;
+            // A clone of a reader can contain the donor's upstream channel.
+            // Never start that channel before configuring the direct parent.
+            if document["Local"]["Initialized"] == true {
+                sql(runtime, &directory, "START REPLICA").await?;
+            } else {
+                sql(runtime, &directory, "RESET REPLICA ALL").await?;
+            }
         }
         let options_prepared=options::prepare(runtime,document).await?;
         // Publish application sessions only after bootstrap or binlog recovery.

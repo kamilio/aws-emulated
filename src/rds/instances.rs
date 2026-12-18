@@ -1233,7 +1233,12 @@ pub async fn dispatch_discovered(
                 text(input, "PreferredBackupWindow").unwrap_or(required(&document, "PreferredBackupWindow")?),
                 text(input, "PreferredMaintenanceWindow").unwrap_or(required(&document, "PreferredMaintenanceWindow")?),
             )?;
-            if read_replicas::is_replica(&document) && input.as_object().unwrap().keys().any(|key| !matches!(key.as_str(), "Action"|"Version"|"DBInstanceIdentifier"|"ApplyImmediately"|"DeletionProtection"|"AutoMinorVersionUpgrade"|"CopyTagsToSnapshot"|"PubliclyAccessible")) {
+            if read_replicas::is_replica(&document) && input.as_object().unwrap().keys().any(|key| {
+                if key == "BackupRetentionPeriod" && mysql::engine(&document) {
+                    return false;
+                }
+                !matches!(key.as_str(), "Action"|"Version"|"DBInstanceIdentifier"|"ApplyImmediately"|"DeletionProtection"|"AutoMinorVersionUpgrade"|"CopyTagsToSnapshot"|"PubliclyAccessible")
+            }) {
                 return Err(Error::unsupported("Modify read replica settings after promotion"));
             }
             if read_replicas::has_replicas(&document) && (text(input,"BackupRetentionPeriod")==Some("0") || text(input,"MultiAZ")==Some("true")) {

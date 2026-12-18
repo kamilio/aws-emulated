@@ -18,6 +18,21 @@ fn slot(doc: &Value) -> Result<String, Error> {
     ))
 }
 
+// Follow current links, since promoting an intermediate reader shortens the chain.
+fn depth(db: &Connection, ctx: &Context, doc: &Value) -> Result<usize, Error> {
+    let mut parent = text(doc, "ReadReplicaSourceDBInstanceIdentifier").map(str::to_owned);
+    let mut depth = 0;
+    while let Some(name) = parent {
+        depth += 1;
+        if depth == 3 {
+            break;
+        }
+        let source = load(db, ctx, "db", &name)?;
+        parent = text(&source, "ReadReplicaSourceDBInstanceIdentifier").map(str::to_owned);
+    }
+    Ok(depth)
+}
+
 pub(super) async fn create_replica(
     store: &Store,
     runtime: &Databases,
@@ -37,9 +52,12 @@ pub(super) async fn create_replica(
         ));
     }
     if source["Local"]["Options"].as_array().is_some_and(|v|!v.is_empty()) { return Err(Error::unsupported("Read replicas of an instance with native engine options")); }
-    if is_replica(&source) || source["MultiAZ"] == true || source["StorageEncrypted"] == true {
+    if (is_replica(&source) && !mysql::engine(&source))
+        || source["MultiAZ"] == true
+        || source["StorageEncrypted"] == true
+    {
         return Err(Error::unsupported(
-            "Cascading replicas, Multi-AZ sources and encrypted instance read replicas",
+            "Cascading PostgreSQL replicas, Multi-AZ sources and encrypted instance read replicas",
         ));
     }
     if source["DBInstanceStatus"] != "available"
@@ -152,6 +170,12 @@ pub(super) async fn create_replica(
             return Err(Error::new(
                 "InvalidDBInstanceState",
                 "Source changed while validating the replica",
+            ));
+        }
+        if depth(&tx, ctx, &current)? >= 3 {
+            return Err(Error::new(
+                "InvalidDBInstanceState",
+                "MySQL supports up to three cascading read replicas",
             ));
         }
         source = current;
@@ -365,7 +389,14 @@ pub(super) async fn promote(
     if let Some(window) = text(input, "PreferredBackupWindow") {
         maintenance::windows::validate(window, required(doc, "PreferredMaintenanceWindow")?)?;
     }
-    doc["Local"]["Promotion"] = json!({"BackupRetentionPeriod":crate::rds::backups::retention(input,1)?,"PreferredBackupWindow":text(input,"PreferredBackupWindow").map(Value::from).unwrap_or_else(||doc["PreferredBackupWindow"].clone())});
+    let retention = crate::rds::backups::retention(
+        input,
+        doc["BackupRetentionPeriod"].as_u64().unwrap_or(0).max(1),
+    )?;
+    if retention == 0 && has_replicas(doc) {
+        return Err(Error::new("InvalidDBInstanceState", "A source with read replicas requires automated backups"));
+    }
+    doc["Local"]["Promotion"] = json!({"BackupRetentionPeriod":retention,"PreferredBackupWindow":text(input,"PreferredBackupWindow").map(Value::from).unwrap_or_else(||doc["PreferredBackupWindow"].clone())});
     doc["DBInstanceStatus"] = json!("modifying");
     save_database(store, ctx, doc)?;
     finish_promotion(runtime, store, ctx, live, doc, true).await
@@ -531,6 +562,7 @@ pub(super) async fn recover(
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
+    let mut ordered = Vec::with_capacity(rows.len());
     for (account, region, raw) in rows {
         let ctx = Context {
             account,
@@ -539,7 +571,21 @@ pub(super) async fn recover(
             identity: None,
             access_key: String::new(),
         };
-        let mut doc: Value = serde_json::from_str(&raw)?;
+        let doc: Value = serde_json::from_str(&raw)?;
+        let level = if startup && mysql::engine(&doc) {
+            // Missing parents are handled per instance by start(), not a boot failure.
+            match depth(&*store.lock()?, &ctx, &doc) {
+                Err(error) if error.status == StatusCode::NOT_FOUND => 3,
+                result => result?,
+            }
+        } else {
+            0
+        };
+        ordered.push((level, ctx, doc));
+    }
+    // A child needs a running source before it can wait for GTID replay.
+    ordered.sort_by_key(|row| row.0);
+    for (_, ctx, mut doc) in ordered {
         if doc["Local"].get("Promotion").is_some() {
             if let Err(error) = finish_promotion(runtime, store, &ctx, live, &mut doc, false).await
             {

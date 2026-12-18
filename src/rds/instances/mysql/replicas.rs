@@ -17,7 +17,7 @@ pub(in crate::rds::instances) async fn start(
         runtime.bind.to_string()
     };
     let directory = runtime.directory(reader)?;
-    if !directory.join("mysql-data").exists() {
+    if !directory.join("mysql-data").exists() && !read_replicas::is_replica(cluster) {
         let source = runtime.directory(cluster)?;
         let secret_path = source.join("mysql-replication-password");
         if !secret_path.exists() {
@@ -28,6 +28,8 @@ pub(in crate::rds::instances) async fn start(
         }
         let secret = fs::read_to_string(&secret_path).map_err(runtime_error)?;
         sql(runtime,&source,&format!("CREATE USER IF NOT EXISTS 'aws_emulated_replica'@{host} IDENTIFIED BY {} REQUIRE SSL; GRANT REPLICATION SLAVE ON *.* TO 'aws_emulated_replica'@{host}; ALTER USER 'aws_emulated_replica'@{host} IDENTIFIED BY {}",literal(&secret),literal(&secret),host=literal(&address))).await?;
+    }
+    if !directory.join("mysql-data").exists() {
         let snapshot = directory.join("seed");
         backups::capture(runtime, cluster, &snapshot).await?;
         backups::restore(runtime, reader, &snapshot.join("backup")).await?;
@@ -38,6 +40,12 @@ pub(in crate::rds::instances) async fn start(
     let secret =
         fs::read_to_string(source.join("mysql-replication-password")).map_err(runtime_error)?;
 
+    // A read-only intermediate already has the replication account from the clone.
+    // Keep its local connection settings available when it becomes a source.
+    let local = directory.join("mysql-replication-password");
+    if read_replicas::is_replica(reader) && !local.exists() {
+        private_write(&local, secret.as_bytes())?;
+    }
     if sql(runtime,&directory,"SELECT count(*) FROM performance_schema.replication_connection_configuration").await?.trim()!="0" {
         sql(runtime,&directory,"STOP REPLICA").await?;
     }
