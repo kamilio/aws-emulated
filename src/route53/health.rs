@@ -1,6 +1,11 @@
 //! CloudWatch, calculated and local endpoint health checks.
 use super::*;
 
+const CHECKER_REGIONS: [&str; 8] = [
+    "us-east-1", "us-west-1", "us-west-2", "eu-west-1",
+    "ap-southeast-1", "ap-southeast-2", "ap-northeast-1", "sa-east-1",
+];
+
 fn missing() -> Error {
     let mut error = Error::new("NoSuchHealthCheck", "Health check does not exist");
     error.status = StatusCode::NOT_FOUND;
@@ -68,6 +73,7 @@ fn config(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
                     key.as_str(),
                     "IPAddress"
                         | "Port"
+                        | "Regions"
                         | "RequestInterval"
                         | "FailureThreshold"
                         | "FullyQualifiedDomainName"
@@ -99,6 +105,20 @@ fn config(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             ));
         }
         let mut out = json!({"Type":kind,"Port":port,"RequestInterval":interval,"FailureThreshold":threshold,"Inverted":boolean(input,"Inverted",false)?,"Disabled":boolean(input,"Disabled",false)?});
+        if let Some(value) = input.get("Regions") {
+            let regions = value
+                .as_array()
+                .filter(|r| (3..=CHECKER_REGIONS.len()).contains(&r.len()))
+                .ok_or_else(|| invalid("Specify at least three distinct health checker regions"))?;
+            for (index, region) in regions.iter().enumerate() {
+                if !region.as_str().is_some_and(|r| CHECKER_REGIONS.contains(&r))
+                    || regions[..index].contains(region)
+                {
+                    return Err(invalid("Invalid or duplicate health checker region"));
+                }
+            }
+            out["Regions"] = value.clone();
+        }
         let private = input["EndpointType"] == "PRIVATE";
         if private {
             let source = required(input, "HealthCheckSourceId")?;
@@ -521,6 +541,7 @@ pub(super) fn dispatch(
                         | "Disabled"
                         | "HealthThreshold"
                         | "ChildHealthChecks"
+                        | "Regions"
                         | "IPAddress"
                         | "Port"
                         | "ResourcePath"
@@ -547,7 +568,7 @@ pub(super) fn dispatch(
                         .ok_or_else(|| invalid("Invalid ResetElements"))?;
                     let network = next.get("Port").is_some();
                     if !((key == "ChildHealthChecks" && next["Type"] == "CALCULATED")
-                        || (key == "FullyQualifiedDomainName" && network)
+                        || (matches!(key, "FullyQualifiedDomainName" | "Regions") && network)
                         || (key == "ResourcePath" && network && next["Type"] != "TCP"))
                     {
                         return Err(invalid(
@@ -602,11 +623,24 @@ pub(super) fn dispatch(
                     "Failure: local health check is unhealthy"
                 };
                 let config = &doc["HealthCheckConfig"];
-                vec![json!({
-                    "IPAddress": if config.get("Port").is_some() { json!("127.0.0.1") } else { Value::Null },
-                    "Region": config["AlarmIdentifier"]["Region"],
-                    "StatusReport": {"Status": status, "CheckedTime": time}
-                })]
+                let report = json!({"Status": status, "CheckedTime": time});
+                if config.get("Port").is_some() {
+                    // Each configured checker shares the single local endpoint sample.
+                    let regions = if failure {
+                        &internal["LastFailureRegions"]
+                    } else {
+                        &config["Regions"]
+                    };
+                    let observation = |region: &str| {
+                        json!({"IPAddress":"127.0.0.1","Region":region,"StatusReport":report})
+                    };
+                    match regions.as_array() {
+                        Some(selected) => selected.iter().filter_map(Value::as_str).map(observation).collect(),
+                        None => CHECKER_REGIONS.into_iter().map(observation).collect(),
+                    }
+                } else {
+                    vec![json!({"Region":config["AlarmIdentifier"]["Region"],"StatusReport":report})]
+                }
             };
             (
                 if failure {

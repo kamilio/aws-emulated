@@ -188,6 +188,7 @@ fn record(
         json!(now.timestamp_millis() + config["RequestInterval"].as_i64().unwrap() * 1000);
     state["CheckedTime"] = json!(now.to_rfc3339());
     if let Err(error) = result {
+        state["LastFailureRegions"] = config["Regions"].clone();
         state["LastFailureReason"] = json!(format!("Failure: {error}"));
         state["LastFailureTime"] = state["CheckedTime"].clone();
     }

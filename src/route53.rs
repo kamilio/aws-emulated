@@ -228,6 +228,7 @@ fn member(key: &str) -> Option<&'static str> {
         "SubnetConfigurationList" => Some("SubnetConfiguration"),
         "SecurityGroupIdList" => Some("SecurityGroupId"),
         "HealthChecks" => Some("HealthCheck"),
+        "Regions" => Some("Region"),
         "ChildHealthChecks" => Some("ChildHealthCheck"),
         "HealthCheckObservations" => Some("HealthCheckObservation"),
         "Dimensions" => Some("Dimension"),

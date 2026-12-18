@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
+from test_launch_templates import error
 from test_route53 import change, client, record
 from test_route53_dns import query, start, values
 from test_route53_failover import failover
@@ -79,6 +80,70 @@ def test_local_tcp_connect_failure_and_recovery(emulator, local_http):
         assert 'connection failed' in report['Status']
     api.update_health_check(HealthCheckId=identifier, Port=local_http.server_port)
     wait_health(api, identifier, True)
+
+
+def test_network_regions_create_update_reset_and_restart(emulator, local_http):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    regions = api.meta.service_model.shape_for('HealthCheckRegion').enum
+    assert len(regions) == 8
+    local_http.status = 503
+    check = api.create_health_check(CallerReference='regions', HealthCheckConfig=dict(
+        Type='HTTP', IPAddress='127.0.0.1', Port=local_http.server_port,
+        RequestInterval=10, FailureThreshold=1, Regions=regions[:3]))['HealthCheck']
+    identifier = check['Id']
+    for selected, update in [(regions[:3], None), (regions[3:6], dict(Regions=regions[3:6])),
+                             (regions, dict(ResetElements=['Regions']))]:
+        if update:
+            check = api.update_health_check(HealthCheckId=identifier, **update)['HealthCheck']
+        assert check['HealthCheckConfig'].get('Regions', regions) == selected
+        wait_health(api, identifier, False)
+        for restart in (False, True):
+            if restart:
+                process.terminate()
+                process.wait(timeout=10)
+                process, _, _ = emulator()
+                assert api.get_health_check(HealthCheckId=identifier)['HealthCheck'] == check
+            for operation in (api.get_health_check_status, api.get_health_check_last_failure_reason):
+                observations = operation(HealthCheckId=identifier)['HealthCheckObservations']
+                assert len(observations) == len(selected)
+                assert {item['Region'] for item in observations} == set(selected)
+                assert all(item['IPAddress'] == '127.0.0.1' for item in observations)
+                assert all('HTTP 503' in item['StatusReport']['Status'] for item in observations)
+                assert all(item['StatusReport']['CheckedTime'] for item in observations)
+
+    local_http.status = 200
+    api.update_health_check(HealthCheckId=identifier, Regions=regions[:3])
+    wait_health(api, identifier, True)
+    current = api.get_health_check_status(HealthCheckId=identifier)['HealthCheckObservations']
+    assert {item['Region'] for item in current} == set(regions[:3])
+    assert api.get_health_check_last_failure_reason(
+        HealthCheckId=identifier)['HealthCheckObservations'] == observations
+
+
+def test_invalid_network_regions_do_not_mutate_checks(emulator, local_http):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    regions = api.meta.service_model.shape_for('HealthCheckRegion').enum[:3]
+    config = dict(Type='HTTP', IPAddress='127.0.0.1', Port=local_http.server_port,
+                  RequestInterval=10, FailureThreshold=1, Regions=regions)
+    check = api.create_health_check(CallerReference='regions',
+                                    HealthCheckConfig=config)['HealthCheck']
+    identifier = check['Id']
+    wait_health(api, identifier, True)
+    for invalid in (regions[:2] + ['invalid-region'], [regions[0]] * 3):
+        error('InvalidInput', api.create_health_check, CallerReference='invalid-regions',
+              HealthCheckConfig=dict(config, Regions=invalid))
+        assert api.get_health_check_count()['HealthCheckCount'] == 1
+        error('InvalidInput', api.update_health_check,
+              HealthCheckId=identifier, Regions=invalid, Disabled=True)
+        assert api.get_health_check(HealthCheckId=identifier)['HealthCheck'] == check
+        observations = api.get_health_check_status(
+            HealthCheckId=identifier)['HealthCheckObservations']
+        assert len(observations) == len(regions)
+        assert {item['Region'] for item in observations} == set(regions)
+        assert all(item['StatusReport']['Status'].startswith('Success:')
+                   for item in observations)
 
 
 @pytest.mark.parametrize('kind', ['TCP', 'HTTP', 'HTTP_STR_MATCH'])
