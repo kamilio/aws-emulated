@@ -149,6 +149,33 @@ pub(super) fn project(db: &Connection, ctx: &Context, mut doc: Value) -> Result<
     Ok(public(doc))
 }
 
+pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let docs = if let Some(id) = text(input, "ServerlessCacheName") {
+        vec![load(db, ctx, "serverlesscache", &id.to_lowercase())?]
+    } else {
+        list(db, ctx, "serverlesscache")?
+    };
+    let mut query = input.clone();
+    for (from, to) in [("NextToken", "Marker"), ("MaxResults", "MaxRecords")] {
+        if let Some(value) = query.as_object_mut().unwrap().remove(from) {
+            query[to] = value;
+        }
+    }
+    let mut result = page(
+        ctx,
+        "DescribeServerlessCaches",
+        &query,
+        "ServerlessCaches",
+        docs.into_iter()
+            .map(|doc| project(db, ctx, doc))
+            .collect::<Result<_, _>>()?,
+    )?;
+    if let Some(token) = result.as_object_mut().unwrap().remove("Marker") {
+        result["NextToken"] = token;
+    }
+    Ok(result)
+}
+
 pub(super) async fn dispatch(
     store: &Store,
     caches: &Caches,
@@ -158,35 +185,6 @@ pub(super) async fn dispatch(
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     let mut live = caches.children.lock().await;
-    caches.refresh(store, &mut live).await?;
-    super::replication::reconcile(store, caches, &mut live).await?;
-    if action == "DescribeServerlessCaches" {
-        let db = store.lock()?;
-        let docs = if let Some(id) = text(input, "ServerlessCacheName") {
-            vec![load(&db, ctx, "serverlesscache", &id.to_lowercase())?]
-        } else {
-            list(&db, ctx, "serverlesscache")?
-        };
-        let mut query = input.clone();
-        for (from, to) in [("NextToken", "Marker"), ("MaxResults", "MaxRecords")] {
-            if let Some(value) = query.as_object_mut().unwrap().remove(from) {
-                query[to] = value;
-            }
-        }
-        let mut result = page(
-            ctx,
-            action,
-            &query,
-            "ServerlessCaches",
-            docs.into_iter()
-                .map(|doc| project(&db, ctx, doc))
-                .collect::<Result<_, _>>()?,
-        )?;
-        if let Some(token) = result.as_object_mut().unwrap().remove("Marker") {
-            result["NextToken"] = token;
-        }
-        return Ok(result);
-    }
     validate(input, action)?;
     if text(input, "Description").is_some_and(|value| value.chars().count() > 255) {
         return Err(invalid("Description must not exceed 255 characters"));
@@ -273,7 +271,8 @@ pub(super) async fn dispatch(
             tx.commit()?;
             doc
         };
-        super::replication::reconcile(store, caches, &mut live).await?;
+        let group = load(&*store.lock()?, ctx, "replicationgroup", required(&doc["Local"], "Group")?)?;
+        super::replication::reconcile_one(store, caches, &mut live, group).await?;
         return Ok(json!({"ServerlessCache":project(&*store.lock()?,ctx,doc)?}));
     }
     let mut doc = load(&*store.lock()?, ctx, "serverlesscache", &name)?;
@@ -313,7 +312,8 @@ pub(super) async fn dispatch(
             save(&tx, ctx, "serverlesscache", &name, &doc)?;
             tx.commit()?;
         }
-        super::replication::reconcile(store, caches, &mut live).await?;
+        let group = load(&*store.lock()?, ctx, "replicationgroup", required(&doc["Local"], "Group")?)?;
+        super::replication::reconcile_one(store, caches, &mut live, group).await?;
         return Ok(json!({"ServerlessCache":public(doc)}));
     }
     if action != "ModifyServerlessCache" {
@@ -343,7 +343,7 @@ pub(super) async fn dispatch(
         update["Engine"] = json!(engine.engine);
         update["EngineVersion"] = json!(engine.version);
     }
-    {
+    let nodes = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         let mut nodes = super::replication::cluster_names(&group)?
@@ -389,9 +389,10 @@ pub(super) async fn dispatch(
         save(&tx, ctx, "replicationgroup", &id, &group)?;
         save(&tx, ctx, "serverlesscache", &name, &doc)?;
         tx.commit()?;
-    }
-    caches.refresh(store, &mut live).await?;
-    super::replication::reconcile(store, caches, &mut live).await?;
+        nodes
+    };
+    caches.refresh(store, &mut live, nodes).await?;
+    super::replication::reconcile_one(store, caches, &mut live, group).await?;
     Ok(json!({"ServerlessCache":project(&*store.lock()?,ctx,doc)?}))
 }
 

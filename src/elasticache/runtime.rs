@@ -468,7 +468,7 @@ impl Caches {
             self.encrypted.ensure().await.map_err(runtime_error)?;
         }
         let mut live = self.children.lock().await;
-        self.refresh(store, &mut live).await?;
+        self.refresh(store, &mut live, all_clusters(store)?).await?;
         super::replication::reconcile(store, self, &mut live).await?;
         super::snapshots::reconcile(store, self).await?;
         super::updates::tick(store)
@@ -477,8 +477,9 @@ impl Caches {
         &self,
         store: &Store,
         live: &mut HashMap<String, Child>,
+        clusters: Vec<Value>,
     ) -> Result<(), Error> {
-        for mut doc in all_clusters(store)? {
+        for mut doc in clusters {
             if doc["CacheClusterStatus"] == "deleting" && doc.get("ReplicationGroupId").is_none() {
                 if let Err(error) = self.delete_cluster(store, live, &doc).await {
                     if error.code != "CacheRuntimeError" {
@@ -984,7 +985,6 @@ pub async fn dispatch_discovered(
     if matches!(
         action,
         "CreateServerlessCache"
-            | "DescribeServerlessCaches"
             | "ModifyServerlessCache"
             | "DeleteServerlessCache"
     ) {
@@ -1029,6 +1029,22 @@ pub async fn dispatch_discovered(
                 }
             }
         }
+    }
+    if action == "DescribeCacheEngineVersions" {
+        return super::engine::describe(
+            ctx,
+            input,
+            caches
+                .catalog()
+                .await?
+                .iter()
+                .map(super::engine::Runtime::description)
+                .collect(),
+        );
+    }
+    // Metadata reads use the last committed state. The monitor owns native retries.
+    if action.starts_with("Describe") || action.starts_with("List") {
+        return handle(store, ctx, action, input);
     }
     if matches!(
         action,
@@ -1121,26 +1137,8 @@ async fn dispatch_checked(
     } else {
         input
     };
-    if action == "DescribeCacheEngineVersions" {
-        return super::engine::describe(
-            ctx,
-            input,
-            caches
-                .catalog()
-                .await?
-                .iter()
-                .map(super::engine::Runtime::description)
-                .collect(),
-        );
-    }
     let mut live = caches.children.lock().await;
     super::migration::guard(&*store.lock()?,ctx,action,input)?;
-    if let Err(error) = caches.refresh(store, &mut live).await {
-        if error.code != "CacheRuntimeError" {
-            return Err(error);
-        }
-        tracing::warn!(%error, "Cache parameter application remains pending");
-    }
     if matches!(action,"PrepareMigration"|"StopMigration") || (input.get("ServerlessCacheName").is_some() && matches!(action,"StartMigration"|"CompleteMigration")) {
         return super::serverless_migration::dispatch(store,caches,&mut live,ctx,action,input).await;
     }
@@ -1202,8 +1200,8 @@ async fn dispatch_checked(
     let prepared: Option<network::Prepared> = None;
     if matches!(
         action,
-        "CreateSnapshot" | "DescribeSnapshots" | "CopySnapshot" | "DeleteSnapshot"
-            | "CreateServerlessCacheSnapshot" | "DescribeServerlessCacheSnapshots"
+        "CreateSnapshot" | "CopySnapshot" | "DeleteSnapshot"
+            | "CreateServerlessCacheSnapshot"
             | "CopyServerlessCacheSnapshot" | "DeleteServerlessCacheSnapshot"
     ) {
         return super::snapshots::dispatch(store, caches, ctx, action, input).await;
@@ -1211,7 +1209,6 @@ async fn dispatch_checked(
     if matches!(
         action,
         "CreateReplicationGroup"
-            | "DescribeReplicationGroups"
             | "ModifyReplicationGroup"
             | "DeleteReplicationGroup"
             | "TestFailover"
@@ -1237,11 +1234,9 @@ async fn dispatch_checked(
         "CreateUser"
             | "ModifyUser"
             | "DeleteUser"
-            | "DescribeUsers"
             | "CreateUserGroup"
             | "ModifyUserGroup"
             | "DeleteUserGroup"
-            | "DescribeUserGroups"
     ) {
         return super::rbac::dispatch(store, caches, &mut live, ctx, action, input).await;
     }
@@ -1293,31 +1288,6 @@ async fn dispatch_checked(
             available(&mut doc);
             save_cluster(store, &doc)?;
             Ok(json!({"CacheCluster":public(doc)}))
-        }
-        "DescribeCacheClusters" => {
-            let db = store.lock()?;
-            let docs = if let Some(id) = text(input, "CacheClusterId") {
-                vec![load(&db, ctx, "cluster", &id.to_lowercase())?]
-            } else {
-                list(&db, ctx, "cluster")?
-            };
-            let nodes = boolean(input, "ShowCacheNodeInfo", false)?;
-            let standalone = boolean(input, "ShowCacheClustersNotInReplicationGroups", false)?;
-            let docs = docs
-                .into_iter()
-                .filter(|doc| {
-                    doc["Local"].get("Serverless").is_none()
-                        && (!standalone || doc.get("ReplicationGroupId").is_none())
-                })
-                .map(|doc| {
-                    let mut doc = public(doc);
-                    if !nodes {
-                        doc.as_object_mut().expect("cluster").remove("CacheNodes");
-                    }
-                    doc
-                })
-                .collect();
-            page(ctx, action, input, "CacheClusters", docs)
         }
         "DeleteCacheCluster" => {
             let name = required(input, "CacheClusterId")?.to_lowercase();
@@ -1435,18 +1405,18 @@ async fn dispatch_checked(
                 }
             }
             save_cluster(store, &doc)?;
-            caches.refresh(store, &mut live).await?;
+            caches.refresh(store, &mut live, vec![doc]).await?;
             Ok(json!({"CacheCluster":public(load(&*store.lock()?,ctx,"cluster",&name)?)}))
         }
         "ModifyCacheParameterGroup" | "ResetCacheParameterGroup" => {
-            let result = {
+            let (result, affected) = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 let result = parameter_change(&tx, ctx, action, input)?;
                 tx.commit()?;
                 result
             };
-            caches.refresh(store, &mut live).await?;
+            caches.refresh(store, &mut live, affected).await?;
             Ok(result)
         }
         _ => handle(store, ctx, action, input),

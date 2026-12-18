@@ -197,23 +197,33 @@ pub(super) async fn reconcile(
     live: &mut HashMap<String, Child>,
 ) -> Result<(), Error> {
     for group in all_groups(store)? {
-        let ctx = context(&group)?;
-        let id = required(&group, "ReplicationGroupId")?.to_owned();
-        if let Err(error) = reconcile_group(store, caches, live, group).await {
-            if error.code != "CacheRuntimeError" {
-                return Err(error);
-            }
-            let mut pending = load(&*store.lock()?, &ctx, "replicationgroup", &id)?;
-            if pending["Status"] == "available" {
-                pending["Status"] = json!("modifying");
-                pending["NodeGroups"][0]["Status"] = json!("modifying");
-                save_group(store, &pending)?;
-            }
-            if super::global::owns(&pending) { close_connections(caches,&pending).await?; }
-            tracing::warn!(%error,%id,"Redis replication reconciliation will retry");
-        }
+        reconcile_one(store, caches, live, group).await?;
     }
     super::rbac::finish_deletions(store)
+}
+
+pub(super) async fn reconcile_one(
+    store: &Store,
+    caches: &Caches,
+    live: &mut HashMap<String, Child>,
+    group: Value,
+) -> Result<(), Error> {
+    let ctx = context(&group)?;
+    let id = required(&group, "ReplicationGroupId")?.to_owned();
+    if let Err(error) = reconcile_group(store, caches, live, group).await {
+        if error.code != "CacheRuntimeError" {
+            return Err(error);
+        }
+        let mut pending = load(&*store.lock()?, &ctx, "replicationgroup", &id)?;
+        if pending["Status"] == "available" {
+            pending["Status"] = json!("modifying");
+            pending["NodeGroups"][0]["Status"] = json!("modifying");
+            save_group(store, &pending)?;
+        }
+        if super::global::owns(&pending) { close_connections(caches,&pending).await?; }
+        tracing::warn!(%error,%id,"Redis replication reconciliation will retry");
+    }
+    Ok(())
 }
 async fn remove_clusters(
     store: &Store,
@@ -589,25 +599,6 @@ pub(super) async fn dispatch(
                 json!({"ReplicationGroup":public(load(&*store.lock()?,ctx,"replicationgroup",required(&group,"ReplicationGroupId")?)?)}),
             )
         }
-        "DescribeReplicationGroups" => {
-            let db = store.lock()?;
-            let groups = if let Some(name) = text(input, "ReplicationGroupId") {
-                vec![load(&db, ctx, "replicationgroup", &name.to_lowercase())?]
-            } else {
-                list(&db, ctx, "replicationgroup")?
-            };
-            page(
-                ctx,
-                action,
-                input,
-                "ReplicationGroups",
-                groups
-                    .into_iter()
-                    .filter(|g| g["Local"].get("Serverless").is_none())
-                    .map(public)
-                    .collect(),
-            )
-        }
         "DeleteReplicationGroup" => {
             if boolean(input, "RetainPrimaryCluster", false)? {
                 return Err(Error::unsupported(
@@ -722,7 +713,12 @@ pub(super) async fn dispatch(
                 tx.commit()?;
                 group
             };
-            caches.refresh(store, live).await?;
+            let nodes = {
+                let db = store.lock()?;
+                cluster_names(&group)?.iter().map(|id| load(&db, ctx, "cluster", id))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            caches.refresh(store, live, nodes).await?;
             if let Err(error) = reconcile_group(store, caches, live, group.clone()).await {
                 if error.code != "CacheRuntimeError" {
                     return Err(error);

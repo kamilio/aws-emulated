@@ -73,6 +73,51 @@ fn handle_checked(
         "DescribeServiceUpdates" | "DescribeUpdateActions" | "BatchApplyUpdateAction" | "BatchStopUpdateAction" => updates::handle(&tx,ctx,action,input)?,
         "DescribeEvents" => events::describe(&tx, ctx, input)?,
         "ListAllowedNodeTypeModifications" => node_types::describe(&tx, ctx, input)?,
+        "DescribeCacheClusters" => {
+            let docs = if let Some(id) = text(input, "CacheClusterId") {
+                vec![load(&tx, ctx, "cluster", &id.to_lowercase())?]
+            } else {
+                list(&tx, ctx, "cluster")?
+            };
+            let nodes = boolean(input, "ShowCacheNodeInfo", false)?;
+            let standalone = boolean(input, "ShowCacheClustersNotInReplicationGroups", false)?;
+            let docs = docs
+                .into_iter()
+                .filter(|doc| {
+                    doc["Local"].get("Serverless").is_none()
+                        && (!standalone || doc.get("ReplicationGroupId").is_none())
+                })
+                .map(|doc| {
+                    let mut doc = public(doc);
+                    if !nodes {
+                        doc.as_object_mut().expect("cluster").remove("CacheNodes");
+                    }
+                    doc
+                })
+                .collect();
+            page(ctx, action, input, "CacheClusters", docs)?
+        }
+        "DescribeReplicationGroups" => {
+            let groups = if let Some(name) = text(input, "ReplicationGroupId") {
+                vec![load(&tx, ctx, "replicationgroup", &name.to_lowercase())?]
+            } else {
+                list(&tx, ctx, "replicationgroup")?
+            };
+            page(
+                ctx,
+                action,
+                input,
+                "ReplicationGroups",
+                groups
+                    .into_iter()
+                    .filter(|g| g["Local"].get("Serverless").is_none())
+                    .map(public)
+                    .collect(),
+            )?
+        }
+        "DescribeServerlessCaches" => serverless::describe(&tx, ctx, input)?,
+        "DescribeGlobalReplicationGroups" => global::describe(&tx, ctx, input)?,
+        "DescribeServerlessCacheSnapshots" => snapshots::describe_serverless(&tx, ctx, input)?,
         "DescribeSnapshots" => snapshots::describe(&tx, ctx, input)?,
         "CreateCacheSubnetGroup" | "ModifyCacheSubnetGroup" => {
             let name = name(input, "CacheSubnetGroupName")?;
@@ -263,7 +308,7 @@ fn handle_checked(
             let name = required(input, "CacheParameterGroupName")?.to_lowercase();
             // A configuration-only router cannot apply updates to running native nodes.
             check_group_use(&tx, ctx, "parametergroup", &name)?;
-            parameter_change(&tx, ctx, action, input)?
+            parameter_change(&tx, ctx, action, input)?.0
         }
         "DescribeCacheEngineVersions" => engine::describe(
             ctx,
@@ -426,7 +471,7 @@ fn parameter_change(
     ctx: &Context,
     action: &str,
     input: &Value,
-) -> Result<Value, Error> {
+) -> Result<(Value, Vec<Value>), Error> {
     let name = required(input, "CacheParameterGroupName")?.to_lowercase();
     mutable(&name)?;
     let mut doc = load(db, ctx, "parametergroup", &name)?;
@@ -487,6 +532,7 @@ fn parameter_change(
     }
     save(db, ctx, "parametergroup", &name, &doc)?;
     global::parameters::changed(db,ctx,&doc)?;
+    let mut affected = Vec::new();
     for mut cluster in list(db, ctx, "cluster")? {
         if cluster["CacheParameterGroup"]["CacheParameterGroupName"] == name {
             cluster["CacheParameterGroup"]["ParameterApplyStatus"] = json!("applying");
@@ -497,9 +543,10 @@ fn parameter_change(
                 required(&cluster, "CacheClusterId")?,
                 &cluster,
             )?;
+            affected.push(cluster);
         }
     }
-    Ok(json!({"CacheParameterGroupName":name}))
+    Ok((json!({"CacheParameterGroupName":name}), affected))
 }
 fn default_security_group(ctx: &Context) -> Value {
     json!({"CacheSecurityGroupName":"default","Description":"default","OwnerId":ctx.account,

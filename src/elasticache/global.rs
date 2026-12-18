@@ -238,6 +238,32 @@ pub(super) fn owns(group: &Value) -> bool {
     group["Local"].get("Global").is_some()
 }
 
+pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let docs = if let Some(id) = text(input, "GlobalReplicationGroupId") {
+        vec![find(db, ctx, id)?.1]
+    } else {
+        let mut stmt=db.prepare("SELECT document FROM elasticache_resources WHERE account=?1 AND kind=?2 ORDER BY name")?;
+        stmt.query_map(params![ctx.account, KIND], |r| r.get::<_, String>(0))?
+            .map(|r| Ok(serde_json::from_str(&r?)?))
+            .collect::<Result<Vec<Value>, Error>>()?
+    };
+    let details = boolean(input, "ShowMemberInfo", false)?;
+    page(
+        ctx,
+        "DescribeGlobalReplicationGroups",
+        input,
+        "GlobalReplicationGroups",
+        docs.into_iter()
+            .filter(|doc| {
+                doc["ARN"]
+                    .as_str()
+                    .is_some_and(|arn| arn.starts_with(&format!("arn:{}:", ctx.partition())))
+            })
+            .map(|doc| view(db, ctx, doc, details))
+            .collect::<Result<Vec<_>, _>>()?,
+    )
+}
+
 pub(super) async fn dispatch(
     store: &Store,
     caches: &Caches,
@@ -275,32 +301,6 @@ pub(super) async fn dispatch(
     } else {
         input
     };
-    if action == "DescribeGlobalReplicationGroups" {
-        let db = store.lock()?;
-        let docs = if let Some(id) = text(input, "GlobalReplicationGroupId") {
-            vec![find(&db, ctx, id)?.1]
-        } else {
-            let mut stmt=db.prepare("SELECT document FROM elasticache_resources WHERE account=?1 AND kind=?2 ORDER BY name")?;
-            stmt.query_map(params![ctx.account, KIND], |r| r.get::<_, String>(0))?
-                .map(|r| Ok(serde_json::from_str(&r?)?))
-                .collect::<Result<Vec<Value>, Error>>()?
-        };
-        let details = boolean(input, "ShowMemberInfo", false)?;
-        return page(
-            ctx,
-            action,
-            input,
-            "GlobalReplicationGroups",
-            docs.into_iter()
-                .filter(|doc| {
-                    doc["ARN"]
-                        .as_str()
-                        .is_some_and(|arn| arn.starts_with(&format!("arn:{}:", ctx.partition())))
-                })
-                .map(|doc| view(&db, ctx, doc, details))
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-    }
     if matches!(
         action,
         "IncreaseNodeGroupsInGlobalReplicationGroup"

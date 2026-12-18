@@ -425,7 +425,7 @@ pub(super) fn create_serverless(
     save(db, ctx, "snapshot", &id, &doc)?;
     Ok(doc)
 }
-fn describe_serverless(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn describe_serverless(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     validate_fields(
         input,
         &[
@@ -639,12 +639,6 @@ pub(super) async fn dispatch(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
-    if action == "DescribeSnapshots" {
-        return describe(&*store.lock()?, ctx, input);
-    }
-    if action == "DescribeServerlessCacheSnapshots" {
-        return describe_serverless(&*store.lock()?, ctx, input);
-    }
     let serverless = action.contains("ServerlessCacheSnapshot");
     let mut doc = {
         let mut db = store.lock()?;

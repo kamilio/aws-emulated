@@ -141,6 +141,22 @@ def test_elasticache_replication_parameters_and_unrelated_stalled_group(emulator
     assert cache(api, 'a-stalled-001')['CacheParameterGroup']['ParameterApplyStatus'] == 'applying'
     create(api, 'b-healthy', NumCacheClusters=2, CacheParameterGroupName='app')
     group = ready(api, 'b-healthy')
+    inputs = {
+        'DescribeCacheParameters': {'CacheParameterGroupName': 'blocked'},
+        'DescribeEngineDefaultParameters': {'CacheParameterGroupFamily': 'redis7'},
+        'ListAllowedNodeTypeModifications': {'ReplicationGroupId': 'b-healthy'},
+        'ListTagsForResource': {'ResourceName': group['ARN']},
+    }
+    started = time.monotonic()
+    for method, action in api.meta.method_to_api_mapping.items():
+        if action.startswith(('Describe', 'List')):
+            result = getattr(api, method)(**inputs.get(action, {}))
+            if action == 'DescribeCacheClusters':
+                assert len(result['CacheClusters']) == 3
+            if action == 'DescribeReplicationGroups':
+                assert len(result['ReplicationGroups']) == 2
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.5, f'Metadata batch blocked for {elapsed:.3f}s'
     api.modify_cache_parameter_group(CacheParameterGroupName='app', ParameterNameValues=[{'ParameterName': 'timeout', 'ParameterValue': '40'}])
     for member in group['NodeGroups'][0]['NodeGroupMembers']:
         assert redis(member['ReadEndpoint'], 'CONFIG', 'GET', 'timeout') == b'timeout\n40'
