@@ -118,7 +118,7 @@ pub(super) fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
         accounts.insert(ctx.account.clone());
         regions.insert(ctx.region.clone());
     }
-    let sets = targets(automation, "TargetParameterName")?;
+    let (sets, kind) = targets(db, ctx, input, automation, "TargetParameterName")?;
     let mut request = json!({"DocumentName":required(input,"DocumentName")?});
     if let Some(version) = input.get("DocumentVersion") {
         request["DocumentVersion"] = version.clone();
@@ -136,7 +136,12 @@ pub(super) fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
         values
     };
     request["Parameters"] = parameters(sets.first());
-    let mut run = inputs::prepare(db, ctx, &request).map_err(|e| invalid(e.message))?;
+    let unbound = if sets.is_empty() && automation.get("Targets").is_some() {
+        automation["TargetParameterName"].as_str()
+    } else {
+        None
+    };
+    let mut run = inputs::prepare(db, ctx, &request, unbound).map_err(|e| invalid(e.message))?;
     let mut effects: Vec<_> = run["_Book"]["mainSteps"]
         .as_array()
         .unwrap()
@@ -144,7 +149,7 @@ pub(super) fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
         .map(|step| impact(&run, step))
         .collect();
     for set in sets.iter().skip(1) {
-        run["Parameters"] = inputs::parameters(&run["_Book"], Some(&parameters(Some(set))))
+        run["Parameters"] = inputs::parameters(&run["_Book"], Some(&parameters(Some(set))), None)
             .map_err(|e| invalid(e.message))?;
         for (kind, step) in effects
             .iter_mut()
@@ -161,9 +166,6 @@ pub(super) fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
     }
     let mut preview = json!({"StepPreviews":counts,"Regions":regions,"TotalAccounts":accounts.len(),"TargetPreviews":[]});
     if !sets.is_empty() {
-        let query = json!({"Name":run["DocumentName"],"DocumentVersion":run["DocumentVersion"]});
-        let doc = documents::handle(db, ctx, "DescribeDocument", &query)?;
-        let kind = doc["Document"]["TargetType"].as_str().unwrap_or("/");
         preview["TargetPreviews"] = json!([{"TargetType":kind,"Count":sets.len()}]);
     }
     let id = uuid::Uuid::new_v4().to_string();

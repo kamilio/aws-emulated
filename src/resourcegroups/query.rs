@@ -132,6 +132,9 @@ pub(super) fn local_search(
 ) -> Result<Vec<Value>, Error> {
     let types = query["ResourceTypeFilters"].as_array().unwrap();
     let all = types.iter().any(|v| v == "AWS::AllSupported");
+    if !all && types.iter().any(|t| t.as_str().and_then(resource_type_service).is_none()) {
+        return Err(Error::unsupported("SSM target type outside the local resource catalog"));
+    }
     let mut rows = Vec::new();
     for (service, _, enabled) in crate::tagging_catalog::OWNERS {
         if !all
@@ -143,7 +146,7 @@ pub(super) fn local_search(
         }
         if !enabled {
             return Err(Error::unsupported(
-                "Maintenance window resource groups require local resource owners",
+                "SSM resource groups require local resource owners",
             ));
         }
         for row in crate::tagging_catalog::catalog(db, ctx, service)? {

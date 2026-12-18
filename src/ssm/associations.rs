@@ -157,18 +157,42 @@ fn execute(
     now: f64,
     validate_only: bool,
 ) -> Result<(), Error> {
-    let mut rows = automation::targets(doc, "AutomationTargetParameterName")
-        .map_err(|e| Error::new("InvalidTarget", e.message))?;
-    if rows.is_empty() {
+    let mut request = json!({"DocumentName":doc["Name"],"DocumentVersion":doc["DocumentVersion"]});
+    let (mut rows, kind) =
+        automation::targets(db, ctx, &request, doc, "AutomationTargetParameterName").map_err(
+            |e| {
+                if e.code == "ValidationException" {
+                    Error::new("InvalidTarget", e.message)
+                } else {
+                    e
+                }
+            },
+        )?;
+    if rows.is_empty() && doc.get("Targets").is_none() {
         rows.push(json!({}));
     }
     let concurrency = limit(doc, "MaxConcurrency", rows.len())?;
     let errors = limit(doc, "MaxErrors", rows.len())?;
+    if rows.is_empty() {
+        if let Some(params) = doc.get("Parameters") {
+            request["Parameters"] = params.clone();
+        }
+        automation::prepare(
+            db,
+            ctx,
+            &request,
+            doc["AutomationTargetParameterName"].as_str(),
+        )?;
+        return Ok(());
+    }
+    let resource_type = match kind.trim_start_matches('/') {
+        "" => "AWS::SSM::Automation",
+        other => other,
+    };
     let id = uuid::Uuid::new_v4().to_string();
     let link = json!({"AssociationId":doc["AssociationId"],"ExecutionId":id});
     let throttled = concurrency < rows.len();
     let mut outputs = Vec::new();
-    let mut request = json!({"DocumentName":doc["Name"],"DocumentVersion":doc["DocumentVersion"]});
     for mut row in rows {
         let target = doc["AutomationTargetParameterName"]
             .as_str()
@@ -183,15 +207,15 @@ fn execute(
         }
         request["Parameters"] = row;
         if validate_only {
-            automation::prepare(db, ctx, &request)?;
+            automation::prepare(db, ctx, &request, None)?;
             continue;
         }
-        let mut output = json!({"ResourceId":target,"ResourceType":"AWS::SSM::Automation"});
+        let mut output = json!({"ResourceId":target,"ResourceType":resource_type});
         if outputs.len() < concurrency {
             let result = automation::start(db, ctx, &request, now, throttled.then_some(&link))?;
             output["OutputSource"] = json!({"OutputSourceType":"Automation","OutputSourceId":result["AutomationExecutionId"]});
         } else {
-            let prepared = automation::prepare(db, ctx, &request)?;
+            let prepared = automation::prepare(db, ctx, &request, None)?;
             output["_Request"] = request.clone();
             output["_Request"]["DocumentVersion"] = prepared["DocumentVersion"].clone();
             output["_Status"] = json!("Pending");

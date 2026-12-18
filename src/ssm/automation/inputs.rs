@@ -52,7 +52,12 @@ fn check_type(kind: &str, value: &Value) -> Result<(), Error> {
     }
 }
 
-pub(in crate::ssm) fn prepare(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(in crate::ssm) fn prepare(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    unbound: Option<&str>,
+) -> Result<Value, Error> {
     let name = required(input, "DocumentName")?;
     let mut query = json!({"Name":name,"DocumentFormat":"JSON"});
     if let Some(version) = input.get("DocumentVersion") {
@@ -96,7 +101,7 @@ pub(in crate::ssm) fn prepare(db: &Connection, ctx: &Context, input: &Value) -> 
             return Err(invalid_book());
         }
     }
-    let parameters = parameters(&book, input.get("Parameters"))?;
+    let parameters = parameters(&book, input.get("Parameters"), unbound)?;
     let mut variables = json!({});
     if let Some(definitions) = book.get("variables") {
         for (name, def) in definitions
@@ -122,7 +127,11 @@ pub(in crate::ssm) fn prepare(db: &Connection, ctx: &Context, input: &Value) -> 
     )
 }
 
-pub(super) fn parameters(book: &Value, supplied: Option<&Value>) -> Result<Value, Error> {
+pub(super) fn parameters(
+    book: &Value,
+    supplied: Option<&Value>,
+    unbound: Option<&str>,
+) -> Result<Value, Error> {
     let empty = serde_json::Map::new();
     let definitions = match book.get("parameters") {
         Some(v) => v
@@ -136,11 +145,17 @@ pub(super) fn parameters(book: &Value, supplied: Option<&Value>) -> Result<Value
             .ok_or_else(|| bad("Parameters must be an object"))?,
         None => &empty,
     };
-    if supplied.keys().any(|k| !definitions.contains_key(k)) {
+    if supplied.keys().any(|k| !definitions.contains_key(k))
+        || unbound.is_some_and(|k| !definitions.contains_key(k))
+    {
         return Err(bad("Unknown parameter"));
     }
     let mut parameters = json!({});
     for (name, def) in definitions {
+        // With zero matching resources there is no target value to type-check.
+        if Some(name.as_str()) == unbound {
+            continue;
+        }
         let values = if let Some(value) = supplied.get(name) {
             value.clone()
         } else {

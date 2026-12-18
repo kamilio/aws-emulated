@@ -99,7 +99,12 @@ pub fn members(db: &Connection, ctx: &Context, group: &str) -> Result<Vec<String
         .map(|m| m.as_str().expect("member ARN").to_owned())
         .collect())
 }
-/// Resolve native local query membership inside a maintenance window transaction.
+#[cfg(feature = "ssm")]
+pub(crate) fn tagged_targets(db: &Connection, ctx: &Context, kind: &str, filters: Vec<Value>) -> Result<Vec<Value>, Error> {
+    query::local_search(db, ctx, &json!({"ResourceTypeFilters":[kind],"TagFilters":filters}))
+}
+
+/// Resolve native local query membership inside an SSM transaction.
 #[cfg(feature = "ssm")]
 pub(crate) fn maintenance_targets(
     db: &Connection,
@@ -109,7 +114,7 @@ pub(crate) fn maintenance_targets(
 ) -> Result<Vec<Value>, Error> {
     let doc = selected(db, ctx, &json!({"Group":group}))?;
     let query = doc.get("ResourceQuery").ok_or_else(|| {
-        Error::unsupported("Maintenance window targets require a tag-query resource group")
+        Error::unsupported("SSM targets require a tag-query resource group")
     })?;
     let mut query = query::parse(query)?;
     // Narrow the owning services before reading tags, especially for AllSupported groups.

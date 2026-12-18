@@ -7,74 +7,8 @@ mod preview;
 #[cfg(feature = "stepfunctions")]
 mod workflow;
 
-pub(super) fn targets(automation: &Value, parameter_key: &str) -> Result<Vec<Value>, Error> {
-    let mut sets = Vec::new();
-    if let Some(targets) = automation.get("Targets") {
-        if automation.get("TargetMaps").is_some() {
-            return Err(invalid("Targets and TargetMaps are mutually exclusive"));
-        }
-        let name = required(automation, parameter_key)?;
-        let target = &targets
-            .as_array()
-            .filter(|v| v.len() == 1)
-            .ok_or_else(|| invalid("Expected one target"))?[0];
-        if required(target, "Key")? != "ParameterValues" {
-            return Err(Error::unsupported("Automation target discovery"));
-        }
-        let values = target["Values"]
-            .as_array()
-            .filter(|v| !v.is_empty() && v.len() <= 50)
-            .ok_or_else(|| invalid("Expected target values"))?;
-        for value in values {
-            sets.push(json!({(name):[value]}));
-        }
-    } else if let Some(maps) = automation.get("TargetMaps") {
-        for map in maps
-            .as_array()
-            .filter(|v| !v.is_empty() && v.len() <= 300)
-            .ok_or_else(|| invalid("Invalid TargetMaps"))?
-        {
-            let fields = map
-                .as_object()
-                .filter(|m| !m.is_empty() && m.len() <= 20)
-                .ok_or_else(|| invalid("Invalid target map"))?;
-            let count = fields
-                .values()
-                .next()
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            if !(1..=25).contains(&count)
-                || fields
-                    .values()
-                    .any(|v| v.as_array().is_none_or(|a| a.len() != count))
-            {
-                return Err(invalid("Target map lists must have equal nonzero lengths"));
-            }
-            for index in 0..count {
-                let mut row = json!({});
-                for (key, values) in fields {
-                    row[key] = json!([values[index]]);
-                }
-                sets.push(row);
-            }
-        }
-    }
-    if let Some(base) = automation.get("Parameters") {
-        let fields = base
-            .as_object()
-            .filter(|v| (1..=200).contains(&v.len()))
-            .ok_or_else(|| invalid("Invalid Parameters"))?;
-        if sets.iter().any(|set| {
-            set.as_object()
-                .unwrap()
-                .keys()
-                .any(|key| fields.contains_key(key))
-        }) {
-            return Err(invalid("Target parameter also supplied in Parameters"));
-        }
-    }
-    Ok(sets)
-}
+mod targets;
+pub(super) use targets::resolve as targets;
 
 pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     let raw: String = db
@@ -128,7 +62,7 @@ pub(super) fn start(db: &Connection, ctx: &Context, input: &Value, now: f64, ass
     if !matches!(mode, "Auto" | "Interactive") {
         return Err(invalid("Invalid Mode"));
     }
-    let mut run = inputs::prepare(db, ctx, input)?;
+    let mut run = inputs::prepare(db, ctx, input, None)?;
     if let Some(tags) = input.get("Tags") {
         run["_tags"] = tag_values(parse_tags(tags)?)
     }
