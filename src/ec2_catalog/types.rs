@@ -12,6 +12,18 @@ pub struct InstanceType {
 }
 
 impl InstanceType {
+    pub fn manufacturer(&self) -> &'static str {
+        if self.name.split('.').next().unwrap().ends_with('a') {
+            "amd"
+        } else {
+            "intel"
+        }
+    }
+
+    pub fn burstable(&self) -> bool {
+        self.name.starts_with('t')
+    }
+
     pub fn cores(&self) -> u16 {
         self.cpus / self.threads
     }

@@ -16,6 +16,9 @@ def test_instance_type_filters_select_runtime_capabilities(emulator):
     assert {item["InstanceType"].split('.')[0] for item in catalog} == set('t2 t3 t3a c5 c5a c6a c6i m5 m5a m6a m6i r5 r5a r6a r6i'.split())
 
     for item in catalog:
+        family = item["InstanceType"].split('.')[0]
+        assert item["ProcessorInfo"]["Manufacturer"] == ("AMD" if family in {"c5a", "c6a", "m5a", "m6a", "r5a", "r6a", "t3a"} else "Intel")
+        assert not item["BareMetal"] and not item["InstanceStorageSupported"]
         assert item["EbsInfo"] == {"EbsOptimizedSupport": "unsupported", "EncryptionSupport": "unsupported", "NvmeSupport": "unsupported"}
         assert item["PlacementGroupInfo"].get("SupportedStrategies", []) == []
 
@@ -27,6 +30,9 @@ def test_instance_type_filters_select_runtime_capabilities(emulator):
 
     assert names(Filters=filters(("instance-type", ["t3.*"]), ("memory-info.size-in-mib", ["2048", "4096"]))) == ["t3.medium", "t3.small"]
     assert names(Filters=filters(("processor-info.supported-architecture", ["arm64"]))) == []
+    for field in ["bare-metal", "instance-storage-supported"]:
+        assert len(names(Filters=filters((field, ["false"])))) == len(catalog)
+        assert names(Filters=filters((field, ["true"]))) == []
     assert names(Filters=filters(("processor-info.supported-architecture", ["x86_64"]), ("vcpu-info.default-vcpus", ["1"]))) == ["t2.micro", "t2.nano", "t2.small"]
     assert names(Filters=filters(("supported-usage-class", ["spot"]))) == []
     assert names(InstanceTypes=["t3.small", "t2.micro"], Filters=filters(("memory-info.size-in-mib", ["1024"]))) == ["t2.micro"]

@@ -5,6 +5,7 @@ use aws_mock::ec2_catalog::{
 pub(super) mod credits;
 mod images;
 pub(super) mod maintenance;
+mod requirements;
 mod snapshots;
 #[cfg(any(feature = "logs", feature = "discovery"))]
 mod logging;
@@ -434,6 +435,45 @@ fn terminate_with_parent(command: &mut Command) {
     }
 }
 
+fn type_page(
+    input: &Value,
+    scope: String,
+    limit: usize,
+    key: &str,
+    items: &[Value],
+) -> Result<Value, Error> {
+    let offset = if let Some(token) = input.get("NextToken") {
+        let bad = || invalid("Invalid NextToken for these instance types");
+        let token = token
+            .as_str()
+            .filter(|token| token.len() <= 4096)
+            .ok_or_else(bad)?;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token)
+            .map_err(|_| bad())?;
+        let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        let offset = cursor["offset"]
+            .as_u64()
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(bad)?;
+        if cursor["scope"] != scope || offset == 0 || offset >= items.len() {
+            return Err(bad());
+        }
+        offset
+    } else {
+        0
+    };
+    let end = (offset + limit).min(items.len());
+    let mut result = json!({(key):items[offset..end]});
+    if end < items.len() {
+        result["nextToken"] = json!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(json!({"scope":scope,"offset":end}).to_string())
+        );
+    }
+    Ok(result)
+}
+
 pub fn handles(action: &str) -> bool {
     super::metadata::handles(action)
         || volumes::handles(action)
@@ -461,6 +501,7 @@ pub fn handles(action: &str) -> bool {
                 | "GetDefaultCreditSpecification"
                 | "ModifyDefaultCreditSpecification"
                 | "GetConsoleOutput"
+                | "GetInstanceTypesFromInstanceRequirements"
                 | "DescribeInstanceTypes"
                 | "DescribeInstanceTypeOfferings"
                 | "DescribeVolumes"
@@ -1962,6 +2003,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             };
             json!({"instanceId":id,"timestamp":chrono::Utc::now().to_rfc3339(),"output":base64::engine::general_purpose::STANDARD.encode(content)})
         }
+        "GetInstanceTypesFromInstanceRequirements" => requirements::handle(ctx, input)?,
         "DescribeInstanceTypes" => {
             let limit = input["MaxResults"]
                 .as_str()
@@ -1993,13 +2035,15 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     continue;
                 }
                 let kind = types::get(&name).ok_or_else(|| invalid("Unknown instance type"))?;
-                types.push(json!({"instanceType":name,"currentGeneration":true,"freeTierEligible":matches!(name.as_str(),"t2.micro"|"t3.micro"),"supportedUsageClasses":["on-demand"],"supportedRootDeviceTypes":["ebs"],"supportedVirtualizationTypes":["hvm"],"burstablePerformanceSupported":name.starts_with('t'),"vCpuInfo":{"defaultVCpus":kind.cpus,"defaultCores":kind.cores(),"defaultThreadsPerCore":kind.threads,"validCores":kind.valid_cores,"validThreadsPerCore":kind.valid_threads()},"memoryInfo":{"sizeInMiB":kind.memory},"processorInfo":{"supportedArchitectures":["x86_64"]},"ebsInfo":{"ebsOptimizedSupport":"unsupported","encryptionSupport":"unsupported","nvmeSupport":"unsupported"},"placementGroupInfo":{"supportedStrategies":[]},"networkInfo":{"maximumNetworkInterfaces":kind.interfaces,"ipv4AddressesPerInterface":kind.ipv4,"ipv6AddressesPerInterface":kind.ipv4,"ipv6Supported":true}}));
+                types.push(json!({"instanceType":name,"currentGeneration":true,"freeTierEligible":matches!(name.as_str(),"t2.micro"|"t3.micro"),"supportedUsageClasses":["on-demand"],"supportedRootDeviceTypes":["ebs"],"supportedVirtualizationTypes":["hvm"],"burstablePerformanceSupported":kind.burstable(),"instanceStorageSupported":false,"bareMetal":false,"vCpuInfo":{"defaultVCpus":kind.cpus,"defaultCores":kind.cores(),"defaultThreadsPerCore":kind.threads,"validCores":kind.valid_cores,"validThreadsPerCore":kind.valid_threads()},"memoryInfo":{"sizeInMiB":kind.memory},"processorInfo":{"supportedArchitectures":["x86_64"],"manufacturer":if kind.manufacturer()=="amd" {"AMD"} else {"Intel"}},"ebsInfo":{"ebsOptimizedSupport":"unsupported","encryptionSupport":"unsupported","nvmeSupport":"unsupported"},"placementGroupInfo":{"supportedStrategies":[]},"networkInfo":{"maximumNetworkInterfaces":kind.interfaces,"ipv4AddressesPerInterface":kind.ipv4,"ipv6AddressesPerInterface":kind.ipv4,"ipv6Supported":true}}));
             }
             for filter in &filters {
                 let name = required(filter, "Name")?;
                 let path = match name {
                     "instance-type" => "/instanceType",
                     "current-generation" => "/currentGeneration",
+                    "instance-storage-supported" => "/instanceStorageSupported",
+                    "bare-metal" => "/bareMetal",
                     "free-tier-eligible" => "/freeTierEligible",
                     "burstable-performance-supported" => "/burstablePerformanceSupported",
                     "supported-usage-class" => "/supportedUsageClasses",
@@ -2046,36 +2090,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     })
                 });
             }
-            let offset = if let Some(token) = input.get("NextToken") {
-                let bad = || invalid("Invalid NextToken for these instance types");
-                let token = token
-                    .as_str()
-                    .filter(|token| token.len() <= 4096)
-                    .ok_or_else(bad)?;
-                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(token)
-                    .map_err(|_| bad())?;
-                let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
-                let offset = cursor["offset"]
-                    .as_u64()
-                    .and_then(|offset| usize::try_from(offset).ok())
-                    .ok_or_else(bad)?;
-                if cursor["scope"] != scope || offset == 0 || offset >= types.len() {
-                    return Err(bad());
-                }
-                offset
-            } else {
-                0
-            };
-            let end = (offset + limit).min(types.len());
-            let mut result = json!({"instanceTypeSet":types[offset..end]});
-            if end < types.len() {
-                result["nextToken"] = json!(
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .encode(json!({"scope":scope,"offset":end}).to_string())
-                );
-            }
-            result
+            type_page(input, scope, limit, "instanceTypeSet", &types)?
         }
         "DescribeInstanceTypeOfferings" => {
             let location_type = input["LocationType"].as_str().unwrap_or("region");
@@ -2136,36 +2151,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             if !(5..=1000).contains(&limit) {
                 return Err(invalid("MaxResults must be between 5 and 1000"));
             }
-            let offset = if let Some(token) = input.get("NextToken") {
-                let bad = || invalid("Invalid NextToken for these instance offerings");
-                let token = token
-                    .as_str()
-                    .filter(|token| token.len() <= 4096)
-                    .ok_or_else(bad)?;
-                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(token)
-                    .map_err(|_| bad())?;
-                let cursor: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
-                let offset = cursor["offset"]
-                    .as_u64()
-                    .and_then(|offset| usize::try_from(offset).ok())
-                    .ok_or_else(bad)?;
-                if cursor["scope"] != scope || offset == 0 || offset >= offerings.len() {
-                    return Err(bad());
-                }
-                offset
-            } else {
-                0
-            };
-            let end = (offset + limit).min(offerings.len());
-            let mut result = json!({"instanceTypeOfferingSet":offerings[offset..end]});
-            if end < offerings.len() {
-                result["nextToken"] = json!(
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .encode(json!({"scope":scope,"offset":end}).to_string())
-                );
-            }
-            result
+            type_page(input, scope, limit, "instanceTypeOfferingSet", &offerings)?
         }
         _ => return Err(Error::unsupported(action)),
     };
