@@ -922,6 +922,9 @@ pub(super) async fn dispatch(
             let current=load(&*store.lock()?,ctx,"cluster",&cluster_name(ctx,required(input,"DBClusterIdentifier")?)?)?;
             regional::guard(&current, action)?;
             if action == "DeleteDBCluster" {
+                if list(&*store.lock()?,ctx,"branch")?.iter().any(|doc| doc["RootArn"] == current["DBClusterArn"]) {
+                    return Err(Error::new("InvalidDBClusterStateFault", "Delete the cluster's branches first"));
+                }
                 guard_integration_source(&*store.lock()?, ctx, required(&current,"DBClusterArn")?, "InvalidDBClusterStateFault")?;
             }
             if matches!(action,"DeleteDBCluster"|"StopDBCluster") {

@@ -31,6 +31,7 @@ mod platform;
 pub(crate) use platform::VERSION as SERVERLESS_V2_PLATFORM_VERSION;
 mod mysql;
 mod clusters;
+mod branches;
 mod capacity;
 mod backtrack;
 mod blue_green;
@@ -333,6 +334,7 @@ impl Databases {
         }
         global::recover(self, store, &mut live).await?;
         clusters::recover(self, store, &mut live).await?;
+        branches::reconcile(self, store, &mut live, true).await?;
         blue_green::recover(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, true).await?;
         proxies::reconcile(store, self).await?;
@@ -470,6 +472,7 @@ impl Databases {
         maintenance::reconcile(store)?;
         multi_az::reconcile(self,store,&mut live).await?;
         global::recover(self, store, &mut live).await?;
+        branches::reconcile(self, store, &mut live, false).await?;
         clusters::delete_pending(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, false).await?;
         backups::cleanup(store, self)?;
@@ -1031,6 +1034,9 @@ pub async fn dispatch_discovered(
         return engines::describe(databases, ctx, input).await;
     }
     if global::is_action(action) {return global::dispatch(store,databases,ctx,action,input).await;}
+    if matches!(action, "CreateBranch" | "DeleteBranch" | "DescribeBranches") {
+        return branches::dispatch(store, databases, ctx, action, input).await;
+    }
     if clusters::is_action(action) {
         return clusters::dispatch(store, databases, ctx, action, input, import.as_ref(), #[cfg(feature = "discovery")] services).await;
     }
@@ -1089,6 +1095,7 @@ pub async fn dispatch_discovered(
                 result
             };
             databases.reload_pending(store, ctx).await?;
+            if action.contains("Cluster") { branches::reload(databases, store, ctx).await?; }
             Ok(result)
         }
         "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" | "RestoreDBInstanceToPointInTime" => {

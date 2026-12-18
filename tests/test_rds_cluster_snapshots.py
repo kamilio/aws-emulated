@@ -208,7 +208,10 @@ def test_cluster_snapshot_copy_across_regions_and_missing_restored_data(services
     assert sql(postgres, restored, state, 'SELECT value FROM saved') == '42'
     doc = document(state, 'cluster', 'restored')
     process.kill(); process.wait(timeout=10)
-    shutil.rmtree(state.with_suffix('.rds')/doc['Local']['Id']/'pgdata')
+    # The native postmaster receives SIGINT when the emulator exits.
+    data = state.with_suffix('.rds') / doc['Local']['Id'] / 'pgdata'
+    until(lambda: not (data / 'postmaster.pid').exists())
+    shutil.rmtree(data)
     services('rds', '--postgres-bin', str(postgres))
     assert remote.describe_db_clusters(DBClusterIdentifier='restored')['DBClusters'][0]['Status'] == 'failed'
     assert not (state.with_suffix('.rds')/doc['Local']['Id']/'pgdata'/'PG_VERSION').exists()

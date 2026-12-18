@@ -118,6 +118,7 @@ fn write(out: &mut String, parent: &str, key: &str, value: &Value) {
                 "OrderableDBInstanceOptions" => "OrderableDBInstanceOption",
                 "DBMajorEngineVersions" => "DBMajorEngineVersion",
                 "SupportedEngineLifecycles" => "SupportedEngineLifecycle",
+                "Branches" => "Branch",
                 "DBClusters" => "DBCluster",
                 "DBShardGroups" => "DBShardGroup",
                 "DBClusterEndpoints" => "DBClusterEndpointList",

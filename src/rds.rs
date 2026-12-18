@@ -396,7 +396,9 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
     let document: Option<String> = db.query_row("SELECT document FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;
     let document = document.ok_or_else(|| {
         let mut error = Error::new(
-            if kind == "integration" {
+            if kind == "branch" {
+                "BranchNotFound"
+            } else if kind == "integration" {
                 "IntegrationNotFoundFault"
             } else if kind == "shard-group" {
                 "DBShardGroupNotFoundFault"
@@ -521,7 +523,7 @@ fn public(mut document: Value) -> Value {
     }
     if let Some(map) = document.as_object_mut() {
         if let Some(tags) = map.remove("Tags")
-            && (map.contains_key("DBInstanceIdentifier") || map.contains_key("DBClusterIdentifier"))
+            && (map.contains_key("DBInstanceIdentifier") || map.contains_key("DBClusterIdentifier") || map.contains_key("BranchName"))
             && !map.contains_key("DBClusterEndpointIdentifier")
             && let Some(tags) = tags.as_object()
         {
@@ -558,7 +560,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "integration" | "shard-group" | "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup" | "ri" | "blue-green-deployment") || name.is_empty() {
+    if !matches!(kind, "branch" | "integration" | "shard-group" | "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup" | "ri" | "blue-green-deployment") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
