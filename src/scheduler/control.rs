@@ -47,6 +47,21 @@ pub(crate) fn dispatch(
                 Err(e) if e.code == "ResourceNotFoundException" => {}
                 Err(e) => return Err(e),
             }
+            // Default regional quota, including the default group.
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM scheduler_groups WHERE account=?1 AND region=?2",
+                params![ctx.account, ctx.region],
+                |row| row.get(0),
+            )?;
+            if count >= 500 {
+                return Err(Error {
+                    status: StatusCode::PAYMENT_REQUIRED,
+                    ..Error::new(
+                        "ServiceQuotaExceededException",
+                        "Schedule group quota exceeded",
+                    )
+                });
+            }
             let document = json!({"Arn":arn(ctx,"schedule-group",name),"Name":name,"State":"ACTIVE","CreationDate":clock,"LastModificationDate":clock});
             let tags = input
                 .get("Tags")
@@ -178,7 +193,6 @@ pub(crate) fn dispatch(
             }
         }
         "ListScheduleGroups" | "ListSchedules" => {
-            let groups = action == "ListScheduleGroups";
             let prefix = input
                 .get("NamePrefix")
                 .map(|_| required(input, "NamePrefix"))
@@ -193,58 +207,7 @@ pub(crate) fn dispatch(
             {
                 return Err(invalid("Invalid State"));
             }
-            let sql = if groups {
-                "SELECT document FROM scheduler_groups WHERE account=?1 AND region=?2 ORDER BY name"
-            } else {
-                "SELECT document FROM scheduler_schedules WHERE account=?1 AND region=?2 ORDER BY group_name,name"
-            };
-            let mut statement = db.prepare(sql)?;
-            let records = statement
-                .query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut values = Vec::new();
-            for record in records {
-                let mut value: Value = serde_json::from_str(&record)?;
-                if !value["Name"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .starts_with(prefix)
-                    || (!groups
-                        && (input
-                            .get("GroupName")
-                            .is_some_and(|v| *v != value["GroupName"])
-                            || input.get("State").is_some_and(|v| *v != value["State"])))
-                {
-                    continue;
-                }
-                if !groups {
-                    value.as_object_mut().expect("schedule").retain(|key, _| {
-                        [
-                            "Arn",
-                            "Name",
-                            "GroupName",
-                            "State",
-                            "CreationDate",
-                            "LastModificationDate",
-                            "Target",
-                        ]
-                        .contains(&key.as_str())
-                    });
-                    value["Target"] = json!({"Arn":value["Target"]["Arn"]});
-                }
-                values.push(value);
-            }
-            page(
-                ctx,
-                action,
-                input,
-                if groups {
-                    "ScheduleGroups"
-                } else {
-                    "Schedules"
-                },
-                values,
-            )?
+            page(db, ctx, action, input, prefix)?
         }
         "TagResource" | "UntagResource" | "ListTagsForResource" => {
             let resource = required(input, "ResourceArn")?;

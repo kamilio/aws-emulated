@@ -116,6 +116,33 @@ def test_scheduler_groups_tags_defaults_idempotency_pagination_scope_and_restart
     assert not records(database, 'SELECT * FROM scheduler_deliveries')
 
 
+def test_scheduler_update_and_delete_retries_preserve_later_changes(emulator):
+    _, endpoint, _ = boot(emulator)
+    api = client(endpoint, 'scheduler')
+    api.create_schedule(**config(State='DISABLED'))
+    update = config(State='DISABLED', Description='first edit', ClientToken='update-request')
+    arn = api.update_schedule(**update)['ScheduleArn']
+    api.update_schedule(**dict(update, Description='later edit', ClientToken='later-update'))
+    current = describe(api, Name='job')
+    assert api.update_schedule(**update)['ScheduleArn'] == arn
+    assert describe(api, Name='job') == current
+    error('ConflictException', api.update_schedule, **dict(update, Description='changed retry'))
+    assert describe(api, Name='job') == current
+
+    delete = dict(Name='job', ClientToken='delete-request')
+    api.delete_schedule(**delete)
+    api.delete_schedule(**delete)
+    assert api.update_schedule(**update)['ScheduleArn'] == arn
+    error('ResourceNotFoundException', api.get_schedule, Name='job')
+    api.create_schedule(**config(State='DISABLED', Description='recreated'))
+    recreated = describe(api, Name='job')
+    api.delete_schedule(**delete)
+    assert api.update_schedule(**update)['ScheduleArn'] == arn
+    assert describe(api, Name='job') == recreated
+    error('ConflictException', api.delete_schedule, **dict(delete, Name='different'))
+    assert describe(api, Name='job') == recreated
+
+
 def test_scheduler_validates_before_replacing_existing_configuration(emulator):
     _, endpoint, _ = boot(emulator)
     api = client(endpoint, 'scheduler')
@@ -271,3 +298,25 @@ def test_scheduler_completed_one_time_schedule_can_be_moved_to_a_future_date(emu
     assert api.get_schedule(Name='job')['ActionAfterCompletion'] == 'DELETE'
     assert len(messages(sqs, url, wait=5)) == 1
     wait(lambda: not api.list_schedules()['Schedules'])
+
+
+# https://docs.aws.amazon.com/general/latest/gr/eventbridgescheduler.html
+def test_scheduler_group_quota_is_regional_and_replay_safe(emulator):
+    _, endpoint, database = boot(emulator)
+    api = client(endpoint, 'scheduler')
+    api.get_schedule_group(Name='default')
+    execute(database, """
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<498)
+        INSERT INTO scheduler_groups(account,region,name,document,tags)
+        SELECT account,region,'seed-'||i,json_set(document,'$.Name','seed-'||i),tags
+        FROM scheduler_groups,n WHERE name='default'
+    """)
+    request = dict(Name='last', ClientToken='retry')
+    arn = api.create_schedule_group(**request)['ScheduleGroupArn']
+    assert api.create_schedule_group(**request)['ScheduleGroupArn'] == arn
+    with pytest.raises(api.exceptions.ServiceQuotaExceededException) as caught:
+        api.create_schedule_group(Name='extra')
+    assert caught.value.response['ResponseMetadata']['HTTPStatusCode'] == 402
+    client(endpoint, 'scheduler', region='us-west-2').create_schedule_group(Name='extra')
+    api.delete_schedule_group(Name='last')
+    api.create_schedule_group(Name='extra')

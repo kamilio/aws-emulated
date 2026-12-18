@@ -7,6 +7,39 @@ from test_scheduler import boot, config, execute, records, wait
 from test_sns import client, messages, queue
 
 
+@pytest.mark.parametrize('group', [None, 'jobs-b'])
+def test_list_cursors_survive_deleted_rows(emulator, group):
+    _, endpoint, _ = boot(emulator)
+    api = client(endpoint, 'scheduler')
+    for group_name in ['jobs-c', 'jobs-b', 'jobs-a']:
+        api.create_schedule_group(Name=group_name)
+        for name in ['match-c', 'match-b', 'match-a', 'other']:
+            api.create_schedule(**config(name, GroupName=group_name, State='DISABLED'))
+        api.create_schedule(**config('match-enabled', GroupName=group_name))
+    filters = {'NamePrefix': 'match-', 'State': 'DISABLED'}
+    if group:
+        filters['GroupName'] = group
+    expected = [(g, n) for g in ([group] if group else ['jobs-a', 'jobs-b', 'jobs-c'])
+                for n in ['match-a', 'match-b', 'match-c']]
+    page = api.list_schedules(**filters, MaxResults=1)
+    first = page['Schedules'][0]
+    seen = [(first['GroupName'], first['Name'])]
+    assert seen == expected[:1]
+    api.delete_schedule(GroupName=first['GroupName'], Name=first['Name'])
+    while 'NextToken' in page:
+        page = api.list_schedules(**filters, MaxResults=2, NextToken=page['NextToken'])
+        seen.extend((row['GroupName'], row['Name']) for row in page['Schedules'])
+    assert seen == expected
+
+    page = api.list_schedule_groups(NamePrefix='jobs-', MaxResults=1)
+    assert [row['Name'] for row in page['ScheduleGroups']] == ['jobs-a']
+    api.delete_schedule_group(Name='jobs-a')
+    page = api.list_schedule_groups(NamePrefix='jobs-', MaxResults=2,
+                                    NextToken=page['NextToken'])
+    assert [row['Name'] for row in page['ScheduleGroups']] == ['jobs-b', 'jobs-c']
+    assert 'NextToken' not in page
+
+
 # https://docs.aws.amazon.com/scheduler/latest/UserGuide/managing-schedule-flexible-time-windows.html
 @pytest.mark.parametrize('window', [
     {'Mode': 'OFF'},

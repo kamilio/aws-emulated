@@ -231,11 +231,11 @@ fn tags(value: &Value) -> Result<BTreeMap<String, String>, Error> {
     Ok(result)
 }
 fn page(
+    db: &Connection,
     ctx: &Context,
     action: &str,
     input: &Value,
-    field: &str,
-    values: Vec<Value>,
+    prefix: &str,
 ) -> Result<Value, Error> {
     let limit = input
         .get("MaxResults")
@@ -254,27 +254,103 @@ fn page(
         "{:x}",
         Sha256::digest(json!([ctx.account, ctx.region, action, filters]).to_string())
     );
-    let offset = if let Some(token) = input.get("NextToken") {
+    let (after_group, after_name): (String, String) = if let Some(token) = input.get("NextToken") {
         let raw = URL_SAFE_NO_PAD
-            .decode(token.as_str().ok_or_else(|| invalid("Invalid NextToken"))?)
+            .decode(
+                token
+                    .as_str()
+                    .filter(|v| v.len() <= 2048)
+                    .ok_or_else(|| invalid("Invalid NextToken"))?,
+            )
             .map_err(|_| invalid("Invalid NextToken"))?;
         let token: Value =
             serde_json::from_slice(&raw).map_err(|_| invalid("Invalid NextToken"))?;
         if token["scope"] != scope {
             return Err(invalid("NextToken belongs to another request"));
         }
-        token["offset"]
-            .as_u64()
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(|| invalid("Invalid NextToken"))?
+        serde_json::from_value(token["after"].clone()).map_err(|_| invalid("Invalid NextToken"))?
     } else {
-        0
+        Default::default()
     };
-    let more = values.len().saturating_sub(offset) > limit;
-    let mut output = json!({field:values.into_iter().skip(offset).take(limit).collect::<Vec<_>>()});
-    if more {
-        output["NextToken"] =
-            json!(URL_SAFE_NO_PAD.encode(json!({"scope":scope,"offset":offset+limit}).to_string()));
+    let groups = action == "ListScheduleGroups";
+    let pattern = format!("{prefix}*");
+    let mut statement;
+    let mut rows = if groups {
+        statement = db.prepare(
+            "SELECT document FROM scheduler_groups WHERE account=?1 AND region=?2
+             AND name>?3 AND name GLOB ?4 ORDER BY name LIMIT ?5",
+        )?;
+        statement.query(params![
+            ctx.account,
+            ctx.region,
+            after_name,
+            pattern,
+            limit as i64 + 1
+        ])?
+    } else {
+        let group = input
+            .get("GroupName")
+            .map(|_| required(input, "GroupName"))
+            .transpose()?;
+        // Seek on the (account, region, group_name, name) index in either case.
+        let cursor = if let Some(group) = group {
+            name(group)?;
+            "group_name=?3 AND name>?4"
+        } else {
+            "(group_name,name)>(?3,?4)"
+        };
+        statement = db.prepare(&format!(
+            "SELECT document FROM scheduler_schedules WHERE account=?1 AND region=?2
+             AND {cursor} AND name GLOB ?5
+             AND (?6 IS NULL OR json_extract(document,'$.State')=?6)
+             ORDER BY group_name,name LIMIT ?7"
+        ))?;
+        statement.query(params![
+            ctx.account,
+            ctx.region,
+            group.unwrap_or(&after_group),
+            after_name,
+            pattern,
+            input["State"].as_str(),
+            limit as i64 + 1
+        ])?
+    };
+    let field = if groups {
+        "ScheduleGroups"
+    } else {
+        "Schedules"
+    };
+    let mut output = json!({});
+    let mut values: Vec<Value> = Vec::new();
+    while let Some(row) = rows.next()? {
+        if values.len() == limit {
+            let last = &values[limit - 1];
+            let after = (
+                last["GroupName"].as_str().unwrap_or_default(),
+                &last["Name"],
+            );
+            output["NextToken"] =
+                json!(URL_SAFE_NO_PAD.encode(json!({"scope":scope,"after":after}).to_string()));
+            break;
+        }
+        let mut value: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        if !groups {
+            value.as_object_mut().expect("schedule").retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "Arn"
+                        | "Name"
+                        | "GroupName"
+                        | "State"
+                        | "CreationDate"
+                        | "LastModificationDate"
+                        | "Target"
+                )
+            });
+            value["Target"] = json!({"Arn":value["Target"]["Arn"]});
+        }
+        values.push(value);
     }
+    output[field] = Value::Array(values);
     Ok(output)
 }
