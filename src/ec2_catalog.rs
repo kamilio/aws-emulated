@@ -53,7 +53,18 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
             "Specify secondary addresses or a secondary address count",
         ));
     }
-    let mut ips = allocate_ips(
+    let ipv4_prefixes = indexed(input, "Ipv4Prefix")
+        .iter()
+        .map(|entry| required(entry, "Ipv4Prefix").map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ipv4_count = ipv4_prefix_count(input, !ipv4_prefixes.is_empty())?;
+    let ipv4_delegated = !ipv4_prefixes.is_empty() || ipv4_count > 0;
+    if ipv4_delegated && (input.get("SecondaryPrivateIpAddressCount").is_some() || !addresses.is_empty()) {
+        return Err(Error::new("InvalidParameterCombination",
+            "Specify IPv4 addresses or prefixes when creating an interface"));
+    }
+    let ipv4_blocks = allocate_ipv4_prefixes(db, ctx, &subnet, &ipv4_prefixes, ipv4_count, &[])?;
+    let mut ips = allocate_ips_excluding_prefixes(
         db,
         ctx,
         &subnet,
@@ -61,6 +72,7 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
         secondary
             .checked_add(usize::from(primary_count == 0))
             .ok_or_else(|| invalid("Invalid secondary address count"))?,
+        &ipv4_blocks,
     )?;
     let primary = addresses
         .iter()
@@ -120,6 +132,9 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
     let ipv6 = ipv6::allocate(db, ctx, &subnet, &requested_ipv6, count)?;
     let id = new_id("eni");
     let mut interface = json!({"networkInterfaceId":id,"connectionTrackingConfiguration":tracking,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(&primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==&primary})).collect::<Vec<_>>(),"ipv6AddressesSet":ipv6.iter().map(|ip|json!({"ipv6Address":ip})).collect::<Vec<_>>(),"tagSet":tags(input,"network-interface")?});
+    if ipv4_delegated {
+        interface["ipv4PrefixSet"] = json!(ipv4_blocks.iter().map(|p| json!({"ipv4Prefix":p})).collect::<Vec<_>>());
+    }
     if delegated {
         let blocks = ipv6::allocate_prefixes(db, ctx, &subnet, &prefixes, prefix_count)?;
         interface["ipv6PrefixSet"] = json!(blocks.iter().map(|p| json!({"ipv6Prefix":p})).collect::<Vec<_>>());
@@ -179,7 +194,6 @@ pub fn connection_tracking(current: &Value, input: &Value) -> Result<Value, Erro
 pub fn reject_unsupported_interface_fields(input: &Value) -> Result<(), Error> {
     for key in input.as_object().into_iter().flatten().map(|(key, _)| key) {
         if [
-            "Ipv4Prefix",
             "Attachment.",
             "AssociatePublicIpAddress",
             "AssociatedSubnetId",
@@ -354,13 +368,32 @@ pub fn allocate_ips(
     requested: &[String],
     count: usize,
 ) -> Result<Vec<String>, Error> {
+    allocate_ips_excluding_prefixes(db, ctx, subnet, requested, count, &[])
+}
+
+pub fn allocate_ips_excluding_prefixes(
+    db: &Connection,
+    ctx: &Context,
+    subnet: &Value,
+    requested: &[String],
+    count: usize,
+    excluded_prefixes: &[String],
+) -> Result<Vec<String>, Error> {
     let range = cidr(text(subnet, "cidrBlock"))?;
     let reserved = subnet_reservations(db, ctx, text(subnet, "subnetId"))?;
     let first = u32::from(range.network()) + 4;
     let last = u32::from(range.broadcast()) - 1;
     let mut used = std::collections::HashSet::new();
+    let mut delegated = excluded_prefixes.iter()
+        .map(|prefix| prefix.parse::<Ipv4Net>()
+            .map_err(|_| Error::internal("Invalid IPv4 prefix")))
+        .collect::<Result<Vec<_>, _>>()?;
     for interface in list(db, ctx, "network-interface")? {
         if interface["subnetId"] == subnet["subnetId"] {
+            for prefix in interface["ipv4PrefixSet"].as_array().into_iter().flatten() {
+                delegated.push(text(prefix, "ipv4Prefix").parse::<Ipv4Net>()
+                    .map_err(|_| Error::internal("Invalid stored IPv4 prefix"))?);
+            }
             for address in interface["privateIpAddressesSet"]
                 .as_array()
                 .into_iter()
@@ -388,7 +421,7 @@ pub fn allocate_ips(
         {
             return Err(invalid("Address is reserved for prefix delegation"));
         }
-        if !used.insert(address) {
+        if delegated.iter().any(|net| net.contains(&address)) || !used.insert(address) {
             return Err(Error::new(
                 "InvalidIPAddress.InUse",
                 "Private IP address is already in use",
@@ -413,6 +446,10 @@ pub fn allocate_ips(
             number = u32::from(net.broadcast()).saturating_add(1);
             continue;
         }
+        if let Some(net) = delegated.iter().find(|net| net.contains(&address)) {
+            number = u32::from(net.broadcast()).saturating_add(1);
+            continue;
+        }
         number += 1;
         if used.insert(address) {
             assigned.push(address.to_string());
@@ -428,39 +465,156 @@ pub fn allocate_ips(
     Ok(assigned)
 }
 
+pub fn ipv4_prefix_count(input: &Value, explicit: bool) -> Result<usize, Error> {
+    let Some(count) = input["Ipv4PrefixCount"].as_str() else {
+        return Ok(0);
+    };
+    if explicit {
+        return Err(Error::new("InvalidParameterCombination", "Specify IPv4 prefixes or a count"));
+    }
+    count.parse().ok().filter(|n| *n > 0)
+        .ok_or_else(|| invalid("Invalid IPv4 prefix count"))
+}
+
+pub fn allocate_ipv4_prefixes(
+    db: &Connection,
+    ctx: &Context,
+    subnet: &Value,
+    requested: &[String],
+    count: usize,
+    additional_ips: &[String],
+) -> Result<Vec<String>, Error> {
+    if requested.len().saturating_add(count) >= 50 {
+        return Err(Error::new("PrivateIpAddressLimitExceeded", "Too many IPv4 prefixes"));
+    }
+    if requested.is_empty() && count == 0 {
+        return Ok(vec![]);
+    }
+    let range = cidr(text(subnet, "cidrBlock"))?;
+    // Skip the /28 blocks containing the subnet's reserved first and last addresses.
+    let first = (u32::from(range.network()) >> 4) + 1;
+    let last = (u32::from(range.broadcast()) >> 4).saturating_sub(1);
+    let mut occupied = std::collections::HashSet::new();
+    for ip in additional_ips {
+        let ip = ip.parse::<std::net::Ipv4Addr>()
+            .map_err(|_| Error::internal("Invalid IPv4 address"))?;
+        occupied.insert(u32::from(ip) >> 4);
+    }
+    for interface in list(db, ctx, "network-interface")?
+        .iter().filter(|eni| eni["subnetId"] == subnet["subnetId"])
+    {
+        for address in interface["privateIpAddressesSet"].as_array().into_iter().flatten() {
+            let ip = text(address, "privateIpAddress").parse::<std::net::Ipv4Addr>()
+                .map_err(|_| Error::internal("Invalid stored IP address"))?;
+            occupied.insert(u32::from(ip) >> 4);
+        }
+        for prefix in interface["ipv4PrefixSet"].as_array().into_iter().flatten() {
+            let net = text(prefix, "ipv4Prefix").parse::<Ipv4Net>()
+                .map_err(|_| Error::internal("Invalid stored IPv4 prefix"))?;
+            occupied.extend((u32::from(net.network()) >> 4)..=(u32::from(net.broadcast()) >> 4));
+        }
+    }
+    let mut preferred = Vec::new();
+    let mut explicit = Vec::new();
+    let mut has_reservation = false;
+    for (net, prefix) in subnet_reservations(db, ctx, text(subnet, "subnetId"))? {
+        let ipnet::IpNet::V4(net) = net else { continue };
+        let start = u32::from(net.network()) >> 4;
+        let end = u32::from(net.broadcast()) >> 4;
+        if prefix {
+            has_reservation = true;
+            if net.prefix_len() <= 28 {
+                preferred.push((start.max(first), end.min(last)));
+            } else {
+                occupied.extend(start..=end);
+            }
+        } else {
+            explicit.push((start, end));
+            occupied.extend(start..=end);
+        }
+    }
+    let mut result = Vec::new();
+    for prefix in requested {
+        let net = prefix.parse::<Ipv4Net>().map_err(|_| invalid("Invalid IPv4 prefix"))?;
+        let block = u32::from(net.network()) >> 4;
+        if net.prefix_len() != 28 || !(first..=last).contains(&block) {
+            return Err(invalid("IPv4 prefix must be a usable /28 within the subnet"));
+        }
+        let prefix = net.trunc().to_string();
+        if result.contains(&prefix) {
+            continue;
+        }
+        if explicit.iter().any(|(start, end)| (*start..=*end).contains(&block)) {
+            return Err(invalid("IPv4 prefix overlaps an explicit subnet reservation"));
+        }
+        if !occupied.insert(block) {
+            return Err(Error::new("InvalidIPAddress.InUse", "IPv4 prefix is already assigned or reserved"));
+        }
+        result.push(prefix);
+    }
+    if !has_reservation {
+        preferred.push((first, last));
+    }
+    preferred.sort_unstable();
+    let mut remaining = count;
+    for (start, end) in preferred {
+        for block in start..=end {
+            if remaining == 0 {
+                break;
+            }
+            if occupied.insert(block) {
+                let prefix = Ipv4Net::new(std::net::Ipv4Addr::from(block << 4), 28)
+                    .map_err(|_| Error::internal("Invalid IPv4 prefix length"))?;
+                result.push(prefix.to_string());
+                remaining -= 1;
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    if remaining != 0 {
+        return Err(Error::new("InsufficientFreeAddressesInSubnet", "No unused IPv4 prefixes remain"));
+    }
+    Ok(result)
+}
+
 pub fn update_subnet_capacity(db: &Connection, ctx: &Context, id: &str) -> Result<(), Error> {
     let mut subnet = load(db, ctx, "subnet", id)?;
     let range = cidr(text(&subnet, "cidrBlock"))?;
     let first = u32::from(range.network()) + 4;
     let last = u32::from(range.broadcast()) - 1;
-    let mut available = last - first + 1;
-    let mut prefixes = Vec::new();
+    let mut occupied = Vec::new();
     for (net, prefix) in subnet_reservations(db, ctx, id)? {
         if let (ipnet::IpNet::V4(net), true) = (net, prefix) {
-            let start = first.max(u32::from(net.network()));
-            let end = last.min(u32::from(net.broadcast()));
-            if start <= end {
-                available -= end - start + 1;
-            }
-            prefixes.push(net);
+            occupied.push((first.max(u32::from(net.network())), last.min(u32::from(net.broadcast()))));
         }
     }
-    // A prefix may cover addresses already in use. Subtract each only once.
     for eni in list(db, ctx, "network-interface")?
         .iter()
         .filter(|eni| eni["subnetId"] == id)
     {
-        for item in eni["privateIpAddressesSet"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let ip = text(item, "privateIpAddress")
-                .parse::<std::net::Ipv4Addr>()
+        for prefix in eni["ipv4PrefixSet"].as_array().into_iter().flatten() {
+            let net = text(prefix, "ipv4Prefix").parse::<Ipv4Net>()
+                .map_err(|_| Error::internal("Invalid stored IPv4 prefix"))?;
+            occupied.push((first.max(u32::from(net.network())), last.min(u32::from(net.broadcast()))));
+        }
+        for item in eni["privateIpAddressesSet"].as_array().into_iter().flatten() {
+            let ip = text(item, "privateIpAddress").parse::<std::net::Ipv4Addr>()
                 .map_err(|_| Error::internal("Invalid stored IP address"))?;
-            if !prefixes.iter().any(|net| net.contains(&ip)) {
-                available = available.saturating_sub(1);
+            if (first..=last).contains(&u32::from(ip)) {
+                occupied.push((u32::from(ip), u32::from(ip)));
             }
+        }
+    }
+    occupied.sort_unstable();
+    let mut available = last - first + 1;
+    let mut next = first;
+    for (start, end) in occupied {
+        let start = start.max(next);
+        if start <= end {
+            available -= end - start + 1;
+            next = end + 1;
         }
     }
     subnet["availableIpAddressCount"] = json!(available);

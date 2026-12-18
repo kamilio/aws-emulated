@@ -90,9 +90,6 @@ pub(crate) async fn handle(
         }
         let old: Value = serde_json::from_str(&before.attributes)?;
         let new: Value = serde_json::from_str(&after.attributes)?;
-        let port = old["qmpPort"]
-            .as_u64()
-            .ok_or_else(|| Error::internal("Missing VM control port"))? as u16;
         let forwards = |attrs: &Value| -> BTreeSet<String> {
             attrs["ports"]
                 .as_array()
@@ -110,8 +107,15 @@ pub(crate) async fn handle(
                 )
                 .collect()
         };
-        let old = forwards(&old);
+        let old_forwards = forwards(&old);
         let new = forwards(&new);
+        if old_forwards == new {
+            continue;
+        }
+        let port = old["qmpPort"]
+            .as_u64()
+            .ok_or_else(|| Error::internal("Missing VM control port"))? as u16;
+        let old = old_forwards;
         remove.extend(old.difference(&new).cloned().map(|rule| (port, rule)));
         add.extend(new.difference(&old).cloned().map(|rule| (port, rule)));
     }

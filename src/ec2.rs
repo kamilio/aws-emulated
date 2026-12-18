@@ -1,5 +1,5 @@
 use aws_mock::ec2_catalog::{
-    allocate_ips, boolean, check_eks_dependency, check_elasticache_dependency,
+    allocate_ips_excluding_prefixes, boolean, check_eks_dependency, check_elasticache_dependency,
     check_elbv2_dependency, check_msk_dependency, check_rds_dependency, check_vpc_link_dependency,
     cidr, connection_tracking, create_group, create_interface, delete_group, indexed,
     interface_groups, invalid, kind_for_id, missing, new_id, normalize_security_group_rule, private_dns,
@@ -271,6 +271,7 @@ fn create_network_interface(db: &Connection, ctx: &Context, input: &Value) -> Re
         "Ipv6Addresses",
         "Ipv6Address",
         "Ipv6Prefix",
+        "Ipv4Prefix",
         "TagSpecification",
     ] {
         let mut entries = if prefix == "SecurityGroupId" {
@@ -298,7 +299,7 @@ fn create_network_interface(db: &Connection, ctx: &Context, input: &Value) -> Re
             .as_object_mut()
             .expect("Query input")
             .retain(|key, _| !key.starts_with(&format!("{prefix}.")));
-        if prefix != "Ipv6Prefix" || !entries.is_empty() {
+        if !matches!(prefix, "Ipv6Prefix" | "Ipv4Prefix") || !entries.is_empty() {
             request[prefix] = json!(entries);
         }
     }
@@ -2508,6 +2509,25 @@ fn create_subnet(
     Ok(subnet)
 }
 
+fn validate_interface_capacity(
+    interface: &Value,
+    kind: &aws_mock::ec2_catalog::types::InstanceType,
+) -> Result<(), Error> {
+    for (addresses, prefixes, code) in [
+        ("privateIpAddressesSet", "ipv4PrefixSet", "PrivateIpAddressLimitExceeded"),
+        ("ipv6AddressesSet", "ipv6PrefixSet", "Ipv6AddressLimitExceeded"),
+    ] {
+        let delegated = interface[prefixes].as_array().map_or(0, Vec::len);
+        if delegated > 0 && !kind.supports_prefix_delegation() {
+            return Err(invalid("Prefix delegation requires a Nitro instance type"));
+        }
+        if interface[addresses].as_array().map_or(0, Vec::len) + delegated > kind.ipv4 as usize {
+            return Err(Error::new(code, "Interface exceeds this instance type's address limit"));
+        }
+    }
+    Ok(())
+}
+
 fn private_addresses(
     tx: &Connection,
     ctx: &Context,
@@ -2525,14 +2545,28 @@ fn private_addresses(
     }
     let subnet_id = text(&interface, "subnetId").to_owned();
     let requested = values(input, "PrivateIpAddress");
-    let result = if action == "AssignPrivateIpAddresses" {
+    let mut prefixes = values(input, "Ipv4Prefix")
+        .into_iter()
+        .map(|value| {
+            value.parse::<Ipv4Net>().ok().filter(|net| net.prefix_len() == 28)
+                .map(|net| net.trunc().to_string())
+                .ok_or_else(|| invalid("Expected an IPv4 /28 prefix"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let prefix_count = aws_mock::ec2_catalog::ipv4_prefix_count(input, !prefixes.is_empty())?;
+    let delegated = !prefixes.is_empty() || prefix_count > 0;
+    let assigning = action == "AssignPrivateIpAddresses";
+    prefixes.sort();
+    prefixes.dedup();
+    let mut held = interface["ipv4PrefixSet"].as_array().cloned().unwrap_or_default();
+    let result = if assigning {
         let subnet = load(tx, ctx, "subnet", &subnet_id)?;
         let count = input["SecondaryPrivateIpAddressCount"]
             .as_str()
             .unwrap_or("0")
             .parse::<usize>()
             .map_err(|_| invalid("Invalid secondary address count"))?;
-        if (requested.is_empty() && count == 0) || (!requested.is_empty() && count != 0) {
+        if (!delegated && requested.is_empty() && count == 0) || (!requested.is_empty() && count != 0) {
             return Err(invalid("Specify addresses or a secondary address count"));
         }
         let allow_reassignment = boolean(input["AllowReassignment"].as_str().unwrap_or("false"))?;
@@ -2610,7 +2644,11 @@ fn private_addresses(
                 }
             }
         }
-        let ips = allocate_ips(tx, ctx, &subnet, &new_addresses, count)?;
+        prefixes.retain(|p| !held.iter().any(|entry| entry["ipv4Prefix"] == *p));
+        let blocks = aws_mock::ec2_catalog::allocate_ipv4_prefixes(
+            tx, ctx, &subnet, &prefixes, prefix_count, &new_addresses,
+        )?;
+        let ips = allocate_ips_excluding_prefixes(tx, ctx, &subnet, &new_addresses, count, &blocks)?;
         let addresses = interface["privateIpAddressesSet"]
             .as_array_mut()
             .expect("interface addresses");
@@ -2622,10 +2660,23 @@ fn private_addresses(
         } else {
             &requested
         };
-        json!({"networkInterfaceId":id,"assignedPrivateIpAddressesSet":assigned.iter().map(|ip| json!({"privateIpAddress":ip})).collect::<Vec<_>>()})
+        let mut result = json!({"networkInterfaceId":id});
+        if !assigned.is_empty() {
+            result["assignedPrivateIpAddressesSet"] = json!(assigned.iter()
+                .map(|ip| json!({"privateIpAddress":ip})).collect::<Vec<_>>());
+        }
+        if delegated {
+            let added = blocks.into_iter().map(|p| json!({"ipv4Prefix":p})).collect::<Vec<_>>();
+            held.extend_from_slice(&added);
+            result["assignedIpv4PrefixSet"] = json!(added);
+        }
+        if !held.is_empty() && addresses.len() + held.len() > 50 {
+            return Err(Error::new("PrivateIpAddressLimitExceeded", "Too many IPv4 addresses and prefixes"));
+        }
+        result
     } else {
-        if requested.is_empty() {
-            return Err(invalid("PrivateIpAddress is required"));
+        if requested.is_empty() && !delegated {
+            return Err(invalid("PrivateIpAddress or Ipv4Prefix is required"));
         }
         let addresses = interface["privateIpAddressesSet"]
             .as_array_mut()
@@ -2645,11 +2696,28 @@ fn private_addresses(
             }
         }
         addresses.retain(|a| !requested.iter().any(|ip| a["privateIpAddress"] == *ip));
+        if prefixes.iter().any(|p| !held.iter().any(|entry| entry["ipv4Prefix"] == *p)) {
+            return Err(invalid("Prefix is not assigned to this interface"));
+        }
+        held.retain(|entry| !prefixes.iter().any(|p| entry["ipv4Prefix"] == *p));
         json!({"return":true})
     };
+    if delegated {
+        if held.is_empty() {
+            interface.as_object_mut().expect("interface").remove("ipv4PrefixSet");
+        } else {
+            interface["ipv4PrefixSet"] = json!(held);
+        }
+    }
+    if assigning && let Some(owner) = interface["attachment"]["instanceId"].as_str() {
+        let instance = load(tx, ctx, "instance", owner)?;
+        if let Some(kind) = aws_mock::ec2_catalog::types::get(text(&instance, "instanceType")) {
+            validate_interface_capacity(&interface, kind)?;
+        }
+    }
     save(tx, ctx, "network-interface", id, &interface)?;
     addresses::bind_instance(tx, ctx, &interface)?;
-    if interface["privateIpAddressesSet"]
+    if delegated || interface["privateIpAddressesSet"]
         .as_array()
         .into_iter()
         .flatten()

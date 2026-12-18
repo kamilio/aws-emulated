@@ -771,6 +771,7 @@ async fn launch(
                 || key.ends_with(".PrivateIpAddress")
                 || key.ends_with(".Ipv6Address")
                 || key.ends_with(".Ipv6Prefix")
+                || key.ends_with(".Ipv4Prefix")
                 || key.ends_with(".NetworkInterfaceId")
         })
     {
@@ -793,7 +794,7 @@ async fn launch(
         .as_str()
         .map(boolean)
         .transpose()?;
-    for field in ["Ipv6Prefix", "InstanceMarketOptions."] {
+    for field in ["Ipv4Prefix", "Ipv6Prefix", "InstanceMarketOptions."] {
         if input
             .as_object()
             .into_iter()
@@ -865,7 +866,7 @@ async fn launch(
                             .as_object()
                             .into_iter()
                             .flatten()
-                            .any(|(key, _)| key.starts_with("Ipv6")))
+                            .any(|(key, _)| key.starts_with("Ipv6") || key.starts_with("Ipv4Prefix")))
                 {
                     return Err(Error::new(
                         "InvalidParameterCombination",
@@ -896,11 +897,11 @@ async fn launch(
                         s.as_object()
                             .into_iter()
                             .flatten()
-                            .any(|(key, _)| key.starts_with("Ipv6"))
+                            .any(|(key, _)| key.starts_with("Ipv6") || key.starts_with("Ipv4Prefix"))
                     }) {
                         return Err(Error::new(
                             "InvalidParameterCombination",
-                            "Assign IPv6 addresses on the existing interface before launch",
+                            "Assign IP addresses and prefixes on the existing interface before launch",
                         ));
                     }
                     let mut interface = load(&tx, ctx, "network-interface", id)?;
@@ -975,20 +976,7 @@ async fn launch(
                     }
                     (create_interface(&tx, ctx, &interface_input)?, true)
                 };
-                if !kind.supports_prefix_delegation()
-                    && interface["ipv6PrefixSet"].as_array().is_some_and(|p| !p.is_empty())
-                {
-                    return Err(invalid("Prefix delegation requires a Nitro instance type"));
-                }
-                if interface["ipv6AddressesSet"].as_array().map_or(0, Vec::len)
-                    + interface["ipv6PrefixSet"].as_array().map_or(0, Vec::len)
-                    > kind.ipv4 as usize
-                {
-                    return Err(Error::new(
-                        "Ipv6AddressLimitExceeded",
-                        "Interface exceeds this instance type's IPv6 address limit",
-                    ));
-                }
+                super::validate_interface_capacity(&interface, kind)?;
                 let subnet = load(&tx, ctx, "subnet", text(&interface, "subnetId"))?;
                 if input["Placement.AvailabilityZone"]
                     .as_str()
@@ -1918,16 +1906,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     )
                 })?;
                 for interface in instance["networkInterfaceSet"].as_array().into_iter().flatten() {
-                    let prefixes = interface["ipv6PrefixSet"].as_array().map_or(0, Vec::len);
-                    if prefixes > 0 && !sizing.supports_prefix_delegation() {
-                        return Err(invalid("Prefix delegation requires a Nitro instance type"));
-                    }
-                    if interface["ipv6AddressesSet"].as_array().map_or(0, Vec::len) + prefixes > sizing.ipv4 as usize {
-                        return Err(Error::new(
-                            "Ipv6AddressLimitExceeded",
-                            "Interface exceeds the new instance type's IPv6 address limit",
-                        ));
-                    }
+                    super::validate_interface_capacity(interface, sizing)?;
                 }
                 images::protect_instance(&tx, ctx, id)?;
                 let cores = instance["cpuOptions"]["coreCount"].as_u64().unwrap_or(0);

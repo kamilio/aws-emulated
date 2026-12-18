@@ -273,7 +273,7 @@ pub(super) fn response_data(input: &Value, parent: &str) -> Value {
             "SecurityGroup" => "securityGroupSet".into(),
             "PrivateIpAddresses" => "privateIpAddressesSet".into(),
             "Ipv6Addresses" => "ipv6AddressesSet".into(),
-            "Ipv4Prefix" => "ipv4PrefixSet".into(),
+            "Ipv4Prefix" if parent == "NetworkInterface" => "ipv4PrefixSet".into(),
             "Ipv6Prefix" if parent == "NetworkInterface" => "ipv6PrefixSet".into(),
             _ => format!("{}{}", field[..1].to_ascii_lowercase(), &field[1..]),
         };
