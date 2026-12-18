@@ -1286,6 +1286,7 @@ impl Store {
                 id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,source TEXT NOT NULL,
                 group_id TEXT NOT NULL,created INTEGER NOT NULL,status TEXT NOT NULL,document TEXT NOT NULL,
                 start INTEGER NOT NULL,end INTEGER NOT NULL,high_water INTEGER NOT NULL,
+                remote INTEGER NOT NULL DEFAULT 0,
                 cursor_time REAL NOT NULL DEFAULT -1,cursor_id INTEGER NOT NULL DEFAULT 0,
                 batch INTEGER NOT NULL DEFAULT 1
             );
@@ -1413,6 +1414,10 @@ impl Store {
                 ALTER TABLE logs_groups ADD COLUMN kms_revision TEXT NOT NULL DEFAULT '';
                 ALTER TABLE logs_events ADD COLUMN kms_remote INTEGER NOT NULL DEFAULT 0;
                 COMMIT;")?;
+        }
+        #[cfg(feature = "logs")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_imports') WHERE name='remote')", [], |r| r.get::<_, bool>(0))? {
+            connection.execute("ALTER TABLE logs_imports ADD COLUMN remote INTEGER NOT NULL DEFAULT 0", [])?;
         }
         #[cfg(feature = "logs")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_events') WHERE name='entity')", [], |r| r.get::<_,bool>(0))? {

@@ -198,17 +198,35 @@ fn finish(
 }
 
 pub fn start_worker(store: &Arc<Store>) -> tokio::task::JoinHandle<()> {
+    start_worker_bound(store, #[cfg(feature="discovery")] None)
+}
+
+pub fn start_worker_bound(
+    store: &Arc<Store>,
+    #[cfg(feature="discovery")] services: Option<crate::discovery::Discovery>,
+) -> tokio::task::JoinHandle<()> {
     let store = Arc::downgrade(store);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let Some(store) = store.upgrade() else { break };
-            if let Err(error) = tokio::task::spawn_blocking(move || tick(&store)).await {
-                tracing::warn!(%error,"Logs export worker failed");
+        let local = async {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(store) = store.upgrade() else { break };
+                if let Err(error) = tokio::task::spawn_blocking(move || tick(&store)).await {
+                    tracing::warn!(%error,"Logs export worker failed");
+                }
             }
+        };
+        #[cfg(feature="discovery")]
+        if let Some(services) = services {
+            tokio::select! {
+                _ = local => (),
+                _ = super::imports::poll(&store, &services) => (),
+            }
+            return;
         }
+        local.await;
     })
 }
 fn tick(store: &Store) {

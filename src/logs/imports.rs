@@ -45,7 +45,14 @@ pub(super) fn handle(
             Ok(doc)
         }
         #[cfg(feature = "cloudtrail")]
-        "CreateImportTask" => create(db, ctx, input),
+        "CreateImportTask" => {
+            let snapshot = crate::cloudtrail::imports::read(
+                db,
+                ctx,
+                &json!({"source":required(input,"importSourceArn")?}),
+            )?;
+            create(db, ctx, input, &snapshot, false)
+        }
         _ => Err(Error::unsupported(
             "CloudTrail Lake imports require the CloudTrail module",
         )),
@@ -60,18 +67,43 @@ fn finish(db: &Connection, id: &str, status: &str, error: Option<&str>) -> Resul
     Ok(())
 }
 
-#[cfg(feature = "cloudtrail")]
-fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+#[cfg(feature = "discovery")]
+pub(super) async fn create_discovered(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    services: &crate::discovery::Discovery,
+) -> Result<Value, Error> {
+    let snapshot = services
+        .json(
+            ctx,
+            "cloudtrail",
+            "AwsEmulatedCloudTrail.ReadImport",
+            &json!({"source":required(input,"importSourceArn")?}),
+        )
+        .await?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    authorization::check(&tx, ctx, "CreateImportTask", input)?;
+    let result = create(&tx, ctx, input, &snapshot, true)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+#[cfg(feature = "discovery")]
+fn create(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    snapshot: &Value,
+    remote: bool,
+) -> Result<Value, Error> {
     let source = required(input, "importSourceArn")?;
-    let Some((prefix, uuid)) = source.split_once(":eventdatastore/") else {
-        return Err(invalid("Invalid import source ARN"));
-    };
-    if !prefix.starts_with("arn:")
-        || !prefix.contains(":cloudtrail:")
-        || uuid::Uuid::parse_str(uuid).is_err()
-    {
-        return Err(invalid("Invalid event data store ARN"));
-    }
+    let uuid = source.rsplit('/').next().unwrap();
+    let lake = &snapshot["lake"];
+    let high_water = snapshot["highWater"]
+        .as_i64()
+        .ok_or_else(|| invalid("Missing import snapshot"))?;
     let role = required(input, "importRoleArn")?;
     let prefix = format!("arn:{}:iam::{}:role/", ctx.partition(), ctx.account);
     if !role
@@ -80,20 +112,6 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     {
         return Err(invalid("Expected an import role in this account"));
     }
-    let raw: String = db
-        .query_row(
-            "SELECT document FROM cloudtrail_stores WHERE arn=?1 AND account=?2 AND region=?3",
-            params![source, ctx.account, ctx.region],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| {
-            Error::new(
-                "ResourceNotFoundException",
-                "CloudTrail event data store not found",
-            )
-        })?;
-    let lake: Value = serde_json::from_str(&raw)?;
     if lake["Status"] != "ENABLED" {
         return Err(Error::new(
             "InvalidOperationException",
@@ -160,106 +178,144 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     if filter.is_object() {
         doc["importFilter"] = filter.clone()
     }
-    db.execute("INSERT INTO logs_imports(id,account,region,source,group_id,created,status,document,start,end,high_water) VALUES(?1,?2,?3,?4,?5,?6,'IN_PROGRESS',?7,?8,?9,(SELECT coalesce(max(rowid),0) FROM cloudtrail_store_events))",params![id,ctx.account,ctx.region,source,group_id,created,doc.to_string(),start,end])?;
+    db.execute("INSERT INTO logs_imports(id,account,region,source,group_id,created,status,document,start,end,high_water,remote) VALUES(?1,?2,?3,?4,?5,?6,'IN_PROGRESS',?7,?8,?9,?10,?11)",params![id,ctx.account,ctx.region,source,group_id,created,doc.to_string(),start,end,high_water,remote])?;
     batch(db, &id, 1)?;
     Ok(response)
 }
 
-#[cfg(feature = "cloudtrail")]
+#[cfg(feature = "discovery")]
 fn batch(db: &Connection, id: &str, number: i64) -> Result<(), Error> {
     db.execute("INSERT INTO logs_import_batches(task,number,status,document) VALUES(?1,?2,'IN_PROGRESS',?3)",params![id,number,json!({"batchId":format!("{id}-{number}"),"status":"IN_PROGRESS"}).to_string()])?;
     Ok(())
 }
 
+#[cfg(feature = "discovery")]
+struct Pending {
+    id: String,
+    ctx: Context,
+    number: i64,
+    request: Value,
+}
+
+#[cfg(feature = "discovery")]
+fn pending(store: &Store, remote: bool) -> Result<Vec<Pending>, Error> {
+    let db = store.lock()?;
+    let mut stmt=db.prepare_cached("SELECT id,account,region,batch,source,start,end,high_water,cursor_time,cursor_id
+        FROM logs_imports WHERE remote=?1 AND status='IN_PROGRESS' AND created<=?2 ORDER BY created,id")?;
+    Ok(stmt.query_map(params![remote,now()-500],|r|Ok(Pending{
+        id:r.get(0)?,
+        ctx:Context{account:r.get(1)?,region:r.get(2)?,endpoint:String::new(),identity:None,access_key:String::new()},
+        number:r.get(3)?,
+        request:json!({"source":r.get::<_,String>(4)?,"start":r.get::<_,i64>(5)?,"end":r.get::<_,i64>(6)?,
+            "highWater":r.get::<_,i64>(7)?,"time":(r.get::<_,f64>(8)?*1000.).round() as i64,"cursor":r.get::<_,i64>(9)?}),
+    }))?.collect::<Result<Vec<_>,_>>()?)
+}
+
 #[cfg(feature = "cloudtrail")]
 pub(super) fn tick(store: &Store) -> Result<(), Error> {
-    let ids = {
-        let db = store.lock()?;
-        let mut stmt=db.prepare_cached("SELECT id FROM logs_imports WHERE status='IN_PROGRESS' AND created<=?1 ORDER BY created,id")?;
-        stmt.query_map([now() - 500], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    for id in ids {
-        let mut db = store.lock()?;
-        let tx = db.transaction()?;
-        match step(&tx, &id) {
-            Ok(()) => tx.commit()?,
-            Err(e) => {
-                tx.rollback()?;
-                if e.status.is_server_error() {
-                    tracing::warn!(%e, %id, "Logs import batch will retry");
-                    continue;
-                }
-                let tx = db.transaction()?;
-                finish(&tx, &id, "FAILED", Some(&e.message))?;
-                tx.commit()?;
+    for item in pending(store, false)? {
+        apply(store, &item, None)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "discovery")]
+pub(super) async fn poll(store: &std::sync::Weak<Store>, services: &crate::discovery::Discovery) {
+    use futures_util::StreamExt;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let Some(owner) = store.upgrade() else { break };
+        let items = match pending(&owner, true) {
+            Ok(items) => items,
+            Err(error) => {
+                tracing::warn!(%error,"Cannot list pending imports");
+                continue;
             }
+        };
+        drop(owner);
+        futures_util::stream::iter(items)
+            .for_each_concurrent(8, |item| async move {
+                let page = services
+                    .json(
+                        &item.ctx,
+                        "cloudtrail",
+                        "AwsEmulatedCloudTrail.ReadImport",
+                        &item.request,
+                    )
+                    .await;
+                if let Some(store) = store.upgrade()
+                    && let Err(error) = apply(&store, &item, Some(page))
+                {
+                    tracing::warn!(%error,"Logs import checkpoint will retry");
+                }
+            })
+            .await;
+    }
+}
+
+#[cfg(feature = "discovery")]
+fn apply(store: &Store, item: &Pending, remote: Option<Result<Value, Error>>) -> Result<(), Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    // A cancellation or another worker can advance the task during the owner read.
+    let name: Option<Option<String>> = tx
+        .query_row(
+            "SELECT g.name FROM logs_imports i LEFT JOIN logs_groups g ON g.id=i.group_id
+        WHERE i.id=?1 AND i.batch=?2 AND i.status='IN_PROGRESS'",
+            params![item.id, item.number],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(name) = name else { return Ok(()) };
+    let page = match remote {
+        Some(result) => result,
+        #[cfg(feature = "cloudtrail")]
+        None => crate::cloudtrail::imports::read(&tx, &item.ctx, &item.request),
+        #[cfg(not(feature = "cloudtrail"))]
+        None => return Ok(()),
+    };
+    match page.and_then(|page| step(&tx, item, name.ok_or_else(group_not_found)?, page)) {
+        Ok(()) => tx.commit()?,
+        Err(e) => {
+            tx.rollback()?;
+            if e.status.is_server_error() || e.code == "ServiceDisabled" {
+                tracing::warn!(%e,id=%item.id,"Logs import batch will retry");
+                return Ok(());
+            }
+            let tx = db.transaction()?;
+            finish(&tx, &item.id, "FAILED", Some(&e.message))?;
+            tx.commit()?;
         }
     }
     Ok(())
 }
 
-#[cfg(feature = "cloudtrail")]
-fn step(db: &Connection, id: &str) -> Result<(), Error> {
-    let Some((account,region,group_id,source,start,end,high_water,mut time,mut cursor,number))=db.query_row(
- "SELECT account,region,group_id,source,start,end,high_water,cursor_time,cursor_id,batch FROM logs_imports WHERE id=?1 AND status='IN_PROGRESS'",[id],
- |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,f64>(7)?,r.get::<_,i64>(8)?,r.get::<_,i64>(9)?))).optional()? else{return Ok(())};
-    let ctx = Context {
-        account,
-        region,
-        endpoint: String::new(),
-        identity: None,
-        access_key: String::new(),
-    };
-    let name: String = db
-        .query_row(
-            "SELECT name FROM logs_groups WHERE id=?1",
-            [group_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or_else(group_not_found)?;
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM cloudtrail_stores WHERE arn=?1 AND deleted IS NULL)",
-        [&source],
-        |r| r.get::<_, bool>(0),
-    )? {
-        return Err(invalid("Source event data store removed"));
-    }
-    let mut stmt=db.prepare_cached("SELECT time,rowid,document FROM cloudtrail_store_events WHERE arn=?1 AND time>=max(?2,?5) AND time<=?3 AND rowid<=?4 AND (time,rowid)>(?5,?6) ORDER BY time,rowid LIMIT 101")?;
-    let mut rows = stmt.query(params![
-        source,
-        start as f64 / 1000.,
-        end as f64 / 1000.,
-        high_water,
-        time,
-        cursor
-    ])?;
-    let mut events = Vec::new();
-    let mut bytes = 0;
-    let mut first = None;
-    let mut more = false;
-    while let Some(row) = rows.next()? {
-        let stamp: f64 = row.get(0)?;
-        let ms = (stamp * 1000.).round() as i64;
-        let message: String = row.get(2)?;
-        if events.len() == 100
-            || bytes + message.len() + 26 * (events.len() + 1) > 1048576
-            || ms - *first.get_or_insert(ms) >= 86400000
-        {
-            more = true;
-            break;
-        }
-        bytes += message.len();
-        time = stamp;
-        cursor = row.get(1)?;
-        events.push(json!({"timestamp":ms,"message":message}));
-    }
-    drop(rows);
+#[cfg(feature = "discovery")]
+fn step(db: &Connection, item: &Pending, name: String, page: Value) -> Result<(), Error> {
+    let Pending {
+        id, ctx, number, ..
+    } = item;
+    let events = page["events"]
+        .as_array()
+        .ok_or_else(|| invalid("Missing import events"))?;
+    let time = page["time"]
+        .as_i64()
+        .ok_or_else(|| invalid("Missing import timestamp"))?;
+    let cursor = page["cursor"]
+        .as_i64()
+        .ok_or_else(|| invalid("Missing import cursor"))?;
+    let more = page["more"]
+        .as_bool()
+        .ok_or_else(|| invalid("Missing import batch status"))?;
+    let bytes = events
+        .iter()
+        .filter_map(|e| e["message"].as_str())
+        .map(str::len)
+        .sum::<usize>();
     if !events.is_empty() {
         let result = events::put(
             db,
-            &ctx,
+            ctx,
             &json!({"logGroupName":name,"logStreamName":id,"logEvents":events}),
             Vec::new(),
             true,
@@ -268,7 +324,7 @@ fn step(db: &Connection, id: &str) -> Result<(), Error> {
             return Err(invalid("Imported events outside destination retention"));
         }
     }
-    db.execute("UPDATE logs_imports SET document=json_set(document,'$.importStatistics.bytesImported',json_extract(document,'$.importStatistics.bytesImported')+?2,'$.lastUpdatedTime',?3),cursor_time=?4,cursor_id=?5,batch=batch+1 WHERE id=?1",params![id,bytes as i64,now(),time,cursor])?;
+    db.execute("UPDATE logs_imports SET document=json_set(document,'$.importStatistics.bytesImported',json_extract(document,'$.importStatistics.bytesImported')+?2,'$.lastUpdatedTime',?3),cursor_time=?4,cursor_id=?5,batch=batch+1 WHERE id=?1",params![id,bytes as i64,now(),time as f64 / 1000.,cursor])?;
     if more {
         db.execute("UPDATE logs_import_batches SET status='COMPLETED',document=json_set(document,'$.status','COMPLETED') WHERE task=?1 AND number=?2",params![id,number])?;
         batch(db, id, number + 1)

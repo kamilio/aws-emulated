@@ -20,6 +20,8 @@ mod indexes;
 mod exports;
 mod imports;
 pub use exports::start_worker as start_export_worker;
+#[cfg(feature="discovery")]
+pub use exports::start_worker_bound as start_export_worker_discovered;
 mod emf;
 mod filter;
 mod fields;
@@ -60,6 +62,13 @@ pub async fn handle_discovered(
     let caller = authorization::resolve(store, services, ctx).await?;
     let ctx = &caller;
     authorization::check(&*store.lock()?, ctx, action, input)?;
+    if action == "CreateImportTask" && let Some(services) = services {
+        match services.endpoint("cloudtrail") {
+            Ok(_) => return imports::create_discovered(store,ctx,input,services).await,
+            Err(e) if e.code=="ServiceDisabled" => (),
+            Err(e) => return Err(e),
+        }
+    }
     if matches!(
         action,
         "CreateLogGroup"
@@ -125,7 +134,7 @@ fn router_bound(
     let queries = std::sync::Arc::new(std::sync::Once::new());
     if tokio::runtime::Handle::try_current().is_ok() {
         queries.call_once(|| {
-            exports::start_worker(&store);
+            exports::start_worker_bound(&store, #[cfg(feature="discovery")] services.clone());
             insights::start_worker_bound(
                 &store,
                 #[cfg(feature = "discovery")]
@@ -147,7 +156,7 @@ fn router_bound(
                 let services = services.clone();
                 async move {
                     queries.call_once(|| {
-                        exports::start_worker(&store);
+                        exports::start_worker_bound(&store, #[cfg(feature="discovery")] services.clone());
                         insights::start_worker_bound(
                             &store,
                             #[cfg(feature = "discovery")]

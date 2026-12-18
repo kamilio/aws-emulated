@@ -1014,7 +1014,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "logs")]
     let log_queries = aws_mock::logs::start_query_worker_discovered(&app.store, app.services.clone());
     #[cfg(feature = "logs")]
-    let log_exports = aws_mock::logs::start_export_worker(&app.store);
+    let log_exports = aws_mock::logs::start_export_worker_discovered(&app.store, app.services.clone());
     #[cfg(feature = "logs")]
     let log_subscriptions = {
         let app = Arc::downgrade(&app);
@@ -2626,6 +2626,8 @@ async fn dispatch(
         "cognito-identity" => aws_mock::cognitoidentity::handle(&app.store, &context, &request.action, &request.input),
         #[cfg(feature = "cloudtrail")]
         "cloudtrail" => aws_mock::cloudtrail::handle(&app.store, &context, &request.action, &request.input),
+        #[cfg(feature = "cloudtrail")]
+        "AwsEmulatedCloudTrail" if request.action == "ReadImport" => aws_mock::cloudtrail::read_import(&app.store, &context, &request.input),
         #[cfg(feature = "cloudtrail")]
         "AwsEmulatedCloudTrail" if request.action == "RecordEvents" => aws_mock::cloudtrail::ingest(&app.store, &context, &request.input),
         #[cfg(feature = "rds")]

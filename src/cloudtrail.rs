@@ -4,6 +4,7 @@ mod delivery;
 mod events;
 mod logging;
 mod lake;
+pub(crate) mod imports;
 mod selectors;
 use crate::{Context, Error, Store, discovery::Discovery};
 pub use delivery::deliver;
@@ -79,6 +80,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     Ok(result)
 }
 
+pub fn read_import(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    imports::read(&*store.lock()?, ctx, input)
+}
+
 /// Accept persisted event records from another local service, with idempotent replay.
 pub fn ingest(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let records = input["Events"]
@@ -116,6 +121,11 @@ pub fn router(
                     if method != Method::POST {
                         return Err(Error::unsupported("CloudTrail HTTP method"));
                     }
+                    let mut ctx = Context::from_request(&headers, &uri, "http://localhost");
+                    ctx.resolve_credentials(&store, &headers, &uri)?;
+                    if headers.get("x-amz-target").is_some_and(|h| h=="AwsEmulatedCloudTrail.ReadImport") {
+                        return read_import(&store,&ctx,&serde_json::from_slice(&body)?);
+                    }
                     let target = headers
                         .get("x-amz-target")
                         .and_then(|h| h.to_str().ok())
@@ -126,8 +136,6 @@ pub fn router(
                             .or_else(|| s.strip_prefix("CloudTrail_20131101."))
                         })
                         .ok_or_else(|| invalid("Invalid CloudTrail target"))?;
-                    let mut ctx = Context::from_request(&headers, &uri, "http://localhost");
-                    ctx.resolve_credentials(&store, &headers, &uri)?;
                     handle(&store, &ctx, target, &serde_json::from_slice(&body)?)
                 })();
                 match result {

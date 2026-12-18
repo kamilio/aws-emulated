@@ -289,3 +289,22 @@ def test_three_active_imports_and_real_management_history(emulator, name):
     assert captured['eventSource'] == 'sqs.amazonaws.com'
     assert not any(e['eventName'] == 'CreateImportTask' and
                    e['requestID'] == last['ResponseMetadata']['RequestId'] for e in messages)
+
+
+def test_existing_local_import_migrates_without_discovery(emulator, name):
+    process, endpoint, database = emulator()
+    api = logs_client(endpoint)
+    arn = store(endpoint, name)
+    at = int(time.time() * 1000) - 21 * DAY
+    records = record(endpoint, [at] * 101)
+    task = create(api, arn, importFilter={'startEventTime': at, 'endEventTime': at})
+    process.kill()
+    process.wait(timeout=10)
+    # Recreate the pre-discovery schema while a local task is pending.
+    with sqlite3.connect(database) as db:
+        db.execute('ALTER TABLE logs_imports DROP COLUMN remote')
+    emulator()
+    wait(api, task['importId'])
+    received = logs(api, task['importDestinationArn'].split(':log-group:')[1])
+    assert len(received) == 101
+    assert {json.loads(e['message'])['eventID'] for e in received} == {e['eventID'] for e in records}
