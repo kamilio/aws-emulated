@@ -655,6 +655,7 @@ fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
 fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error> {
     let member = match prefix {
         "MemberClusterOverrides" => "MemberClusterOverride",
+        "DataGroupRestoreConfigurations" => "DataGroupRestoreConfiguration",
         "Tags" => "Tag",
         "AdditionalEncryptionContext" => "entry",
         "EventCategories" => "EventCategory",

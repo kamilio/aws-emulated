@@ -713,6 +713,10 @@ impl Databases {
                         )
                         .await?;
                         fs::remove_file(bootstrap).map_err(runtime_error)?;
+                        if document["Local"].get("RestoreSnapshotId").is_some() {
+                            self.configure(document)?;
+                            self.sql(&data,native_port(document)?,"SELECT pg_reload_conf();").await?;
+                        }
                     }
                     if let Some(username) = text(document, "MasterUsername")
                         && document["Local"].get("StandbySource").is_none() {
@@ -779,6 +783,11 @@ impl Databases {
             config.push_str(&format!("synchronous_standby_names = {}\nsynchronous_commit = on\n",quote(&slot)));
         }
         replace_configuration(&data.join("postgresql.conf"), config.as_bytes())?;
+        // During selective recovery only the local bootstrap session may see
+        // the unfiltered copy, even when the endpoint port is already reserved.
+        if document["Local"].get("RestoreSnapshotId").is_some() && self.directory(document)?.join("bootstrap.sql").exists() {
+            return replace_configuration(&data.join("pg_hba.conf"),b"local all rdsadmin trust\n");
+        }
         let transport = if settings["rds.force_ssl"]["ParameterValue"] == "0" {
             "host"
         } else {

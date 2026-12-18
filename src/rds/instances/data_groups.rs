@@ -156,13 +156,53 @@ pub(super) fn record(
     save(db, ctx, "cluster", required(cluster, CLUSTER)?, cluster)
 }
 
+const SELECTION: &str = "DataGroupRestoreConfigurations";
+
+pub(super) fn selection(input: &Value) -> Result<Option<BTreeSet<String>>, Error> {
+    if !input.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .any(|key| key.split('.').next() == Some(SELECTION))
+    }) {
+        return Ok(None);
+    }
+    if text(input, "RestoreType") == Some("copy-on-write") {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "A clone includes all data groups",
+        ));
+    }
+    let configs = members(input, SELECTION)?;
+    if configs.len() > 100 || configs.is_empty() && input.get(SELECTION) != Some(&json!("")) {
+        return Err(invalid("Expected a list of up to 100 data groups"));
+    }
+    let mut selected = BTreeSet::new();
+    for config in configs.into_values() {
+        let id = required(&config, ID)?;
+        if config.get("KmsKeyId").is_some() {
+            return Err(Error::unsupported("Independent data group KMS keys"));
+        }
+        if config.as_object().unwrap().len() != 1 {
+            return Err(invalid(
+                "Expected DataGroupIdentifier without additional encryption settings",
+            ));
+        }
+        if !selected.insert(id.to_owned()) {
+            return Err(invalid("Duplicate data group identifier"));
+        }
+    }
+    Ok(Some(selected))
+}
+
 pub(super) fn restore(
     db: &Connection,
     ctx: &Context,
     cluster: &mut Value,
     backup: &Value,
-) -> Result<(), Error> {
+    mut selected: Option<BTreeSet<String>>,
+) -> Result<String, Error> {
     use crate::rds::backups::time;
+    let mut sql = String::new();
     let at = backup["Local"].get("RestoreTime").map(time).transpose()?;
     for row in backup["Local"]["DataGroups"]
         .as_array()
@@ -187,13 +227,27 @@ pub(super) fn restore(
                 "Restoring data groups requires I/O-optimized storage",
             ));
         }
+        if let Some(ids) = &mut selected
+            && !ids.remove(required(row, ID)?)
+        {
+            // The native backup includes all tablespaces. Filter the private copy
+            // before publishing it. The operations can replay after interruption.
+            let name = required(row, "DataGroupName")?;
+            sql.push_str(&format!("SELECT format('DROP DATABASE %I',datname) FROM pg_database d JOIN pg_tablespace t ON d.dattablespace=t.oid WHERE t.spcname={} AND NOT d.datistemplate AND d.datname <> 'postgres'\n\\gexec\nDROP TABLESPACE IF EXISTS {};\n",quote(name),identifier(name)));
+            continue;
+        }
         let id = format!("dg-{}", uuid::Uuid::new_v4());
         let doc = json!({"DataGroupIdentifier":id,"DataGroupArn":arn(ctx,KIND,&id),"DataGroupName":row["DataGroupName"],"DBClusterIdentifier":cluster[CLUSTER],
             "Status":"restoring","DataGroupCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":row["Tags"],"Local":{}});
         save(db, ctx, KIND, &id, &doc)?;
         record(db, ctx, cluster, &doc, true)?;
     }
-    Ok(())
+    if selected.is_some_and(|ids| !ids.is_empty()) {
+        return Err(invalid(
+            "Requested data group is absent at the restore point",
+        ));
+    }
+    Ok(sql)
 }
 
 pub(super) async fn dispatch(

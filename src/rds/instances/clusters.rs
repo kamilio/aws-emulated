@@ -139,6 +139,7 @@ pub(super) fn create(
         }
         match field {
             "SnapshotIdentifier" if snapshot.is_some() => {}
+            "DataGroupRestoreConfigurations" if snapshot.is_some() && engine=="aurora-postgresql" => {}
             "Action"
             | "Version"
             | "DBClusterIdentifier"
@@ -801,6 +802,7 @@ pub(super) async fn dispatch(
                 }
             } else { None };
             let version = runtime.version_for(text(input,"Engine").unwrap_or("aurora-postgresql")).await?;
+            let selection=data_groups::selection(input)?;
             let point_restore = if action == "RestoreDBClusterToPointInTime" { Some(backups::restore_source(store,runtime,ctx,input,true).await?) } else { None };
             let input = point_restore.as_ref().map(|(_,fields)|fields).unwrap_or(input);
             let snapshot = if action == "RestoreDBClusterFromSnapshot" {
@@ -905,8 +907,10 @@ pub(super) async fn dispatch(
                 }
                 crate::rds::global::attach(&tx,ctx,input,&mut doc)?;
                 regional::attach(&tx,ctx,input,&mut doc)?;
-                if let Some(backup)=snapshot.as_ref(){ data_groups::restore(&tx,ctx,&mut doc,backup)?; }
-                let sql = if global::secondary(&doc) {String::new()} else if remote { sql.clone() } else { bootstrap(&tx, runtime, ctx, input, &mut doc)? };
+                let mut sql = if global::secondary(&doc) {String::new()} else if remote { sql.clone() } else { bootstrap(&tx, runtime, ctx, input, &mut doc)? };
+                if let Some(backup)=snapshot.as_ref(){
+                    sql.push_str(&data_groups::restore(&tx,ctx,&mut doc,backup,selection)?);
+                }
                 if !sql.is_empty() { private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?; }
                 save(
                     &tx,
