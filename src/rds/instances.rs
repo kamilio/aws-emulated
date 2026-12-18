@@ -1234,7 +1234,7 @@ pub async fn dispatch_discovered(
                 text(input, "PreferredMaintenanceWindow").unwrap_or(required(&document, "PreferredMaintenanceWindow")?),
             )?;
             if read_replicas::is_replica(&document) && input.as_object().unwrap().keys().any(|key| {
-                if key == "BackupRetentionPeriod" && mysql::engine(&document) {
+                if key == "BackupRetentionPeriod" {
                     return false;
                 }
                 !matches!(key.as_str(), "Action"|"Version"|"DBInstanceIdentifier"|"ApplyImmediately"|"DeletionProtection"|"AutoMinorVersionUpgrade"|"CopyTagsToSnapshot"|"PubliclyAccessible")

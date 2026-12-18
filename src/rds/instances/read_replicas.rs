@@ -19,18 +19,25 @@ fn slot(doc: &Value) -> Result<String, Error> {
 }
 
 // Follow current links, since promoting an intermediate reader shortens the chain.
-fn depth(db: &Connection, ctx: &Context, doc: &Value) -> Result<usize, Error> {
-    let mut parent = text(doc, "ReadReplicaSourceDBInstanceIdentifier").map(str::to_owned);
+pub(super) fn ancestry(
+    db: &Connection,
+    ctx: &Context,
+    doc: &Value,
+) -> Result<(usize, Option<Value>), Error> {
+    let mut root = None;
     let mut depth = 0;
-    while let Some(name) = parent {
-        depth += 1;
-        if depth == 3 {
-            break;
+    loop {
+        let current = root.as_ref().unwrap_or(doc);
+        let Some(name) = text(current, "ReadReplicaSourceDBInstanceIdentifier") else {
+            return Ok((depth, root));
+        };
+        let source = load(db, ctx, "db", name)?;
+        if depth == 3 || source["Local"]["Id"] != current["Local"]["StandbySource"] {
+            return Err(Error::new("InvalidDBInstanceState", "Invalid read replica chain"));
         }
-        let source = load(db, ctx, "db", &name)?;
-        parent = text(&source, "ReadReplicaSourceDBInstanceIdentifier").map(str::to_owned);
+        root = Some(source);
+        depth += 1;
     }
-    Ok(depth)
 }
 
 pub(super) async fn create_replica(
@@ -52,12 +59,9 @@ pub(super) async fn create_replica(
         ));
     }
     if source["Local"]["Options"].as_array().is_some_and(|v|!v.is_empty()) { return Err(Error::unsupported("Read replicas of an instance with native engine options")); }
-    if (is_replica(&source) && !mysql::engine(&source))
-        || source["MultiAZ"] == true
-        || source["StorageEncrypted"] == true
-    {
+    if source["MultiAZ"] == true || source["StorageEncrypted"] == true {
         return Err(Error::unsupported(
-            "Cascading PostgreSQL replicas, Multi-AZ sources and encrypted instance read replicas",
+            "Multi-AZ sources and encrypted instance read replicas",
         ));
     }
     if source["DBInstanceStatus"] != "available"
@@ -172,10 +176,10 @@ pub(super) async fn create_replica(
                 "Source changed while validating the replica",
             ));
         }
-        if depth(&tx, ctx, &current)? >= 3 {
+        if ancestry(&tx, ctx, &current)?.0 >= 3 {
             return Err(Error::new(
                 "InvalidDBInstanceState",
-                "MySQL supports up to three cascading read replicas",
+                "RDS supports up to three cascading read replicas",
             ));
         }
         source = current;
@@ -438,7 +442,7 @@ async fn finish_promotion(
                             readers::catch_up_reader(runtime, &source, doc).await?;
                         } else {
                             let lsn = runtime
-                                .admin_sql(&source, "SELECT pg_current_wal_lsn()")
+                                .admin_sql(&source, readers::REPLAY_TARGET)
                                 .await?;
                             if runtime
                                 .admin_sql(
@@ -572,18 +576,18 @@ pub(super) async fn recover(
             access_key: String::new(),
         };
         let doc: Value = serde_json::from_str(&raw)?;
-        let level = if startup && mysql::engine(&doc) {
+        let level = if startup {
             // Missing parents are handled per instance by start(), not a boot failure.
-            match depth(&*store.lock()?, &ctx, &doc) {
+            match ancestry(&*store.lock()?, &ctx, &doc) {
                 Err(error) if error.status == StatusCode::NOT_FOUND => 3,
-                result => result?,
+                result => result?.0,
             }
         } else {
             0
         };
         ordered.push((level, ctx, doc));
     }
-    // A child needs a running source before it can wait for GTID replay.
+    // A child needs a running source before it can wait for replay.
     ordered.sort_by_key(|row| row.0);
     for (_, ctx, mut doc) in ordered {
         if doc["Local"].get("Promotion").is_some() {

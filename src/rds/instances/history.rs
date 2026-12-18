@@ -3,14 +3,17 @@ use super::*;
 use crate::rds::backups as catalog;
 
 pub(super) fn configuration(runtime: &Databases, document: &Value) -> Result<String, Error> {
-    let archive = if document["Local"].get("StandbySource").is_some() {
+    // archive_mode is startup-only. Keep it stable across instance promotion.
+    let independent = document.get("DBInstanceIdentifier").is_some();
+    let shared = document["Local"].get("StandbySource").is_some() && !independent;
+    let archive = if shared {
         "../../wal"
     } else {
         "../wal"
     };
     let command = if document["BackupRetentionPeriod"].as_u64().unwrap_or(0) > 0 {
         let directory = runtime.directory(document)?;
-        let root = if document["Local"].get("StandbySource").is_some() {
+        let root = if shared {
             directory.parent().unwrap()
         } else {
             &directory
@@ -25,7 +28,8 @@ pub(super) fn configuration(runtime: &Databases, document: &Value) -> Result<Str
         "true".to_owned()
     };
     Ok(format!(
-        "archive_mode = on\narchive_command = {}\n",
+        "archive_mode = {}\narchive_command = {}\n",
+        if independent { "always" } else { "on" },
         quote(&command)
     ))
 }
@@ -209,7 +213,10 @@ pub(super) async fn checkpoint(
     ))?;
     // Publish only after a later commit marker and its WAL are durable.
     let latest = chrono::Utc::now();
-    flush(runtime, document).await?;
+    // Standbys cannot switch WAL. Emit the marker on the current primary,
+    // then wait for this instance's own archiver before publishing its time.
+    let (_, primary) = read_replicas::ancestry(&*store.lock()?, ctx, document)?;
+    flush(runtime, primary.as_ref().unwrap_or(document), document).await?;
     document["Local"]["HistoryLatestTime"] = json!(latest.to_rfc3339());
     save_database(store, ctx, document)
 }
@@ -275,7 +282,7 @@ pub(super) async fn reconcile(runtime: &Databases, store: &Store) -> Result<(), 
     Ok(())
 }
 
-pub(super) async fn flush(runtime: &Databases, source: &Value) -> Result<(), Error> {
+async fn flush(runtime: &Databases, source: &Value, target: &Value) -> Result<(), Error> {
     let data = runtime.directory(source)?.join("pgdata");
     let port = native_port(source)?;
     // A committed WAL message gives idle databases a transaction after the
@@ -294,7 +301,7 @@ pub(super) async fn flush(runtime: &Databases, source: &Value) -> Result<(), Err
     if !self::segment(segment) {
         return Err(runtime_error("Invalid PostgreSQL WAL file"));
     }
-    let archive = runtime.directory(source)?.join("wal");
+    let archive = runtime.directory(target)?.join("wal");
     let file = archive.join(format!("{segment}.gz"));
     let legacy = archive.join(segment);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);

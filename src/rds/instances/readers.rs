@@ -196,6 +196,9 @@ pub(super) async fn catch_up(runtime: &Databases, cluster: &Value) -> Result<(),
     Ok(())
 }
 
+pub(super) const REPLAY_TARGET: &str =
+    "SELECT CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END";
+
 pub(super) async fn catch_up_reader(
     runtime: &Databases,
     cluster: &Value,
@@ -212,7 +215,7 @@ pub(super) async fn catch_up_reader(
         .sql(
             &source,
             native_port(cluster)?,
-            "SELECT pg_current_wal_lsn();",
+            REPLAY_TARGET,
         )
         .await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
