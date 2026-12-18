@@ -14,6 +14,13 @@ pub(crate) fn dispatch(
         .map(decode)
         .collect::<Result<Vec<_>, _>>()?;
     let p = parts.iter().map(String::as_str).collect::<Vec<_>>();
+    if p.first() == Some(&"domainnames") {
+        return if p.get(2) == Some(&"basepathmappings") {
+            mappings::control(db, ctx, method, uri, &p, input)
+        } else {
+            domains::control(db, ctx, method, uri, &p, input)
+        };
+    }
     if p == ["account"] {
         if *method != Method::GET { return Err(Error::unsupported("REST account updates")); }
         // Published account defaults; local execution does not impose these rate limits.
@@ -697,6 +704,7 @@ fn stage_control(
         Method::GET => Ok((StatusCode::OK, value)),
         Method::DELETE => {
             usage::remove_stage(db, ctx, aid, Some(name))?;
+            db.execute("DELETE FROM rest_gateway_mappings WHERE api=?1 AND json_extract(document,'$.stage')=?2", params![aid, name])?;
             delete(db, aid, "stages", name)?;
             db.execute(
                 "DELETE FROM rest_gateway_authorizer_generations WHERE api=?1 AND stage=?2",
@@ -744,21 +752,16 @@ fn tags(
     {
         return usage::tags(db, ctx, method, uri, input, kind, id);
     }
-    let prefix = format!(
-        "arn:{}:apigateway:{}::/restapis/",
-        ctx.partition(),
-        ctx.region
-    );
-    let path = arn.strip_prefix(&prefix).ok_or_else(missing)?;
+    let path = arn.strip_prefix(&root).ok_or_else(missing)?;
     let parts = path.split('/').collect::<Vec<_>>();
-    let aid = parts[0];
-    let api = api(db, ctx, aid)?;
-    let mut value = if parts.len() == 1 {
-        api
-    } else if parts.len() == 3 && parts[1] == "stages" {
-        resource(db, aid, "stages", parts[2])?
-    } else {
-        return Err(missing());
+    let mut value = match parts.as_slice() {
+        ["domainnames", name] => domains::load(db, ctx, name)?,
+        ["restapis", aid] => api(db, ctx, aid)?,
+        ["restapis", aid, "stages", stage] => {
+            api(db, ctx, aid)?;
+            resource(db, aid, "stages", stage)?
+        }
+        _ => return Err(missing()),
     };
     match *method {
         Method::GET => return Ok((StatusCode::OK, json!({"tags":value["tags"]}))),
@@ -781,10 +784,13 @@ fn tags(
         }
         _ => return Err(Error::unsupported("Tag operation")),
     }
-    if parts.len() == 1 {
-        save_api(db, aid, &value)?;
-    } else {
-        save(db, aid, "stages", parts[2], &value)?;
+    match parts.as_slice() {
+        ["domainnames", name] => {
+            db.execute("UPDATE apigateway_domains SET document=?4 WHERE account=?1 AND region=?2 AND name=?3", params![ctx.account,ctx.region,name,value.to_string()])?;
+        }
+        ["restapis", aid] => save_api(db, aid, &value)?,
+        ["restapis", aid, "stages", stage] => save(db, aid, "stages", stage, &value)?,
+        _ => return Err(missing()),
     }
     Ok((StatusCode::NO_CONTENT, json!({})))
 }

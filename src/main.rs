@@ -2262,15 +2262,19 @@ async fn dispatch(
         None
     };
     #[cfg(feature = "apigatewayv2")]
+    use aws_mock::apigatewayv2 as gateway_hosts;
+    #[cfg(all(feature = "apigateway", not(feature = "apigatewayv2")))]
+    use aws_mock::apigateway as gateway_hosts;
+    #[cfg(any(feature = "apigateway", feature = "apigatewayv2"))]
     let custom_domain = !uri.path().starts_with("/execute-api/")
         && !uri.path().starts_with("/_aws/apigateway")
-        && match aws_mock::apigatewayv2::is_custom_domain(&app.store, &headers) {
+        && match gateway_hosts::is_custom_domain(&app.store, &headers) {
             Ok(found) => found,
             Err(error) => return error.json_response(),
         };
-    #[cfg(feature = "apigatewayv2")]
+    #[cfg(any(feature = "apigateway", feature = "apigatewayv2"))]
     let rule = if custom_domain {
-        match aws_mock::apigatewayv2::routing_rule(&app.store, &headers, uri.path()) {
+        match gateway_hosts::routing_rule(&app.store, &headers, uri.path()) {
             Ok(rule) => rule,
             Err(error) => return error.json_response(),
         }
@@ -2280,7 +2284,11 @@ async fn dispatch(
         return aws_mock::Error::unsupported("REST API module is disabled").json_response();
     }
     #[cfg(all(feature = "apigateway", not(feature = "apigatewayv2")))]
-    let rule = None;
+    if custom_domain && rule.is_none() {
+        let mut error = aws_mock::Error::new("NotFoundException", "No matching REST mapping");
+        error.status = axum::http::StatusCode::NOT_FOUND;
+        return error.json_response();
+    }
     #[cfg(feature = "apigateway")]
     if rule.is_some() || floci_api == Some(false)
         || !uri.path().starts_with("/execute-api/") && aws_mock::apigateway::is_invocation(&uri, &headers)

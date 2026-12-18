@@ -59,7 +59,7 @@ pub async fn invoke_discovered(
         if body.len()>LIMIT { return Err(failure(StatusCode::PAYLOAD_TOO_LARGE,"Request exceeds 10 MiB")); }
         let floci = uri.path().starts_with("/execute-api/");
         let direct = uri.path().strip_prefix("/_aws/apigateway/").or_else(|| uri.path().strip_prefix("/execute-api/"));
-        let domain = if direct.is_none() { domains::hostname(headers) } else { None };
+        let domain = if direct.is_none() { hosts::hostname(headers) } else { None };
         let mapped;
         let (api_id, raw_path, ctx, stage, snapshot, current_api) = {
             let db = store.lock()?;
@@ -69,7 +69,7 @@ pub async fn invoke_discovered(
                 let stage = match resource(&db,id,"stages",&first) { Ok(v)=>v, Err(e) if !floci && e.status == StatusCode::NOT_FOUND => resource(&db,id,"stages","$default")?, Err(e)=>return Err(e) };
                 (id,raw,stage)
             } else {
-                mapped = domains::resolve(&db,domain.ok_or_else(missing)?,uri.path())?;
+                mapped = hosts::resolve(&db,domain.ok_or_else(missing)?,uri.path())?;
                 (mapped.0.as_str(),mapped.2.as_str(),resource(&db,&mapped.0,"stages",&mapped.1)?)
             };
             let row: (String,String,String) = db.query_row("SELECT account,region,document FROM apigateway_apis WHERE id=?1",[api_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(missing)?;

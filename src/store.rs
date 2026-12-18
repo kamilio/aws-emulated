@@ -817,12 +817,31 @@ impl Store {
             FOREIGN KEY(policy) REFERENCES autoscaling_policies(arn) ON DELETE CASCADE,
             FOREIGN KEY(account,region,name) REFERENCES cloudwatch_alarms(account,region,name) ON DELETE CASCADE
         );")?;
+        #[cfg(any(feature = "apigateway", feature = "apigatewayv2"))]
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS apigateway_domains(
+            account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL,
+            PRIMARY KEY(account,region,name)
+        );
+        CREATE INDEX IF NOT EXISTS apigateway_domain_hosts ON apigateway_domains(name COLLATE NOCASE);
+        CREATE TABLE IF NOT EXISTS apigateway_routing_rules(
+            account TEXT NOT NULL, region TEXT NOT NULL, domain TEXT NOT NULL, id TEXT NOT NULL,
+            priority INTEGER NOT NULL, document TEXT NOT NULL,
+            PRIMARY KEY(account,region,domain,id), UNIQUE(account,region,domain,priority),
+            FOREIGN KEY(account,region,domain) REFERENCES apigateway_domains(account,region,name) ON DELETE CASCADE
+        );
+        ")?;
         #[cfg(feature = "apigateway")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS rest_gateway_apis (
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS rest_gateway_scope ON rest_gateway_apis(account,region,id);
+        CREATE TABLE IF NOT EXISTS rest_gateway_mappings(
+            account TEXT NOT NULL, region TEXT NOT NULL, domain TEXT NOT NULL, id TEXT NOT NULL,
+            api TEXT NOT NULL REFERENCES rest_gateway_apis(id) ON DELETE CASCADE, document TEXT NOT NULL,
+            PRIMARY KEY(account,region,domain,id),
+            FOREIGN KEY(account,region,domain) REFERENCES apigateway_domains(account,region,name) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS rest_gateway_backends (
             api TEXT NOT NULL REFERENCES rest_gateway_apis(id) ON DELETE CASCADE,
             service TEXT NOT NULL, remote INTEGER NOT NULL, PRIMARY KEY(api,service)
@@ -867,17 +886,6 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS apigateway_apis (
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS apigateway_domains(
-            account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL,
-            PRIMARY KEY(account,region,name)
-        );
-        CREATE INDEX IF NOT EXISTS apigateway_domain_hosts ON apigateway_domains(name COLLATE NOCASE);
-        CREATE TABLE IF NOT EXISTS apigateway_routing_rules(
-            account TEXT NOT NULL, region TEXT NOT NULL, domain TEXT NOT NULL, id TEXT NOT NULL,
-            priority INTEGER NOT NULL, document TEXT NOT NULL,
-            PRIMARY KEY(account,region,domain,id), UNIQUE(account,region,domain,priority),
-            FOREIGN KEY(account,region,domain) REFERENCES apigateway_domains(account,region,name) ON DELETE CASCADE
-        );
         CREATE TABLE IF NOT EXISTS apigateway_api_mappings(
             account TEXT NOT NULL, region TEXT NOT NULL, domain TEXT NOT NULL, id TEXT NOT NULL,
             api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE, document TEXT NOT NULL,
@@ -916,6 +924,17 @@ impl Store {
             PRIMARY KEY(api,kind,id)
         );",
         )?;
+        #[cfg(any(feature = "apigateway", feature = "apigatewayv2"))]
+        {
+            // Include persisted mappings even when a module was removed between restarts.
+            let mut sources = Vec::new();
+            for (table, rest) in [("rest_gateway_mappings", 1), ("apigateway_api_mappings", 0)] {
+                if connection.table_exists(None, table)? {
+                    sources.push(format!("SELECT account,region,domain,id,api,document,{rest} AS rest FROM {table}"));
+                }
+            }
+            connection.execute_batch(&format!("CREATE TEMP VIEW gateway_mappings AS {}", sources.join(" UNION ALL ")))?;
+        }
         #[cfg(feature = "s3")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS s3_buckets (

@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(any(feature = "apigatewayv2", test))]
 pub(super) fn validate(conditions: &Value) -> Result<(), Error> {
     let conditions = conditions
         .as_array()

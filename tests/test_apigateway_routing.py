@@ -48,6 +48,13 @@ def test_gateway_account_unimplemented_paths_and_s3_collisions(emulator):
         (rest.update_base_path_mapping,dict(domainName='fixture',basePath='fixture',patchOperations=[])),
         (rest.delete_base_path_mapping,dict(domainName=rest_id,basePath='fixture')),
         (rest.delete_domain_name,dict(domainName=rest_id)),
+    ]:
+        if 'apigateway' in services:
+            with pytest.raises(rest.exceptions.NotFoundException):
+                call(**params)
+        else:
+            unsupported(call, **params)
+    for call,params in [
         (rest.update_account,dict(patchOperations=[])),
         (v2.list_portals,{}),(v2.get_portal,dict(PortalId='fixture')),
         (v2.update_portal,dict(PortalId='fixture')),

@@ -1,7 +1,17 @@
 //! REST API Gateway control plane and deployed HTTP, Lambda and AWS service integrations.
 mod authorizers;
 pub(crate) mod control;
+mod domains;
+mod mappings;
 mod documentation;
+#[cfg(not(feature = "apigatewayv2"))]
+#[path = "gateway/hosts.rs"]
+mod hosts;
+#[cfg(not(feature = "apigatewayv2"))]
+#[path = "apigatewayv2/conditions.rs"]
+mod conditions;
+#[cfg(not(feature = "apigatewayv2"))]
+pub use hosts::{is_custom_domain, routing_rule};
 mod versions;
 mod models;
 mod responses;

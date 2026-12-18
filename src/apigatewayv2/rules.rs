@@ -113,12 +113,7 @@ pub(super) fn dispatch(
     {
         return Err(invalid("Invalid invokeApi stage or stripBasePath"));
     }
-    let rest_enabled: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rest_gateway_apis')", [], |row| row.get(0))?;
-    if !rest_enabled {
-        return Err(invalid("Routing rules require a REST API stage"));
-    }
-    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM rest_gateway_apis a JOIN rest_gateway_resources s ON s.api=a.id WHERE a.id=?1 AND a.account=?2 AND a.region=?3 AND s.kind='stages' AND s.id=?4)", params![api, ctx.account, ctx.region, stage], |row| row.get(0))?;
-    if !exists {
+    if !rest_stage(db, ctx, api, stage)? {
         return Err(invalid("Routing rule target REST API stage does not exist"));
     }
     let value = json!({
@@ -137,4 +132,16 @@ pub(super) fn dispatch(
         },
         value,
     ))
+}
+
+pub(super) fn rest_stage(
+    db: &Connection,
+    ctx: &Context,
+    api: &str,
+    stage: &str,
+) -> Result<bool, Error> {
+    if !db.table_exists(None, "rest_gateway_apis")? {
+        return Ok(false);
+    }
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM rest_gateway_apis a JOIN rest_gateway_resources s ON s.api=a.id WHERE a.id=?1 AND a.account=?2 AND a.region=?3 AND s.kind='stages' AND s.id=?4)", params![api, ctx.account, ctx.region, stage], |row| row.get(0))?)
 }

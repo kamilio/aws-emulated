@@ -174,3 +174,87 @@ def test_domain_rule_quota_allows_replacement(emulator):
     api.put_routing_rule(**fields, RoutingRuleId=rid, Priority=51)
     api.delete_routing_rule(DomainName=DOMAIN, RoutingRuleId=rid)
     assert api.create_routing_rule(**fields, Priority=50)['Priority'] == 50
+
+
+def test_rest_and_http_share_domain_keys_and_route_by_longest_mapping(emulator, backend):
+    from test_apigatewayv2_domain_runtime import mapping
+
+    process, endpoint, _ = start(emulator)
+    rest = client(endpoint, 'apigateway')
+    http = client(endpoint, 'apigatewayv2')
+    rest.create_domain_name(domainName=DOMAIN, endpointConfiguration={'types': ['REGIONAL']},
+                            regionalCertificateArn=CONFIG[0]['CertificateArn'])
+    shared = http.get_domain_name(DomainName=DOMAIN)
+    arn = shared['DomainNameArn']
+    rest.tag_resource(resourceArn=arn, tags={'owner': 'test'})
+    assert http.get_tags(ResourceArn=arn)['Tags'] == {'owner': 'test'}
+    rest.untag_resource(resourceArn=arn, tagKeys=['owner'])
+    assert rest.get_tags(resourceArn=arn)['tags'] == {}
+    assert shared['RoutingMode'] == 'API_MAPPING_ONLY'
+    assert shared['DomainNameConfigurations'][0]['CertificateArn'] == CONFIG[0]['CertificateArn']
+    aid, _ = setup(rest, response_template='{"stage":"$context.stage"}')
+    deploy(rest, aid)
+    deploy(rest, aid, stage='beta')
+    rest.create_base_path_mapping(domainName=DOMAIN, basePath='shop', restApiId=aid, stage='prod')
+    base, = http.get_api_mappings(DomainName=DOMAIN)['Items']
+    assert base['ApiId'] == aid and base['ApiMappingKey'] == 'shop'
+    created, _ = mapping(http, backend, 'shop/items', 'http')
+    mapping(http, backend, 'catalog', 'catalog')
+    error('ConflictException', rest.create_base_path_mapping, domainName=DOMAIN, basePath='catalog',
+          restApiId=aid, stage='prod')
+    error('ConflictException', http.create_api_mapping, DomainName=DOMAIN, ApiMappingKey='shop',
+          ApiId=created['ApiId'], Stage='$default')
+    deep = http.create_api_mapping(DomainName=DOMAIN, ApiId=aid, Stage='beta',
+                                   ApiMappingKey='shop/items/special')
+    for restart in [False, True]:
+        if restart:
+            process.kill()
+            process.wait(timeout=10)
+            start(emulator)
+        assert invoke(endpoint, '/shop').json() == {'stage': 'prod'}
+        assert invoke(endpoint, '/shop/items/42').json()['path'] == '/http/42'
+        assert invoke(endpoint, '/shop/items/special').json() == {'stage': 'beta'}
+    http.update_api_mapping(DomainName=DOMAIN, ApiMappingId=base['ApiMappingId'], ApiId=aid, Stage='beta')
+    assert rest.get_base_path_mapping(domainName=DOMAIN, basePath='shop')['stage'] == 'beta'
+    http.delete_api_mapping(DomainName=DOMAIN, ApiMappingId=deep['ApiMappingId'])
+    assert invoke(endpoint, '/shop/items/special').json()['path'] == '/http/special'
+    rest.delete_stage(restApiId=aid, stageName='beta')
+    assert {m['ApiMappingKey'] for m in http.get_api_mappings(DomainName=DOMAIN)['Items']} == {'shop/items', 'catalog'}
+    rest.delete_domain_name(domainName=DOMAIN)
+    error('NotFoundException', http.get_domain_name, DomainName=DOMAIN)
+
+
+def test_shared_domain_survives_switching_gateway_modules(emulator, backend):
+    import os
+    import pytest
+    from test_apigatewayv2_domain_runtime import mapping
+
+    rest_binary = os.getenv('AWS_MOCK_APIGATEWAY_BINARY')
+    http_binary = os.getenv('AWS_MOCK_APIGATEWAYV2_BINARY')
+    if not rest_binary or not http_binary:
+        pytest.skip('Requires standalone REST and HTTP gateway binaries')
+    process, endpoint, _ = emulator(executable=rest_binary)
+    rest = client(endpoint, 'apigateway')
+    http = client(endpoint, 'apigatewayv2')
+    rest.create_domain_name(domainName=DOMAIN, endpointConfiguration={'types': ['REGIONAL']},
+                            regionalCertificateArn=CONFIG[0]['CertificateArn'])
+    aid, _ = setup(rest)
+    deploy(rest, aid)
+    rest.create_base_path_mapping(domainName=DOMAIN, restApiId=aid, stage='prod')
+    process.kill()
+    process.wait(timeout=10)
+    process, _, _ = emulator(executable=http_binary)
+    assert http.get_api_mappings(DomainName=DOMAIN)['Items'][0]['ApiId'] == aid
+    mapping(http, backend, 'orders', 'http')
+    assert invoke(endpoint, '/orders/42').json()['path'] == '/http/42'
+    process.kill()
+    process.wait(timeout=10)
+    process, _, _ = emulator(executable=rest_binary)
+    assert invoke(endpoint).json() == {'ok': True}
+    error('ConflictException', rest.create_base_path_mapping, domainName=DOMAIN,
+          restApiId=aid, stage='prod', basePath='orders')
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    assert invoke(endpoint).json() == {'ok': True}
+    assert invoke(endpoint, '/orders/42').json()['path'] == '/http/42'

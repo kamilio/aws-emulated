@@ -5,8 +5,9 @@ pub(crate) mod connections;
 mod domains;
 mod rules;
 mod conditions;
-pub use domains::routing_rule;
-pub use domains::is_custom_domain;
+#[path = "gateway/hosts.rs"]
+mod hosts;
+pub use hosts::{is_custom_domain, routing_rule};
 #[cfg(feature = "discovery")]
 mod discovered;
 #[cfg(feature = "discovery")]
