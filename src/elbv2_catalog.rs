@@ -9,7 +9,7 @@ pub use crate::certificates::certified_key;
 use crate::{Context, Error};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const HOSTED_ZONE: &str = "Z35SXDOTRQ7X7K";
 
@@ -35,22 +35,79 @@ pub fn load_balancer_name(document: &Value) -> Option<String> {
     })
 }
 
+/// Load balancers are healthy when active and every associated group has a healthy target.
+pub(crate) fn alias_catalog(db: &Connection, account: &str) -> Result<Vec<Value>, Error> {
+    let mut targets = BTreeMap::new();
+    let mut listeners = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    let mut associations = Vec::new();
+    let mut stmt = db.prepare_cached(
+        "SELECT kind,arn,document,internal FROM elbv2_resources WHERE account=?1 AND kind IN ('loadbalancer','listener','rule','targetgroup')",
+    )?;
+    for row in stmt.query_map([account], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })? {
+        let (kind, arn, document, internal) = row?;
+        match kind.as_str() {
+            "loadbalancer" => {
+                let lb: Value = serde_json::from_str(&document)?;
+                targets.insert(arn, json!({
+                    "DNSName":lb["DNSName"],
+                    "AdvertisedName":load_balancer_name(&lb),
+                    "CanonicalHostedZoneId":lb["CanonicalHostedZoneId"],
+                    "Healthy":matches!(text(&lb["State"], "Code"), "active" | "active_impaired"),
+                }));
+            }
+            "targetgroup" => {
+                let internal: Value = serde_json::from_str(&internal)?;
+                groups.insert(
+                    arn,
+                    internal["targets"].as_array().is_some_and(|targets| {
+                        targets.iter().any(|target| {
+                            target.get("removeAt").is_none()
+                                && target["health"]["State"] == "healthy"
+                        })
+                    }),
+                );
+            }
+            "listener" | "rule" => {
+                let document: Value = serde_json::from_str(&document)?;
+                let (listener, actions) = if kind == "listener" {
+                    listeners.insert(arn.clone(), required(&document, "LoadBalancerArn")?.to_owned());
+                    (arn, &document["DefaultActions"])
+                } else {
+                    let internal: Value = serde_json::from_str(&internal)?;
+                    (required(&internal, "listener")?.to_owned(), &document["Actions"])
+                };
+                for action in actions.as_array().into_iter().flatten() {
+                    for (group, _) in forward_groups(action) {
+                        associations.push((listener.clone(), group.to_owned()));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    for (listener, group) in associations {
+        if groups.get(&group) != Some(&true)
+            && let Some(balancer) = listeners.get(&listener)
+            && let Some(target) = targets.get_mut(balancer)
+        {
+            target["Healthy"] = json!(false);
+        }
+    }
+    Ok(targets.into_values().collect())
+}
+
 #[cfg(feature = "elbv2")]
 pub fn alias_targets(store: &crate::Store, ctx: &Context) -> Result<Value, Error> {
     let db = store.lock()?;
-    let mut stmt = db.prepare(
-        "SELECT document FROM elbv2_resources WHERE account=?1 AND kind='loadbalancer' ORDER BY arn",
-    )?;
-    let mut targets = Vec::new();
-    for row in stmt.query_map([&ctx.account], |r| r.get::<_, String>(0))? {
-        let document: Value = serde_json::from_str(&row?)?;
-        targets.push(json!({
-            "DNSName": document["DNSName"],
-            "AdvertisedName": load_balancer_name(&document),
-            "CanonicalHostedZoneId": document["CanonicalHostedZoneId"],
-        }));
-    }
-    Ok(json!({"Targets": targets}))
+    Ok(json!({"Targets": alias_catalog(&db, &ctx.account)?}))
 }
 
 fn invalid(message: impl Into<String>) -> Error {

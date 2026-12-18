@@ -537,7 +537,8 @@ pub(super) fn batch(
                 }
                 if record.get("Failover").is_some() {
                     if let Some(target) = record.get("AliasTarget") {
-                        if text(target, "HostedZoneId") != id(identifier) {
+                        let elb = target["HostedZoneId"] == crate::elbv2_catalog::HOSTED_ZONE;
+                        if !elb && text(target, "HostedZoneId") != id(identifier) {
                             return Err(Error::unsupported(
                                 "Route 53 external failover alias targets",
                             ));
@@ -549,7 +550,7 @@ pub(super) fn batch(
                             ));
                         }
                         let target_name = text(target, "DNSName");
-                        if target_name != name && !target_name.ends_with(&format!(".{name}")) {
+                        if !elb && target_name != name && !target_name.ends_with(&format!(".{name}")) {
                             return Err(Error::new(
                                 "InvalidChangeBatch",
                                 "Failover alias target must be in the same hosted zone",

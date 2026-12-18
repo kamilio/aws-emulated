@@ -160,10 +160,11 @@ def test_elbv2_listener_failures_pagination_and_module_switch(emulator):
     process.kill();process.wait(timeout=10);process,_,_=emulator(executable=ec2_binary)
     error('NotImplemented',api.describe_load_balancers)
     error('DependencyViolation',ec2.delete_subnet,SubnetId=subnets[0])
-    process.kill();process.wait(timeout=10);emulator(executable=elb_binary)
+    process.kill();process.wait(timeout=10);process,_,_=emulator(executable=elb_binary)
     assert session.get(url,timeout=5).text=='persistent listener'
     assert len(api.describe_load_balancers()['LoadBalancers'])==2
     for lb in lbs:api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn'])
+    process.kill();process.wait(timeout=10);emulator(executable=ec2_binary)
     for subnet in subnets:ec2.delete_subnet(SubnetId=subnet)
     ec2.delete_vpc(VpcId=vpc)
 

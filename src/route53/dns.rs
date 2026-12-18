@@ -118,6 +118,7 @@ struct Resolver<'a> {
     #[cfg(feature = "logs")]
     first_public_zone: std::cell::OnceCell<(String, Name)>,
     origin: std::cell::OnceCell<&'static geo::Origin>,
+    elb_health: std::cell::OnceCell<BTreeMap<String, bool>>,
     db: &'a Connection,
     account: &'a str,
     vpc: Option<&'a (String, String)>,
@@ -128,6 +129,34 @@ impl Resolver<'_> {
     fn geo_rank(&self, record: &Value) -> u8 {
         self.origin.get_or_init(|| geo::origin(self.region, self.subnet))
             .rank(&record["GeoLocation"])
+    }
+
+    fn elb_healthy(&self, name: &str) -> Result<bool, Error> {
+        let name = name.strip_prefix("dualstack.").unwrap_or(name);
+        if let Some(health) = self.elb_health.get() {
+            return Ok(health.get(name).copied().unwrap_or(false));
+        }
+        let mut health = BTreeMap::new();
+        let local: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='elbv2_resources' AND type='table')",
+            [], |r| r.get(0),
+        )?;
+        if local {
+            for target in crate::elbv2_catalog::alias_catalog(self.db, self.account)? {
+                for key in ["DNSName", "AdvertisedName"] {
+                    let name = dns_name(required(&target, key)?)?;
+                    health.entry(name).and_modify(|ok| *ok = false).or_insert(target["Healthy"] == true);
+                }
+            }
+        }
+        #[cfg(all(feature = "discovery", not(feature = "elbv2")))]
+        if !local {
+            return Ok(self.db.query_row(
+                "SELECT healthy FROM route53_elb_aliases WHERE account=?1 AND name=?2 AND expires>unixepoch()",
+                params![self.account, name], |row| row.get(0),
+            ).optional()?.unwrap_or(false));
+        }
+        Ok(self.elb_health.get_or_init(|| health).get(name).copied().unwrap_or(false))
     }
 
     fn healthy(
@@ -159,6 +188,9 @@ impl Resolver<'_> {
             }
         }
         let target = &record["AliasTarget"];
+        if target["EvaluateTargetHealth"] == true && target["HostedZoneId"] == crate::elbv2_catalog::HOSTED_ZONE {
+            return self.elb_healthy(required(target, "DNSName")?);
+        }
         if target["EvaluateTargetHealth"] != true || target["HostedZoneId"] != zone {
             return Ok(true);
         }
@@ -355,11 +387,17 @@ impl Resolver<'_> {
                 record["Name"] != first["record"]["Name"]
                     || record["Type"] != first["record"]["Type"]
             });
-            let healthy = group.iter().any(|v| v["health"] != "UNHEALTHY");
-            let mut selected = group
-                .iter()
-                .filter(|v| !healthy || v["health"] != "UNHEALTHY")
-                .collect::<Vec<_>>();
+            let mut selected = Vec::new();
+            for entry in group {
+                if entry["health"] != "UNHEALTHY"
+                    && (first["record"]["Name"] != name || self.healthy(&entry["record"], &id, &mut checks, 0)?)
+                {
+                    selected.push(entry);
+                }
+            }
+            if selected.is_empty() {
+                selected.extend(group);
+            }
             selected.sort_by_cached_key(|_| uuid::Uuid::new_v4());
             selected.truncate(if policy == "MULTIVALUE" { 8 } else { 1 });
             records.extend(selected.into_iter().map(|v| v["record"].clone()));
@@ -655,6 +693,7 @@ pub(super) fn test_answer(db: &Connection, ctx: &Context, query: &Value) -> Resu
         #[cfg(feature = "logs")]
         first_public_zone: Default::default(),
         origin: Default::default(),
+        elb_health: Default::default(),
         db,
         account: &ctx.account,
         region: &ctx.region,
@@ -704,6 +743,7 @@ pub(crate) fn lookup(
         #[cfg(feature = "logs")]
         first_public_zone: Default::default(),
         origin: Default::default(),
+        elb_health: Default::default(),
         db,
         subnet,
         region: vpc.map_or("us-east-1", |(region, _)| region.as_str()),

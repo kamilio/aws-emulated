@@ -646,7 +646,7 @@ impl Store {
         #[cfg(all(feature = "route53", feature = "discovery", not(feature = "elbv2")))]
         connection.execute_batch("CREATE TEMP TABLE route53_elb_aliases(
             account TEXT NOT NULL,name TEXT NOT NULL,zone TEXT NOT NULL,address TEXT NOT NULL,
-            expires INTEGER NOT NULL,PRIMARY KEY(account,name)) WITHOUT ROWID;
+            healthy INTEGER NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(account,name)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS route53_external_aliases ON route53_records(zone)
                 WHERE json_type(document,'$.AliasTarget')='object';
             CREATE INDEX IF NOT EXISTS route53_service_aliases ON route53_service_records(zone)
