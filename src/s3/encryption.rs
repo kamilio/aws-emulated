@@ -188,7 +188,7 @@ pub(super) fn headers(
     let Some(key) = result.get("x-amz-server-side-encryption-aws-kms-key-id") else {
         return Ok(result);
     };
-    let resolved = if remote(config) {
+    let resolved = if remote(config) || prepared.is_some_and(|p| p.resolved.is_some()) {
         let (requested, resolved) = prepared
             .and_then(|p| p.resolved.as_ref())
             .ok_or_else(unavailable)?;
@@ -233,16 +233,27 @@ pub(crate) fn authorize_delivery_encryption(
     key: &str,
     config: &Value,
     request: &HeaderMap,
-) -> Result<(), Error> {
-    if ctx.identity.is_none() {
-        return Ok(());
+) -> Result<Option<Prepared>, Error> {
+    if ctx.identity.is_none() || remote(config) {
+        return Ok(None);
     }
-    let resolved = headers(db, bucket, request, config, None)?;
-    if let Some(arn) = resolved.get("x-amz-server-side-encryption-aws-kms-key-id") {
-        let encryption_context = context(ctx, bucket, key, &resolved)?;
-        crate::kms::authorize_s3_data_key(db, ctx, arn, &encryption_context)?;
-    }
-    Ok(())
+    let settings = settings(request, config)?;
+    let Some(requested) = settings.get("x-amz-server-side-encryption-aws-kms-key-id") else {
+        return Ok(None);
+    };
+    // Full key ARNs identify the key owner independently of the bucket and writer.
+    // Names and aliases still resolve against the bucket's existing KMS configuration.
+    let arn = if requested.starts_with("arn:") && requested.contains(":key/") {
+        requested.clone()
+    } else {
+        headers(db, bucket, request, config, None)?["x-amz-server-side-encryption-aws-kms-key-id"].clone()
+    };
+    let encryption_context = context(ctx, bucket, key, &settings)?;
+    crate::kms::authorize_s3_key(db, ctx, "GenerateDataKey", &arn, &encryption_context)?;
+    Ok(Some(Prepared {
+        resolved: Some((requested.clone(), arn)),
+        ..Prepared::default()
+    }))
 }
 
 fn context(
@@ -325,7 +336,12 @@ pub(super) fn encode(
         let id = headers
             .get("x-amz-server-side-encryption-aws-kms-key-id")
             .ok_or_else(|| Error::internal("Missing stored KMS key ID"))?;
-        crate::kms::encrypt_data(db, &ctx, id, body, &context(&ctx, bucket, key, headers)?)
+        let mut owner = ctx.clone();
+        if let Some((_, authorized)) = prepared.and_then(|p| p.resolved.as_ref()) {
+            if authorized != id { return Err(changed()); }
+            owner.account = id.split(':').nth(4).ok_or_else(changed)?.to_owned();
+        }
+        crate::kms::encrypt_data(db, &owner, id, body, &context(&ctx, bucket, key, headers)?)
             .map(Some)
             .map_err(relay)
     }
@@ -389,7 +405,16 @@ pub(super) fn decode(
         let id = headers
             .get("x-amz-server-side-encryption-aws-kms-key-id")
             .ok_or_else(|| Error::internal("Missing stored KMS key ID"))?;
-        crate::kms::decrypt_data(db, &ctx, id, &body, &context(&ctx, bucket, key, headers)?)
+        let encryption_context = context(&ctx, bucket, key, headers)?;
+        let mut owner = ctx;
+        if let Some(account) = id.split(':').nth(4)
+            && account != owner.account
+        {
+            crate::kms::authorize_s3_key(db, &owner, "Decrypt", id, &encryption_context)
+                .map_err(relay)?;
+            owner.account = account.to_owned();
+        }
+        crate::kms::decrypt_data(db, &owner, id, &body, &encryption_context)
             .map_err(relay)
     }
     #[cfg(not(feature = "kms"))]

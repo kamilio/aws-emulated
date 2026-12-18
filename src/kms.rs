@@ -707,22 +707,28 @@ fn usable(key: &Key) -> Result<(), Error> {
     }
     Ok(())
 }
-#[cfg(all(feature = "s3", feature = "logs"))]
-pub(crate) fn authorize_s3_data_key(
+#[cfg(feature = "s3")]
+pub(crate) fn authorize_s3_key(
     db: &Connection,
     ctx: &Context,
+    action: &str,
     arn: &str,
     encryption_context: &Value,
 ) -> Result<(), Error> {
     let key = load_public(db, ctx, arn)?;
+    usable(&key)?;
+    symmetric(&key)?;
     let mut caller = ctx.clone();
+    if caller.identity.is_none() {
+        caller.identity = Some(json!({"Arn":format!("arn:{}:iam::{}:root", ctx.partition(), ctx.account), "UserId":ctx.account}));
+    }
     authorization::request_context(&mut caller);
     let suffix = if ctx.partition() == "aws-cn" { "amazonaws.com.cn" } else { "amazonaws.com" };
     if let Some(identity) = caller.identity.as_mut() {
         identity["_KmsRequestContext"]["kms:viaservice"] = json!(format!("s3.{}.{suffix}", ctx.region));
     }
     let request = json!({"KeyId":arn,"EncryptionContext":encryption_context});
-    authorization::check_service_key(db, &caller, "GenerateDataKey", &request, &key)
+    authorization::check_service_key(db, &caller, action, &request, &key)
 }
 
 fn customer_key(key: &Key) -> Result<(), Error> {

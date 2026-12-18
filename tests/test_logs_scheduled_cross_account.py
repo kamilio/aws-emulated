@@ -3,6 +3,7 @@ import copy
 import json
 
 import pytest
+from botocore.exceptions import ClientError
 
 from test_discovered_credentials import api as account_client
 from test_logs_scheduled_destination_roles import destinations, allow, policy, statuses
@@ -138,6 +139,80 @@ def test_foreign_bucket_owner_key_requires_both_policies(foreign_destination, na
 
     kms.put_key_policy(KeyId=key, PolicyName='default', Policy=json.dumps(key_policy))
     policy(iam, 'scheduled_s3', [write, generate])
+    trigger(database)
+    third = next_history(logs, identifier, second['queryId'])
+    assert statuses(third) == {'S3': 'COMPLETE', 'LOOKUP_TABLE': 'COMPLETE'}, third
+    assert len(s3.list_objects_v2(Bucket=bucket)['Contents']) == 2
+
+
+@pytest.mark.parametrize('key_source', ['explicit', 'bucket_default', 'bucket_key', 'query_account'])
+def test_third_account_key_separates_delivery_and_bucket_owner_reads(foreign_destination, name, key_source, emulator):
+    logs, iam, s3, database, config, table_arn, bucket, write, _ = foreign_destination
+    key_account = '000000000000' if key_source == 'query_account' else '777788889999'
+    kms = account_client('kms', logs.meta.endpoint_url, account=key_account)
+    key = kms.create_key()['KeyMetadata']['Arn']
+    owner = {**allow('kms:*', '*'), 'Principal': {'AWS': f'arn:aws:iam::{key_account}:root'}}
+    context = f'arn:aws:s3:::{bucket}' if key_source == 'bucket_key' else f'arn:aws:s3:::{bucket}/results/*'
+    generate = {**allow('kms:GenerateDataKey', key), 'Condition': {
+        'StringEquals': {'kms:ViaService': 's3.us-east-1.amazonaws.com'},
+        'StringLike': {'kms:EncryptionContext:aws:s3:arn': context}}}
+    shared = {**generate, 'Resource': '*',
+        'Principal': {'AWS': config['s3Configuration']['roleArn']}}
+    key_policy = {'Version': '2012-10-17', 'Statement': [owner, shared]}
+    kms.put_key_policy(KeyId=key, PolicyName='default', Policy=json.dumps(key_policy))
+    policy(iam, 'scheduled_s3', [write, generate])
+    if key_source in ('explicit', 'query_account'):
+        config['s3Configuration']['kmsKeyId'] = key
+    else:
+        s3.put_bucket_encryption(Bucket=bucket, ServerSideEncryptionConfiguration={
+            'Rules': [{'BucketKeyEnabled': key_source == 'bucket_key', 'ApplyServerSideEncryptionByDefault': {
+                'SSEAlgorithm': 'aws:kms', 'KMSMasterKeyID': key}}]})
+    identifier = create(logs, name, config)
+    trigger(database)
+    first = history(logs, identifier)
+    assert statuses(first) == {'S3': 'COMPLETE', 'LOOKUP_TABLE': 'COMPLETE'}, first
+    objects = s3.list_objects_v2(Bucket=bucket)['Contents']
+    assert len(objects) == 1
+    target = {'Bucket': bucket, 'Key': objects[0]['Key']}
+    with pytest.raises(ClientError, match='AccessDenied'):
+        s3.get_object(**target)
+
+    decrypt = {**allow('kms:Decrypt', '*'),
+        'Principal': {'AWS': f'arn:aws:iam::{FOREIGN}:root'}, 'Condition': generate['Condition']}
+    readable_policy = {**key_policy, 'Statement': [owner, shared, decrypt]}
+    kms.put_key_policy(KeyId=key, PolicyName='default', Policy=json.dumps(readable_policy))
+    emulator.stop()
+    emulator()
+    result = s3.get_object(**target)
+    assert result['SSEKMSKeyId'] == key
+    assert result['ServerSideEncryption'] == 'aws:kms'
+    body = result['Body'].read()
+    assert json.loads(body) == [{'text': 'alpha'}, {'text': 'beta'}]
+
+    kms.put_key_policy(KeyId=key, PolicyName='default', Policy=json.dumps(key_policy))
+    with pytest.raises(ClientError, match='AccessDenied'):
+        s3.get_object(**target)
+    with pytest.raises(ClientError, match='AccessDenied'):
+        s3.get_object(**target, Range='bytes=0-3')
+    kms.put_key_policy(KeyId=key, PolicyName='default', Policy=json.dumps(readable_policy))
+    assert s3.get_object(**target)['Body'].read() == body
+    assert s3.get_object(**target, Range='bytes=0-3')['Body'].read() == body[:4]
+
+    remaining = [owner, decrypt]
+    if key_source == 'query_account':
+        # The owner root statement delegates to IAM in the query account.
+        remaining.append({**shared, 'Effect': 'Deny'})
+    kms.put_key_policy(KeyId=key, PolicyName='default', Policy=json.dumps({
+        'Version': '2012-10-17', 'Statement': remaining}))
+    update(logs, identifier, name, config, "fields text | filter text = 'beta'")
+    trigger(database)
+    second = next_history(logs, identifier, first['queryId'])
+    assert statuses(second) == {'S3': 'FAILED', 'LOOKUP_TABLE': 'COMPLETE'}, second
+    assert rows(logs, table_arn) == [{'text': 'beta'}]
+    assert [obj['Key'] for obj in s3.list_objects_v2(Bucket=bucket)['Contents']] == [target['Key']]
+    assert s3.get_object(**target)['Body'].read() == body
+
+    kms.put_key_policy(KeyId=key, PolicyName='default', Policy=json.dumps(readable_policy))
     trigger(database)
     third = next_history(logs, identifier, second['queryId'])
     assert statuses(third) == {'S3': 'COMPLETE', 'LOOKUP_TABLE': 'COMPLETE'}, third

@@ -165,7 +165,9 @@ fn deliver_s3(
             axum::http::HeaderValue::from_static("application/json"),
         );
         #[cfg(feature = "kms")]
-        crate::s3::authorize_delivery_encryption(db, ctx, bucket, &key, &config, &headers)?;
+        let prepared = crate::s3::authorize_delivery_encryption(db, ctx, bucket, &key, &config, &headers)?;
+        #[cfg(not(feature = "kms"))]
+        let prepared: Option<crate::s3::PreparedEncryption> = None;
         let rows = results["results"]
             .as_array()
             .ok_or_else(|| invalid("Query results must contain result rows"))?;
@@ -193,7 +195,7 @@ fn deliver_s3(
         }
         output.push(b']');
         crate::s3::put_delivery_object_with_headers(
-            db, &Context { account: owner, ..ctx.clone() }, bucket, &key, &output, &headers, None,
+            db, &Context { account: owner, ..ctx.clone() }, bucket, &key, &output, &headers, prepared.as_ref(),
         )?;
         Ok(
             json!({"destinationType":"S3", "destinationIdentifier":uri, "status":"COMPLETE", "processedIdentifier":format!("s3://{bucket}/{key}")}),
