@@ -1,7 +1,6 @@
 //! TCP/TLS listeners share the persistent ELB target catalog and health monitor.
 use super::*;
 use std::{
-    net::SocketAddr,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -95,9 +94,6 @@ async fn forward<I: AsyncRead + AsyncWrite + Unpin>(
     };
     let port = target["Port"].as_u64().expect("target port") as u16;
     let address = super::runtime::address(app, ctx, &group, &target, port).await?;
-    let address: SocketAddr = format!("{address}:{port}")
-        .parse()
-        .map_err(|_| Error::internal("Invalid network target address"))?;
     let backend = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(address))
         .await
         .map_err(|_| Error::internal("Network target connection timed out"))?

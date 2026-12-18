@@ -1,6 +1,6 @@
 use super::*;
 pub(super) use aws_mock::elbv2_catalog::associations;
-use aws_mock::elbv2_catalog::targets_checked;
+use aws_mock::elbv2_catalog::{group_associations, targets_checked};
 use std::net::TcpListener;
 
 fn tag_set(value: &Value) -> BTreeSet<(&str, &str)> {
@@ -527,6 +527,9 @@ fn actions(
                         "Target group protocol does not match the load balancer type",
                     ));
                 }
+                if target["IpAddressType"] == "ipv6" && lb["IpAddressType"] == "ipv4" {
+                    return Err(invalid("IPv6 target groups require a dual-stack load balancer"));
+                }
                 if target["TargetType"] != "lambda" && target["VpcId"] != lb["VpcId"] {
                     return Err(invalid("Target group and load balancer VPCs differ"));
                 }
@@ -814,10 +817,11 @@ pub(super) fn handle(
                             || p["listener"] == input["ListenerArn"])
                 });
                 let mut documents = vec![];
+                let mut groups = (kind == "targetgroup").then(|| group_associations(&tx, ctx)).transpose()?;
                 for (mut doc, _) in rows {
-                    if kind == "targetgroup" {
+                    if let Some(groups) = &mut groups {
                         doc["LoadBalancerArns"] =
-                            json!(associations(&tx, ctx, required(&doc, "TargetGroupArn")?)?);
+                            json!(groups.remove(required(&doc, "TargetGroupArn")?).unwrap_or_default());
                         if input.get("LoadBalancerArn").is_some()
                             && !list(&doc, "LoadBalancerArns").contains(&input["LoadBalancerArn"])
                         {
@@ -891,6 +895,17 @@ pub(super) fn handle(
                 if checked["network"].is_object() {
                     private["network"] = checked["network"]["token"].clone();
                 }
+                if !was_ipv4 && lb["IpAddressType"] == "ipv4" {
+                    let arn = required(&lb, "LoadBalancerArn")?;
+                    for (group, balancers) in group_associations(&tx, ctx)? {
+                        if balancers.contains(arn)
+                            && load(&tx, ctx, "targetgroup", &group)?.0["IpAddressType"] == "ipv6"
+                        {
+                            return Err(Error::new("InvalidConfigurationRequest",
+                                "Detach IPv6 target groups before switching to IPv4"));
+                        }
+                    }
+                }
                 if was_ipv4 != (lb["IpAddressType"] == "ipv4") {
                     for (listener, state) in resources(&tx, ctx, "listener")? {
                         if listener["LoadBalancerArn"] != lb["LoadBalancerArn"] {
@@ -948,11 +963,10 @@ pub(super) fn handle(
                 if input["ProtocolVersion"]
                     .as_str()
                     .is_some_and(|v| !matches!(v, "" | "HTTP1"))
-                    || input["IpAddressType"].as_str().is_some_and(|v| v != "ipv4")
                     || input.get("TargetControlPort").is_some()
                 {
                     return Err(Error::unsupported(
-                        "Target group protocol version or address type",
+                        "Target group protocol version or control port",
                     ));
                 }
                 let id = uuid::Uuid::new_v4().simple().to_string();
@@ -994,7 +1008,11 @@ pub(super) fn handle(
                     group["ProtocolVersion"] = json!("HTTP1");
                     group["Port"] = json!(integer(input, "Port", 0, 1, 65535)?);
                     group["VpcId"] = json!(vpc);
-                    group["IpAddressType"] = json!("ipv4");
+                    let family = input["IpAddressType"].as_str().unwrap_or("ipv4");
+                    if !matches!(family, "ipv4" | "ipv6") {
+                        return Err(invalid("Invalid target group IP address type"));
+                    }
+                    group["IpAddressType"] = json!(family);
                 }
                 if super::network::is_network(&group) {
                     if input["ProtocolVersion"]

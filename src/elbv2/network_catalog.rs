@@ -250,8 +250,11 @@ pub(super) async fn address(
         return Err(Error::internal("Invalid discovered target owner"));
     }
     let address = required(&response, "address")?
-        .parse::<std::net::Ipv4Addr>()
+        .parse::<std::net::IpAddr>()
         .map_err(|_| Error::internal("Invalid discovered target address"))?;
+    if address.is_ipv6() && !address.is_loopback() {
+        return Err(Error::internal("IPv6 target address must be local"));
+    }
     let (_, current) = load(&*app.store.lock()?, ctx, "targetgroup", owner)?;
     if current["network"] != token {
         return Err(invalid("Target group network changed"));

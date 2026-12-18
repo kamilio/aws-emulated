@@ -213,27 +213,36 @@ pub fn forward_groups(action: &Value) -> Vec<(&str, u64)> {
             .unwrap_or_default()
     }
 }
-pub fn associations(db: &Connection, ctx: &Context, target: &str) -> Result<Vec<String>, Error> {
-    let mut arns = BTreeSet::new();
-    for (listener, _) in resources(db, ctx, "listener")? {
-        if list(&listener, "DefaultActions")
-            .iter()
-            .any(|a| forward_groups(a).iter().any(|(arn, _)| *arn == target))
-        {
-            arns.insert(required(&listener, "LoadBalancerArn")?.to_owned());
-        }
-        for (rule, private) in resources(db, ctx, "rule")? {
-            if private["listener"] == listener["ListenerArn"]
-                && list(&rule, "Actions")
-                    .iter()
-                    .any(|a| forward_groups(a).iter().any(|(arn, _)| *arn == target))
-            {
-                arns.insert(required(&listener, "LoadBalancerArn")?.to_owned());
+pub fn group_associations(
+    db: &Connection,
+    ctx: &Context,
+) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
+    let mut groups = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut listeners = BTreeMap::new();
+    let mut record = |lb: &str, actions: &Value| {
+        for action in actions.as_array().into_iter().flatten() {
+            for (group, _) in forward_groups(action) {
+                groups.entry(group.to_owned()).or_default().insert(lb.to_owned());
             }
         }
+    };
+    for (listener, _) in resources(db, ctx, "listener")? {
+        let lb = required(&listener, "LoadBalancerArn")?;
+        record(lb, &listener["DefaultActions"]);
+        listeners.insert(required(&listener, "ListenerArn")?.to_owned(), lb.to_owned());
     }
-    Ok(arns.into_iter().collect())
+    for (rule, private) in resources(db, ctx, "rule")? {
+        if let Some(lb) = listeners.get(text(&private, "listener")) {
+            record(lb, &rule["Actions"]);
+        }
+    }
+    Ok(groups)
 }
+
+pub fn associations(db: &Connection, ctx: &Context, target: &str) -> Result<Vec<String>, Error> {
+    Ok(group_associations(db, ctx)?.remove(target).unwrap_or_default().into_iter().collect())
+}
+
 fn target(input: &Value, group: &Value) -> Result<Value, Error> {
     let id = required(input, "Id")?;
     if group["TargetType"] == "lambda" {
@@ -245,6 +254,14 @@ fn target(input: &Value, group: &Value) -> Result<Value, Error> {
         return Ok(json!({"Id":id}));
     }
     let mut value = json!({"Id":id,"Port":integer(input,"Port",group["Port"].as_i64().expect("port"),1,65535)?});
+    if group["TargetType"] == "ip" && group["IpAddressType"] == "ipv6" {
+        let address = id.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| Error::new("InvalidTarget", "Target ID must be an IPv6 address"))?;
+        if address.to_ipv4_mapped().is_some() || address.is_unspecified() || address.is_multicast() {
+            return Err(Error::new("InvalidTarget", "Expected a unicast IPv6 target"));
+        }
+        value["Id"] = json!(address.to_string());
+    }
     if let Some(zone) = input.get("AvailabilityZone") {
         value["AvailabilityZone"] = zone.clone();
     }
@@ -347,7 +364,10 @@ pub fn targets_checked(
                         "Instance is unavailable or belongs to another VPC",
                     ));
                 }
-            } else if id.parse::<std::net::Ipv4Addr>().is_err() {
+                if group["IpAddressType"] == "ipv6" {
+                    return Err(Error::new("InvalidTarget", "Instance requires a primary IPv6 address"));
+                }
+            } else if group["IpAddressType"] != "ipv6" && id.parse::<std::net::Ipv4Addr>().is_err() {
                 return Err(Error::new(
                     "InvalidTarget",
                     "Target ID must be an IPv4 address",

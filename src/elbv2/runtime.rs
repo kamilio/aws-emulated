@@ -240,7 +240,26 @@ pub(super) async fn address(
     group: &Value,
     target: &Value,
     port: u16,
+) -> Result<SocketAddr, Error> {
+    let host = target_host(app, ctx, group, target, port).await?;
+    let ip = host.parse().map_err(|_| Error::internal("Invalid target address"))?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+async fn target_host(
+    app: &Arc<App>,
+    ctx: &Context,
+    group: &Value,
+    target: &Value,
+    port: u16,
 ) -> Result<String, Error> {
+    if group["TargetType"] == "ip"
+        && required(target, "Id")?
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|address| !address.is_loopback())
+    {
+        return Err(Error::unsupported("IPv6 target routing beyond loopback"));
+    }
     if let Some(address) = super::ecs::address(app, ctx, group, target, port).await? {
         return Ok(address);
     }
@@ -691,7 +710,7 @@ async fn serve(
                         }
                     })?;
                 let target_url = format!(
-                    "{}://{address}:{port}{}",
+                    "{}://{address}{}",
                     text(&group, "Protocol").to_lowercase(),
                     uri.path_and_query().map(|v| v.as_str()).unwrap_or("/")
                 );
@@ -946,8 +965,8 @@ async fn probe(app: &Arc<App>, job: Probe) -> Result<(), Error> {
                         .unwrap_or(10),
                 ),
                 async {
-                    let stream = tokio::net::TcpStream::connect((address.as_str(), port)).await?;
-                    if address != text(&job.target["Target"], "Id") {
+                    let stream = tokio::net::TcpStream::connect(address).await?;
+                    if Some(address.ip()) != text(&job.target["Target"], "Id").parse().ok() {
                         // QEMU/Docker forwards accept locally before dialing the actual target.
                         // A successful local handshake alone can hide a refused guest port.
                         let mut byte = [0];
@@ -976,7 +995,7 @@ async fn probe(app: &Arc<App>, job: Probe) -> Result<(), Error> {
             .map_err(|e| Error::new("Target.FailedHealthChecks", e.to_string()));
         }
         let endpoint = format!(
-            "{}://{address}:{port}{}",
+            "{}://{address}{}",
             text(&job.group, "HealthCheckProtocol").to_lowercase(),
             text(&job.group, "HealthCheckPath")
         );

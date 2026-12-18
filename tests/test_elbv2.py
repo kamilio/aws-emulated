@@ -30,7 +30,7 @@ def free_port():
 
 
 @contextmanager
-def backend(label):
+def backend(label, host='127.0.0.1'):
     state={'healthy':True}
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -53,7 +53,9 @@ def backend(label):
             except (BrokenPipeError,ConnectionResetError):pass
         do_POST=do_GET
         def log_message(self,*args):pass
-    server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
+    class Server(ThreadingHTTPServer):
+        address_family=socket.AF_INET6 if ':' in host else socket.AF_INET
+    server=Server((host,0),Handler)
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
     try:yield server.server_port,state
     finally:server.shutdown();server.server_close();thread.join(timeout=5)

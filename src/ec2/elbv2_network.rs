@@ -94,8 +94,12 @@ pub(crate) async fn handle(
             let selected = if input["type"] == "instance" {
                 Some(required(&instance(&db, ctx, vpc, id)?, "instanceId")?.to_owned())
             } else if input["type"] == "ip" {
-                id.parse::<std::net::Ipv4Addr>()
+                let address = id
+                    .parse::<std::net::IpAddr>()
                     .map_err(|_| bad("Invalid target IP address"))?;
+                if address.is_ipv6() && !address.is_loopback() {
+                    return Err(bad("IPv6 target address must be local"));
+                }
                 let found: Option<String> = db.query_row("SELECT id FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance' AND json_extract(document,'$.vpcId')=?3 AND json_extract(document,'$.privateIpAddress')=?4 AND json_extract(document,'$.instanceState.name')!='terminated'",params![ctx.account,ctx.region,vpc,id],|r|r.get(0)).optional()?;
                 if found.is_none() && db.query_row("SELECT EXISTS(SELECT 1 FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='network-interface' AND json_extract(document,'$.vpcId')=?3 AND json_extract(document,'$.privateIpAddress')=?4 AND json_extract(attributes,'$.ecsTask') IS NOT NULL)",params![ctx.account,ctx.region,vpc,id],|r|r.get::<_,bool>(0))? {
                     return Err(Error::unsupported("Independent ECS target forwarding"));

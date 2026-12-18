@@ -20,7 +20,7 @@ from test_launch_templates import error
 
 
 @contextmanager
-def echo(label=b'A', tls=None):
+def echo(label=b'A', tls=None, host='127.0.0.1'):
     state = {'tls': [], 'connections': 0}
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
@@ -39,7 +39,8 @@ def echo(label=b'A', tls=None):
     class Server(socketserver.ThreadingTCPServer):
         daemon_threads = True
         allow_reuse_address = True
-    server = Server(('127.0.0.1', 0), Handler)
+        address_family = socket.AF_INET6 if ':' in host else socket.AF_INET
+    server = Server((host, 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
     try: yield server.server_address[1], state
     finally: server.shutdown(); server.server_close(); thread.join(timeout=5)

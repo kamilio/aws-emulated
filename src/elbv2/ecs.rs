@@ -433,7 +433,7 @@ pub(super) async fn address(
         return Err(Error::internal("ECS returned a different target owner"));
     }
     let address = required(&result, "address")?
-        .parse::<std::net::Ipv4Addr>()
+        .parse::<std::net::IpAddr>()
         .map_err(|_| Error::internal("Invalid ECS forwarding address"))?;
     if !address.is_loopback() {
         return Err(Error::internal("ECS forwarding address must be local"));

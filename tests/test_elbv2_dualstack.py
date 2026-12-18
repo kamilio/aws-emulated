@@ -1,5 +1,6 @@
 import ipaddress
 import socket
+import ssl
 
 import dns.rcode
 import dns.rdatatype
@@ -7,10 +8,12 @@ import pytest
 import requests
 from botocore.exceptions import ClientError
 
+from test_acm import certificate, client as acm_client, material
 from test_autoscaling import wait_for
 from test_discovered_logs import services, until
 from test_elbv2 import backend, client, free_port
 from test_elbv2_network import echo, exact
+from test_elbv2_tls import connect, POLICY
 from test_instances import ec2_client
 from test_route53 import change, client as route53
 from test_route53_dns import query, values
@@ -39,6 +42,72 @@ def traffic(kind, host, port):
             payload = bytes(range(256)) * 32
             stream.sendall(payload)
             assert exact(stream, len(payload)) == payload
+
+
+@pytest.mark.parametrize('kind', ['application', 'network'])
+@pytest.mark.parametrize('independent', [False, True], ids=['combined', 'independent'])
+def test_dualstack_ipv6_backends_health_traffic_and_family_validation(emulator, services, kind, independent):
+    if independent:
+        _, ec2_endpoint, _ = services('ec2')
+        _, endpoint, _ = services('elasticloadbalancing')
+    else:
+        _, endpoint, _ = emulator()
+        ec2_endpoint = endpoint
+    api = client(endpoint)
+    vpc, subnets = network(ec2_client(ec2_endpoint))
+    lb = api.create_load_balancer(Name='ipv6-targets', Type=kind, Subnets=subnets,
+                                  IpAddressType='dualstack')['LoadBalancers'][0]
+    arn = lb['LoadBalancerArn']
+    protocol = 'HTTP' if kind == 'application' else 'TCP'
+    with (backend('dualstack', host='::1') if kind == 'application' else echo(host='::1')) as (backend_port, state):
+        group = api.create_target_group(Name='ipv6-targets', Protocol=protocol, Port=backend_port,
+            VpcId=vpc, TargetType='ip', IpAddressType='ipv6',
+            HealthCheckIntervalSeconds=5, HealthyThresholdCount=2, UnhealthyThresholdCount=2,
+            **({'HealthCheckPath': '/health'} if kind == 'application' else {}))['TargetGroups'][0]
+        assert group['IpAddressType'] == 'ipv6'
+        group_arn = group['TargetGroupArn']
+        with pytest.raises(ClientError) as error:
+            api.register_targets(TargetGroupArn=group_arn, Targets=[{'Id': '::1'}, {'Id': '127.0.0.1'}])
+        assert error.value.response['Error']['Code'] == 'InvalidTarget'
+        assert api.describe_target_health(TargetGroupArn=group_arn)['TargetHealthDescriptions'] == []
+        for address in ['0:0:0:0:0:0:0:1', '::1']:
+            api.register_targets(TargetGroupArn=group_arn, Targets=[{'Id': address}])
+        ipv4_group = api.create_target_group(Name='ipv4-targets', Protocol=protocol, Port=backend_port,
+            VpcId=vpc, TargetType='ip')['TargetGroups'][0]['TargetGroupArn']
+        with pytest.raises(ClientError) as error:
+            api.register_targets(TargetGroupArn=ipv4_group, Targets=[{'Id': '127.0.0.1'}, {'Id': '::1'}])
+        assert error.value.response['Error']['Code'] == 'InvalidTarget'
+        assert api.describe_target_health(TargetGroupArn=ipv4_group)['TargetHealthDescriptions'] == []
+        ipv4_lb = api.create_load_balancer(Name='ipv4-targets', Type=kind, Subnets=subnets)['LoadBalancers'][0]
+        actions = [{'Type': 'forward', 'TargetGroupArn': group_arn}]
+        with pytest.raises(ClientError) as error:
+            api.create_listener(LoadBalancerArn=ipv4_lb['LoadBalancerArn'], Protocol=protocol,
+                                Port=free_port(), DefaultActions=actions)
+        assert error.value.response['Error']['Code'] == 'ValidationError'
+        assert api.describe_listeners(LoadBalancerArn=ipv4_lb['LoadBalancerArn'])['Listeners'] == []
+        port = free_port()
+        api.create_listener(LoadBalancerArn=arn, Protocol=protocol, Port=port, DefaultActions=actions)
+        def health():
+            return api.describe_target_health(TargetGroupArn=group_arn)['TargetHealthDescriptions']
+        wait_for(health, lambda rows: len(rows) == 1 and rows[0]['TargetHealth']['State'] == 'healthy')
+        assert health()[0]['Target']['Id'] == '::1'
+        for host in [lb['DNSName'], '::1']:
+            traffic(kind, host, port)
+        if kind == 'application':
+            state['healthy'] = False
+            wait_for(health, lambda rows: rows[0]['TargetHealth']['State'] == 'unhealthy')
+            state['healthy'] = True
+            wait_for(health, lambda rows: rows[0]['TargetHealth']['State'] == 'healthy')
+        with pytest.raises(ClientError) as error:
+            api.set_ip_address_type(LoadBalancerArn=arn, IpAddressType='ipv4')
+        assert error.value.response['Error']['Code'] == 'InvalidConfigurationRequest'
+        assert api.describe_load_balancers(LoadBalancerArns=[arn])['LoadBalancers'][0]['IpAddressType'] == 'dualstack'
+        for host in [lb['DNSName'], '::1']:
+            traffic(kind, host, port)
+        api.delete_load_balancer(LoadBalancerArn=arn)
+        api.delete_load_balancer(LoadBalancerArn=ipv4_lb['LoadBalancerArn'])
+        api.delete_target_group(TargetGroupArn=group_arn)
+        api.delete_target_group(TargetGroupArn=ipv4_group)
 
 
 @pytest.mark.parametrize('kind', ['application', 'network'])
@@ -213,3 +282,63 @@ def test_dualstack_requires_ipv6_on_every_subnet(emulator, services, independent
     assert {zone['SubnetId'] for zone in current['AvailabilityZones']} == set(subnets)
     assert current['IpAddressType'] == 'dualstack'
     api.delete_load_balancer(LoadBalancerArn=arn)
+
+
+def test_ipv6_rule_blocks_downgrade_until_detached(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    vpc, subnets = network(ec2_client(endpoint))
+    lb = api.create_load_balancer(Name='ipv6-rule', Subnets=subnets, IpAddressType='dualstack')['LoadBalancers'][0]
+    arn = lb['LoadBalancerArn']
+    group = api.create_target_group(Name='ipv6-rule', Protocol='HTTP', Port=8080, VpcId=vpc,
+                                    TargetType='ip', IpAddressType='ipv6')['TargetGroups'][0]['TargetGroupArn']
+    listener = api.create_listener(LoadBalancerArn=arn, Protocol='HTTP', Port=free_port(),
+        DefaultActions=[{'Type': 'fixed-response', 'FixedResponseConfig': {'StatusCode': '404'}}])['Listeners'][0]
+    args = dict(ListenerArn=listener['ListenerArn'], Priority=1,
+                Conditions=[{'Field': 'path-pattern', 'Values': ['/ipv6']}],
+                Actions=[{'Type': 'forward', 'TargetGroupArn': group}])
+    rule = api.create_rule(**args)['Rules'][0]
+    assert api.describe_target_groups(LoadBalancerArn=arn)['TargetGroups'][0]['TargetGroupArn'] == group
+    with pytest.raises(ClientError) as error:
+        api.set_ip_address_type(LoadBalancerArn=arn, IpAddressType='ipv4')
+    assert error.value.response['Error']['Code'] == 'InvalidConfigurationRequest'
+    api.delete_rule(RuleArn=rule['RuleArn'])
+    assert api.describe_target_groups(LoadBalancerArn=arn)['TargetGroups'] == []
+    assert api.set_ip_address_type(LoadBalancerArn=arn, IpAddressType='ipv4')['IpAddressType'] == 'ipv4'
+    with pytest.raises(ClientError) as error:
+        api.create_rule(**args)
+    assert error.value.response['Error']['Code'] == 'ValidationError'
+    api.delete_load_balancer(LoadBalancerArn=arn)
+    api.delete_target_group(TargetGroupArn=group)
+
+
+def test_ipv6_tls_listener_and_tls_backend(emulator, tmp_path):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    vpc, subnets = network(ec2_client(endpoint))
+    lb = api.create_load_balancer(Name='encrypted', Type='network', Subnets=subnets,
+                                  IpAddressType='dualstack')['LoadBalancers'][0]
+    root = certificate('frontend root', ca=True)
+    cert = acm_client(endpoint).import_certificate(**material(certificate(issuer=root), [root]))['CertificateArn']
+    pair = material(certificate('backend.local'))
+    cert_file, key_file = tmp_path / 'backend.pem', tmp_path / 'backend.key'
+    cert_file.write_bytes(pair['Certificate'])
+    key_file.write_bytes(pair['PrivateKey'])
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert_file, key_file)
+    with echo(tls=tls, host='::1') as (port, state):
+        group = api.create_target_group(Name='encrypted', Protocol='TLS', Port=port, VpcId=vpc,
+                                        TargetType='ip', IpAddressType='ipv6')['TargetGroups'][0]['TargetGroupArn']
+        api.register_targets(TargetGroupArn=group, Targets=[{'Id': '::1'}])
+        listener = api.create_listener(LoadBalancerArn=lb['LoadBalancerArn'], Port=free_port(), Protocol='TLS',
+            Certificates=[{'CertificateArn': cert}], SslPolicy=POLICY,
+            DefaultActions=[{'Type': 'forward', 'TargetGroupArn': group}])['Listeners'][0]
+        for address in ['::1', lb['DNSName']]:
+            with connect(address, listener['Port'], root) as stream:
+                assert exact(stream, 1) == b'A'
+                stream.sendall(b'encrypted')
+                assert exact(stream, 9) == b'encrypted'
+        assert len(state['tls']) == 2
+        api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn'])
+        api.delete_target_group(TargetGroupArn=group)
+        acm_client(endpoint).delete_certificate(CertificateArn=cert)
