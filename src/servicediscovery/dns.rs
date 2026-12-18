@@ -15,6 +15,16 @@ pub(super) fn clear(db: &Connection, service: &str) -> Result<(), Error> {
 
 pub(super) fn sync(db: &Connection, ctx: &Context, service: &Value) -> Result<(), Error> {
     let ns = namespace(db, ctx, required(service, "NamespaceId")?)?;
+    #[cfg(feature = "route53")]
+    let checks = if service.get("HealthCheckConfig").is_some() {
+        crate::route53::cloudmap::sync_checks(db, ctx, service)?
+    } else {
+        BTreeMap::new()
+    };
+    #[cfg(not(feature = "route53"))]
+    if service.get("HealthCheckConfig").is_some() {
+        return Err(Error::new("ServiceDisabled", "Restore Route 53 to update managed health checks"));
+    }
     let groups = groups(db, service, &ns)?;
     if remote::is_remote(db, required(&ns, "Id")?)? {
         return Ok(());
@@ -29,6 +39,9 @@ pub(super) fn sync(db: &Connection, ctx: &Context, service: &Value) -> Result<()
         let sid = required(service, "Id")?;
         for (_, records) in groups.values_mut() {
             for entry in records {
+                if let Some(check) = checks.get(required(entry, "instance")?) {
+                    entry["record"]["HealthCheckId"] = json!(check);
+                }
                 crate::route53::cloudmap::resolve_alias(db, ctx, sid, &mut previous, entry)?;
             }
         }

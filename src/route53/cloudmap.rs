@@ -121,6 +121,72 @@ pub(crate) fn delete_zone(
     Ok(())
 }
 
+/// Reconcile checks in the same transaction as the owning service and its DNS records.
+#[cfg(feature = "servicediscovery")]
+pub(crate) fn sync_checks(
+    db: &Connection,
+    ctx: &Context,
+    service: &Value,
+) -> Result<BTreeMap<String, String>, Error> {
+    let sid = required(service, "Id")?;
+    let mut previous = BTreeMap::new();
+    let mut query = db.prepare_cached(
+        "SELECT json_extract(internal,'$.CloudMapInstance'),document,internal
+         FROM route53_health_checks WHERE account=?1 AND json_extract(internal,'$.CloudMapService')=?2",
+    )?;
+    for row in query.query_map(params![ctx.account, sid], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })? {
+        let (instance, raw, state) = row?;
+        previous.insert(instance, (serde_json::from_str::<Value>(&raw)?, state));
+    }
+    let mut checks = BTreeMap::new();
+    if let Some(config) = service.get("HealthCheckConfig").filter(|v| !v.is_null()) {
+        for (doc, _) in crate::servicediscovery::instances::rows(db, sid)? {
+            let instance = required(&doc, "Id")?;
+            let attrs = &doc["Attributes"];
+            if attrs.get("AWS_ALIAS_DNS_NAME").is_some() {
+                continue;
+            }
+            let address = attrs["AWS_INSTANCE_IPV4"].as_str()
+                .or_else(|| attrs["AWS_INSTANCE_IPV6"].as_str())
+                .ok_or_else(|| invalid("Managed health checks require AWS_INSTANCE_IPV4 or AWS_INSTANCE_IPV6"))?;
+            let mut input = config.clone();
+            input["IPAddress"] = json!(address);
+            input["Port"] = json!(required(attrs, "AWS_INSTANCE_PORT")?);
+            let identifier = if let Some((mut old, state)) = previous.remove(instance) {
+                let desired = health::config(db, ctx, &input)?;
+                let id = required(&old, "Id")?.to_owned();
+                if old["HealthCheckConfig"] == desired {
+                    checks.insert(instance.to_owned(), id);
+                    continue;
+                }
+                health::update_config(db, ctx, &mut old, serde_json::from_str(&state)?, desired)?;
+                id
+            } else {
+                let (_, _, created) = health::dispatch(db, ctx, &Method::POST,
+                    &["healthcheck"], &json!({}),
+                    &json!({"CallerReference":uuid::Uuid::new_v4().to_string(),"HealthCheckConfig":input}))?;
+                let id = required(&created["HealthCheck"], "Id")?;
+                db.execute("UPDATE route53_health_checks SET document=json_set(document,'$.LinkedService.ServicePrincipal','servicediscovery.amazonaws.com'),
+                    internal=json_set(internal,'$.CloudMapService',?3,'$.CloudMapInstance',?4) WHERE account=?1 AND id=?2",
+                    params![ctx.account, id, sid, instance])?;
+                id.to_owned()
+            };
+            db.execute("UPDATE discovery_instances SET health='HEALTHY' WHERE service=?1 AND id=?2",
+                params![sid, instance])?;
+            checks.insert(instance.to_owned(), identifier);
+        }
+    }
+    for (instance, (check, _)) in previous {
+        db.execute("DELETE FROM route53_health_checks WHERE account=?1 AND id=?2",
+            params![ctx.account, required(&check, "Id")?])?;
+        db.execute("UPDATE discovery_instances SET health='UNKNOWN' WHERE service=?1 AND id=?2",
+            params![sid, instance])?;
+    }
+    Ok(checks)
+}
+
 #[cfg(feature = "servicediscovery")]
 pub(crate) fn clear_records(db: &Connection, service: &str) -> Result<(), Error> {
     db.execute(

@@ -45,7 +45,22 @@ fn save(db: &Connection, ctx: &Context, doc: &Value, internal: &Value) -> Result
     )?;
     Ok(())
 }
-fn config(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn update_config(
+    db: &Connection, ctx: &Context, doc: &mut Value, mut internal: Value, next: Value,
+) -> Result<(), Error> {
+    let state = internal.as_object_mut().expect("health check state");
+    if next.get("Port").is_some() {
+        for key in ["Healthy", "Streak", "Checkers", "CheckedTime", "NextCheck"] {
+            state.remove(key);
+        }
+    }
+    state.remove("CheckedSecond");
+    doc["HealthCheckConfig"] = next;
+    doc["HealthCheckVersion"] = json!(doc["HealthCheckVersion"].as_u64().unwrap() + 1);
+    save(db, ctx, doc, &internal)
+}
+
+pub(super) fn config(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let kind = required(input, "Type")?;
     let tls = matches!(kind, "HTTPS" | "HTTPS_STR_MATCH");
     let matching = matches!(kind, "HTTP_STR_MATCH" | "HTTPS_STR_MATCH");
@@ -145,9 +160,9 @@ fn config(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             address
                 .parse::<std::net::IpAddr>()
                 .map_err(|_| invalid("Invalid IPAddress"))?;
-            if address != "127.0.0.1" {
+            if !matches!(address, "127.0.0.1" | "::1") {
                 return Err(Error::unsupported(
-                    "Network health checks support only 127.0.0.1",
+                    "Network health checks support only 127.0.0.1 and ::1",
                 ));
             }
             out["IPAddress"] = json!(address);
@@ -584,7 +599,13 @@ pub(super) fn dispatch(
             ("GetHealthCheck", json!({"HealthCheck":doc}))
         }
         ("DELETE", ["healthcheck", identifier]) => {
-            load(db, ctx, identifier)?;
+            let (doc, _) = load(db, ctx, identifier)?;
+            if doc.get("LinkedService").is_some() {
+                return Err(Error::new(
+                    "HealthCheckInUse",
+                    "This health check is managed by another AWS service",
+                ));
+            }
             db.execute(
                 "DELETE FROM route53_health_checks WHERE account=?1 AND id=?2",
                 params![ctx.account, id(identifier)],
@@ -593,6 +614,9 @@ pub(super) fn dispatch(
         }
         ("POST", ["healthcheck", identifier]) => {
             let (mut doc, mut internal) = load(db, ctx, identifier)?;
+            if doc.get("LinkedService").is_some() {
+                return Err(invalid("This health check is managed by another AWS service"));
+            }
             let version = doc["HealthCheckVersion"].as_u64().unwrap();
             if input.get("HealthCheckVersion").is_some()
                 && integer(input, "HealthCheckVersion", 0, u64::MAX)? != version
@@ -666,15 +690,7 @@ pub(super) fn dispatch(
                 doc["CloudWatchAlarmConfiguration"] = alarm(db, ctx, &next)?;
                 internal.as_object_mut().unwrap().remove("LastKnownHealthy");
             }
-            if next.get("Port").is_some() {
-                for key in ["Healthy", "Streak", "Checkers", "CheckedTime", "NextCheck"] {
-                    internal.as_object_mut().unwrap().remove(key);
-                }
-            }
-            doc["HealthCheckConfig"] = next;
-            doc["HealthCheckVersion"] = json!(version + 1);
-            internal.as_object_mut().unwrap().remove("CheckedSecond");
-            save(db, ctx, &doc, &internal)?;
+            update_config(db, ctx, &mut doc, internal, next)?;
             ("UpdateHealthCheck", json!({"HealthCheck":doc}))
         }
         (

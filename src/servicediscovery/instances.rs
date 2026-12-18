@@ -12,7 +12,7 @@ fn instance(db: &Connection, service: &str, id: &str) -> Result<Value, Error> {
         &saved.ok_or_else(|| missing("Instance"))?,
     )?)
 }
-pub(super) fn rows(db: &Connection, service: &str) -> Result<Vec<(Value, String)>, Error> {
+pub(crate) fn rows(db: &Connection, service: &str) -> Result<Vec<(Value, String)>, Error> {
     let mut statement =
         db.prepare("SELECT document,health FROM discovery_instances WHERE service=?1 ORDER BY id")?;
     statement
@@ -138,8 +138,8 @@ fn discover(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
         return Err(invalid("Invalid namespace name"));
     }
     services::validate_name(service_name)?;
-    let (id, revision, custom): (Option<String>, Option<i64>, bool) = db.query_row(
-        "SELECT s.id,s.revision,json_type(s.document,'$.HealthCheckCustomConfig') IS NOT NULL
+    let (id, revision, checked): (Option<String>, Option<i64>, bool) = db.query_row(
+        "SELECT s.id,s.revision,json_type(s.document,'$.HealthCheckCustomConfig') IS NOT NULL OR json_type(s.document,'$.HealthCheckConfig') IS NOT NULL
          FROM discovery_namespaces n LEFT JOIN discovery_services s ON s.namespace=n.id AND s.name=?4
          WHERE n.account=?1 AND n.region=?2 AND json_extract(n.document,'$.Properties.HttpProperties.HttpName')=?3",
         params![ctx.account,ctx.region,name,service_name],
@@ -179,7 +179,7 @@ fn discover(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resu
     ) {
         return Err(invalid("Invalid HealthStatus"));
     }
-    let status = if custom { status } else { "ALL" };
+    let status = if checked { status } else { "ALL" };
     // Randomize before truncating. Read only as many documents as needed for
     // a full preferred result, retaining one fallback set for opportunistic filters.
     let limit = if input.get("QueryParameters").is_none()
@@ -262,6 +262,8 @@ pub(crate) fn handle(
                 attrs["AWS_INIT_HEALTH_STATUS"]
                     .as_str()
                     .unwrap_or(previous.as_deref().unwrap_or("HEALTHY"))
+            } else if service.get("HealthCheckConfig").is_some() {
+                previous.as_deref().unwrap_or("UNKNOWN")
             } else {
                 "UNKNOWN"
             };

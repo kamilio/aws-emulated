@@ -338,6 +338,10 @@ impl Resolver<'_> {
             let Some(first) = group.first() else {
                 continue;
             };
+            // The ordinary routing pass already evaluated managed Route 53 checks.
+            if group.iter().any(|v| v["record"].get("HealthCheckId").is_some()) {
+                continue;
+            }
             records.retain(|record| {
                 record["Name"] != first["record"]["Name"]
                     || record["Type"] != first["record"]["Type"]

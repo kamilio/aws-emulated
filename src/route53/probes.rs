@@ -27,7 +27,12 @@ async fn probe(
         return Err(reason.into());
     }
     let port = config["Port"].as_u64().unwrap() as u16;
-    let address = (std::net::Ipv4Addr::LOCALHOST, port);
+    let ip = if config["IPAddress"] == "::1" {
+        std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    } else {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    };
+    let address = (ip, port);
     let tcp = config["Type"] == "TCP";
     let start = Instant::now();
     let socket = timeout(
@@ -44,7 +49,7 @@ async fn probe(
     let tls = matches!(config["Type"].as_str(), Some("HTTPS" | "HTTPS_STR_MATCH"));
     let host = config["FullyQualifiedDomainName"]
         .as_str()
-        .unwrap_or("127.0.0.1");
+        .unwrap_or(if ip.is_ipv6() { "[::1]" } else { "127.0.0.1" });
     let default_port = if tls { 443 } else { 80 };
     let authority = if port == default_port {
         host.to_owned()
@@ -255,13 +260,24 @@ fn record(store: &Store, account: &str, doc: &Value, samples: Vec<Sample>) -> Re
     }
     // Route 53 considers an endpoint healthy only when more than 18% agree.
     let healthy = healthy_count * 100 > total * 18;
+    let status = healthy ^ (config["Inverted"] == true);
+    #[cfg(feature = "servicediscovery")]
+    if let (Some(service), Some(instance)) = (
+        state["CloudMapService"].as_str(),
+        state["CloudMapInstance"].as_str(),
+    ) {
+        let health = if status { "HEALTHY" } else { "UNHEALTHY" };
+        db.execute(
+            "UPDATE discovery_instances SET health=?3 WHERE service=?1 AND id=?2 AND health<>?3",
+            params![service, instance, health],
+        )?;
+    }
     state["Healthy"] = json!(healthy);
     db.execute(
         "UPDATE route53_health_checks SET internal=?3 WHERE account=?1 AND id=?2",
         params![account, id, state.to_string()],
     )?;
     let timestamp = now.timestamp_millis() as f64 / 1000.0;
-    let status = healthy ^ (config["Inverted"] == true);
     metrics.push(json!({"MetricName":"HealthCheckStatus","Value":u8::from(status),"Unit":"None","Timestamp":timestamp,"Dimensions":dimensions}));
     metrics.push(json!({"MetricName":"HealthCheckPercentageHealthy","Value":healthy_count as f64 * 100.0 / total as f64,"Unit":"Percent","Timestamp":timestamp,"Dimensions":dimensions}));
     let ctx = metric_context(account.to_owned());

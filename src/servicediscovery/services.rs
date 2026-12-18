@@ -52,6 +52,34 @@ fn dns_config(value: &Value, namespace: &Value, previous: Option<&Value>) -> Res
     }
     Ok(json!({"NamespaceId":namespace["Id"],"RoutingPolicy":policy,"DnsRecords":normalized}))
 }
+fn managed_health(db: &Connection, ns: &Value, doc: &mut Value, config: &Value) -> Result<(), Error> {
+    let kind = required(config, "Type")?;
+    let threshold = config.get("FailureThreshold").map_or(Some(1), Value::as_u64);
+    if !matches!(kind, "HTTP" | "HTTPS" | "TCP")
+        || ns["Type"] == "DNS_PRIVATE"
+        || doc.get("HealthCheckCustomConfig").is_some()
+        || doc["HealthCheckConfig"].get("Type").is_some_and(|old| old != kind)
+        || doc["DnsConfig"]["DnsRecords"].as_array().is_some_and(|r| r.iter().any(|v| v["Type"] == "CNAME"))
+        || !matches!(threshold, Some(1..=10))
+    {
+        return Err(invalid("Invalid managed health check configuration"));
+    }
+    let mut check = json!({"Type":kind, "FailureThreshold":threshold});
+    if kind != "TCP" {
+        let path = config.get("ResourcePath").map_or(Some("/"), Value::as_str)
+            .filter(|v| v.chars().count() <= 255 && !v.chars().any(|c| c.is_whitespace() || c.is_control()))
+            .ok_or_else(|| invalid("Invalid health check resource path"))?;
+        check["ResourcePath"] = json!(path);
+    } else if config.get("ResourcePath").is_some() {
+        return Err(invalid("TCP health checks cannot specify ResourcePath"));
+    }
+    if !cfg!(feature = "route53") || remote::is_remote(db, required(ns, "Id")?)? {
+        return Err(Error::unsupported("Managed health checks require a local Route 53 owner"));
+    }
+    doc["HealthCheckConfig"] = check;
+    Ok(())
+}
+
 pub(super) fn validate_name(name: &str) -> Result<(), Error> {
     if name.len() > 127
         || name.split('.').any(|part| {
@@ -119,11 +147,6 @@ pub(super) fn handle(
                 error.details.insert("ServiceId".into(), json!(id));
                 return Err(error);
             }
-            if input.get("HealthCheckConfig").is_some() {
-                return Err(Error::unsupported(
-                    "Cloud Map active Route 53 health checks",
-                ));
-            }
             if input.get("Type").is_some_and(|v| v != "HTTP") {
                 return Err(invalid("Only HTTP is valid as an explicit service Type"));
             }
@@ -161,6 +184,9 @@ pub(super) fn handle(
                 }
                 doc["HealthCheckCustomConfig"] = json!({"FailureThreshold":1});
             }
+            if let Some(config) = input.get("HealthCheckConfig") {
+                managed_health(db, &namespace, &mut doc, config)?;
+            }
             db.execute("INSERT INTO discovery_services(id,namespace,name,document,tags) VALUES(?1,?2,?3,?4,?5)",params![id,ns,name,doc.to_string(),tags.to_string()])?;
             Ok(json!({"Service":service(db,ctx,&id)?}))
         }
@@ -188,11 +214,6 @@ pub(super) fn handle(
                 .get("Service")
                 .filter(|v| v.is_object())
                 .ok_or_else(|| invalid("Service update is required"))?;
-            if update.get("HealthCheckConfig").is_some() {
-                return Err(Error::unsupported(
-                    "Cloud Map active Route 53 health checks",
-                ));
-            }
             if update.get("HealthCheckCustomConfig").is_some() {
                 return Err(invalid(
                     "Custom health check configuration cannot be updated",
@@ -207,6 +228,14 @@ pub(super) fn handle(
             } else {
                 doc.as_object_mut().expect("service").remove("DnsConfig");
                 doc["Type"] = json!("HTTP");
+            }
+            if let Some(config) = update.get("HealthCheckConfig") {
+                managed_health(db, &ns, &mut doc, config)?;
+            } else if doc.as_object_mut().expect("service").remove("HealthCheckConfig").is_some() {
+                #[cfg(feature = "route53")]
+                crate::route53::cloudmap::sync_checks(db, ctx, &doc)?;
+                #[cfg(not(feature = "route53"))]
+                return Err(Error::new("ServiceDisabled", "Restore Route 53 to remove managed health checks"));
             }
             let id = required(&doc, "Id")?;
             db.execute(
