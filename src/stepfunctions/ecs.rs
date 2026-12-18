@@ -26,6 +26,7 @@ fn members(value: &Value, upper: bool) -> Value {
                     let value = if matches!(
                         key.as_str(),
                         "Options" | "options" | "DockerLabels" | "dockerLabels"
+                            | "DriverOpts" | "driverOpts" | "Labels" | "labels"
                     ) {
                         value.clone()
                     } else {
@@ -49,7 +50,7 @@ pub(super) fn schedule(
 ) -> Result<String, Error> {
     let id = tasks::schedule(db, execution, resource, input, deadline)?;
     let mut request = members(input, false);
-    if resource.ends_with(":runTask") || resource.ends_with(":runTask.sync") || callbacks::is_callback(resource) {
+    if resource.ends_with(":runTask") || resource.ends_with(":runTask.sync") || resource.ends_with(":runTask.waitForTaskToken") {
         request
             .as_object_mut()
             .ok_or_else(|| invalid("ECS parameters must be an object"))?
@@ -330,7 +331,7 @@ impl EcsTask {
             .as_array()
             .is_some_and(|v| !v.is_empty());
         if !sync {
-            if callbacks::is_callback(&self.resource) && failed {
+            if callbacks::is_callback(&self.resource) && !self.resource.contains(":aws-sdk:") && failed {
                 return self.finish(store, Err(Error::new(
                     "AmazonECS.Unknown", response["failures"].to_string(),
                 )));

@@ -2,12 +2,15 @@
 import json
 import sys
 
+import pytest
+
 from test_ecs_local_balancers import until
 from test_elbv2 import network
 from test_sns import client
 
 
-def test_native_service_protection_scale_in_explicit_stop_and_replacement(emulator, tmp_path):
+@pytest.mark.parametrize('workflow', [False, True])
+def test_native_service_protection_scale_in_explicit_stop_and_replacement(emulator, tmp_path, workflow):
     program = tmp_path / 'worker.py'
     program.write_text('import time\ntime.sleep(600)\n')
     manifest = tmp_path / 'images.json'
@@ -40,10 +43,27 @@ def test_native_service_protection_scale_in_explicit_stop_and_replacement(emulat
 
     original = until(lambda: tasks if len(tasks:=running())==2 else None)
     first, second = original
-    result = ecs.update_task_protection(cluster='local',tasks=[first],protectionEnabled=True,expiresInMinutes=5)
-    assert not result.get('failures')
-    assert result['protectedTasks'][0]['taskArn']==first
-    assert result['protectedTasks'][0]['protectionEnabled'] is True
+    if workflow:
+        from test_stepfunctions import client as states_client, finished, machine, start
+
+        api = states_client(endpoint)
+        params = {'Cluster': 'local', 'Tasks': [first]}
+        arn = machine(api, {
+            'Protect': {'Type': 'Task', 'Resource': 'arn:aws:states:::aws-sdk:ecs:updateTaskProtection',
+                        'Parameters': {**params, 'ProtectionEnabled': True, 'ExpiresInMinutes': 5},
+                        'Next': 'Read'},
+            'Read': {'Type': 'Task', 'Resource': 'arn:aws:states:::aws-sdk:ecs:getTaskProtection',
+                     'Parameters': params, 'End': True},
+        })['stateMachineArn']
+        result = json.loads(finished(api, start(api, arn))['output'])
+        assert not result.get('Failures')
+        assert result['ProtectedTasks'][0]['TaskArn'] == first
+        assert result['ProtectedTasks'][0]['ProtectionEnabled'] is True
+    else:
+        result = ecs.update_task_protection(cluster='local',tasks=[first],protectionEnabled=True,expiresInMinutes=5)
+        assert not result.get('failures')
+        assert result['protectedTasks'][0]['taskArn']==first
+        assert result['protectedTasks'][0]['protectionEnabled'] is True
     ecs.update_service(cluster='local',service='workers',desiredCount=1)
     until(lambda: running()==[first] and stopped(second))
     protection = ecs.get_task_protection(cluster='local',tasks=[first])

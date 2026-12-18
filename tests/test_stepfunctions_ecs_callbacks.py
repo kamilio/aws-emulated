@@ -11,8 +11,9 @@ from test_sns import client as service
 from test_stepfunctions import client, finished, history, machine, start
 
 
+@pytest.mark.parametrize('integration', ['ecs', 'aws-sdk:ecs'])
 @pytest.mark.parametrize('mode', ['success', 'restart', 'retry', 'timeout', 'early'])
-def test_native_ecs_callback_after_worker_exit(emulator, tmp_path, mode):
+def test_native_ecs_callback_after_worker_exit(emulator, tmp_path, mode, integration):
     data = tmp_path / 'tokens.sqlite'
     with sqlite3.connect(data) as db:
         db.execute('CREATE TABLE deliveries(attempt INTEGER PRIMARY KEY, token TEXT, value TEXT)')
@@ -33,7 +34,7 @@ with sqlite3.connect('tokens.sqlite') as db:
         containerDefinitions=[{'name': 'worker', 'image': 'callback:local', 'memory': 64}]
     )['taskDefinition']['taskDefinitionArn']
     arn = machine(api, {'Work': {
-        'Type': 'Task', 'Resource': 'arn:aws:states:::ecs:runTask.waitForTaskToken',
+        'Type': 'Task', 'Resource': f'arn:aws:states:::{integration}:runTask.waitForTaskToken',
         'TimeoutSeconds': 60, 'HeartbeatSeconds': 3 if mode == 'timeout' else 30,
         'Parameters': {'Cluster': 'callbacks', 'TaskDefinition': definition,
             'Overrides': {'ContainerOverrides': [{'Name': 'worker', 'Environment': [

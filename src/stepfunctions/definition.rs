@@ -46,7 +46,7 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
         ));
     }
     let action = if sdk && callbacks::is_callback(resource) {
-        if !matches!(service, "scheduler" | "eventbridge" | "cloudwatch" | "dynamodb" | "sns" | "sqs") {
+        if !matches!(service, "ecs" | "scheduler" | "eventbridge" | "cloudwatch" | "dynamodb" | "sns" | "sqs") {
             return Err(Error::unsupported("AWS SDK callback integration"));
         }
         let operation = action.strip_suffix(".waitForTaskToken").expect("callback");
@@ -57,6 +57,19 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
     } else {
         action
     };
+    if sdk && service == "ecs" && matches!(action,
+        "describeCapacityProviders" | "describeClusters" | "describeContainerInstances"
+        | "describeDaemon" | "describeDaemonDeployments" | "describeDaemonRevisions"
+        | "describeDaemonTaskDefinition" | "describeServiceDeployments" | "describeServiceRevisions"
+        | "describeServices" | "describeTaskDefinition" | "describeTaskSets" | "describeTasks"
+        | "getTaskProtection" | "listAccountSettings" | "listAttributes" | "listClusters"
+        | "listContainerInstances" | "listDaemonDeployments" | "listDaemonTaskDefinitions"
+        | "listDaemons" | "listServiceDeployments" | "listServices" | "listServicesByNamespace"
+        | "listTagsForResource" | "listTaskDefinitionFamilies" | "listTaskDefinitions" | "listTasks"
+        | "stopTask" | "tagResource" | "untagResource" | "updateTaskProtection"
+    ) {
+        return Ok((service, action, sdk));
+    }
     if sdk && service == "sns" && matches!(action,
         "checkIfPhoneNumberIsOptedOut" | "optInPhoneNumber" | "listOriginationNumbers"
         | "listPhoneNumbersOptedOut" | "getDataProtectionPolicy" | "putDataProtectionPolicy"
@@ -178,7 +191,6 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
                     | "sendTaskHeartbeat"
             )
             | ("ecs", "runTask" | "runTask.sync" | "runTask.waitForTaskToken")
-            | ("ecs", "describeTasks" | "stopTask")
             | ("sqs", "sendMessage" | "sendMessage.waitForTaskToken")
             | ("sns", "publish" | "publish.waitForTaskToken")
             | (
@@ -190,7 +202,7 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
             "Step Functions {service}:{action}"
         )));
     }
-    if service == "ecs" && ((!sdk && matches!(action, "describeTasks" | "stopTask")) || (sdk && action.ends_with(".sync"))) {
+    if service == "ecs" && sdk && action.ends_with(".sync") {
         return Err(Error::unsupported("ECS task integration pattern"));
     }
     Ok((service, action, sdk))
