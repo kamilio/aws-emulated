@@ -10,6 +10,8 @@ pub use discovered::handle as handle_discovered;
 pub use cloudmap::{apply as apply_cloudmap, get_zone as get_cloudmap_zone};
 mod traffic;
 mod health;
+mod probes;
+pub use probes::monitor;
 mod guardrails;
 mod activity;
 mod history;

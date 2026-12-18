@@ -714,7 +714,7 @@ pub(crate) fn dispatch(
     if parts.first().is_some_and(|p| p.starts_with("trafficpolic")) {
         return traffic::dispatch(db, ctx, method, &parts, query, input);
     }
-    if matches!(parts.first(), Some(&"healthcheck" | &"healthcheckcount"))
+    if matches!(parts.first(), Some(&"healthcheck" | &"healthcheckcount" | &"checkeripranges"))
         || parts.first() == Some(&"tags") && parts.get(1) == Some(&"healthcheck")
     {
         return health::dispatch(db, ctx, method, &parts, query, input);

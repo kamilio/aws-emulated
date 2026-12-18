@@ -1,4 +1,4 @@
-//! Local CloudWatch metric and calculated health checks; no network health probes.
+//! CloudWatch, calculated and local endpoint health checks.
 use super::*;
 
 fn missing() -> Error {
@@ -42,9 +42,10 @@ fn save(db: &Connection, ctx: &Context, doc: &Value, internal: &Value) -> Result
 }
 fn config(input: &Value) -> Result<Value, Error> {
     let kind = required(input, "Type")?;
-    if !matches!(kind, "CLOUDWATCH_METRIC" | "CALCULATED") {
+    let network = matches!(kind, "TCP" | "HTTP" | "HTTP_STR_MATCH");
+    if !network && !matches!(kind, "CLOUDWATCH_METRIC" | "CALCULATED") {
         return Err(Error::unsupported(
-            "Route53 supports local CLOUDWATCH_METRIC and CALCULATED health checks; network probes are not implemented",
+            "Route53 supports local TCP, HTTP, HTTP_STR_MATCH, CLOUDWATCH_METRIC and CALCULATED health checks",
         ));
     }
     for key in input
@@ -53,6 +54,17 @@ fn config(input: &Value) -> Result<Value, Error> {
         .keys()
     {
         if !matches!(key.as_str(), "Type" | "Inverted" | "Disabled")
+            && !(network
+                && matches!(
+                    key.as_str(),
+                    "IPAddress"
+                        | "Port"
+                        | "RequestInterval"
+                        | "FailureThreshold"
+                        | "FullyQualifiedDomainName"
+                ))
+            && !(matches!(kind, "HTTP" | "HTTP_STR_MATCH") && key == "ResourcePath")
+            && !(kind == "HTTP_STR_MATCH" && key == "SearchString")
             && !(kind == "CALCULATED"
                 && matches!(key.as_str(), "HealthThreshold" | "ChildHealthChecks"))
             && !(kind == "CLOUDWATCH_METRIC"
@@ -65,6 +77,44 @@ fn config(input: &Value) -> Result<Value, Error> {
                 "{kind} health-check field {key}"
             )));
         }
+    }
+    if network {
+        let address = required(input, "IPAddress")?;
+        address
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| invalid("Invalid IPAddress"))?;
+        if address != "127.0.0.1" {
+            return Err(Error::unsupported(
+                "Network health checks support only 127.0.0.1",
+            ));
+        }
+        let port = integer(input, "Port", 80, 65535)?;
+        let interval = integer(input, "RequestInterval", 30, 30)?;
+        let threshold = integer(input, "FailureThreshold", 3, 10)?;
+        if port == 0 || threshold == 0 || !matches!(interval, 10 | 30) {
+            return Err(invalid(
+                "Port must be 1-65535, FailureThreshold 1-10, and RequestInterval 10 or 30",
+            ));
+        }
+        let mut out = json!({"Type":kind,"IPAddress":address,"Port":port,"RequestInterval":interval,"FailureThreshold":threshold,"Inverted":boolean(input,"Inverted",false)?,"Disabled":boolean(input,"Disabled",false)?});
+        for key in ["FullyQualifiedDomainName", "ResourcePath", "SearchString"] {
+            if let Some(value) = input.get(key) {
+                let value = value
+                    .as_str()
+                    .filter(|value| value.chars().count() <= 255)
+                    .ok_or_else(|| invalid(&format!("Invalid {key}")))?;
+                if key != "SearchString"
+                    && value.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(invalid(&format!("Invalid {key}")));
+                }
+                out[key] = json!(value);
+            }
+        }
+        if kind == "HTTP_STR_MATCH" {
+            required(&out, "SearchString")?;
+        }
+        return Ok(out);
     }
     if kind == "CALCULATED" {
         let children = match input.get("ChildHealthChecks") {
@@ -244,6 +294,9 @@ fn evaluate(
     evaluated: &BTreeMap<String, bool>,
 ) -> Result<bool, Error> {
     let config = &doc["HealthCheckConfig"];
+    if config.get("IPAddress").is_some() && config["Disabled"] != true {
+        return Ok(internal["Healthy"].as_bool().unwrap_or(true) ^ (config["Inverted"] == true));
+    }
     let calculated = config["Type"] == "CALCULATED";
     let now = chrono::Utc::now();
     if !calculated && internal["CheckedSecond"] == now.timestamp() {
@@ -307,6 +360,10 @@ pub(super) fn dispatch(
 ) -> Result<(StatusCode, &'static str, Value), Error> {
     let mut status = StatusCode::OK;
     let (action, result) = match (method.as_str(), parts) {
+        ("GET", ["checkeripranges"]) => (
+            "GetCheckerIpRanges",
+            json!({"CheckerIpRanges":["127.0.0.1/32"]}),
+        ),
         ("POST", ["healthcheck"]) => {
             let reference = required(input, "CallerReference")?;
             if reference.len() > 64 {
@@ -411,6 +468,12 @@ pub(super) fn dispatch(
                         | "Disabled"
                         | "HealthThreshold"
                         | "ChildHealthChecks"
+                        | "IPAddress"
+                        | "Port"
+                        | "ResourcePath"
+                        | "FullyQualifiedDomainName"
+                        | "SearchString"
+                        | "FailureThreshold"
                 ) {
                     return Err(Error::unsupported(&format!(
                         "Health-check update field {key}"
@@ -424,15 +487,26 @@ pub(super) fn dispatch(
                     .filter(|r| r.len() <= 64)
                     .ok_or_else(|| invalid("Invalid ResetElements"))?;
                 for element in reset {
-                    if element != "ChildHealthChecks" || next["Type"] != "CALCULATED" {
+                    let key = element
+                        .as_str()
+                        .ok_or_else(|| invalid("Invalid ResetElements"))?;
+                    let network = matches!(
+                        next["Type"].as_str(),
+                        Some("TCP" | "HTTP" | "HTTP_STR_MATCH")
+                    );
+                    if !((key == "ChildHealthChecks" && next["Type"] == "CALCULATED")
+                        || (key == "FullyQualifiedDomainName" && network)
+                        || (key == "ResourcePath"
+                            && matches!(next["Type"].as_str(), Some("HTTP" | "HTTP_STR_MATCH"))))
+                    {
                         return Err(invalid(
                             "Unsupported ResetElements value for this health check",
                         ));
                     }
-                    if input.get("ChildHealthChecks").is_some() {
-                        return Err(invalid("Cannot set and reset ChildHealthChecks together"));
+                    if input.get(key).is_some() {
+                        return Err(invalid(&format!("Cannot set and reset {key} together")));
                     }
-                    next["ChildHealthChecks"] = json!([]);
+                    next.as_object_mut().unwrap().remove(key);
                 }
             }
             next = config(&next)?;
@@ -442,6 +516,11 @@ pub(super) fn dispatch(
             if input.get("AlarmIdentifier").is_some() {
                 doc["CloudWatchAlarmConfiguration"] = alarm(db, ctx, &next)?;
                 internal.as_object_mut().unwrap().remove("LastKnownHealthy");
+            }
+            if next.get("IPAddress").is_some() {
+                for key in ["Healthy", "Streak", "CheckedTime", "NextCheck"] {
+                    internal.as_object_mut().unwrap().remove(key);
+                }
             }
             doc["HealthCheckConfig"] = next;
             doc["HealthCheckVersion"] = json!(version + 1);
@@ -460,11 +539,13 @@ pub(super) fn dispatch(
             let ok = healthy(db, ctx, identifier)?;
             let (doc, internal) = load(db, ctx, identifier)?;
             let failure = *operation == "lastfailurereason";
-            let observations = if failure && internal.get("LastFailureTime").is_none() {
+            let observations = if internal.get("CheckedTime").is_none()
+                || failure && internal.get("LastFailureTime").is_none()
+            {
                 vec![]
             } else {
                 vec![
-                    json!({"Region":doc["HealthCheckConfig"]["AlarmIdentifier"]["Region"],"StatusReport":{"Status":if !failure && ok {"Success: local health check is healthy"}else{"Failure: local health check is unhealthy"},"CheckedTime":internal[if failure{"LastFailureTime"}else{"CheckedTime"}]}}),
+                    json!({"IPAddress":doc["HealthCheckConfig"]["IPAddress"],"Region":doc["HealthCheckConfig"]["AlarmIdentifier"]["Region"],"StatusReport":{"Status":if !failure && ok {"Success: local health check is healthy"}else{"Failure: local health check is unhealthy"},"CheckedTime":internal[if failure{"LastFailureTime"}else{"CheckedTime"}]}}),
                 ]
             };
             (

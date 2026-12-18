@@ -1,0 +1,187 @@
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+from test_route53 import change, client
+from test_route53_dns import query, start, values
+from test_route53_failover import failover
+
+
+@pytest.fixture
+def local_http():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.server.paths.append(self.path)
+            self.server.host = self.headers["Host"]
+            if self.path == '/slow':
+                self.server.started.set()
+                self.server.release.wait(timeout=5)
+            self.send_response(self.server.status)
+            self.end_headers()
+            self.wfile.write(self.server.body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(('127.0.0.1', 0), Handler)
+    server.status = 200
+    server.body = b'service ready'
+    server.paths = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def create(api, server, kind):
+    config = dict(Type=kind, IPAddress='127.0.0.1', Port=server.server_port,
+                  RequestInterval=10, FailureThreshold=1)
+    if kind != 'TCP':
+        config['ResourcePath'] = '/health?probe=route53'
+    if kind == 'HTTP_STR_MATCH':
+        config['SearchString'] = 'ready'
+    return api.create_health_check(CallerReference=kind,
+                                  HealthCheckConfig=config)['HealthCheck']['Id']
+
+
+def wait_health(api, identifier, expected, timeout=5):
+    deadline = time.monotonic() + timeout
+    while True:
+        observations = api.get_health_check_status(
+            HealthCheckId=identifier)['HealthCheckObservations']
+        if observations:
+            status = observations[0]['StatusReport']['Status']
+            if status.startswith('Success:') is expected:
+                return
+        assert time.monotonic() < deadline, observations
+        time.sleep(0.05)
+
+
+def test_local_tcp_connect_failure_and_recovery(emulator, local_http):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    identifier = create(api, local_http, 'TCP')
+    wait_health(api, identifier, True)
+    # Reserve a port without listening so the failed connection stays local.
+    with socket.socket() as closed:
+        closed.bind(('127.0.0.1', 0))
+        api.update_health_check(HealthCheckId=identifier, Port=closed.getsockname()[1])
+        wait_health(api, identifier, False)
+        assert api.get_health_check_last_failure_reason(
+            HealthCheckId=identifier)['HealthCheckObservations']
+    api.update_health_check(HealthCheckId=identifier, Port=local_http.server_port)
+    wait_health(api, identifier, True)
+
+
+@pytest.mark.parametrize('kind', ['HTTP', 'HTTP_STR_MATCH'])
+def test_local_http_status_body_and_recovery(emulator, local_http, kind):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    identifier = create(api, local_http, kind)
+    wait_health(api, identifier, True)
+    assert '/health?probe=route53' in local_http.paths
+    for status, body, expected in [
+            (500, b'service ready', False),
+            (200, b'service unavailable', kind == 'HTTP'),
+            (302, b'service ready', True),
+            (404, b'service ready', False),
+            (200, b'service ready', True)]:
+        local_http.status, local_http.body = status, body
+        api.update_health_check(HealthCheckId=identifier, Inverted=False)
+        wait_health(api, identifier, expected)
+
+
+def test_local_health_drives_real_dns_failover_and_recovery(emulator, local_http):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    identifier = create(api, local_http, 'HTTP_STR_MATCH')
+    zone = api.create_hosted_zone(Name='local-health.test',
+                                 CallerReference='local-health')['HostedZone']['Id']
+    name = 'app.local-health.test'
+    primary = dict(failover(name, 'primary', 'PRIMARY', '192.0.2.1'),
+                   HealthCheckId=identifier)
+    secondary = failover(name, 'secondary', 'SECONDARY', '192.0.2.2')
+    change(api, zone, ('CREATE', primary), ('CREATE', secondary))
+    for body, expected, address in [(b'service ready', True, '192.0.2.1'),
+                                     (b'service unavailable', False, '192.0.2.2'),
+                                     (b'service ready', True, '192.0.2.1')]:
+        local_http.body = body
+        api.update_health_check(HealthCheckId=identifier, Inverted=False)
+        wait_health(api, identifier, expected)
+        for tcp in (False, True):
+            assert values(query(host, port, name, tcp=tcp)) == {address}
+        assert api.test_dns_answer(HostedZoneId=zone, RecordName=name,
+                                   RecordType='A')['RecordData'] == [address]
+
+
+def test_consecutive_samples_survive_restart_and_recover_without_updates(emulator, local_http):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    assert api.get_checker_ip_ranges()['CheckerIpRanges'] == ['127.0.0.1/32']
+    local_http.status = 503
+    identifier = api.create_health_check(CallerReference='threshold', HealthCheckConfig=dict(
+        Type='HTTP', IPAddress='127.0.0.1', Port=local_http.server_port,
+        RequestInterval=10, FailureThreshold=2))['HealthCheck']['Id']
+    wait_health(api, identifier, True)
+    assert local_http.paths == ['/']
+    process.terminate()
+    process.wait(timeout=10)
+    emulator()
+    wait_health(api, identifier, False, timeout=14)
+    assert local_http.paths == ['/'] * 2
+    local_http.status = 200
+    wait_health(api, identifier, True, timeout=24)
+    assert local_http.paths == ['/'] * 4
+    assert api.get_health_check_last_failure_reason(
+        HealthCheckId=identifier)['HealthCheckObservations'][0]['IPAddress'] == '127.0.0.1'
+
+
+def test_http_match_window_host_reset_disabled_and_inversion(emulator, local_http):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    local_http.body = b'x' * 5115 + b'ready'
+    identifier = create(api, local_http, 'HTTP_STR_MATCH')
+    wait_health(api, identifier, True)
+    local_http.body = b'x' + local_http.body
+    api.update_health_check(HealthCheckId=identifier, FullyQualifiedDomainName='service.test')
+    wait_health(api, identifier, False)
+    assert local_http.host == f'service.test:{local_http.server_port}'
+    local_http.body = b'READY'
+    api.update_health_check(HealthCheckId=identifier, ResetElements=['FullyQualifiedDomainName'])
+    wait_health(api, identifier, False)
+    assert local_http.host == f'127.0.0.1:{local_http.server_port}'
+    requests = len(local_http.paths)
+    for inverted in (False, True):
+        api.update_health_check(HealthCheckId=identifier, Disabled=True, Inverted=inverted)
+        wait_health(api, identifier, not inverted)
+    assert len(local_http.paths) == requests
+
+
+def test_old_response_cannot_overwrite_updated_check(emulator, local_http):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    local_http.started = threading.Event()
+    local_http.release = threading.Event()
+    local_http.status = 503
+    identifier = api.create_health_check(CallerReference='slow', HealthCheckConfig=dict(
+        Type='HTTP', IPAddress='127.0.0.1', Port=local_http.server_port,
+        ResourcePath='/slow', FailureThreshold=1))['HealthCheck']['Id']
+    try:
+        assert local_http.started.wait(timeout=3)
+        api.update_health_check(HealthCheckId=identifier, Disabled=True)
+        wait_health(api, identifier, True)
+    finally:
+        local_http.release.set()
+    # The single-threaded server processes the next request after returning 503.
+    local_http.body = b'ready'
+    second = create(api, local_http, 'HTTP')
+    wait_health(api, second, False)
+    assert not api.get_health_check_last_failure_reason(
+        HealthCheckId=identifier)['HealthCheckObservations']

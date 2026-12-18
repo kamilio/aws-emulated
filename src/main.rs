@@ -521,6 +521,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     autoscaling::recover(&app)?;
     #[cfg(feature = "elbv2")]
     elbv2::restore(&app)?;
+    #[cfg(feature = "route53")]
+    let route53_monitor = tokio::spawn(aws_mock::route53::monitor(app.store.clone()));
     #[cfg(feature = "elbv2")]
     let load_balancer_monitor = tokio::spawn(elbv2::monitor(Arc::downgrade(&app)));
     #[cfg(feature = "elbv2")]
@@ -1776,6 +1778,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(any(feature = "ec2", feature = "route53", feature = "ecs"))]
     drop(dns_server);
+    #[cfg(feature = "route53")]
+    {
+        route53_monitor.abort();
+        let _ = route53_monitor.await;
+    }
     #[cfg(feature = "lambda")]
     {
         mapping_worker.abort();
