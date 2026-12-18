@@ -2214,6 +2214,8 @@ impl Store {
             CREATE INDEX IF NOT EXISTS ssm_window_due ON ssm_maintenance_windows(
                 CASE WHEN json_type(document,'$._Due') IS NULL THEN 0 ELSE json_extract(document,'$._Due') END) WHERE json_extract(document,'$.Enabled')=1;
             CREATE TABLE IF NOT EXISTS ssm_execution_previews(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
+            CREATE TABLE IF NOT EXISTS ssm_compliance(account TEXT NOT NULL,region TEXT NOT NULL,resource TEXT NOT NULL,kind TEXT NOT NULL,association TEXT NOT NULL,automatic INTEGER NOT NULL,hash TEXT,document TEXT NOT NULL,PRIMARY KEY(account,region,resource,kind,association));
+            CREATE INDEX IF NOT EXISTS ssm_compliance_association ON ssm_compliance(account,region,association) WHERE association<>'';
             CREATE TABLE IF NOT EXISTS ssm_associations(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,version INTEGER NOT NULL,document TEXT NOT NULL,due REAL,PRIMARY KEY(account,region,id,version));
             CREATE INDEX IF NOT EXISTS ssm_associations_due ON ssm_associations(due) WHERE due IS NOT NULL;
             CREATE TABLE IF NOT EXISTS ssm_association_runs(account TEXT NOT NULL,region TEXT NOT NULL,association TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,association,id));

@@ -18,13 +18,16 @@ fn kind(value: &Value) -> Result<&str, Error> {
 }
 pub(super) fn node(input: &Value) -> Result<&str, Error> {
     let id = required(input, "InstanceId")?;
-    if !id.split_once('-').is_some_and(|(prefix, s)| {
-        matches!((prefix, s.len()), ("mi", 17) | ("i", 8 | 17))
-            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    }) {
+    if !valid_node(id) {
         return Err(Error::new("InvalidInstanceId", "Invalid managed node ID"));
     }
     Ok(id)
+}
+pub(super) fn valid_node(id: &str) -> bool {
+    id.split_once('-').is_some_and(|(prefix, s)| {
+        matches!((prefix, s.len()), ("mi", 17) | ("i", 8 | 17))
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
 }
 fn version(s: &str) -> Result<(u32, u32), Error> {
     fn part(s: &str) -> Option<u32> {

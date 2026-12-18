@@ -86,6 +86,17 @@ pub(super) fn report(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             "Association already has this status",
         ));
     }
+    if state != "Pending" {
+        compliance::record(
+            db,
+            ctx,
+            &doc,
+            required(&doc, "InstanceId")?,
+            state == "Success",
+            &status["Date"],
+            &doc["DocumentVersion"],
+        )?;
+    }
     doc["Status"] = status.clone();
     doc["LastExecutionDate"] = status["Date"].clone();
     if state == "Success" {

@@ -2,7 +2,12 @@ use super::*;
 mod history;
 mod nodes;
 
-fn load(db: &Connection, ctx: &Context, id: &str, version: Option<&str>) -> Result<Value, Error> {
+pub(super) fn load(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+    version: Option<&str>,
+) -> Result<Value, Error> {
     let selected = version.filter(|v| *v != "$LATEST");
     let raw:Option<String>=db.query_row("SELECT document FROM ssm_associations WHERE account=?1 AND region=?2 AND id=?3 AND (?4 IS NULL OR version=?4) ORDER BY version DESC LIMIT 1",params![ctx.account,ctx.region,id,selected],|r|r.get(0)).optional()?;
     match raw {
@@ -102,6 +107,31 @@ fn limit(doc: &Value, key: &str, count: usize) -> Result<usize, Error> {
 // update. No polling or in-memory queue is needed across worker restarts.
 pub(super) fn completed(db: &Connection, ctx: &Context, automation: &Value) -> Result<(), Error> {
     let link = &automation["_Association"];
+    if let Some(resource) = link["ResourceId"]
+        .as_str()
+        .filter(|id| inventory::valid_node(id))
+    {
+        // The association may have been deleted or replaced while its run was active.
+        let current = load(db, ctx, required(link, "AssociationId")?, None);
+        match current {
+            Ok(doc) if doc["AssociationVersion"] == link["AssociationVersion"] => {
+                compliance::record(
+                    db,
+                    ctx,
+                    &doc,
+                    resource,
+                    automation["AutomationExecutionStatus"] == "Success",
+                    &automation["ExecutionEndTime"],
+                    &automation["DocumentVersion"],
+                )?;
+            }
+            Err(e) if e.code != "AssociationDoesNotExist" => return Err(e),
+            _ => {}
+        }
+    }
+    if link["Throttled"] == false {
+        return Ok(());
+    }
     let args = params![
         ctx.account,
         ctx.region,
@@ -130,12 +160,14 @@ pub(super) fn completed(db: &Connection, ctx: &Context, automation: &Value) -> R
         let target = &mut targets[index];
         let request = target.as_object_mut().unwrap().remove("_Request").unwrap();
 
+        let mut next_link = link.clone();
+        next_link["ResourceId"] = target["ResourceId"].clone();
         match automation::start(
             db,
             ctx,
             &request,
             maintenance_windows::timestamp(),
-            Some(link),
+            Some(&next_link),
         ) {
             Ok(result) => {
                 target.as_object_mut().unwrap().remove("_Status");
@@ -206,8 +238,8 @@ fn execute(
         other => other,
     };
     let id = uuid::Uuid::new_v4().to_string();
-    let link = json!({"AssociationId":doc["AssociationId"],"ExecutionId":id});
     let throttled = concurrency < rows.len();
+    let mut link = json!({"AssociationId":doc["AssociationId"],"ExecutionId":id,"AssociationVersion":doc["AssociationVersion"],"Throttled":throttled});
     let mut outputs = Vec::new();
     for mut row in rows {
         let target = doc["AutomationTargetParameterName"]
@@ -228,7 +260,14 @@ fn execute(
         }
         let mut output = json!({"ResourceId":target,"ResourceType":resource_type});
         if outputs.len() < concurrency {
-            let result = automation::start(db, ctx, &request, now, throttled.then_some(&link))?;
+            link["ResourceId"] = json!(target);
+            let result = automation::start(
+                db,
+                ctx,
+                &request,
+                now,
+                (throttled || inventory::valid_node(&target)).then_some(&link),
+            )?;
             output["OutputSource"] = json!({"OutputSourceType":"Automation","OutputSourceId":result["AutomationExecutionId"]});
         } else {
             let prepared = automation::prepare(db, ctx, &request, None)?;
@@ -289,10 +328,23 @@ fn put(db: &Connection, ctx: &Context, input: &Value, update: bool) -> Result<Va
                 | "ScheduleOffset"
                 | "MaxConcurrency"
                 | "MaxErrors"
+                | "SyncCompliance"
                 | "ComplianceSeverity"
         ) {
             return Err(Error::unsupported(&format!("Automation association {key}")));
         }
+    }
+    if input
+        .get("SyncCompliance")
+        .is_some_and(|v| !matches!(v.as_str(), Some("AUTO" | "MANUAL")))
+        || input
+            .get("ComplianceSeverity")
+            .is_some_and(|v| !compliance::SEVERITIES.iter().any(|s| v == *s))
+    {
+        return Err(Error::new(
+            "InvalidParameters",
+            "Invalid compliance settings",
+        ));
     }
     let now = maintenance_windows::timestamp();
     let mut doc = input.clone();
@@ -345,6 +397,7 @@ fn put(db: &Connection, ctx: &Context, input: &Value, update: bool) -> Result<Va
         })?;
     }
     if update {
+        compliance::clear(db, ctx, &id)?;
         db.execute("UPDATE ssm_associations SET due=NULL WHERE account=?1 AND region=?2 AND id=?3 AND due IS NOT NULL",params![ctx.account,ctx.region,id])?;
     }
     db.execute(
@@ -556,6 +609,7 @@ pub(super) fn handle(
     match action {
         "DescribeAssociation" => Ok(json!({"AssociationDescription":describe(tx,ctx,doc)?})),
         "DeleteAssociation" => {
+            compliance::clear(tx, ctx, id)?;
             tx.execute("DELETE FROM ssm_association_runs WHERE account=?1 AND region=?2 AND association=?3",params![ctx.account,ctx.region,id])?;
             tx.execute(
                 "DELETE FROM ssm_associations WHERE account=?1 AND region=?2 AND id=?3",

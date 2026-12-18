@@ -11,6 +11,7 @@ mod documents;
 mod calendar;
 mod automation;
 mod associations;
+mod compliance;
 mod inventory;
 mod sync;
 mod inventory_export;
@@ -89,6 +90,7 @@ fn handle_inner(
     let mut tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
+        "PutComplianceItems" | "ListComplianceItems" | "ListComplianceSummaries" | "ListResourceComplianceSummaries" => compliance::handle(&tx,ctx,action,input)?,
         "DescribeEffectiveInstanceAssociations" | "DescribeInstanceAssociationsStatus" | "UpdateAssociationStatus"
         | "CreateAssociation" | "CreateAssociationBatch" | "UpdateAssociation" | "DeleteAssociation"
         | "DescribeAssociation" | "ListAssociations" | "ListAssociationVersions" | "StartAssociationsOnce"
