@@ -148,6 +148,11 @@ pub mod logs;
 #[cfg(any(feature = "logs", feature = "cloudfront"))]
 const CLOUDFRONT_LOG_FIELDS: &str = "date time x-edge-location sc-bytes c-ip cs-method cs(Host) cs-uri-stem sc-status cs(Referer) cs(User-Agent) cs-uri-query cs(Cookie) x-edge-result-type x-edge-request-id x-host-header cs-protocol cs-bytes time-taken x-forwarded-for ssl-protocol ssl-cipher x-edge-response-result-type cs-protocol-version fle-status fle-encrypted-fields c-port time-to-first-byte x-edge-detailed-result-type sc-content-type sc-content-len sc-range-start sc-range-end";
 
+#[cfg(feature = "logs")]
+fn cloudfront_v2_fields() -> impl Iterator<Item = &'static str> {
+    CLOUDFRONT_LOG_FIELDS.split_whitespace().chain(["c-country", "cache-behavior-path-pattern"])
+}
+
 #[cfg(any(feature = "rds", feature = "elasticache"))]
 mod encrypted_storage;
 

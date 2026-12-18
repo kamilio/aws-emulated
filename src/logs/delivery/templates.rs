@@ -17,10 +17,7 @@ fn defaults(ctx: &Context, service: &str, kind: &str) -> Value {
         });
     }
     // CloudFront standard logging v2 includes two fields beyond the legacy header.
-    let fields = crate::CLOUDFRONT_LOG_FIELDS
-        .split_whitespace()
-        .chain(["c-country", "cache-behavior-path-pattern"])
-        .collect::<Vec<_>>();
+    let fields = crate::cloudfront_v2_fields().collect::<Vec<_>>();
     let mut config = json!({"recordFields":fields,"fieldDelimiter":"\t"});
     if kind == "S3" {
         config["s3DeliveryConfiguration"] = json!({"enableHiveCompatiblePath":false,"suffixPath":format!("AWSLogs/{}/CloudFront",ctx.account)});
@@ -58,6 +55,9 @@ pub(super) fn apply(
         return Err(validation(
             "CloudFront Parquet delivery requires an S3 destination.",
         ));
+    }
+    if parts[2] == "cloudfront" && destination["outputFormat"] == "parquet" {
+        return Err(Error::unsupported("CloudFront v2 Parquet encoding"));
     }
     let mut config = defaults(ctx, parts[2], kind);
     if parts[2] == "cloudfront"

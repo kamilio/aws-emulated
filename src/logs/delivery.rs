@@ -1,4 +1,4 @@
-//! Vended-log delivery configuration. This registry does not forward source events.
+//! Vended-log delivery configuration. CloudFront consumes these bindings for local v2 access logs.
 use super::*;
 mod templates;
 mod validation;

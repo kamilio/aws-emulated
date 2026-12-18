@@ -234,6 +234,8 @@ pub(super) fn snapshot(
     partition: &str,
     account: &str,
 ) -> Result<(), Error> {
+    #[cfg(feature = "logs")]
+    super::v2_logs::snapshot(db, doc, partition, account)?;
     let input: Option<String> = db.query_row("SELECT target FROM cloudfront_log_targets WHERE partition=?1 AND account=?2 AND distribution=?3",params![partition,account,text(doc,"Id")],|r|r.get(0)).optional()?;
     if let Some(input) = input {
         doc["_LoggingTarget"] = serde_json::from_str(&input)?;
@@ -265,6 +267,7 @@ pub(super) struct Record {
     ctx: Context,
     input: Value,
     standard: bool,
+    v2: Vec<Value>,
     realtime: Option<Value>,
     fields: Vec<String>,
     started: std::time::Instant,
@@ -285,7 +288,7 @@ impl Record {
         let standard=boolean(&logging["Enabled"]).unwrap_or(false) && doc["_LoggingTarget"].is_object();
         let at = chrono::Utc::now();
         let realtime=super::realtime_logs::capture(doc,uri,headers,peer);
-        if !standard && realtime.is_none() {return None;}
+        if !standard && realtime.is_none() && doc.get("_V2Logs").is_none() {return None;}
         let mut input = doc["_LoggingTarget"].clone();
         input["Operation"] = json!("Put");
         let prefix = text(logging, "Prefix").trim_matches('/');
@@ -315,6 +318,10 @@ impl Record {
             .map(|p| p.find('/').map(|i| &p[i..]).unwrap_or("/"))
             .unwrap_or(uri.path());
         fields[7] = encoded(path);
+        #[cfg(feature = "logs")]
+        let v2 = super::v2_logs::capture(doc, path, at.timestamp_millis());
+        #[cfg(not(feature = "logs"))]
+        let v2 = Vec::new();
         fields[9] = header(headers, "referer");
         fields[10] = header(headers, "user-agent");
         fields[11] = encoded(uri.query().unwrap_or_default());
@@ -345,6 +352,7 @@ impl Record {
             ctx: context(partition, account.clone()),
             input,
             standard,
+            v2,
             realtime,
             fields,
             started: std::time::Instant::now(),
@@ -356,7 +364,7 @@ impl Record {
         store: &Store,
         response: &Response,
         ready: bool,
-    ) -> Result<(Option<i64>, Vec<i64>, Vec<String>, std::time::Instant), Error> {
+    ) -> Result<(Vec<i64>, Vec<i64>, Vec<String>, std::time::Instant), Error> {
         self.fields[8] = response.status().as_u16().to_string();
         self.fields[13] = if response.status().as_u16() >= 400 {
             "Error"
@@ -382,7 +390,13 @@ impl Record {
             self.fields[32] = encoded(range.1);
         }
         let mut db=store.lock()?;let mut tx=db.transaction()?;
-        let id=if self.standard {Some(enqueue(&tx,&self.ctx,&self.input,Some(&json!(self.fields)),ready)?)}else{None};
+        let mut ids = Vec::new();
+        if self.standard || !self.v2.is_empty() {
+            let fields = json!(self.fields);
+            for target in self.standard.then_some(&self.input).into_iter().chain(&self.v2) {
+                ids.push(enqueue(&tx, &self.ctx, target, Some(&fields), ready)?);
+            }
+        }
         let realtime=if self.realtime.is_some() {
             let savepoint=tx.savepoint()?;
             match super::realtime_logs::enqueue(&savepoint,&self.ctx,self.realtime.as_ref(),&self.fields,ready) {
@@ -391,7 +405,7 @@ impl Record {
             }
         } else {vec![]};
         tx.commit()?;
-        Ok((id, realtime, self.fields, self.started))
+        Ok((ids, realtime, self.fields, self.started))
     }
 
     pub(super) fn finish(self, store: &std::sync::Arc<Store>, response: Response) -> Response {
@@ -402,12 +416,12 @@ impl Record {
             || response.status() == StatusCode::NOT_MODIFIED
             || response.body().is_end_stream();
         match self.capture(store, &response, false) {
-            Ok((id, realtime, fields, started)) => {
+            Ok((ids, realtime, fields, started)) => {
                 let (parts, body) = response.into_parts();
                 let mut body = LoggedBody {
                     body,
                     store: store.clone(),
-                    id,
+                    ids,
                     realtime,
                     completed: false,
                     fields,
@@ -436,7 +450,7 @@ impl Record {
 struct LoggedBody {
     body: axum::body::Body,
     store: std::sync::Arc<Store>,
-    id: Option<i64>,
+    ids: Vec<i64>,
     realtime: Vec<i64>,
     completed: bool,
     fields: Vec<String>,
@@ -446,22 +460,26 @@ struct LoggedBody {
 impl LoggedBody {
     fn complete(&mut self, error: Option<&str>) {
         if self.completed {return;}self.completed=true;
-        let id=self.id.take();
         self.fields[3] = self.bytes.to_string();
         self.fields[18] = format!("{:.6}", self.started.elapsed().as_secs_f64());
         if let Some(error) = error {
             self.fields[13] = "Error".into();
             self.fields[28] = error.into();
         }
-        let result = store_complete(&self.store, id, &self.realtime, &self.fields);
+        let result = store_complete(&self.store, &self.ids, &self.realtime, &self.fields);
         if let Err(error) = result {
             tracing::warn!(%error,"CloudFront standard log completion failed; provisional record retained");
         }
     }
 }
-fn store_complete(store: &Store, id: Option<i64>, realtime: &[i64], fields: &[String]) -> Result<(), Error> {
+fn store_complete(store: &Store, ids: &[i64], realtime: &[i64], fields: &[String]) -> Result<(), Error> {
     let mut db=store.lock()?;let tx=db.transaction()?;
-    if let Some(id)=id {tx.execute("UPDATE cloudfront_log_deliveries SET fields=?2,ready=1 WHERE id=?1 AND ready=0",params![id,json!(fields).to_string()])?;}
+    if !ids.is_empty() {
+        let row = json!(fields).to_string();
+        for id in ids {
+            tx.execute("UPDATE cloudfront_log_deliveries SET fields=?2,ready=1 WHERE id=?1 AND ready=0",params![id,row])?;
+        }
+    }
     tx.commit()?;
     // A failed realtime completion cannot roll back the standard-log record.
     super::realtime_logs::complete(&db,realtime,fields)?;
@@ -547,6 +565,12 @@ pub async fn deliver(
         }
         let ctx = context(&partition, account);
         let result=async {
+            if destination.5 == "V2" {
+                #[cfg(feature = "logs")]
+                return super::v2_logs::deliver(store, &ctx, id);
+                #[cfg(not(feature = "logs"))]
+                return Err(Error::new("ServiceDisabled","V2 log delivery requires Logs"));
+            }
             let Some(mut raw) = store.lock()?.query_row("SELECT input FROM cloudfront_log_deliveries WHERE id=?1",[id],|r|r.get::<_,String>(0)).optional()? else {return Ok(())};
             let mut input:Value=serde_json::from_str(&raw)?;
             if input["Data"].is_null() && let Some(fields)=fields {

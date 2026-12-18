@@ -1170,6 +1170,9 @@ impl Store {
                 document TEXT NOT NULL,tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,kind,name)
             );
+            CREATE INDEX IF NOT EXISTS logs_delivery_source_arn ON logs_delivery_resources(
+                account,json_extract(document,'$.resourceArns[0]')
+            ) WHERE kind='delivery-source';
             CREATE UNIQUE INDEX IF NOT EXISTS logs_delivery_pair ON logs_delivery_resources(
                 account,region,json_extract(document,'$.deliverySourceName'),json_extract(document,'$.deliveryDestinationArn')
             ) WHERE kind='delivery';
