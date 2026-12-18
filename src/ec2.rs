@@ -270,6 +270,7 @@ fn create_network_interface(db: &Connection, ctx: &Context, input: &Value) -> Re
         "PrivateIpAddresses",
         "Ipv6Addresses",
         "Ipv6Address",
+        "Ipv6Prefix",
         "TagSpecification",
     ] {
         let mut entries = if prefix == "SecurityGroupId" {
@@ -297,7 +298,9 @@ fn create_network_interface(db: &Connection, ctx: &Context, input: &Value) -> Re
             .as_object_mut()
             .expect("Query input")
             .retain(|key, _| !key.starts_with(&format!("{prefix}.")));
-        request[prefix] = json!(entries);
+        if prefix != "Ipv6Prefix" || !entries.is_empty() {
+            request[prefix] = json!(entries);
+        }
     }
     let prior: Option<(String, String)> = db.query_row(
         "SELECT request,response FROM ec2_interface_requests WHERE account=?1 AND region=?2 AND token=?3",

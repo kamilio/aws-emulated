@@ -148,6 +148,15 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
             data[format!("{prefix}.SecurityGroupId.{}", group_index + 1)] =
                 group["groupId"].clone();
         }
+        for (prefix_index, delegated) in interface["ipv6PrefixSet"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            data[format!("{prefix}.Ipv6Prefix.{}.Ipv6Prefix", prefix_index + 1)] =
+                delegated["ipv6Prefix"].clone();
+        }
         for (ip_index, ip) in interface["ipv6AddressesSet"]
             .as_array()
             .into_iter()

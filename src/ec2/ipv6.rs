@@ -302,9 +302,8 @@ pub(super) fn control(
                     }
                 } else if list(db, ctx, "network-interface")?.iter().any(|i| {
                     i["subnetId"] == resource["subnetId"]
-                        && i["ipv6AddressesSet"]
-                            .as_array()
-                            .is_some_and(|a| !a.is_empty())
+                        && ["ipv6AddressesSet", "ipv6PrefixSet"].iter()
+                            .any(|key| i[*key].as_array().is_some_and(|a| !a.is_empty()))
                 }) {
                     return Err(Error::new(
                         "DependencyViolation",
@@ -367,13 +366,50 @@ fn interface_addresses(
                 .map_err(|_| invalid("Invalid IPv6 address count"))
         })
         .transpose()?;
-    let limit = if let Some(id) = interface["attachment"]["instanceId"].as_str() {
+    let kind = if let Some(id) = interface["attachment"]["instanceId"].as_str() {
         let instance = load(db, ctx, "instance", id)?;
         aws_mock::ec2_catalog::types::get(text(&instance, "instanceType"))
-            .map_or(50, |kind| kind.ipv4 as usize)
     } else {
-        50
+        None
     };
+    let limit = kind.map_or(50, |kind| kind.ipv4 as usize);
+    let mut response = json!({"networkInterfaceId":id});
+    let mut prefixes = values(input, "Ipv6Prefix").into_iter().map(|value| {
+        value.parse::<Ipv6Net>().ok().filter(|net| net.prefix_len() == 80)
+            .map(|net| net.trunc().to_string()).ok_or_else(|| invalid("Expected an IPv6 /80 prefix"))
+    }).collect::<Result<Vec<_>, _>>()?;
+    let prefix_count = ipv6::prefix_count(input, !prefixes.is_empty())?;
+    if !prefixes.is_empty() || prefix_count > 0 {
+        prefixes.sort();
+        prefixes.dedup();
+        let mut held = interface["ipv6PrefixSet"].as_array().cloned().unwrap_or_default();
+        if action == "AssignIpv6Addresses" {
+            if kind.is_some_and(|kind| !kind.supports_prefix_delegation()) {
+                return Err(invalid("Prefix delegation requires a Nitro instance type"));
+            }
+            prefixes.retain(|p| !held.iter().any(|entry| entry["ipv6Prefix"] == *p));
+            let used = interface["ipv6AddressesSet"].as_array().map_or(0, Vec::len) + held.len();
+            if used.saturating_add(prefixes.len()).saturating_add(prefix_count) > limit {
+                return Err(Error::new("Ipv6AddressLimitExceeded", "Too many IPv6 addresses and prefixes"));
+            }
+            let subnet = load(db, ctx, "subnet", text(&interface, "subnetId"))?;
+            let added = ipv6::allocate_prefixes(db, ctx, &subnet, &prefixes, prefix_count)?;
+            held.extend(added.iter().map(|p| json!({"ipv6Prefix":p})));
+            response["assignedIpv6PrefixSet"] = json!(added);
+        } else {
+            prefixes.retain(|p| held.iter().any(|entry| entry["ipv6Prefix"] == *p));
+            held.retain(|entry| !prefixes.iter().any(|p| entry["ipv6Prefix"] == *p));
+            response["unassignedIpv6PrefixSet"] = json!(prefixes);
+        }
+        interface["ipv6PrefixSet"] = json!(held);
+        // The address allocator must see new prefixes within this same transaction.
+        save(db, ctx, "network-interface", id, &interface)?;
+        if requested.is_empty() && count.is_none() {
+            addresses::sync_interface(db, ctx, &interface)?;
+            return Ok(response);
+        }
+    }
+    let prefix_slots = interface["ipv6PrefixSet"].as_array().map_or(0, Vec::len);
     let held = interface["ipv6AddressesSet"]
         .as_array_mut()
         .ok_or_else(|| Error::internal("Missing IPv6 address list"))?;
@@ -395,7 +431,7 @@ fn interface_addresses(
             .len()
             .saturating_add(requested.len())
             .saturating_add(count.unwrap_or(0));
-        if total > limit {
+        if total.saturating_add(prefix_slots) > limit {
             return Err(Error::new(
                 "Ipv6AddressLimitExceeded",
                 "Too many IPv6 addresses on this interface",
@@ -427,5 +463,6 @@ fn interface_addresses(
     };
     save(db, ctx, "network-interface", id, &interface)?;
     addresses::sync_interface(db, ctx, &interface)?;
-    Ok(json!({"networkInterfaceId":id,key:changed}))
+    response[key] = json!(changed);
+    Ok(response)
 }

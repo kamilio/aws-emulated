@@ -770,6 +770,7 @@ async fn launch(
             key == "PrivateIpAddress"
                 || key.ends_with(".PrivateIpAddress")
                 || key.ends_with(".Ipv6Address")
+                || key.ends_with(".Ipv6Prefix")
                 || key.ends_with(".NetworkInterfaceId")
         })
     {
@@ -974,9 +975,14 @@ async fn launch(
                     }
                     (create_interface(&tx, ctx, &interface_input)?, true)
                 };
-                if interface["ipv6AddressesSet"]
-                    .as_array()
-                    .is_some_and(|addresses| addresses.len() > kind.ipv4 as usize)
+                if !kind.supports_prefix_delegation()
+                    && interface["ipv6PrefixSet"].as_array().is_some_and(|p| !p.is_empty())
+                {
+                    return Err(invalid("Prefix delegation requires a Nitro instance type"));
+                }
+                if interface["ipv6AddressesSet"].as_array().map_or(0, Vec::len)
+                    + interface["ipv6PrefixSet"].as_array().map_or(0, Vec::len)
+                    > kind.ipv4 as usize
                 {
                     return Err(Error::new(
                         "Ipv6AddressLimitExceeded",
@@ -1911,20 +1917,17 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                         "Instance type; use DescribeInstanceTypes for the local catalog",
                     )
                 })?;
-                if instance["networkInterfaceSet"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|interface| {
-                        interface["ipv6AddressesSet"]
-                            .as_array()
-                            .is_some_and(|addresses| addresses.len() > sizing.ipv4 as usize)
-                    })
-                {
-                    return Err(Error::new(
-                        "Ipv6AddressLimitExceeded",
-                        "Interface exceeds the new instance type's IPv6 address limit",
-                    ));
+                for interface in instance["networkInterfaceSet"].as_array().into_iter().flatten() {
+                    let prefixes = interface["ipv6PrefixSet"].as_array().map_or(0, Vec::len);
+                    if prefixes > 0 && !sizing.supports_prefix_delegation() {
+                        return Err(invalid("Prefix delegation requires a Nitro instance type"));
+                    }
+                    if interface["ipv6AddressesSet"].as_array().map_or(0, Vec::len) + prefixes > sizing.ipv4 as usize {
+                        return Err(Error::new(
+                            "Ipv6AddressLimitExceeded",
+                            "Interface exceeds the new instance type's IPv6 address limit",
+                        ));
+                    }
                 }
                 images::protect_instance(&tx, ctx, id)?;
                 let cores = instance["cpuOptions"]["coreCount"].as_u64().unwrap_or(0);

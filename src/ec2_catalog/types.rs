@@ -20,6 +20,11 @@ impl InstanceType {
         }
     }
 
+    pub fn supports_prefix_delegation(&self) -> bool {
+        // T2 is the only non-Nitro family in this catalog.
+        !self.name.starts_with("t2.")
+    }
+
     pub fn burstable(&self) -> bool {
         self.name.starts_with('t')
     }

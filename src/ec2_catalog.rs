@@ -104,12 +104,26 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
             "Specify IPv6 addresses or an IPv6 address count",
         ));
     }
+    let prefixes = indexed(input, "Ipv6Prefix")
+        .iter()
+        .map(|entry| required(entry, "Ipv6Prefix").map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    let prefix_count = ipv6::prefix_count(input, !prefixes.is_empty())?;
+    let delegated = !prefixes.is_empty() || prefix_count > 0;
+    if delegated && (count.is_some() || !requested_ipv6.is_empty()) {
+        return Err(Error::new("InvalidParameterCombination",
+            "Specify IPv6 addresses or prefixes when creating an interface"));
+    }
     let count = count.unwrap_or(usize::from(
-        requested_ipv6.is_empty() && subnet["assignIpv6AddressOnCreation"] == true,
+        !delegated && requested_ipv6.is_empty() && subnet["assignIpv6AddressOnCreation"] == true,
     ));
     let ipv6 = ipv6::allocate(db, ctx, &subnet, &requested_ipv6, count)?;
     let id = new_id("eni");
     let mut interface = json!({"networkInterfaceId":id,"connectionTrackingConfiguration":tracking,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(&primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==&primary})).collect::<Vec<_>>(),"ipv6AddressesSet":ipv6.iter().map(|ip|json!({"ipv6Address":ip})).collect::<Vec<_>>(),"tagSet":tags(input,"network-interface")?});
+    if delegated {
+        let blocks = ipv6::allocate_prefixes(db, ctx, &subnet, &prefixes, prefix_count)?;
+        interface["ipv6PrefixSet"] = json!(blocks.iter().map(|p| json!({"ipv6Prefix":p})).collect::<Vec<_>>());
+    }
     ipv6::apply_primary_ipv6(&mut interface, enable_primary_ipv6, primary_ipv6.as_deref())?;
     if let Some(arn) = subnet.get("outpostArn") {
         interface["outpostArn"] = arn.clone();
@@ -165,7 +179,6 @@ pub fn connection_tracking(current: &Value, input: &Value) -> Result<Value, Erro
 pub fn reject_unsupported_interface_fields(input: &Value) -> Result<(), Error> {
     for key in input.as_object().into_iter().flatten().map(|(key, _)| key) {
         if [
-            "Ipv6Prefix",
             "Ipv4Prefix",
             "Attachment.",
             "AssociatePublicIpAddress",
