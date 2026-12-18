@@ -8,6 +8,32 @@ from test_elasticache_streams import streams
 from test_elasticache_tls import TOKEN
 
 
+@pytest.mark.parametrize('streams', ['single', 'replicated', 'cluster'], indirect=True)
+def test_restart_retains_pending_tombstones_and_unread_backlog(streams):
+    connection = streams['connect']()
+    key = '{jobs}:restart-tombstones'
+    ids = [connection.xadd(key, {'payload': str(index)}, id=f'{index + 1}-0')
+           for index in range(3)]
+    connection.xgroup_create(key, 'workers', id='0')
+    connection.xreadgroup('workers', 'original', {key: '>'}, count=2)
+    assert connection.xdel(key, ids[0]) == 1
+    streams['process'].terminate()
+    streams['process'].wait(timeout=30)
+    streams['restart']()
+    ready(streams['api'], 'streams')
+    restored = streams['connect']()
+    assert restored.xpending(key, 'workers')['pending'] == 2
+    # Reading one's pending history retains the deleted ID with an empty payload.
+    assert restored.xreadgroup('workers', 'original', {key: '0'}) == [
+        [key.encode(), [(ids[0], {}), (ids[1], {b'payload': b'1'})]]]
+    claimed = restored.xautoclaim(key, 'workers', 'replacement', min_idle_time=0)
+    assert claimed == [b'0-0', [(ids[1], {b'payload': b'1'})], [ids[0]]]
+    assert restored.xpending(key, 'workers')['pending'] == 1
+    assert restored.xack(key, 'workers', ids[1]) == 1
+    assert restored.xreadgroup('workers', 'replacement', {key: '>'}) == [
+        [key.encode(), [(ids[2], {b'payload': b'2'})]]]
+
+
 @pytest.mark.parametrize('protocol', [2, 3])
 def test_pubsub_overlapping_subscriptions_and_unsubscribe_counts(streams, protocol):
     connection = streams['connect'](protocol)
