@@ -178,10 +178,10 @@ def test_source_vpc_dns_isolation_restart_and_reassignment(emulator, local_http)
     error('InvalidInput', foreign.create_health_check, CallerReference='foreign', HealthCheckConfig=check)
     api.update_health_check(HealthCheckId=identifier, HealthCheckSourceId=sources[1])
     wait_health(api, identifier, False)
-    assert local_http.paths == ['/']
+    assert local_http.paths == ['/'] * 8
     api.update_health_check(HealthCheckId=identifier, HealthCheckSourceId=sources[0])
     wait_health(api, identifier, True)
-    assert local_http.paths == ['/', '/']
+    assert local_http.paths == ['/'] * 16
 
 
 def test_source_idempotency_validation_and_reuse_after_delete(sources):

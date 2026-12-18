@@ -1,7 +1,8 @@
 import time
 import ssl
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from test_acm import certificate, material
@@ -18,6 +19,10 @@ def local_https(tmp_path):
     key_path.write_bytes(pair['PrivateKey'])
 
     class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.do_handshake()
+            super().setup()
+
         def do_GET(self):
             self.server.requests.append((self.path, self.headers['Host']))
             if self.path == '/slow-headers':
@@ -35,7 +40,10 @@ def local_https(tmp_path):
         def log_message(self, *args):
             pass
 
-    server = HTTPServer(('127.0.0.1', 0), Handler)
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 32
+
+    server = Server(('127.0.0.1', 0), Handler)
     server.status = 200
     server.body = b'service ready'
     server.requests = []
@@ -43,7 +51,8 @@ def local_https(tmp_path):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certificate_path, key_path)
     context.set_servername_callback(lambda connection, name, context: server.sni.append(name))
-    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server.socket = context.wrap_socket(server.socket, server_side=True,
+                                        do_handshake_on_connect=False)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -67,8 +76,8 @@ def test_self_signed_https_status_body_and_recovery(emulator, local_https, kind)
                                         HealthCheckConfig=config)['HealthCheck']['Id']
     wait_health(api, identifier, True)
     assert local_https.requests == [('/health?probe=route53',
-                                      f'127.0.0.1:{local_https.server_port}')]
-    assert local_https.sni == [None]
+                                      f'127.0.0.1:{local_https.server_port}')] * 8
+    assert local_https.sni == [None] * 8
     for status, body, expected in [
             (500, b'service ready', False),
             (200, b'service unavailable', kind == 'HTTPS'),
@@ -94,12 +103,12 @@ def test_https_sni_and_host_after_disabling_sni(emulator, local_https, name_only
         config['IPAddress'] = '127.0.0.1'
     identifier = api.create_health_check(CallerReference='sni', HealthCheckConfig=config)['HealthCheck']['Id']
     wait_health(api, identifier, True)
-    assert local_https.sni == ['service.test']
-    assert local_https.requests == [('/', f'service.test:{local_https.server_port}')]
+    assert local_https.sni == ['service.test'] * 8
+    assert local_https.requests == [('/', f'service.test:{local_https.server_port}')] * 8
     api.update_health_check(HealthCheckId=identifier, EnableSNI=False)
     wait_health(api, identifier, True)
-    assert local_https.sni == ['service.test', None]
-    assert local_https.requests == [('/', f'service.test:{local_https.server_port}')] * 2
+    assert Counter(local_https.sni) == {'service.test': 8, None: 8}
+    assert local_https.requests == [('/', f'service.test:{local_https.server_port}')] * 16
 
 
 def test_https_certificate_name_mismatch_retries_without_sni(emulator, local_https):
@@ -110,8 +119,8 @@ def test_https_certificate_name_mismatch_retries_without_sni(emulator, local_htt
         FullyQualifiedDomainName='other.test', EnableSNI=True,
         RequestInterval=10, FailureThreshold=1))['HealthCheck']['Id']
     wait_health(api, identifier, True)
-    assert local_https.sni == ['other.test', None]
-    assert local_https.requests == [('/', f'other.test:{local_https.server_port}')]
+    assert Counter(local_https.sni) == {'other.test': 8, None: 8}
+    assert local_https.requests == [('/', f'other.test:{local_https.server_port}')] * 8
 
 
 def test_local_https_drives_real_dns_failover_and_recovery(emulator, local_https):
@@ -148,7 +157,7 @@ def test_https_response_deadlines(emulator, local_https, path):
         Type='HTTPS_STR_MATCH', IPAddress='127.0.0.1', Port=local_https.server_port,
         ResourcePath=path, FailureThreshold=1, SearchString='ready'))['HealthCheck']['Id']
     wait_health(api, identifier, False)
-    assert local_https.requests == [(path, f'127.0.0.1:{local_https.server_port}')]
+    assert local_https.requests == [(path, f'127.0.0.1:{local_https.server_port}')] * 8
     report = api.get_health_check_last_failure_reason(
         HealthCheckId=identifier)['HealthCheckObservations'][0]['StatusReport']
     reason = 'response timed out' if path == '/slow-headers' else 'response body timed out'

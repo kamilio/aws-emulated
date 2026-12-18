@@ -182,14 +182,14 @@ fn due(store: &Store) -> Result<Vec<(String, Value)>, Error> {
     Ok(checks)
 }
 
-fn record(
-    store: &Store,
-    account: &str,
-    doc: &Value,
+struct Sample {
+    region: &'static str,
     result: Result<(), ProbeError>,
-    timings: &[(&str, Duration)],
-) -> Result<(), Error> {
-    let ok = result.is_ok();
+    timings: Vec<(&'static str, Duration)>,
+    time: chrono::DateTime<chrono::Utc>,
+}
+
+fn record(store: &Store, account: &str, doc: &Value, samples: Vec<Sample>) -> Result<(), Error> {
     let mut connection = store.lock()?;
     let db = connection.transaction()?;
     let id = required(doc, "Id")?;
@@ -198,52 +198,72 @@ fn record(
         params![account,id,doc["HealthCheckVersion"].as_i64()], |r| r.get::<_,String>(0)).optional()? else { return Ok(()) };
     let mut state: Value = serde_json::from_str(&raw)?;
     let config = &doc["HealthCheckConfig"];
-    let healthy = state["Healthy"].as_bool().unwrap_or(true);
-    let streak = if healthy == ok {
-        0
-    } else {
-        state["Streak"].as_u64().unwrap_or(0) + 1
-    };
-    let changed = streak >= config["FailureThreshold"].as_u64().unwrap();
-    state["Streak"] = json!(if changed { 0 } else { streak });
-    state["Healthy"] = json!(if changed { ok } else { healthy });
     let now = chrono::Utc::now();
     state["NextCheck"] =
         json!(now.timestamp_millis() + config["RequestInterval"].as_i64().unwrap() * 1000);
     state["CheckedTime"] = json!(now.to_rfc3339());
-    if let Err(error) = result {
-        state["LastFailureRegions"] = config["Regions"].clone();
-        state["LastFailureReason"] = json!(format!("Failure: {error}"));
-        state["LastFailureTime"] = state["CheckedTime"].clone();
+    let dimensions = json!([{"Name":"HealthCheckId","Value":id}]);
+    let mut metrics = Vec::new();
+    let mut healthy_count = 0;
+    let total = samples.len();
+    let failed = samples.iter().any(|sample| sample.result.is_err());
+    let mut failures = json!({});
+    for sample in samples {
+        let region = sample.region;
+        let ok = sample.result.is_ok();
+        // Adopt the shared streak when upgrading a check created before regional probes.
+        let previous = state["Checkers"].get(region).unwrap_or(&state);
+        let mut healthy = previous["Healthy"].as_bool().unwrap_or(true);
+        let mut streak = if healthy == ok {
+            0
+        } else {
+            previous["Streak"].as_u64().unwrap_or(0) + 1
+        };
+        if streak >= config["FailureThreshold"].as_u64().unwrap() {
+            healthy = ok;
+            streak = 0;
+        }
+        healthy_count += usize::from(healthy);
+        let time = sample.time.to_rfc3339();
+        let reason = sample.result.err().map(|error| format!("Failure: {error}"));
+        if let Some(message) = &reason {
+            failures[region] = json!({"Status":message,"CheckedTime":time});
+        } else if let Some(report) = state["Failures"].get(region) {
+            failures[region] = report.clone();
+        }
+        let status = if healthy ^ (config["Inverted"] == true) {
+            "Success: local health check is healthy"
+        } else {
+            reason
+                .as_deref()
+                .unwrap_or("Failure: local health check is unhealthy")
+        };
+        state["Checkers"][region] = json!({"Healthy":healthy,"Streak":streak,
+            "Report":{"Status":status,"CheckedTime":time}});
+        if config["MeasureLatency"] == true {
+            for (name, elapsed) in sample.timings {
+                let mut metric = json!({"MetricName":name,"Value":elapsed.as_secs_f64()*1000.0,
+                    "Unit":"Milliseconds","Timestamp":sample.time.timestamp_millis() as f64 / 1000.0,"Dimensions":dimensions});
+                metrics.push(metric.clone());
+                metric["Dimensions"] = json!([dimensions[0], {"Name":"Region","Value":region}]);
+                metrics.push(metric);
+            }
+        }
     }
+    if failed {
+        state["Failures"] = failures;
+    }
+    // Route 53 considers an endpoint healthy only when more than 18% agree.
+    let healthy = healthy_count * 100 > total * 18;
+    state["Healthy"] = json!(healthy);
     db.execute(
         "UPDATE route53_health_checks SET internal=?3 WHERE account=?1 AND id=?2",
         params![account, id, state.to_string()],
     )?;
-    let healthy = (state["Healthy"] == true) ^ (config["Inverted"] == true);
     let timestamp = now.timestamp_millis() as f64 / 1000.0;
-    let dimensions = json!([{"Name":"HealthCheckId","Value":id}]);
-    let mut metrics = vec![
-        json!({"MetricName":"HealthCheckStatus","Value":u8::from(healthy),"Unit":"None","Timestamp":timestamp,"Dimensions":dimensions}),
-        json!({"MetricName":"HealthCheckPercentageHealthy","Value":if healthy {100} else {0},"Unit":"Percent","Timestamp":timestamp,"Dimensions":dimensions}),
-    ];
-    if config["MeasureLatency"] == true {
-        for (name, elapsed) in timings {
-            let sample = json!({"MetricName":name,"Value":elapsed.as_secs_f64()*1000.0,"Unit":"Milliseconds","Timestamp":timestamp,"Dimensions":dimensions});
-            for region in health::CHECKER_REGIONS {
-                if config["Regions"]
-                    .as_array()
-                    .is_some_and(|rs| !rs.iter().any(|r| r == region))
-                {
-                    continue;
-                }
-                let mut regional = sample.clone();
-                regional["Dimensions"] = json!([dimensions[0], {"Name":"Region","Value":region}]);
-                metrics.push(regional);
-            }
-            metrics.push(sample);
-        }
-    }
+    let status = healthy ^ (config["Inverted"] == true);
+    metrics.push(json!({"MetricName":"HealthCheckStatus","Value":u8::from(status),"Unit":"None","Timestamp":timestamp,"Dimensions":dimensions}));
+    metrics.push(json!({"MetricName":"HealthCheckPercentageHealthy","Value":healthy_count as f64 * 100.0 / total as f64,"Unit":"Percent","Timestamp":timestamp,"Dimensions":dimensions}));
     let ctx = Context {
         account: account.to_owned(),
         region: "us-east-1".into(),
@@ -293,9 +313,24 @@ pub async fn monitor(store: Arc<Store>) {
                     let store = store.clone();
                     tasks.spawn(async move {
                         let config = &doc["HealthCheckConfig"];
-                        let mut timings = Vec::with_capacity(3);
-                        let result = probe(&client, &store, &account, config, &mut timings).await;
-                        if let Err(error) = record(&store, &account, &doc, result, &timings) {
+                        let regions = health::CHECKER_REGIONS.into_iter().filter(|region| {
+                            config["Regions"]
+                                .as_array()
+                                .is_none_or(|selected| selected.iter().any(|r| r == *region))
+                        });
+                        let samples = futures_util::future::join_all(regions.map(|region| async {
+                            let mut timings = Vec::with_capacity(3);
+                            let result =
+                                probe(&client, &store, &account, config, &mut timings).await;
+                            Sample {
+                                region,
+                                result,
+                                timings,
+                                time: chrono::Utc::now(),
+                            }
+                        }))
+                        .await;
+                        if let Err(error) = record(&store, &account, &doc, samples) {
                             tracing::warn!(%error,"Failed to store Route 53 health check");
                         }
                         key

@@ -20,14 +20,18 @@ def local_http():
             if self.path == '/slow':
                 self.server.started.set()
                 self.server.release.wait(timeout=5)
-            self.send_response(self.server.status)
+            status = self.server.status
+            self.send_response(status() if callable(status) else status)
             self.end_headers()
             self.wfile.write(self.server.body)
 
         def log_message(self, *args):
             pass
 
-    server = HTTPServer(('127.0.0.1', 0), Handler)
+    class Server(HTTPServer):
+        request_queue_size = 32
+
+    server = Server(('127.0.0.1', 0), Handler)
     server.status = 200
     server.body = b'service ready'
     server.paths = []
@@ -239,7 +243,7 @@ def test_consecutive_samples_survive_restart_and_recover_without_updates(emulato
         Type='HTTP', IPAddress='127.0.0.1', Port=local_http.server_port,
         RequestInterval=10, FailureThreshold=2))['HealthCheck']['Id']
     wait_health(api, identifier, True)
-    assert local_http.paths == ['/']
+    assert local_http.paths == ['/'] * 8
     failure = api.get_health_check_last_failure_reason(
         HealthCheckId=identifier)['HealthCheckObservations'][0]['StatusReport']
     assert 'HTTP 503' in failure['Status']
@@ -249,10 +253,10 @@ def test_consecutive_samples_survive_restart_and_recover_without_updates(emulato
     assert api.get_health_check_last_failure_reason(
         HealthCheckId=identifier)['HealthCheckObservations'][0]['StatusReport'] == failure
     wait_health(api, identifier, False, timeout=14)
-    assert local_http.paths == ['/'] * 2
+    assert local_http.paths == ['/'] * 16
     local_http.status = 200
     wait_health(api, identifier, True, timeout=24)
-    assert local_http.paths == ['/'] * 4
+    assert local_http.paths == ['/'] * 32
     assert api.get_health_check_last_failure_reason(
         HealthCheckId=identifier)['HealthCheckObservations'][0]['IPAddress'] == '127.0.0.1'
 

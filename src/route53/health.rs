@@ -594,7 +594,7 @@ pub(super) fn dispatch(
                 internal.as_object_mut().unwrap().remove("LastKnownHealthy");
             }
             if next.get("Port").is_some() {
-                for key in ["Healthy", "Streak", "CheckedTime", "NextCheck"] {
+                for key in ["Healthy", "Streak", "Checkers", "CheckedTime", "NextCheck"] {
                     internal.as_object_mut().unwrap().remove(key);
                 }
             }
@@ -616,7 +616,13 @@ pub(super) fn dispatch(
             let (doc, internal) = load(db, ctx, identifier)?;
             let failure = *operation == "lastfailurereason";
             let time = &internal[if failure { "LastFailureTime" } else { "CheckedTime" }];
-            let observations = if time.is_null() {
+            let observations = if let Some(checkers) = internal[if failure { "Failures" } else { "Checkers" }].as_object() {
+                CHECKER_REGIONS.into_iter().filter_map(|region| {
+                    let checker = checkers.get(region)?;
+                    let report = if failure { checker } else { &checker["Report"] };
+                    Some(json!({"IPAddress":"127.0.0.1","Region":region,"StatusReport":report}))
+                }).collect()
+            } else if time.is_null() {
                 vec![]
             } else {
                 let status = if !failure && ok {
@@ -629,7 +635,7 @@ pub(super) fn dispatch(
                 let config = &doc["HealthCheckConfig"];
                 let report = json!({"Status": status, "CheckedTime": time});
                 if config.get("Port").is_some() {
-                    // Each configured checker shares the single local endpoint sample.
+                    // Disabled checks and snapshots predating regional observations.
                     let regions = if failure {
                         &internal["LastFailureRegions"]
                     } else {
