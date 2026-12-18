@@ -113,7 +113,7 @@ fn config(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             }
             out["EndpointType"] = endpoint.clone();
         }
-        if private && input.get("IPAddress").is_none() {
+        if input.get("IPAddress").is_none() {
             let name = required(input, "FullyQualifiedDomainName")?;
             Name::from_ascii(name).map_err(|_| invalid("Invalid FullyQualifiedDomainName"))?;
         } else {

@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from test_route53 import change, client
+from test_route53 import change, client, record
 from test_route53_dns import query, start, values
 from test_route53_failover import failover
 
@@ -78,6 +78,31 @@ def test_local_tcp_connect_failure_and_recovery(emulator, local_http):
             HealthCheckId=identifier)['HealthCheckObservations']
     api.update_health_check(HealthCheckId=identifier, Port=local_http.server_port)
     wait_health(api, identifier, True)
+
+
+@pytest.mark.parametrize('kind', ['TCP', 'HTTP', 'HTTP_STR_MATCH'])
+def test_public_name_only_health_follows_dns_changes(emulator, local_http, kind):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='public-health.test',
+                                 CallerReference='public-health')['HostedZone']['Id']
+    name = 'app.public-health.test'
+    config = dict(Type=kind, FullyQualifiedDomainName=name, Port=local_http.server_port,
+                  RequestInterval=10, FailureThreshold=1)
+    if kind == 'HTTP_STR_MATCH':
+        config['SearchString'] = 'ready'
+    check = api.create_health_check(CallerReference=kind,
+                                   HealthCheckConfig=config)['HealthCheck']
+    assert 'IPAddress' not in check['HealthCheckConfig']
+    identifier = check['Id']
+    wait_health(api, identifier, False)
+    # DNS changes alone must affect subsequent samples, without updating the check.
+    for address, expected in [('127.0.0.1', True), ('192.0.2.1', False),
+                              ('127.0.0.1', True)]:
+        change(api, zone, ('UPSERT', record(name, values=(address,))))
+        wait_health(api, identifier, expected, timeout=15)
+        if expected and kind != 'TCP':
+            assert local_http.host == f'{name}:{local_http.server_port}'
 
 
 @pytest.mark.parametrize('kind', ['HTTP', 'HTTP_STR_MATCH'])

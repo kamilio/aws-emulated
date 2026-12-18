@@ -1,28 +1,32 @@
 use super::*;
 
-// Resolve names only through the source VPC's DNS view. The native transport
+// Resolve names through the public or source VPC's DNS view. The native transport
 // always connects to loopback, never to an arbitrary answer or the host resolver.
 pub(super) fn reachable(store: &Store, account: &str, config: &Value) -> Result<bool, Error> {
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
     let db = store.lock()?;
-    let source = db.query_row(
+    let scope = if let Some(source_id) = config.get("HealthCheckSourceId") {
+        let source = db.query_row(
         "SELECT json_extract(document,'$.HealthCheckSourceConfig.VpcId'), json_extract(internal,'$.RemoteRegion')
          FROM route53_health_sources WHERE account=?1 AND id=?2
          AND json_extract(document,'$.HealthCheckSourceStatus')='CREATE_COMPLETED'",
-        params![account,required(config,"HealthCheckSourceId")?],
+        params![account,source_id.as_str()],
         |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?;
-    let Some((vpc, remote)) = source else {
-        return Ok(false);
+        let Some((vpc, remote)) = source else {
+            return Ok(false);
+        };
+        let region = match remote {
+            Some(region) => region,
+            None => db.query_row(
+                "SELECT region FROM ec2_resources WHERE account=?1 AND kind='vpc' AND id=?2",
+                params![account, vpc],
+                |r| r.get(0),
+            )?,
+        };
+        Some((region, vpc))
+    } else {
+        None
     };
-    let region = match remote {
-        Some(region) => region,
-        None => db.query_row(
-            "SELECT region FROM ec2_resources WHERE account=?1 AND kind='vpc' AND id=?2",
-            params![account, vpc],
-            |r| r.get(0),
-        )?,
-    };
-    let scope = (region, vpc);
     if let Some(address) = config.get("IPAddress") {
         return Ok(address == "127.0.0.1");
     }
@@ -36,8 +40,8 @@ pub(super) fn reachable(store: &Store, account: &str, config: &Value) -> Result<
         false,
         &db,
         account,
-        Some(&scope),
-        true,
+        scope.as_ref(),
+        scope.is_some(),
         &request,
         &mut answer,
     )?;

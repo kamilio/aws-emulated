@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 from test_acm import certificate, material
+from test_route53 import record
 from test_route53_local_health import change, client, failover, query, start, values, wait_health
 
 
@@ -79,13 +80,19 @@ def test_self_signed_https_status_body_and_recovery(emulator, local_https, kind)
         wait_health(api, identifier, expected)
 
 
-def test_https_sni_and_host_after_disabling_sni(emulator, local_https):
+@pytest.mark.parametrize('name_only', [False, True])
+def test_https_sni_and_host_after_disabling_sni(emulator, local_https, name_only):
     _, endpoint, _ = emulator()
     api = client(endpoint)
-    identifier = api.create_health_check(CallerReference='sni', HealthCheckConfig=dict(
-        Type='HTTPS', IPAddress='127.0.0.1', Port=local_https.server_port,
-        FullyQualifiedDomainName='service.test', EnableSNI=True,
-        RequestInterval=10, FailureThreshold=1))['HealthCheck']['Id']
+    config = dict(Type='HTTPS', Port=local_https.server_port,
+                  FullyQualifiedDomainName='service.test', EnableSNI=True,
+                  RequestInterval=10, FailureThreshold=1)
+    if name_only:
+        zone = api.create_hosted_zone(Name='service.test', CallerReference='sni')['HostedZone']['Id']
+        change(api, zone, ('CREATE', record('service.test', values=('127.0.0.1',))))
+    else:
+        config['IPAddress'] = '127.0.0.1'
+    identifier = api.create_health_check(CallerReference='sni', HealthCheckConfig=config)['HealthCheck']['Id']
     wait_health(api, identifier, True)
     assert local_https.sni == ['service.test']
     assert local_https.requests == [('/', f'service.test:{local_https.server_port}')]

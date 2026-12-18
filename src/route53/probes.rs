@@ -198,7 +198,8 @@ pub async fn monitor(store: Arc<Store>) {
                     let store = store.clone();
                     tasks.spawn(async move {
                         let config = &doc["HealthCheckConfig"];
-                        let reachable = config.get("HealthCheckSourceId").is_none()
+                        let reachable = (config.get("HealthCheckSourceId").is_none()
+                            && config.get("IPAddress").is_some())
                             || source_network::reachable(&store, &account, config).unwrap_or(false);
                         let ok = reachable && probe(&client, config).await.unwrap_or(false);
                         if let Err(error) = record(&store, &account, &doc, ok) {
