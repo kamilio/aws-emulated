@@ -1045,6 +1045,8 @@ impl Store {
         );")?;
         #[cfg(feature = "rds")]
         crate::rds::events::initialize(&connection)?;
+        #[cfg(feature = "rds")]
+        connection.execute_batch("CREATE INDEX IF NOT EXISTS rds_pending_maintenance ON rds_resources(account,region,kind,name) WHERE json_array_length(document,'$.Local.PendingMaintenanceActions')>0 AND kind IN ('cluster','db')")?;
         // Preserve pending PostgreSQL output when Logs is temporarily omitted.
         #[cfg(feature = "rds")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS rds_log_sources (

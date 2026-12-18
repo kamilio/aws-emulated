@@ -243,11 +243,12 @@ fn create(
     let group = load(db, ctx, "cluster-pg", &group_name)?;
     if group["DBParameterGroupFamily"] != family { return Err(invalid("Parameter group family must match the database engine version")); }
     let settings = parameters::settings(&group)?;
+    let (backup_window, maintenance_window) = maintenance::windows::defaults(text(input, "PreferredBackupWindow"), text(input, "PreferredMaintenanceWindow"))?;
     let mut doc = json!({"DBClusterIdentifier":name,"DBClusterArn":arn(ctx,"cluster",&name),"DbClusterResourceId":format!("cluster-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),
         "Status":"creating","Engine":engine,"EngineVersion":if engine == "aurora-mysql" {text(input,"EngineVersion").or_else(||snapshot.and_then(|doc|text(doc,"EngineVersion"))).unwrap_or(version)} else {version},"EngineMode":text(input,"EngineMode").unwrap_or("provisioned"),"MasterUsername":username,"DatabaseName":database,
         "Endpoint":runtime.host,"ReaderEndpoint":readers::endpoint_address(runtime).map(|ip|ip.to_string()).unwrap_or_else(||runtime.host.clone()),"Port":port,"HostedZoneId":"LOCAL","DBClusterMembers":[],"VpcSecurityGroups":[],"AvailabilityZones":[],
         "DBClusterParameterGroup":group_name,"BackupRetentionPeriod":crate::rds::backups::retention(input,1)?,"AllocatedStorage":1,"StorageEncrypted":false,"IAMDatabaseAuthenticationEnabled":false,"MultiAZ":false,
-        "PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),
+        "PreferredBackupWindow":backup_window,"PreferredMaintenanceWindow":maintenance_window,
         "AssociatedRoles":[],"EnabledCloudwatchLogsExports":[],"PendingModifiedValues":{},"NetworkType":"IPV4","ClusterCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
     if let Some(value) = text(input,"ClusterScalabilityType") { doc["ClusterScalabilityType"] = json!(value); }
@@ -1044,6 +1045,10 @@ pub(super) async fn dispatch(
             return Ok(json!({"DBCluster":public(doc)}));
         }
         if action == "ModifyDBCluster" {
+            maintenance::windows::validate(
+                text(input, "PreferredBackupWindow").unwrap_or(required(&doc, "PreferredBackupWindow")?),
+                text(input, "PreferredMaintenanceWindow").unwrap_or(required(&doc, "PreferredMaintenanceWindow")?),
+            )?;
             if !matches!(text(&doc, "Status"), Some("available" | "stopped")) {
                 return Err(state_error("Cluster must be available or stopped"));
             }

@@ -88,6 +88,8 @@ fn write(out: &mut String, parent: &str, key: &str, value: &Value) {
             let item = match key {
                 "AvailableCapacityPerAvailabilityZoneList" => "AvailableCapacityPerAvailabilityZone",
                 "DBInstanceAutomatedBackupsReplications" => "DBInstanceAutomatedBackupsReplication",
+                "PendingMaintenanceActions" => "ResourcePendingMaintenanceActions",
+                "PendingMaintenanceActionDetails" => "PendingMaintenanceAction",
                 "Events" => "Event",
                 "ExportTasks" => "ExportTask",
                 "EventSubscriptionsList" => "EventSubscription",

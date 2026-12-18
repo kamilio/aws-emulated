@@ -122,9 +122,9 @@ def test_aurora_failover_and_snapshot_events(emulator, postgres):
 
 @pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_MYSQL') != '1', reason='Requires native MySQL')
 def test_mysql_events(emulator, mysql):
-    from test_rds_mysql import create
+    from test_rds_mysql import client as mysql_client, create
     _, endpoint, _ = emulator('--mysql-server', mysql[0], '--mysql-client', mysql[1])
-    api = client(endpoint)
+    api = mysql_client(endpoint)
     create(api)
     api.stop_db_instance(DBInstanceIdentifier='application')
     api.start_db_instance(DBInstanceIdentifier='application')

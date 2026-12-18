@@ -467,6 +467,7 @@ impl Databases {
                 .collect::<Result<Vec<_>, _>>()?
         };
         let mut live = self.children.lock().await;
+        maintenance::reconcile(store)?;
         multi_az::reconcile(self,store,&mut live).await?;
         global::recover(self, store, &mut live).await?;
         clusters::delete_pending(self, store, &mut live).await?;
@@ -1228,6 +1229,10 @@ pub async fn dispatch_discovered(
         "ModifyDBInstance" => {
             let name = instance_name(ctx, required(input, "DBInstanceIdentifier")?)?;
             let mut document = load(&*store.lock()?, ctx, "db", &name)?;
+            maintenance::windows::validate(
+                text(input, "PreferredBackupWindow").unwrap_or(required(&document, "PreferredBackupWindow")?),
+                text(input, "PreferredMaintenanceWindow").unwrap_or(required(&document, "PreferredMaintenanceWindow")?),
+            )?;
             if read_replicas::is_replica(&document) && input.as_object().unwrap().keys().any(|key| !matches!(key.as_str(), "Action"|"Version"|"DBInstanceIdentifier"|"ApplyImmediately"|"DeletionProtection"|"AutoMinorVersionUpgrade"|"CopyTagsToSnapshot"|"PubliclyAccessible")) {
                 return Err(Error::unsupported("Modify read replica settings after promotion"));
             }
@@ -1791,7 +1796,8 @@ fn create(
             .map_err(runtime_error)?
             .port()
     };
-    let mut document = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),"DBInstanceStatus":"creating","DBInstanceClass":class,"Engine":engine,"EngineVersion":version,"MasterUsername":username,"DBName":database,"AllocatedStorage":storage,"StorageType":storage_type,"StorageEncrypted":false,"BackupRetentionPeriod":0,"MultiAZ":false,"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"DBParameterGroups":[{"DBParameterGroupName":group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":[],"DBSecurityGroups":[],"OptionGroupMemberships":[],"PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"LicenseModel":if engine == "mysql" {"general-public-license"} else {"postgresql-license"},"NetworkType":"IPV4","MaxAllocatedStorage":0,"InstanceCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    let (backup_window, maintenance_window) = maintenance::windows::defaults(text(input, "PreferredBackupWindow"), text(input, "PreferredMaintenanceWindow"))?;
+    let mut document = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),"DBInstanceStatus":"creating","DBInstanceClass":class,"Engine":engine,"EngineVersion":version,"MasterUsername":username,"DBName":database,"AllocatedStorage":storage,"StorageType":storage_type,"StorageEncrypted":false,"BackupRetentionPeriod":0,"MultiAZ":false,"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"DBParameterGroups":[{"DBParameterGroupName":group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":[],"DBSecurityGroups":[],"OptionGroupMemberships":[],"PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"LicenseModel":if engine == "mysql" {"general-public-license"} else {"postgresql-license"},"NetworkType":"IPV4","MaxAllocatedStorage":0,"InstanceCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredBackupWindow":backup_window,"PreferredMaintenanceWindow":maintenance_window,"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
     certificates::apply(db, ctx, input, &mut document)?;
     if loopback {
         document["Endpoint"]["Address"] = json!(loopback_address(port)?);

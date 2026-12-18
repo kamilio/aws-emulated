@@ -356,6 +356,7 @@ fn create(
         .local_addr()
         .map_err(runtime_error)?
         .port();
+    maintenance::windows::validate(required(&cluster, "PreferredBackupWindow")?, text(input, "PreferredMaintenanceWindow").unwrap_or(required(&cluster, "PreferredMaintenanceWindow")?))?;
     let mut doc = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),
         "DBInstanceStatus":"creating","DBClusterIdentifier":cluster["DBClusterIdentifier"],"DBInstanceClass":class,"Engine":cluster["Engine"],"EngineVersion":cluster["EngineVersion"],
         "MasterUsername":cluster["MasterUsername"],"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"AvailabilityZone":zone,"PromotionTier":tier(input,1)?,
@@ -624,6 +625,7 @@ pub(super) async fn dispatch(
         ));
     }
     if action == "ModifyDBInstance" {
+        maintenance::windows::validate(required(&cluster, "PreferredBackupWindow")?, text(input, "PreferredMaintenanceWindow").unwrap_or(required(&doc, "PreferredMaintenanceWindow")?))?;
         if doc["DBInstanceStatus"] != "available" || cluster["Status"] != "available" {
             return Err(state_error("Member and cluster must be available"));
         }

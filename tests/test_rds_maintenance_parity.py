@@ -1,11 +1,11 @@
-"""Native resources have no AWS-managed maintenance source or opt-in to apply."""
+"""User parameter changes do not create provider maintenance notices."""
 import os
 
 import pytest
 
 from test_rds import client, error
 from test_rds_instances import postgres, sql as postgres_sql
-from test_rds_mysql import mysql, sql as mysql_sql
+from test_rds_mysql import client as mysql_client, mysql, sql as mysql_sql
 
 
 @pytest.mark.parametrize('engine', ['postgres', 'mysql', 'aurora-postgresql', 'aurora-mysql'])
@@ -17,7 +17,7 @@ def test_native_maintenance_is_separate_from_pending_parameters(emulator, reques
     binaries = request.getfixturevalue('mysql' if is_mysql else 'postgres')
     arguments = ('--mysql-server', binaries[0], '--mysql-client', binaries[1]) if is_mysql else ('--postgres-bin', str(binaries))
     process, endpoint, state = emulator(*arguments)
-    api = client(endpoint)
+    api = mysql_client(endpoint) if is_mysql else client(endpoint)
     cluster = engine.startswith('aurora-')
     name = 'maintenance-parity'
     version = api.describe_db_engine_versions(Engine=engine)['DBEngineVersions'][0]

@@ -1,6 +1,8 @@
 //! AWS-managed maintenance is separate from user-requested pending modifications.
-//! No managed OS/hardware/engine patch source is configured by the native runtime.
+//! Local.PendingMaintenanceActions holds simulated provider notices, never user changes.
+pub(super) mod windows;
 use super::*;
+use chrono::{DateTime, Utc};
 
 fn missing_resource() -> Error {
     let mut error = Error::new("ResourceNotFoundFault", "RDS resource does not exist");
@@ -28,6 +30,137 @@ fn resource_exists(db: &Connection, ctx: &Context, identifier: &str) -> Result<(
     }
     Ok(())
 }
+
+fn schedule(detail: &mut Value, window: &str) -> Result<Option<DateTime<Utc>>, Error> {
+    let mut date = detail
+        .get("ForcedApplyDate")
+        .map(backups::time)
+        .transpose()?;
+    for key in ["AutoAppliedAfterDate", "LocalOptInTime"] {
+        if let Some(value) = detail.get(key) {
+            let next = windows::next(window, backups::time(value)?)?;
+            date = Some(date.map_or(next, |forced| forced.min(next)));
+        }
+    }
+    if let Some(date) = date {
+        detail["CurrentApplyDate"] = json!(date.to_rfc3339());
+    } else {
+        detail.as_object_mut().unwrap().remove("CurrentApplyDate");
+    }
+    Ok(date)
+}
+
+fn response(identifier: &str, mut details: Vec<Value>) -> Value {
+    for item in &mut details {
+        item.as_object_mut().unwrap().remove("LocalOptInTime");
+    }
+    json!({"ResourceIdentifier":identifier,"PendingMaintenanceActionDetails":details})
+}
+
+// Both the native monitor and API requests advance the same persisted queue.
+// Updating just the local field keeps snapshots and user modifications separate.
+fn pending(
+    db: &Connection,
+    scope: Option<&Context>,
+    request: Option<&Value>,
+) -> Result<Vec<Value>, Error> {
+    let now = Utc::now();
+    let mut query = db.prepare_cached(
+        "WITH notices AS MATERIALIZED (SELECT rowid,kind,name,json_extract(document,'$.Local.PendingMaintenanceActions'),
+         json_extract(document,'$.PreferredMaintenanceWindow'),
+         CASE kind WHEN 'db' THEN json_extract(document,'$.DBInstanceArn') ELSE json_extract(document,'$.DBClusterArn') END,
+         CASE kind WHEN 'db' THEN json_extract(document,'$.DBInstanceStatus') ELSE json_extract(document,'$.Status') END
+         FROM rds_resources WHERE json_array_length(document,'$.Local.PendingMaintenanceActions')>0 AND kind IN ('cluster','db')
+         AND (?1 IS NULL OR (account=?1 AND region=?2)) ORDER BY account,region,kind,name) SELECT * FROM notices")?;
+    let mut rows = query.query(params![scope.map(|c| &c.account), scope.map(|c| &c.region)])?;
+    let mut results = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let kind: String = row.get(1)?;
+        let name: String = row.get(2)?;
+        let mut details: Vec<Value> = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        let window = row
+            .get::<_, Option<String>>(4)?
+            .unwrap_or_else(|| "sun:01:00-sun:01:30".into());
+        let identifier: String = row.get(5)?;
+        let available = row.get::<_, String>(6)? == "available";
+        let target = request.filter(|req| req["ResourceIdentifier"] == identifier);
+        let mut completed = Vec::new();
+        let mut applied = None;
+        for detail in &mut details {
+            let action = required(detail, "Action")?.to_owned();
+            if schedule(detail, &window)?.is_some_and(|d| d <= now) && available {
+                completed.push(action);
+                continue;
+            }
+            if let Some(req) = target.filter(|req| req["ApplyAction"] == action) {
+                if !available {
+                    return Err(Error::new(
+                        if kind == "db" {
+                            "InvalidDBInstanceState"
+                        } else {
+                            "InvalidDBClusterStateFault"
+                        },
+                        "Maintenance requires an available resource",
+                    ));
+                }
+                let opt = required(req, "OptInType")?;
+                let fields = detail.as_object_mut().unwrap();
+                fields.remove("LocalOptInTime");
+                if opt == "undo-opt-in" {
+                    fields.remove("OptInStatus");
+                } else {
+                    detail["OptInStatus"] = json!(opt);
+                    if opt == "next-maintenance" {
+                        detail["LocalOptInTime"] = json!(now.to_rfc3339());
+                    }
+                }
+                schedule(detail, &window)?;
+                if opt == "immediate" {
+                    detail["CurrentApplyDate"] = json!(now.to_rfc3339());
+                    applied = Some(action);
+                }
+            }
+        }
+        let original = details.len();
+        details.retain(|d| !completed.iter().any(|a| d["Action"] == *a));
+        if let Some(req) = target
+            && !details.iter().any(|d| d["Action"] == req["ApplyAction"])
+        {
+            return Err(invalid("No matching pending maintenance action"));
+        }
+        if scope.is_some() && !details.is_empty() && (request.is_none() || target.is_some()) {
+            results.push(response(&identifier, details.clone()));
+        }
+        if let Some(action) = applied {
+            details.retain(|d| d["Action"] != action);
+            completed.push(action);
+        }
+        if original != details.len() || target.is_some() {
+            let source = if kind == "db" {
+                "db-instance"
+            } else {
+                "db-cluster"
+            };
+            for action in completed {
+                db.execute("INSERT INTO rds_events(account,region,source,name,arn,time,category,message)
+                  SELECT account,region,?2,name,?3,?4,'maintenance',?5 FROM rds_resources WHERE rowid=?1",
+                  params![id,source,identifier,now.timestamp_millis(),format!("Simulated {action} completed for {name}")])?;
+            }
+            db.execute("UPDATE rds_resources SET document=json_set(document,'$.Local.PendingMaintenanceActions',json(?2)) WHERE rowid=?1",params![id,serde_json::to_string(&details)?])?;
+        }
+    }
+    Ok(results)
+}
+
+pub(super) fn reconcile(store: &Store) -> Result<(), Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    pending(&tx, None, None)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn handle(
     db: &Connection,
     ctx: &Context,
@@ -36,9 +169,8 @@ pub(super) fn handle(
 ) -> Result<Value, Error> {
     if action == "ApplyPendingMaintenanceAction" {
         let identifier = required(input, "ResourceIdentifier")?;
-        let action = required(input, "ApplyAction")?;
         if !matches!(
-            action,
+            required(input, "ApplyAction")?,
             "ca-certificate-rotation"
                 | "db-upgrade"
                 | "hardware-maintenance"
@@ -54,29 +186,40 @@ pub(super) fn handle(
             return Err(invalid("Invalid OptInType"));
         }
         resource_exists(db, ctx, identifier)?;
-        return Err(invalid(format!(
-            "No pending maintenance action {action} exists for this resource"
-        )));
+        let resource = pending(db, Some(ctx), Some(input))?
+            .pop()
+            .ok_or_else(|| invalid("No matching pending maintenance action"))?;
+        return Ok(json!({"ResourcePendingMaintenanceActions":resource}));
     }
+    let mut rows = pending(db, Some(ctx), None)?;
     if input.get("ResourceIdentifier").is_some() {
-        resource_exists(db, ctx, required(input, "ResourceIdentifier")?)?;
+        let id = required(input, "ResourceIdentifier")?;
+        resource_exists(db, ctx, id)?;
+        rows.retain(|row| row["ResourceIdentifier"] == id);
     }
     for filter in members(input, "Filters")?.into_values() {
-        if !matches!(
-            required(&filter, "Name")?,
-            "db-instance-id" | "db-cluster-id"
-        ) {
-            return Err(invalid("Unsupported pending maintenance filter"));
+        let kind = match required(&filter, "Name")? {
+            "db-instance-id" => "db",
+            "db-cluster-id" => "cluster",
+            _ => return Err(invalid("Unsupported pending maintenance filter")),
+        };
+        let mut values = BTreeSet::new();
+        for value in members(&filter, "Values")?.into_values() {
+            let id = required(&value, "Value")?;
+            if id.starts_with("arn:") {
+                values.insert(id.to_owned());
+            } else {
+                values.insert(arn(ctx, kind, id));
+            }
         }
-        let values = members(&filter, "Values")?;
         if values.is_empty() {
             return Err(invalid("Filter Values cannot be empty"));
         }
-        for value in values.into_values() {
-            required(&value, "Value")?;
-        }
+        let prefix = arn(ctx, kind, "");
+        rows.retain(|row| {
+            text(row, "ResourceIdentifier")
+                .is_some_and(|id| id.starts_with(&prefix) && values.contains(id))
+        });
     }
-    // PendingModifiedValues and pending-reboot parameter/option changes belong
-    // to DescribeDBInstances, not this AWS-managed maintenance collection.
-    page(ctx, action, input, "PendingMaintenanceActions", Vec::new())
+    page(ctx, action, input, "PendingMaintenanceActions", rows)
 }
