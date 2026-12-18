@@ -103,7 +103,7 @@ fn handle_inner(
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" if input["ResourceType"] == "Document" => documents::tags(&tx,ctx,action,input)?,
         "GetCalendarState" => calendar::state(&tx, ctx, input)?,
         "ListDocumentMetadataHistory" | "UpdateDocumentMetadata" | "CreateDocument" | "UpdateDocument" | "DeleteDocument" | "DescribeDocument" | "GetDocument" | "ListDocuments" | "ListDocumentVersions" | "UpdateDocumentDefaultVersion" => documents::handle(&tx, ctx, action, input)?,
-        "CreateOpsItem" | "GetOpsItem" | "UpdateOpsItem" | "DeleteOpsItem" | "DescribeOpsItems" | "AssociateOpsItemRelatedItem" | "DisassociateOpsItemRelatedItem" | "ListOpsItemRelatedItems" => {
+        "CreateOpsItem" | "GetOpsItem" | "UpdateOpsItem" | "DeleteOpsItem" | "DescribeOpsItems" | "AssociateOpsItemRelatedItem" | "DisassociateOpsItemRelatedItem" | "ListOpsItemRelatedItems" | "ListOpsItemEvents" => {
             ops_items::handle(&tx, ctx, action, input)?
         }
         "CreateOpsMetadata" | "GetOpsMetadata" | "UpdateOpsMetadata" | "DeleteOpsMetadata" | "ListOpsMetadata" => {

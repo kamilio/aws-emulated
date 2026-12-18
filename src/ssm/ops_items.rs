@@ -47,7 +47,13 @@ fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
         .transpose()?
         .ok_or_else(|| Error::new("OpsItemNotFoundException", "OpsItem does not exist"))
 }
-fn save(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
+fn save(
+    db: &Connection,
+    ctx: &Context,
+    doc: &Value,
+    action: &str,
+    association: Option<&str>,
+) -> Result<(), Error> {
     if let Some(value) = doc["OperationalData"]["/aws/dedup"].get("Value") {
         let data: Value = serde_json::from_str(string(value, 20480)?)
             .map_err(|_| bad("Invalid deduplication data"))?;
@@ -81,6 +87,25 @@ fn save(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
         }
     }
     db.execute("INSERT INTO ssm_ops_items VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,id) DO UPDATE SET document=excluded.document", params![ctx.account,ctx.region,doc["OpsItemId"].as_str(),doc.to_string()])?;
+    let mut detail =
+        json!({"OpsItemId":doc["OpsItemId"], "Status":doc["Status"], "Version":doc["Version"]});
+    if let Some(id) = association {
+        detail["AssociationId"] = json!(id);
+    }
+    let event = json!({
+        "OpsItemId":doc["OpsItemId"], "EventId":uuid::Uuid::new_v4().to_string(),
+        "Source":"aws.ssm", "DetailType":action, "Detail":detail.to_string(),
+        "CreatedBy":{"Arn":actor(ctx)}, "CreatedTime":now()
+    });
+    db.execute(
+        "INSERT INTO ssm_ops_item_events(account,region,item,document) VALUES(?1,?2,?3,?4)",
+        params![
+            ctx.account,
+            ctx.region,
+            doc["OpsItemId"].as_str(),
+            event.to_string()
+        ],
+    )?;
     Ok(())
 }
 fn operational(value: &Value) -> Result<(), Error> {
@@ -315,12 +340,79 @@ fn matches_filters(doc: &Value, filters: &[Value], ctx: &Context) -> bool {
         })
     })
 }
+fn list_events(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let mut ids = BTreeSet::new();
+    for filter in filters(input, "Filters", false)? {
+        if filter["Key"] != "OpsItemId" || filter["Operator"] != "Equal" {
+            return Err(bad("Events support only OpsItemId Equal filters"));
+        }
+        for value in filter["Values"].as_array().expect("validated filter") {
+            ids.insert(id(value)?.to_owned());
+        }
+    }
+    let limit = input
+        .get("MaxResults")
+        .map_or(Some(50), Value::as_i64)
+        .filter(|n| (1..=50).contains(n))
+        .ok_or_else(|| bad("Invalid MaxResults"))?;
+    let binding = json!([ctx.account, ctx.region, ids]);
+    // Seek by sequence so concurrent writes cannot shift the next page.
+    let before = if let Some(token) = input.get("NextToken") {
+        let invalid = || bad("Invalid event pagination token");
+        let bytes = STANDARD
+            .decode(token.as_str().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+        let (scope, seq): (Value, i64) = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if scope != binding || seq <= 0 {
+            return Err(invalid());
+        }
+        seq
+    } else {
+        i64::MAX
+    };
+    let mut sql = String::from(
+        "SELECT seq,document FROM ssm_ops_item_events WHERE account=?1 AND region=?2 AND seq<?3",
+    );
+    if !ids.is_empty() {
+        sql.push_str(" AND item IN (SELECT value FROM json_each(?5))");
+    }
+    sql.push_str(" ORDER BY seq DESC LIMIT ?4");
+    let mut statement = db.prepare(&sql)?;
+    let mut rows = if ids.is_empty() {
+        statement.query(params![ctx.account, ctx.region, before, limit + 1])?
+    } else {
+        statement.query(params![
+            ctx.account,
+            ctx.region,
+            before,
+            limit + 1,
+            json!(ids).to_string()
+        ])?
+    };
+    let mut summaries = Vec::new();
+    let mut result = json!({});
+    let mut last = before;
+    while let Some(row) = rows.next()? {
+        if summaries.len() == limit as usize {
+            result["NextToken"] = json!(STANDARD.encode(serde_json::to_vec(&(binding, last))?));
+            break;
+        }
+        last = row.get(0)?;
+        summaries.push(serde_json::from_str::<Value>(&row.get::<_, String>(1)?)?);
+    }
+    result["Summaries"] = Value::Array(summaries);
+    Ok(result)
+}
+
 pub(super) fn handle(
     db: &Connection,
     ctx: &Context,
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if action == "ListOpsItemEvents" {
+        return list_events(db, ctx, input);
+    }
     if matches!(action, "DescribeOpsItems" | "ListOpsItemRelatedItems") {
         let related = action == "ListOpsItemRelatedItems";
         let filters = filters(
@@ -417,11 +509,15 @@ pub(super) fn handle(
         if let Some(tags) = input.get("Tags") {
             doc["Tags"] = json!(tag_values(parse_tags(tags).map_err(|e| bad(e.message))?));
         }
-        save(db, ctx, &doc)?;
+        save(db, ctx, &doc, action, None)?;
         return Ok(json!({"OpsItemId":id,"OpsItemArn":arn}));
     }
     let item_id = id(&input["OpsItemId"])?;
     if action == "DeleteOpsItem" {
+        db.execute(
+            "DELETE FROM ssm_ops_item_events WHERE account=?1 AND region=?2 AND item=?3",
+            params![ctx.account, ctx.region, item_id],
+        )?;
         db.execute(
             "DELETE FROM ssm_ops_items WHERE account=?1 AND region=?2 AND id=?3",
             params![ctx.account, ctx.region, item_id],
@@ -476,7 +572,7 @@ pub(super) fn handle(
             let association_id = uuid::Uuid::new_v4().to_string();
             let time = now();
             items.push(json!({"OpsItemId":item_id,"AssociationId":association_id,"AssociationType":association,"ResourceType":resource,"ResourceUri":input["ResourceUri"],"CreatedTime":time,"LastModifiedTime":time,"CreatedBy":{"Arn":actor(ctx)},"LastModifiedBy":{"Arn":actor(ctx)}}));
-            save(db, ctx, &doc)?;
+            save(db, ctx, &doc, action, Some(&association_id))?;
             return Ok(json!({"AssociationId":association_id}));
         }
         "DisassociateOpsItemRelatedItem" => {
@@ -495,6 +591,6 @@ pub(super) fn handle(
         }
         _ => return Err(Error::unsupported(action)),
     }
-    save(db, ctx, &doc)?;
+    save(db, ctx, &doc, action, input["AssociationId"].as_str())?;
     Ok(json!({}))
 }

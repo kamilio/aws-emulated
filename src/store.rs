@@ -2202,6 +2202,9 @@ impl Store {
         #[cfg(feature = "ssm")]
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS ssm_iam_sources(account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,identity_id));
+            CREATE TABLE IF NOT EXISTS ssm_ops_item_events(seq INTEGER PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,item TEXT NOT NULL,document TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS ssm_ops_events_scope ON ssm_ops_item_events(account,region,seq);
+            CREATE INDEX IF NOT EXISTS ssm_ops_events_item ON ssm_ops_item_events(account,region,item,seq);
             CREATE TABLE IF NOT EXISTS ssm_ops_items(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
             CREATE TABLE IF NOT EXISTS ssm_ops_metadata(account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS ssm_maintenance_windows(

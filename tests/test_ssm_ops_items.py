@@ -1,3 +1,5 @@
+import json
+
 from test_launch_templates import error
 from test_ssm import client
 
@@ -103,7 +105,12 @@ def test_ops_item_related_items_persist_filter_and_delete(emulator):
     api.disassociate_ops_item_related_item(OpsItemId=item_id, AssociationId=association)
     error('OpsItemRelatedItemAssociationNotFoundException', api.disassociate_ops_item_related_item,
           OpsItemId=item_id, AssociationId=association)
+    events = api.list_ops_item_events()['Summaries']
+    assert len(events) == 4
+    details = [json.loads(event['Detail']) for event in events]
+    assert sorted(d['AssociationId'] for d in details if 'AssociationId' in d) == sorted([association, second, association])
     api.delete_ops_item(OpsItemId=item_id)
+    assert api.list_ops_item_events()['Summaries'] == []
     assert api.list_ops_item_related_items()['Summaries'] == []
 
 
@@ -119,3 +126,91 @@ def test_ops_item_deduplication_and_atomic_update(emulator):
     assert api.get_ops_item(OpsItemId=first)['OpsItem']['Status'] == 'Resolved'
     api.delete_ops_item(OpsItemId=second)
     api.update_ops_item(OpsItemId=first, Status='Open')
+
+
+def test_ops_item_events_lifecycle_scope_and_restart(emulator):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    assert api.list_ops_item_events()['Summaries'] == []
+    item_id = create(api)['OpsItemId']
+    filters = [{'Key': 'OpsItemId', 'Operator': 'Equal', 'Values': [item_id]}]
+    created = api.list_ops_item_events(Filters=filters)['Summaries']
+    assert len(created) == 1
+    api.update_ops_item(OpsItemId=item_id, Status='InProgress', Title='Investigating')
+    events = api.list_ops_item_events(Filters=filters)['Summaries']
+    by_id = {event['EventId']: event for event in events}
+    assert len(by_id) == len(events) == 2
+    assert by_id[created[0]['EventId']] == created[0]
+    for event in events:
+        assert event['OpsItemId'] == item_id
+        assert event['Source'] and event['DetailType'] and event['Detail']
+        assert event['CreatedBy']['Arn'] and event['CreatedTime']
+    for other in (client(endpoint, region='us-west-2'), client(endpoint, account='111111111111')):
+        assert other.list_ops_item_events()['Summaries'] == []
+        assert other.list_ops_item_events(Filters=filters)['Summaries'] == []
+    process.terminate()
+    process.wait(timeout=15)
+    emulator()
+    assert {event['EventId']: event for event in api.list_ops_item_events(Filters=filters)['Summaries']} == by_id
+
+
+def test_ops_item_events_filters_and_pagination(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    ids = [create(api, title=f'Event incident {n}')['OpsItemId'] for n in range(3)]
+    api.update_ops_item(OpsItemId=ids[0], Status='Resolved')
+    filters = [{'Key': 'OpsItemId', 'Operator': 'Equal', 'Values': ids[:2]}]
+    expected = api.list_ops_item_events(Filters=filters)['Summaries']
+    assert len(expected) == 3
+    assert {event['OpsItemId'] for event in expected} == set(ids[:2])
+    page = api.list_ops_item_events(Filters=filters, MaxResults=1)
+    assert len(page['Summaries']) == 1
+    token = page['NextToken']
+    api.update_ops_item(OpsItemId=ids[1], Status='InProgress')
+    rest = api.list_ops_item_events(Filters=filters, MaxResults=2, NextToken=token)
+    combined = page['Summaries'] + rest['Summaries']
+    assert len(combined) == len(expected)
+    assert {event['EventId']: event for event in combined} == {event['EventId']: event for event in expected}
+    assert 'NextToken' not in rest
+    error('OpsItemInvalidParameterException', api.list_ops_item_events, NextToken=token)
+    error('OpsItemInvalidParameterException', client(endpoint, region='us-west-2').list_ops_item_events,
+          Filters=filters, NextToken=token)
+    error('OpsItemInvalidParameterException', api.describe_ops_items, NextToken=token)
+    assert api.list_ops_item_events(Filters=[{'Key': 'OpsItemId', 'Operator': 'Equal',
+                                             'Values': ['oi-000000000000']}])['Summaries'] == []
+
+
+def test_ops_item_events_validation_and_failed_writes(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    item_id = create(api)['OpsItemId']
+    before = api.list_ops_item_events()['Summaries']
+    for filters in ([{'Key': 'Unknown', 'Operator': 'Equal', 'Values': [item_id]}],
+                    [{'Key': 'OpsItemId', 'Operator': 'Contains', 'Values': [item_id]}]):
+        error('OpsItemInvalidParameterException', api.list_ops_item_events, Filters=filters)
+    error('OpsItemInvalidParameterException', api.list_ops_item_events, MaxResults=51)
+    error('OpsItemInvalidParameterException', api.list_ops_item_events, NextToken='invalid')
+    error('OpsItemInvalidParameterException', api.update_ops_item,
+          OpsItemId=item_id, Title='Rejected change', Status='Invalid')
+    error('OpsItemNotFoundException', api.update_ops_item, OpsItemId='oi-000000000000', Status='Resolved')
+    error('OpsItemInvalidParameterException', lambda **kw: create(api, **kw), title='  ')
+    assert api.list_ops_item_events()['Summaries'] == before
+    assert api.get_ops_item(OpsItemId=item_id)['OpsItem']['Title'] == 'Synthetic incident'
+
+
+def test_ops_item_event_default_page_boundary_across_restart(emulator):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    item_id = create(api)['OpsItemId']
+    for n in range(50):
+        api.update_ops_item(OpsItemId=item_id, Title=f'Iteration {n}')
+    page = api.list_ops_item_events()
+    assert len(page['Summaries']) == 50
+    process.terminate()
+    process.wait(timeout=15)
+    emulator()
+    last = api.list_ops_item_events(NextToken=page['NextToken'])
+    assert len(last['Summaries']) == 1 and 'NextToken' not in last
+    events = page['Summaries'] + last['Summaries']
+    assert len({event['EventId'] for event in events}) == 51
+    assert {int(json.loads(event['Detail'])['Version']) for event in events} == set(range(1, 52))
