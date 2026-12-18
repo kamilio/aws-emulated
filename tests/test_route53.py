@@ -256,6 +256,58 @@ def test_route53_hosted_zone_pagination_and_reference_conflicts(emulator):
     error('InvalidInput',api.list_hosted_zones,Marker='unknown')
 
 
+@pytest.mark.parametrize('action', ['CREATE', 'UPSERT'])
+def test_route53_record_set_value_limit(emulator, action):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='values.test', CallerReference='values')['HostedZone']['Id']
+    values = [f'192.0.{i // 256}.{i % 256}' for i in range(401)]
+    before = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    error('InvalidChangeBatch', lambda: change(api, zone,
+        ('CREATE', record('marker.values.test')),
+        (action, record('many.values.test', values=values))))
+    assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] == before
+    change(api, zone, (action, record('many.values.test', values=values[:400])))
+    stored = next(r for r in api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+        if r['Name'] == 'many.values.test.')
+    assert {r['Value'] for r in stored['ResourceRecords']} == set(values[:400])
+
+
+@pytest.mark.parametrize('action,counts', [('CREATE', [400, 400, 200]), ('UPSERT', [250, 250])])
+def test_route53_batch_resource_record_limit(emulator, action, counts):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='count.test', CallerReference='count')['HostedZone']['Id']
+    entries = [record(f'r{index}.count.test', values=[f'192.0.{i // 256}.{i % 256}' for i in range(count)])
+        for index, count in enumerate(counts)]
+    before = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    error('InvalidChangeBatch', lambda: change(api, zone,
+        *((action, entry) for entry in entries), ('CREATE', record('extra.count.test'))))
+    assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] == before
+    change(api, zone, *((action, entry) for entry in entries))
+    stored = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    assert sum(len(r['ResourceRecords']) for r in stored if r['Type'] == 'A') == sum(counts)
+
+
+@pytest.mark.parametrize('action,count', [('CREATE', 128), ('UPSERT', 64)])
+def test_route53_batch_value_character_limit(emulator, action, count):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='chars.test', CallerReference='chars')['HostedZone']['Id']
+    # Each Value has 250 characters, including its quotation marks.
+    values = ['"' + str(i).zfill(248) + '"' for i in range(count)]
+    entries = [record(f'r{index}.chars.test', 'TXT', values[index::2]) for index in range(2)]
+    oversized = {**entries[-1], 'ResourceRecords': [*entries[-1]['ResourceRecords'][:-1],
+        {'Value': entries[-1]['ResourceRecords'][-1]['Value'][:-1] + 'x"'}]}
+    before = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    error('InvalidChangeBatch', lambda: change(api, zone, (action, entries[0]), (action, oversized)))
+    assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] == before
+    change(api, zone, *((action, entry) for entry in entries))
+    stored = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    assert sum(len(value['Value']) for r in stored if r['Type'] == 'TXT'
+        for value in r['ResourceRecords']) == count * 250
+
+
 def test_batch_zone_tags_share_lifecycle_storage_and_survive_restart(emulator):
     process, endpoint, _ = emulator()
     api = client(endpoint)
@@ -301,3 +353,23 @@ def test_batch_zone_tags_validate_request_and_maximum_size(emulator):
     error('InvalidInput', api.list_tags_for_resources, ResourceType='unsupported', ResourceIds=[ids[0]])
     error('NoSuchHealthCheck', api.list_tags_for_resources, ResourceType='healthcheck', ResourceIds=[ids[0]])
     assert len(api.list_tags_for_resources(ResourceType='hostedzone', ResourceIds=ids)['ResourceTagSets']) == 10
+
+
+@pytest.mark.parametrize('limit', [30, 100])
+def test_routed_group_quota_applies_to_final_records(emulator, limit):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='groups.test', CallerReference='groups')['HostedZone']['Id']
+    rows = []
+    for index in range(limit + 1):
+        row = dict(record('app.groups.test', values=(f'192.0.2.{index}',)), SetIdentifier=str(index))
+        if limit == 30:
+            row['GeoProximityLocation'] = {'Coordinates': {'Latitude': str(index), 'Longitude': '10'}}
+        else:
+            row['MultiValueAnswer'] = True
+        rows.append(row)
+    change(api, zone, *(('CREATE', row) for row in rows[:-1]))
+    error('InvalidChangeBatch', lambda: change(api, zone, ('CREATE', rows[-1])))
+    change(api, zone, ('CREATE', rows[-1]), ('DELETE', rows[0]))
+    stored = api.list_resource_record_sets(HostedZoneId=zone, MaxItems='200')['ResourceRecordSets']
+    assert {r['SetIdentifier'] for r in stored if r['Type'] == 'A'} == {str(i) for i in range(1, limit + 1)}

@@ -1,3 +1,5 @@
+import sqlite3
+
 from test_route53 import client, change, record
 from test_launch_templates import error
 from test_route53_dns import start, query, values
@@ -88,6 +90,48 @@ def test_route53_limits_track_persisted_resources(emulator):
     error('InvalidInput', api.get_account_limit, Type='INVALID')
     error('NoSuchHostedZone', api.get_hosted_zone_limit, HostedZoneId='ZABSENT', Type='MAX_RRSETS_BY_ZONE')
     error('NoSuchDelegationSet', api.get_reusable_delegation_set_limit, DelegationSetId='NABSENT', Type='MAX_ZONES_BY_REUSABLE_DELEGATION_SET')
+
+
+def test_record_set_limit_checks_final_batch_and_rolls_back_overflow(emulator):
+    process, endpoint, database = emulator()
+    api = client(endpoint)
+    zone = create_zone(api, 'records.test', 'records')['HostedZone']['Id']
+    assert api.get_hosted_zone_limit(HostedZoneId=zone, Type='MAX_RRSETS_BY_ZONE')['Count'] == 2
+    for offset in range(0, 9998, 1000):
+        change(api, zone, *(('CREATE', record(f'r{index}.records.test'))
+                            for index in range(offset, min(offset + 1000, 9998))))
+    limit = api.get_hosted_zone_limit(HostedZoneId=zone, Type='MAX_RRSETS_BY_ZONE')
+    assert limit['Limit']['Value'] == limit['Count'] == 10000
+
+    original = record('r0.records.test')
+    updated = record('r0.records.test', values=('192.0.2.20',))
+    extra = record('extra.records.test')
+    for action in ['CREATE', 'UPSERT']:
+        error('InvalidChangeBatch', lambda: change(api, zone, ('UPSERT', updated), (action, extra)))
+        assert api.get_hosted_zone_limit(HostedZoneId=zone, Type='MAX_RRSETS_BY_ZONE')['Count'] == 10000
+        assert api.test_dns_answer(HostedZoneId=zone, RecordName=original['Name'], RecordType='A')['RecordData'] == ['192.0.2.10']
+        assert api.test_dns_answer(HostedZoneId=zone, RecordName=extra['Name'], RecordType='A')['ResponseCode'] == 'NXDOMAIN'
+
+    change(api, zone, ('CREATE', extra), ('DELETE', original))
+    assert api.get_hosted_zone_limit(HostedZoneId=zone, Type='MAX_RRSETS_BY_ZONE')['Count'] == 10000
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=original['Name'], RecordType='A')['ResponseCode'] == 'NXDOMAIN'
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=extra['Name'], RecordType='A')['RecordData'] == ['192.0.2.10']
+    change(api, zone, ('UPSERT', record(extra['Name'], values=('192.0.2.30',))))
+    assert api.get_hosted_zone_limit(HostedZoneId=zone, Type='MAX_RRSETS_BY_ZONE')['Count'] == 10000
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=extra['Name'], RecordType='A')['RecordData'] == ['192.0.2.30']
+
+    # Older stores could exceed the quota. They must still allow incremental cleanup.
+    process.terminate()
+    assert process.wait(timeout=10) == 0
+    with sqlite3.connect(database) as db:
+        db.executemany("""INSERT INTO route53_records(zone,name,kind,identifier,document)
+            SELECT zone,?1,kind,identifier,json_set(document,'$.Name',?1)
+            FROM route53_records WHERE zone=?2 AND name='r1.records.test.'""",
+            [(f'legacy{i}.records.test.', zone.split('/')[-1]) for i in range(2)])
+    emulator()
+    change(api, zone, ('DELETE', record('legacy0.records.test')))
+    assert api.get_hosted_zone_limit(HostedZoneId=zone, Type='MAX_RRSETS_BY_ZONE')['Count'] == 10001
+    error('InvalidChangeBatch', lambda: change(api, zone, ('CREATE', original)))
 
 
 def test_dns_answer_uses_local_zone_records_cname_alias_and_negative_answers(emulator):

@@ -1,5 +1,15 @@
 use super::*;
 
+pub(super) const RECORD_LIMIT: i64 = 10_000;
+
+pub(super) fn record_count(db: &Connection, zone: &str) -> Result<i64, Error> {
+    Ok(db.query_row(
+        "SELECT (SELECT count(*) FROM route53_records WHERE zone=?1)
+              + (SELECT coalesce(sum(json_array_length(document)),0) FROM route53_service_records WHERE zone=?1)",
+        [id(zone)], |r| r.get(0),
+    )?)
+}
+
 fn account_limit(db: &Connection, ctx: &Context, kind: &str) -> Result<(i64, i64, &'static str), Error> {
     let (table, limit, code) = match kind {
         "MAX_HOSTED_ZONES_BY_OWNER" => ("route53_zones", 500, "TooManyHostedZones"),
@@ -219,8 +229,7 @@ pub(super) fn dispatch(
             let (zone, internal) = super::load(db, ctx, identifier)?;
             let (count, limit) = match *kind {
                 "MAX_RRSETS_BY_ZONE" => {
-                    let count: i64 = db.query_row("SELECT (SELECT count(*) FROM route53_records WHERE zone=?1) + (SELECT COALESCE(sum(json_array_length(document)),0) FROM route53_service_records WHERE zone=?1)", [id(identifier)], |r| r.get(0))?;
-                    (count, 10000)
+                    (record_count(db, identifier)?, RECORD_LIMIT)
                 }
                 "MAX_VPCS_ASSOCIATED_BY_ZONE" => {
                     if zone["Config"]["PrivateZone"] != true {

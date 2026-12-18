@@ -140,11 +140,17 @@ pub(crate) fn replace_records(
     groups: BTreeMap<(String, String), (String, Vec<Value>)>,
 ) -> Result<(), Error> {
     owned(db, ctx, zone, namespace)?;
+    let previous: i64 = db.query_row(
+        "SELECT coalesce(sum(json_array_length(document)),0) FROM route53_service_records WHERE zone=?1 AND service=?2",
+        params![id(zone), service], |r| r.get(0),
+    )?;
+    let mut growth = -previous;
     db.execute(
         "DELETE FROM route53_service_records WHERE zone=?1 AND service=?2",
         params![id(zone), service],
     )?;
     for ((name, kind), (policy, records)) in groups {
+        growth += records.len() as i64;
         let conflict: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM route53_records WHERE zone=?1 AND name=?2 AND (kind=?3 OR kind='CNAME' OR ?3='CNAME')) OR EXISTS(SELECT 1 FROM route53_service_records WHERE zone=?1 AND name=?2 AND (kind=?3 OR kind='CNAME' OR ?3='CNAME'))", params![id(zone), name, kind], |r| r.get(0))?;
         if conflict {
             return Err(Error::new(
@@ -153,6 +159,9 @@ pub(crate) fn replace_records(
             ));
         }
         db.execute("INSERT INTO route53_service_records(service,zone,name,kind,policy,document) VALUES(?1,?2,?3,?4,?5,?6)", params![service, id(zone), name, kind, policy, json!(records).to_string()])?;
+    }
+    if growth > 0 && delegation::record_count(db, zone)? > delegation::RECORD_LIMIT {
+        return Err(Error::new("ResourceLimitExceeded", "Hosted zone record set limit exceeded"));
     }
     Ok(())
 }

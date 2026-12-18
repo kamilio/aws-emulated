@@ -42,7 +42,7 @@ fn zone_view(db: &Connection, zone: &Value) -> Result<Value, Error> {
             zone["Features"]["ChangeHistory"]["RetentionStartsAt"] = json!(cutoff);
         }
     }
-    zone["ResourceRecordSetCount"] = json!(records(db, required(&zone, "Id")?)?.len());
+    zone["ResourceRecordSetCount"] = json!(delegation::record_count(db, required(&zone, "Id")?)?);
     Ok(zone)
 }
 fn zones(db: &Connection, ctx: &Context) -> Result<Vec<(Value, Value)>, Error> {
@@ -438,6 +438,26 @@ pub(super) fn batch(
                 "Changes must contain 1 to 1000 entries",
             )
         })?;
+    let mut elements = 0;
+    let mut characters = 0;
+    for change in changes {
+        let factor = if change["Action"] == "UPSERT" { 2 } else { 1 };
+        let record = &change["ResourceRecordSet"];
+        if let Some(values) = record["ResourceRecords"].as_array() {
+            if values.len() > 400 && change["Action"] != "DELETE" {
+                return Err(Error::new("InvalidChangeBatch", "A record set supports at most 400 values"));
+            }
+            elements += factor * values.len();
+            characters += factor * values.iter().map(|v| text(v, "Value").chars().count()).sum::<usize>();
+        } else if record.get("AliasTarget").is_some() {
+            elements += factor;
+        }
+        if elements > 1000 || characters > 32_000 {
+            return Err(Error::new("InvalidChangeBatch", "Batch exceeds 1000 records or 32000 value characters"));
+        }
+    }
+    let mut growth = 0;
+    let mut crowded = std::collections::BTreeSet::new();
     let advanced = zone["Config"]["HostedZoneTier"] == "ADVANCED";
     let inspect = advanced || guardrails::enabled(&zone, "NS_OCCLUSION_CHECK");
     let mut submitted = Vec::new();
@@ -630,11 +650,10 @@ pub(super) fn batch(
                         "Failover records require distinct PRIMARY and SECONDARY roles",
                     ));
                 }
-                if record.get("Weight").is_some() && previous.is_none() && siblings.len() >= 100 {
-                    return Err(Error::new(
-                        "InvalidChangeBatch",
-                        "At most 100 weighted records can share a name and type",
-                    ));
+                growth += i32::from(previous.is_none());
+                let limit = if record.get("GeoProximityLocation").is_some() { 30 } else { 100 };
+                if previous.is_none() && siblings.len() >= limit {
+                    crowded.insert((owner.to_owned(), kind.to_owned(), limit));
                 }
                 if let Some(owner) = instance {
                     record["TrafficPolicyInstanceId"] = json!(owner);
@@ -654,6 +673,7 @@ pub(super) fn batch(
                         "Deletion must match the existing record set",
                     ));
                 }
+                growth -= 1;
                 db.execute(
                     "DELETE FROM route53_records WHERE zone=?1 AND name=?2 AND kind=?3 AND identifier=?4",
                     params![
@@ -666,6 +686,19 @@ pub(super) fn batch(
             }
             _ => return Err(Error::new("InvalidChangeBatch", "Invalid change action")),
         }
+    }
+    // A replacement may create its new record before removing the old one.
+    for (owner, kind, limit) in crowded {
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM route53_records WHERE zone=?1 AND name=?2 AND kind=?3",
+            params![id(identifier), owner, kind], |r| r.get(0),
+        )?;
+        if count > limit as i64 {
+            return Err(Error::new("InvalidChangeBatch", format!("At most {limit} records can share a name and type")));
+        }
+    }
+    if growth > 0 && delegation::record_count(db, identifier)? > delegation::RECORD_LIMIT {
+        return Err(Error::new("InvalidChangeBatch", "Hosted zone record set limit exceeded"));
     }
     if !submitted.is_empty() {
         guardrails::validate(db, &zone, &submitted)?;

@@ -232,3 +232,28 @@ def test_module_switch_preserves_dns_ownership_and_restores_registration(emulato
     for id in ['one','two']:api.deregister_instance(ServiceId=svc['Id'],InstanceId=id)
     api.delete_service(Id=svc['Id']);api.delete_namespace(Id=ns['Id'])
     with sqlite3.connect(database) as db:assert db.execute('PRAGMA foreign_key_check').fetchall()==[]
+
+
+def test_cloud_map_and_direct_changes_share_zone_capacity(emulator):
+    _, endpoint, _ = emulator()
+    api, dns = client(endpoint), route53(endpoint)
+    ns = namespace(api, 'capacity.test', 'DNS_PUBLIC')
+    zone = ns['Properties']['DnsProperties']['HostedZoneId']
+    service = api.create_service(Name='worker', NamespaceId=ns['Id'], DnsConfig={
+        'RoutingPolicy': 'MULTIVALUE', 'DnsRecords': [{'Type': 'A', 'TTL': 30}]})['Service']
+    for start_index in range(0, 9997, 1000):
+        change(dns, zone, *(('CREATE', record(f'r{i}.capacity.test'))
+                           for i in range(start_index, min(start_index + 1000, 9997))))
+    args = dict(ServiceId=service['Id'], Attributes={'AWS_INSTANCE_IPV4': '192.0.2.1'})
+    operation(api, api.register_instance(InstanceId='first', **args))
+    assert dns.get_hosted_zone(Id=zone)['HostedZone']['ResourceRecordSetCount'] == 10000
+    with pytest.raises(ClientError, match='InvalidChangeBatch'):
+        change(dns, zone, ('CREATE', record('overflow.capacity.test')))
+    args['Attributes'] = {'AWS_INSTANCE_IPV4': '192.0.2.2'}
+    with pytest.raises(ClientError, match='ResourceLimitExceeded'):
+        api.register_instance(InstanceId='second', **args)
+    assert [i['Id'] for i in api.list_instances(ServiceId=service['Id'])['Instances']] == ['first']
+    assert dns.get_hosted_zone_limit(HostedZoneId=zone, Type='MAX_RRSETS_BY_ZONE')['Count'] == 10000
+    change(dns, zone, ('DELETE', record('r0.capacity.test')))
+    operation(api, api.register_instance(InstanceId='second', **args))
+    assert dns.get_hosted_zone_limit(HostedZoneId=zone, Type='MAX_RRSETS_BY_ZONE')['Count'] == 10000
