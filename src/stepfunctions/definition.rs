@@ -580,7 +580,12 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
             }
             "Map" => {
                 let distributed=state.get("ItemProcessor").is_some_and(|v|v["ProcessorConfig"]["Mode"]=="DISTRIBUTED");
-                if distributed && (express || jsonata) {return Err(Error::unsupported("Distributed Map requires a Standard JSONPath parent"));}
+                if distributed && express {
+                    return Err(bad("Distributed Map requires a Standard parent"));
+                }
+                if distributed && jsonata {
+                    return Err(Error::unsupported("Distributed Map requires a JSONPath parent"));
+                }
                 if let Some(batcher)=state.get("ItemBatcher") {if !distributed{return Err(Error::unsupported("ItemBatcher requires Distributed Map"));}super::map_runs::validate_batcher(batcher)?;}
                 if let Some(reader)=state.get("ItemReader") {if !distributed{return Err(Error::unsupported("ItemReader requires Distributed Map"));}if state.contains_key("ItemsPath"){return Err(Error::unsupported("Use ReaderConfig.ItemsPointer for S3 JSON selection"));}super::item_reader::validate(reader)?;}
                 if let Some(writer)=state.get("ResultWriter") {if !distributed{return Err(Error::unsupported("ResultWriter requires Distributed Map"));}super::result_writer::validate(writer)?;}
@@ -630,12 +635,13 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
                         return Err(bad("Iterator cannot contain ProcessorConfig"));
                     }
                     if distributed {
-                        if config["ExecutionType"]!="STANDARD" || config.as_object().is_none_or(|fields|fields.keys().any(|key|!matches!(key.as_str(),"Mode"|"ExecutionType"))) {return Err(Error::unsupported("Distributed Map requires STANDARD child executions"));}
+                        if !matches!(config["ExecutionType"].as_str(), Some("STANDARD" | "EXPRESS")) || config.as_object().is_none_or(|fields|fields.keys().any(|key|!matches!(key.as_str(),"Mode"|"ExecutionType"))) {return Err(bad("Distributed Map requires STANDARD or EXPRESS child executions"));}
                     } else if config.as_object().is_none_or(|fields| fields.keys().any(|key| key != "Mode")) || config.get("Mode").is_some_and(|mode| mode != "INLINE") {
                         return Err(Error::unsupported("Map processor configuration"));
                     }
                 }
-                graph(&Value::Object(processor), depth + 1, express, root_jsonata, &scope)?;
+                let child_express = express || state["ItemProcessor"]["ProcessorConfig"]["ExecutionType"] == "EXPRESS";
+                graph(&Value::Object(processor), depth + 1, child_express, root_jsonata, &scope)?;
             }
             "Choice" => {
                 let choices = state

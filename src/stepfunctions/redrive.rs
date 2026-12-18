@@ -90,12 +90,39 @@ pub(super) fn handle(db: &Connection, doc: &mut Value, input: &Value) -> Result<
     resume(db,doc,input,false)
 }
 pub(super) fn child_reason(db:&Connection,doc:&Value)->Result<Option<String>,Error>{
+    if express::is_execution(required(doc, "executionArn")?) {
+        return Ok(if matches!(doc["status"].as_str(), Some("FAILED" | "TIMED_OUT" | "PENDING_REDRIVE")) {
+            None
+        } else {
+            Some("Express execution has not failed".into())
+        });
+    }
     let (runtime,snapshot):(String,String)=db.query_row("SELECT runtime,snapshot FROM stepfunctions_executions WHERE arn=?1",[required(doc,"executionArn")?],|r|Ok((r.get(0)?,r.get(1)?)))?;
     reason(db,doc,&serde_json::from_str(&runtime)?,&serde_json::from_str(&snapshot)?,now(),true)
 }
 pub(super) fn child(db:&Connection,execution:&str)->Result<(),Error>{
     let raw:String=db.query_row("SELECT document FROM stepfunctions_executions WHERE arn=?1",[execution],|r|r.get(0))?;
-    resume(db,&mut serde_json::from_str(&raw)?,&json!({}),true)?;
+    let mut doc: Value = serde_json::from_str(&raw)?;
+    if express::is_execution(execution) {
+        // A Map Run restarts Express children at StartAt with the original input and ARN.
+        let (start, role): (String, String) = db.query_row(
+            "SELECT json_extract(json_extract(snapshot,'$.definition'),'$.StartAt'),json_extract(snapshot,'$.roleArn') FROM stepfunctions_executions WHERE arn=?1",
+            [execution], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let data: Value = serde_json::from_str(required(&doc, "input")?)?;
+        let runtime = json!({"state":start,"data":data,"entered":false,"attempts":{},"retryCount":0});
+        let clock = now();
+        for key in ["stopDate", "output", "outputDetails", "error", "cause"] {
+            doc.as_object_mut().unwrap().remove(key);
+        }
+        doc["startDate"] = json!(clock);
+        doc["status"] = json!("RUNNING");
+        doc["redriveCount"] = json!(doc["redriveCount"].as_u64().unwrap_or(0) + 1);
+        db.execute("UPDATE stepfunctions_executions SET document=?2,runtime=?3,status='RUNNING',available=?4,created=?4 WHERE arn=?1",params![execution,doc.to_string(),runtime.to_string(),clock])?;
+        executions::history(db, execution, "ExecutionStarted", json!({"input":doc["input"],"inputDetails":{"truncated":false},"roleArn":role}))?;
+        return metrics::emit(db, &doc);
+    }
+    resume(db,&mut doc,&json!({}),true)?;
     Ok(())
 }
 fn resume(db: &Connection, doc: &mut Value, input: &Value, map_child:bool) -> Result<Value, Error> {

@@ -1,4 +1,4 @@
-//! Durable Distributed Map runs backed by ordinary Standard child executions.
+//! Durable Distributed Map runs backed by Standard and Express child executions.
 use super::*;
 
 pub(super) fn distributed(state: &Value) -> bool {
@@ -199,7 +199,7 @@ pub(super) fn cancel(db: &Connection, id: &str) -> Result<(), Error> {
 fn abort_children(db: &Connection, id: &str, parent: &str) -> Result<(), Error> {
     loop {
         let children = {
-            let mut stmt=db.prepare("SELECT c.execution FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND e.status IN ('RUNNING','PENDING_REDRIVE') LIMIT 100")?;
+            let mut stmt=db.prepare("SELECT c.execution FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND e.status IN ('RUNNING','PENDING_REDRIVE') AND json_extract(e.snapshot,'$.type')='STANDARD' LIMIT 100")?;
             stmt.query_map([id], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?
         };
@@ -225,6 +225,14 @@ pub(super) fn run(
     clock: f64,
     budget: &mut executions::Budget,
 ) -> Result<Option<Value>, Error> {
+    if let Some(id) = runtime["deferredMapRedrive"].as_str() {
+        if draining(db, id)? {
+            runtime["available"] = json!(clock + 0.1);
+            return Ok(None);
+        }
+        runtime.as_object_mut().unwrap().remove("deferredMapRedrive");
+        redrive(db, parent, runtime)?;
+    }
     if runtime.get("mapRun").is_none() {
         let variables = variables::visible(runtime);
         let (items, source) = if let Some(reader) = state.get("ItemReader") {
@@ -336,6 +344,13 @@ pub(super) fn run(
         abort_children(db, &id, required(parent, "executionArn")?)?;
         internal["failure"] = json!({"error":"States.ExceedToleratedFailureThreshold","cause":"Distributed Map failure threshold exceeded"});
     }
+    let express = state["ItemProcessor"]["ProcessorConfig"]["ExecutionType"] == "EXPRESS";
+    if express && active > 0 && internal.get("failure").is_some() {
+        // No new admissions after threshold failure. Express work cannot be stopped.
+        save(db, &doc, &internal)?;
+        runtime["available"] = json!(clock + 0.05);
+        return Ok(None);
+    }
     let mut next = internal["next"].as_u64().unwrap() as usize;
     if internal.get("failure").is_some()
         || next == total as usize && active == 0 && pending_redrive == 0
@@ -429,6 +444,9 @@ pub(super) fn run(
         )?;
         executions::size(&item)?;
         let mut child_snapshot = snapshot.clone();
+        if express {
+            child_snapshot["type"] = json!("EXPRESS");
+        }
         let mut definition = state["ItemProcessor"].clone();
         definition
             .as_object_mut()
@@ -437,17 +455,12 @@ pub(super) fn run(
         child_snapshot["definition"] = json!(definition.to_string());
         child_snapshot["stateMachineArn"] = doc["stateMachineArn"].clone();
         let child_name = format!("{}-{next}", id.rsplit(':').next().unwrap());
-        let child = arn(
-            ctx,
-            "execution",
-            &format!(
-                "{}:{child_name}",
-                required(&doc, "stateMachineArn")?
-                    .split(":stateMachine:")
-                    .nth(1)
-                    .unwrap()
-            ),
-        );
+        let machine = required(&doc, "stateMachineArn")?.split_once(":stateMachine:").unwrap().1;
+        let child = if express {
+            arn(ctx, "express", &format!("{machine}:{child_name}:{}", uuid::Uuid::new_v4()))
+        } else {
+            arn(ctx, "execution", &format!("{machine}:{child_name}"))
+        };
         let child_doc = json!({"executionArn":child,"stateMachineArn":doc["stateMachineArn"],"mapRunArn":id,"itemCount":item_count,"name":child_name,"status":"RUNNING","startDate":clock,"input":item.to_string(),"inputDetails":{"included":true},"redriveCount":0,"redriveStatus":"NOT_REDRIVABLE","redriveStatusReason":"Execution is RUNNING"});
         let child_runtime = json!({"state":definition["StartAt"],"data":item,"entered":false,"attempts":{},"retryCount":0});
         db.execute("INSERT INTO stepfunctions_executions(arn,account,region,machine,name,document,snapshot,runtime,status,available,created,event_remote) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'RUNNING',?9,?9,?10)",params![child,ctx.account,ctx.region,required(&doc,"stateMachineArn")?,child_name,child_doc.to_string(),child_snapshot.to_string(),child_runtime.to_string(),clock,cfg!(feature="eventbridge").then_some(false)])?;
@@ -611,7 +624,7 @@ pub(super) fn redrive_reason(
     {
         return Ok(Some("Map Run is not redrivable".into()));
     }
-    let mut stmt=db.prepare("SELECT e.document FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND e.status!='SUCCEEDED'")?;
+    let mut stmt=db.prepare("SELECT e.document FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON e.arn=c.execution WHERE c.map_run=?1 AND e.status!='SUCCEEDED' AND json_extract(e.snapshot,'$.type')='STANDARD'")?;
     for row in stmt.query_map([required(&doc, "mapRunArn")?], |r| r.get::<_, String>(0))? {
         let child: Value = serde_json::from_str(&row?)?;
         if let Some(reason) = redrive::child_reason(db, &child)? {
@@ -620,6 +633,16 @@ pub(super) fn redrive_reason(
     }
     Ok(None)
 }
+pub(super) fn has_running_children(db: &Connection, id: &str) -> Result<bool, Error> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON c.execution=e.arn WHERE c.map_run=?1 AND e.status='RUNNING')", [id], |r| r.get(0))?)
+}
+
+fn draining(db: &Connection, id: &str) -> Result<bool, Error> {
+    Ok(has_running_children(db, id)? || db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM stepfunctions_map_exports WHERE map_run=?1)", [id], |r| r.get::<_, bool>(0)
+    )?)
+}
+
 pub(super) fn redrive(db: &Connection, parent: &Value, runtime: &mut Value) -> Result<(), Error> {
     if matches!(
         parent["error"].as_str(),
@@ -631,6 +654,10 @@ pub(super) fn redrive(db: &Connection, parent: &Value, runtime: &mut Value) -> R
     let (mut doc, mut internal) = previous_run(db, parent, runtime)?
         .ok_or_else(|| Error::new("ExecutionNotRedrivable", "Map Run no longer exists"))?;
     let id = required(&doc, "mapRunArn")?.to_owned();
+    if draining(db, &id)? {
+        runtime["deferredMapRedrive"] = json!(id);
+        return Ok(());
+    }
     db.execute("UPDATE stepfunctions_executions SET status='PENDING_REDRIVE',document=json_set(document,'$.status','PENDING_REDRIVE') WHERE arn IN (SELECT execution FROM stepfunctions_map_children WHERE map_run=?1) AND status!='SUCCEEDED'",[&id])?;
     doc["status"] = json!("RUNNING");
     doc.as_object_mut().unwrap().remove("stopDate");

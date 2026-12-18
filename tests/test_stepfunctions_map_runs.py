@@ -91,7 +91,7 @@ def test_invalid_distributed_options_are_explicit(emulator):
     for fields in [dict(MaxConcurrency=10001), dict(ToleratedFailurePercentage=101), dict(ToleratedFailureCount=-1), dict(ItemReader={'Resource': 'arn:aws:states:::s3:getObject'}), dict(ResultWriter={'Resource': 'arn:aws:states:::s3:putObject'})]:
         with pytest.raises(ClientError): workflow(api, **fields)
     with pytest.raises(ClientError):
-        machine(api, {'Map': {'Type': 'Map', 'ItemProcessor': {**processor(), 'ProcessorConfig': {'Mode': 'DISTRIBUTED', 'ExecutionType': 'EXPRESS'}}, 'End': True}})
+        machine(api, {'Map': {'Type': 'Map', 'ItemProcessor': {**processor(), 'ProcessorConfig': {'Mode': 'DISTRIBUTED', 'ExecutionType': 'UNKNOWN'}}, 'End': True}})
 
 
 def test_output_limit_and_selector_error_terminate_runs_without_orphans(emulator):

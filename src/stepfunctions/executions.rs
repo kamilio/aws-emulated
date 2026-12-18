@@ -125,7 +125,7 @@ pub(super) fn task_history(
 }
 
 fn execution(db: &Connection, ctx: &Context, resource_arn: &str) -> Result<Value, Error> {
-    resource(ctx, resource_arn, "execution")?;
+    resource(ctx, resource_arn, if express::is_execution(resource_arn) { "express" } else { "execution" })?;
     let raw:String=db.query_row("SELECT document FROM stepfunctions_executions WHERE account=?1 AND region=?2 AND arn=?3",params![ctx.account,ctx.region,resource_arn],|r|r.get(0)).optional()?.ok_or_else(||Error::new("ExecutionDoesNotExist","Execution does not exist"))?;
     Ok(serde_json::from_str(&raw)?)
 }
@@ -337,26 +337,45 @@ pub(super) fn handle(
     let resource_arn = required(input, "executionArn")?;
     if express::is_execution(resource_arn) {
         resource(ctx, resource_arn, "express")?;
-        return Err(
-            if matches!(
-                action,
-                "DescribeExecution" | "DescribeStateMachineForExecution"
-            ) {
-                Error::new(
-                    "ExecutionDoesNotExist",
-                    "Express execution details are not available",
-                )
-            } else {
-                Error::new(
-                    "InvalidArn",
-                    "This action does not support Express execution ARNs",
-                )
-            },
-        );
+        let map_child = action == "DescribeExecution" && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stepfunctions_executions WHERE account=?1 AND region=?2 AND arn=?3 AND json_type(document,'$.mapRunArn')='text')",
+            params![ctx.account,ctx.region,resource_arn],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !map_child {
+            return Err(
+                if matches!(
+                    action,
+                    "DescribeExecution" | "DescribeStateMachineForExecution"
+                ) {
+                    Error::new(
+                        "ExecutionDoesNotExist",
+                        "Express execution details are not available",
+                    )
+                } else {
+                    Error::new(
+                        "InvalidArn",
+                        "This action does not support Express execution ARNs",
+                    )
+                },
+            );
+        }
     }
     let mut doc = execution(db, ctx, resource_arn)?;
     match action {
-        "DescribeExecution" => { redrive::describe(db, &mut doc)?; doc.as_object_mut().expect("execution").remove("itemCount"); Ok(doc) },
+        "DescribeExecution" => {
+            redrive::describe(db, &mut doc)?;
+            let succeeded = doc["status"] == "SUCCEEDED";
+            let fields = doc.as_object_mut().expect("execution");
+            fields.remove("itemCount");
+            if express::is_execution(resource_arn) {
+                fields.remove("redriveDate");
+                if !succeeded {
+                    fields.remove("redriveStatusReason");
+                }
+            }
+            Ok(doc)
+        },
         "RedriveExecution" => redrive::handle(db, &mut doc, input),
         "DescribeStateMachineForExecution" => {
             let snapshot: String = db.query_row(
@@ -1366,6 +1385,11 @@ fn export_cancelled_maps(db: &Connection, clock: f64) -> Result<(), Error> {
     for (id, attempts, account, region, document, runtime) in rows {
         let mut doc: Value = serde_json::from_str(&document)?;
         let mut runtime: Value = serde_json::from_str(&runtime)?;
+        // Express children continue running after their parent is stopped.
+        if map_runs::has_running_children(db, &id)? {
+            db.execute("UPDATE stepfunctions_map_exports SET available=?2 WHERE map_run=?1",params![id,clock+0.1])?;
+            continue;
+        }
         // A redriven parent owns its writer again; never export active children.
         if doc["status"] != "ABORTED" || runtime["resultWriter"]["complete"] == true {
             db.execute(
