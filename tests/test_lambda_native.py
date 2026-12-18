@@ -38,9 +38,13 @@ def directories(database):
 
 def gone(pid):
     deadline = time.monotonic() + 5
-    while Path(f'/proc/{pid}/stat').exists():
+    while True:
+        try:
+            stat = Path(f'/proc/{pid}/stat').read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return
         # A terminated orphan can await the host's init reaper.
-        if Path(f'/proc/{pid}/stat').read_text().split(') ')[1].startswith('Z '):
+        if stat.rsplit(') ', 1)[1].startswith('Z '):
             return
         assert time.monotonic() < deadline, f'process {pid} survived'
         time.sleep(.02)

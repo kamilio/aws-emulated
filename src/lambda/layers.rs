@@ -334,6 +334,7 @@ fn publish(
         }
     }
     db.execute("INSERT INTO lambda_layers(account,region,name,version,document,code,uncompressed,s3_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![ctx.account,ctx.region,name,number,doc.to_string(),code,size,s3_owner(db,ctx,name)?])?;
+    code::check_storage(db, ctx)?;
     Ok(doc)
 }
 fn list(

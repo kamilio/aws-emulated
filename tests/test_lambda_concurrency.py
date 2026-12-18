@@ -369,7 +369,7 @@ def test_concurrency_error_identity_and_atomic_invalid_requests(native,name):
     api.delete_function(FunctionName=name)
 
 
-def test_account_settings_tracks_latest_usage_reservations_and_scope(emulator,name):
+def test_account_settings_tracks_version_usage_reservations_and_scope(emulator,name):
     import boto3
     from test_lambda_runtime import client
     process,endpoint,_=emulator()
@@ -382,32 +382,51 @@ def test_account_settings_tracks_latest_usage_reservations_and_scope(emulator,na
     usage(0,0)
     original=native_create(api,name,SOURCE,Publish=True)
     size=original['CodeSize']
-    usage(1,size)
+    usage(1,2*size)
     api.create_alias(FunctionName=name,Name='live',FunctionVersion='1')
     api.update_function_configuration(FunctionName=name,Description='second')
     api.publish_version(FunctionName=name)
     api.put_function_concurrency(FunctionName=name,ReservedConcurrentExecutions=25)
-    usage(1,size,975)
+    usage(1,3*size,975)
     second=native_create(api,name+'-other',SOURCE)
-    usage(2,size+second['CodeSize'],975)
+    usage(2,3*size+second['CodeSize'],975)
     for region,account in [('us-west-2','000000000000'),('us-east-1','123456789012')]:
         other=boto3.client('lambda',endpoint_url=endpoint,region_name=region,aws_access_key_id=account,aws_secret_access_key='test')
         assert other.get_account_settings()['AccountUsage']=={'TotalCodeSize':0,'FunctionCount':0}
         other.create_function(FunctionName=name,Runtime='python3.12',Handler='app.handler',Role=f'arn:aws:iam::{account}:role/test',Code={'ZipFile':deployment(SOURCE)})
         other.put_function_concurrency(FunctionName=name,ReservedConcurrentExecutions=5)
         assert other.get_account_settings()['AccountLimit']['UnreservedConcurrentExecutions']==995
-    usage(2,size+second['CodeSize'],975)
+    usage(2,3*size+second['CodeSize'],975)
     updated=api.update_function_code(FunctionName=name,ZipFile=deployment('def handler(event,context): return 1'))
     assert updated['CodeSize']!=size
-    usage(2,updated['CodeSize']+second['CodeSize'],975)
+    total=2*size+updated['CodeSize']+second['CodeSize']
+    usage(2,total,975)
+    layer=api.publish_layer_version(LayerName=name,Content={'ZipFile':deployment(SOURCE)})
+    layer_size=layer['Content']['CodeSize']
+    usage(2,total+layer_size,975)
+    next_layer=api.publish_layer_version(LayerName=name,Content={'ZipFile':deployment(SOURCE)})
+    total+=layer_size+next_layer['Content']['CodeSize']
+    usage(2,total,975)
     process.kill();process.wait(timeout=10);emulator()
-    usage(2,updated['CodeSize']+second['CodeSize'],975)
+    usage(2,total,975)
+    api.delete_layer_version(LayerName=name,VersionNumber=layer['Version'])
+    total-=layer_size
+    usage(2,total,975)
+    api.delete_function(FunctionName=name,Qualifier='2')
+    total-=size
+    usage(2,total,975)
+    api.delete_alias(FunctionName=name,Name='live')
+    api.delete_function(FunctionName=name,Qualifier='1')
+    total-=size
+    usage(2,total,975)
     api.delete_function_concurrency(FunctionName=name)
-    usage(2,updated['CodeSize']+second['CodeSize'])
+    usage(2,total)
     api.put_function_concurrency(FunctionName=name,ReservedConcurrentExecutions=900)
     api.delete_function(FunctionName=name)
-    usage(1,second['CodeSize'])
+    usage(1,second['CodeSize']+next_layer['Content']['CodeSize'])
     api.delete_function(FunctionName=name+'-other')
+    usage(0,next_layer['Content']['CodeSize'])
+    api.delete_layer_version(LayerName=name,VersionNumber=next_layer['Version'])
     usage(0,0)
 
 
@@ -466,3 +485,37 @@ def test_disconnected_invocation_is_cleaned_after_function_deletion(native,name,
         release.touch()
     gone(int(entered.read_text()))
     until(lambda:directories(database)==[])
+
+
+def test_code_storage_limit_rolls_back_publication_and_releases_deleted_layers(native, name):
+    _, api, database = native
+    code = deployment(SOURCE)
+    layer = api.publish_layer_version(LayerName=name, Content={'ZipFile': code})
+    limit = api.get_account_settings()['AccountLimit']['TotalCodeSize']
+    # Seed the size metadata instead of writing 75 GiB of fixtures.
+    with sqlite3.connect(database) as db:
+        db.execute("""UPDATE lambda_layers SET document=json_set(document,'$.Content.CodeSize',?)
+                      WHERE name=?""", (limit - len(code), name))
+
+    def exceeds(operation, **kwargs):
+        with pytest.raises(api.exceptions.CodeStorageExceededException) as error:
+            operation(**kwargs)
+        assert error.value.response['ResponseMetadata']['HTTPStatusCode'] == 400
+
+    exceeds(native_create, api=api, name=name, source=SOURCE, Publish=True)
+    assert api.get_account_settings()['AccountUsage']['FunctionCount'] == 0
+    original = native_create(api, name, SOURCE)
+    assert api.get_account_settings()['AccountUsage']['TotalCodeSize'] == limit
+    exceeds(api.publish_version, FunctionName=name)
+    exceeds(api.publish_layer_version, LayerName=name, Content={'ZipFile': code})
+    exceeds(api.update_function_code, FunctionName=name, ZipFile=deployment(SOURCE + '# larger archive'))
+    smaller = deployment(SOURCE.replace(",'arn':context.invoked_function_arn", ''))
+    assert len(smaller) < len(code) < 2 * len(smaller)
+    exceeds(api.update_function_code, FunctionName=name, ZipFile=smaller, Publish=True)
+    assert api.get_function(FunctionName=name)['Configuration']['RevisionId'] == original['RevisionId']
+    assert [v['Version'] for v in api.list_versions_by_function(FunctionName=name)['Versions']] == ['$LATEST']
+    assert [v['Version'] for v in api.list_layer_versions(LayerName=name)['LayerVersions']] == [1]
+    api.delete_layer_version(LayerName=name, VersionNumber=layer['Version'])
+    assert api.publish_version(FunctionName=name)['Version'] == '1'
+    assert api.publish_layer_version(LayerName=name, Content={'ZipFile': code})['Version'] == 2
+    assert api.get_account_settings()['AccountUsage']['TotalCodeSize'] == 3 * len(code)

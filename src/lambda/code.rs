@@ -1,6 +1,32 @@
 use super::*;
 use std::io::{Cursor, Read};
 
+// Lambda-managed storage includes every ZIP version and live layer version.
+// Image packages are accounted for by ECR.
+pub(super) const STORAGE_LIMIT: i64 = 75 * 1024 * 1024 * 1024;
+
+pub(super) fn usage(db: &Connection, ctx: &Context) -> Result<(i64, i64), Error> {
+    Ok(db.query_row(
+        "SELECT COUNT(*) FILTER (WHERE version='$LATEST'),
+                COALESCE(SUM(json_extract(configuration,'$.CodeSize'))
+                    FILTER (WHERE json_extract(configuration,'$.PackageType') IS NOT 'Image'),0)
+                + (SELECT COALESCE(SUM(json_extract(document,'$.Content.CodeSize')),0)
+                   FROM lambda_layers WHERE account=?1 AND region=?2 AND deleted=0)
+         FROM lambda_functions WHERE account=?1 AND region=?2",
+        params![ctx.account, ctx.region],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+// Run inside the write transaction so replacements and combined publish
+// requests are charged for their final size and roll back together.
+pub(super) fn check_storage(db: &Connection, ctx: &Context) -> Result<(), Error> {
+    if usage(db, ctx)?.1 > STORAGE_LIMIT {
+        return Err(Error::new("CodeStorageExceededException", "Code storage limit exceeded."));
+    }
+    Ok(())
+}
+
 pub(super) fn decode(
     db: &Connection,
     ctx: &Context,

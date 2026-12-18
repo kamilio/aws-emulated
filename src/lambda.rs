@@ -942,6 +942,9 @@ fn save(
     tags: &Value,
 ) -> Result<(), Error> {
     db.execute("INSERT INTO lambda_functions(account,region,name,version,configuration,code,tags) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,region,name,version) DO UPDATE SET configuration=excluded.configuration,code=excluded.code,tags=excluded.tags",params![ctx.account,ctx.region,config["FunctionName"].as_str(),config["Version"].as_str(),config.to_string(),code,tags.to_string()])?;
+    if config["PackageType"] == "Zip" {
+        code::check_storage(db, ctx)?;
+    }
     Ok(())
 }
 
