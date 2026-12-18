@@ -172,11 +172,11 @@ pub(super) fn check_key(
     require(db,&caller,&snapshot,action,input,Some(key),"")
 }
 
-// Service calls retain the verified SQS IAM snapshot when KMS is colocated.
+// Service calls retain the verified calling service IAM snapshot when KMS is colocated.
 // Independent KMS resolves the delegated identity against its own IAM owner.
 pub(super) fn check_service_key(db: &Connection, ctx: &Context, action: &str, input: &Value, key: &Key) -> Result<(), Error> {
     let snapshot = if let Some(id) = iam_identity::identity_id(ctx)? {
-        ctx.identity.as_ref().and_then(|v|v.get("_SqsPolicySnapshot")).cloned()
+        ctx.identity.as_ref().and_then(|v|v.get("_SqsPolicySnapshot").or_else(|| v.get("_LogsPolicySnapshot"))).cloned()
             .map(Ok).unwrap_or_else(||snapshot(db,ctx,id))?
     } else { json!({"Entity":ctx.identity,"Policies":[],"Boundary":null}) };
     require(db,ctx,&snapshot,action,input,Some(key),"")

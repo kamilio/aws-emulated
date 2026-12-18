@@ -19,6 +19,8 @@ mod tiering;
 mod inventory;
 pub use inventory::report::tick as inventory_tick;
 mod encryption;
+#[cfg(all(feature = "kms", feature = "logs"))]
+pub(crate) use encryption::authorize_delivery_encryption;
 #[cfg(any(
     feature = "cloudtrail",
     feature = "msk",

@@ -225,6 +225,26 @@ pub(super) fn headers(
     Ok(result)
 }
 
+#[cfg(all(feature = "kms", feature = "logs"))]
+pub(crate) fn authorize_delivery_encryption(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+    key: &str,
+    request: &HeaderMap,
+) -> Result<(), Error> {
+    if ctx.identity.is_none() {
+        return Ok(());
+    }
+    let config = super::destination_bucket(db, ctx, bucket)?;
+    let resolved = headers(db, bucket, request, &config, None)?;
+    if let Some(arn) = resolved.get("x-amz-server-side-encryption-aws-kms-key-id") {
+        let encryption_context = context(ctx, bucket, key, &resolved)?;
+        crate::kms::authorize_s3_data_key(db, ctx, arn, &encryption_context)?;
+    }
+    Ok(())
+}
+
 fn context(
     ctx: &Context,
     bucket: &str,

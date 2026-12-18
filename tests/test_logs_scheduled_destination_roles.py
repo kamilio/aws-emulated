@@ -1,7 +1,9 @@
 """Scheduled destinations authorize each write with their own Logs service role."""
+import copy
 import json
 
 import pytest
+from botocore.exceptions import ClientError
 
 from test_discovered_logs import services
 from test_logs import client, setup
@@ -59,6 +61,85 @@ def destinations(emulator, name):
 def statuses(run):
     assert run['executionStatus'] == 'Complete', run
     return {item['destinationType']: item['status'] for item in run['destinations']}
+
+
+@pytest.mark.parametrize('key_source', ['explicit', 'bucket_default', 'bucket_key'])
+@pytest.mark.parametrize('denial', ['missing', 'key_scope', 'via_service', 'context', 'deny', 'disabled'])
+def test_scheduled_s3_kms_permissions_and_key_state(destinations, name, key_source, denial):
+    api, iam, s3, database, config, table_arn = destinations
+    kms = service(api.meta.endpoint_url, 'kms')
+    key = kms.create_key()['KeyMetadata']['Arn']
+    default_key = key
+    if key_source == 'explicit':
+        config['s3Configuration']['kmsKeyId'] = key
+        # An explicit destination key overrides even an unusable bucket default.
+        default_key = kms.create_key()['KeyMetadata']['Arn']
+        kms.disable_key(KeyId=default_key)
+    s3.put_bucket_encryption(Bucket=name, ServerSideEncryptionConfiguration={
+        'Rules': [{'BucketKeyEnabled': key_source == 'bucket_key', 'ApplyServerSideEncryptionByDefault': {
+            'SSEAlgorithm': 'aws:kms', 'KMSMasterKeyID': default_key}}]})
+    write = {**allow('s3:PutObject', f'arn:aws:s3:::{name}/results/*'),
+        'Condition': {'StringEquals': {
+            'aws:ResourceAccount': config['s3Configuration']['ownerAccountId']}}}
+    context = f'arn:aws:s3:::{name}' if key_source == 'bucket_key' else f'arn:aws:s3:::{name}/results/*'
+    generate = {**allow('kms:GenerateDataKey', key), 'Condition': {
+        'StringEquals': {'kms:ViaService': 's3.us-east-1.amazonaws.com'},
+        'StringLike': {'kms:EncryptionContext:aws:s3:arn': context}}}
+    policy(iam, 'scheduled_s3', [write, generate])
+    identifier = create(api, name, config)
+    trigger(database)
+    first = history(api, identifier)
+    assert statuses(first) == {'S3': 'COMPLETE', 'LOOKUP_TABLE': 'COMPLETE'}, first
+    assert rows(api, table_arn) == [{'text': 'alpha'}, {'text': 'beta'}]
+    objects = s3.list_objects_v2(Bucket=name)['Contents']
+    assert len(objects) == 1
+    target = {'Bucket': name, 'Key': objects[0]['Key']}
+    assert target['Key'].startswith('results/')
+    for result in [s3.head_object(**target), s3.get_object(**target)]:
+        assert result['ServerSideEncryption'] == 'aws:kms'
+        assert result['SSEKMSKeyId'] == key
+        assert result['BucketKeyEnabled'] == (key_source == 'bucket_key')
+        if 'Body' in result:
+            assert json.loads(result['Body'].read()) == [{'text': 'alpha'}, {'text': 'beta'}]
+
+    changed = copy.deepcopy(generate)
+    statements = [write, changed]
+    if denial == 'missing':
+        statements = [write]
+    elif denial == 'key_scope':
+        changed['Resource'] = kms.create_key()['KeyMetadata']['Arn']
+    elif denial == 'via_service':
+        changed['Condition']['StringEquals']['kms:ViaService'] = 'logs.us-east-1.amazonaws.com'
+    elif denial == 'context':
+        changed['Condition']['StringLike']['kms:EncryptionContext:aws:s3:arn'] = f'arn:aws:s3:::{name}/elsewhere/*'
+    elif denial == 'deny':
+        statements.append({**allow('kms:GenerateDataKey', key), 'Effect': 'Deny'})
+    else:
+        kms.disable_key(KeyId=key)
+        with pytest.raises(ClientError):
+            s3.get_object(**target)
+    policy(iam, 'scheduled_s3', statements)
+    update(api, identifier, name, config, "fields text | filter text = 'beta'")
+    trigger(database)
+    second = next_history(api, identifier, first['queryId'])
+    assert statuses(second) == {'S3': 'FAILED', 'LOOKUP_TABLE': 'COMPLETE'}, second
+    assert rows(api, table_arn) == [{'text': 'beta'}]
+    assert [obj['Key'] for obj in s3.list_objects_v2(Bucket=name)['Contents']] == [target['Key']]
+
+    if denial == 'disabled':
+        kms.enable_key(KeyId=key)
+    policy(iam, 'scheduled_s3', [write, generate])
+    trigger(database)
+    third = next_history(api, identifier, second['queryId'])
+    assert statuses(third) == {'S3': 'COMPLETE', 'LOOKUP_TABLE': 'COMPLETE'}, third
+    objects = s3.list_objects_v2(Bucket=name)['Contents']
+    assert len(objects) == 2
+    for obj in objects:
+        result = s3.get_object(Bucket=name, Key=obj['Key'])
+        assert result['ServerSideEncryption'] == 'aws:kms'
+        assert result['SSEKMSKeyId'] == key
+        assert json.loads(result['Body'].read()) == (
+            [{'text': 'alpha'}, {'text': 'beta'}] if obj['Key'] == target['Key'] else [{'text': 'beta'}])
 
 
 def test_destination_roles_allow_scoped_create_and_update(destinations, name):

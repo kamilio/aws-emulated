@@ -33,9 +33,11 @@ pub(super) fn validate(ctx: &Context, configuration: &Value) -> Result<(), Error
         destination(uri)?;
         required(s3, "roleArn").map_err(|error| invalid(error.message))?;
         if s3.get("kmsKeyId").is_some() {
-            return Err(invalid(
-                "Scheduled query KMS delivery is not supported locally",
-            ));
+            if !cfg!(feature = "kms") {
+                return Err(invalid("Scheduled S3 encryption requires the KMS feature"));
+            }
+            let key = required(s3, "kmsKeyId").map_err(|error| invalid(error.message))?;
+            super::super::encryption::validate_key(ctx, key).map_err(|error| invalid(error.message))?;
         }
         if let Some(owner) = s3.get("ownerAccountId") {
             let owner = owner
@@ -151,6 +153,14 @@ fn deliver_s3(
         );
         authorization::destination_write(db, ctx, "s3:PutObject",
             &format!("arn:{}:s3:::{bucket}/{key}", ctx.partition()))?;
+        let kms = configuration["s3Configuration"]["kmsKeyId"].as_str();
+        let mut headers = crate::s3::delivery_headers(None, kms)?;
+        headers.insert(
+            "content-type",
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        #[cfg(feature = "kms")]
+        crate::s3::authorize_delivery_encryption(db, ctx, bucket, &key, &headers)?;
         let rows = results["results"]
             .as_array()
             .ok_or_else(|| invalid("Query results must contain result rows"))?;
@@ -177,15 +187,6 @@ fn deliver_s3(
             }
         }
         output.push(b']');
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            "content-type",
-            axum::http::HeaderValue::from_static("application/json"),
-        );
-        headers.insert(
-            "x-amz-checksum-algorithm",
-            axum::http::HeaderValue::from_static("CRC32"),
-        );
         crate::s3::put_delivery_object_with_headers(
             db, ctx, bucket, &key, &output, &headers, None,
         )?;
