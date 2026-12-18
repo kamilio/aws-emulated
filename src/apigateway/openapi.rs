@@ -495,6 +495,14 @@ pub(super) fn import(
             crate::apigateway::authorizers::method(db, &aid, method)?;
         }
     }
+    if document.get("x-amazon-apigateway-documentation").is_some()
+        && query.get("ignore").is_none_or(|value| value != "documentation")
+    {
+        let result = documentation::import(db, &aid, document, mode == "overwrite", fail)?;
+        for warning in result["warnings"].as_array().into_iter().flatten() {
+            warnings.push(warning.as_str().expect("warning").to_owned());
+        }
+    }
     warnings.sort();
     warnings.dedup();
     if fail && !warnings.is_empty() {

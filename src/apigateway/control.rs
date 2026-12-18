@@ -119,6 +119,11 @@ pub(crate) fn dispatch(
         };
     }
     match p[2] {
+        "documentation" => match p.get(3).copied() {
+            Some("parts") => documentation::parts(db, ctx, aid, method, uri, &p, input),
+            Some("versions") => versions::control(db, ctx, aid, method, uri, &p, input),
+            _ => Err(missing()),
+        },
         "gatewayresponses" => responses::control(db, ctx, aid, method, uri, &p, input),
         "models" | "requestvalidators" => models::control(db, ctx, aid, method, uri, &p, input),
         "authorizers" => authorizers::control(db, ctx, aid, method, uri, &p, input),
@@ -670,6 +675,7 @@ fn stage_control(
                 }
                 let value = stage_document(name, deployment, input);
                 validation::stage(&value)?;
+                versions::check_stage(db, aid, &value)?;
                 save(db, aid, "stages", name, &value)?;
                 publish_endpoint(db, aid)?;
                 Ok((StatusCode::CREATED, value))
@@ -713,6 +719,7 @@ fn stage_control(
                 ],
             )?;
             validation::stage(&value)?;
+            versions::check_stage(db, aid, &value)?;
             resource(db, aid, "deployments", required(&value, "deploymentId")?)?;
             value["lastUpdatedDate"] = now();
             save(db, aid, "stages", name, &value)?;

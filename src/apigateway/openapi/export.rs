@@ -190,6 +190,15 @@ pub(in crate::apigateway) fn export(
             document["paths"][path][key] = operation;
         }
     }
+    if let Some(version) = stage["documentationVersion"].as_str() {
+        let snapshot = versions::export(db, aid, version)?;
+        versions::annotate(&mut document, &snapshot);
+        if query.get("extensions").is_some_and(|v| {
+            v.split(',').any(|ext| matches!(ext, "documentation" | "apigateway"))
+        }) {
+            document["x-amazon-apigateway-documentation"] = snapshot;
+        }
+    }
     let content = if yaml {
         serde_yaml_ng::to_string(&document)
             .map_err(|_| Error::internal("Export serialization failed"))?

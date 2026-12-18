@@ -1,6 +1,8 @@
 //! REST API Gateway control plane and deployed HTTP, Lambda and AWS service integrations.
 mod authorizers;
 pub(crate) mod control;
+mod documentation;
+mod versions;
 mod models;
 mod responses;
 mod openapi;
@@ -91,7 +93,9 @@ pub fn handle(
                 .into_response());
         }
         let definition = openapi::is_import(method, uri);
-        let input = if definition {
+        let input = if definition
+            || (*method == Method::PUT && uri.path().ends_with("/documentation/parts"))
+        {
             if body.len() > 6 * 1024 * 1024 {
                 return Err(invalid("API definitions must not exceed 6 MiB"));
             }
@@ -223,6 +227,9 @@ fn decode(value: &str) -> Result<String, Error> {
         .map_err(|_| invalid("Invalid path encoding"))
 }
 fn page(ctx: &Context, uri: &Uri, values: Vec<Value>) -> Result<Value, Error> {
+    page_by(ctx, uri, values, "id")
+}
+fn page_by(ctx: &Context, uri: &Uri, values: Vec<Value>, key: &str) -> Result<Value, Error> {
     let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
         .collect::<std::collections::BTreeMap<_, _>>();
     let limit = query
@@ -261,14 +268,14 @@ fn page(ctx: &Context, uri: &Uri, values: Vec<Value>) -> Result<Value, Error> {
     };
     let mut values = values
         .into_iter()
-        .filter(|v| v["id"].as_str().unwrap_or_default() > after.as_str())
+        .filter(|v| v[key].as_str().unwrap_or_default() > after.as_str())
         .collect::<Vec<_>>();
-    values.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    values.sort_by(|a, b| a[key].as_str().cmp(&b[key].as_str()));
     let more = values.len() > limit;
     values.truncate(limit);
     let mut result = json!({"item":values});
     if more {
-        result["position"]=json!(URL_SAFE_NO_PAD.encode(json!({"account":ctx.account,"region":ctx.region,"path":uri.path(),"query":scope,"after":result["item"][limit-1]["id"]}).to_string()));
+        result["position"]=json!(URL_SAFE_NO_PAD.encode(json!({"account":ctx.account,"region":ctx.region,"path":uri.path(),"query":scope,"after":result["item"][limit-1][key]}).to_string()));
     }
     Ok(result)
 }
