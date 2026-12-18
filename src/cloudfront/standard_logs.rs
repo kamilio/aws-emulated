@@ -540,6 +540,53 @@ fn data(fields: &str) -> Result<String, Error> {
             .map_err(|e| Error::internal(e.to_string()))?,
     ))
 }
+pub(super) struct Pending {
+    pub id: i64,
+    pub target: Value,
+    pub fields: Option<String>,
+}
+
+struct Batch {
+    partition: String,
+    account: String,
+    attempts: u32,
+    records: Vec<Pending>,
+}
+
+// Group only records already due in this bounded drain. A changed schema,
+// destination or UTC hour must start a new Parquet file.
+fn batches(store: &Store) -> Result<Vec<Batch>, Error> {
+    let rows=store.lock()?.prepare("SELECT id,partition,account,input,fields,attempts FROM cloudfront_log_deliveries WHERE ready=1 AND due<=?1 ORDER BY id LIMIT 100")?.query_map([chrono::Utc::now().timestamp()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,u32>(5)?)))?.collect::<Result<Vec<_>,_>>()?;
+    let mut groups = Vec::new();
+    let mut parquet = std::collections::HashMap::new();
+    for (id, partition, account, raw, fields, attempts) in rows {
+        let target: Value = serde_json::from_str(&raw)?;
+        let index = if target["Operation"] == "V2" && target["Format"] == "parquet" {
+            let mut key = target.clone();
+            let hour = target["Timestamp"].as_i64().unwrap_or_default() / 3_600_000;
+            let config = key.as_object_mut().expect("delivery");
+            config.remove("Pattern");
+            config.remove("Key");
+            config.insert("Timestamp".into(), json!(hour));
+            *parquet
+                .entry((partition.clone(), account.clone(), key))
+                .or_insert(groups.len())
+        } else {
+            groups.len()
+        };
+        if index == groups.len() {
+            groups.push(Batch {
+                partition,
+                account,
+                attempts,
+                records: Vec::new(),
+            });
+        }
+        groups[index].records.push(Pending { id, target, fields });
+    }
+    Ok(groups)
+}
+
 /// Deliver configured S3 logs. Run periodically for embedded CloudFront services.
 pub async fn deliver(
     store: &Store,
@@ -548,17 +595,17 @@ pub async fn deliver(
     if let Err(error)=super::realtime_logs::deliver(store) {
         tracing::warn!(%error,"CloudFront realtime log drain failed; standard logging continues");
     }
-    let rows=store.lock()?.prepare("SELECT id,partition,account,input,fields,attempts FROM cloudfront_log_deliveries WHERE ready=1 AND due<=?1 ORDER BY id LIMIT 100")?.query_map([chrono::Utc::now().timestamp()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,u32>(5)?)))?.collect::<Result<Vec<_>,_>>()?;
     let mut failed = std::collections::BTreeSet::new();
-    for (id, partition, account, raw, fields, attempts) in rows {
-        let destination: Value = serde_json::from_str(&raw)?;
+    for Batch { partition, account, attempts, records: batch } in batches(store)? {
+        let id = batch[0].id;
+        let target = &batch[0].target;
         let destination = (
             partition.clone(),
             account.clone(),
-            text(&destination, "Owner").to_owned(),
-            text(&destination, "Bucket").to_owned(),
-            destination["BucketIdentity"].as_str().map(str::to_owned),
-            text(&destination, "Operation").to_owned(),
+            text(target, "Owner").to_owned(),
+            text(target, "Bucket").to_owned(),
+            target["BucketIdentity"].as_str().map(str::to_owned),
+            text(target, "Operation").to_owned(),
         );
         if failed.contains(&destination) {
             continue;
@@ -567,14 +614,14 @@ pub async fn deliver(
         let result=async {
             if destination.5 == "V2" {
                 #[cfg(feature = "logs")]
-                return super::v2_logs::deliver(store, &ctx, id);
+                return super::v2_logs::deliver(store, &ctx, &batch);
                 #[cfg(not(feature = "logs"))]
                 return Err(Error::new("ServiceDisabled","V2 log delivery requires Logs"));
             }
             let Some(mut raw) = store.lock()?.query_row("SELECT input FROM cloudfront_log_deliveries WHERE id=?1",[id],|r|r.get::<_,String>(0)).optional()? else {return Ok(())};
             let mut input:Value=serde_json::from_str(&raw)?;
-            if input["Data"].is_null() && let Some(fields)=fields {
-                input["Data"]=json!(data(&fields)?);
+            if input["Data"].is_null() && let Some(fields)=&batch[0].fields {
+                input["Data"]=json!(data(fields)?);
                 let encoded=input.to_string();
                 if store.lock()?.execute("UPDATE cloudfront_log_deliveries SET input=?2,fields=NULL WHERE id=?1 AND input=?3",params![id,encoded,raw])?==0 {return Ok(());}
                 raw=encoded;

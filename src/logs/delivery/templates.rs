@@ -56,9 +56,6 @@ pub(super) fn apply(
             "CloudFront Parquet delivery requires an S3 destination.",
         ));
     }
-    if parts[2] == "cloudfront" && destination["outputFormat"] == "parquet" {
-        return Err(Error::unsupported("CloudFront v2 Parquet encoding"));
-    }
     let mut config = defaults(ctx, parts[2], kind);
     if parts[2] == "cloudfront"
         && kind == "S3"

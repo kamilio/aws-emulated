@@ -43,16 +43,12 @@ pub(super) fn snapshot(
             dest["outputFormat"]
                 .as_str()
                 .unwrap_or(if kind == "S3" { "w3c" } else { "json" });
-        if format == "parquet" {
-            tracing::warn!(%id, "Skipping existing CloudFront v2 binding with unsupported Parquet encoding");
-            continue;
-        }
         let fields = delivery
             .get("recordFields")
             .cloned()
             .unwrap_or_else(|| json!(crate::cloudfront_v2_fields().collect::<Vec<_>>()));
         targets.push(json!({
-            "Operation":"V2","Owner":"local","Bucket":arn,"Region":ctx.region,
+            "Operation":"V2","DeliveryId":delivery["id"],"Owner":"local","Bucket":arn,"Region":ctx.region,
             "Kind":kind,"Arn":arn,"Format":format,"DistributionId":id,
             "Fields":fields,"Delimiter":delivery["fieldDelimiter"],
             "S3":delivery["s3DeliveryConfiguration"]
@@ -83,11 +79,19 @@ pub(super) fn capture(doc: &Value, path: &str, timestamp: i64) -> Vec<Value> {
         .collect()
 }
 
-fn render(target: &Value, values: &[String]) -> Result<String, Error> {
+enum Payload {
+    Text(String),
+    Object(Vec<u8>),
+}
+
+fn project<'a>(
+    target: &'a Value,
+    values: &'a [String],
+    timestamp: &'a str,
+) -> Result<Vec<(&'a str, &'a str)>, Error> {
     let names = target["Fields"]
         .as_array()
         .ok_or_else(|| invalid("Missing CloudFront delivery fields"))?;
-    let timestamp = target["Timestamp"].to_string();
     let standard = crate::CLOUDFRONT_LOG_FIELDS
         .split_whitespace()
         .zip(values)
@@ -98,13 +102,42 @@ fn render(target: &Value, values: &[String]) -> Result<String, Error> {
             .as_str()
             .ok_or_else(|| invalid("Invalid CloudFront delivery field"))?;
         let value = match name {
-            "timestamp(ms)" => timestamp.as_str(),
+            "timestamp(ms)" => timestamp,
             "cache-behavior-path-pattern" => text(target, "Pattern"),
             _ => standard.get(name).map(|v| v.as_str()).unwrap_or("-"),
         };
         fields.push((name, value));
     }
-    match text(target, "Format") {
+    Ok(fields)
+}
+
+fn render(batch: &[standard_logs::Pending]) -> Result<Payload, Error> {
+    let target = &batch[0].target;
+    let values = batch
+        .iter()
+        .map(|record| {
+            let fields = record
+                .fields
+                .as_deref()
+                .ok_or_else(|| invalid("Missing viewer fields"))?;
+            Ok((
+                serde_json::from_str::<Vec<String>>(fields)?,
+                record.target["Timestamp"].to_string(),
+            ))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut rows = batch
+        .iter()
+        .zip(&values)
+        .map(|(record, (fields, timestamp))| project(&record.target, fields, timestamp));
+    if target["Format"] == "parquet" && target["Kind"] == "S3" {
+        let rows = rows.collect::<Result<Vec<_>, _>>()?;
+        return super::v2_sinks::parquet(&rows)
+            .map(Payload::Object)
+            .map_err(|e| Error::internal(e.to_string()));
+    }
+    let fields = rows.next().expect("nonempty delivery")?;
+    let message = match text(target, "Format") {
         "json" => Ok(serde_json::to_string(
             &fields
                 .into_iter()
@@ -122,53 +155,62 @@ fn render(target: &Value, values: &[String]) -> Result<String, Error> {
             .collect::<Vec<_>>()
             .join(target["Delimiter"].as_str().unwrap_or("\t"))),
         _ => Err(Error::unsupported("CloudFront v2 delivery format")),
+    }?;
+    if target["Kind"] == "S3" {
+        super::v2_sinks::gzip(target, &message).map(Payload::Object)
+    } else {
+        Ok(Payload::Text(message))
     }
 }
 
-pub(super) fn deliver(store: &Store, ctx: &Context, id: i64) -> Result<(), Error> {
+pub(super) fn deliver(
+    store: &Store,
+    ctx: &Context,
+    batch: &[standard_logs::Pending],
+) -> Result<(), Error> {
+    // Ready records are immutable. Encode before locking the store.
+    let target = &batch[0].target;
+    let payload = render(batch)?;
+    let ids = json!(batch.iter().map(|r| r.id).collect::<Vec<_>>()).to_string();
+    let mut ctx = ctx.clone();
+    ctx.region = required(target, "Region")?.into();
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let Some((raw, fields)) = tx
-        .query_row(
-            "SELECT input,fields FROM cloudfront_log_deliveries WHERE id=?1 AND ready=1",
-            [id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()?
-    else {
+    // A concurrent drain may have committed some or all of this batch.
+    // Returning without a commit leaves every other row available for retry.
+    if tx.execute("DELETE FROM cloudfront_log_deliveries WHERE id IN (SELECT value FROM json_each(?1)) AND ready=1",[ids])? != batch.len() {
         return Ok(());
-    };
-    let target: Value = serde_json::from_str(&raw)?;
-    let fields: Vec<String> = serde_json::from_str(&fields)?;
-    let message = render(&target, &fields)?;
-    let mut ctx = ctx.clone();
-    ctx.region = required(&target, "Region")?.into();
-    if target["Kind"] == "CWL" {
-        let prefix = format!(
-            "arn:{}:logs:{}:{}:log-group:",
-            ctx.partition(),
-            ctx.region,
-            ctx.account
-        );
-        let group = required(&target, "Arn")?
-            .strip_prefix(&prefix)
-            .ok_or_else(|| invalid("Expected local log group ARN"))?
-            .trim_end_matches(":*");
-        let stream = format!("CloudFront/{}", required(&target, "DistributionId")?);
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM logs_streams s JOIN logs_groups g ON g.id=s.group_id WHERE g.account=?1 AND g.region=?2 AND g.name=?3 AND s.name=?4)",params![ctx.account,ctx.region,group,stream],|r|r.get::<_,bool>(0))? {
-            crate::logs::dispatch(&tx,&ctx,"CreateLogStream",&json!({"logGroupName":group,"logStreamName":stream}))?;
-        }
-        crate::logs::dispatch(
-            &tx,
-            &ctx,
-            "PutLogEvents",
-            &json!({"logGroupName":group,"logStreamName":stream,
-            "logEvents":[{"timestamp":target["Timestamp"],"message":message}]}),
-        )?;
-    } else {
-        super::v2_sinks::put(&tx, &ctx, &target, &message)?;
     }
-    tx.execute("DELETE FROM cloudfront_log_deliveries WHERE id=?1", [id])?;
+    match payload {
+        Payload::Object(data) => super::v2_sinks::s3(&tx, &ctx, target, &data)?,
+        Payload::Text(message) if target["Kind"] == "FH" => {
+            super::v2_sinks::firehose(&tx, &ctx, target, &message)?
+        }
+        Payload::Text(message) if target["Kind"] == "CWL" => {
+            let prefix = format!(
+                "arn:{}:logs:{}:{}:log-group:",
+                ctx.partition(),
+                ctx.region,
+                ctx.account
+            );
+            let group = required(target, "Arn")?
+                .strip_prefix(&prefix)
+                .ok_or_else(|| invalid("Expected local log group ARN"))?
+                .trim_end_matches(":*");
+            let stream = format!("CloudFront/{}", required(target, "DistributionId")?);
+            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM logs_streams s JOIN logs_groups g ON g.id=s.group_id WHERE g.account=?1 AND g.region=?2 AND g.name=?3 AND s.name=?4)",params![ctx.account,ctx.region,group,stream],|r|r.get::<_,bool>(0))? {
+                crate::logs::dispatch(&tx,&ctx,"CreateLogStream",&json!({"logGroupName":group,"logStreamName":stream}))?;
+            }
+            crate::logs::dispatch(
+                &tx,
+                &ctx,
+                "PutLogEvents",
+                &json!({"logGroupName":group,"logStreamName":stream,
+            "logEvents":[{"timestamp":target["Timestamp"],"message":message}]}),
+            )?;
+        }
+        _ => return Err(Error::unsupported("CloudFront v2 delivery destination")),
+    }
     tx.commit()?;
     Ok(())
 }
