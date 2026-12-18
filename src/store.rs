@@ -226,6 +226,7 @@ impl Store {
         }
         #[cfg(feature = "ecr")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ecr_repository_templates ( account TEXT NOT NULL,region TEXT NOT NULL,prefix TEXT NOT NULL,document TEXT NOT NULL, PRIMARY KEY(account,region,prefix));
+            CREATE TABLE IF NOT EXISTS ecr_pull_through_rules (account TEXT NOT NULL,region TEXT NOT NULL,prefix TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,prefix));
             CREATE TABLE IF NOT EXISTS ecr_repositories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
             document TEXT NOT NULL,tags TEXT NOT NULL,policy TEXT,UNIQUE(account,region,name));

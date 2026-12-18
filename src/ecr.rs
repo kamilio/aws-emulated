@@ -18,6 +18,7 @@ pub(crate) use deployment::{deployment, deployment_chunk};
 mod images;
 mod lifecycle;
 mod templates;
+mod pull_through;
 mod settings;
 mod replication;
 pub use lifecycle::expire;
@@ -361,6 +362,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         "DescribeRegistry" | "PutReplicationConfiguration" | "DescribeImageReplicationStatus" => {
             replication::api(&tx, ctx, action, input)?
         }
+        "CreatePullThroughCacheRule" | "DescribePullThroughCacheRules" | "DeletePullThroughCacheRule"
+        | "UpdatePullThroughCacheRule" | "ValidatePullThroughCacheRule" => pull_through::api(&tx, ctx, action, input)?,
         "CreateRepositoryCreationTemplate"
         | "UpdateRepositoryCreationTemplate"
         | "DeleteRepositoryCreationTemplate"

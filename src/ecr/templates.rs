@@ -1,6 +1,6 @@
 use super::*;
 
-fn prefix(value: &Value) -> Result<&str, Error> {
+pub(super) fn prefix(value: &Value) -> Result<&str, Error> {
     static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let value = value.as_str().ok_or_else(|| invalid("Invalid prefix"))?;
     if value.is_empty()
