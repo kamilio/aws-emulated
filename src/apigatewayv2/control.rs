@@ -9,6 +9,11 @@ pub(super) fn dispatch(
     zones: &[Value],
 ) -> Result<(StatusCode, Value), Error> {
     let path = path(uri)?;
+    if path.first().is_some_and(|v| v == "v2")
+        && matches!(path.get(1).map(String::as_str), Some("portals" | "portalproducts"))
+    {
+        return portals::dispatch(db, ctx, method, uri, &path[1..], input);
+    }
     if path.first().is_none_or(|part| part != "v2") || !matches!(path.get(1).map(String::as_str), Some("apis" | "tags" | "vpclinks" | "domainnames")) {
         return Err(Error::unsupported("API Gateway v2 resource path"));
     }
@@ -644,15 +649,22 @@ fn tags(
     input: &Value,
 ) -> Result<(StatusCode, Value), Error> {
     let prefix = format!("arn:{}:apigateway:{}::/", ctx.partition(), ctx.region);
+    let portal_prefix = format!("arn:{}:apigateway:{}:{}:/", ctx.partition(), ctx.region, ctx.account);
+    let portal = arn.starts_with(&portal_prefix);
     let parts = arn
-        .strip_prefix(&prefix)
+        .strip_prefix(if portal { &portal_prefix } else { &prefix })
         .ok_or_else(missing)?
         .split('/')
         .collect::<Vec<_>>();
     let id = *parts.get(1).ok_or_else(missing)?;
     let link = parts[0] == "vpclinks";
     let domain = parts[0] == "domainnames";
-    let (mut value, stage) = if link && parts.len() == 2 {
+    let (mut value, stage) = if portal {
+        if parts.len() != 2 || !matches!(parts[0], "portals" | "portalproducts") {
+            return Err(missing());
+        }
+        (portals::load(db, ctx, parts[0], "", id)?, None)
+    } else if link && parts.len() == 2 {
         (vpc_links::load(db, ctx, id)?.0, None)
     } else if domain && parts.len() == 2 {
         (domains::load(db, ctx, id)?, None)
@@ -692,7 +704,9 @@ fn tags(
     } else {
         return Err(Error::unsupported(method.as_str()));
     }
-    if link {
+    if portal {
+        portals::save(db, ctx, parts[0], "", id, &value)?;
+    } else if link {
         vpc_links::save(db, id, &value)?;
     } else if domain {
         domains::save(db, ctx, id, &value)?;

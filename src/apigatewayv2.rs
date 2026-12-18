@@ -3,6 +3,7 @@ mod authorizers;
 mod control;
 pub(crate) mod connections;
 mod domains;
+mod portals;
 mod rules;
 mod conditions;
 #[path = "gateway/hosts.rs"]
@@ -72,7 +73,8 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
     if credential.as_deref().and_then(|v| v.split('/').nth(3)) == Some("apigateway") {
         return !cfg!(feature = "apigateway") || uri.path() == "/v2" || uri.path().starts_with("/v2/");
     }
-    uri.path() == "/v2/domainnames"
+    matches!(uri.path().strip_prefix("/v2/").and_then(|p| p.split('/').next()), Some("portals" | "portalproducts"))
+        || uri.path() == "/v2/domainnames"
         || uri.path().starts_with("/v2/domainnames/")
         || uri.path() == "/v2/vpclinks"
         || uri.path().starts_with("/v2/vpclinks/")

@@ -923,6 +923,10 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS apigateway_apis (
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS apigateway_portal_resources(
+            account TEXT NOT NULL, region TEXT NOT NULL, kind TEXT NOT NULL, parent TEXT NOT NULL,
+            id TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(account,region,kind,parent,id)
+        );
         CREATE TABLE IF NOT EXISTS apigateway_api_mappings(
             account TEXT NOT NULL, region TEXT NOT NULL, domain TEXT NOT NULL, id TEXT NOT NULL,
             api TEXT NOT NULL REFERENCES apigateway_apis(id) ON DELETE CASCADE, document TEXT NOT NULL,
