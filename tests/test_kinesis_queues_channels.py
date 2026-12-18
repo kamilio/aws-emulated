@@ -44,7 +44,8 @@ def test_queue_restart_ack_visibility_isolation_and_stream_guards(emulator):
     api.put_record(StreamARN=source, PartitionKey='key', Data=b'\x00\xffpayload')
     arn = queue(api, source)
     other = queue(api, source, 'other')
-    assert api.describe_stream_summary(StreamARN=source)['StreamDescriptionSummary']['ConsumerCount'] == 2
+    summary = api.describe_stream_summary(StreamARN=source)['StreamDescriptionSummary']
+    assert (summary['ConsumerCount'], summary['QueueCount'], summary['ChannelCount']) == (0, 2, 0)
     for operation in [lambda: api.delete_stream(StreamARN=source, EnforceConsumerDeletion=True), lambda: api.update_stream_mode(StreamARN=source, StreamModeDetails={'StreamMode': 'PROVISIONED'})]:
         with pytest.raises(ClientError, match='ResourceInUseException'):
             operation()

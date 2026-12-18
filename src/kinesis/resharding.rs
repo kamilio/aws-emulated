@@ -53,6 +53,7 @@ fn replace(
 }
 pub(super) fn handle(
     db: &Connection,
+    ctx: &Context,
     stream: &mut Stream,
     action: &str,
     input: &Value,
@@ -219,6 +220,9 @@ pub(super) fn handle(
             }
         }
         _ => unreachable!(),
+    }
+    if active.len() > current {
+        capacity::admit(db, ctx, "PROVISIONED", (active.len() - current) as u64)?;
     }
     stream.doc["OpenShardCount"] = json!(active.len());
     save(db, stream)?;

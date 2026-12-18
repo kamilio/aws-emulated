@@ -146,6 +146,9 @@ pub(super) fn handle(
                 ctx.account
             );
             let logs = logging(input.get("LoggingConfiguration"), name, &id)?;
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM kinesis_channels WHERE stream=?1)", [stream.id], |r| r.get::<_, bool>(0))? {
+                return Err(Error::new("LimitExceededException", "A stream supports one general-purpose S3 delivery"));
+            }
             let tags = input.get("Tags").cloned().unwrap_or(json!({}));
             validate_tags(
                 tags.as_object()

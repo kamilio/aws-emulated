@@ -112,3 +112,64 @@ pub(super) fn settle(db: &Connection, ctx: &Context) -> Result<(), Error> {
     db.execute("UPDATE kinesis_streams SET document=json_set(document,'$.StreamStatus','ACTIVE','$.WarmThroughput.CurrentMiBps',json_extract(document,'$.WarmThroughput.TargetMiBps')),warm_ready=NULL WHERE account=?1 AND region=?2 AND warm_ready<=?3",params![ctx.account,ctx.region,now()])?;
     Ok(())
 }
+
+const ON_DEMAND_LIMIT: u32 = 50;
+
+// Default per-account quotas from https://docs.aws.amazon.com/general/latest/gr/ak.html
+fn shard_limit(region: &str) -> u64 {
+    match region {
+        "us-east-1" | "us-west-2" | "eu-west-1" => 20_000,
+        "us-east-2" | "ap-northeast-1" | "ap-south-1" | "ap-southeast-1" | "ap-southeast-2"
+        | "eu-central-1" | "eu-west-3" => 6_000,
+        _ => 1_000,
+    }
+}
+
+// The stream document's open count is updated atomically with every reshard.
+// On-demand shards are visible in DescribeLimits but don't use provisioned quota.
+fn usage(db: &Connection, ctx: &Context) -> Result<(u32, u32, u32), Error> {
+    Ok(db.query_row(
+        "SELECT coalesce(sum(shards),0), coalesce(sum(shards) FILTER (WHERE mode='PROVISIONED'),0),
+                count(*) FILTER (WHERE mode='ON_DEMAND')
+         FROM (SELECT json_extract(document,'$.OpenShardCount') AS shards,
+                      json_extract(document,'$.StreamModeDetails.StreamMode') AS mode
+               FROM kinesis_streams WHERE account=?1 AND region=?2)",
+        params![ctx.account, ctx.region],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?)
+}
+
+pub(super) fn limits(db: &Connection, ctx: &Context) -> Result<Value, Error> {
+    channels::settle(db)?;
+    let (open, _, demand) = usage(db, ctx)?;
+    let channels: u32 = db.query_row(
+        "SELECT count(*) FROM kinesis_channels WHERE account=?1 AND region=?2",
+        params![ctx.account, ctx.region],
+        |row| row.get(0),
+    )?;
+    // One general-purpose S3 delivery per on-demand stream. The separate
+    // streaming-table delivery slot is not implemented by the local runtime.
+    Ok(
+        json!({"OpenShardCount":open,"ShardLimit":shard_limit(&ctx.region),
+        "OnDemandStreamCount":demand,"OnDemandStreamCountLimit":ON_DEMAND_LIMIT,
+        "ChannelCount":channels,"ChannelCountLimit":ON_DEMAND_LIMIT}),
+    )
+}
+
+pub(super) fn admit(db: &Connection, ctx: &Context, mode: &str, shards: u64) -> Result<(), Error> {
+    let (_, provisioned, demand) = usage(db, ctx)?;
+    if mode == "ON_DEMAND" {
+        if demand >= ON_DEMAND_LIMIT {
+            return Err(Error::new(
+                "LimitExceededException",
+                "On-demand stream quota exceeded",
+            ));
+        }
+    } else if u64::from(provisioned) + shards > shard_limit(&ctx.region) {
+        return Err(Error::new(
+            "LimitExceededException",
+            "Provisioned shard quota exceeded",
+        ));
+    }
+    Ok(())
+}

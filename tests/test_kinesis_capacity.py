@@ -49,7 +49,7 @@ def test_account_commitment_and_warm_throughput_persist(emulator):
     assert restored==enabled
     process.terminate();process.wait(timeout=30);emulator()
     assert call(endpoint,'DescribeAccountSettings')['MinimumThroughputBillingCommitment']==enabled
-    assert call(endpoint,'DescribeStream',StreamName='events')['StreamDescription']['WarmThroughput']['CurrentMiBps']==10240
+    assert call(endpoint,'DescribeStreamSummary',StreamName='events')['StreamDescriptionSummary']['WarmThroughput']['CurrentMiBps']==10240
     call(endpoint,'CreateStream',StreamName='warm',StreamModeDetails={'StreamMode':'ON_DEMAND'},WarmThroughputMiBps=128)
     assert call(endpoint,'DescribeStreamSummary',StreamName='warm')['StreamDescriptionSummary']['WarmThroughput']['CurrentMiBps']==128
 
@@ -83,6 +83,7 @@ def test_auto_distribution_optional_keys_switching_and_restart(emulator):
     call(endpoint,'UpdateStreamRecordDistributionStrategy',StreamARN=arn,RecordDistributionStrategy='AUTO')
     process.terminate();process.wait(timeout=30);emulator()
     assert call(endpoint,'DescribeStreamSummary',StreamName='events')['StreamDescriptionSummary']['RecordDistributionStrategy']=='AUTO'
+    assert 'RecordDistributionStrategy' not in call(endpoint,'DescribeStream',StreamName='events')['StreamDescription']
     assert {call(endpoint,'PutRecord',StreamName='events',Data=data)['ShardId'] for _ in range(4)}==ids
     call(endpoint,'CreateStream',StreamName='invalid',ShardCount=1,RecordDistributionStrategy='AUTO',status=400)
 

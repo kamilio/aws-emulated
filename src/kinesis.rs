@@ -438,6 +438,7 @@ fn handle_prepared(
             } else {
                 number(input, "ShardCount", 0, 1, 10000)?
             };
+            capacity::admit(&tx, ctx, mode, count)?;
             let max_record_size = number(input, "MaxRecordSizeInKiB", 1024, 1024, 10240)?;
             let tags = match input.get("Tags") {
                 None => Map::new(),
@@ -514,9 +515,7 @@ fn handle_prepared(
         }
         "DescribeAccountSettings" => json!({"MinimumThroughputBillingCommitment":capacity::account(&tx,ctx)?}),
         "UpdateAccountSettings" => capacity::update_account(&tx,ctx,input)?,
-        "DescribeLimits" => {
-            json!({"ShardLimit":10000,"OpenShardCount":tx.query_row("SELECT count(*) FROM kinesis_shards JOIN kinesis_streams ON stream=id WHERE account=?1 AND region=?2 AND closed IS NULL",params![ctx.account,ctx.region],|r|r.get::<_,i64>(0))?,"OnDemandStreamCount":tx.query_row("SELECT count(*) FROM kinesis_streams WHERE account=?1 AND region=?2 AND json_extract(document,'$.StreamModeDetails.StreamMode')='ON_DEMAND'",params![ctx.account,ctx.region],|r|r.get::<_,i64>(0))?,"OnDemandStreamCountLimit":50})
-        }
+        "DescribeLimits" => capacity::limits(&tx, ctx)?,
         "RegisterStreamConsumer"
         | "DescribeStreamConsumer"
         | "DeregisterStreamConsumer"
@@ -541,14 +540,27 @@ fn handle_prepared(
             )?;
             match action {
                 "SplitShard" | "MergeShards" | "UpdateShardCount" => {
-                    resharding::handle(&tx, &mut stream, action, input)?
+                    resharding::handle(&tx, ctx, &mut stream, action, input)?
                 }
                 "DescribeStreamSummary" => {
                     capacity::describe(&tx,ctx,&mut stream.doc)?;
+                    channels::settle(&tx)?;
+                    let (queues, channels) = tx.query_row(
+                        "SELECT (SELECT count(*) FROM kinesis_queues WHERE stream=?1), (SELECT count(*) FROM kinesis_channels WHERE stream=?1)",
+                        [stream.id],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                    )?;
+                    // The registration quota includes queues, the summary reports them separately.
+                    stream.doc["ConsumerCount"] = json!(stream.doc["ConsumerCount"].as_i64().unwrap() - queues);
+                    stream.doc["QueueCount"] = json!(queues);
+                    stream.doc["ChannelCount"] = json!(channels);
                     json!({"StreamDescriptionSummary":stream.doc})
                 },
                 "DescribeStream" => {
-                    capacity::describe(&tx,ctx,&mut stream.doc)?;
+                    let fields = stream.doc.as_object_mut().unwrap();
+                    for key in ["ConsumerCount", "OpenShardCount", "MaxRecordSizeInKiB", "WarmThroughput", "RecordDistributionStrategy"] {
+                        fields.remove(key);
+                    }
                     let limit = number(input, "Limit", 100, 1, 10000)? as usize;
                     let all = shards(&tx, stream.id)?;
                     let start = input["ExclusiveStartShardId"].as_str().unwrap_or_default();
@@ -592,8 +604,8 @@ fn handle_prepared(
                 "IncreaseStreamRetentionPeriod" | "DecreaseStreamRetentionPeriod" => {
                     let hours = number(input, "RetentionPeriodHours", 0, 24, 8760)?;
                     let old = stream.doc["RetentionPeriodHours"].as_u64().unwrap_or(24);
-                    if (action.starts_with("Increase") && hours < old)
-                        || (action.starts_with("Decrease") && hours > old)
+                    if (action.starts_with("Increase") && hours <= old)
+                        || (action.starts_with("Decrease") && hours >= old)
                     {
                         return Err(invalid("Retention direction does not match operation"));
                     }
@@ -621,8 +633,9 @@ fn handle_prepared(
                     json!({"StreamARN":stream.doc["StreamARN"],"StreamName":stream.doc["StreamName"],"WarmThroughput":stream.doc["WarmThroughput"]})
                 }
                 "UpdateMaxRecordSize" => {
-                    stream.doc["MaxRecordSizeInKiB"] =
-                        json!(number(input, "MaxRecordSizeInKiB", 0, 1024, 10240)?);
+                    let size = number(input, "MaxRecordSizeInKiB", 0, 1024, 10240)
+                        .map_err(|error| Error::new("ValidationException", error.message))?;
+                    stream.doc["MaxRecordSizeInKiB"] = json!(size);
                     save(&tx, &stream)?;
                     json!({})
                 }
@@ -634,6 +647,9 @@ fn handle_prepared(
                     }
                     if mode=="PROVISIONED" && stream.doc["RecordDistributionStrategy"]=="AUTO" {
                         return Err(invalid("Switch to USER_PARTITION_KEY before provisioned mode"));
+                    }
+                    if stream.doc["StreamModeDetails"]["StreamMode"] != mode {
+                        capacity::admit(&tx, ctx, mode, stream.doc["OpenShardCount"].as_u64().unwrap())?;
                     }
                     stream.doc["StreamModeDetails"] = json!({"StreamMode":mode});
                     save(&tx, &stream)?;
