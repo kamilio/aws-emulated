@@ -83,6 +83,11 @@ pub(super) fn output(db: &Connection, ctx: &Context, mut group: Value) -> Result
             .collect::<Vec<_>>()
     });
     if let (Some(first), Some(last)) = (members.first(), members.last()) {
+        if group["Status"] == "available" {
+            let window = group_backups::window(&group)?;
+            group["EarliestRestorableTime"] = window["EarliestTime"].clone();
+            group["LatestRestorableTime"] = window["LatestTime"].clone();
+        }
         group["MinEngineVersion"] = first["EngineVersion"].clone();
         group["MaxEngineVersion"] = last["EngineVersion"].clone();
     }
@@ -95,12 +100,39 @@ pub(super) fn output(db: &Connection, ctx: &Context, mut group: Value) -> Result
     Ok(public(group))
 }
 
+pub(super) fn join(group: &mut Value, cluster: &Value) {
+    let mut interval = json!({
+        "DBClusterIdentifier":cluster["DBClusterIdentifier"],
+        "DBClusterResourceId":cluster["DbClusterResourceId"],
+        "EngineVersion":cluster["EngineVersion"],
+        "EnableIAMDatabaseAuthentication":cluster["IAMDatabaseAuthenticationEnabled"],
+        "MembershipInterval":{"Start":chrono::Utc::now().to_rfc3339()}
+    });
+    for key in ["StorageEncryptionType", "KmsKeyId"] {
+        if let Some(value) = cluster.get(key) {
+            interval[key] = value.clone();
+        }
+    }
+    group["Local"]
+        .as_object_mut()
+        .unwrap()
+        .entry("Intervals")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap()
+        .push(interval);
+}
+
 pub(super) fn dispatch(
     db: &Connection,
     ctx: &Context,
     action: &str,
     input: &Value,
+    archive: Option<&Value>,
 ) -> Result<Value, Error> {
+    if action.contains("AutomatedBackup") {
+        return group_backups::dispatch(db, ctx, action, input);
+    }
     for key in input
         .as_object()
         .ok_or_else(|| invalid("Expected Query fields"))?
@@ -220,7 +252,7 @@ pub(super) fn dispatch(
             "PreferredBackupWindow":backup,"PreferredMaintenanceWindow":maintenance,
             "CopyTagsToSnapshot":false,"DeletionProtection":false,
             "DBClusterGroupCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
-            "Local":{"Id":uuid::Uuid::new_v4().to_string()}})
+            "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Intervals":[]}})
     } else {
         load(db, ctx, KIND, &id)?
     };
@@ -245,6 +277,11 @@ pub(super) fn dispatch(
             }
             clusters::boolean(input, "ApplyImmediately", false)?;
             if let Some(value) = text(input, "BackupRetentionPeriod") {
+                if !creating {
+                    // Longer retention cannot bring expired membership history back.
+                    group["Local"]["BackupStart"] =
+                        group_backups::window(&group)?["EarliestTime"].clone();
+                }
                 group["BackupRetentionPeriod"] = json!(
                     value
                         .parse::<u64>()
@@ -287,7 +324,15 @@ pub(super) fn dispatch(
                 ));
             }
             if !clusters::boolean(input, "DeleteAutomatedBackups", true)? {
-                return Err(Error::unsupported("Retained group automated backups"));
+                group["Local"]["BackupEnd"] = json!(chrono::Utc::now().to_rfc3339());
+                group["Status"] = json!("retained");
+                save(
+                    db,
+                    ctx,
+                    "cluster-group-auto-backup",
+                    required(&group, "DBClusterGroupResourceId")?,
+                    &group,
+                )?;
             }
             db.execute(
                 "DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
@@ -328,6 +373,7 @@ pub(super) fn dispatch(
                     ));
                 }
                 validate_member(&group, &cluster)?;
+                join(&mut group, &cluster);
                 cluster[ID] = json!(id);
                 cluster["DBClusterGroupUpgradeWave"] = json!(wave);
             } else {
@@ -337,12 +383,31 @@ pub(super) fn dispatch(
                     ));
                 }
                 snapshots::guard_source(db, ctx, &cluster)?;
+                if let Some(entry) =
+                    group["Local"]["Intervals"]
+                        .as_array_mut()
+                        .and_then(|entries| {
+                            entries.iter_mut().rev().find(|entry| {
+                                entry["DBClusterResourceId"] == cluster["DbClusterResourceId"]
+                                    && entry["MembershipInterval"].get("End").is_none()
+                            })
+                        })
+                {
+                    if let Some(archive) = archive {
+                        entry["Local"]["Id"] = archive["Local"]["Id"].clone();
+                        entry["MembershipInterval"]["End"] =
+                            archive["Local"]["HistoryLatestTime"].clone();
+                    } else {
+                        entry["MembershipInterval"]["End"] = json!(chrono::Utc::now().to_rfc3339());
+                    }
+                }
                 cluster.as_object_mut().unwrap().remove(ID);
                 cluster
                     .as_object_mut()
                     .unwrap()
                     .remove("DBClusterGroupUpgradeWave");
             }
+            save(db, ctx, KIND, &id, &group)?;
             save(db, ctx, "cluster", &cluster_id, &cluster)?;
             return Ok(json!({}));
         }

@@ -42,11 +42,14 @@ def test_group_snapshot_native_restore_tags_restart_and_independence(services, r
     created = api.create_db_cluster_group_snapshot(DBClusterGroupIdentifier='fleet',
         DBClusterGroupSnapshotIdentifier='Saved')['DBClusterGroupSnapshot']
     assert created['DBClusterGroupSnapshotIdentifier'] == 'saved'
+    if fixture == 'postgres':
+        # Write while capture is pending, not just after the backup becomes available.
+        sql(sources[1], 'INSERT INTO saved VALUES (88)')
     until(lambda: snapshot()['Status'] == 'available', timeout=120)
     saved = snapshot()
     assert saved['Engine'] == engine and saved['SnapshotType'] == 'manual'
     assert saved['DBClusterGroupResourceId'] == group['DBClusterGroupResourceId']
-    assert saved['SnapshotCreateTime']
+    assert saved['SnapshotDatabaseTime'] == saved['SnapshotCreateTime']
     assert {member['DBClusterResourceId'] for member in saved['DBClusterGroupMemberSnapshots']} == {c['DbClusterResourceId'] for c in sources}
     assert {member['EngineVersion'] for member in saved['DBClusterGroupMemberSnapshots']} == {c['EngineVersion'] for c in sources}
     arn = saved['DBClusterGroupSnapshotArn']

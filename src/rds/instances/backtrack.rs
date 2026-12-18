@@ -110,6 +110,9 @@ pub(super) async fn prepare(
     input: &Value,
     doc: &mut Value,
 ) -> Result<String, Error> {
+    if doc.get("DBClusterGroupIdentifier").is_some() {
+        return Err(state("Remove the cluster from its group before backtracking"));
+    }
     if doc["Engine"] != "aurora-mysql" || doc["BacktrackWindow"].as_u64().unwrap_or(0) == 0 {
         return Err(state(
             "Cluster does not have Aurora MySQL Backtrack enabled",

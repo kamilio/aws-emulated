@@ -33,6 +33,8 @@ mod mysql;
 mod clusters;
 pub(super) mod cluster_groups;
 mod group_snapshots;
+mod group_archives;
+mod group_backups;
 mod branches;
 mod capacity;
 mod backtrack;
@@ -345,6 +347,7 @@ impl Databases {
         read_replicas::recover(self, store, &mut live, true).await?;
         snapshots::recover(store, self).await?;
         backups::cleanup(store, self)?;
+        group_archives::cleanup(store, self)?;
         history::reconcile(self, store).await?;
         backup_replication::reconcile(store, self, None, false).await?;
         Ok(())
@@ -480,6 +483,7 @@ impl Databases {
         group_snapshots::reconcile(self, store).await?;
         members::reconcile(self, store, &mut live, false).await?;
         backups::cleanup(store, self)?;
+        group_archives::cleanup(store, self)?;
         history::reconcile(self, store).await?;
         backup_replication::reconcile(store, self, None, false).await?;
         for (account, region, name) in rows {
@@ -1042,16 +1046,20 @@ pub async fn dispatch_discovered(
         return branches::dispatch(store, databases, ctx, action, input).await;
     }
     if matches!(action, "CreateDBClusterGroupSnapshot" | "DescribeDBClusterGroupSnapshots" |
-        "DeleteDBClusterGroupSnapshot" | "RestoreDBClusterGroupFromSnapshot") {
+        "DeleteDBClusterGroupSnapshot" | "RestoreDBClusterGroupFromSnapshot" | "RestoreDBClusterGroupToPointInTime") {
         let _live = databases.children.lock().await;
         return group_snapshots::dispatch(store, databases, ctx, action, input).await;
     }
-    if matches!(action, "CreateDBClusterGroup" | "DescribeDBClusterGroups" | "ModifyDBClusterGroup" |
+    if matches!(action, "DescribeDBClusterGroupAutomatedBackups" | "DescribeDBClusterGroupAutomatedBackupMembers" |
+        "DeleteDBClusterGroupAutomatedBackup" | "CreateDBClusterGroup" | "DescribeDBClusterGroups" | "ModifyDBClusterGroup" |
         "DeleteDBClusterGroup" | "AddDBClusterToDBClusterGroup" | "RemoveDBClusterFromDBClusterGroup") {
         let _live = databases.children.lock().await;
+        let archive = if action == "RemoveDBClusterFromDBClusterGroup" {
+            group_archives::detach(databases, store, ctx, input).await?
+        } else { None };
         let mut db = store.lock()?;
         let tx = db.transaction()?;
-        let result = cluster_groups::dispatch(&tx, ctx, action, input)?;
+        let result = cluster_groups::dispatch(&tx, ctx, action, input, archive.as_ref())?;
         tx.commit()?;
         return Ok(result);
     }

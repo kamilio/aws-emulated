@@ -14,7 +14,12 @@ pub(super) async fn dispatch(
     input: &Value,
 ) -> Result<Value, Error> {
     if action == "RestoreDBClusterGroupFromSnapshot" {
-        return restore(store, runtime, ctx, input).await;
+        return restore(store, runtime, ctx, input, None).await;
+    }
+    if action == "RestoreDBClusterGroupToPointInTime" {
+        let mut fields = input.clone();
+        let backup = recovery_point(store, runtime, ctx, &mut fields).await?;
+        return restore(store, runtime, ctx, &fields, Some(backup)).await;
     }
     for key in input
         .as_object()
@@ -206,6 +211,9 @@ pub(super) async fn reconcile(runtime: &Databases, store: &Store) -> Result<(), 
             continue;
         }
         latest["Local"]["Members"] = doc["Local"]["Members"].clone();
+        if result.is_ok() {
+            latest["SnapshotDatabaseTime"] = latest["SnapshotCreateTime"].clone();
+        }
         latest["Status"] = json!(if result.is_ok() {
             "available"
         } else {
@@ -234,11 +242,13 @@ async fn capture(
         ));
     }
     let group_name = required(doc, GROUP)?.to_owned();
+    // Select once, before any checkpoint. Later writes must not move the recovery target.
+    let at = crate::rds::backups::time(&doc["SnapshotCreateTime"])?;
     let members = doc["Local"]["Members"]
         .as_array_mut()
         .ok_or_else(|| Error::internal("Missing group snapshot members"))?;
     for member in members {
-        let source = load(
+        let mut source = load(
             &*store.lock()?,
             ctx,
             "cluster",
@@ -253,7 +263,10 @@ async fn capture(
                 "Original member is no longer available in this group",
             ));
         }
-        snapshots::capture_native(runtime, &source, member).await?;
+        history::maintain(runtime, store, ctx, &mut source).await?;
+        history::checkpoint(runtime, store, ctx, &mut source).await?;
+        history::materialize(runtime, &source, member, at).await?;
+        member["DBClusterGroupUpgradeWave"] = source["DBClusterGroupUpgradeWave"].clone();
         member["Status"] = json!("available");
         member["PercentProgress"] = json!(100);
     }
@@ -295,24 +308,120 @@ fn guard_restore(db: &Connection, ctx: &Context, snapshot: &Value) -> Result<(),
     Ok(())
 }
 
+async fn recovery_point(
+    store: &Store,
+    runtime: &Databases,
+    ctx: &Context,
+    fields: &mut Value,
+) -> Result<Value, Error> {
+    use crate::rds::backups::time;
+    let latest = clusters::boolean(fields, "UseLatestRestorableTime", false)?;
+    let fields = fields
+        .as_object_mut()
+        .ok_or_else(|| invalid("Expected Query fields"))?;
+    fields.remove("UseLatestRestorableTime");
+    let target = fields.remove("RestoreToTime");
+    if latest == target.is_some() {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "Specify a restore time or UseLatestRestorableTime=true",
+        ));
+    }
+    let mut selector = json!({});
+    for key in [GROUP, "DBClusterGroupResourceId"] {
+        if let Some(value) = fields.remove(&format!("Source{key}")) {
+            selector[key] = value;
+        }
+    }
+    let mut group = {
+        let db = store.lock()?;
+        if let Some(id) = text(&selector, GROUP)
+            && selector.get("DBClusterGroupResourceId").is_none()
+        {
+            load(
+                &db,
+                ctx,
+                "cluster-group",
+                &cluster_groups::identifier(&db, ctx, id)?,
+            )?
+        } else {
+            group_backups::select(&db, ctx, &selector)?
+        }
+    };
+    let window = group_backups::window(&group)?;
+    let at = time(target.as_ref().unwrap_or(&window["LatestTime"]))?;
+    if at < time(&window["EarliestTime"])? || at > time(&window["LatestTime"])? {
+        return Err(invalid("Restore time is outside the group backup window"));
+    }
+    let mut copies = Vec::new();
+    for interval in group["Local"]["Intervals"].as_array().into_iter().flatten() {
+        if !group_backups::includes(interval, at)? {
+            continue;
+        }
+        let source = if let Some(id) = text(&interval["Local"], "Id") {
+            load(&*store.lock()?, ctx, "group-archive", id)?
+        } else {
+            let mut source = load(
+                &*store.lock()?,
+                ctx,
+                "cluster",
+                required(interval, "DBClusterIdentifier")?,
+            )?;
+            if source["DbClusterResourceId"] != interval["DBClusterResourceId"]
+                || source["Status"] != "available"
+            {
+                return Err(clusters::state_error("Original member is unavailable"));
+            }
+            history::maintain(runtime, store, ctx, &mut source).await?;
+            history::checkpoint(runtime, store, ctx, &mut source).await?;
+            source
+        };
+        if time(&source["Local"]["HistoryLatestTime"])? < at {
+            return Err(invalid("Member history does not cover the requested time"));
+        }
+        let mut copy = snapshots::snapshot(ctx, &source, "restore", json!({}));
+        copy["DBClusterArn"] = source["DBClusterArn"].clone();
+        copy["DBClusterGroupUpgradeWave"] = source["DBClusterGroupUpgradeWave"].clone();
+        let id = required(&copy["Local"], "Id")?.to_owned();
+        // The ordinary restore cleanup owns staged archives, including interrupted requests.
+        save(&*store.lock()?, ctx, "cluster-restore", &id, &copy)?;
+        history::materialize(runtime, &source, &mut copy, at).await?;
+        copies.push(copy);
+    }
+    if copies.is_empty() {
+        return Err(Error::new(
+            "InvalidDBClusterGroupState",
+            "No members at the requested time",
+        ));
+    }
+    group["Local"]["Members"] = json!(copies);
+    Ok(group)
+}
+
 async fn restore(
     store: &Store,
     runtime: &Databases,
     ctx: &Context,
     input: &Value,
+    recovery: Option<Value>,
 ) -> Result<Value, Error> {
-    let snapshot_name = identifier(ctx, required(input, ID)?, KIND)?;
-    let previous = load(&*store.lock()?, ctx, KIND, &snapshot_name)?;
-    let version = runtime.version_for(required(&previous, "Engine")?).await?;
+    let snapshot = match recovery {
+        Some(group) => group,
+        None => {
+            let name = identifier(ctx, required(input, ID)?, KIND)?;
+            let snapshot = load(&*store.lock()?, ctx, KIND, &name)?;
+            if snapshot["Status"] != "available" {
+                return Err(Error::new(
+                    "InvalidDBClusterGroupSnapshotState",
+                    "Snapshot must be available",
+                ));
+            }
+            snapshot
+        }
+    };
+    let version = runtime.version_for(required(&snapshot, "Engine")?).await?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let snapshot = load(&tx, ctx, KIND, &snapshot_name)?;
-    if snapshot["Status"] != "available" || snapshot["Local"]["Id"] != previous["Local"]["Id"] {
-        return Err(Error::new(
-            "InvalidDBClusterGroupSnapshotState",
-            "Snapshot must be available and unchanged",
-        ));
-    }
     let mut group_input = json!({});
     let mut common = json!({});
     for (key, value) in input
@@ -373,7 +482,7 @@ async fn restore(
             ));
         }
     }
-    super::cluster_groups::dispatch(&tx, ctx, "CreateDBClusterGroup", &group_input)?;
+    super::cluster_groups::dispatch(&tx, ctx, "CreateDBClusterGroup", &group_input, None)?;
     let group_name = name(&group_input, GROUP)?;
     let mut group = load(&tx, ctx, "cluster-group", &group_name)?;
     let mut restored = Vec::new();
@@ -426,7 +535,8 @@ async fn restore(
             None,
         )?;
         super::cluster_groups::validate_member(&group, &cluster)?;
-        cluster["DBClusterGroupUpgradeWave"] = json!(1);
+        cluster["DBClusterGroupUpgradeWave"] =
+            json!(member["DBClusterGroupUpgradeWave"].as_u64().unwrap_or(1));
         cluster[GROUP] = json!(group_name);
         let cluster_name = required(&cluster, "DBClusterIdentifier")?.to_owned();
         restored.push(json!({"Name":cluster_name,"Id":cluster["Local"]["Id"]}));
@@ -481,6 +591,9 @@ fn reconcile_restores(store: &Store) -> Result<(), Error> {
             }
         }
         if failed || ready {
+            for cluster in clusters.iter().filter(|c| c[GROUP] == name) {
+                cluster_groups::join(&mut group, cluster);
+            }
             group["Status"] = json!(if failed { "failed" } else { "available" });
             group["Local"]
                 .as_object_mut()

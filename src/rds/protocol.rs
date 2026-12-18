@@ -129,6 +129,8 @@ fn write(out: &mut String, parent: &str, key: &str, value: &Value) {
                 "AssociatedRoles" if parent == "DBInstance" => "DBInstanceRole",
                 "AssociatedRoles" => "DBClusterRole",
                 "DBSnapshots" => "DBSnapshot",
+                "DBClusterGroupAutomatedBackups" => "DBClusterGroupAutomatedBackup",
+                "DBClusterGroupAutomatedBackupMembers" => "DBClusterGroupAutomatedBackupMember",
                 "DBClusterGroups" => "DBClusterGroup",
                 "DBClusterGroupMembers" => "DBClusterGroupMember",
                 "DBClusterGroupSnapshots" => "DBClusterGroupSnapshot",
