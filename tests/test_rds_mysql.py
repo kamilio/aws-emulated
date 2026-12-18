@@ -353,3 +353,30 @@ def test_terraform_mysql_uses_existing_aws_configuration(services, mysql, tmp_pa
     assert sql(mysql,state,db['Endpoint'],'SELECT @@max_connections,id FROM terraform_data',password='terraform-local-password') == '81\t42'
     run('destroy','-auto-approve',*variables)
     assert not api.describe_db_instances()['DBInstances']
+
+
+def test_recommendations_follow_database_identity_across_replacement(emulator, mysql):
+    _, endpoint, _ = emulator('--mysql-server', mysql[0], '--mysql-client', mysql[1])
+    api = client(endpoint)
+
+    def findings(instance):
+        return api.describe_db_recommendations(Filters=[
+            {'Name': 'dbi-resource-id', 'Values': [instance['DbiResourceId']]},
+        ])['DBRecommendations']
+
+    original = create(api)
+    initial = findings(original)
+    assert len(initial) == 2
+    for finding in initial:
+        assert finding['ResourceArn'] == original['DBInstanceArn']
+        api.modify_db_recommendation(RecommendationId=finding['RecommendationId'], Status='dismissed')
+    assert {row['Status'] for row in findings(original)} == {'dismissed'}
+
+    api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
+    replacement = create(api, BackupRetentionPeriod=1)
+    assert replacement['DBInstanceArn'] == original['DBInstanceArn']
+    assert replacement['DbiResourceId'] != original['DbiResourceId']
+    current, = findings(replacement)
+    assert current['Status'] == 'active'
+    assert current['RecommendationId'] not in {row['RecommendationId'] for row in initial}
+    assert current['RecommendationId'] not in {row['RecommendationId'] for row in findings(original)}

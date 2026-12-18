@@ -20,6 +20,7 @@ mod snapshots;
 mod global;
 mod backups;
 mod maintenance;
+mod recommendations;
 mod capacity_reservations;
 mod shard_groups;
 mod exports;
@@ -74,6 +75,7 @@ fn handle_checked(
         "StartExportTask" | "CancelExportTask" | "DescribeExportTasks" => exports::handle(&tx, ctx, action, input)?,
         "CreateDBShardGroup" | "DescribeDBShardGroups" | "ModifyDBShardGroup" | "DeleteDBShardGroup" | "RebootDBShardGroup" => shard_groups::handle(&tx, ctx, action, input)?,
         "CreateDBCapacityReservation" | "DescribeDBCapacityReservations" | "ModifyDBCapacityReservation" | "CancelDBCapacityReservation" => capacity_reservations::handle(&tx, ctx, action, input)?,
+        "DescribeDBRecommendations" | "ModifyDBRecommendation" => recommendations::handle(&tx, ctx, action, input)?,
         "DescribePendingMaintenanceActions" | "ApplyPendingMaintenanceAction" => maintenance::handle(&tx,ctx,action,input)?,
         "DescribeCertificates" | "ModifyCertificates" => certificates::handle(&tx, ctx, action, input)?,
         "DescribeEvents" => events::describe(&tx, ctx, input)?,

@@ -137,7 +137,7 @@ fn write(out: &mut String, parent: &str, key: &str, value: &Value) {
                 "Subnets" => "Subnet",
                 "DBParameterGroups" => "DBParameterGroup",
                 "DBClusterParameterGroups" => "DBClusterParameterGroup",
-                "Parameters" => "Parameter",
+                "Parameters" if parent != "member" => "Parameter",
                 "OptionGroupsList" => "OptionGroup",
                 "OptionGroupOptions" => "OptionGroupOption",
                 "Options" => "Option",
