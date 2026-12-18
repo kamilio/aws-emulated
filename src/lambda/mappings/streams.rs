@@ -28,22 +28,10 @@ pub(super) fn configuration(
             )));
         }
     }
-    for (key, field) in [
-        ("MetricsConfig", "Metrics"),
-        ("SourceAccessConfigurations", ""),
-    ] {
-        if let Some(value) = input.get(key) {
-            let value = if field.is_empty() {
-                value
-            } else {
-                &value[field]
-            };
-            if !value.is_null() && value.as_array().is_none_or(|v| !v.is_empty()) {
-                return Err(Error::unsupported(&format!(
-                    "Stream event-source mapping {key}"
-                )));
-            }
-        }
+    if input.get("SourceAccessConfigurations")
+        .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return Err(Error::unsupported("Stream event-source mapping SourceAccessConfigurations"));
     }
     if input.get("KMSKeyArn").is_some_and(|v| v != "") {
         return Err(Error::unsupported("Event-source filter encryption"));
@@ -54,6 +42,7 @@ pub(super) fn configuration(
         "BatchSize",
         "MaximumBatchingWindowInSeconds",
         "FunctionResponseTypes",
+        "MetricsConfig",
         "ParallelizationFactor",
         "MaximumRetryAttempts",
         "MaximumRecordAgeInSeconds",
@@ -258,6 +247,8 @@ fn screen(
     };
     admitted.retain(|seq| *seq > checkpoint);
     let mut bytes = 0;
+    let mut polled = 0;
+    let mut rejected = 0;
     for (seq, arrival, record) in source.records(
         db,
         job,
@@ -269,9 +260,11 @@ fn screen(
         &Value::Null,
         prepared,
     )? {
+        polled += 1;
         through = seq;
         // Age limits apply before filtering, without consuming an invocation attempt.
         if !(age >= 0 && arrival < cutoff) && !filters::stream(&patterns, &record) {
+            rejected += 1;
             db.execute(
                 "INSERT OR IGNORE INTO lambda_stream_filtered(mapping,shard,seq) VALUES(?1,?2,?3)",
                 params![job.id, shard, through],
@@ -282,6 +275,13 @@ fn screen(
         bytes += serde_json::to_vec(&record)?.len();
         if bytes >= 6 * 1024 * 1024 {
             break;
+        }
+    }
+    // Only new reads count as polls. A retry reuses the screened range.
+    if event_counts(&job.document) {
+        metric(db, &job.ctx, &job.id, "PolledEventCount", polled)?;
+        if polled > 0 && job.document.get("FilterCriteria").is_some() {
+            metric(db, &job.ctx, &job.id, "FilteredOutEventCount", rejected)?;
         }
     }
     if source.remote().is_some() {
@@ -302,40 +302,46 @@ fn acknowledged(
     enabled: bool,
     failed: bool,
     previous: i64,
-) -> i64 {
+) -> (i64, usize) {
     if failed {
-        return previous;
+        return (previous, records.len());
     }
     let end = records.last().expect("nonempty batch").0;
     if !enabled || body.is_empty() {
-        return end;
+        return (end, 0);
     }
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return previous;
+        return (previous, records.len());
     };
     let Some(failures) = value.get("batchItemFailures").filter(|v| !v.is_null()) else {
-        return end;
+        return (end, 0);
     };
     let Some(failures) = failures.as_array() else {
-        return previous;
+        return (previous, records.len());
     };
-    let mut first = records.len();
+    // A single reported failure can replay a whole suffix of the batch.
+    // Count distinct failures separately from the checkpoint boundary.
+    if failures.is_empty() { return (end, 0); }
+    let mut ids = HashSet::new();
     for item in failures {
         let Some(id) = item["itemIdentifier"].as_str() else {
-            return previous;
+            return (previous, records.len());
         };
-        let Some(index) = records.iter().position(|(_, event)| {
-            event["kinesis"]["sequenceNumber"] == id || event["dynamodb"]["SequenceNumber"] == id
-        }) else {
-            return previous;
-        };
-        first = first.min(index);
+        ids.insert(id);
     }
-    if first == 0 {
-        previous
-    } else {
-        records[first - 1].0
+    let count = ids.len();
+    let mut checkpoint = previous;
+    for (seq, record) in records {
+        let id = record["kinesis"]["sequenceNumber"].as_str()
+            .or_else(|| record["dynamodb"]["SequenceNumber"].as_str());
+        if id.is_some_and(|id| ids.remove(id)) {
+            continue;
+        }
+        if ids.len() == count {
+            checkpoint = *seq;
+        }
     }
+    if ids.is_empty() { (checkpoint, count) } else { (previous, records.len()) }
 }
 pub(super) fn select_shard(
     db: &Connection,
@@ -553,6 +559,9 @@ pub(super) async fn run(job: &mut Mapping, store: &Store, runtimes: &Runtimes) -
                     tx.commit()?;
                     return Ok(());
                 }
+                if event_counts(&job.document) {
+                    metric(&tx, &job.ctx, &job.id, "DroppedEventCount", expired.len())?;
+                }
                 tx.execute("UPDATE lambda_stream_shards SET checkpoint=?3,window_started=NULL,batch_end=?4,failures=?5,next_poll=?6,pending=?7 WHERE mapping=?1 AND shard=?2",params![job.id,shard,last,end,if finished{0}else{failures},now()+0.1,serde_json::to_string(&pending)?])?;
                 tx.execute("UPDATE lambda_mappings SET claimed=0,next_poll=?2,document=json_set(document,'$.LastProcessingResult','Discarded records exceeding MaximumRecordAgeInSeconds') WHERE id=?1",params![job.id,now()+0.1])?;
                 tx.commit()?;
@@ -635,10 +644,24 @@ pub(super) async fn run(job: &mut Mapping, store: &Store, runtimes: &Runtimes) -
             false,
             &request_id,
             None,
-            || Ok(()),
+            || {
+                if event_counts(&job.document) {
+                    metric(&*store.lock()?, &job.ctx, &job.id, "InvokedEventCount", records.len())?;
+                }
+                Ok(())
+            },
         )
-        .await?;
-    let mut acknowledged = acknowledged(
+        .await;
+    let result = match result {
+        Ok(output) => output,
+        Err(error) => {
+            if event_counts(&job.document) {
+                metric(&*store.lock()?, &job.ctx, &job.id, "FailedInvokeEventCount", records.len())?;
+            }
+            return Err(error);
+        }
+    };
+    let (mut acknowledged, failed_count) = acknowledged(
         &records,
         &result.body,
         job.document["FunctionResponseTypes"]
@@ -672,6 +695,13 @@ pub(super) async fn run(job: &mut Mapping, store: &Store, runtimes: &Runtimes) -
     };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    if event_counts(&job.document) && failed_count > 0 {
+        metric(&tx, &job.ctx, &job.id, "FailedInvokeEventCount", failed_count)?;
+        if exhausted && !destinations::configured(job) {
+            let dropped = records.iter().filter(|(seq, _)| *seq > processed).count();
+            metric(&tx, &job.ctx, &job.id, "DroppedEventCount", dropped)?;
+        }
+    }
     if exhausted && destinations::configured(job) {
         let failed: Vec<_> = records
             .iter()

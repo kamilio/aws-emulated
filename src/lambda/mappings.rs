@@ -343,11 +343,31 @@ fn configuration(
             discovery,
         );
     }
+    if let Some(config) = input.get("MetricsConfig") {
+        let metrics = config["Metrics"].as_array()
+            .ok_or_else(|| invalid("MetricsConfig.Metrics must be an array"))?;
+        if metrics.len() > 1 || metrics.iter().any(|m| m != "EventCount") {
+            return Err(invalid("SQS and stream mappings support only EventCount metrics"));
+        }
+    }
     if source.contains(":kinesis:") || source.contains(":dynamodb:") {
         return streams::configuration(db, ctx, id, input, previous, observed.map(|v| &v.document));
     }
     queue_configuration(db, ctx, id, input, previous, observed.map(|v| &v.document))
 }
+
+fn event_counts(document: &Value) -> bool {
+    document["MetricsConfig"]["Metrics"][0] == "EventCount"
+}
+
+fn metric(db: &Connection, ctx: &Context, id: &str, name: &str, count: usize) -> Result<(), Error> {
+    crate::service_metrics::enqueue(db, ctx, &json!({
+        "Namespace":"AWS/Lambda",
+        "MetricData":[{"MetricName":name,"Timestamp":now(),"Value":count,"Unit":"Count",
+            "Dimensions":[{"Name":"EventSourceMappingUUID","Value":id}]}]
+    }))
+}
+
 fn queue_configuration(
     db: &Connection,
     ctx: &Context,
@@ -384,13 +404,6 @@ fn queue_configuration(
         .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
     {
         return Err(Error::unsupported("SQS event-source mapping SourceAccessConfigurations"));
-    }
-    if let Some(config) = input.get("MetricsConfig") {
-        let metrics = config["Metrics"].as_array()
-            .ok_or_else(|| invalid("MetricsConfig.Metrics must be an array"))?;
-        if metrics.len() > 1 || metrics.iter().any(|m| m != "EventCount") {
-            return Err(invalid("SQS mappings support only EventCount metrics"));
-        }
     }
     if input.get("KMSKeyArn").is_some_and(|v| v != "") {
         return Err(Error::unsupported("Event-source filter encryption"));

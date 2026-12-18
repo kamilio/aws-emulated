@@ -180,6 +180,7 @@ pub(in crate::lambda::mappings) async fn finish(
         }
         _ => Err(Error::unsupported("Stream failure destination type")),
     };
+    let delivered = result.is_ok();
     let mut status = required(&document, "result")?.to_owned();
     if let Err(error) = result {
         if error.status.is_server_error() || error.code == "ServiceDisabled" {
@@ -201,7 +202,7 @@ pub(in crate::lambda::mappings) async fn finish(
         .optional()?
         .flatten();
     if current.as_deref() == Some(&saved) {
-        advance(&tx, job, &shard, &document, &status)?;
+        advance(&tx, job, &shard, &document, &status, delivered)?;
     }
     tx.commit()?;
     Ok(true)

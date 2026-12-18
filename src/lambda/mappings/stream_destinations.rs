@@ -153,6 +153,10 @@ pub(super) fn save(
     mut progress: Value,
     record: Value,
 ) -> Result<(), Error> {
+    if event_counts(&job.document) {
+        let info = record.get("KinesisBatchInfo").unwrap_or(&record["DDBStreamBatchInfo"]);
+        progress["eventCount"] = info["batchSize"].clone();
+    }
     progress["record"] = record;
     progress["remote"] = json!(job.stream_destination_remote);
     if is_s3(job) {
@@ -204,6 +208,7 @@ fn complete(
     result: Result<(), Error>,
 ) -> Result<bool, Error> {
     let arn = required(document, "destination")?;
+    let delivered = result.is_ok();
     let mut status = required(document, "result")?.to_owned();
     if let Err(error) = result {
         db.execute_batch("ROLLBACK TO stream_destination")?;
@@ -219,7 +224,7 @@ fn complete(
         );
     }
     db.execute_batch("RELEASE stream_destination")?;
-    advance(db, job, shard, document, &status)?;
+    advance(db, job, shard, document, &status, delivered)?;
     Ok(true)
 }
 fn advance(
@@ -228,7 +233,17 @@ fn advance(
     shard: &str,
     document: &Value,
     status: &str,
+    delivered: bool,
 ) -> Result<(), Error> {
+    if let Some(count) = document["eventCount"].as_u64() {
+        let name = if delivered {
+            "OnFailureDestinationDeliveredEventCount"
+        } else {
+            metric(db, &job.ctx, &job.id, "DestinationDeliveryFailures", 1)?;
+            "DroppedEventCount"
+        };
+        metric(db, &job.ctx, &job.id, name, count as usize)?;
+    }
     db.execute("UPDATE lambda_stream_shards SET checkpoint=max(checkpoint,?3),batch_end=?4,pending=?5,failures=?6,window_started=NULL,discard=NULL,next_poll=?7 WHERE mapping=?1 AND shard=?2",params![job.id,shard,document["checkpoint"].as_i64(),document["end"].as_i64(),document["pending"].to_string(),document["failures"].as_i64(),now()+0.1])?;
     db.execute("UPDATE lambda_mappings SET claimed=0,next_poll=?2,document=json_set(document,'$.LastProcessingResult',?3) WHERE id=?1",params![job.id,now()+0.1,status])?;
     Ok(())

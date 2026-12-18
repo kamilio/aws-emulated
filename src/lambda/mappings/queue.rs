@@ -32,18 +32,6 @@ pub(super) fn attributes(
     }
 }
 
-fn event_counts(document: &Value) -> bool {
-    document["MetricsConfig"]["Metrics"][0] == "EventCount"
-}
-
-fn metric(db: &Connection, ctx: &Context, id: &str, name: &str, count: usize) -> Result<(), Error> {
-    crate::service_metrics::enqueue(db, ctx, &json!({
-        "Namespace":"AWS/Lambda",
-        "MetricData":[{"MetricName":name,"Timestamp":now(),"Value":count,"Unit":"Count",
-            "Dimensions":[{"Name":"EventSourceMappingUUID","Value":id}]}]
-    }))
-}
-
 pub(super) fn enqueue(
     db: &Connection,
     ctx: &Context,

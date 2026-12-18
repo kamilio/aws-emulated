@@ -435,3 +435,35 @@ def test_legacy_local_stream_does_not_rebind_to_discovered_same_name(services,em
     assert base64.b64decode(receive(sqs,audit)['records'][0]['kinesis']['data'])==b'local payload'
     settled(database,m['UUID'],seq)
     assert not sqs.receive_message(QueueUrl=audit,WaitTimeSeconds=1).get('Messages')
+
+
+def test_stream_metrics_follow_saved_failure_through_destination_restart(stream_source, services):
+    from test_lambda_kinesis_destinations import pending
+    from test_lambda_sqs_metrics import points
+    s = stream_source
+    cw = client(services('cloudwatch')[1], 'cloudwatch')
+    dead = s.sqs.create_queue(QueueName='dead')['QueueUrl']
+    arn = s.sqs.get_queue_attributes(QueueUrl=dead, AttributeNames=['QueueArn'])['Attributes']['QueueArn']
+    item = mapping(s, BatchSize=1, MaximumRetryAttempts=0,
+                   FunctionResponseTypes=['ReportBatchItemFailures'], MetricsConfig={'Metrics': ['EventCount']},
+                   DestinationConfig={'OnFailure': {'Destination': arn}})
+    uuid = item['UUID']
+    endpoints = dict(services.endpoints)
+    endpoints.pop('sqs')
+    publish(s.root, endpoints)
+    seq = int(s.write('retry'))
+    assert sequences(s, receive(s.sqs, s.audit)['records']) == [seq]
+    saved = pending(s.ld, uuid)
+    metric = 'OnFailureDestinationDeliveredEventCount'
+    assert not points(cw, uuid, metric)
+    s.lp.kill()
+    s.lp.wait(timeout=10)
+    s.restart()
+    publish(s.root, services.endpoints)
+    assert receive(s.sqs, dead) == saved['record']
+    settled(s.ld, uuid, seq)
+    for key in ['PolledEventCount', 'InvokedEventCount', 'FailedInvokeEventCount', metric]:
+        until(lambda: sum(p['Sum'] for p in points(cw, uuid, key)) == 1)
+    assert not points(cw, uuid, 'DroppedEventCount')
+    assert not points(cw, uuid, 'DestinationDeliveryFailures')
+    assert not s.sqs.receive_message(QueueUrl=s.audit, WaitTimeSeconds=1).get('Messages')
