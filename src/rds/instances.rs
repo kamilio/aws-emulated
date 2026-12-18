@@ -21,6 +21,7 @@ mod remote_credentials;
 #[cfg(feature = "discovery")]
 mod role;
 
+mod roles;
 mod logging;
 mod engines;
 pub(super) mod orderable;
@@ -999,6 +1000,9 @@ pub async fn dispatch_discovered(
         return reserved::dispatch(store, databases, ctx, action, input).await;
     }
     match action {
+        "AddRoleToDBCluster" | "RemoveRoleFromDBCluster" | "AddRoleToDBInstance" | "RemoveRoleFromDBInstance" => {
+            return roles::dispatch(store, databases, ctx, action, input).await;
+        }
         "DescribeValidDBInstanceModifications" => return capabilities::modifications(store, ctx, input),
         "DescribeAccountAttributes" => return capabilities::account(store, ctx),
         "DescribeSourceRegions" => return capabilities::sources(ctx, input),

@@ -48,7 +48,7 @@ pub fn respond(action: &str, result: Result<Value, Error>) -> Response {
             let mut xml = format!("<{action}Response xmlns=\"{namespace}\"><{action}Result>");
             if let Some(map) = body.as_object() {
                 for (key, value) in map {
-                    write(&mut xml, key, value);
+                    write(&mut xml, action, key, value);
                 }
             }
             xml.push_str(&format!("</{action}Result><ResponseMetadata><RequestId>{id}</RequestId></ResponseMetadata></{action}Response>"));
@@ -78,7 +78,7 @@ pub fn respond(action: &str, result: Result<Value, Error>) -> Response {
     )
         .into_response()
 }
-fn write(out: &mut String, key: &str, value: &Value) {
+fn write(out: &mut String, parent: &str, key: &str, value: &Value) {
     if value.is_null() {
         return;
     }
@@ -121,6 +121,7 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "DBInstanceAutomatedBackups" => "DBInstanceAutomatedBackup",
                 "DBClusterMembers" => "DBClusterMember",
                 "AvailabilityZones" => "AvailabilityZone",
+                "AssociatedRoles" if parent == "DBInstance" => "DBInstanceRole",
                 "AssociatedRoles" => "DBClusterRole",
                 "DBSnapshots" => "DBSnapshot",
                 "DBClusterSnapshots" => "DBClusterSnapshot",
@@ -145,7 +146,7 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 _ => "member",
             };
             for value in values {
-                write(out, item, value);
+                write(out, key, item, value);
             }
         }
         Value::Object(map) if key == "AdditionalEncryptionContext" => {
@@ -153,13 +154,13 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 out.push_str("<entry><key>");
                 out.push_str(&escape(name));
                 out.push_str("</key>");
-                write(out, "value", value);
+                write(out, key, "value", value);
                 out.push_str("</entry>");
             }
         }
         Value::Object(map) => {
             for (field, value) in map {
-                write(out, field, value);
+                write(out, key, field, value);
             }
         }
         Value::String(value) => out.push_str(&escape(value)),
