@@ -8,6 +8,10 @@ mod tenants;
 mod suppression;
 mod endpoints;
 mod contacts;
+#[cfg(feature = "s3")]
+mod import_rows;
+#[cfg(feature = "s3")]
+mod imports;
 mod destinations;
 #[cfg(any(feature="eventbridge",feature="cloudwatch",feature="firehose"))]
 mod publishing;
@@ -276,6 +280,8 @@ pub fn dispatch(
         | "ReorderReceiptRuleSet" | "SetActiveReceiptRuleSet" | "SetReceiptRulePosition"
         | "UpdateReceiptRule" | "CreateReceiptFilter" | "DeleteReceiptFilter"
         | "ListReceiptFilters" => receipts::handle(db, ctx, action, input),
+        #[cfg(feature = "s3")]
+        "CreateImportJob" | "GetImportJob" | "ListImportJobs" => imports::handle(db, ctx, action, input),
         "GetMessageInsights" => {
             let id = required(input, "MessageId")?;
             let row: String = db.query_row(

@@ -1040,7 +1040,7 @@ pub fn put_msk_logs_prepared(
 
 // Service consumers reuse the native reader so versions, storage classes and
 // KMS decryption remain consistent with ordinary S3 reads.
-#[cfg(any(feature = "lambda", feature = "stepfunctions", feature = "dynamodb"))]
+#[cfg(any(feature = "lambda", feature = "stepfunctions", feature = "dynamodb", feature = "ses"))]
 pub(crate) fn source_object(
     db: &Connection,
     ctx: &Context,
@@ -1080,7 +1080,7 @@ pub(crate) fn source_object(
     source_bytes(db, bucket, key, version, maximum, None)
 }
 
-#[cfg(any(feature = "lambda", feature = "stepfunctions", feature = "dynamodb"))]
+#[cfg(any(feature = "lambda", feature = "stepfunctions", feature = "dynamodb", feature = "ses"))]
 fn source_bytes(db: &Connection, bucket: &str, key: &str, version: Option<&str>, maximum: usize,
     prepared: Option<&encryption::Prepared>) -> Result<Vec<u8>, Error> {
     let object = load_object(db, bucket, key, version, maximum == usize::MAX, prepared)?

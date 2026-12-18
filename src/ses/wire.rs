@@ -217,6 +217,12 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
             input["MessageId"] = json!(id);
             "GetMessageInsights"
         }
+        ("POST", ["import-jobs"]) => "CreateImportJob",
+        ("POST", ["import-jobs", "list"]) => "ListImportJobs",
+        ("GET", ["import-jobs", id]) => {
+            input["JobId"] = json!(id);
+            "GetImportJob"
+        }
         ("POST", ["contact-lists"]) => "CreateContactList",
         ("GET", ["contact-lists"]) => "ListContactLists",
         (method, ["contact-lists", name]) => {
