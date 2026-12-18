@@ -23,7 +23,7 @@ pub(super) fn wildcard(pattern: &str, value: &str) -> bool {
     );
     regex::Regex::new(&pattern).is_ok_and(|p| p.is_match(value))
 }
-fn immutable(repository: &Value, name: &str) -> bool {
+pub(super) fn immutable(repository: &Value, name: &str) -> bool {
     let mode = repository["imageTagMutability"]
         .as_str()
         .unwrap_or("MUTABLE");
@@ -79,7 +79,7 @@ pub(super) fn image_id(db: &Connection, repository: i64, value: &Value) -> Resul
     }
     Ok(resolved)
 }
-fn archived(db: &Connection, repository: i64, digest: &str) -> Result<bool, Error> {
+pub(super) fn archived(db: &Connection, repository: i64, digest: &str) -> Result<bool, Error> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM ecr_storage WHERE repository=?1 AND digest=?2 AND activated IS NULL)",params![repository,digest],|r|r.get(0))?)
 }
 
@@ -260,6 +260,9 @@ pub(super) fn put(
                 "The repository does not allow replacing this tag",
             ));
         }
+        if old.is_some() && !unchanged {
+            db.execute("DELETE FROM ecr_pull_cache WHERE repository=?1 AND tag=?2", params![id,tag])?;
+        }
     }
     let inserted = db.execute("INSERT OR IGNORE INTO ecr_images(repository,digest,media_type,manifest,size,pushed) VALUES(?1,?2,?3,?4,?5,?6)",params![id,digest,kind,manifest,size,now()])?;
     if let Some(tag) = image_tag {
@@ -369,6 +372,12 @@ pub(super) fn api(
         return Err(Error::unsupported(&format!("ECR {action}")));
     }
     let name = required(input, "repositoryName")?;
+    if action == "BatchGetImage" && pull_through::pull(db, ctx, name, ids(input)?)? {
+        let failures = ids(input)?.iter().map(|value| json!({
+            "imageId":value,"failureCode":"ImageNotFound","failureReason":"Image does not exist"
+        })).collect::<Vec<_>>();
+        return Ok(json!({"images":[],"failures":failures}));
+    }
     let (id, repository) = repository(db, ctx, name)?;
     Ok(match action {
         "UpdateImageStorageClass" => {

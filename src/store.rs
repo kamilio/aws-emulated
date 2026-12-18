@@ -251,6 +251,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecr_image_pulls(repository INTEGER NOT NULL,digest TEXT NOT NULL,pulled REAL NOT NULL,PRIMARY KEY(repository,digest),FOREIGN KEY(repository,digest) REFERENCES ecr_images(repository,digest) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS ecr_images (repository INTEGER NOT NULL REFERENCES ecr_repositories(id) ON DELETE CASCADE,digest TEXT NOT NULL,media_type TEXT NOT NULL,manifest TEXT NOT NULL,size INTEGER NOT NULL,pushed REAL NOT NULL,PRIMARY KEY(repository,digest));
             CREATE TABLE IF NOT EXISTS ecr_image_tags (repository INTEGER NOT NULL,tag TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(repository,tag),FOREIGN KEY(repository,digest) REFERENCES ecr_images(repository,digest) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS ecr_pull_cache (repository INTEGER NOT NULL,tag TEXT NOT NULL,checked REAL NOT NULL,PRIMARY KEY(repository,tag),FOREIGN KEY(repository,tag) REFERENCES ecr_image_tags(repository,tag) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS ecr_downloads (token TEXT PRIMARY KEY,repository INTEGER NOT NULL,digest TEXT NOT NULL,expires REAL NOT NULL,FOREIGN KEY(repository,digest) REFERENCES ecr_blobs(repository,digest) ON DELETE CASCADE);")?;
         #[cfg(feature = "applicationautoscaling")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS application_scaling_roles(arn TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,namespace TEXT NOT NULL,role_id TEXT);

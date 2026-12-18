@@ -216,7 +216,7 @@ pub(super) fn for_event(
             .as_array()
             .is_some_and(|values| values.iter().any(|v| v == event))
     }) else {
-        if event == "REPLICATION" {
+        if matches!(event, "REPLICATION" | "PULL_THROUGH_CACHE") {
             return create_repository(db, ctx, name, &json!({}));
         }
         return repository(db, ctx, name);

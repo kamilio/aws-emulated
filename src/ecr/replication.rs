@@ -193,7 +193,9 @@ pub(super) fn replicate(
     tag: Option<&str>,
 ) -> Result<Option<String>, Error> {
     db.execute_batch("SAVEPOINT replicate_image")?;
-    let failure = copy_image(db, target, name, source, digest, tag).err();
+    let failure = templates::for_event(db, target, name, "REPLICATION")
+        .and_then(|(id, repo)| copy_image(db, id, &repo, source, digest, tag))
+        .err();
     if failure.is_some() {
         db.execute_batch("ROLLBACK TO replicate_image")?;
     }
@@ -202,15 +204,14 @@ pub(super) fn replicate(
     Ok(failure.map(|e| e.code))
 }
 
-fn copy_image(
+pub(super) fn copy_image(
     db: &Connection,
-    ctx: &Context,
-    name: &str,
+    id: i64,
+    repo: &Value,
     source: i64,
     digest: &str,
     tag: Option<&str>,
 ) -> Result<(), Error> {
-    let (id, repo) = templates::for_event(db, ctx, name, "REPLICATION")?;
     // Visit index children before their parents, without recursing on the Rust stack.
     let mut pending = vec![(digest.to_owned(), false)];
     while let Some((key, expanded)) = pending.pop() {
@@ -237,7 +238,7 @@ fn copy_image(
         let result = images::put(
             db,
             id,
-            &repo,
+            repo,
             &body,
             Some(&media),
             if key == digest { tag } else { None },
@@ -246,7 +247,7 @@ fn copy_image(
         match result {
             Err(e) if e.code == "ImageTagAlreadyExistsException" => {
                 // ECR retains the immutable destination tag and replicates the image untagged.
-                images::put(db, id, &repo, &body, Some(&media), None, Some(&key))?;
+                images::put(db, id, repo, &body, Some(&media), None, Some(&key))?;
             }
             other => {
                 other?;

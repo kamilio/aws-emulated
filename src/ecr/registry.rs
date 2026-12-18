@@ -532,6 +532,13 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
             )
         };
     }
+    if operation == "manifest" && matches!(method, Method::GET | Method::HEAD) {
+        let key = if valid_digest(reference) { "imageDigest" } else { "imageTag" };
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        pull_through::pull(&tx, &ctx, repo_name, &[json!({(key):reference})])?;
+        tx.commit()?;
+    }
     let (repo, _) = repository(&*store.lock()?, &ctx, repo_name)?;
     match (operation, method.as_str()) {
         ("upload", "PATCH" | "PUT") if !reference.is_empty() => {
