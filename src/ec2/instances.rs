@@ -448,6 +448,7 @@ pub fn handles(action: &str) -> bool {
                 | "TerminateInstances"
                 | "DescribeInstanceAttribute"
                 | "ModifyInstanceAttribute"
+                | "ModifyInstanceCapacityReservationAttributes"
                 | "ModifyInstanceCpuOptions"
                 | "MonitorInstances"
                 | "UnmonitorInstances"
@@ -553,6 +554,7 @@ pub async fn handle(
         action if snapshots::handles(action) => snapshots::handle(app, ctx, action, input).await,
         action if volumes::handles(action) => volumes::handle(app, ctx, action, input).await,
         "RunInstances" => run(app, ctx, input).await,
+        "ModifyInstanceCapacityReservationAttributes" => super::reservations::modify_instance(app, ctx, input).await,
         "AssociateIamInstanceProfile"
         | "ReplaceIamInstanceProfileAssociation"
         | "DisassociateIamInstanceProfile" => {

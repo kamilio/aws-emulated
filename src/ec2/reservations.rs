@@ -106,6 +106,91 @@ pub(super) fn specification(input: &Value) -> Result<Value, Error> {
     }
     Ok(result)
 }
+pub(super) async fn modify_instance(
+    app: &App,
+    ctx: &Context,
+    input: &Value,
+) -> Result<Value, Error> {
+    use aws_mock::ec2_catalog::{instance_attributes, save_instance_attributes};
+    let id = required(input, "InstanceId")?;
+    if !input
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with(PREFIX))
+    {
+        return Err(Error::new(
+            "MissingParameter",
+            "CapacityReservationSpecification is required",
+        ));
+    }
+    let spec = specification(input)?;
+    // Resolve remote membership before taking the instance operation and database locks.
+    let group = group_members(app, ctx, &spec, None, true).await?;
+    let _operation = app.store.ec2_operations.lock().await;
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    refresh(&tx, ctx)?;
+    let mut instance = load(&tx, ctx, "instance", id)?;
+    let mut attrs = instance_attributes(&tx, ctx, id)?;
+    if attrs["runtime"] == "eks" {
+        return Err(Error::unsupported(
+            "Capacity reservation settings for EKS workers",
+        ));
+    }
+    let target = spec["capacityReservationTarget"]["capacityReservationId"].as_str();
+    let running = instance["instanceState"]["name"] == "running";
+    if running {
+        let old = &instance["capacityReservationSpecification"];
+        let inactive = if let Some(previous) =
+            old["capacityReservationTarget"]["capacityReservationId"].as_str()
+        {
+            match load(&tx, ctx, KIND, previous) {
+                Ok(r) => r["state"] != "active",
+                Err(e) if e.code == "InvalidCapacityReservationId.NotFound" => true,
+                Err(e) => return Err(e),
+            }
+        } else {
+            false
+        };
+        if (old["capacityReservationPreference"] != "none" && !inactive)
+            || group.is_some()
+            || (target.is_none() && spec["capacityReservationPreference"] != "open")
+        {
+            return Err(Error::new(
+                "IncorrectInstanceState",
+                "A running instance can only switch from none or an inactive target to open or a specific reservation",
+            ));
+        }
+    } else if instance["instanceState"]["name"] != "stopped" {
+        return Err(Error::new(
+            "IncorrectInstanceState",
+            "Instance must be stopped or running",
+        ));
+    }
+    if let Some(target) = target {
+        let reservation = load(&tx, ctx, KIND, target)?;
+        if !matches(&instance, &reservation) {
+            return Err(invalid(
+                "Instance requires a matching active capacity reservation",
+            ));
+        }
+    }
+    if let Some((owner, _)) = &group {
+        attrs["capacityGroupOwner"] = json!(owner);
+    } else {
+        attrs.as_object_mut().unwrap().remove("capacityGroupOwner");
+    }
+    instance["capacityReservationSpecification"] = spec;
+    if running {
+        acquire_current(&tx, ctx, &mut instance, None)?;
+    }
+    save(&tx, ctx, "instance", id, &instance)?;
+    save_instance_attributes(&tx, ctx, id, &attrs)?;
+    tx.commit()?;
+    Ok(json!({"return":true}))
+}
+
 fn holding(instance: &Value) -> bool {
     matches!(
         instance["instanceState"]["name"].as_str(),
@@ -245,6 +330,15 @@ pub(super) fn acquire(
     group: Option<&(String, Vec<String>)>,
 ) -> Result<(), Error> {
     refresh(db, ctx)?;
+    acquire_current(db, ctx, instance, group)
+}
+
+fn acquire_current(
+    db: &Connection,
+    ctx: &Context,
+    instance: &mut Value,
+    group: Option<&(String, Vec<String>)>,
+) -> Result<(), Error> {
     instance
         .as_object_mut()
         .expect("instance")
@@ -358,32 +452,46 @@ pub(super) async fn group_members(
     } else {
         "remote"
     });
-    let result=async {
-        if owner=="local" {
-            #[cfg(feature="resourcegroups")]
-            return aws_mock::resourcegroups::members(&*app.store.lock()?,ctx,arn);
-            #[cfg(not(feature="resourcegroups"))]
-            return Err(Error::new("ServiceDisabled","Restore the original Resource Groups module"));
+    let result = async {
+        if owner == "local" {
+            #[cfg(feature = "resourcegroups")]
+            return aws_mock::resourcegroups::members(&*app.store.lock()?, ctx, arn);
+            #[cfg(not(feature = "resourcegroups"))]
+            return Err(Error::new(
+                "ServiceDisabled",
+                "Restore the original Resource Groups module",
+            ));
         }
-        let discovery=app.services.as_ref().ok_or_else(||Error::new("ServiceDisabled","Resource Groups service discovery is required"))?;
-        let url=discovery.endpoint("resource-groups")?.join("list-group-resources").map_err(|e|Error::internal(e.to_string()))?;
-        let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(5)).build().map_err(|e|Error::internal(e.to_string()))?;
-        let mut input=json!({"Group":arn});let mut members=Vec::new();let mut tokens=std::collections::HashSet::new();
-        loop {
-            let response=client.post(url.clone()).header("authorization",format!("AWS4-HMAC-SHA256 Credential={}/19700101/{}/resource-groups/aws4_request, SignedHeaders=host, Signature=local",ctx.account,ctx.region)).json(&input).send().await.map_err(|e|Error::internal(format!("Reading capacity group: {e}")))?;
-            let status=response.status();let response:Value=response.json().await.map_err(|e|Error::internal(e.to_string()))?;
-            if !status.is_success() {let mut e=Error::new(response["__type"].as_str().unwrap_or("InternalError"),response["Message"].as_str().unwrap_or("Capacity group lookup failed"));e.status=status;return Err(e);}
-            for row in response["ResourceIdentifiers"].as_array().ok_or_else(||Error::internal("Invalid capacity group members"))? {
-                let member=row["ResourceArn"].as_str().ok_or_else(||Error::internal("Invalid capacity group member"))?;
-                if row["ResourceType"]!="AWS::EC2::CapacityReservation" || !member.starts_with(&format!("arn:{}:ec2:{}:{}:capacity-reservation/",ctx.partition(),ctx.region,ctx.account)) {return Err(Error::internal("Capacity group contains a foreign reservation"));}
-                members.push(member.to_owned());
-            }
-            let Some(token)=response["NextToken"].as_str() else {break;};
-            if !tokens.insert(token.to_owned()) {return Err(Error::internal("Capacity group repeated a pagination token"));}
-            input["NextToken"]=json!(token);
+        let discovery = app.services.as_ref().ok_or_else(|| {
+            Error::new(
+                "ServiceDisabled",
+                "Resource Groups service discovery is required",
+            )
+        })?;
+        let response = discovery
+            .json(
+                ctx,
+                "resource-groups",
+                "Local.CapacityPoolMembers",
+                &json!({"Group":arn}),
+            )
+            .await?;
+        let members: Vec<String> = serde_json::from_value(response["members"].clone())
+            .map_err(|_| Error::internal("Invalid capacity group members"))?;
+        let prefix = format!(
+            "arn:{}:ec2:{}:{}:capacity-reservation/",
+            ctx.partition(),
+            ctx.region,
+            ctx.account
+        );
+        if members.iter().any(|member| !member.starts_with(&prefix)) {
+            return Err(Error::internal(
+                "Capacity group contains a foreign reservation",
+            ));
         }
         Ok(members)
-    }.await;
+    }
+    .await;
     let members = match result {
         Err(e) if !launching && e.code == "NotFoundException" => Vec::new(),
         r => r.map_err(group_error)?,

@@ -115,6 +115,9 @@ pub fn members(db: &Connection, ctx: &Context, group: &str) -> Result<Vec<String
         return Err(bad("A capacity reservation group ARN is required"));
     }
     let doc = selected(db, ctx, &json!({"Group":group}))?;
+    if doc.get("ResourceQuery").is_some() {
+        return Err(bad("A capacity reservation pool is required"));
+    }
     Ok(doc["members"]
         .as_array()
         .expect("members")
@@ -813,10 +816,15 @@ pub async fn http(
         if !input.is_object() {
             return Err(bad("The request must contain a JSON object"));
         }
-        if method == Method::POST && uri.path() == "/"
-            && headers.get("x-amz-target").is_some_and(|v| v == "Local.ReservationGroups")
-        {
-            return reservation_groups(&*store.lock()?, &ctx, &input);
+        if method == Method::POST && uri.path() == "/" {
+            match headers.get("x-amz-target").and_then(|v| v.to_str().ok()) {
+                Some("Local.ReservationGroups") => return reservation_groups(&*store.lock()?, &ctx, &input),
+                Some("Local.CapacityPoolMembers") => {
+                    let group = text(&input, "Group")?;
+                    return Ok(json!({"members": members(&*store.lock()?, &ctx, group)?}));
+                }
+                _ => {}
+            }
         }
         if uri.path() == "/groups-list" {
             for (key, value) in
