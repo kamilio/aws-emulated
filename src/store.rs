@@ -250,6 +250,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS ecr_pull_exclusions(account TEXT NOT NULL,region TEXT NOT NULL,principal TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(account,region,principal));
             CREATE TABLE IF NOT EXISTS ecr_image_pulls(repository INTEGER NOT NULL,digest TEXT NOT NULL,pulled REAL NOT NULL,PRIMARY KEY(repository,digest),FOREIGN KEY(repository,digest) REFERENCES ecr_images(repository,digest) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS ecr_images (repository INTEGER NOT NULL REFERENCES ecr_repositories(id) ON DELETE CASCADE,digest TEXT NOT NULL,media_type TEXT NOT NULL,manifest TEXT NOT NULL,size INTEGER NOT NULL,pushed REAL NOT NULL,PRIMARY KEY(repository,digest));
+            CREATE INDEX IF NOT EXISTS ecr_manifest_lists ON ecr_images(repository) WHERE json_extract(manifest,'$.manifests') IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS ecr_subject ON ecr_images(repository,json_extract(manifest,'$.subject.digest'),digest) WHERE json_extract(manifest,'$.subject.digest') IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS ecr_pending_artifacts (
+                repository INTEGER NOT NULL,digest TEXT NOT NULL,subject TEXT NOT NULL,due REAL NOT NULL,
+                PRIMARY KEY(repository,digest),FOREIGN KEY(repository,digest) REFERENCES ecr_images(repository,digest) ON DELETE CASCADE);
+            CREATE INDEX IF NOT EXISTS ecr_artifact_due ON ecr_pending_artifacts(due);
             CREATE TABLE IF NOT EXISTS ecr_image_tags (repository INTEGER NOT NULL,tag TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(repository,tag),FOREIGN KEY(repository,digest) REFERENCES ecr_images(repository,digest) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS ecr_pull_cache (repository INTEGER NOT NULL,tag TEXT NOT NULL,checked REAL NOT NULL,PRIMARY KEY(repository,tag),FOREIGN KEY(repository,tag) REFERENCES ecr_image_tags(repository,tag) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS ecr_downloads (token TEXT PRIMARY KEY,repository INTEGER NOT NULL,digest TEXT NOT NULL,expires REAL NOT NULL,FOREIGN KEY(repository,digest) REFERENCES ecr_blobs(repository,digest) ON DELETE CASCADE);")?;

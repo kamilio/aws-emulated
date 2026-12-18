@@ -39,10 +39,10 @@ pub(super) fn storage(
     digest: &str,
     target: &str,
 ) -> Result<(), Error> {
-    let (media,artifact,activated):(String,Option<String>,Option<f64>) = db.query_row(
-        "SELECT media_type,coalesce(json_extract(manifest,'$.artifactType'),json_extract(manifest,'$.config.mediaType')),activated
+    let (media,artifact,activated,referrer):(String,Option<String>,Option<f64>,bool) = db.query_row(
+        "SELECT media_type,coalesce(json_extract(manifest,'$.artifactType'),json_extract(manifest,'$.config.mediaType')),activated,json_extract(manifest,'$.subject.digest') IS NOT NULL
          FROM ecr_images JOIN ecr_storage USING(repository,digest) WHERE repository=?1 AND digest=?2",
-        params![id,digest],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        params![id,digest],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
     )?;
     let mut detail = json!({"action-type":"UPDATE_STORAGE_CLASS","result":"SUCCESS",
         "repository-name":name,"image-digest":digest,"target-storage-class":target,"manifest-media-type":media});
@@ -55,7 +55,12 @@ pub(super) fn storage(
         detail["last-activated-at"] =
             json!(timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     }
-    emit(db, ctx, "ECR Image Action", json!([]), detail)
+    let kind = if referrer {
+        "ECR Referrer Action"
+    } else {
+        "ECR Image Action"
+    };
+    emit(db, ctx, kind, json!([]), detail)
 }
 
 pub(super) fn replication(

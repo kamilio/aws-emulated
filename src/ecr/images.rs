@@ -100,7 +100,7 @@ pub(super) fn transition(
     }
     if target == "ARCHIVE" {
         let referenced:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM ecr_images i,json_each(json_extract(i.manifest,'$.manifests')) refs
-          WHERE i.repository=?1 AND json_extract(refs.value,'$.digest')=?2 AND NOT EXISTS(
+          WHERE i.repository=?1 AND json_extract(i.manifest,'$.manifests') IS NOT NULL AND json_extract(refs.value,'$.digest')=?2 AND NOT EXISTS(
           SELECT 1 FROM ecr_storage s WHERE s.repository=i.repository AND s.digest=i.digest AND s.activated IS NULL))",
           params![repository,digest],|r|r.get(0))?;
         if referenced {
@@ -119,7 +119,20 @@ pub(super) fn transition(
     Ok(())
 }
 
+fn schedule_artifacts(db: &Connection, repository: i64, digest: &str) -> Result<(), Error> {
+    db.execute(
+        "INSERT INTO ecr_pending_artifacts(repository,digest,subject,due)
+         SELECT repository,digest,?2,?3 FROM ecr_images
+         WHERE repository=?1 AND json_extract(manifest,'$.subject.digest')=?2
+         AND EXISTS(SELECT 1 FROM ecr_images WHERE repository=?1 AND digest=?2)
+         ON CONFLICT(repository,digest) DO UPDATE SET due=excluded.due",
+        params![repository,digest,now()],
+    )?;
+    Ok(())
+}
+
 pub(super) fn archive(db: &Connection, repository: i64, digest: &str) -> Result<(), Error> {
+    schedule_artifacts(db, repository, digest)?;
     db.execute("INSERT INTO ecr_storage(repository,digest,archived) VALUES(?1,?2,?3) ON CONFLICT(repository,digest) DO UPDATE SET archived=excluded.archived,activated=NULL",params![repository,digest,now()])?;
     Ok(())
 }
@@ -275,7 +288,7 @@ pub(super) fn put(
     ))
 }
 pub(super) fn remove_local(db: &Connection, repository: i64, digest: &str) -> Result<(), Error> {
-    let referenced:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM ecr_images,json_each(json_extract(manifest,'$.manifests')) AS refs WHERE repository=?1 AND json_extract(refs.value,'$.digest')=?2)",params![repository,digest],|r|r.get(0))?;
+    let referenced:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM ecr_images,json_each(json_extract(manifest,'$.manifests')) AS refs WHERE repository=?1 AND json_extract(manifest,'$.manifests') IS NOT NULL AND json_extract(refs.value,'$.digest')=?2)",params![repository,digest],|r|r.get(0))?;
     if referenced {
         return Err(Error::new(
             "ImageReferencedByManifestList",
@@ -290,6 +303,7 @@ pub(super) fn delete_unreferenced(
     repository: i64,
     digest: &str,
 ) -> Result<(), Error> {
+    schedule_artifacts(db, repository, digest)?;
     db.execute(
         "DELETE FROM ecr_images WHERE repository=?1 AND digest=?2",
         params![repository, digest],

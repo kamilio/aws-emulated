@@ -221,7 +221,95 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
         )?;
     }
     tx.commit()?;
-    Ok(expired)
+    Ok(expired + process_artifacts(&mut db)?)
+}
+
+// Recheck the subject after restart or a restore. A missing subject only
+// triggers removal if we previously observed its deletion in this repository.
+fn process_artifacts(db: &mut Connection) -> Result<usize, Error> {
+    let mut tx = db.transaction()?;
+    let pending = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT repository,digest,subject FROM ecr_pending_artifacts WHERE due<=?1 ORDER BY due LIMIT 128"
+        )?;
+        stmt.query_map([now()], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut expired = 0;
+    let mut failure = None;
+    for (id, digest, subject) in pending {
+        let item = tx.savepoint()?;
+        let result = apply_artifact(&item, id, &digest, &subject);
+        match result {
+            Ok(removed) => {
+                item.execute(
+                    "DELETE FROM ecr_pending_artifacts WHERE repository=?1 AND digest=?2",
+                    params![id, digest],
+                )?;
+                item.commit()?;
+                expired += usize::from(removed);
+            }
+            Err(error) => {
+                drop(item);
+                tx.execute(
+                    "UPDATE ecr_pending_artifacts SET due=?3 WHERE repository=?1 AND digest=?2",
+                    params![id, digest, now() + 5.0],
+                )?;
+                if !matches!(
+                    error.code.as_str(),
+                    "ImageReferencedByManifestList"
+                        | "ImageStorageClassUpdateNotSupportedException"
+                ) {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    failure.map_or(Ok(expired), Err)
+}
+
+fn apply_artifact(db: &Connection, id: i64, digest: &str, subject: &str) -> Result<bool, Error> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ecr_images WHERE repository=?1 AND digest=?2)",
+        params![id, subject],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        images::remove_local(db, id, digest)?;
+        replication::deleted(db, id, digest, None)?;
+        return Ok(true);
+    }
+    if images::archived(db, id, subject)? && !images::archived(db, id, digest)? {
+        images::transition(db, id, digest, "ARCHIVE")?;
+        #[cfg(feature = "eventbridge")]
+        {
+            let (ctx, name) = db.query_row(
+                "SELECT account,region,name FROM ecr_repositories WHERE id=?1",
+                [id],
+                |row| {
+                    Ok((
+                        Context {
+                            account: row.get(0)?,
+                            region: row.get(1)?,
+                            endpoint: String::new(),
+                            identity: None,
+                            access_key: String::new(),
+                        },
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )?;
+            events::storage(db, &ctx, id, &name, digest, "ARCHIVE")?;
+        }
+    }
+    Ok(false)
 }
 
 fn evaluate(
@@ -326,7 +414,7 @@ fn evaluate(
     }
     let mut references = BTreeSet::new();
     let mut stmt=db.prepare("SELECT json_extract(ref.value,'$.digest'),s.archived IS NOT NULL AND s.activated IS NULL
-        FROM ecr_images i LEFT JOIN ecr_storage s USING(repository,digest),json_each(json_extract(i.manifest,'$.manifests')) ref WHERE i.repository=?1")?;
+        FROM ecr_images i LEFT JOIN ecr_storage s USING(repository,digest),json_each(json_extract(i.manifest,'$.manifests')) ref WHERE i.repository=?1 AND json_extract(i.manifest,'$.manifests') IS NOT NULL")?;
     for row in stmt.query_map([repository], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
     })? {
