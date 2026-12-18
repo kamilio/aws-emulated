@@ -2,6 +2,7 @@
 mod access;
 mod anycast;
 pub(crate) mod certificates;
+mod connection_groups;
 mod control;
 mod deployment;
 pub(crate) mod functions;

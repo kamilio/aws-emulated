@@ -118,8 +118,14 @@ pub(super) fn dispatch(
             }
             control::check_match(headers, &version)?;
             if method == Method::DELETE {
-                if db.query_row("SELECT EXISTS(SELECT 1 FROM cloudfront_distributions WHERE partition=?1 AND account=?2 AND json_extract(document,'$.DistributionConfig.AnycastIpListId')=?3)",params![ctx.partition(),ctx.account,id],|r|r.get::<_,bool>(0))? {
-                    return Err(error("CannotDeleteEntityWhileInUse","A distribution uses this list",StatusCode::CONFLICT));
+                let in_use: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cloudfront_distributions WHERE partition=?1 AND account=?2
+                        AND json_extract(document,'$.DistributionConfig.AnycastIpListId')=?3)
+                     OR EXISTS(SELECT 1 FROM cloudfront_connection_groups WHERE partition=?1 AND account=?2
+                        AND json_extract(document,'$.AnycastIpListId')=?3)",
+                    params![ctx.partition(),ctx.account,id], |r| r.get(0))?;
+                if in_use {
+                    return Err(error("CannotDeleteEntityWhileInUse","A distribution or connection group uses this list",StatusCode::CONFLICT));
                 }
                 db.execute("DELETE FROM cloudfront_anycast WHERE slot=?1", [slot])?;
                 return Ok(Output::empty(StatusCode::NO_CONTENT));

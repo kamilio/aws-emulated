@@ -320,6 +320,10 @@ fn normalize(
     certificates::normalize(&mut config["ViewerCertificate"], id.is_some())?;
     Ok(())
 }
+pub(super) fn tag_list(stored: &Value) -> Value {
+    json!({"Items":stored.as_object().unwrap().iter().map(|(k,v)|json!({"Key":k,"Value":v})).collect::<Vec<_>>()})
+}
+
 pub(super) fn tags(v: &Value) -> Result<Value, Error> {
     let mut result = serde_json::Map::new();
     for tag in items(v) {
@@ -342,13 +346,18 @@ pub(super) fn tags(v: &Value) -> Result<Value, Error> {
     }
     Ok(Value::Object(result))
 }
-pub(super) fn page(rows: Vec<Value>, query: &Value) -> Result<Value, Error> {
-    let max = query
+pub(super) fn page_size(query: &Value) -> Result<usize, Error> {
+    query
         .get("MaxItems")
         .map(number)
         .unwrap_or(Some(100))
         .filter(|n| *n > 0 && *n <= 1000)
-        .ok_or_else(|| invalid("MaxItems must be between 1 and 1000"))? as usize;
+        .map(|n| n as usize)
+        .ok_or_else(|| invalid("MaxItems must be between 1 and 1000"))
+}
+
+pub(super) fn page(rows: Vec<Value>, query: &Value) -> Result<Value, Error> {
+    let max = page_size(query)?;
     let marker = text(query, "Marker");
     let start = if marker.is_empty() {
         0
@@ -548,6 +557,9 @@ pub(super) fn dispatch(
         .strip_prefix("/2020-05-31/")
         .ok_or_else(|| Error::unsupported(path))?;
     let segments: Vec<_> = path.split('/').collect();
+    if matches!(segments[0], "connection-group" | "connection-groups") {
+        return connection_groups::dispatch(db, ctx, method, &segments, query, headers, &input);
+    }
     if segments[0] == "anycast-ip-list" {
         return anycast::dispatch(db, ctx, method, &segments, query, headers, &input);
     }
@@ -692,6 +704,7 @@ pub(super) fn dispatch(
             let table = match kind {
                 "distribution" => "cloudfront_distributions",
                 "anycast-ip-list" => "cloudfront_anycast",
+                "connection-group" => "cloudfront_connection_groups",
                 _ => return Err(missing()),
             };
             let raw = db.query_row(&format!("SELECT tags FROM {table} WHERE partition=?1 AND account=?2 AND id=?3"),
@@ -700,7 +713,7 @@ pub(super) fn dispatch(
             if method == Method::GET {
                 return Ok(Output::new(
                     "Tags",
-                    json!({"Items":stored.as_object().unwrap().iter().map(|(k,v)|json!({"Key":k,"Value":v})).collect::<Vec<_>>()}),
+                    tag_list(&stored),
                 ));
             }
             if method != Method::POST {
