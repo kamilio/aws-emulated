@@ -46,8 +46,8 @@ fn dns_config(value: &Value, namespace: &Value, previous: Option<&Value>) -> Res
             .iter()
             .map(|v| v["Type"].as_str().expect("type"))
             .collect::<std::collections::BTreeSet<_>>();
-        if previous != kinds {
-            return Err(invalid("DNS record types cannot be updated"));
+        if !kinds.is_subset(&previous) {
+            return Err(invalid("DNS record types cannot be added or replaced"));
         }
     }
     Ok(json!({"NamespaceId":namespace["Id"],"RoutingPolicy":policy,"DnsRecords":normalized}))
@@ -75,7 +75,7 @@ pub(super) fn attributes(value: &Value, max: usize) -> Result<Value, Error> {
         .ok_or_else(|| invalid("Attributes must be an object"))?;
     if attrs.len() > max
         || attrs.iter().any(|(k, v)| {
-            k.is_empty() || k.len() > 255 || v.as_str().is_none_or(|v| v.len() > 1024)
+            k.is_empty() || k.chars().count() > 255 || v.as_str().is_none_or(|v| v.chars().count() > 1024)
         })
     {
         return Err(invalid("Invalid attribute key, value or count"));
@@ -180,6 +180,10 @@ pub(super) fn handle(
         }
         "UpdateService" => {
             let mut doc = service(db, ctx, required(input, "Id")?)?;
+            let ns = namespace(db, ctx, required(&doc, "NamespaceId")?)?;
+            if ns["Type"] == "HTTP" {
+                return Err(invalid("Services in HTTP namespaces cannot be updated"));
+            }
             let update = input
                 .get("Service")
                 .filter(|v| v.is_object())
@@ -199,8 +203,10 @@ pub(super) fn handle(
                 if doc.get("DnsConfig").is_none() {
                     return Err(invalid("DNS cannot be added to an HTTP-only service"));
                 }
-                let ns = namespace(db, ctx, required(&doc, "NamespaceId")?)?;
                 doc["DnsConfig"] = dns_config(dns, &ns, doc.get("DnsConfig"))?;
+            } else {
+                doc.as_object_mut().expect("service").remove("DnsConfig");
+                doc["Type"] = json!("HTTP");
             }
             let id = required(&doc, "Id")?;
             db.execute(
@@ -265,26 +271,32 @@ pub(super) fn handle(
                     json!({"ServiceAttributes":{"ServiceArn":doc["Arn"],"ResourceOwner":ctx.account,"Attributes":attrs}}),
                 );
             }
+            let saved = attrs.as_object_mut().expect("service attributes");
             if action == "UpdateServiceAttributes" {
-                for (k, v) in attributes(&input["Attributes"], 30)?
-                    .as_object()
-                    .expect("attributes")
-                {
-                    attrs[k] = v.clone();
+                let changes = attributes(&input["Attributes"], 30)?;
+                let Value::Object(changes) = changes else { unreachable!("validated attributes") };
+                if changes.is_empty() {
+                    return Err(invalid("At least one service attribute is required"));
+                }
+                saved.extend(changes);
+                if saved.len() > 30 {
+                    return Err(Error::new(
+                        "ServiceAttributesLimitExceededException",
+                        "A service can have at most 30 attributes",
+                    ));
                 }
             } else {
-                for key in input["Attributes"]
+                let keys = input["Attributes"]
                     .as_array()
-                    .filter(|v| !v.is_empty())
-                    .ok_or_else(|| invalid("Attributes must name keys to delete"))?
-                {
-                    attrs.as_object_mut().expect("attributes").remove(
-                        key.as_str()
-                            .ok_or_else(|| invalid("Attribute names must be strings"))?,
-                    );
+                    .filter(|keys| (1..=30).contains(&keys.len()))
+                    .ok_or_else(|| invalid("Specify 1 to 30 service attribute keys"))?;
+                for key in keys {
+                    let key = key.as_str()
+                        .filter(|k| (1..=255).contains(&k.chars().count()))
+                        .ok_or_else(|| invalid("Invalid service attribute key"))?;
+                    saved.remove(key);
                 }
             }
-            attributes(&attrs, 30)?;
             db.execute(
                 "UPDATE discovery_services SET attributes=?2 WHERE id=?1",
                 params![id, attrs.to_string()],
