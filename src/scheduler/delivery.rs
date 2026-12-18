@@ -2,6 +2,7 @@
 mod discovered;
 mod queue;
 mod messages;
+mod events;
 
 use super::*;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -9,6 +10,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 // AWS documents the SDK identifier as sfn, rather than the API endpoint prefix.
 fn universal(ctx: &Context, arn: &str) -> Option<&'static str> {
     match arn.strip_prefix(&format!("arn:{}:scheduler:::aws-sdk:", ctx.partition()))? {
+        "eventbridge:putEvents" => Some("events"),
+        "ecs:runTask" => Some("ecs"),
         "sfn:startExecution" => Some("states"),
         "sqs:sendMessage" => Some("sqs"),
         "sns:publish" => Some("sns"),
@@ -103,7 +106,9 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
             return Err(Error::unsupported(&format!("Scheduler {field}")));
         }
     }
-    if service == "ecs" {
+    if universal(ctx, arn) == Some("ecs") {
+        super::ecs::validate_universal(ctx, target)?;
+    } else if service == "ecs" {
         super::ecs::validate(ctx, &target["EcsParameters"])?;
     } else if target.get("EcsParameters").is_some() {
         return Err(invalid("EcsParameters requires an ECS cluster target"));
@@ -169,7 +174,9 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
     } else if target.get("KinesisParameters").is_some() {
         return Err(invalid("KinesisParameters requires a Kinesis target"));
     }
-    if service == "events" {
+    if universal(ctx, arn) == Some("events") {
+        events::validate(ctx, target)?;
+    } else if service == "events" {
         for field in ["Source", "DetailType"] {
             if required(&target["EventBridgeParameters"], field)?.len() > 256 {
                 return Err(invalid(format!("Invalid EventBridge {field}")));
@@ -278,6 +285,9 @@ fn payload(
         let mut expanded=substitute(input,&context);
         if let Some(kind) = universal(ctx, required(&schedule["Target"], "Arn")?) {
             let mut request: Value=serde_json::from_str(&expanded)?;
+            if kind == "events" {
+                events::expand(&mut request, &context)?;
+            }
             let field = match kind { "sqs" => "MessageBody", "sns" => "Message", _ => "Input" };
             if let Some(nested) = request[field].as_str() {
                 request[field] = json!(substitute(nested, &context));
@@ -337,7 +347,8 @@ fn substitute(input: &str, context: &[(&str, &str)]) -> String {
 fn request(ctx: &Context, target: &Value, payload: &str) -> Result<Value, Error> {
     let arn = required(target, "Arn")?;
     Ok(match service(ctx, arn)? {
-        "sqs" | "sns" if universal(ctx, arn).is_some() => serde_json::from_str(payload)?,
+        "ecs" if universal(ctx, arn).is_some() => super::ecs::universal_request(payload)?,
+        "sqs" | "sns" | "events" if universal(ctx, arn).is_some() => serde_json::from_str(payload)?,
         "ecs" => super::ecs::request(target, payload)?,
         "sqs" => {
             let name = arn.rsplit(':').next().expect("ARN");
@@ -432,13 +443,7 @@ fn send(
         #[cfg(feature = "eventbridge")]
         "events" => {
             let response = crate::eventbridge::put_events(_db, ctx, _request, 0, false)?;
-            if response["FailedEntryCount"].as_u64().unwrap_or(0) > 0 {
-                return Err(Error::new(
-                    required(&response["Entries"][0], "ErrorCode")?,
-                    required(&response["Entries"][0], "ErrorMessage")?,
-                ));
-            }
-            Ok(())
+            events::check(&response)
         }
         _ => Err(Error::new(
             "ServiceDisabled",

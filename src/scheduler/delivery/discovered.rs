@@ -75,7 +75,7 @@ pub(super) async fn deliver(
             let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
             let payload = payload(&ctx, &document, id, *scheduled, attempts + 1, &execution)?;
             let mut request = request(&ctx, target, &payload)?;
-            if source == "ecs" {
+            if source == "ecs" && request.get("clientToken").is_none() {
                 request["clientToken"] = json!(format!("{id}-{attempts}"));
             }
             tx.execute("INSERT INTO scheduler_remote_requests(delivery,execution,request) VALUES(?1,?2,?3)", params![id,execution,request.to_string()])?;
@@ -179,9 +179,7 @@ async fn send(
         "states" => { services.json(ctx, "states", "AwsEmulatedStates.StartServiceExecution", &service_input(ctx, document, request)?).await?; }
         "events" => {
             let response = services.json(ctx, "events", "AWSEvents.PutEvents", request).await?;
-            if response["FailedEntryCount"].as_u64().unwrap_or(0) > 0 {
-                return Err(Error::new(required(&response["Entries"][0], "ErrorCode")?, required(&response["Entries"][0], "ErrorMessage")?));
-            }
+            events::check(&response)?;
         }
         "ecs" => {
             let response = services.json(ctx, "ecs", "AmazonEC2ContainerServiceV20141113.RunTask", request).await?;

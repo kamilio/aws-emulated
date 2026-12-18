@@ -203,3 +203,211 @@ pub(super) fn request(target: &Value, payload: &str) -> Result<Value, Error> {
     }
     Ok(request)
 }
+
+// Universal targets use SDK PascalCase members, unlike ECS's JSON protocol.
+// Each structure is checked before conversion so misspelled settings cannot vanish.
+fn sdk_members(value: &Value, shape: &str) -> Result<Value, Error> {
+    let fields = value
+        .as_object()
+        .ok_or_else(|| invalid(format!("{shape} must be an object")))?;
+    let allowed: &[&str] = match shape {
+        "RunTask" => &[
+            "Cluster",
+            "TaskDefinition",
+            "Count",
+            "LaunchType",
+            "PlatformVersion",
+            "Group",
+            "CapacityProviderStrategy",
+            "EnableECSManagedTags",
+            "EnableExecuteCommand",
+            "PropagateTags",
+            "ReferenceId",
+            "Tags",
+            "NetworkConfiguration",
+            "Overrides",
+            "ClientToken",
+            "StartedBy",
+        ],
+        "NetworkConfiguration" => &["AwsvpcConfiguration"],
+        "AwsvpcConfiguration" => &["Subnets", "SecurityGroups", "AssignPublicIp"],
+        "CapacityProviderStrategy" => &["CapacityProvider", "Weight", "Base"],
+        "Tags" => &["Key", "Value"],
+        "Overrides" => &["ContainerOverrides", "Cpu", "Memory"],
+        "ContainerOverrides" => &[
+            "Name",
+            "Command",
+            "Environment",
+            "Cpu",
+            "Memory",
+            "MemoryReservation",
+        ],
+        "Environment" => &["Name", "Value"],
+        _ => unreachable!(),
+    };
+    let mut converted = serde_json::Map::new();
+    for (key, value) in fields {
+        if !allowed.contains(&key.as_str()) {
+            return Err(invalid(format!("Unsupported ECS {shape} field {key}")));
+        }
+        let value = match key.as_str() {
+            "NetworkConfiguration" | "AwsvpcConfiguration" | "Overrides" => {
+                sdk_members(value, key)?
+            }
+            "CapacityProviderStrategy" | "Tags" | "ContainerOverrides" | "Environment" => {
+                Value::Array(
+                    value
+                        .as_array()
+                        .ok_or_else(|| invalid(format!("{key} must be an array")))?
+                        .iter()
+                        .map(|v| sdk_members(v, key))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            _ => value.clone(),
+        };
+        let mut name = key.clone();
+        name[..1].make_ascii_lowercase();
+        converted.insert(name, value);
+    }
+    Ok(Value::Object(converted))
+}
+
+pub(super) fn universal_request(payload: &str) -> Result<Value, Error> {
+    let input: Value = serde_json::from_str(payload)
+        .map_err(|_| invalid("Universal ECS Input must be a JSON RunTask request object"))?;
+    sdk_members(&input, "RunTask")
+}
+
+pub(super) fn validate_universal(ctx: &Context, target: &Value) -> Result<(), Error> {
+    if target.get("EcsParameters").is_some() {
+        return Err(invalid("Put RunTask fields inside universal target Input"));
+    }
+    let request = universal_request(required(target, "Input")?)?;
+    let definition = required(&request, "taskDefinition")?;
+    let prefix = format!(
+        "arn:{}:ecs:{}:{}:",
+        ctx.partition(),
+        ctx.region,
+        ctx.account
+    );
+    let definition = if definition.starts_with("arn:") {
+        definition.to_owned()
+    } else {
+        format!("{prefix}task-definition/{definition}")
+    };
+    if let Some(cluster) = request.get("cluster") {
+        let cluster = cluster
+            .as_str()
+            .ok_or_else(|| invalid("Cluster must be a string"))?;
+        let name = if cluster.starts_with("arn:") {
+            cluster
+                .strip_prefix(&format!("{prefix}cluster/"))
+                .ok_or_else(|| invalid("Cluster must identify a local ECS cluster"))?
+        } else {
+            cluster
+        };
+        if name.is_empty()
+            || name.len() > 255
+            || !name
+                .bytes()
+                .all(|v| v.is_ascii_alphanumeric() || b"_-".contains(&v))
+        {
+            return Err(invalid("Invalid ECS Cluster"));
+        }
+    }
+    // Reuse the templated target's limits and local task-definition checks.
+    let mut parameters = json!({"TaskDefinitionArn":definition});
+    for (from, to) in [
+        ("count", "TaskCount"),
+        ("launchType", "LaunchType"),
+        ("platformVersion", "PlatformVersion"),
+        ("group", "Group"),
+        ("capacityProviderStrategy", "CapacityProviderStrategy"),
+        ("enableECSManagedTags", "EnableECSManagedTags"),
+        ("enableExecuteCommand", "EnableExecuteCommand"),
+        ("referenceId", "ReferenceId"),
+        ("tags", "Tags"),
+    ] {
+        if let Some(value) = request.get(from) {
+            parameters[to] = value.clone();
+        }
+    }
+    if let Some(value) = request.get("propagateTags") {
+        if value != "NONE" {
+            parameters["PropagateTags"] = value.clone();
+        }
+    }
+    if let Some(network) = request.get("networkConfiguration") {
+        let config = network
+            .get("awsvpcConfiguration")
+            .ok_or_else(|| invalid("NetworkConfiguration requires AwsvpcConfiguration"))?;
+        let mut translated = json!({});
+        for (from, to) in [
+            ("subnets", "Subnets"),
+            ("securityGroups", "SecurityGroups"),
+            ("assignPublicIp", "AssignPublicIp"),
+        ] {
+            if let Some(value) = config.get(from) {
+                // ECS permits an empty security-group list (the VPC default).
+                if from != "securityGroups" || !value.as_array().is_some_and(Vec::is_empty) {
+                    translated[to] = value.clone();
+                }
+            }
+        }
+        parameters["NetworkConfiguration"] = json!({"awsvpcConfiguration":translated});
+    }
+    validate(ctx, &parameters)?;
+    for (field, limit) in [("clientToken", 64), ("startedBy", 128)] {
+        if request.get(field).is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|v| !v.is_empty() && v.len() <= limit && v.is_ascii())
+        }) {
+            return Err(invalid(format!("Invalid ECS {field}")));
+        }
+    }
+    if let Some(overrides) = request.get("overrides") {
+        if overrides.to_string().chars().count() > 8192 {
+            return Err(invalid("Overrides must not exceed 8192 characters"));
+        }
+        for field in ["cpu", "memory"] {
+            if overrides.get(field).is_some_and(|v| {
+                !v.as_str()
+                    .is_some_and(|v| v.parse::<u64>().is_ok_and(|v| v > 0))
+            }) {
+                return Err(invalid(format!("Invalid ECS task {field} override")));
+            }
+        }
+        if let Some(containers) = overrides["containerOverrides"].as_array() {
+            for container in containers {
+                if container.as_object().is_some_and(|v| v.is_empty()) {
+                    continue;
+                }
+                required(container, "name")?;
+                for field in ["cpu", "memory", "memoryReservation"] {
+                    if container
+                        .get(field)
+                        .is_some_and(|v| !v.as_u64().is_some_and(|v| field == "cpu" || v > 0))
+                    {
+                        return Err(invalid("Invalid ECS container resource override"));
+                    }
+                }
+                if container.get("command").is_some_and(|v| {
+                    !v.as_array()
+                        .is_some_and(|v| v.len() <= 1000 && v.iter().all(Value::is_string))
+                }) {
+                    return Err(invalid("Command must be an array of strings"));
+                }
+                if let Some(environment) = container["environment"].as_array() {
+                    for variable in environment {
+                        required(variable, "name")?;
+                        if !variable["value"].is_string() {
+                            return Err(invalid("Environment Value must be a string"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
