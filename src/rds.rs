@@ -14,6 +14,7 @@ mod network;
 pub use instances::{Databases, dispatch, dispatch_discovered};
 mod parameters;
 mod options;
+mod certificates;
 mod protocol;
 mod snapshots;
 mod global;
@@ -74,6 +75,7 @@ fn handle_checked(
         "CreateDBShardGroup" | "DescribeDBShardGroups" | "ModifyDBShardGroup" | "DeleteDBShardGroup" | "RebootDBShardGroup" => shard_groups::handle(&tx, ctx, action, input)?,
         "CreateDBCapacityReservation" | "DescribeDBCapacityReservations" | "ModifyDBCapacityReservation" | "CancelDBCapacityReservation" => capacity_reservations::handle(&tx, ctx, action, input)?,
         "DescribePendingMaintenanceActions" | "ApplyPendingMaintenanceAction" => maintenance::handle(&tx,ctx,action,input)?,
+        "DescribeCertificates" | "ModifyCertificates" => certificates::handle(&tx, ctx, action, input)?,
         "DescribeEvents" => events::describe(&tx, ctx, input)?,
         "DescribeEventCategories" => events::categories(input)?,
         "DescribeDBClusterEndpoints" => {

@@ -105,6 +105,7 @@ fn write(out: &mut String, parent: &str, key: &str, value: &Value) {
                 "IopsToStorageRatio" | "StorageThroughputToIopsRatio" => "DoubleRange",
                 "ValidProcessorFeatures" => "AvailableProcessorFeature",
                 "Volumes" => "ValidVolumeOptions",
+                "Certificates" => "Certificate",
                 "DBInstances" => "DBInstance",
                 "ReadReplicaDBInstanceIdentifiers" => "ReadReplicaDBInstanceIdentifier",
                 "ReadReplicaDBClusterIdentifiers" => "ReadReplicaDBClusterIdentifier",

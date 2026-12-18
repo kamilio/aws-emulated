@@ -1259,6 +1259,8 @@ pub async fn dispatch_discovered(
             {
                 match key.as_str() {
                     "Action" | "Version" | "DBInstanceIdentifier" | "MasterUserPassword" => {}
+                    "CACertificateIdentifier" => certificates::apply(&*store.lock()?, ctx, input, &mut document)?,
+                    "CertificateRotationRestart" if value == "true" || value == "false" => {}
                     key if key == "VpcSecurityGroupIds" || key.starts_with("VpcSecurityGroupIds.") => {}
                     "ManageMasterUserPassword" if value == "true" || value == "false" => {}
                     "OptionGroupName" => {}
@@ -1639,6 +1641,7 @@ fn create(
             | "EngineVersion"
             | "DBInstanceIdentifier"
             | "DBInstanceClass"
+            | "CACertificateIdentifier"
             | "DBCapacityReservationIdentifier"
             | "AllocatedStorage"
             | "MaxAllocatedStorage"
@@ -1789,6 +1792,7 @@ fn create(
             .port()
     };
     let mut document = json!({"DBInstanceIdentifier":name,"DBInstanceArn":arn(ctx,"db",&name),"DbiResourceId":format!("db-{}",uuid::Uuid::new_v4().simple().to_string().to_uppercase()),"DBInstanceStatus":"creating","DBInstanceClass":class,"Engine":engine,"EngineVersion":version,"MasterUsername":username,"DBName":database,"AllocatedStorage":storage,"StorageType":storage_type,"StorageEncrypted":false,"BackupRetentionPeriod":0,"MultiAZ":false,"Endpoint":{"Address":runtime.host,"Port":port,"HostedZoneId":"LOCAL"},"DBParameterGroups":[{"DBParameterGroupName":group,"ParameterApplyStatus":"in-sync"}],"VpcSecurityGroups":[],"DBSecurityGroups":[],"OptionGroupMemberships":[],"PendingModifiedValues":{},"ReadReplicaDBInstanceIdentifiers":[],"ReadReplicaDBClusterIdentifiers":[],"IAMDatabaseAuthenticationEnabled":false,"PerformanceInsightsEnabled":false,"MonitoringInterval":0,"LicenseModel":if engine == "mysql" {"general-public-license"} else {"postgresql-license"},"NetworkType":"IPV4","MaxAllocatedStorage":0,"InstanceCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredBackupWindow":text(input,"PreferredBackupWindow").unwrap_or("00:00-00:30"),"PreferredMaintenanceWindow":text(input,"PreferredMaintenanceWindow").unwrap_or("sun:01:00-sun:01:30"),"Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    certificates::apply(db, ctx, input, &mut document)?;
     if loopback {
         document["Endpoint"]["Address"] = json!(loopback_address(port)?);
         document["Local"]["NativePort"] = json!(TcpListener::bind((runtime.bind, 0))

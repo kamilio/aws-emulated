@@ -308,6 +308,7 @@ fn create(
             | "DBInstanceIdentifier"
             | "DBClusterIdentifier"
             | "DBInstanceClass"
+            | "CACertificateIdentifier"
             | "Engine"
             | "EngineVersion"
             | "Tags"
@@ -395,6 +396,7 @@ fn create(
             doc["Local"][key] = value.clone();
         }
     }
+    certificates::apply(db, ctx, input, &mut doc)?;
     save(db, ctx, "db", &name, &doc)?;
     membership(db, ctx, &doc, false)?;
     Ok(doc)
@@ -633,6 +635,8 @@ pub(super) async fn dispatch(
         {
             match key.as_str() {
                 "Action" | "Version" | "DBInstanceIdentifier" | "PromotionTier" => {}
+                "CACertificateIdentifier" => certificates::apply(&*store.lock()?, ctx, input, &mut doc)?,
+                "CertificateRotationRestart" if value == "true" || value == "false" => {}
                 "ApplyImmediately" | "AllowMajorVersionUpgrade" => {
                     clusters::boolean(input, key, false)?;
                 }
