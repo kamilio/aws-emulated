@@ -69,7 +69,7 @@ fn load(db: &Connection, ctx: &Context, identifier: &str) -> Result<(String, Val
     Ok((row.0, serde_json::from_str(&row.1)?))
 }
 fn public(mut document: Value) -> Value {
-    document.as_object_mut().expect("scheduled query").retain(|key, _| key != "tags" && !key.starts_with("_logAlarm"));
+    document.as_object_mut().expect("scheduled query").retain(|key, _| key != "tags" && !key.starts_with('_'));
     document
 }
 

@@ -7,6 +7,7 @@ import pytest
 from test_cloudwatch_metrics import client
 from test_logs import client as logs_client, setup
 from test_logs_insights import put
+from test_logs_scheduled_delivery import query_role
 from test_sns import client as service, queue, messages
 
 
@@ -36,6 +37,7 @@ def wait_state(api,name,state):
 
 
 def run(api,logs,database,name,events):
+    query_role(api)
     logs.delete_log_stream(logGroupName=name,logStreamName='app')
     logs.create_log_stream(logGroupName=name,logStreamName='app')
     if events:put(logs,name,events)

@@ -6,7 +6,7 @@ import time
 
 from test_logs import client, setup
 from test_logs_insights import put, execute
-from test_logs_scheduled_delivery import create, destination, history, service, trigger
+from test_logs_scheduled_delivery import create, destination, history, query_role, service, trigger
 
 ROLE = 'arn:aws:iam::000000000000:role/delivery'
 
@@ -21,7 +21,7 @@ def rows(api, arn):
 
 def update(api, arn, name, destinations, query='fields text | sort text asc'):
     api.update_scheduled_query(identifier=arn, queryLanguage='CWLI', queryString=query,
-        scheduleExpression='cron(* * * * ? *)', executionRoleArn=ROLE,
+        scheduleExpression='cron(* * * * ? *)', executionRoleArn=query_role(api),
         logGroupIdentifiers=[name], destinationConfiguration=destinations)
 
 
@@ -63,7 +63,7 @@ def test_scheduled_lookup_creates_replaces_and_tags_only_once(emulator,name):
     # Completed delivery does not overwrite subsequent manual edits after restart.
     api.update_lookup_table(lookupTableArn=table_arn,tableBody='text\nmanual\n')
     api.update_scheduled_query(identifier=arn,queryLanguage='CWLI',queryString='fields text',
-        scheduleExpression='cron(* * * * ? *)',executionRoleArn=ROLE,state='DISABLED')
+        scheduleExpression='cron(* * * * ? *)',executionRoleArn=query_role(api),state='DISABLED')
     process.kill();process.wait(timeout=10);emulator()
     assert rows(api,table_arn)==[{'text':'manual'}]
 

@@ -103,6 +103,9 @@ pub(crate) async fn tick(
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<(), Error> {
     let clock = now();
+    let roles = cfg!(feature = "sts");
+    #[cfg(feature = "discovery")]
+    let roles = roles || services.is_some();
     let due = {
         let db = store.lock()?;
         db.execute("DELETE FROM logs_scheduled_query_history WHERE triggered<?1", [clock - 30 * 86400000])?;
@@ -124,8 +127,10 @@ pub(crate) async fn tick(
         // Skip missed cron slots after downtime; retain the accepted due time as the query window anchor.
         let following = next(&config, clock)?;
         let query_string = config["queryString"].as_str().unwrap_or_default();
-        let unmask = config["state"] != "DISABLED" && insights::scheduled_unmask(query_string);
-        let caller = if unmask {
+        // Logs-only builds can run ordinary queries without STS. A schedule that
+        // used an execution role must keep requiring it across module changes.
+        let requires_role = roles || config["_requiresRole"] == true;
+        let caller = if requires_role && config["state"] != "DISABLED" {
             execution_role(store, &ctx, &config,
                 #[cfg(feature = "discovery")]
                 services,
@@ -162,12 +167,13 @@ pub(crate) async fn tick(
             input["logGroupIdentifiers"] = groups.clone();
         }
         let admitted = caller.and_then(|ctx| {
-            if !unmask {
+            if !requires_role {
                 return insights::start(&tx, &ctx, &input, true);
             }
             if !input["logGroupIdentifiers"].is_array() {
                 authorization::check(&tx, &ctx, "DescribeLogGroups", &json!({}))?;
             }
+            authorization::check(&tx, &ctx, "StartQuery", &input)?;
             let admission = tx.savepoint()?;
             let result = insights::start(&admission, &ctx, &input, true)?;
             authorization::check(&admission, &ctx, "GetQueryResults", &result)?;
@@ -200,7 +206,8 @@ pub(crate) async fn tick(
         };
         history["queryId"] = json!(query);
         history["triggeredTimestamp"] = json!(due);
-        tx.execute("UPDATE logs_scheduled_queries SET document=json_set(document,'$.lastTriggeredTime',?2,'$.lastExecutionStatus',?3) WHERE id=?1",params![id,due,history["executionStatus"].as_str()])?;
+        tx.execute("UPDATE logs_scheduled_queries SET document=json_set(document,'$.lastTriggeredTime',?2,'$.lastExecutionStatus',?3,'$._requiresRole',json(?4)) WHERE id=?1",
+            params![id,due,history["executionStatus"].as_str(),requires_role.to_string()])?;
         let runtime = if phase == "done" {
             json!({"phase":"done"})
         } else {

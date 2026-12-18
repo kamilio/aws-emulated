@@ -6,7 +6,7 @@ import pytest
 from botocore.exceptions import ClientError
 from test_logs import client, setup
 from test_logs_insights import execute, put, rows
-from test_logs_scheduled_delivery import history, service, trigger
+from test_logs_scheduled_delivery import history, query_role, service, trigger
 from test_logs_scheduled_lookup import next_history
 
 ROLE='arn:aws:iam::000000000000:role/query'
@@ -33,6 +33,7 @@ def alarm_query(cw,name):
 def test_log_alarm_owns_real_scheduled_query_and_lifecycle(emulator,name):
     _,endpoint,database=emulator();api=client(endpoint);cw=service(endpoint,'cloudwatch')
     setup(api,name);put(api,name,[{'latency':2,'host':'a'},{'latency':6,'host':'a'},{'latency':-1.5,'host':'b'}])
+    query_role(api)
     definition=request(name);cw.put_log_alarm(**definition)
     arn=alarm_query(cw,name)
     query=api.get_scheduled_query(identifier=arn)
@@ -85,6 +86,7 @@ def test_insights_numeric_aggregates_and_empty_numeric_fields(emulator,name):
 @pytest.mark.parametrize('source',['fields latency | limit 1','stats count(*) as total','fields latency | dedup latency'])
 def test_managed_query_rejects_unsupported_aggregation_stage_order(emulator,name,source):
     _,endpoint,_=emulator();api=client(endpoint);cw=service(endpoint,'cloudwatch')
+    query_role(api)
     definition=request(name);definition['ScheduledQueryConfiguration']['QueryString']=source
     with pytest.raises(ClientError,match='stats stage order'):
         cw.put_log_alarm(**definition)

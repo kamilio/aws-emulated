@@ -101,16 +101,6 @@ pub(super) fn source_groups<'a>(db: &Connection, ctx: &Context, source: &'a str)
     if names.len()>10000 { return Err(invalid("SOURCE matched more than 10000 log groups")); }
     Ok(Some((names,parts.get(2).map_or("fields @timestamp, @message", |part|part.as_str()))))
 }
-pub(super) fn scheduled_unmask(source: &str) -> bool {
-    let body = if source.split_whitespace().next().is_some_and(|v| v.eq_ignore_ascii_case("SOURCE")) {
-        source.split_once('|').map_or("", |(_, body)| body)
-    } else {
-        source
-    };
-    body.split(|ch: char| ch.is_whitespace() || ch == '|').any(|word| word.eq_ignore_ascii_case("unmask"))
-        && Query::parse(body, 10000).is_ok_and(|query| query.unmask)
-}
-
 pub(super) fn validate_managed_query(db: &Connection, ctx: &Context, source: &str) -> Result<(), Error> {
     let selected = source_groups(db, ctx, source)?;
     let query = selected.as_ref().map_or(source, |(_, body)| *body);

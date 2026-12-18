@@ -5,6 +5,7 @@ import time
 
 import boto3
 import pytest
+import requests
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from test_logs import client, setup
@@ -17,10 +18,31 @@ def service(endpoint, name):
                        config=Config(retries={'max_attempts': 0}))
 
 
+def query_role(api):
+    endpoint = api.meta.endpoint_url
+    services = requests.get(endpoint + '/health', timeout=5).json()['services']
+    if not {'iam', 'sts'}.issubset(services):
+        return 'arn:aws:iam::000000000000:role/query'
+    iam = service(endpoint, 'iam')
+    try:
+        return iam.get_role(RoleName='query')['Role']['Arn']
+    except ClientError as error:
+        if error.response['Error']['Code'] != 'NoSuchEntity':
+            raise
+    role = iam.create_role(RoleName='query', AssumeRolePolicyDocument=json.dumps({
+        'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow',
+            'Principal': {'Service': 'logs.amazonaws.com'}, 'Action': 'sts:AssumeRole'}]}))['Role']['Arn']
+    iam.put_role_policy(RoleName='query', PolicyName='query', PolicyDocument=json.dumps({
+        'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow',
+            'Action': ['logs:StartQuery', 'logs:GetQueryResults', 'logs:DescribeLogGroups'],
+            'Resource': '*'}]}))
+    return role
+
+
 def create(api, name, destination, query='fields text | sort text asc'):
     return api.create_scheduled_query(name=name, queryLanguage='CWLI', queryString=query,
         logGroupIdentifiers=[name], scheduleExpression='cron(* * * * ? *)',
-        executionRoleArn='arn:aws:iam::000000000000:role/query',
+        executionRoleArn=query_role(api),
         destinationConfiguration=destination)['scheduledQueryArn']
 
 
@@ -84,7 +106,7 @@ def test_scheduled_query_s3_rows_event_and_restart(emulator, name):
     # Disable future triggers, then confirm a completed run cannot redeliver on restart.
     api.update_scheduled_query(identifier=arn,state='DISABLED',queryLanguage='CWLI',
         queryString='fields text | sort text asc',scheduleExpression='cron(* * * * ? *)',
-        executionRoleArn='arn:aws:iam::000000000000:role/query')
+        executionRoleArn=query_role(api))
     process.kill();process.wait(timeout=10);emulator()
     assert history(api,arn)==run
     assert len(s3.list_object_versions(Bucket=name,Prefix='results/')['Versions'])==1
@@ -132,7 +154,7 @@ def test_scheduled_query_completion_without_destination(emulator,name):
     arn=api.create_scheduled_query(name=name,queryLanguage='CWLI',
         queryString='stats count(*) as total',logGroupIdentifiers=[name],
         scheduleExpression='cron(* * * * ? *)',
-        executionRoleArn='arn:aws:iam::000000000000:role/query')['scheduledQueryArn']
+        executionRoleArn=query_role(api))['scheduledQueryArn']
     trigger(database);run=history(api,arn)
     assert run['executionStatus']=='Complete'
     assert not run.get('destinations')

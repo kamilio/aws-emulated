@@ -7,13 +7,13 @@ import pytest
 
 from test_logs import client, setup
 from test_logs_insights import put, rows
-from test_logs_scheduled_delivery import history, trigger
+from test_logs_scheduled_delivery import history, query_role, trigger
 
 
 def create(api, name, query="fields text | sort text asc"):
     return api.create_scheduled_query(name=name, queryLanguage="CWLI", queryString=query,
         logGroupIdentifiers=[name], scheduleExpression="cron(* * * * ? *)",
-        executionRoleArn="arn:aws:iam::000000000000:role/query")["scheduledQueryArn"]
+        executionRoleArn=query_role(api))["scheduledQueryArn"]
 
 
 def test_scheduled_query_window_and_summary(emulator, name):
@@ -25,7 +25,7 @@ def test_scheduled_query_window_and_summary(emulator, name):
     put(api, name, [{'text':'new'}], clock-5000)
     arn = api.create_scheduled_query(name=name, queryLanguage='CWLI', queryString='fields text',
         logGroupIdentifiers=[name], scheduleExpression='cron(* * * * ? *)', startTimeOffset=60, endTimeOffset=30,
-        executionRoleArn='arn:aws:iam::000000000000:role/query')['scheduledQueryArn']
+        executionRoleArn=query_role(api))['scheduledQueryArn']
     trigger(database)
     done = history(api, arn)
     assert done['executionStatus'] == 'Complete' and not done.get('destinations')
@@ -56,7 +56,7 @@ def test_accepted_scheduled_query_survives_restart_and_update(emulator, name):
         time.sleep(.05)
     assert accepted
     api.update_scheduled_query(identifier=arn, state='DISABLED', queryLanguage='CWLI', queryString='fields @message',
-        scheduleExpression='cron(* * * * ? *)', executionRoleArn='arn:aws:iam::000000000000:role/query')
+        scheduleExpression='cron(* * * * ? *)', executionRoleArn=query_role(api))
     put(api, name, [{'text':'too-late'}])
     process.kill(); process.wait(timeout=15)
     with sqlite3.connect(database) as db: db.execute('DROP TRIGGER pause_insights')
