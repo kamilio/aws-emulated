@@ -859,6 +859,77 @@ impl Native {
     pub(super) async fn keys(&mut self, slot: usize) -> Result<Vec<Vec<u8>>, Error> {
         self.array(&["CLUSTER", "GETKEYSINSLOT", &slot.to_string(), "128"], 128).await
     }
+    pub(super) async fn libraries(
+        &mut self,
+    ) -> Result<BTreeMap<Vec<u8>, (Vec<u8>, Vec<Vec<u8>>)>, Error> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let line = self.send(&["FUNCTION", "LIST", "WITHCODE"]).await?;
+            let count = |line: &str| {
+                line.strip_prefix('*')
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .filter(|count| *count <= 65536)
+                    .ok_or_else(|| runtime_error("Invalid Redis function array"))
+            };
+            let mut libraries = BTreeMap::new();
+            for _ in 0..count(&line)? {
+                let mut line = String::new();
+                self.0.read_line(&mut line).await.map_err(runtime_error)?;
+                let fields = count(&line)?;
+                if fields % 2 != 0 {
+                    return Err(runtime_error("Invalid Redis function fields"));
+                }
+                let mut name = None;
+                let mut code = None;
+                let mut names = Vec::new();
+                for _ in 0..fields / 2 {
+                    line.clear();
+                    self.0.read_line(&mut line).await.map_err(runtime_error)?;
+                    let key = self.bulk(&line).await?;
+                    // Preserve nesting to distinguish function names from descriptions
+                    // and flags, while keeping library source and names binary-safe.
+                    let mut pending = vec![1];
+                    let mut function_name = false;
+                    while let Some(remaining) = pending.last_mut() {
+                        if *remaining == 0 {
+                            pending.pop();
+                            continue;
+                        }
+                        *remaining -= 1;
+                        let is_key = *remaining % 2 == 1;
+                        line.clear();
+                        self.0.read_line(&mut line).await.map_err(runtime_error)?;
+                        if line.starts_with('*') {
+                            pending.push(count(&line)?);
+                        } else if line != "$-1\r\n" && !line.starts_with('+') {
+                            // Native engines return flags such as +no-writes as simple strings.
+                            let value = self.bulk(&line).await?;
+                            if key == b"library_name" {
+                                name = Some(value);
+                            } else if key == b"library_code" {
+                                code = Some(value);
+                            } else if key == b"functions" && pending.len() == 3 {
+                                if is_key {
+                                    function_name = value == b"name";
+                                } else if function_name {
+                                    names.push(value);
+                                }
+                            }
+                        }
+                    }
+                }
+                libraries.insert(
+                    name.ok_or_else(|| runtime_error("Missing function library name"))?,
+                    (
+                        code.ok_or_else(|| runtime_error("Missing function library code"))?,
+                        names,
+                    ),
+                );
+            }
+            Ok(libraries)
+        })
+        .await
+        .map_err(|_| runtime_error("Redis function list timed out"))?
+    }
 }
 pub(super) async fn command(
     caches: &Caches,

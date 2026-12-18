@@ -22,8 +22,11 @@ def test_exported_shards_redistribute_and_survive_restart(streams, topology):
     expires = int(time.time() * 1000) + 600_000
     payload = bytes(range(256)) * 16
     library = "#!lua name=example\nredis.register_function('example', function() return 42 end)"
-    for node in source.get_primaries():
+    for index, node in enumerate(source.get_primaries()):
         assert source.execute_command('FUNCTION', 'LOAD', library, target_nodes=node) == b'example'
+        unique = (f"#!lua name=unique{index}\nredis.register_function{{function_name='unique{index}', "
+                  f"callback=function() return {index} end, flags={{'no-writes'}}}}")
+        assert source.execute_command('FUNCTION', 'LOAD', unique, target_nodes=node) == f'unique{index}'.encode()
     keys = [f'other:{{{index}}}:binary'.encode() + b'\x00\xff' for index in range(64)]
     queues = [f'other:{{{index}}}:queue'.encode() + b'\x00\xff' for index in range(64)]
     assert len({source.get_node_from_key(key).name for key in keys}) == 2
@@ -83,6 +86,8 @@ def test_exported_shards_redistribute_and_survive_restart(streams, topology):
             with redis.Redis(host=address['Address'], port=address['Port'],
                              socket_connect_timeout=3, socket_timeout=20) as target:
                 assert target.fcall('example', 0) == 42
+                assert target.fcall_ro('unique0', 0) == 0
+                assert target.fcall_ro('unique1', 0) == 1
                 assert set(target.scan_iter()) == expected_keys
                 for key, queue in zip(keys, queues):
                     if key not in expected_keys:
@@ -183,7 +188,7 @@ def test_redis_split_and_rollback_before_group_publication(emulator):
 def test_redis_split_validates_databases_and_libraries_and_preserves_empty_shards(emulator):
     from test_elasticache import create, runtime
 
-    process, endpoint, _ = emulator('--redis-server', str(runtime()))
+    process, endpoint, state = emulator('--redis-server', str(runtime()))
     api = client(endpoint, 'elasticache')
     s3 = client(endpoint, 's3')
     s3.create_bucket(Bucket='redis-archives')
@@ -204,18 +209,31 @@ def test_redis_split_validates_databases_and_libraries_and_preserves_empty_shard
         failure('NotImplemented', api.create_replication_group, **request, SnapshotArns=export('multiple'))
         other.delete('extra')
     with redis.Redis(host=addr['Address'], port=addr['Port']) as source:
+        empty = export('empty')
         source.set('only', 'value')
-        source.function_load("#!lua name=example\nredis.register_function('example', function() return 1 end)")
+        source.function_load(b"#!lua name=example\n-- \xff\r\nredis.register_function('example', function() return 1 end)")
         sparse = export('sparse')
         source.delete('only')
-        identical = export('identical')
-        source.function_load("#!lua name=example\nredis.register_function('example', function() return 2 end)",
-                             replace=True)
-        conflicting = export('conflicting')
-    failure('NotImplemented', api.create_replication_group, **request,
-            SnapshotArns=sparse + conflicting)
-    assert api.describe_replication_groups()['ReplicationGroups'] == []
-    api.create_replication_group(**request, SnapshotArns=sparse + identical)
+        source.function_load("#!lua name=readtest\nredis.register_function{function_name='probe', "
+                             "callback=function() return 42 end, flags={'no-writes'}}")
+        shared = export('shared')
+        source.function_delete('example')
+        disjoint = export('disjoint')
+        source.function_flush()
+        source.function_load("#!lua name=example\nredis.register_function('example', function() return 2 end)")
+        conflicting_code = export('conflicting-code')
+        source.function_flush()
+        source.function_load("#!lua name=other\nredis.register_function('example', function() return 1 end)")
+        conflicting_name = export('conflicting-name')
+    root = state.with_suffix('.elasticache')
+    original = set(root.iterdir())
+    for conflicting in [conflicting_code, conflicting_name]:
+        failure('NotImplemented', api.create_replication_group, **request,
+                SnapshotArns=empty + sparse + shared + conflicting)
+        assert api.describe_replication_groups()['ReplicationGroups'] == []
+        assert [c['CacheClusterId'] for c in api.describe_cache_clusters()['CacheClusters']] == ['cache']
+        assert set(root.iterdir()) == original
+    api.create_replication_group(**request, SnapshotArns=empty + sparse + disjoint + shared)
     group = ready(api, 'target')
     for restarted in [False, True]:
         if restarted:
@@ -228,6 +246,7 @@ def test_redis_split_validates_databases_and_libraries_and_preserves_empty_shard
             addr = shard['PrimaryEndpoint']
             with redis.Redis(host=addr['Address'], port=addr['Port']) as node:
                 assert node.fcall('example', 0) == 1
+                assert node.fcall_ro('probe', 0) == 42
                 if low <= key_slot(b'only') <= high:
                     assert node.get('only') == b'value'
                 else:

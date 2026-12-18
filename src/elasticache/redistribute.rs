@@ -77,7 +77,8 @@ pub(super) async fn stage(
     private_directory(&directory).map_err(runtime_error)?;
     let executable = &caches.engine(group).await?.executable;
     let mut seen = std::collections::HashMap::new();
-    let mut functions: Option<Vec<u8>> = None;
+    let mut functions = BTreeMap::new();
+    let mut function_names = std::collections::HashSet::new();
     for (index, entry) in arns {
         let arn = required(entry, "Value")?;
         let bytes = snapshots::read_s3(&*store.lock()?, ctx, arn, group["ClusterEnabled"] == true)?;
@@ -122,24 +123,31 @@ pub(super) async fn stage(
             line.strip_prefix("number_of_libraries:")
                 .is_some_and(|n| n != "0")
         }) {
-            source.command(&["FUNCTION", "DUMP"]).await?
+            source.libraries().await?
         } else {
-            Vec::new()
+            BTreeMap::new()
         };
-        if let Some(previous) = &functions {
-            if *previous != libraries {
-                return Err(Error::unsupported(
-                    "S3 redistribution requires identical function library dumps across snapshot files",
-                ));
-            }
-        } else {
-            if !libraries.is_empty() {
-                let wire = request_bytes(&[b"FUNCTION".as_slice(), b"RESTORE", &libraries]);
+        for (name, (code, names)) in libraries {
+            if let Some(previous) = functions.get(&name) {
+                if previous != &code {
+                    return Err(Error::unsupported(
+                        "Snapshot files contain conflicting function libraries",
+                    ));
+                }
+            } else {
+                for function in names {
+                    if !function_names.insert(function) {
+                        return Err(Error::unsupported(
+                            "Snapshot files contain conflicting function names",
+                        ));
+                    }
+                }
+                let wire = request_bytes(&[b"FUNCTION".as_slice(), b"LOAD", &code]);
                 for output in &mut outputs {
                     output.write_all(&wire).map_err(runtime_error)?;
                 }
+                functions.insert(name, code);
             }
-            functions = Some(libraries);
         }
         if String::from_utf8_lossy(&info)
             .lines()
