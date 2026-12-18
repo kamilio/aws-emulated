@@ -163,3 +163,25 @@ def test_pubsub_scale_out_and_failover_reconnect_keeps_only_stream_backlog(strea
         last = recovered.xadd(key, {'payload': 'after-reconnect'})
         recovered.publish(channel, last)
         assert subscription.get_message(ignore_subscribe_messages=True, timeout=5)['data'] == last
+
+
+@pytest.mark.parametrize('streams', ['single', 'replicated'], indirect=True)
+@pytest.mark.parametrize('protocol', [2, 3])
+def test_pubsub_subscriber_counts(streams, protocol):
+    client = streams['connect'](protocol)
+    channel = b'{jobs}:metrics'
+    with client.pubsub() as sub:
+        for command, name in [('subscribe', channel), ('psubscribe', b'{jobs}:*'),
+                              ('ssubscribe', channel)]:
+            getattr(sub, command)(name)
+            assert sub.get_message(timeout=5)['type'] == command
+        assert client.pubsub_numsub(channel) == [(channel, 1)]
+        assert client.pubsub_numpat() == 1
+        assert client.pubsub_shardnumsub(channel) == [(channel, 1)]
+        assert client.pubsub_shardchannels() == [channel]
+        sub.sunsubscribe(channel)
+        assert sub.get_message(timeout=5)['type'] == 'sunsubscribe'
+        assert client.pubsub_shardnumsub(channel) == [(channel, 0)]
+        assert client.pubsub_shardchannels() == []
+        assert client.pubsub_numsub(channel) == [(channel, 1)]
+        assert client.pubsub_numpat() == 1
