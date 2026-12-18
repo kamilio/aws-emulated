@@ -224,19 +224,22 @@ pub(super) fn start(db: &Connection, ctx: &Context, input: &Value, scheduled: bo
             request["unmask"] = json!(true);
         }
         for table in query.tables() {
-            let body = super::lookup::snapshot(db, ctx, table)?;
-            snapshot_bytes = snapshot_bytes.saturating_add(body.len());
+            let metadata = super::lookup::snapshot_metadata(db, ctx, table)?;
+            snapshot_bytes = snapshot_bytes.saturating_add(metadata["sizeBytes"].as_u64().unwrap_or_default() as usize);
+            if let Some(key) = metadata.get("kmsKeyId") {
+                request["lookupKeys"][table] = key.clone();
+            }
             if snapshot_bytes > 32 * 1024 * 1024 {
                 return Err(invalid("Native query lookup snapshots exceed 32 MiB"));
             }
-            snapshots.push((table.to_owned(), body));
+            snapshots.push(table.to_owned());
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
     db.execute("INSERT INTO logs_queries(id,account,region,created,expires,status,request,statistics) VALUES(?1,?2,?3,?4,?5,'Scheduled',?6,?7)",
         params![id,ctx.account,ctx.region,now(),now()+RETENTION,request.to_string(),statistics(0,0,0).to_string()])?;
-    for (name, body) in snapshots {
-        db.execute("INSERT INTO logs_query_lookups(query_id,name,body) VALUES(?1,?2,?3)", params![id, name, body])?;
+    for name in snapshots {
+        db.execute("INSERT INTO logs_query_lookups(query_id,name,body) SELECT ?1,name,body FROM logs_lookup_tables WHERE account=?2 AND region=?3 AND name=?4", params![id, ctx.account, ctx.region, name])?;
     }
     Ok(json!({"queryId":id}))
 }
@@ -555,15 +558,18 @@ async fn tick(
             return Ok(());
         };
         let db = owner.lock()?;
-        let mut statement =
-            db.prepare("SELECT name,body FROM logs_query_lookups WHERE query_id=?1 ORDER BY name")?;
-        statement
-            .query_map([&id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
+        let mut statement = db.prepare("SELECT l.name,l.body,q.account,q.region FROM logs_query_lookups l JOIN logs_queries q ON l.query_id=q.id WHERE l.query_id=?1 ORDER BY l.name")?;
+        statement.query_and_then([&id], |row| {
+            let name: String = row.get(0)?;
+            let ctx = Context {
+                account: row.get(2)?, region: row.get(3)?, identity: None,
+                endpoint: String::new(), access_key: String::new(),
+            };
+            let body = super::lookup::read_body(&db, &ctx, &name, request["lookupKeys"][&name].as_str(), row.get(1)?)?;
+            Ok((name, body))
+        })?.collect::<Result<Vec<_>, Error>>()
     };
-    let binding = query.bind(snapshots);
+    let binding = snapshots.map_err(|error| error.message).and_then(|tables| query.bind(tables));
     if let Err(reason) = binding {
         return finish(
             store,

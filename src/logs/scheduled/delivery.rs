@@ -12,7 +12,7 @@ pub(super) fn validate(ctx: &Context, configuration: &Value) -> Result<(), Error
         .as_object()
         .ok_or_else(|| invalid("destinationConfiguration must be an object"))?;
     if let Some(lookup) = object.get("lookupTableConfiguration") {
-        super::super::lookup::validate_destination(lookup).map_err(|error| {
+        super::super::lookup::validate_destination(ctx, lookup).map_err(|error| {
             if error.code == "InvalidParameterException" {
                 invalid(error.message)
             } else {

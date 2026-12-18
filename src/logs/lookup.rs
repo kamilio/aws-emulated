@@ -1,5 +1,6 @@
 //! Scoped reference tables shared by API uploads, query snapshots and scheduled refreshes.
 use super::*;
+use rusqlite::types::Value as SqlValue;
 use std::collections::BTreeSet;
 
 const MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -38,18 +39,19 @@ fn identifier<'a>(ctx: &Context, value: &'a str) -> Result<&'a str, Error> {
     name(value)?;
     Ok(value)
 }
-fn metadata(input: &Value) -> Result<(), Error> {
+fn metadata(ctx: &Context, input: &Value) -> Result<(), Error> {
     if let Some(value) = input.get("description") {
         if value.as_str().is_none_or(|v| v.chars().count() > 1024) {
             return Err(invalid("description must contain at most 1024 characters"));
         }
     }
     if let Some(value) = input.get("kmsKeyId") {
-        if value.as_str().is_none_or(|v| !v.is_empty()) {
-            return Err(Error::new(
-                "NotImplemented",
-                "KMS-encrypted lookup tables are not supported locally",
-            ));
+        let key = value.as_str().ok_or_else(|| invalid("kmsKeyId must be a string"))?;
+        if !key.is_empty() {
+            encryption::validate_key(ctx, key)?;
+            if !cfg!(feature = "kms") {
+                return Err(Error::unsupported("Lookup table encryption requires the kms feature"));
+            }
         }
     }
     if let Some(tags) = input.get("tags") {
@@ -96,27 +98,41 @@ fn saved(db: &Connection, ctx: &Context, name: &str) -> Result<Option<Value>, Er
     raw.map(|raw| serde_json::from_str(&raw).map_err(Error::from))
         .transpose()
 }
-pub(super) fn snapshot(db: &Connection, ctx: &Context, table: &str) -> Result<String, Error> {
+pub(super) fn snapshot_metadata(db: &Connection, ctx: &Context, table: &str) -> Result<Value, Error> {
     name(table)?;
-    db.query_row(
-        "SELECT body FROM logs_lookup_tables WHERE account=?1 AND region=?2 AND name=?3",
-        params![ctx.account, ctx.region, table],
-        |r| r.get(0),
-    )
-    .optional()?
-    .ok_or_else(missing)
+    saved(db, ctx, table)?.ok_or_else(missing)
+}
+
+pub(super) fn read_body(
+    db: &Connection, ctx: &Context, table: &str, key: Option<&str>, body: SqlValue,
+) -> Result<String, Error> {
+    match (key, body) {
+        (None, SqlValue::Text(csv)) => Ok(csv),
+        #[cfg(feature = "kms")]
+        (Some(key), SqlValue::Blob(ciphertext)) => {
+            let data = crate::kms::decrypt_data(db, ctx, key, &ciphertext,
+                &json!({"aws:logs:arn":arn(ctx, table)})).map_err(encryption::kms_error)?;
+            String::from_utf8(data).map_err(|_| invalid("Invalid encrypted lookup table"))
+        }
+        #[cfg(not(feature = "kms"))]
+        (Some(_), _) => {
+            let _ = (db, ctx, table);
+            Err(Error::unsupported("Reading encrypted lookup tables requires the kms feature"))
+        }
+        _ => Err(invalid("Lookup table encryption metadata does not match its body")),
+    }
 }
 fn write(
     db: &Connection,
     ctx: &Context,
     table: &str,
     input: &Value,
-    body: &str,
+    body: String,
     previous: Option<Value>,
 ) -> Result<Value, Error> {
     name(table)?;
-    metadata(input)?;
-    let (headers, count) = validate_csv(body)?;
+    metadata(ctx, input)?;
+    let (headers, count) = validate_csv(&body)?;
     if previous.is_none()
         && db.query_row(
             "SELECT count(*) FROM logs_lookup_tables WHERE account=?1 AND region=?2",
@@ -138,7 +154,29 @@ fn write(
     document["recordsCount"] = json!(count);
     document["sizeBytes"] = json!(body.len());
     document["lastUpdatedTime"] = json!(clock);
-    db.execute("INSERT INTO logs_lookup_tables(account,region,name,document,body) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,body=excluded.body",params![ctx.account,ctx.region,table,document.to_string(),body])?;
+    if let Some(key) = input.get("kmsKeyId") {
+        if key == "" {
+            document.as_object_mut().unwrap().remove("kmsKeyId");
+        } else {
+            document["kmsKeyId"] = key.clone();
+        }
+    }
+    let stored = if let Some(key) = document["kmsKeyId"].as_str() {
+        #[cfg(feature = "kms")]
+        {
+            let context = json!({"aws:logs:arn":document["lookupTableArn"]});
+            SqlValue::Blob(crate::kms::encrypt_data(db, ctx, key, body.as_bytes(), &context)
+                .map_err(encryption::kms_error)?)
+        }
+        #[cfg(not(feature = "kms"))]
+        {
+            let _ = key;
+            return Err(Error::unsupported("Writing encrypted lookup tables requires the kms feature"));
+        }
+    } else {
+        SqlValue::Text(body)
+    };
+    db.execute("INSERT INTO logs_lookup_tables(account,region,name,document,body) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,body=excluded.body",params![ctx.account,ctx.region,table,document.to_string(),stored])?;
     Ok(document)
 }
 
@@ -264,10 +302,10 @@ fn source(db: &Connection, ctx: &Context, input: &Value) -> Result<String, Error
         _ => Err(invalid("Specify exactly one of tableBody or queryId")),
     }
 }
-pub(super) fn validate_destination(config: &Value) -> Result<(), Error> {
+pub(super) fn validate_destination(ctx: &Context, config: &Value) -> Result<(), Error> {
     name(required(config, "tableName")?)?;
     required(config, "roleArn")?;
-    metadata(config)
+    metadata(ctx, config)
 }
 pub(super) fn replace_results(
     db: &Connection,
@@ -275,13 +313,13 @@ pub(super) fn replace_results(
     config: &Value,
     rows: &Value,
 ) -> Result<Value, Error> {
-    validate_destination(config)?;
+    validate_destination(ctx, config)?;
     let table = required(config, "tableName")?;
     let previous = saved(db, ctx, table)?;
     let action = if previous.is_some() { "logs:UpdateLookupTable" } else { "logs:CreateLookupTable" };
     authorization::destination_write(db, ctx, action, &arn(ctx, table), &ctx.account, &Value::Null)?;
     let body = results_csv(rows)?;
-    write(db, ctx, table, config, &body, previous)
+    write(db, ctx, table, config, body, previous)
 }
 
 pub(super) fn handle(
@@ -301,14 +339,14 @@ pub(super) fn handle(
                 ));
             }
             let body = source(db, ctx, input)?;
-            let value = write(db, ctx, table, input, &body, None)?;
+            let value = write(db, ctx, table, input, body, None)?;
             Ok(json!({"lookupTableArn":value["lookupTableArn"],"createdAt":value["createdAt"]}))
         }
         "UpdateLookupTable" => {
             let table = identifier(ctx, required(input, "lookupTableArn")?)?;
             let previous = saved(db, ctx, table)?.ok_or_else(missing)?;
             let body = source(db, ctx, input)?;
-            let value = write(db, ctx, table, input, &body, Some(previous))?;
+            let value = write(db, ctx, table, input, body, Some(previous))?;
             Ok(
                 json!({"lookupTableArn":value["lookupTableArn"],"lastUpdatedTime":value["lastUpdatedTime"]}),
             )
@@ -319,7 +357,10 @@ pub(super) fn handle(
             for key in ["tags", "createdAt", "recordsCount", "tableFields"] {
                 value.as_object_mut().unwrap().remove(key);
             }
-            value["tableBody"] = json!(snapshot(db, ctx, table)?);
+            let body = db.query_row(
+                "SELECT body FROM logs_lookup_tables WHERE account=?1 AND region=?2 AND name=?3",
+                params![ctx.account, ctx.region, table], |r| r.get(0))?;
+            value["tableBody"] = Value::String(read_body(db, ctx, table, value["kmsKeyId"].as_str(), body)?);
             Ok(value)
         }
         "DeleteLookupTable" => {
