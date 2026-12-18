@@ -6,7 +6,7 @@ import select
 import shutil
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import boto3
@@ -193,6 +193,39 @@ def test_mysql_parameters_password_multiaz_and_point_in_time(emulator, mysql):
     assert sql(mysql,state,restored['Endpoint'],'SELECT COUNT(*) FROM checkpoints',password=replacement) == '2'
     api.delete_db_instance(DBInstanceIdentifier='retained',SkipFinalSnapshot=True)
     api.delete_db_instance_automated_backup(DbiResourceId=resource_id)
+
+
+def test_mysql_automated_snapshot_restore_and_retained_cleanup(emulator, mysql):
+    _, endpoint, state = emulator('--mysql-server',mysql[0],'--mysql-client',mysql[1])
+    api = client(endpoint)
+    start = datetime.now(timezone.utc) + timedelta(hours=6)
+    maintenance = start.strftime('%a:%H:%M').lower()+'-'+(start+timedelta(minutes=30)).strftime('%a:%H:%M').lower()
+    source = create(api,EngineVersion='8.0',PreferredMaintenanceWindow=maintenance)
+    sql(mysql,state,source['Endpoint'],'CREATE TABLE saved(id INT PRIMARY KEY); INSERT INTO saved VALUES(42)')
+    now = datetime.now(timezone.utc)
+    window = (now-timedelta(minutes=1)).strftime('%H:%M')+'-'+(now+timedelta(minutes=59)).strftime('%H:%M')
+    api.modify_db_instance(DBInstanceIdentifier='application',BackupRetentionPeriod=2,
+        PreferredBackupWindow=window,ApplyImmediately=True)
+
+    def snapshots():
+        return api.describe_db_snapshots(DBInstanceIdentifier='application',SnapshotType='automated')['DBSnapshots']
+
+    until(lambda: any(snapshot['Status'] == 'available' for snapshot in snapshots()),timeout=90)
+    snapshot = next(snapshot for snapshot in snapshots() if snapshot['Status'] == 'available')
+    assert snapshot['Engine'] == 'mysql'
+    sql(mysql,state,source['Endpoint'],'INSERT INTO saved VALUES(43)')
+    api.delete_db_instance(DBInstanceIdentifier='application',SkipFinalSnapshot=True,DeleteAutomatedBackups=False)
+    until(lambda: not api.describe_db_instances()['DBInstances'],timeout=90)
+    retained = api.describe_db_instance_automated_backups(DbiResourceId=source['DbiResourceId'])['DBInstanceAutomatedBackups'][0]
+    assert retained['Status'] == 'retained' and retained['BackupRetentionPeriod'] == 2
+    assert snapshot['DBSnapshotIdentifier'] in {row['DBSnapshotIdentifier'] for row in snapshots()}
+    restored = api.restore_db_instance_from_db_snapshot(DBInstanceIdentifier='restored',
+        DBSnapshotIdentifier=snapshot['DBSnapshotIdentifier'])['DBInstance']
+    until(lambda: api.describe_db_instances(DBInstanceIdentifier='restored')['DBInstances'][0]['DBInstanceStatus'] == 'available',timeout=90)
+    assert sql(mysql,state,restored['Endpoint'],'SELECT id FROM saved ORDER BY id') == '42'
+    api.delete_db_instance(DBInstanceIdentifier='restored',SkipFinalSnapshot=True)
+    api.delete_db_instance_automated_backup(DbiResourceId=source['DbiResourceId'])
+    until(lambda: not snapshots(),timeout=90)
 
 
 def test_mysql_managed_credentials_and_error_logs(emulator, mysql):

@@ -50,6 +50,17 @@ fn backup_window(backup: &str) -> Result<(u32, u32), Error> {
     Ok((start, duration))
 }
 
+pub(in crate::rds) fn active_backup(
+    backup: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, Error> {
+    let (start, duration) = backup_window(backup)?;
+    let elapsed = (now.hour() * 60 + now.minute() + 1440 - start) % 1440;
+    Ok((elapsed < duration).then(|| {
+        now.with_second(0).unwrap().with_nanosecond(0).unwrap() - Duration::minutes(elapsed.into())
+    }))
+}
+
 pub(in crate::rds) fn validate(backup: &str, window: &str) -> Result<(), Error> {
     let (start, duration) = backup_window(backup)?;
     let (maintenance_start, maintenance_duration) = maintenance(window)?;
@@ -118,6 +129,22 @@ pub(in crate::rds) fn next(window: &str, now: DateTime<Utc>) -> Result<DateTime<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_window_uses_the_same_start_across_midnight() {
+        let start = "2026-12-31T23:45:00Z".parse::<DateTime<Utc>>().unwrap();
+        for (seconds, expected) in [
+            (-1, None),
+            (0, Some(start)),
+            (1799, Some(start)),
+            (1800, None),
+        ] {
+            assert_eq!(
+                active_backup("23:45-00:15", start + Duration::seconds(seconds)).unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn promotion_backup_windows_handle_midnight_and_week_boundaries() {

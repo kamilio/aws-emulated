@@ -53,6 +53,7 @@ mod multi_az;
 mod proxies;
 mod pglite;
 mod snapshots;
+mod scheduled;
 mod backups;
 mod backup_replication;
 mod history;
@@ -353,6 +354,7 @@ impl Databases {
         backups::cleanup(store, self)?;
         group_archives::cleanup(store, self)?;
         history::reconcile(self, store).await?;
+        scheduled::reconcile(self, store).await?;
         backup_replication::reconcile(store, self, None, false).await?;
         Ok(())
     }
@@ -489,6 +491,7 @@ impl Databases {
         backups::cleanup(store, self)?;
         group_archives::cleanup(store, self)?;
         history::reconcile(self, store).await?;
+        scheduled::reconcile(self, store).await?;
         backup_replication::reconcile(store, self, None, false).await?;
         for (account, region, name) in rows {
             let ctx = Context {

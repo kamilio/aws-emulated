@@ -54,6 +54,9 @@ pub(super) async fn dispatch(
     if action.starts_with("Delete") {
         let name = snapshot_identifier(ctx, required(input, id_key)?, kind)?;
         let mut doc = load(&*store.lock()?, ctx, kind, &name)?;
+        if doc["SnapshotType"] == "automated" {
+            return Err(Error::new(state_error, "Automated snapshots expire with their backup retention period"));
+        }
         if !matches!(
             text(&doc, "Status"),
             Some("available" | "failed" | "deleting")
@@ -585,11 +588,12 @@ pub(super) async fn copy_archive(runtime: &Databases, source: &Path, doc: &Value
     private_directory(&directory).map_err(runtime_error)?;
     let staging = directory.join("backup.partial");
     let copy = staging.clone();
+    let immutable = doc["SnapshotType"] == "automated";
     tokio::task::spawn_blocking(move || {
         if copy.exists() {
             fs::remove_dir_all(&copy).map_err(runtime_error)?;
         }
-        copy_backup(&source, &copy)
+        copy_tree(&source, &copy, immutable)
     })
     .await
     .map_err(runtime_error)??;
@@ -601,7 +605,7 @@ pub(super) async fn copy_archive(runtime: &Databases, source: &Path, doc: &Value
     Ok(())
 }
 
-async fn finish(
+pub(super) async fn finish(
     store: &Store,
     runtime: &Databases,
     ctx: &Context,
@@ -692,6 +696,12 @@ async fn capture(
             "Original snapshot source is not available",
         ));
     }
+    if doc["SnapshotType"] == "automated" {
+        let id = required(&doc["Local"], "Baseline")?;
+        uuid::Uuid::parse_str(id).map_err(runtime_error)?;
+        let archive = runtime.directory(&source)?.join("history").join(id).join("backup");
+        return copy_archive(runtime, &archive, doc).await;
+    }
     if source["CustomDataGroupPresent"] == true && source["BackupRetentionPeriod"] != 0 && source["Status"]=="available" {
         // Give recovery a commit boundary after the snapshot timestamp. Otherwise
         // a subsequent DROP DATABASE can mark the database invalid before its commit.
@@ -746,7 +756,7 @@ pub(super) async fn capture_to(runtime: &Databases, source: &Value, directory: &
     Ok(())
 }
 
-fn remove(store: &Store, runtime: &Databases, ctx: &Context, doc: &Value) -> Result<(), Error> {
+pub(super) fn remove(store: &Store, runtime: &Databases, ctx: &Context, doc: &Value) -> Result<(), Error> {
     let cluster = doc.get("DBClusterSnapshotIdentifier").is_some();
     let directory = runtime.directory(doc)?;
     if directory.exists() {
@@ -943,14 +953,23 @@ pub(super) async fn seed(runtime: &Databases, document: &Value) -> Result<(), Er
 }
 
 pub(super) fn copy_backup(source: &Path, target: &Path) -> Result<(), Error> {
+    copy_tree(source, target, false)
+}
+
+fn copy_tree(source: &Path, target: &Path, immutable: bool) -> Result<(), Error> {
     private_directory(target).map_err(runtime_error)?;
     for entry in fs::read_dir(source).map_err(runtime_error)? {
         let entry = entry.map_err(runtime_error)?;
         let kind = entry.file_type().map_err(runtime_error)?;
         let destination = target.join(entry.file_name());
         if kind.is_dir() {
-            copy_backup(&entry.path(), &destination)?;
+            copy_tree(&entry.path(), &destination, immutable)?;
         } else if kind.is_file() {
+            // History and automated snapshots are immutable. Restores and user
+            // copies must always own their bytes.
+            if immutable && fs::hard_link(entry.path(), &destination).is_ok() {
+                continue;
+            }
             fs::copy(entry.path(), &destination).map_err(runtime_error)?;
             fs::File::open(destination)
                 .and_then(|f| f.sync_all())

@@ -96,8 +96,10 @@ pub(in crate::rds::instances) async fn maintain(
         ))?;
     }
     let now = chrono::Utc::now();
+    let window = super::super::scheduled::window(document, now)?;
     if history.last().is_none_or(|last| {
-        catalog::time(&last["Time"]).is_ok_and(|time| time + chrono::Duration::days(1) <= now)
+        window.is_some_and(|start| last["Window"] != start)
+            || catalog::time(&last["Time"]).is_ok_and(|time| time + chrono::Duration::days(1) <= now)
     }) {
         let directory = root.join("history");
         private_directory(&directory).map_err(runtime_error)?;
@@ -123,7 +125,7 @@ pub(in crate::rds::instances) async fn maintain(
             .filter(|name| binlog(name))
             .ok_or_else(|| runtime_error("MySQL binlog is unavailable"))?;
         backups::capture(runtime, document, &pending).await?;
-        let entry = json!({"Id":uuid::Uuid::new_v4().to_string(),"Time":chrono::Utc::now().to_rfc3339(),"StartBinlog":start});
+        let entry = json!({"Id":uuid::Uuid::new_v4().to_string(),"Window":window,"Time":chrono::Utc::now().to_rfc3339(),"StartBinlog":start});
         fs::rename(&pending, directory.join(required(&entry, "Id")?)).map_err(runtime_error)?;
         fs::File::open(&directory)
             .and_then(|f| f.sync_all())

@@ -107,8 +107,10 @@ pub(super) async fn maintain(
     }
     let mut history = entries(document);
     let now = chrono::Utc::now();
+    let window = super::scheduled::window(document, now)?;
     if history.last().is_none_or(|last| {
-        catalog::time(&last["Time"]).is_ok_and(|time| time + chrono::Duration::days(1) <= now)
+        window.is_some_and(|start| last["Window"] != start)
+            || catalog::time(&last["Time"]).is_ok_and(|time| time + chrono::Duration::days(1) <= now)
     }) {
         let directory = root.join("history");
         private_directory(&directory).map_err(runtime_error)?;
@@ -137,7 +139,7 @@ pub(super) async fn maintain(
             .and_then(|s| s.strip_suffix(')'))
             .filter(|s| segment(s))
             .ok_or_else(|| runtime_error("Invalid PostgreSQL base-backup WAL location"))?;
-        let entry = json!({"Id":uuid::Uuid::new_v4().to_string(),"Time":chrono::Utc::now().to_rfc3339(),"StartWal":start});
+        let entry = json!({"Id":uuid::Uuid::new_v4().to_string(),"Window":window,"Time":chrono::Utc::now().to_rfc3339(),"StartWal":start});
         fs::rename(&pending, base(&root, &entry)?).map_err(runtime_error)?;
         sync(&directory)?;
         history.push(entry);
