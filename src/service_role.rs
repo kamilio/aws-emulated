@@ -61,3 +61,15 @@ pub(crate) async fn resolve(
         Err(Error::new("ServiceDisabled", "Execution roles require STS service discovery"))
     }
 }
+
+#[cfg(any(feature = "scheduler", feature = "dynamodb"))]
+pub(crate) fn dynamodb_action(sdk: &str) -> Option<&'static str> {
+    match sdk {
+        "dynamodb:putItem" => Some("PutItem"),
+        "dynamodb:updateItem" => Some("UpdateItem"),
+        "dynamodb:deleteItem" => Some("DeleteItem"),
+        "dynamodb:batchWriteItem" => Some("BatchWriteItem"),
+        "dynamodb:transactWriteItems" => Some("TransactWriteItems"),
+        _ => None,
+    }
+}

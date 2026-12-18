@@ -164,6 +164,12 @@ async fn send(
 ) -> Result<(), Error> {
     let target = &document["Target"];
     match source {
+        "dynamodb" => {
+            let mut input = authorization::request(ctx, document)?;
+            input["TargetArn"] = target["Arn"].clone();
+            input["Request"] = request.clone();
+            services.json(ctx, "dynamodb", "AwsEmulatedDynamoDb.ScheduledWrite", &input).await?;
+        }
         "sqs" => {
             let mut input = service_input(ctx, document, request)?;
             input["QueueArn"] = json!(queue::arn(ctx, required(request, "QueueUrl")?)?);

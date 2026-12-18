@@ -35,6 +35,23 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "discovery")]
 pub async fn handle_discovered(store: &Store, ctx: &Context, service: &str, action: &str,
     input: &Value, services: Option<&crate::discovery::Discovery>) -> Result<Value, Error> {
+    if service == "AwsEmulatedDynamoDb" && action == "ScheduledWrite" {
+        let group = format!("arn:{}:scheduler:{}:{}:schedule-group/", ctx.partition(), ctx.region, ctx.account);
+        if ctx.identity.is_some() || input["Service"] != "scheduler"
+            || !input["SourceArn"].as_str().and_then(|v| v.strip_prefix(&group))
+                .is_some_and(|v| !v.is_empty() && !v.contains('/'))
+        {
+            return Err(invalid("Expected a Scheduler schedule group"));
+        }
+        let prefix = format!("arn:{}:scheduler:::aws-sdk:", ctx.partition());
+        let write = input["TargetArn"].as_str().and_then(|v| v.strip_prefix(&prefix))
+            .and_then(crate::service_role::dynamodb_action)
+            .ok_or_else(|| invalid("Unsupported scheduled DynamoDB write"))?;
+        let identity = crate::service_role::resolve(store, ctx, input, services).await?;
+        let caller = Context { identity: Some(identity), ..ctx.clone() };
+        let caller = authorization::resolve(store, &caller, services).await?;
+        return handle(store, &caller, write, &input["Request"]);
+    }
     let ctx = authorization::resolve(store, ctx, services).await?;
     match service {
         "dynamodb" => handle(store, &ctx, action, input),

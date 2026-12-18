@@ -8,9 +8,14 @@ mod streams;
 use super::*;
 use chrono::{DateTime, SecondsFormat, Utc};
 
+fn dynamodb_action(arn: &str) -> Option<&'static str> {
+    crate::service_role::dynamodb_action(arn.split_once(":::aws-sdk:")?.1)
+}
+
 // AWS documents the SDK identifier as sfn, rather than the API endpoint prefix.
 fn universal(ctx: &Context, arn: &str) -> Option<&'static str> {
     match arn.strip_prefix(&format!("arn:{}:scheduler:::aws-sdk:", ctx.partition()))? {
+        sdk if crate::service_role::dynamodb_action(sdk).is_some() => Some("dynamodb"),
         "eventbridge:putEvents" => Some("events"),
         "kinesis:putRecord" | "kinesis:putRecords" => Some("kinesis"),
         "lambda:putFunctionScalingConfig" => Some("lambda"),
@@ -73,6 +78,28 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
     let service = service(ctx, arn)?;
     if matches!(universal(ctx, arn), Some("sqs" | "sns")) {
         messages::validate(ctx, service, target)?;
+    } else if service == "dynamodb" {
+        let input: Value = serde_json::from_str(required(target, "Input")?)
+            .map_err(|_| invalid("Expected a DynamoDB request object"))?;
+        match dynamodb_action(arn) {
+            Some("BatchWriteItem") => {
+                if !input["RequestItems"].as_object().is_some_and(|items| !items.is_empty()) {
+                    return Err(invalid("Expected a nonempty RequestItems map"));
+                }
+            }
+            Some("TransactWriteItems") => {
+                if !input["TransactItems"].as_array().is_some_and(|items| !items.is_empty()) {
+                    return Err(invalid("Expected a nonempty TransactItems array"));
+                }
+            }
+            action => {
+                required(&input, "TableName")?;
+                let field = if action == Some("PutItem") { "Item" } else { "Key" };
+                if !input[field].is_object() {
+                    return Err(invalid(format!("Expected a DynamoDB {field} map")));
+                }
+            }
+        }
     } else if universal(ctx, arn) == Some("lambda") {
         let input: Value = serde_json::from_str(required(target, "Input")?)
             .map_err(|_| invalid("Expected a PutFunctionScalingConfig request"))?;
@@ -249,6 +276,7 @@ pub(super) fn sources(
         saved.as_ref().expect("existing schedule").0.clone()
     } else {
         let table = match target {
+            "dynamodb" => "dynamodb_tables",
             "ecs" => "ecs_clusters",
             "sqs" => "queues",
             "sns" => "sns_topics",
@@ -379,7 +407,7 @@ fn request(ctx: &Context, target: &Value, payload: &str) -> Result<Value, Error>
     let arn = required(target, "Arn")?;
     Ok(match service(ctx, arn)? {
         "ecs" if universal(ctx, arn).is_some() => super::ecs::universal_request(payload)?,
-        "sqs" | "sns" | "events" | "kinesis" | "lambda" if universal(ctx, arn).is_some() => serde_json::from_str(payload)?,
+        "sqs" | "sns" | "events" | "kinesis" | "lambda" | "dynamodb" if universal(ctx, arn).is_some() => serde_json::from_str(payload)?,
         "ecs" => super::ecs::request(target, payload)?,
         "sqs" => {
             let name = arn.rsplit(':').next().expect("ARN");
@@ -430,6 +458,14 @@ fn send(
 ) -> Result<(), Error> {
     let target = &document["Target"];
     match service(ctx, required(target, "Arn")?)? {
+        #[cfg(feature = "dynamodb")]
+        "dynamodb" => {
+            let action = dynamodb_action(required(target, "Arn")?).expect("validated action");
+            let identity = crate::service_role::identity(_db, ctx, &authorization::request(ctx, document)?)?;
+            let caller = Context { identity: Some(identity), ..ctx.clone() };
+            crate::dynamodb::dispatch(_db, &caller, action, _request)?;
+            Ok(())
+        }
         #[cfg(feature = "ecs")]
         "ecs" => {
             let result = tasks.request(_db, ctx, "RunTask", _request, false)?;
@@ -720,8 +756,10 @@ fn cleanup(store: &Store) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
+#[cfg(all(any(feature = "dynamodb", feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
 enum PreparedDelivery {
+    #[cfg(feature = "dynamodb")]
+    DynamoDb(Context, &'static str),
     #[cfg(feature = "stepfunctions")]
     States(Context),
     #[cfg(feature = "sns")]
@@ -740,7 +778,7 @@ fn deliver_one(
     endpoint: &str,
     assumed: Option<&Result<Value, Error>>,
     #[cfg(feature = "ecs")] tasks: &crate::ecs::Tasks,
-    #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
+    #[cfg(all(any(feature = "dynamodb", feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
     mut prepared: Option<(String, Result<Option<PreparedDelivery>, Error>)>,
 ) -> Result<usize, Error> {
     let (id, account, region, raw, scheduled, created, attempts, terminal) = row;
@@ -766,12 +804,12 @@ fn deliver_one(
     let target = &document["Target"];
     let mut terminal: Option<Value> = terminal.map(|v| serde_json::from_str(&v)).transpose()?;
     if terminal.is_none() {
-        #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
+        #[cfg(all(any(feature = "dynamodb", feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
         let execution = prepared
             .as_ref()
             .map(|v| v.0.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..16].to_owned());
-        #[cfg(not(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery")))]
+        #[cfg(not(all(any(feature = "dynamodb", feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery")))]
         let execution = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
         let payload = payload(&ctx, &document, &id, scheduled, attempts + 1, &execution)?;
         let request = request(&ctx, target, &payload)?;
@@ -802,12 +840,14 @@ fn deliver_one(
                 )
             };
             let authorized = authorization::check(&tx, &ctx, &document, assumed);
-            #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
+            #[cfg(all(any(feature = "dynamodb", feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
             {
                 authorized.and_then(|_| match prepared.take() {
                     Some((_, prepared)) => prepared.and_then(|p| {
                         if let Some(p) = p {
                             match p {
+                                #[cfg(feature = "dynamodb")]
+                                PreparedDelivery::DynamoDb(caller, action) => crate::dynamodb::dispatch(&tx, &caller, action, &request).map(|_| ()),
                                 #[cfg(feature = "stepfunctions")]
                                 PreparedDelivery::States(caller) => crate::stepfunctions::request(&tx, &caller, "StartExecution", &request).map(|_| ()),
                                 #[cfg(feature = "sns")]
@@ -835,7 +875,7 @@ fn deliver_one(
                     None => local(),
                 })
             }
-            #[cfg(not(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery")))]
+            #[cfg(not(all(any(feature = "dynamodb", feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery")))]
             authorized.and_then(|_| local())
         };
         match result {
@@ -936,7 +976,7 @@ pub fn tick(
             None,
             #[cfg(feature = "ecs")]
             tasks,
-            #[cfg(all(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
+            #[cfg(all(any(feature = "dynamodb", feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"), feature = "discovery"))]
             None,
         )?;
     }
@@ -961,7 +1001,7 @@ pub async fn tick_discovered(
             count += delivered;
             continue;
         }
-        #[cfg(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"))]
+        #[cfg(any(feature = "dynamodb", feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"))]
         let prepared = {
             let target = &document["Target"];
             let prepared = if row.7.is_none() {
@@ -971,6 +1011,13 @@ pub async fn tick_discovered(
                     let payload = payload(&ctx, &document, &row.0, row.4, row.6 + 1, &execution)?;
                     let request = request(&ctx, target, &payload)?;
                     match service(&ctx, required(target, "Arn")?)? {
+                        #[cfg(feature = "dynamodb")]
+                        "dynamodb" => {
+                            let action = dynamodb_action(required(target, "Arn")?).expect("validated action");
+                            let caller = Context { identity: Some(assumed.as_ref().expect("validated role").clone()), ..ctx.clone() };
+                            let caller = crate::dynamodb::authorization::resolve(store, &caller, services).await?;
+                            Ok(Some(PreparedDelivery::DynamoDb(caller, action)))
+                        }
                         #[cfg(feature = "stepfunctions")]
                         "states" => crate::stepfunctions::service::context(store, &ctx, &service_input(&ctx, &document, &request)?, services).await.map(|ctx|Some(PreparedDelivery::States(ctx))),
                         #[cfg(feature = "sqs")]
@@ -1028,7 +1075,7 @@ pub async fn tick_discovered(
             Some(&assumed),
             #[cfg(feature = "ecs")]
             tasks,
-            #[cfg(any(feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"))]
+            #[cfg(any(feature = "dynamodb", feature = "kinesis", feature = "ecs", feature = "sqs", feature = "sns", feature = "stepfunctions"))]
             prepared,
         )?;
     }

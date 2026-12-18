@@ -5,7 +5,7 @@
 ))]
 mod container_logs;
 mod context;
-#[cfg(any(feature = "scheduler", feature = "sqs", feature = "sns", feature = "stepfunctions"))]
+#[cfg(any(feature = "scheduler", all(feature = "dynamodb", feature = "discovery"), feature = "sqs", feature = "sns", feature = "stepfunctions"))]
 mod service_role;
 pub mod request_metadata;
 #[cfg(any(feature = "lambda", feature = "iam", all(feature = "discovery", feature = "sts")))]
