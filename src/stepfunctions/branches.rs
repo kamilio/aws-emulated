@@ -1,5 +1,28 @@
 use super::*;
 
+// Persist object entries as single-key items so resume and redrive use the same indices.
+pub(super) fn map_items(value: Value, jsonata: bool) -> Result<(Vec<Value>, bool), Error> {
+    match value {
+        Value::Array(items) => Ok((items, false)),
+        Value::Object(entries) => Ok((entries.into_iter()
+            .map(|(key, value)| json!({(key): value})).collect(), true)),
+        _ => Err(Error::new(
+            if jsonata { "States.QueryEvaluationError" } else { "States.Runtime" },
+            "Map items must be an array or object",
+        )),
+    }
+}
+
+pub(super) fn map_context(group: &Value, index: usize, source: Value) -> Value {
+    let item = &group["items"][index];
+    if group["objectItems"] == true {
+        let (key, value) = item.as_object().expect("object entry").iter().next().expect("entry");
+        json!({"Item":{"Index":index,"Key":key,"Value":value,"Source":source}})
+    } else {
+        json!({"Item":{"Index":index,"Value":item,"Source":source}})
+    }
+}
+
 fn processor(state: &Value, index: usize) -> &Value {
     if state["Type"] == "Parallel" {
         &state["Branches"][index]
@@ -99,14 +122,15 @@ pub(super) fn run(
     let kind = required(state, "Type")?;
     let starting = runtime.get("group").is_none();
     if starting {
-        let items = if map {
-            (if jsonata { state.get("Items").cloned().unwrap_or_else(|| input.clone()) }
-             else { data::select(state["ItemsPath"].as_str().unwrap_or("$"), input, context, &variables)? })
-                .as_array()
-                .ok_or_else(|| Error::new(if jsonata { "States.QueryEvaluationError" } else { "States.Runtime" }, "Map items must be an array"))?
-                .clone()
+        let (items, object_items) = if map {
+            let selected = if jsonata {
+                state.get("Items").cloned().unwrap_or_else(|| input.clone())
+            } else {
+                data::select(state["ItemsPath"].as_str().unwrap_or("$"), input, context, &variables)?
+            };
+            map_items(selected, jsonata)?
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
         let count = if map {
             items.len()
@@ -129,7 +153,7 @@ pub(super) fn run(
         } else {
             count
         };
-        runtime["group"] = json!({"kind":kind,"items":items,"input":input,"next":0,"limit":limit,"results":vec![Value::Null;count],"active":[]});
+        runtime["group"] = json!({"kind":kind,"objectItems":object_items,"items":items,"input":input,"next":0,"limit":limit,"results":vec![Value::Null;count],"active":[]});
     }
     if starting || runtime["group"].get("resuming").is_some() {
         let count = runtime["group"]["results"].as_array().unwrap().len();
@@ -161,7 +185,7 @@ pub(super) fn run(
                 .or_else(|| state.get("Parameters"))
             {
                 let mut item_context = context.clone();
-                item_context["Map"] = json!({"Item":{"Index":cursor,"Value":item}});
+                item_context["Map"] = map_context(&group, cursor, json!("STATE_DATA"));
                 if jsonata { jsonata::evaluate(selector, &json!({"input":group["input"],"context":item_context}), &variables)? }
                 else { data::template(selector, &group["input"], &item_context, &variables)? }
             } else {

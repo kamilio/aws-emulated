@@ -259,7 +259,7 @@ def test_jsonata_invalid_heartbeat_relationship_can_be_caught(emulator):
     assert sqs.receive_message(QueueUrl=url, WaitTimeSeconds=0).get('Messages', []) == []
 
 
-@pytest.mark.parametrize('field,value', [('Items', {}), ('MaxConcurrency', -1), ('MaxConcurrency', 1.5)])
+@pytest.mark.parametrize('field,value', [('Items', 42), ('MaxConcurrency', -1), ('MaxConcurrency', 1.5)])
 def test_jsonata_invalid_map_fields_can_be_caught(emulator, field, value):
     _, endpoint, _ = emulator(); api = client(endpoint)
     arn = jsonata_machine(api, {

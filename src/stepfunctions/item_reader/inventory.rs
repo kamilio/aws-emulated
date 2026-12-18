@@ -40,11 +40,11 @@ pub(super) fn read(
     read_files(
         db,
         ctx,
-        bucket,
         files.iter().map(|file| {
             file["key"]
                 .as_str()
                 .filter(|key| !key.is_empty())
+                .map(|key| (bucket, key))
                 .ok_or_else(|| failed("S3 Inventory file requires a key"))
         }),
         &config,

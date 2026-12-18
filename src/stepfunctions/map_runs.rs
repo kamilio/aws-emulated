@@ -240,9 +240,7 @@ pub(super) fn run(
                 json!("STATE_DATA"),
             )
         };
-        let items = items.as_array().ok_or_else(|| {
-            Error::new("States.Runtime", "Distributed Map items must be an array")
-        })?;
+        let (items, object_items) = branches::map_items(items, false)?;
         let id = uuid::Uuid::new_v4().to_string();
         let label = state["Label"].as_str().unwrap_or(&id);
         let machine = format!("{}/{}", required(snapshot, "stateMachineArn")?, label);
@@ -263,7 +261,7 @@ pub(super) fn run(
                 return Err(Error::new("States.Runtime", format!("Invalid {key}")));
             }
         }
-        let mut internal = json!({"source":source,"state":runtime["state"],"items":items,"next":0,"input":input,"has_toleratedFailureCount":state.get("ToleratedFailureCount").or_else(||state.get("ToleratedFailureCountPath")).is_some(),"has_toleratedFailurePercentage":state.get("ToleratedFailurePercentage").or_else(||state.get("ToleratedFailurePercentagePath")).is_some()});
+        let mut internal = json!({"source":source,"state":runtime["state"],"objectItems":object_items,"items":items,"next":0,"input":input,"has_toleratedFailureCount":state.get("ToleratedFailureCount").or_else(||state.get("ToleratedFailureCountPath")).is_some(),"has_toleratedFailurePercentage":state.get("ToleratedFailurePercentage").or_else(||state.get("ToleratedFailurePercentagePath")).is_some()});
         if let Some(batcher) = state.get("ItemBatcher") {
             let max_items = setting(
                 batcher,
@@ -723,7 +721,7 @@ fn selected_item(
             Some(source) => source.clone(),
             None => json!("STATE_DATA"),
         };
-        context["Map"] = json!({"Item":{"Index":index,"Value":item,"Source":source}});
+        context["Map"] = branches::map_context(internal, index, source);
         data::template(selector, &internal["input"], context, variables)
     } else {
         Ok(item.clone())

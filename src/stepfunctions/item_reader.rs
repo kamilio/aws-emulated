@@ -106,13 +106,15 @@ pub(super) fn validate(reader: &Value) -> Result<(), Error> {
     let inventory =
         kind == "MANIFEST" || config.get("ManifestType") == Some(&json!("S3_INVENTORY"));
     if let Some(manifest) = config.get("ManifestType") {
-        if manifest != "S3_INVENTORY" {
-            return Err(Error::unsupported(
-                "Only S3_INVENTORY manifests are implemented",
-            ));
-        }
-        if config.contains_key("InputType") {
-            return Err(bad("S3_INVENTORY requires InputType to be omitted"));
+        match manifest.as_str() {
+            Some("S3_INVENTORY") if config.contains_key("InputType") => {
+                return Err(bad("S3_INVENTORY requires InputType to be omitted"));
+            }
+            Some("ATHENA_DATA") if list || !matches!(kind, "CSV" | "JSONL" | "PARQUET") => {
+                return Err(bad("ATHENA_DATA requires s3:getObject and CSV, JSONL or PARQUET input"));
+            }
+            Some("ATHENA_DATA" | "S3_INVENTORY") => {}
+            _ => return Err(bad("Invalid ItemReader ManifestType")),
         }
     }
     if inventory && list {
@@ -296,8 +298,7 @@ pub(super) fn read(
         return read_files(
             db,
             ctx,
-            bucket,
-            objects.iter().map(|object| required(object, "Key")),
+            objects.iter().map(|object| Ok((bucket, required(object, "Key")?))),
             config,
             limit,
             0,
@@ -309,17 +310,33 @@ pub(super) fn read(
     if config["InputType"] == "MANIFEST" || config["ManifestType"] == "S3_INVENTORY" {
         return inventory::read(db, ctx, bucket, &bytes, limit);
     }
+    if config["ManifestType"] == "ATHENA_DATA" {
+        let decoded = compression::decode(&bytes)?;
+        let mut manifest = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .from_reader(decoded.as_ref());
+        let files = manifest.records().map(|record| {
+            let record = record.map_err(|e| failed(format!("Invalid Athena manifest: {e}")))?;
+            let (bucket, key) = record.get(0)
+                .filter(|_| record.len() == 1)
+                .and_then(|uri| uri.strip_prefix("s3://"))
+                .and_then(|path| path.split_once('/'))
+                .filter(|(bucket, key)| !bucket.is_empty() && !key.is_empty())
+                .ok_or_else(|| failed("Athena manifest requires one s3://bucket/key per row"))?;
+            Ok((bucket.to_owned(), key.to_owned()))
+        });
+        return read_files(db, ctx, files, config, limit, decoded.len());
+    }
     let source = format!("S3://{bucket}/{key}");
     let mut items = Vec::new();
     parse(&bytes, config, limit, &mut items, &mut 2, &mut 0)?;
     Ok((Value::Array(items), json!(source)))
 }
 #[cfg(feature = "s3")]
-fn read_files<'a>(
+fn read_files<B: AsRef<str>, K: AsRef<str>>(
     db: &Connection,
     ctx: &Context,
-    bucket: &str,
-    keys: impl IntoIterator<Item = Result<&'a str, Error>>,
+    files: impl IntoIterator<Item = Result<(B, K), Error>>,
     config: &Value,
     limit: usize,
     mut expanded_bytes: usize,
@@ -329,11 +346,15 @@ fn read_files<'a>(
     // Persist one source range per nonempty object rather than repeat its URI
     // for every row. ItemSelector resolves the original source even in batches.
     let mut ranges = Vec::new();
-    for key in keys {
+    for (index, file) in files.into_iter().enumerate() {
         if items.len() == limit {
             break;
         }
-        let key = key?;
+        if index >= MAX_LOCAL_ITEMS {
+            return Err(failed("Local ItemReader is limited to 100000 files"));
+        }
+        let (bucket, key) = file?;
+        let (bucket, key) = (bucket.as_ref(), key.as_ref());
         let bytes = crate::s3::source_object(db, ctx, bucket, key, None, MAX_OBJECT)
             .map_err(source_error)?;
         let start = items.len();
