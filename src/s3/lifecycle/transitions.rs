@@ -228,7 +228,7 @@ pub(super) fn apply(
         bucket,
         key,
         config,
-        "LifecycleTransition",
+        notifications::Event::Standard("LifecycleTransition"),
         &object.version,
         Some((object.size, &object.etag)),
     )?;

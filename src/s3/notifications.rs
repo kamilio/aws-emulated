@@ -90,6 +90,10 @@ pub(super) fn parse(ctx: &Context, body: &[u8]) -> Result<(Vec<Target>, bool), E
                     | "s3:ObjectRemoved:*"
                     | "s3:ObjectRemoved:Delete"
                     | "s3:ObjectRemoved:DeleteMarkerCreated"
+                    | "s3:ObjectAnnotation:*"
+                    | "s3:ObjectAnnotation:Put"
+                    | "s3:ObjectAnnotation:Delete"
+                    | "s3:ObjectRetention:Put"
                     | "s3:ObjectTagging:*"
                     | "s3:ObjectTagging:Put"
                     | "s3:ObjectTagging:Delete"
@@ -302,13 +306,21 @@ pub(super) fn configuration(
     )?;
     response(StatusCode::OK, &[], Vec::new())
 }
+pub(super) enum Event<'a> {
+    Standard(&'a str),
+    Copy(bool),
+    PutAnnotation(&'a str, usize, &'a str),
+    DeleteAnnotation(&'a str),
+    Retention(Option<&'a str>, Option<&'a str>),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     db: &Connection,
     bucket: &str,
     key: &str,
     config: &Value,
-    event: &str,
+    change: Event<'_>,
     version: &str,
     object: Option<(usize, &str)>,
 ) -> Result<(), Error> {
@@ -328,6 +340,13 @@ pub(super) fn emit(
         access_key: String::new(),
     };
     let (targets, eventbridge) = parse(&ctx, configuration.as_bytes())?;
+    let event = match change {
+        Event::Standard(name) => name,
+        Event::Copy(_) => "ObjectCreated:Copy",
+        Event::PutAnnotation(..) => "ObjectAnnotation:Put",
+        Event::DeleteAnnotation(_) => "ObjectAnnotation:Delete",
+        Event::Retention(..) => "ObjectRetention:Put",
+    };
     let targets = targets
         .into_iter()
         .filter(|t| {
@@ -373,12 +392,25 @@ pub(super) fn emit(
         record["s3"]["object"]["size"] = json!(size);
         record["s3"]["object"]["eTag"] = json!(etag.trim_matches('"'));
     }
+    match change {
+        Event::Copy(has) => record["s3"]["object"]["hasObjectAnnotation"] = json!(has),
+        Event::PutAnnotation(name, size, etag) => {
+            record["s3"]["objectAnnotation"] = json!([{"name":name,"size":size,"eTag":etag.trim_matches('"')}]);
+        }
+        Event::DeleteAnnotation(name) => record["s3"]["objectAnnotation"] = json!([{"name":name}]),
+        Event::Retention(mode, until) => {
+            record["objectRetentionEventData"] = json!({"mode":mode,"retainUntilDate":until});
+        }
+        Event::Standard(_) => {}
+    }
     if eventbridge {
         let deleted = event.starts_with("ObjectRemoved:") || event.starts_with("LifecycleExpiration:");
         let reason = match event {
             "ObjectCreated:Put" => "PutObject",
             "ObjectCreated:Post" => "POST Object",
             "ObjectCreated:Copy" => "CopyObject",
+            "ObjectAnnotation:Put" => "PutObjectAnnotation",
+            "ObjectAnnotation:Delete" => "DeleteObjectAnnotation",
             "ObjectCreated:CompleteMultipartUpload" => "CompleteMultipartUpload",
             "LifecycleTransition" => "Lifecycle Transition",
             _ if lifecycle => "Lifecycle Expiration",
@@ -399,7 +431,7 @@ pub(super) fn emit(
             detail["destination-access-tier"] = json!(tier);
             detail.as_object_mut().expect("detail").remove("reason");
         }
-        if tagging {
+        if tagging || matches!(change, Event::Retention(..)) {
             detail.as_object_mut().expect("detail").remove("reason");
         }
         if let Some(class) = &storage_class {
@@ -412,7 +444,35 @@ pub(super) fn emit(
                 "Permanently Deleted"
             });
         }
-        let envelope = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),"detail-type":if deleted {"Object Deleted"} else if transition {"Object Storage Class Changed"} else if intelligent {"Object Access Tier Changed"} else if event == "ObjectTagging:Put" {"Object Tags Added"} else if event == "ObjectTagging:Delete" {"Object Tags Deleted"} else {"Object Created"},"source":"aws.s3","account":ctx.account,"time":record["eventTime"],"region":ctx.region,"resources":[record["s3"]["bucket"]["arn"]],"detail":detail});
+        if matches!(change, Event::PutAnnotation(..) | Event::DeleteAnnotation(_) | Event::Retention(..)) {
+            detail["event-version"] = json!("1.3");
+            detail["object"].as_object_mut().unwrap().remove("size");
+        }
+        let detail_type = match change {
+            Event::Copy(has) => {
+                detail["object"]["has-object-annotation"] = json!(has);
+                "Object Created"
+            }
+            Event::PutAnnotation(name, size, etag) => {
+                detail["object-annotation"] = json!({"name":name,"size":size,"etag":etag.trim_matches('"')});
+                "Object Annotation Created"
+            }
+            Event::DeleteAnnotation(name) => {
+                detail["object-annotation"] = json!({"name":name});
+                "Object Annotation Removed"
+            }
+            Event::Retention(mode, until) => {
+                detail["object-retention-event-data"] = json!({"mode":mode,"retain-until-date":until});
+                "Object Retention Updated"
+            }
+            _ if deleted => "Object Deleted",
+            _ if transition => "Object Storage Class Changed",
+            _ if intelligent => "Object Access Tier Changed",
+            Event::Standard("ObjectTagging:Put") => "Object Tags Added",
+            Event::Standard("ObjectTagging:Delete") => "Object Tags Deleted",
+            _ => "Object Created",
+        };
+        let envelope = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),"detail-type":detail_type,"source":"aws.s3","account":ctx.account,"time":record["eventTime"],"region":ctx.region,"resources":[record["s3"]["bucket"]["arn"]],"detail":detail});
         let target = format!(
             "arn:{}:events:{}:{}:event-bus/default",
             ctx.partition(),

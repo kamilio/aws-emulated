@@ -108,7 +108,7 @@ pub(super) fn sweep(
                         bucket,
                         &key,
                         config,
-                        "IntelligentTiering",
+                        notifications::Event::Standard("IntelligentTiering"),
                         &version,
                         Some((size as usize, &etag)),
                     )?;

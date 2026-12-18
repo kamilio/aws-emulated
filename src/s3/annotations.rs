@@ -165,6 +165,7 @@ pub(super) fn handle(
     method: &Method,
     bucket: &str,
     key: &str,
+    config: &Value,
     query: &BTreeMap<String, String>,
     headers: &HeaderMap,
     body: &[u8],
@@ -308,6 +309,11 @@ pub(super) fn handle(
                 headers: stored,
             };
             persist(db, bucket, key, id, &parent.headers, &annotation, prepared)?;
+            notifications::emit(
+                db, bucket, key, config,
+                notifications::Event::PutAnnotation(&name, body.len(), &annotation.etag),
+                &parent.version, Some((parent.size, &parent.etag)),
+            )?;
             let mut response = xml_response(
                 StatusCode::OK,
                 "PutObjectAnnotationResult",
@@ -330,10 +336,15 @@ pub(super) fn handle(
         }
         Method::DELETE => {
             object_lock::protect(&parent, object_lock::bypass(headers)?)?;
-            db.execute(
+            if db.execute(
                 "DELETE FROM s3_annotations WHERE object_id=?1 AND name=?2",
                 params![id, name],
-            )?;
+            )? > 0 {
+                notifications::emit(
+                    db, bucket, key, config, notifications::Event::DeleteAnnotation(&name),
+                    &parent.version, Some((parent.size, &parent.etag)),
+                )?;
+            }
             response(StatusCode::NO_CONTENT, &response_headers, Vec::new())
         }
         Method::GET => {

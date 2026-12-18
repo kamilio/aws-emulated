@@ -1223,7 +1223,7 @@ fn object_operation(
             return Err(s3_error(StatusCode::BAD_REQUEST, "InvalidRequest", "Torrent requests cannot select versions, ranges, or other subresources"));
         }
     }
-    if query.contains_key("annotation") {return annotations::handle(db,method,bucket,key,query,headers,body,prepared);}
+    if query.contains_key("annotation") {return annotations::handle(db,method,bucket,key,config,query,headers,body,prepared);}
     if query.contains_key("restore") {
         return storage::restore(db, method, bucket, key, query, body);
     }
@@ -1421,11 +1421,11 @@ fn object_operation(
             key,
             config,
             if copy {
-                "ObjectCreated:Copy"
+                notifications::Event::Copy(copied_annotations.is_some())
             } else if post {
-                "ObjectCreated:Post"
+                notifications::Event::Standard("ObjectCreated:Post")
             } else {
-                "ObjectCreated:Put"
+                notifications::Event::Standard("ObjectCreated:Put")
             },
             &version,
             Some((size, &etag)),
@@ -1552,7 +1552,7 @@ fn object_operation(
                 "UPDATE s3_objects SET tags=?4 WHERE bucket=?1 AND key=?2 AND version=?3",
                 params![bucket, key, object.version, tags],
             )?;
-            notifications::emit(db, bucket, key, config, event, &object.version,
+            notifications::emit(db, bucket, key, config, notifications::Event::Standard(event), &object.version,
                 Some((object.size, &object.etag)))?;
             response(status, &[], Vec::new())?
         };
@@ -1894,7 +1894,7 @@ fn delete_object(
         )?;
         db.execute("UPDATE s3_objects SET noncurrent_at=NULL WHERE id=(SELECT max(id) FROM s3_objects WHERE bucket=?1 AND key=?2)",params![bucket,key])?;
         if existing.is_some() {
-            notifications::emit(db, bucket, key, config, removed_event, version, None)?;
+            notifications::emit(db, bucket, key, config, notifications::Event::Standard(removed_event), version, None)?;
         }
         return Ok((version.into(), marker));
     }
@@ -1922,9 +1922,9 @@ fn delete_object(
             key,
             config,
             if lifecycle {
-                "LifecycleExpiration:DeleteMarkerCreated"
+                notifications::Event::Standard("LifecycleExpiration:DeleteMarkerCreated")
             } else {
-                "ObjectRemoved:DeleteMarkerCreated"
+                notifications::Event::Standard("ObjectRemoved:DeleteMarkerCreated")
             },
             &id,
             None,
@@ -1936,7 +1936,7 @@ fn delete_object(
         params![bucket, key],
     )?;
     if removed > 0 {
-        notifications::emit(db, bucket, key, config, removed_event, "null", None)?;
+        notifications::emit(db, bucket, key, config, notifications::Event::Standard(removed_event), "null", None)?;
     }
     Ok(("null".into(), false))
 }

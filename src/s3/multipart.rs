@@ -441,7 +441,7 @@ pub(super) fn object(
         bucket,
         key,
         config,
-        "ObjectCreated:CompleteMultipartUpload",
+        notifications::Event::Standard("ObjectCreated:CompleteMultipartUpload"),
         &version,
         Some((data.len(), &etag)),
     )?;

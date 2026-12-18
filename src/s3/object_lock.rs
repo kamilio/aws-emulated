@@ -374,5 +374,15 @@ pub(super) fn object(
             serde_json::to_string(&object.headers)?
         ],
     )?;
+    if retention {
+        notifications::emit(
+            db, bucket, key, config,
+            notifications::Event::Retention(
+                object.headers.get(MODE).map(String::as_str),
+                object.headers.get(UNTIL).map(String::as_str),
+            ),
+            &object.version, Some((object.size, &object.etag)),
+        )?;
+    }
     response(StatusCode::OK, &[], Vec::new())
 }
