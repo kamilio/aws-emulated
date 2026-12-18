@@ -129,13 +129,25 @@ impl Client<'_> {
         topic: &str,
         partition: i32,
     ) -> Result<i64, Error> {
+        self.committed_offsets(group, topic, vec![partition]).await?
+            .remove(&partition)
+            .ok_or_else(|| failure("Partition missing from offset response"))
+    }
+
+    #[cfg(any(feature = "lambda", feature = "msk"))]
+    pub(crate) async fn committed_offsets(
+        &self,
+        group: &str,
+        topic: &str,
+        partitions: Vec<i32>,
+    ) -> Result<std::collections::BTreeMap<i32, i64>, Error> {
         let node = self.coordinator(group).await?;
         let value = OffsetFetchRequest::default()
             .with_group_id(GroupId(group.to_owned().into()))
             .with_topics(Some(vec![
                 offset_fetch_request::OffsetFetchRequestTopic::default()
                     .with_name(TopicName(topic.to_owned().into()))
-                    .with_partition_indexes(vec![partition]),
+                    .with_partition_indexes(partitions),
             ]));
         let response = self.request(node, 5, value).await?;
         check(response.error_code)?;
@@ -144,13 +156,10 @@ impl Client<'_> {
             .into_iter()
             .find(|v| v.name.as_str() == topic)
             .ok_or_else(|| failure("Topic missing from offset response"))?;
-        let partition = topic
-            .partitions
-            .into_iter()
-            .find(|v| v.partition_index == partition)
-            .ok_or_else(|| failure("Partition missing from offset response"))?;
-        check(partition.error_code)?;
-        Ok(partition.committed_offset)
+        topic.partitions.into_iter().map(|partition| {
+            check(partition.error_code)?;
+            Ok((partition.partition_index, partition.committed_offset))
+        }).collect()
     }
     pub(crate) async fn offset(
         &self,

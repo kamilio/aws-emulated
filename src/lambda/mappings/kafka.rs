@@ -35,7 +35,6 @@ pub(super) fn configuration(
         "SelfManagedEventSource",
         "SelfManagedKafkaEventSourceConfig",
         "DocumentDBEventSourceConfig",
-        "ProvisionedPollerConfig",
         "LoggingConfig",
         "ScalingConfig",
         "TumblingWindowInSeconds",
@@ -49,25 +48,18 @@ pub(super) fn configuration(
             )));
         }
     }
-    for (key, default) in [
-        ("MaximumRetryAttempts", json!(-1)),
-        ("MaximumRecordAgeInSeconds", json!(-1)),
-        ("BisectBatchOnFunctionError", json!(false)),
-        ("FunctionResponseTypes", json!([])),
-        ("KMSKeyArn", json!("")),
-    ] {
-        if input.get(key).is_some_and(|v| *v != default) {
-            return Err(Error::unsupported(&format!(
-                "MSK event-source mapping {key}"
-            )));
-        }
+    if input.get("KMSKeyArn").is_some_and(|v| v != "") {
+        return Err(Error::unsupported("MSK event-source mapping KMSKeyArn"));
     }
     if let Some(config) = input.get("MetricsConfig") {
-        let groups = config["Metrics"].as_array()
+        let groups = config["Metrics"]
+            .as_array()
             .ok_or_else(|| invalid("MetricsConfig.Metrics must be an array"))?;
         for (i, group) in groups.iter().enumerate() {
-            if !matches!(group.as_str(), Some("EventCount" | "ErrorCount" | "KafkaMetrics"))
-                || groups[..i].contains(group)
+            if !matches!(
+                group.as_str(),
+                Some("EventCount" | "ErrorCount" | "KafkaMetrics")
+            ) || groups[..i].contains(group)
             {
                 return Err(invalid("Invalid or duplicate MSK metric group"));
             }
@@ -83,6 +75,10 @@ pub(super) fn configuration(
     }
     for key in [
         "EventSourceArn",
+        "MaximumRetryAttempts",
+        "MaximumRecordAgeInSeconds",
+        "BisectBatchOnFunctionError",
+        "FunctionResponseTypes",
         "MetricsConfig",
         "Topics",
         "BatchSize",
@@ -93,6 +89,53 @@ pub(super) fn configuration(
         if let Some(value) = input.get(key) {
             doc[key] = value.clone();
         }
+    }
+    if let Some(config) = input.get("ProvisionedPollerConfig") {
+        let fields = config
+            .as_object()
+            .ok_or_else(|| invalid("Invalid ProvisionedPollerConfig"))?;
+        if fields.is_empty() {
+            doc.as_object_mut()
+                .unwrap()
+                .remove("ProvisionedPollerConfig");
+        } else {
+            if fields.contains_key("PollerGroupName") {
+                return Err(Error::unsupported("MSK shared poller groups"));
+            }
+            let min = fields.get("MinimumPollers").map_or(Some(1), Value::as_u64);
+            let max = fields
+                .get("MaximumPollers")
+                .map_or(Some(200), Value::as_u64);
+            if !matches!(min, Some(1..=200)) || !matches!(max, Some(1..=2000)) || min > max {
+                return Err(invalid("Invalid MSK poller limits"));
+            }
+            doc["ProvisionedPollerConfig"] = json!({"MinimumPollers":min,"MaximumPollers":max});
+        }
+    }
+    let retries = doc
+        .get("MaximumRetryAttempts")
+        .map_or(Some(-1), Value::as_i64);
+    let age = doc
+        .get("MaximumRecordAgeInSeconds")
+        .map_or(Some(-1), Value::as_i64);
+    let split = doc
+        .get("BisectBatchOnFunctionError")
+        .map_or(Some(false), Value::as_bool);
+    if !matches!(retries, Some(-1..=10000))
+        || !matches!(age, Some(-1 | 60..=604800))
+        || split.is_none()
+        || (doc["FunctionResponseTypes"] != json!([])
+            && doc["FunctionResponseTypes"] != json!(["ReportBatchItemFailures"]))
+    {
+        return Err(invalid("Invalid Kafka retry configuration"));
+    }
+    if !doc["ProvisionedPollerConfig"].is_object()
+        && (retries != Some(-1)
+            || age != Some(-1)
+            || split == Some(true)
+            || doc["FunctionResponseTypes"][0] == "ReportBatchItemFailures")
+    {
+        return Err(invalid("Kafka retry controls require provisioned pollers"));
     }
     if doc["Topics"].as_array().is_none_or(|v| v.len() != 1) {
         return Err(invalid("Topics must contain exactly one Kafka topic"));
