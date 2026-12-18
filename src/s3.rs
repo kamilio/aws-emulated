@@ -13,6 +13,7 @@ pub(crate) mod cloudfront_logs;
 pub(crate) mod control;
 mod cors;
 mod metrics;
+mod metadata_tables;
 mod analysis;
 mod tiering;
 mod inventory;
@@ -446,6 +447,10 @@ fn bucket_operation(
             || query.get("prefix").is_some_and(|v| !v.is_empty() && !v.ends_with('/')))
     {
         return Err(invalid("Unsupported directory bucket listing parameter"));
+    }
+    if let Some(operation) = query.keys().find(|key| matches!(key.as_str(),
+        "metadataConfiguration" | "metadataTable" | "metadataJournalTable" | "metadataInventoryTable" | "metadataAnnotationTable")) {
+        return metadata_tables::configuration(db, ctx, method, bucket, region, operation, config, body);
     }
     if query.contains_key("analytics") || query.contains_key("intelligent-tiering") { return analysis::configuration(db,ctx,method,bucket,query,config,body); }
     if query.contains_key("inventory") {return inventory::configuration(db,ctx,method,bucket,query,config,body);}

@@ -2,7 +2,7 @@
 use super::*;
 use roxmltree::Node;
 
-fn elements(node: Node<'_, '_>, allowed: &[&str], repeated: &[&str]) -> Result<(), Error> {
+pub(super) fn elements(node: Node<'_, '_>, allowed: &[&str], repeated: &[&str]) -> Result<(), Error> {
     let mut seen = BTreeSet::new();
     for child in node.children() {
         if child.is_text() && !child.text().unwrap_or_default().trim().is_empty() {
@@ -17,12 +17,12 @@ fn elements(node: Node<'_, '_>, allowed: &[&str], repeated: &[&str]) -> Result<(
     }
     Ok(())
 }
-fn child<'a, 'b>(node: Node<'a, 'b>, name: &str) -> Result<Node<'a, 'b>, Error> {
+pub(super) fn child<'a, 'b>(node: Node<'a, 'b>, name: &str) -> Result<Node<'a, 'b>, Error> {
     node.children()
         .find(|n| n.has_tag_name(name))
         .ok_or_else(|| invalid(&format!("Missing {name}")))
 }
-fn text<'a, 'b: 'a>(node: Node<'a, 'b>, name: &str) -> Result<&'a str, Error> {
+pub(super) fn text<'a, 'b: 'a>(node: Node<'a, 'b>, name: &str) -> Result<&'a str, Error> {
     let node = child(node, name)?;
     if node.children().any(|n| n.is_element()) {
         return Err(invalid("Scalar configuration field contains elements"));
