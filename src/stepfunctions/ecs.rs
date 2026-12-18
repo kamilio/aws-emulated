@@ -40,6 +40,10 @@ fn members(value: &Value, upper: bool) -> Value {
     }
 }
 
+fn placement_failed(response: &Value) -> bool {
+    response["failures"].as_array().is_some_and(|failures| !failures.is_empty())
+}
+
 pub(super) fn schedule(
     db: &Connection,
     ctx: &Context,
@@ -307,7 +311,7 @@ impl EcsTask {
                 "UPDATE stepfunctions_ecs SET response=?2 WHERE id=?1",
                 params![self.id, response.to_string()],
             )?;
-            if sync && self.live(&tx)? {
+            if sync && !placement_failed(&response) && self.live(&tx)? {
                 if let Err(error) = executions::task_history(
                     &tx,
                     &self.execution,
@@ -328,9 +332,7 @@ impl EcsTask {
             self.response = Some(response);
         }
         let response = self.response.as_ref().expect("persisted ECS response");
-        let failed = response["failures"]
-            .as_array()
-            .is_some_and(|v| !v.is_empty());
+        let failed = placement_failed(response);
         if !sync {
             if callbacks::is_callback(&self.resource) && !self.resource.contains(":aws-sdk:") && failed {
                 return self.finish(store, Err(Error::new(
@@ -339,17 +341,23 @@ impl EcsTask {
             }
             return self.finish(store, Ok(members(response, true)));
         }
-        let admitted = response["tasks"]
-            .as_array()
-            .ok_or_else(|| Error::internal("ECS response omitted tasks"))?;
+        // RunTask permits a failures-only response. There is no task to poll or cancel.
+        let admitted = response["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
         let cancelled = !self.live(&*store.lock()?)?;
         if failed || cancelled {
             for task in admitted {
                 // Only ARNs returned by this attempt are eligible for cancellation.
-                call!(
+                if let Err(error) = call!(
                     "StopTask",
                     &json!({"cluster":task["clusterArn"],"task":task["taskArn"],"reason":"Step Functions task cancelled"})
-                )?;
+                ) {
+                    // Cancellation is best effort. Retry ambiguous transport failures,
+                    // but a permanent rejection must not strand the execution.
+                    if !matches!(error.code.as_str(), "ClusterNotFoundException" | "InvalidParameterException" | "AccessDeniedException") {
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, task=%task["taskArn"], "ECS rejected workflow cancellation");
+                }
             }
             return self.finish(
                 store,

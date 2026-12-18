@@ -110,7 +110,7 @@ def test_recovered_ecs_placement_failure(emulator, pattern):
     with sqlite3.connect(database) as db:
         db.execute('''CREATE TRIGGER placement_failure AFTER INSERT ON stepfunctions_ecs
                       BEGIN UPDATE stepfunctions_ecs SET response=
-                      '{"tasks":[],"failures":[{"reason":"RESOURCE:MEMORY"}]}'
+                      '{"failures":[{"reason":"RESOURCE:MEMORY"}]}'
                       WHERE id=NEW.id; END''')
     arn = machine(api, {'Work': {
         'Type': 'Task', 'Resource': 'arn:aws:states:::ecs:' + pattern,
@@ -119,7 +119,7 @@ def test_recovered_ecs_placement_failure(emulator, pattern):
     execution = start(api, arn)
     if pattern == 'runTask':
         assert json.loads(finished(api, execution)['output']) == {
-            'Tasks': [], 'Failures': [{'Reason': 'RESOURCE:MEMORY'}],
+            'Failures': [{'Reason': 'RESOURCE:MEMORY'}],
         }
     else:
         result = finished(api, execution, 'FAILED')

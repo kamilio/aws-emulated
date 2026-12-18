@@ -117,28 +117,63 @@ def test_execution_metrics_replay_without_double_counting(workflow,services,fail
     assert statistics(cw,'AWS/States','ExecutionsSucceeded',dimensions)['Sum']==1
 
 
-@pytest.mark.parametrize('resource',['ecs:runTask','aws-sdk:ecs:runTask','ecs:runTask.sync'])
-def test_http_success_with_admission_failures_matches_integration_pattern(workflow,services,monkeypatch,resource):
+def reject_first_run(s, monkeypatch, include_tasks):
     import requests
-    s=workflow
-    original=requests.post
+    original = requests.post
+    payload = {'failures': [{'arn': 'app', 'reason': 'RESOURCE:MEMORY'}]}
+    if include_tasks:
+        payload['tasks'] = []
+
     def response(url, **kwargs):
-        if url==s.destination and kwargs.get('headers',{}).get('x-amz-target','').endswith('.RunTask'):
-            reply=requests.Response();reply.status_code=200
-            reply._content=json.dumps({'tasks':[],'failures':[{'arn':'app','reason':'RESOURCE:MEMORY'}]}).encode()
+        if url == s.destination and kwargs['headers']['x-amz-target'].endswith('.RunTask'):
+            monkeypatch.setattr(requests, 'post', original)
+            reply = requests.Response()
+            reply.status_code = 200
+            reply._content = json.dumps(payload).encode()
             return reply
-        return original(url,**kwargs)
-    monkeypatch.setattr(requests,'post',response)
+        return original(url, **kwargs)
+
+    monkeypatch.setattr(requests, 'post', response)
+
+
+@pytest.mark.parametrize('resource',['ecs:runTask','aws-sdk:ecs:runTask','ecs:runTask.sync','ecs:runTask.waitForTaskToken'])
+@pytest.mark.parametrize('include_tasks',[False,True])
+def test_http_success_with_admission_failures_matches_integration_pattern(workflow,services,monkeypatch,resource,include_tasks):
+    s = workflow
+    reject_first_run(s, monkeypatch, include_tasks)
     with cw_delay(s,services,'RunTask',service='ecs',first_only=True) as (_,release,_):
         release.set()
         arn=machine(s.api,{'Cleanup':task(resource)})['stateMachineArn']
         execution=start(s.api,arn)
-        if resource.endswith('.sync'):
+        if resource.endswith(('.sync','.waitForTaskToken')):
             assert finished(s.api,execution,'FAILED')['error']=='AmazonECS.Unknown'
         else:
             output=json.loads(finished(s.api,execution)['output'])
-            assert output=={'Tasks':[],'Failures':[{'Arn':'app','Reason':'RESOURCE:MEMORY'}]}
+            expected={'Failures':[{'Arn':'app','Reason':'RESOURCE:MEMORY'}]}
+            if include_tasks:expected['Tasks']=[]
+            assert output==expected
     assert not admitted(s.target_database)
+
+
+@pytest.mark.parametrize('include_tasks',[False,True])
+def test_http_admission_failure_retry_uses_a_new_attempt_token(workflow,services,monkeypatch,include_tasks):
+    s = workflow
+    reject_first_run(s, monkeypatch, include_tasks)
+    state=task(Retry=[{'ErrorEquals':['AmazonECS.Unknown'],'IntervalSeconds':1,'MaxAttempts':1}])
+    arn=machine(s.api,{'Cleanup':state})['stateMachineArn']
+    with cw_delay(s,services,'RunTask',service='ecs',first_only=True) as (_,release,calls):
+        release.set()
+        execution=start(s.api,arn)
+        wait_for_history(s.api,execution,'TaskSubmitted')
+        values=admitted(s.target_database)
+        assert len(values)==1
+        assert len(calls)==2
+        assert calls[0]['clientToken'] and calls[1]['clientToken']
+        assert calls[0]['clientToken']!=calls[1]['clientToken']
+        observe_stop(s.target_database,values[0]['taskArn'])
+        assert json.loads(finished(s.api,execution)['output'])['TaskArn']==values[0]['taskArn']
+    assert len(admitted(s.target_database))==1
+    assert records(s.target_database,'SELECT count(*) FROM ecs_requests')==[(1,)]
 
 
 def test_metric_destination_survives_adding_cloudwatch_to_source(workflow,services):
@@ -169,3 +204,31 @@ def test_history_limit_after_admission_fails_and_stops_the_task(workflow,service
         assert finished(s.api,execution,'FAILED')['error']=='States.HistoryLimitExceeded'
         until(lambda:s.ecs.describe_tasks(cluster='jobs',tasks=[value['taskArn']])['tasks'][0]['desiredStatus']=='STOPPED')
     assert len(admitted(s.target_database))==1
+
+
+@pytest.mark.parametrize('code', ['ClusterNotFoundException', 'ServerException'])
+def test_cancel_retries_transient_stop_errors_only(workflow, services, monkeypatch, code):
+    import requests
+    s = workflow
+    original = requests.post
+
+    def response(url, **kwargs):
+        if url == s.destination and kwargs['headers']['x-amz-target'].endswith('.StopTask'):
+            monkeypatch.setattr(requests, 'post', original)
+            reply = requests.Response()
+            reply.status_code = 500 if code == 'ServerException' else 400
+            reply._content = json.dumps({'__type': code, 'message': 'StopTask failed'}).encode()
+            return reply
+        return original(url, **kwargs)
+
+    monkeypatch.setattr(requests, 'post', response)
+    arn = machine(s.api, {'Cleanup': task()})['stateMachineArn']
+    with cw_delay(s, services, 'StopTask', service='ecs', first_only=True) as (_, release, calls):
+        release.set()
+        execution = start(s.api, arn)
+        wait_for_history(s.api, execution, 'TaskSubmitted')
+        task_arn = admitted(s.target_database)[0]['taskArn']
+        s.api.stop_execution(executionArn=execution)
+        finished(s.api, execution, 'ABORTED')
+        until(lambda: not records(s.database, 'SELECT id FROM stepfunctions_ecs'))
+        assert [call['task'] for call in calls] == [task_arn] * (2 if code == 'ServerException' else 1)
