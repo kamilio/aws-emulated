@@ -77,3 +77,22 @@ def test_explicit_claim_noack_and_consumer_lifecycle(streams):
     assert restored.xpending(key, 'workers')['pending'] == 0
     assert restored.xautoclaim(key, 'workers', 'replacement', min_idle_time=0)[1] == []
     assert restored.xrange(key, min=ids[2]) == [(ids[2], {b'value': b'2'})]
+
+
+@pytest.mark.parametrize('protocol', [2, 3])
+def test_autoclaim_resumes_after_each_bounded_batch(streams, protocol):
+    connection = streams['connect'](protocol)
+    key = '{jobs}:recovery'
+    connection.xgroup_create(key, 'workers', id='0', mkstream=True)
+    ids = [connection.xadd(key, {'job': i}, id=f'{i}-0') for i in range(1, 6)]
+    connection.xreadgroup('workers', 'lost', {key: '>'}, count=5)
+    cursor = b'0-0'
+    for offset in range(0, len(ids), 2):
+        cursor, entries, deleted = connection.xautoclaim(
+            key, 'workers', 'replacement', min_idle_time=0, start_id=cursor, count=2)
+        assert not deleted
+        assert [entry[0] for entry in entries] == ids[offset:offset + 2]
+        assert (cursor == b'0-0') == (offset + 2 >= len(ids))
+    pending = connection.xpending_range(key, 'workers', '-', '+', 5)
+    assert [row['message_id'] for row in pending] == ids
+    assert all(row['consumer'] == b'replacement' and row['times_delivered'] == 2 for row in pending)
