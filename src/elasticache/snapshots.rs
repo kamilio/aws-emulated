@@ -902,6 +902,65 @@ pub(super) fn seed(caches: &Caches, doc: &Value) -> Result<(), Error> {
         &source.join(text(&doc["Local"],"RestoreSnapshotFile").unwrap_or("snapshot.rdb")),
         &directory.join("appendonly.aof.1.base.rdb"),
     )?;
+    publish_manifest(&directory)
+}
+
+pub(super) fn seed_s3(
+    db: &Connection,
+    caches: &Caches,
+    ctx: &Context,
+    input: &Value,
+    primary: &Value,
+) -> Result<(), Error> {
+    let arns = members(input, "SnapshotArns")?;
+    if arns.is_empty() {
+        return Ok(());
+    }
+    #[cfg(not(feature = "s3"))]
+    {
+        let _ = (db, caches, ctx, primary);
+        Err(Error::unsupported(
+            "SnapshotArns requires native S3 support",
+        ))
+    }
+    #[cfg(feature = "s3")]
+    {
+        if arns.len() != 1 {
+            return Err(if input.get("ReplicationGroupId").is_some() {
+                Error::unsupported("ElastiCache S3 restore from multiple RDB files")
+            } else {
+                invalid("SnapshotArns must contain one S3 object ARN")
+            });
+        }
+        let arn = required(
+            arns.get(&1)
+                .ok_or_else(|| invalid("Missing first snapshot ARN"))?,
+            "Value",
+        )?;
+        let (bucket, key) = arn
+            .strip_prefix(&format!("arn:{}:s3:::", ctx.partition()))
+            .and_then(|path| path.split_once('/'))
+            .filter(|(bucket, key)| !bucket.is_empty() && !key.is_empty() && !key.contains(','))
+            .ok_or_else(|| invalid("Expected an S3 snapshot object ARN without commas"))?;
+        let bytes = crate::s3::source_object(db, ctx, bucket, key, None, usize::MAX)
+            .map_err(|e| invalid(e.message))?;
+        if !bytes.starts_with(b"REDIS") && !bytes.starts_with(b"VALKEY") {
+            return Err(invalid("Expected a Valkey or Redis RDB snapshot"));
+        }
+        // Publish before committing the cache so recovery never re-reads a mutable S3 key.
+        let directory = caches.directory(primary)?.join("appendonlydir");
+        private_directory(&directory).map_err(runtime_error)?;
+        let base = directory.join("appendonly.aof.1.base.rdb");
+        fs::write(&base, bytes).map_err(runtime_error)?;
+        fs::File::open(base)
+            .and_then(|f| f.sync_all())
+            .map_err(runtime_error)?;
+        publish_manifest(&directory)
+    }
+}
+
+fn publish_manifest(directory: &Path) -> Result<(), Error> {
+    let manifest = directory.join("appendonly.aof.manifest");
     let pending = manifest.with_extension("pending");
     fs::write(&pending, b"file appendonly.aof.1.base.rdb seq 1 type b\n").map_err(runtime_error)?;
     fs::File::open(&pending)

@@ -1034,6 +1034,9 @@ async fn dispatch_checked(
     }
     let mut resolved;
     let input = if matches!(action, "CreateCacheCluster" | "CreateReplicationGroup") {
+        if input.get("SnapshotName").is_some() && !members(input, "SnapshotArns")?.is_empty() {
+            return Err(Error::new("InvalidParameterCombination", "Specify SnapshotName or SnapshotArns, not both"));
+        }
         let runtime = caches.engine(input).await?;
         resolved = input.clone();
         resolved["Engine"] = json!(runtime.engine);
@@ -1179,6 +1182,7 @@ async fn dispatch_checked(
                         None,
                     )?;
                     save(&tx, ctx, "cluster", required(&doc, "CacheClusterId")?, &doc)?;
+                    super::snapshots::seed_s3(&tx, caches, ctx, input, &doc)?;
                 }
                 tx.commit()?;
                 doc
@@ -1192,6 +1196,7 @@ async fn dispatch_checked(
                 let name = required(&doc, "CacheClusterId")?;
                 absent(&tx, ctx, "cluster", name)?;
                 save(&tx, ctx, "cluster", name, &doc)?;
+                super::snapshots::seed_s3(&tx, caches, ctx, input, &doc)?;
                 tx.commit()?;
             }
             if let Err(error) = caches.start(store, &mut live, &doc).await {
@@ -1392,6 +1397,7 @@ pub(super) fn create(
             | "PreferredMaintenanceWindow"
             | "SnapshotWindow"
             | "SnapshotName" => {}
+            _ if key.starts_with("SnapshotArns.SnapshotArn.") => {}
             "EngineVersion" => {}
             "NumCacheNodes" if value == "1" => {}
             "AZMode" if value == "single-az" => {}

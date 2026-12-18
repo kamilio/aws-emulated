@@ -665,7 +665,7 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         "GlobalNodeGroupsToRemove" | "GlobalNodeGroupsToRetain" => "GlobalNodeGroupId",
         "NodeGroupsToRemove" => "NodeGroupToRemove",
         "NodeGroupsToRetain" => "NodeGroupToRetain",
-        "SnapshotArnsToRestore" => "SnapshotArn",
+        "SnapshotArns" | "SnapshotArnsToRestore" => "SnapshotArn",
         "NodeGroupConfiguration" => "NodeGroupConfiguration",
         "ReplicaAvailabilityZones" => "AvailabilityZone",
         "PreferredAvailabilityZones" => "PreferredAvailabilityZone",

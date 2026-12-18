@@ -104,7 +104,9 @@ def test_standalone_snapshot_validation_tags_scope_and_pagination(emulator):
     failure('SnapshotNotFoundFault',api.describe_snapshots,SnapshotName='missing')
     assert client(endpoint,'elasticache',region='eu-west-1').describe_snapshots()['Snapshots'] == []
     services = requests.get(endpoint + '/health', timeout=5).json()['services']
-    failure('InvalidParameterValue' if 's3' in services else 'NotImplemented',api.copy_snapshot,SourceSnapshotName='base',TargetSnapshotName='export',TargetBucket='bucket')
+    missing_s3 = 'InvalidParameterValue' if 's3' in services else 'NotImplemented'
+    failure(missing_s3, cluster, api=api, name='from-s3', SnapshotArns=['arn:aws:s3:::bucket/export-0001.rdb'])
+    failure(missing_s3, api.copy_snapshot,SourceSnapshotName='base',TargetSnapshotName='export',TargetBucket='bucket')
     for i in range(20): api.copy_snapshot(SourceSnapshotName='base',TargetSnapshotName=f'copy-{i:02}')
     page = api.describe_snapshots(MaxRecords=20,SnapshotSource='manual')
     assert len(page['Snapshots']) == 20 and page['Marker']

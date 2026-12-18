@@ -476,6 +476,9 @@ pub(super) async fn dispatch(
                 let (mut group, mut clusters) = create(&tx, ctx, input, prepared)?;
                 super::rbac::create(&tx, ctx, &mut group, &mut clusters, input)?;
                 super::global::attach(&tx, ctx, input, &mut group)?;
+                if !members(input, "SnapshotArns")?.is_empty() && group["NodeGroups"].as_array().is_some_and(|g| g.len() > 1) {
+                    return Err(Error::unsupported("ElastiCache S3 restore with shard redistribution"));
+                }
                 if remote_role {
                     #[cfg(feature = "discovery")]
                     role::prepare(&tx, ctx, &mut group)?;
@@ -497,6 +500,7 @@ pub(super) async fn dispatch(
                         required(&group, "ReplicationGroupId")?,
                         &group,
                     )?;
+                    super::snapshots::seed_s3(&tx, caches, ctx, input, &clusters[0])?;
                 }
                 tx.commit()?;
                 (group, clusters)
@@ -513,6 +517,7 @@ pub(super) async fn dispatch(
                     "replicationgroup",
                     required(&group, "ReplicationGroupId")?,
                 )?;
+                super::snapshots::seed_s3(&tx, caches, ctx, input, &clusters[0])?;
                 for mut doc in clusters {
                     let name = required(&doc, "CacheClusterId")?.to_owned();
                     absent(&tx, ctx, "cluster", &name)?;
@@ -770,6 +775,7 @@ pub(super) fn create(
             {
                 base[key] = value.clone();
             }
+            _ if key.starts_with("SnapshotArns.SnapshotArn.") => {}
             _ if key.starts_with("PreferredCacheClusterAZs.AvailabilityZone.")
                 || key.starts_with("UserGroupIds.member.") => {}
             _ => {
