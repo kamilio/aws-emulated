@@ -631,6 +631,7 @@ pub(in crate::logs) struct Row {
     pub group: String,
     pub stream: String,
     pub account: String,
+    pub entity: serde_json::Map<String, Value>,
 }
 impl Row {
     pub(super) fn pointer(&self) -> String {
@@ -650,6 +651,7 @@ impl Row {
             }
             "@log" => Some(format!("{}:{}", self.account, self.group)),
             "@logStream" => Some(self.stream.clone()),
+            _ if field.starts_with("@entity.") => self.entity.get(field)?.as_str().map(str::to_owned),
             _ => {
                 let mut value = parsed;
                 for part in field.split('.') {
@@ -698,6 +700,7 @@ impl Row {
         ] {
             record[field] = json!(self.resolve(&parsed, field).unwrap_or_default());
         }
+        record.as_object_mut().unwrap().extend(self.entity.clone());
         // GetLogRecord uses epoch milliseconds; query result tables use formatted UTC instants.
         record["@timestamp"] = json!(self.timestamp.to_string());
         record["@ingestionTime"] = json!(self.ingested.to_string());

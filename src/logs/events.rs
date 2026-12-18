@@ -18,9 +18,6 @@ pub(super) fn prepare_put<'a>(
     ctx: &Context,
     input: &'a Value,
 ) -> Result<Put<'a>, Error> {
-    if input.get("entity").is_some() {
-        return Err(Error::unsupported("Logs entity associations"));
-    }
     let (group_id, group) = group(db, ctx, required(input, "logGroupName")?)?;
     let (id, _) = stream(db, &group_id, required(input, "logStreamName")?)?;
     let events = input["logEvents"]
@@ -116,6 +113,51 @@ pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
     commit_put(db, ctx, input, pending, stored, transformed)
 }
 
+fn entity_fields(entity: &Value, group: &Value) -> Result<String, &'static str> {
+    if !entity.is_object() {
+        return Err("InvalidEntity");
+    }
+    if group["logGroupClass"].as_str().is_some_and(|class| class != "STANDARD") {
+        return Err("UnsupportedLogGroupType");
+    }
+    let keys = entity["keyAttributes"].as_object().ok_or("MissingRequiredFields")?;
+    let required: &[&str] = match keys.get("Type").and_then(Value::as_str) {
+        Some("Service") => &["Name", "Environment"],
+        Some("Resource" | "AWS::Resource") => &["ResourceType", "Identifier"],
+        Some("AWS::Service" | "RemoteService") => &["Name"],
+        Some(_) => return Err("InvalidTypeValue"),
+        None => return Err("MissingRequiredFields"),
+    };
+    if keys.keys().any(|k| k != "Type" && !required.contains(&k.as_str())) {
+        return Err("InvalidKeyAttributes");
+    }
+    if required.iter().any(|k| !keys.contains_key(*k)) {
+        return Err("MissingRequiredFields");
+    }
+    let mut fields = json!({});
+    for (name, limit, error) in [
+        ("KeyAttributes", 32, "InvalidKeyAttributes"),
+        ("Attributes", 256, "InvalidAttributes"),
+    ] {
+        let values = if name == "KeyAttributes" {
+            keys
+        } else if let Some(attributes) = entity.get("attributes") {
+            attributes.as_object().filter(|a| a.len() <= 10).ok_or(error)?
+        } else {
+            continue;
+        };
+        for (key, value) in values {
+            if !(1..=limit).contains(&key.chars().count())
+                || !value.as_str().is_some_and(|v| (1..=512).contains(&v.chars().count()))
+            {
+                return Err(error);
+            }
+            fields[format!("@entity.{name}.{key}")] = value.clone();
+        }
+    }
+    Ok(fields.to_string())
+}
+
 pub(super) fn commit_put(
     db: &Connection,
     ctx: &Context,
@@ -153,8 +195,9 @@ pub(super) fn commit_put(
     let mut subscription_events = Vec::with_capacity(accepted.len());
     let mut transformed_events = Vec::with_capacity(transformed.len());
     let mut transformed_stored = transformed_stored.into_iter();
+    let entity = input.get("entity").map(|e| entity_fields(e, &group)).transpose();
     let mut insert = db.prepare(
-        "INSERT INTO logs_events(stream_id,timestamp,ingested,message,kms_key,ciphertext,encryption_id,message_bytes,kms_remote) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT INTO logs_events(stream_id,timestamp,ingested,message,kms_key,ciphertext,encryption_id,message_bytes,kms_remote,entity) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
     )?;
     for (index, ((time, message), stored)) in accepted.iter().zip(stored).enumerate() {
         let transformed_message=transformed.get(index).and_then(Option::as_deref);
@@ -168,7 +211,8 @@ pub(super) fn commit_put(
             stored.ciphertext,
             stored.id,
             stored.bytes,
-            stored.remote
+            stored.remote,
+            entity.as_ref().ok().and_then(|v| v.as_deref())
         ])?;
         let event_id=db.last_insert_rowid();
         super::indexes::ingest(db,ctx,&group_id,&index_fields,event_id,*time,now,transformed_message.unwrap_or(message),index_stream,group["logGroupName"].as_str().unwrap_or(""),&mut index_statistics)?;
@@ -221,6 +265,9 @@ pub(super) fn commit_put(
         params![id, metadata.to_string()],
     )?;
     let mut result = json!({"nextSequenceToken":sequence});
+    if let Err(error) = entity {
+        result["rejectedEntityInfo"] = json!({"errorType": error});
+    }
     if !rejected.as_object().expect("rejections").is_empty() {
         result["rejectedLogEventsInfo"] = rejected;
     }

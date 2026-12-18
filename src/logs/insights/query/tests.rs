@@ -17,6 +17,7 @@ fn evaluate_with_count(source: &str, events: &[(i64, Value)], limit: usize) -> (
                 group: "group".into(),
                 stream: "stream".into(),
                 account: "000000000000".into(),
+                entity: Default::default(),
             },
             &mut results,
         );
@@ -245,10 +246,16 @@ fn stats_bins_floor_timestamps_and_cap_each_unit() {
 }
 
 #[test]
+fn stats_sums_numeric_values() {
+    let events = [(1, json!({"value": 3})), (2, json!({"value": 1.5}))];
+    assert_eq!(evaluate("stats sum(value) as total", &events), vec![json!({"total":"4.5"})]);
+}
+
+#[test]
 fn stats_rejects_unsupported_aggregates_collisions_and_stage_orders() {
     for source in [
         "stats",
-        "stats sum(value)",
+        "stats sum(*)",
         "stats latest(*)",
         "stats count_distinct()",
         "stats count(*) by",

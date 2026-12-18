@@ -35,6 +35,9 @@ def test_log_groups_tags_deletion_protection_isolation_and_restart(emulator,name
     api.tag_log_group(logGroupName=name,tags={'team':'staging'})
     assert api.list_tags_for_resource(resourceArn=arn)['tags']=={'team':'staging','owner':'local'}
     api.untag_resource(resourceArn=arn,tagKeys=['owner'])
+    api.tag_resource(resourceArn=arn,tags={'temporary':'batch'})
+    api.untag_log_group(logGroupName=name,tags=['temporary','absent'])
+    assert api.list_tags_for_resource(resourceArn=arn)['tags']=={'team':'staging'}
     api.put_retention_policy(logGroupName=name,retentionInDays=3)
     for other in [client(endpoint,account='111222333444'),client(endpoint,region='us-west-2')]:
         assert other.describe_log_groups()['logGroups']==[]

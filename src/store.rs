@@ -1369,6 +1369,10 @@ impl Store {
                 COMMIT;")?;
         }
         #[cfg(feature = "logs")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_events') WHERE name='entity')", [], |r| r.get::<_,bool>(0))? {
+            connection.execute_batch("ALTER TABLE logs_events ADD COLUMN entity TEXT;")?;
+        }
+        #[cfg(feature = "logs")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_metric_filters') WHERE name='remote')", [], |r| r.get::<_,bool>(0))? {
             connection.execute_batch("BEGIN;
                 ALTER TABLE logs_metric_filters ADD COLUMN remote INTEGER NOT NULL DEFAULT 0;
