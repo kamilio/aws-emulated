@@ -38,6 +38,7 @@ pub(super) fn usage(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
 
 fn active(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     let r = load(db, ctx, KIND, id)?;
+    fleets::independent(&r)?;
     if r["state"] != "active"
         || date(&r["commitmentInfo"], "commitmentEndDate")?.is_some_and(|end| end > Utc::now())
     {

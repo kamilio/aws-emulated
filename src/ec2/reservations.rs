@@ -1,5 +1,6 @@
 //! Capacity ownership is persisted with instance admission in the EC2 transaction.
 use super::*;
+mod fleets;
 mod transfers;
 use chrono::{DateTime, Utc};
 
@@ -10,6 +11,10 @@ pub(super) fn handles(action: &str) -> bool {
     matches!(
         action,
         "CreateCapacityReservation"
+            | "CreateCapacityReservationFleet"
+            | "DescribeCapacityReservationFleets"
+            | "ModifyCapacityReservationFleet"
+            | "CancelCapacityReservationFleets"
             | "CreateCapacityReservationBySplitting"
             | "MoveCapacityReservationInstances"
             | "GetCapacityReservationUsage"
@@ -236,6 +241,11 @@ pub(super) fn refresh(db: &Connection, ctx: &Context) -> Result<(), Error> {
             && date(reservation, "endDate")?.is_some_and(|d| d <= now)
         {
             reservation["state"] = json!("expired");
+            if let Some(id) = reservation["capacityReservationFleetId"].as_str() {
+                let mut fleet = load(db, ctx, fleets::FLEET, id)?;
+                fleet["state"] = json!("expired");
+                save(db, ctx, fleets::FLEET, id, &fleet)?;
+            }
         }
         let mut used = 0;
         let id = required(reservation, "capacityReservationId")?;
@@ -585,6 +595,13 @@ pub(super) fn control(
 ) -> Result<Value, Error> {
     refresh(db, ctx)?;
     match action {
+        "CreateCapacityReservationFleet" => fleets::create_fleet(db, ctx, input),
+        "ModifyCapacityReservationFleet" => fleets::modify(db, ctx, input),
+        "CancelCapacityReservationFleets" => fleets::cancel(db, ctx, input),
+        "DescribeCapacityReservationFleets" => {
+            let rows = selected(db, ctx, fleets::FLEET, "CapacityReservationFleetId", input)?;
+            page(ctx, rows, input, action)
+        }
         "CreateCapacityReservation" => create(db, ctx, &normalize(input)),
         "CreateCapacityReservationBySplitting" | "MoveCapacityReservationInstances" => {
             transfers::apply(db, ctx, action, &normalize(input))
@@ -592,11 +609,12 @@ pub(super) fn control(
         "GetCapacityReservationUsage" => transfers::usage(db, ctx, input),
         "DescribeCapacityReservations" => {
             let rows = selected(db, ctx, KIND, "CapacityReservationId", input)?;
-            page(ctx, rows, input)
+            page(ctx, rows, input, action)
         }
         "ModifyCapacityReservation" => {
             let id = required(input, "CapacityReservationId")?;
             let mut reservation = load(db, ctx, KIND, id)?;
+            fleets::independent(&reservation)?;
             if reservation["state"] != "active" {
                 return Err(Error::new(
                     "IncorrectState",
@@ -658,6 +676,7 @@ pub(super) fn control(
         "CancelCapacityReservation" => {
             let id = required(input, "CapacityReservationId")?;
             let mut reservation = load(db, ctx, KIND, id)?;
+            fleets::independent(&reservation)?;
             reservation["state"] = json!("cancelled");
             reservation["availableInstanceCount"] = json!(0);
             save(db, ctx, KIND, id, &reservation)?;
@@ -678,8 +697,7 @@ fn normalize(input: &Value) -> Value {
     }
     normalized
 }
-fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    let instance_type = required(input, "InstanceType")?;
+fn platform(input: &Value) -> Result<&str, Error> {
     let platform = required(input, "InstancePlatform")?;
     if ![
         "Linux/UNIX",
@@ -705,20 +723,9 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     {
         return Err(invalid("Invalid InstancePlatform"));
     }
-    let count = count(input)?;
-    let tenancy = choice(input, "Tenancy", "default", &["default", "dedicated"])?;
-    let matching = choice(
-        input,
-        "InstanceMatchCriteria",
-        "open",
-        &["open", "targeted"],
-    )?;
-    let end_type = choice(input, "EndDateType", "unlimited", &["limited", "unlimited"])?;
-    let end = date(input, "EndDate")?;
-    let start = date(input, "StartDate")?;
-    if (end_type == "limited") != end.is_some() {
-        return Err(invalid("EndDate is required only for limited reservations"));
-    }
+    Ok(platform)
+}
+fn availability_zone(ctx: &Context, input: &Value) -> Result<String, Error> {
     let zone = (b'a'..=b'f')
         .map(|c| format!("{}{}", ctx.region, c as char))
         .find(|z| {
@@ -733,6 +740,12 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             "Specify AvailabilityZone or AvailabilityZoneId",
         ));
     }
+    Ok(zone)
+}
+fn creation_request<'a>(
+    input: &'a Value,
+    kind: &str,
+) -> Result<(Option<&'a str>, Value, Value), Error> {
     let token = input["ClientToken"].as_str();
     if token.is_some_and(|s| s.is_empty() || s.len() > 64 || !s.is_ascii()) {
         return Err(invalid("ClientToken must contain 1 to 64 ASCII characters"));
@@ -743,13 +756,34 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         .ok_or_else(|| invalid("Expected request parameters"))?;
     object.remove("ClientToken");
     object.remove("DryRun");
-    let mut request_tags = tags(input, KIND)?;
+    let mut request_tags = tags(input, kind)?;
     request_tags
         .as_array_mut()
         .expect("tags")
         .sort_by(|a, b| text(a, "key").cmp(text(b, "key")));
     object.retain(|k, _| !k.starts_with("TagSpecification."));
     object.insert("Tags".into(), request_tags.clone());
+    Ok((token, request, request_tags))
+}
+fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let instance_type = required(input, "InstanceType")?;
+    let platform = platform(input)?;
+    let count = count(input)?;
+    let tenancy = choice(input, "Tenancy", "default", &["default", "dedicated"])?;
+    let matching = choice(
+        input,
+        "InstanceMatchCriteria",
+        "open",
+        &["open", "targeted"],
+    )?;
+    let end_type = choice(input, "EndDateType", "unlimited", &["limited", "unlimited"])?;
+    let end = date(input, "EndDate")?;
+    let start = date(input, "StartDate")?;
+    if (end_type == "limited") != end.is_some() {
+        return Err(invalid("EndDate is required only for limited reservations"));
+    }
+    let zone = availability_zone(ctx, input)?;
+    let (token, request, request_tags) = creation_request(input, KIND)?;
     if let Some(token) = token {
         let previous: Option<(String, String)> = db.query_row("SELECT document,attributes FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND json_extract(attributes,'$.clientToken')=?4", params![ctx.account,ctx.region,KIND,token], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((document, attrs)) = previous {
@@ -887,13 +921,21 @@ pub(super) async fn groups(app: &App, ctx: &Context, input: &Value) -> Result<Va
     Ok(result)
 }
 
-fn page(ctx: &Context, rows: Vec<Value>, input: &Value) -> Result<Value, Error> {
+fn page(ctx: &Context, rows: Vec<Value>, input: &Value, action: &str) -> Result<Value, Error> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    let limit = page_limit(input)?;
+    let fleet = action == "DescribeCapacityReservationFleets";
+    let limit = if fleet && input.get("MaxResults").is_none() {
+        100
+    } else {
+        page_limit(input)?
+    };
+    if fleet && limit > 100 {
+        return Err(invalid("MaxResults must be between 1 and 100"));
+    }
     let mut query = input.clone();
     query.as_object_mut().expect("request").remove("NextToken");
     query.as_object_mut().expect("request").remove("MaxResults");
-    let scope = json!({"account":ctx.account,"region":ctx.region,"action":"DescribeCapacityReservations","query":query});
+    let scope = json!({"account":ctx.account,"region":ctx.region,"action":action,"query":query});
     let offset = if let Some(token) = input["NextToken"].as_str() {
         let bad = || Error::new("InvalidNextToken", "Invalid reservation continuation token");
         let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| bad())?;
@@ -914,7 +956,12 @@ fn page(ctx: &Context, rows: Vec<Value>, input: &Value) -> Result<Value, Error> 
         0
     };
     let end = (offset + limit).min(rows.len());
-    let mut result = json!({"capacityReservationSet":rows[offset..end]});
+    let key = if fleet {
+        "capacityReservationFleetSet"
+    } else {
+        "capacityReservationSet"
+    };
+    let mut result = json!({(key):rows[offset..end]});
     if end < rows.len() {
         result["nextToken"] =
             json!(URL_SAFE_NO_PAD.encode(json!({"scope":scope,"offset":end}).to_string()));
