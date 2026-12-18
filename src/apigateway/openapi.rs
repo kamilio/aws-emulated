@@ -574,7 +574,7 @@ fn settings(document: &Value) -> Result<Value, Error> {
     }
     Ok(settings)
 }
-fn resolve<'a>(document: &'a Value, mut value: &'a Value) -> Result<&'a Value, Error> {
+pub(super) fn resolve<'a>(document: &'a Value, mut value: &'a Value) -> Result<&'a Value, Error> {
     let mut seen = BTreeSet::new();
     while let Some(reference) = value.get("$ref") {
         let reference = reference

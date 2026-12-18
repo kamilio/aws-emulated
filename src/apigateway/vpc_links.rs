@@ -28,36 +28,10 @@ fn target(db: &Connection, ctx: &Context, value: &Value) -> Result<(), Error> {
     let arn = targets[0]
         .as_str()
         .ok_or_else(|| invalid("Invalid network load balancer ARN"))?;
-    let prefix = format!(
-        "arn:{}:elasticloadbalancing:{}:{}:loadbalancer/net/",
-        ctx.partition(),
-        ctx.region,
-        ctx.account
-    );
-    if !arn.strip_prefix(&prefix).is_some_and(|v| {
-        let parts = v.split('/').collect::<Vec<_>>();
-        parts.len() == 2 && parts.iter().all(|v| !v.is_empty())
-    }) {
-        return Err(invalid(
-            "Target must be a network load balancer in this account and region",
-        ));
+    if private::balancer(db, ctx, arn)?["Type"] != "network" {
+        return Err(invalid("Target must be a network load balancer"));
     }
-    #[cfg(feature = "elbv2")]
-    {
-        let (balancer, _) = crate::elbv2_catalog::load(db, ctx, "loadbalancer", arn)
-            .map_err(|e| invalid(e.message))?;
-        if balancer["Type"] != "network" {
-            return Err(invalid("Target must be a network load balancer"));
-        }
-        Ok(())
-    }
-    #[cfg(not(feature = "elbv2"))]
-    {
-        let _ = db;
-        Err(Error::unsupported(
-            "REST VPC links require the ELBv2 module",
-        ))
-    }
+    Ok(())
 }
 
 pub(super) fn control(

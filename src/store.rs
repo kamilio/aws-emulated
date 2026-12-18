@@ -839,6 +839,9 @@ impl Store {
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS rest_gateway_scope ON rest_gateway_apis(account,region,id);
+        CREATE TABLE IF NOT EXISTS rest_gateway_remote_balancers(
+            arn TEXT PRIMARY KEY, kind TEXT NOT NULL, vpc TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS rest_gateway_vpc_links(
             account TEXT NOT NULL, region TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL,
             PRIMARY KEY(account,region,id)

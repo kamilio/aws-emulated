@@ -104,40 +104,87 @@ pub fn handle(
             )
                 .into_response());
         }
-        let definition = openapi::is_import(method, uri);
-        let input = if definition
-            || (*method == Method::PUT && uri.path().ends_with("/documentation/parts"))
-        {
-            if body.len() > 6 * 1024 * 1024 {
-                return Err(invalid("API definitions must not exceed 6 MiB"));
-            }
-            serde_yaml_ng::from_slice(&body)
-                .map_err(|_| invalid("Invalid JSON or YAML API definition"))?
-        } else if body.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_slice(&body).map_err(|_| invalid("Invalid JSON"))?
-        };
-        if !input.is_object() {
-            return Err(invalid("Expected a JSON object"));
-        }
-        let mut db = store.lock()?;
-        let tx = db.transaction()?;
-        if *method == Method::GET && uri.path().contains("/exports/") {
-            return openapi::export(&tx, &ctx, uri, headers);
-        }
-        let (status, output) = if definition {
-            openapi::import(&tx, &ctx, method, uri, &input)?
-        } else {
-            control::dispatch(&tx, &ctx, method, uri, &input)?
-        };
-        tx.commit()?;
-        Ok(if status == StatusCode::NO_CONTENT {
-            status.into_response()
-        } else {
-            (status, axum::Json(output)).into_response()
-        })
+        let input = parse(method, uri, &body)?;
+        apply(store, &ctx, method, uri, headers, &input, &[])
     })();
+    response(result)
+}
+
+#[cfg(feature = "discovery")]
+pub async fn handle_discovered(
+    store: &Store,
+    ctx: &Context,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+    services: Option<&crate::discovery::Discovery>,
+) -> Response {
+    let Some(services) = services else {
+        return handle(store, ctx, method, uri, headers, body);
+    };
+    if !((*method == Method::POST && uri.path().trim_end_matches('/') == "/vpclinks")
+        || (matches!(*method, Method::PUT | Method::PATCH) && uri.path().trim_end_matches('/').ends_with("/integration"))
+        || openapi::is_import(method, uri))
+    {
+        return handle(store, ctx, method, uri, headers, body);
+    }
+    response(async {
+        let mut ctx = ctx.clone();
+        ctx.resolve_credentials(store, headers, uri)?;
+        let input = parse(method, uri, &body)?;
+        let checked = private::prepare(store, &ctx, services, &input, openapi::is_import(method, uri)).await?;
+        apply(store, &ctx, method, uri, headers, &input, &checked)
+    }.await)
+}
+
+fn parse(method: &Method, uri: &Uri, body: &[u8]) -> Result<Value, Error> {
+    let input = if openapi::is_import(method, uri)
+        || (*method == Method::PUT && uri.path().ends_with("/documentation/parts"))
+    {
+        if body.len() > 6 * 1024 * 1024 {
+            return Err(invalid("API definitions must not exceed 6 MiB"));
+        }
+        serde_yaml_ng::from_slice(body)
+            .map_err(|_| invalid("Invalid JSON or YAML API definition"))?
+    } else if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(body).map_err(|_| invalid("Invalid JSON"))?
+    };
+    if !input.is_object() {
+        return Err(invalid("Expected a JSON object"));
+    }
+    Ok(input)
+}
+
+fn apply(store: &Store, ctx: &Context, method: &Method, uri: &Uri, headers: &HeaderMap, input: &Value, checked: &[Value]) -> Result<Response, Error> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    for lb in checked {
+        let owner = params![required(lb,"LoadBalancerArn")?, required(lb,"Type")?, required(lb,"VpcId")?];
+        tx.execute("INSERT OR IGNORE INTO rest_gateway_remote_balancers(arn,kind,vpc) VALUES(?1,?2,?3)", owner)?;
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM rest_gateway_remote_balancers WHERE arn=?1 AND kind=?2 AND vpc=?3)", owner, |row| row.get::<_,bool>(0))? {
+            return Err(conflict("Load balancer ownership changed"));
+        }
+    }
+    if *method == Method::GET && uri.path().contains("/exports/") {
+        return openapi::export(&tx, ctx, uri, headers);
+    }
+    let (status, output) = if openapi::is_import(method, uri) {
+        openapi::import(&tx, ctx, method, uri, input)?
+    } else {
+        control::dispatch(&tx, ctx, method, uri, input)?
+    };
+    tx.commit()?;
+    Ok(if status == StatusCode::NO_CONTENT {
+        status.into_response()
+    } else {
+        (status, axum::Json(output)).into_response()
+    })
+}
+
+fn response(result: Result<Response, Error>) -> Response {
     let mut response = result.unwrap_or_else(error_response);
     response.headers_mut().insert(
         "x-amzn-requestid",

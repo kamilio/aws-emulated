@@ -343,54 +343,79 @@ pub fn gateway_listener(
     ctx: &Context,
     input: &Value,
 ) -> Result<Value, Error> {
-    let arn = required(input, "ListenerArn")?;
-    let prefix = format!(
-        "arn:{}:elasticloadbalancing:{}:{}:listener/",
-        ctx.partition(),
-        ctx.region,
-        ctx.account
-    );
-    if !arn
-        .strip_prefix(&prefix)
-        .is_some_and(|v| v.starts_with("app/") || v.starts_with("net/"))
-    {
-        return Err(invalid(
-            "Listener ARN must match the caller account and region",
-        ));
-    }
     let db = store.lock()?;
-    let (listener, private) = load(&db, ctx, "listener", arn)?;
-    let (balancer, _) = load(
-        &db,
-        ctx,
-        "loadbalancer",
-        required(&listener, "LoadBalancerArn")?,
-    )?;
+    let (listener, private, balancer) = if input.get("ListenerArn").is_some() {
+        let arn = required(input, "ListenerArn")?;
+        let prefix = format!(
+            "arn:{}:elasticloadbalancing:{}:{}:listener/",
+            ctx.partition(),
+            ctx.region,
+            ctx.account
+        );
+        if !arn
+            .strip_prefix(&prefix)
+            .is_some_and(|v| v.starts_with("app/") || v.starts_with("net/"))
+        {
+            return Err(invalid(
+                "Listener ARN must match the caller account and region",
+            ));
+        }
+        let (listener, private) = load(&db, ctx, "listener", arn)?;
+        let (balancer, _) = load(
+            &db,
+            ctx,
+            "loadbalancer",
+            required(&listener, "LoadBalancerArn")?,
+        )?;
+        (listener, private, balancer)
+    } else {
+        let arn = required(input, "LoadBalancerArn")?;
+        let (balancer, _) = load(&db, ctx, "loadbalancer", arn)?;
+        let Some(port) = input.get("Port") else {
+            return Ok(json!({
+                "LoadBalancerArn":balancer["LoadBalancerArn"],
+                "Type":balancer["Type"],
+                "VpcId":balancer["VpcId"],
+            }));
+        };
+        let port = port.as_i64().filter(|port| (1..=65535).contains(port))
+            .ok_or_else(|| invalid("Invalid Port"))?;
+        let listener_arn: String = db.prepare_cached("SELECT arn FROM elbv2_resources WHERE account=?1 AND region=?2 AND kind='listener'
+            AND json_extract(document,'$.LoadBalancerArn')=?3 AND json_extract(document,'$.Port')=?4")?.query_row(
+            params![ctx.account,ctx.region,arn,port], |r|r.get(0)).optional()?.ok_or_else(|| missing("listener"))?;
+        let (listener, private) = load(&db, ctx, "listener", &listener_arn)?;
+        (listener, private, balancer)
+    };
     let local: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='acm_authority')", [], |r| r.get(0))?;
     let root: Option<String> = if private["certificateOwner"] == "remote" {
         private["certificateAuthority"].as_str().map(str::to_owned)
     } else if local {
         db.query_row("SELECT json_extract(material,'$.Certificate') FROM acm_authority WHERE id=1", [], |r| r.get(0)).optional()?
     } else { None };
-    Ok(json!({
-        "ListenerArn":arn,
+    let mut result = json!({
+        "ListenerArn":listener["ListenerArn"],
         "VpcId":balancer["VpcId"],
         "Address":balancer["DNSName"],
         "Port":listener["Port"],
         "Protocol":listener["Protocol"],
         "CertificateAuthority":root,
-    }))
+    });
+    if input.get("ListenerArn").is_none() {
+        result["LoadBalancerArn"] = balancer["LoadBalancerArn"].clone();
+        result["Type"] = balancer["Type"].clone();
+    }
+    Ok(result)
 }
 
 /// Resolve a listener and optional public trust root for private gateway TLS.
 #[cfg(all(feature = "elbv2", feature = "discovery"))]
 pub async fn gateway_listener_discovered(store: &crate::Store, ctx: &Context, input: &Value, services: Option<&crate::discovery::Discovery>) -> Result<Value, Error> {
     let mut listener = gateway_listener(store, ctx, input)?;
-    if input["VerifyTls"] == true && listener["CertificateAuthority"].is_null() {
+    if input["VerifyTls"] == true && listener.get("ListenerArn").is_some() && listener["CertificateAuthority"].is_null() {
         let remote = {
             let db = store.lock()?;
             let local: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='acm_authority')",[],|r|r.get(0))?;
-            let (_, private) = load(&db,ctx,"listener",required(input,"ListenerArn")?)?;
+            let (_, private) = load(&db,ctx,"listener",required(&listener,"ListenerArn")?)?;
             !local || private["certificateOwner"] == "remote"
         };
         if remote && let Some(services) = services && services.endpoint("acm").is_ok() {

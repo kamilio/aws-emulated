@@ -2442,7 +2442,7 @@ async fn dispatch(
     }
     #[cfg(feature = "apigateway")]
     if aws_mock::apigateway::is_request(&uri, &headers) {
-        return aws_mock::apigateway::handle(&app.store, &context, &method, &uri, &headers, body);
+        return aws_mock::apigateway::handle_discovered(&app.store, &context, &method, &uri, &headers, body, app.services.as_ref()).await;
     }
     #[cfg(feature = "apigatewayv2")]
     if aws_mock::apigatewayv2::is_request(&uri, &headers) {
