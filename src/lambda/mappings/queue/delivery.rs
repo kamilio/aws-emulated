@@ -286,6 +286,7 @@ pub(in crate::lambda::mappings) async fn run(
         None,
         false,
         &request,
+        None,
         || Ok(()),
     );
     tokio::pin!(invocation);

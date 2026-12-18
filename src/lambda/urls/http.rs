@@ -219,6 +219,7 @@ async fn invoke(
             None,
             false,
             request_id,
+            None,
             || Ok(()),
         )
         .await?;

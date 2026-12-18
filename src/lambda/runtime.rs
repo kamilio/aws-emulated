@@ -66,7 +66,7 @@ struct Running {
 }
 struct RuntimeState {
     queue: Mutex<mpsc::Receiver<Invocation>>,
-    active: StdMutex<Option<(String, oneshot::Sender<Output>)>>,
+    active: StdMutex<Option<(String, Reply)>>,
     failure: StdMutex<Option<Output>>,
     ready: Notify,
 }
@@ -76,7 +76,11 @@ struct Invocation {
     payload: Bytes,
     client_context: Option<String>,
     deadline: u128,
+    reply: Reply,
+}
+struct Reply {
     result: oneshot::Sender<Output>,
+    stream: Option<streaming::Sender>,
 }
 #[derive(Clone)]
 pub(super) struct Output {
@@ -405,6 +409,7 @@ impl Runtimes {
         client_context: Option<String>,
         logs: bool,
         request_id: &str,
+        stream: Option<streaming::Sender>,
         on_admitted: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Output, Error> {
         let mut stopping = self.stopping.subscribe();
@@ -459,6 +464,7 @@ impl Runtimes {
                 client_context,
                 logs,
                 request_id,
+                stream,
                 &mut slot,
                 provisioned.is_some(),
             ) => result,
@@ -506,6 +512,7 @@ impl Runtimes {
         client_context: Option<String>,
         logs: bool,
         request_id: &str,
+        stream: Option<streaming::Sender>,
         slot: &mut Option<Running>,
         provisioned: bool,
     ) -> Result<Output, Error> {
@@ -603,7 +610,7 @@ impl Runtimes {
                 payload,
                 client_context,
                 deadline: now as u128 + u128::from(timeout) * 1000,
-                result,
+                reply: Reply { result, stream },
             })
             .await
             .map_err(|_| Error::internal("Runtime queue closed"))?;
@@ -1090,7 +1097,7 @@ fn platform_log(
     message
 }
 
-fn failure_output(kind: &str, message: &str, id: &str) -> Output {
+pub(super) fn failure_output(kind: &str, message: &str, id: &str) -> Output {
     Output {
         body: serde_json::to_vec(&json!({"errorType":kind,"errorMessage":message,"requestId":id}))
             .expect("error JSON")
@@ -1104,7 +1111,8 @@ async fn runtime_api(
     axum::extract::State(state): axum::extract::State<Arc<RuntimeState>>,
     method: Method,
     uri: Uri,
-    body: Bytes,
+    headers: HeaderMap,
+    body: axum::body::Body,
 ) -> Response {
     let path = uri.path();
     if method == Method::GET && path == "/2018-06-01/runtime/invocation/next" {
@@ -1113,7 +1121,7 @@ async fn runtime_api(
             return StatusCode::GONE.into_response();
         };
         let id = invocation.id.clone();
-        *state.active.lock().expect("active invocation") = Some((id.clone(), invocation.result));
+        *state.active.lock().expect("active invocation") = Some((id.clone(), invocation.reply));
         let mut response =
             ([("content-type", "application/json")], invocation.payload).into_response();
         for (key, value) in [
@@ -1137,6 +1145,9 @@ async fn runtime_api(
         return response;
     }
     if method == Method::POST && path == "/2018-06-01/runtime/init/error" {
+        let Ok(body) = axum::body::to_bytes(body, 7 * 1024 * 1024).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
         *state.failure.lock().expect("runtime failure") = Some(Output {
             body,
             failed: true,
@@ -1150,25 +1161,34 @@ async fn runtime_api(
         && let Some((id, action)) = suffix.split_once('/')
         && matches!(action, "response" | "error")
     {
-        let mut active = state.active.lock().expect("active invocation");
-        if active.as_ref().is_none_or(|(expected, _)| expected != id) {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        let (_, sender) = active.take().expect("active invocation");
-        let output = if body.len() > 6 * 1024 * 1024 {
-            failure_output(
-                "Runtime.InvalidResponse",
-                "Response exceeds the 6 MiB synchronous limit",
-                id,
-            )
+        let reply = {
+            let mut active = state.active.lock().expect("active invocation");
+            if active.as_ref().is_none_or(|(expected, _)| expected != id) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            active.take().expect("active invocation").1
+        };
+        let output = if action == "response"
+            && headers
+                .get("lambda-runtime-function-response-mode")
+                .is_some_and(|v| v == "streaming")
+        {
+            streaming::receive(body, &headers, reply.stream, id).await
         } else {
-            Output {
-                body,
-                failed: action == "error",
-                logs: Vec::new(),
+            match axum::body::to_bytes(body, 6 * 1024 * 1024).await {
+                Ok(body) => Output {
+                    body,
+                    failed: action == "error",
+                    logs: Vec::new(),
+                },
+                Err(_) => failure_output(
+                    "Runtime.InvalidResponse",
+                    "Response exceeds the 6 MiB synchronous limit",
+                    id,
+                ),
             }
         };
-        let _ = sender.send(output);
+        let _ = reply.result.send(output);
         return (StatusCode::ACCEPTED, axum::Json(json!({}))).into_response();
     }
     StatusCode::NOT_FOUND.into_response()

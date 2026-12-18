@@ -5,6 +5,16 @@ import { pathToFileURL } from 'node:url';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { format } from 'node:util';
+import { Writable } from 'node:stream';
+import { finished } from 'node:stream/promises';
+
+const streamingHandlers = new WeakSet();
+globalThis.awslambda = {
+  streamifyResponse(handler) {
+    streamingHandlers.add(handler);
+    return handler;
+  },
+};
 
 process.on('SIGTERM', () => process.kill(-process.pid, 'SIGKILL'));
 const origin = `http://${process.env.AWS_LAMBDA_RUNTIME_API}/2018-06-01/runtime/`;
@@ -44,6 +54,52 @@ function error(value, requestId) {
   console.error(err);
   return JSON.stringify({errorType: err.name, errorMessage: err.message,
     trace: String(err.stack ?? '').split('\n'), requestId});
+}
+async function streamResponse(handler, event, context, id) {
+  let req;
+  const response = new Promise((resolve, reject) => {
+    req = http.request(new URL(`invocation/${id}/response`, origin), {
+      method: 'POST', agent: false,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'lambda-runtime-function-response-mode': 'streaming',
+        'transfer-encoding': 'chunked',
+        trailer: 'Lambda-Runtime-Function-Error-Type, Lambda-Runtime-Function-Error-Body',
+      },
+    }, res => {
+      res.resume();
+      res.on('error', reject);
+      res.on('end', () => res.statusCode < 300 ? resolve()
+        : reject(new Error(`Runtime API returned ${res.statusCode}`)));
+    });
+    req.on('error', reject);
+  });
+  response.catch(() => {});
+  const stream = new Writable({
+    write(chunk, encoding, callback) { req.write(chunk, encoding, callback); },
+  });
+  stream.setContentType = value => req.setHeader('content-type', value);
+  const complete = finished(stream);
+  complete.catch(() => {});
+  req.on('error', err => stream.destroy(err));
+  try {
+    await handler(event, stream, context);
+    if (!stream.writableEnded) stream.end();
+    await complete;
+  } catch (err) {
+    stream.destroy();
+    if (!req.headersSent) {
+      req.destroy();
+      throw err;
+    }
+    const body = error(err, id);
+    req.addTrailers({
+      'Lambda-Runtime-Function-Error-Type': err instanceof Error ? err.name : 'Error',
+      'Lambda-Runtime-Function-Error-Body': Buffer.from(body).toString('base64'),
+    });
+  }
+  req.end();
+  await response;
 }
 let handler;
 try {
@@ -89,9 +145,12 @@ while (true) {
         getRemainingTimeInMillis: () => Math.max(0, Number(headers['lambda-runtime-deadline-ms']) - Date.now()),
         done: callback, succeed: value => callback(null, value), fail: reject,
       };
-      const result = handler(JSON.parse(body), context, callback);
+      const result = streamingHandlers.has(handler)
+        ? streamResponse(handler, JSON.parse(body), context, id)
+        : handler(JSON.parse(body), context, callback);
       if (result && typeof result.then === 'function') result.then(resolve, reject);
     });
+    if (streamingHandlers.has(handler)) continue;
     output = JSON.stringify(result === undefined ? null : result);
     action = 'response';
   } catch (err) {

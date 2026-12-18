@@ -254,6 +254,7 @@ impl Event {
                         None,
                         false,
                         &self.id,
+                        None,
                         || {
                             // Persist an attempt only after concurrency admission, before
                             // starting code. Throttled events have not executed an attempt.

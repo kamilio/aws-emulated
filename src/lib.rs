@@ -59,7 +59,7 @@ pub use store::Store;
 
 #[cfg(any(feature = "cli", feature = "sqs", feature = "apigateway", feature = "ec2", feature = "sts"))]
 pub mod protocol;
-#[cfg(any(feature = "logs", feature = "kinesis", feature = "s3"))]
+#[cfg(any(feature = "logs", feature = "kinesis", feature = "s3", feature = "lambda"))]
 mod eventstream;
 
 #[cfg(feature = "pipes")]

@@ -152,6 +152,7 @@ impl Invocation {
                 self.context,
                 self.logs,
                 request_id,
+                None,
                 || Ok(()),
             )
             .await

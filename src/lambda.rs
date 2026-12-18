@@ -30,14 +30,15 @@ pub use events::{claim_event, recover_events};
 pub use urls::Urls;
 mod mappings;
 mod runtime;
+mod streaming;
 use crate::{Context, Error, Store};
 use axum::{
     body::Bytes,
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use base64::Engine;
 pub use mappings::{claim_mapping, recover_mappings};
+use base64::Engine;
 #[cfg(any(feature = "sqs", feature = "discovery"))]
 pub use mappings::deliver_settlements;
 pub use runtime::Runtimes;
@@ -46,6 +47,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const API_PREFIXES: &[&str] = &[
+    "/2014-11-13/",
+    "/2021-11-15/",
     "/2015-03-31/",
     "/2016-08-19/",
     "/2017-03-31/",
@@ -90,7 +93,7 @@ pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub async fn handle(
     store: &Store,
-    runtimes: &Runtimes,
+    runtimes: &std::sync::Arc<Runtimes>,
     urls: &Urls,
     ctx: &Context,
     method: &Method,
@@ -104,9 +107,13 @@ pub async fn handle(
         ctx.resolve_credentials(store, headers, uri)?;
         let parts = path_parts(uri)?;
         if parts.len() == 4
-            && parts[0] == "2015-03-31"
             && parts[1] == "functions"
-            && parts[3] == "invocations"
+            && matches!(
+                (parts[0].as_str(), parts[3].as_str()),
+                ("2015-03-31", "invocations")
+                    | ("2014-11-13", "invoke-async")
+                    | ("2021-11-15", "response-streaming-invocations")
+            )
             && *method == Method::POST
         {
             let query: std::collections::BTreeMap<_, _> =
@@ -117,10 +124,20 @@ pub async fn handle(
                 resolve(&ctx, &parts[2], query.get("Qualifier").map(String::as_str))?;
             let (config, code, _) = load(&*store.lock()?, &ctx, &name, &version, true)?;
             let header = |key| headers.get(key).and_then(|v| v.to_str().ok());
-            let invocation_type = header("x-amz-invocation-type").unwrap_or("RequestResponse");
+            let streaming = parts[3] == "response-streaming-invocations";
+            let invocation_type = if parts[3] == "invoke-async" {
+                "Event"
+            } else {
+                header("x-amz-invocation-type").unwrap_or("RequestResponse")
+            };
+            if streaming && headers.contains_key("x-amz-tenant-id") {
+                return Err(invalid("Tenant isolation is not supported"));
+            }
             match invocation_type {
-                "DryRun" => return Ok(StatusCode::NO_CONTENT.into_response()),
-                "Event" | "RequestResponse" => {}
+                "DryRun" if !streaming => return Ok(StatusCode::NO_CONTENT.into_response()),
+                "DryRun" => {}
+                "Event" if !streaming => {}
+                "RequestResponse" => {}
                 _ => return Err(invalid("Invalid invocation type")),
             }
             let logs = match header("x-amz-log-type").unwrap_or("None") {
@@ -180,6 +197,30 @@ pub async fn handle(
             } else {
                 None
             };
+            if invocation_type == "DryRun" {
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            if streaming {
+                let runtimes = runtimes.clone();
+                let id = request_id.clone();
+                let version = config["Version"].as_str().expect("version").to_owned();
+                return streaming::response(&version, logs, async move |stream| {
+                    runtimes
+                        .invoke(
+                            &ctx,
+                            &config,
+                            &code,
+                            payload,
+                            client_context,
+                            logs,
+                            &id,
+                            Some(stream),
+                            || Ok(()),
+                        )
+                        .await
+                })
+                .await;
+            }
             let output = runtimes
                 .invoke(
                     &ctx,
@@ -189,6 +230,7 @@ pub async fn handle(
                     client_context,
                     logs,
                     &request_id,
+                    None,
                     || Ok(()),
                 )
                 .await?;
