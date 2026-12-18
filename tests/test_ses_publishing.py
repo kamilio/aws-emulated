@@ -107,3 +107,26 @@ def test_bulk_publishes_only_accepted_entries_with_per_message_tags(emulator):
     assert {row['messageId']:row['tags']['stage'] for row in received} == {
         result[0]['MessageId']:['first'], result[2]['MessageId']:['second']}
     assert not sqs.receive_message(QueueUrl=url, WaitTimeSeconds=1).get('Messages')
+
+
+def test_custom_verification_send_publishes_configured_event(emulator):
+    from test_ses_verification import template
+
+    _, endpoint, api = setup_mail(emulator)
+    events, sqs = client(endpoint, 'events'), client(endpoint, 'sqs')
+    url, arn = queue(sqs, 'verification')
+    rule(events, pattern={'source': ['aws.ses']})
+    assert events.put_targets(Rule='orders', Targets=[{'Id': 'mail', 'Arn': arn}])['FailedEntryCount'] == 0
+    configure(api, 'bus', ['SEND'], EventBridgeDestination={
+        'EventBusArn': 'arn:aws:events:us-east-1:000000000000:event-bus/default'})
+    data = template('welcome')
+    api.create_custom_verification_email_template(**data)
+    sent = client(endpoint, 'ses').send_custom_verification_email(
+        EmailAddress='new@example.org', TemplateName='welcome', ConfigurationSetName='local')
+    event = json.loads(messages(sqs, url, count=1)[0]['Body'])
+    assert event['detail-type'] == 'Email Sent'
+    mail = event['detail']['mail']
+    assert mail['messageId'] == sent['MessageId']
+    assert mail['destination'] == ['new@example.org']
+    assert mail['tags']['ses:configuration-set'] == ['local']
+    assert data['TemplateContent'] not in str(event)

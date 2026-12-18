@@ -311,6 +311,18 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
                 _ => return Err(Error::unsupported("SES configuration set setting")),
             }
         }
+        ("POST", ["custom-verification-email-templates"]) => "CreateCustomVerificationEmailTemplate",
+        ("GET", ["custom-verification-email-templates"]) => "ListCustomVerificationEmailTemplates",
+        (method, ["custom-verification-email-templates", name]) => {
+            input["TemplateName"] = json!(name);
+            match method {
+                "GET" => "GetCustomVerificationEmailTemplate",
+                "PUT" => "UpdateCustomVerificationEmailTemplate",
+                "DELETE" => "DeleteCustomVerificationEmailTemplate",
+                _ => return Err(Error::unsupported("SES custom verification template method")),
+            }
+        }
+        ("POST", ["outbound-custom-verification-emails"]) => "SendCustomVerificationEmail",
         ("POST", ["templates"]) => "CreateEmailTemplate",
         ("GET", ["templates"]) => "ListEmailTemplates",
         (method, ["templates", name]) => {
@@ -422,6 +434,9 @@ pub fn http_context(
             let name = destination.as_object_mut().and_then(|v| v.remove("Name"))
                 .ok_or_else(|| invalid("EventDestination.Name is required"))?;
             input["EventDestinationName"] = name;
+        }
+        if action.contains("CustomVerificationEmail") {
+            input["_v2"] = json!(v2);
         }
         let mut output = handle(store, &ctx, &action, &input)?;
         if !v2 && action == "DescribeConfigurationSet" {

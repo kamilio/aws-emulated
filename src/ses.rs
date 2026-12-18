@@ -1,6 +1,7 @@
 //! Persistent SES identities, templates and captured local mail.
 mod wire;
 mod receipts;
+mod verification;
 mod bulk;
 mod cognito;
 mod tenants;
@@ -208,7 +209,16 @@ fn list(db: &Connection, ctx: &Context, kind: &str, input: &Value) -> Result<Val
         ))
     })? {
         let (name, document, created) = row?;
-        let document: Value = serde_json::from_str(&document)?;
+        let mut document: Value = serde_json::from_str(&document)?;
+        // Discard large message bodies before accumulating a page of summaries.
+        if kind == verification::KIND {
+            let fields = document.as_object_mut().unwrap();
+            fields.remove("TemplateContent");
+            fields.remove("Tags");
+        }
+        if input["_verifiedOnly"] == true && document["VerifiedForSendingStatus"] != true {
+            continue;
+        }
         if let Some(filter) = input["IdentityType"].as_str() {
             let matches = match filter {
                 "EmailAddress" => document["IdentityType"] == "EMAIL_ADDRESS",
@@ -255,6 +265,11 @@ pub fn dispatch(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
+        "CreateCustomVerificationEmailTemplate" | "UpdateCustomVerificationEmailTemplate"
+        | "GetCustomVerificationEmailTemplate" | "DeleteCustomVerificationEmailTemplate"
+        | "ListCustomVerificationEmailTemplates" | "SendCustomVerificationEmail" => {
+            verification::handle(db, ctx, action, input)
+        }
         "CloneReceiptRuleSet" | "CreateReceiptRule" | "CreateReceiptRuleSet"
         | "DeleteReceiptRule" | "DeleteReceiptRuleSet" | "DescribeActiveReceiptRuleSet"
         | "DescribeReceiptRule" | "DescribeReceiptRuleSet" | "ListReceiptRuleSets"
@@ -324,6 +339,10 @@ pub fn dispatch(
                 return Err(Error::unsupported("SES custom DKIM signing attributes"));
             }
             let mut value = existing.unwrap_or_else(|| new_identity(id));
+            if key == "EmailAddress" {
+                value["VerifiedForSendingStatus"] = json!(true);
+                value["VerificationStatus"] = json!("SUCCESS");
+            }
             if action == "CreateEmailIdentity" {
                 value["Tags"] = tags(input.get("Tags"))?;
                 if let Some(configuration) = input.get("ConfigurationSetName") {
@@ -366,6 +385,7 @@ pub fn dispatch(
             let mut query = input.clone();
             if action == "ListVerifiedEmailAddresses" {
                 query["IdentityType"] = json!("EmailAddress");
+                query["_verifiedOnly"] = json!(true);
             }
             let mut page = list(db, ctx, "identity", &query)?;
             let items = page.as_object_mut().unwrap().remove("Items").unwrap();
@@ -374,7 +394,15 @@ pub fn dispatch(
                 "ListVerifiedEmailAddresses" => "VerifiedEmailAddresses",
                 _ => "EmailIdentities",
             };
-            page[key]=json!(items.as_array().unwrap().iter().map(|v|if action=="ListEmailIdentities"{json!({"IdentityName":v["Name"],"IdentityType":v["Document"]["IdentityType"],"SendingEnabled":true,"VerificationStatus":"SUCCESS"})}else{v["Name"].clone()}).collect::<Vec<_>>());
+            page[key] = json!(items.as_array().unwrap().iter().map(|row| {
+                let doc = &row["Document"];
+                if action == "ListEmailIdentities" {
+                    json!({"IdentityName":row["Name"],"IdentityType":doc["IdentityType"],
+                        "SendingEnabled":doc["VerifiedForSendingStatus"],"VerificationStatus":doc["VerificationStatus"]})
+                } else {
+                    row["Name"].clone()
+                }
+            }).collect::<Vec<_>>());
             Ok(page)
         }
         "GetIdentityVerificationAttributes"
@@ -396,7 +424,11 @@ pub fn dispatch(
                 };
                 let record = match action {
                     "GetIdentityVerificationAttributes" => {
-                        json!({"VerificationStatus":"Success","VerificationToken":value["VerificationToken"]})
+                        if value["VerificationStatus"] == "PENDING" {
+                            json!({"VerificationStatus":"Pending"})
+                        } else {
+                            json!({"VerificationStatus":"Success","VerificationToken":value["VerificationToken"]})
+                        }
                     }
                     "GetIdentityDkimAttributes" => {
                         json!({"DkimEnabled":value["DkimAttributes"]["SigningEnabled"],"DkimVerificationStatus":"Success","DkimTokens":value["DkimAttributes"]["Tokens"]})
@@ -747,7 +779,7 @@ pub fn dispatch(
             let (kind, n) = supplied
                 .strip_prefix(&prefix)
                 .and_then(|s| s.split_once('/'))
-                .filter(|(k, _)| ["identity", "configuration-set", "template", "tenant", "multi-region-endpoint", "contact-list"].contains(k))
+                .filter(|(k, _)| ["identity", "configuration-set", "template", verification::KIND, "tenant", "multi-region-endpoint", "contact-list"].contains(k))
                 .ok_or_else(|| invalid("Invalid resource ARN"))?;
             let n=if kind=="tenant" {n.split_once('/').map(|(name,_)|name).ok_or_else(||invalid("Invalid tenant ARN"))?}else{n};
             let mut v = load(db, ctx, kind, n)?;
@@ -847,6 +879,7 @@ fn verified(db: &Connection, ctx: &Context, address: &str) -> Result<Option<(Val
     }
     for n in names {
         match load(db, ctx, "identity", &n) {
+            Ok(v) if v["VerifiedForSendingStatus"] == false => continue,
             Ok(v) => return Ok(Some((v,n))),
             Err(e) if e.code == "NotFoundException" => {}
             Err(e) => return Err(e),
