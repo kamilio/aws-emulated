@@ -4,6 +4,7 @@ use aws_mock::ec2_catalog::{
 };
 pub(super) mod credits;
 mod images;
+pub(super) mod maintenance;
 mod snapshots;
 #[cfg(any(feature = "logs", feature = "discovery"))]
 mod logging;
@@ -449,6 +450,8 @@ pub fn handles(action: &str) -> bool {
                 | "DescribeInstanceAttribute"
                 | "ModifyInstanceAttribute"
                 | "ModifyInstanceCapacityReservationAttributes"
+                | "ModifyInstanceMaintenanceOptions"
+                | "ModifyInstanceEventStartTime"
                 | "ModifyInstanceCpuOptions"
                 | "MonitorInstances"
                 | "UnmonitorInstances"
@@ -561,6 +564,8 @@ pub async fn handle(
             super::metadata::control_discovered(app, ctx, action, input).await
         }
         "ModifyInstanceAttribute"
+        | "ModifyInstanceMaintenanceOptions"
+        | "ModifyInstanceEventStartTime"
         | "ModifyInstanceCpuOptions"
         | "ModifyInstanceCreditSpecification"
         | "ModifyDefaultCreditSpecification"
@@ -630,6 +635,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
                 }
                 let mut instance: Value = serde_json::from_str(&document)?;
                 instance["enclaveOptions"] = json!({"enabled":false});
+                maintenance::defaults(&mut instance);
                 aws_mock::ec2_catalog::refresh_dns(&db, ctx, "instance", &mut instance)?;
                 instances.push(instance);
             }
@@ -731,6 +737,7 @@ async fn launch(
     })?;
     let cpu = types::options(&Value::Null, input, "CpuOptions.", Some(kind))?;
     let credits = credits::launch(input, Some(instance_type))?;
+    let maintenance = maintenance::launch(input)?;
     let capacity = super::reservations::specification(input)?;
     let capacity_group =
         super::reservations::group_members(app, ctx, &capacity, None, true).await?;
@@ -986,7 +993,7 @@ async fn launch(
                     text(&interface, "networkInterfaceId"),
                     &interface,
                 )?;
-                let mut instance = json!({"instanceId":id,"reservationId":reservation,"amiLaunchIndex":index,"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":interface["sourceDestCheck"],"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":{"autoRecovery":"default"},"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":cpu,"tagSet":tags(input,"instance")?});
+                let mut instance = json!({"instanceId":id,"reservationId":reservation,"amiLaunchIndex":index,"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":interface["sourceDestCheck"],"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":maintenance,"privateDnsNameOptions":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false},"cpuOptions":cpu,"tagSet":tags(input,"instance")?});
                 if fleet.is_some_and(|(_, _, lifecycle)| lifecycle == "spot") {
                     instance["instanceLifecycle"] = json!("spot");
                 }
@@ -1668,6 +1675,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             let mut reservations: BTreeMap<String, Vec<Value>> = BTreeMap::new();
             for mut instance in instances {
                 instance["enclaveOptions"] = json!({"enabled":false});
+                maintenance::defaults(&mut instance);
                 for interface in instance["networkInterfaceSet"]
                     .as_array_mut()
                     .into_iter()
@@ -1920,13 +1928,9 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
             save_attributes(&tx, ctx, id, &attrs)?;
             json!({"return":true})
         }
-        "DescribeInstanceStatus" => {
-            let mut instances = selected(&tx, ctx, "instance", "InstanceId", input)?;
-            if input["IncludeAllInstances"] != "true" {
-                instances.retain(|i| i["instanceState"]["name"] == "running");
-            }
-            json!({"instanceStatusSet":instances.iter().map(|i|json!({"instanceId":i["instanceId"],"availabilityZone":i["placement"]["availabilityZone"],"instanceState":i["instanceState"],"instanceStatus":{"status":if i["instanceState"]["name"]=="running"{"ok"}else{"not-applicable"},"details":[]},"systemStatus":{"status":if i["instanceState"]["name"]=="running"{"ok"}else{"not-applicable"},"details":[]}})).collect::<Vec<_>>()})
-        }
+        "DescribeInstanceStatus" => maintenance::status(&tx, ctx, input)?,
+        "ModifyInstanceMaintenanceOptions" => maintenance::modify(&tx, ctx, input)?,
+        "ModifyInstanceEventStartTime" => maintenance::reschedule(&tx, ctx, input)?,
         "DescribeInstanceCreditSpecifications"
         | "ModifyInstanceCreditSpecification"
         | "GetDefaultCreditSpecification"

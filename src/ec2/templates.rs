@@ -161,6 +161,7 @@ fn validate_data(
                 | "IamInstanceProfile"
                 | "MetadataOptions"
                 | "Monitoring"
+                | "MaintenanceOptions"
                 | "Placement"
                 | "DisableApiStop"
                 | "DisableApiTermination"
@@ -193,6 +194,7 @@ fn validate_data(
     }
     super::instances::credits::launch(data, data["InstanceType"].as_str())?;
     super::reservations::specification(data)?;
+    super::instances::maintenance::launch(data)?;
     for interface in indexed(data, "NetworkInterface") {
         connection_tracking(&Value::Null, &interface)?;
     }

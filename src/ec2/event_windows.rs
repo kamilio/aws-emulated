@@ -1,4 +1,5 @@
 use super::*;
+mod notifications;
 
 const KIND: &str = "instance-event-window";
 const DAYS: [&str; 7] = [
@@ -14,7 +15,10 @@ const DAYS: [&str; 7] = [
 pub(super) fn handles(action: &str) -> bool {
     matches!(
         action,
-        "CreateInstanceEventWindow"
+        "RegisterInstanceEventNotificationAttributes"
+            | "DeregisterInstanceEventNotificationAttributes"
+            | "DescribeInstanceEventNotificationAttributes"
+            | "CreateInstanceEventWindow"
             | "ModifyInstanceEventWindow"
             | "DeleteInstanceEventWindow"
             | "DescribeInstanceEventWindows"
@@ -130,6 +134,9 @@ pub(super) fn control(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if action.ends_with("InstanceEventNotificationAttributes") {
+        return notifications::control(db, ctx, action, input);
+    }
     if action == "DescribeInstanceEventWindows" {
         return describe(db, ctx, input);
     }
