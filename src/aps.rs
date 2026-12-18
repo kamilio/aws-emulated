@@ -14,9 +14,11 @@ use serde_json::{Value, json};
 mod alertmanager;
 mod authorization;
 mod configuration;
+mod detectors;
 
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS aps_workspaces(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
+        CREATE TABLE IF NOT EXISTS aps_detectors(account TEXT NOT NULL,region TEXT NOT NULL,workspace TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,workspace,id),FOREIGN KEY(account,region,workspace) REFERENCES aps_workspaces(account,region,id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS aps_namespaces(account TEXT NOT NULL,region TEXT NOT NULL,workspace TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,workspace,name),FOREIGN KEY(account,region,workspace) REFERENCES aps_workspaces(account,region,id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS aps_alertmanager(account TEXT NOT NULL,region TEXT NOT NULL,workspace TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,workspace),FOREIGN KEY(account,region,workspace) REFERENCES aps_workspaces(account,region,id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS aps_logging(account TEXT NOT NULL,region TEXT NOT NULL,workspace TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,workspace),FOREIGN KEY(account,region,workspace) REFERENCES aps_workspaces(account,region,id) ON DELETE CASCADE);
@@ -111,7 +113,12 @@ fn arn(ctx: &Context, resource: &str) -> String {
         ctx.account
     )
 }
-fn resource_ids<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, Option<&'a str>), Error> {
+#[derive(Clone, Copy)]
+enum Child<'a> {
+    Namespace(&'a str),
+    Detector(&'a str),
+}
+fn resource_ids<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, Option<Child<'a>>), Error> {
     let prefix = arn(ctx, "");
     let resource = value.strip_prefix(&prefix).ok_or_else(|| {
         invalid("The resource ARN does not belong to this AMP account and region")
@@ -122,17 +129,17 @@ fn resource_ids<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, Option<&'
     {
         return Ok((id, None));
     }
-    if let Some((id, name)) = resource
-        .strip_prefix("rulegroupsnamespace/")
-        .and_then(|v| v.split_once('/'))
+    if let Some((kind, rest)) = resource.split_once('/')
+        && let Some((id, name)) = rest.split_once('/')
+        && !id.is_empty() && !name.is_empty() && !name.contains('/')
     {
-        if !id.is_empty() && !name.is_empty() && !name.contains('/') {
-            return Ok((id, Some(name)));
+        match kind {
+            "rulegroupsnamespace" => return Ok((id, Some(Child::Namespace(name)))),
+            "anomalydetector" => return Ok((id, Some(Child::Detector(name)))),
+            _ => {}
         }
     }
-    Err(invalid(
-        "Tags require a workspace or rule groups namespace ARN",
-    ))
+    Err(invalid("Expected a workspace, rule groups namespace or anomaly detector ARN"))
 }
 fn workspace(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     let raw: Option<String> = db
@@ -152,9 +159,8 @@ fn namespace(db: &Connection, ctx: &Context, id: &str, name: &str) -> Result<Val
 fn now() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }
-fn creation(doc: &Value, workspace: bool) -> Value {
+fn creation(doc: &Value, field: &str) -> Value {
     let mut output = json!({"arn":doc["arn"],"status":doc["status"],"tags":doc["tags"]});
-    let field = if workspace { "workspaceId" } else { "name" };
     output[field] = doc[field].clone();
     if let Some(value) = doc.get("kmsKeyArn") {
         output["kmsKeyArn"] = value.clone();
@@ -163,6 +169,7 @@ fn creation(doc: &Value, workspace: bool) -> Value {
 }
 fn list(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let is_workspace = action == "ListWorkspaces";
+    let detector = action == "ListAnomalyDetectors";
     let id = if is_workspace {
         ""
     } else {
@@ -171,7 +178,7 @@ fn list(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
     if !is_workspace {
         workspace(db, ctx, id)?;
     }
-    let prefix = optional(input, if is_workspace { "alias" } else { "name" })?.unwrap_or("");
+    let prefix = optional(input, if is_workspace || detector { "alias" } else { "name" })?.unwrap_or("");
     let prefix = if is_workspace { prefix.trim() } else { prefix };
     let limit = input
         .get("maxResults")
@@ -202,6 +209,8 @@ fn list(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
     };
     let rows = if is_workspace {
         db.prepare("SELECT document FROM aps_workspaces WHERE account=?1 AND region=?2 AND id>?3 AND (?4='' OR substr(json_extract(document,'$.alias'),1,length(?4))=?4) ORDER BY id LIMIT ?5")?.query_map(params![ctx.account,ctx.region,after,prefix,(limit+1) as i64],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
+    } else if detector {
+        db.prepare("SELECT document FROM aps_detectors WHERE account=?1 AND region=?2 AND workspace=?3 AND id>?4 AND (?5='' OR json_extract(document,'$.alias')=?5) ORDER BY id LIMIT ?6")?.query_map(params![ctx.account,ctx.region,id,after,prefix,(limit+1) as i64],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
     } else {
         db.prepare("SELECT document FROM aps_namespaces WHERE account=?1 AND region=?2 AND name>?3 AND substr(name,1,length(?4))=?4 AND workspace=?5 ORDER BY name LIMIT ?6")?.query_map(params![ctx.account,ctx.region,after,prefix,id,(limit+1) as i64],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
     };
@@ -210,12 +219,19 @@ fn list(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
     let mut last = String::new();
     for raw in rows.into_iter().take(limit) {
         let mut doc: Value = serde_json::from_str(&raw)?;
-        last = required(&doc, if is_workspace { "workspaceId" } else { "name" })?.to_owned();
+        last = required(&doc, if detector { "anomalyDetectorId" } else if is_workspace { "workspaceId" } else { "name" })?.to_owned();
         doc.as_object_mut().expect("resource").remove("data");
+        if detector {
+            for key in ["configuration","evaluationIntervalInSeconds","missingDataAction","labels"] {
+                doc.as_object_mut().unwrap().remove(key);
+            }
+        }
         items.push(doc);
     }
     let mut output = json!({});
-    output[if is_workspace {
+    output[if detector {
+        "anomalyDetectors"
+    } else if is_workspace {
         "workspaces"
     } else {
         "ruleGroupsNamespaces"
@@ -287,7 +303,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                 if let Some(kms) = kms {
                     doc["kmsKeyArn"] = json!(kms);
                 }
-                let response = creation(&doc, true);
+                let response = creation(&doc, "workspaceId");
                 tx.execute(
                     "INSERT INTO aps_workspaces(account,region,id,document) VALUES(?1,?2,?3,?4)",
                     params![ctx.account, ctx.region, id, doc.to_string()],
@@ -304,7 +320,8 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             ));
             json!({"workspace":doc})
         }
-        "ListWorkspaces" | "ListRuleGroupsNamespaces" => list(&tx, ctx, action, input)?,
+        "CreateAnomalyDetector" | "PutAnomalyDetector" | "DeleteAnomalyDetector" | "DescribeAnomalyDetector" => detectors::handle(&tx, ctx, action, input)?,
+        "ListWorkspaces" | "ListRuleGroupsNamespaces" | "ListAnomalyDetectors" => list(&tx, ctx, action, input)?,
         "UpdateWorkspaceAlias" => {
             let id = required(input, "workspaceId")?;
             let mut doc = workspace(&tx, ctx, id)?;
@@ -340,7 +357,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             let now = now();
             let doc = json!({"name":name,"arn":arn(ctx,&format!("rulegroupsnamespace/{id}/{name}")),"status":{"statusCode":"ACTIVE"},"tags":tags,"data":data,"createdAt":now,"modifiedAt":now});
             tx.execute("INSERT INTO aps_namespaces(account,region,workspace,name,document) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,id,name,doc.to_string()])?;
-            creation(&doc, false)
+            creation(&doc, "name")
         }
         "DescribeRuleGroupsNamespace" => {
             json!({"ruleGroupsNamespace":namespace(&tx,ctx,required(input,"workspaceId")?,required(input,"name")?)?})
@@ -352,7 +369,7 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             doc["data"] = data(input)?;
             doc["modifiedAt"] = json!(now());
             tx.execute("UPDATE aps_namespaces SET document=?1 WHERE account=?2 AND region=?3 AND workspace=?4 AND name=?5",params![doc.to_string(),ctx.account,ctx.region,id,name])?;
-            creation(&doc, false)
+            creation(&doc, "name")
         }
         "DeleteRuleGroupsNamespace" => {
             let id = required(input, "workspaceId")?;
@@ -363,7 +380,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
         }
         "ListTagsForResource" | "TagResource" | "UntagResource" => {
             let (id, name) = resource_ids(ctx, required(input, "resourceArn")?)?;
-            let mut doc = if let Some(name) = name {
+            let mut doc = if let Some(Child::Detector(key)) = name {
+                detectors::load(&tx, ctx, id, key)?.ok_or_else(missing)?
+            } else if let Some(Child::Namespace(name)) = name {
                 namespace(&tx, ctx, id, name)?
             } else {
                 workspace(&tx, ctx, id)?
@@ -394,7 +413,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         doc["tags"].as_object_mut().expect("tags").remove(key);
                     }
                 }
-                if let Some(name) = name {
+                if let Some(Child::Detector(key)) = name {
+                    detectors::save(&tx, ctx, id, key, &doc)?;
+                } else if let Some(Child::Namespace(name)) = name {
                     tx.execute("UPDATE aps_namespaces SET document=?1 WHERE account=?2 AND region=?3 AND workspace=?4 AND name=?5",params![doc.to_string(),ctx.account,ctx.region,id,name])?;
                 } else {
                     tx.execute("UPDATE aps_workspaces SET document=?1 WHERE account=?2 AND region=?3 AND id=?4",params![doc.to_string(),ctx.account,ctx.region,id])?;
@@ -589,6 +610,17 @@ fn request(method: &Method, uri: &Uri, body: &Bytes) -> Result<(&'static str, Va
                 (&Method::GET, ["logging"]) => "DescribeLoggingConfiguration",
                 (&Method::PUT, ["logging"]) => "UpdateLoggingConfiguration",
                 (&Method::DELETE, ["logging"]) => "DeleteLoggingConfiguration",
+                (&Method::POST, ["anomalydetectors"]) => "CreateAnomalyDetector",
+                (&Method::GET, ["anomalydetectors"]) => "ListAnomalyDetectors",
+                (_, ["anomalydetectors", key]) => {
+                    input["anomalyDetectorId"] = json!(key);
+                    match *method {
+                        Method::GET => "DescribeAnomalyDetector",
+                        Method::PUT => "PutAnomalyDetector",
+                        Method::DELETE => "DeleteAnomalyDetector",
+                        _ => return Err(Error::unsupported("AMP detector method")),
+                    }
+                }
                 (&Method::POST, ["rulegroupsnamespaces"]) => "CreateRuleGroupsNamespace",
                 (&Method::GET, ["rulegroupsnamespaces"]) => "ListRuleGroupsNamespaces",
                 (_, ["rulegroupsnamespaces", name]) => {
@@ -615,6 +647,9 @@ fn response(action: &str, result: Result<Value, Error>) -> Response {
                 "UpdateWorkspaceAlias" => StatusCode::NO_CONTENT,
                 "CreateWorkspace"
                 | "DeleteWorkspace"
+                | "CreateAnomalyDetector"
+                | "PutAnomalyDetector"
+                | "DeleteAnomalyDetector"
                 | "CreateRuleGroupsNamespace"
                 | "PutRuleGroupsNamespace"
                 | "DeleteRuleGroupsNamespace"

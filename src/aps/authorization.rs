@@ -148,6 +148,8 @@ pub(super) fn check(
             resource_ids(ctx, value)?;
             value.to_owned()
         }
+        "DescribeAnomalyDetector" | "PutAnomalyDetector" | "DeleteAnomalyDetector" =>
+            arn(ctx, &format!("anomalydetector/{}/{}", required(input, "workspaceId")?, required(input, "anomalyDetectorId")?)),
         "CreateRuleGroupsNamespace"
         | "DescribeRuleGroupsNamespace"
         | "PutRuleGroupsNamespace"
@@ -169,11 +171,13 @@ pub(super) fn check(
         Value::Null
     } else {
         let (id, name) = resource_ids(ctx, &resource)?;
-        let document: Option<String> = if let Some(name) = name {
-            db.query_row("SELECT document FROM aps_namespaces WHERE account=?1 AND region=?2 AND workspace=?3 AND name=?4",params![ctx.account,ctx.region,id,name],|r|r.get(0)).optional()?
+        let document: Option<String> = if let Some(Child::Detector(key)) = name {
+            db.query_row("SELECT json_extract(document,'$.tags') FROM aps_detectors WHERE account=?1 AND region=?2 AND workspace=?3 AND id=?4",params![ctx.account,ctx.region,id,key],|r|r.get(0)).optional()?
+        } else if let Some(Child::Namespace(name)) = name {
+            db.query_row("SELECT json_extract(document,'$.tags') FROM aps_namespaces WHERE account=?1 AND region=?2 AND workspace=?3 AND name=?4",params![ctx.account,ctx.region,id,name],|r|r.get(0)).optional()?
         } else {
             db.query_row(
-                "SELECT document FROM aps_workspaces WHERE account=?1 AND region=?2 AND id=?3",
+                "SELECT json_extract(document,'$.tags') FROM aps_workspaces WHERE account=?1 AND region=?2 AND id=?3",
                 params![ctx.account, ctx.region, id],
                 |r| r.get(0),
             )
@@ -182,7 +186,6 @@ pub(super) fn check(
         document
             .map(|s| serde_json::from_str::<Value>(&s))
             .transpose()?
-            .map(|v| v["tags"].clone())
             .unwrap_or(Value::Null)
     };
     if let Some(tags) = resource_tags.as_object() {
@@ -197,7 +200,7 @@ pub(super) fn check(
     if !iam_policy::grants(&snapshot, ctx, &operation, &resource, &context, &Value::Null, false)? {
         return Err(denied(ctx, &operation, &resource));
     }
-    if matches!(action, "CreateWorkspace" | "CreateRuleGroupsNamespace")
+    if matches!(action, "CreateWorkspace" | "CreateRuleGroupsNamespace" | "CreateAnomalyDetector")
         && input["tags"].as_object().is_some_and(|v| !v.is_empty())
     {
         if !iam_policy::grants(&snapshot, ctx, "aps:TagResource", &resource, &context, &Value::Null, false)? {
