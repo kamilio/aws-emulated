@@ -131,7 +131,7 @@ pub(super) async fn dispatch(
     Ok(json!({(response):public(doc)}))
 }
 
-fn snapshot(ctx: &Context, source: &Value, name: &str, tags: Value) -> Value {
+pub(super) fn snapshot(ctx: &Context, source: &Value, name: &str, tags: Value) -> Value {
     let now = chrono::Utc::now().to_rfc3339();
     if source.get("DBClusterArn").is_some() {
         return json!({"DBClusterSnapshotIdentifier":name,"DBClusterSnapshotArn":arn(ctx,"cluster-snapshot",name),
@@ -764,6 +764,12 @@ fn remove(store: &Store, runtime: &Databases, ctx: &Context, doc: &Value) -> Res
 
 pub(super) fn guard_source(db: &Connection, ctx: &Context, source: &Value) -> Result<(), Error> {
     let cluster = source.get("DBClusterArn").is_some();
+    if cluster && list(db, ctx, "cluster-group-snapshot")?.iter().any(|group| {
+        group["Status"] == "creating" && group["Local"]["Members"].as_array().is_some_and(|members|
+            members.iter().any(|member| member["Local"]["SourceId"] == source["Local"]["Id"]))
+    }) {
+        return Err(Error::new("InvalidDBClusterStateFault", "A group snapshot is still capturing this cluster"));
+    }
     if list(
         db,
         ctx,

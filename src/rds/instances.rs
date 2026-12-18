@@ -31,6 +31,8 @@ mod platform;
 pub(crate) use platform::VERSION as SERVERLESS_V2_PLATFORM_VERSION;
 mod mysql;
 mod clusters;
+pub(super) mod cluster_groups;
+mod group_snapshots;
 mod branches;
 mod capacity;
 mod backtrack;
@@ -334,6 +336,7 @@ impl Databases {
         }
         global::recover(self, store, &mut live).await?;
         clusters::recover(self, store, &mut live).await?;
+        group_snapshots::reconcile(self, store).await?;
         branches::reconcile(self, store, &mut live, true).await?;
         blue_green::recover(self, store, &mut live).await?;
         members::reconcile(self, store, &mut live, true).await?;
@@ -474,6 +477,7 @@ impl Databases {
         global::recover(self, store, &mut live).await?;
         branches::reconcile(self, store, &mut live, false).await?;
         clusters::delete_pending(self, store, &mut live).await?;
+        group_snapshots::reconcile(self, store).await?;
         members::reconcile(self, store, &mut live, false).await?;
         backups::cleanup(store, self)?;
         history::reconcile(self, store).await?;
@@ -1036,6 +1040,20 @@ pub async fn dispatch_discovered(
     if global::is_action(action) {return global::dispatch(store,databases,ctx,action,input).await;}
     if matches!(action, "CreateBranch" | "DeleteBranch" | "DescribeBranches") {
         return branches::dispatch(store, databases, ctx, action, input).await;
+    }
+    if matches!(action, "CreateDBClusterGroupSnapshot" | "DescribeDBClusterGroupSnapshots" |
+        "DeleteDBClusterGroupSnapshot" | "RestoreDBClusterGroupFromSnapshot") {
+        let _live = databases.children.lock().await;
+        return group_snapshots::dispatch(store, databases, ctx, action, input).await;
+    }
+    if matches!(action, "CreateDBClusterGroup" | "DescribeDBClusterGroups" | "ModifyDBClusterGroup" |
+        "DeleteDBClusterGroup" | "AddDBClusterToDBClusterGroup" | "RemoveDBClusterFromDBClusterGroup") {
+        let _live = databases.children.lock().await;
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        let result = cluster_groups::dispatch(&tx, ctx, action, input)?;
+        tx.commit()?;
+        return Ok(result);
     }
     if clusters::is_action(action) {
         return clusters::dispatch(store, databases, ctx, action, input, import.as_ref(), #[cfg(feature = "discovery")] services).await;

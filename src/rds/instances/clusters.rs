@@ -94,7 +94,7 @@ fn persist(store: &Store, ctx: &Context, doc: &Value) -> Result<(), Error> {
         doc,
     )
 }
-fn create(
+pub(super) fn create(
     db: &Connection,
     runtime: &Databases,
     ctx: &Context,
@@ -921,6 +921,9 @@ pub(super) async fn dispatch(
         if matches!(action,"DeleteDBCluster"|"StopDBCluster"|"StartDBCluster"|"FailoverDBCluster"|"ModifyDBCluster"|"RebootDBCluster") {
             let current=load(&*store.lock()?,ctx,"cluster",&cluster_name(ctx,required(input,"DBClusterIdentifier")?)?)?;
             regional::guard(&current, action)?;
+            if action == "DeleteDBCluster" && current.get("DBClusterGroupIdentifier").is_some() {
+                return Err(state_error("Remove the cluster from its group first"));
+            }
             if action == "DeleteDBCluster" {
                 if list(&*store.lock()?,ctx,"branch")?.iter().any(|doc| doc["RootArn"] == current["DBClusterArn"]) {
                     return Err(Error::new("InvalidDBClusterStateFault", "Delete the cluster's branches first"));
@@ -1082,6 +1085,12 @@ pub(super) async fn dispatch(
                     "PreferredBackupWindow" | "PreferredMaintenanceWindow" => {
                         doc[key] = json!(required(input, key)?)
                     }
+                    "DBClusterGroupUpgradeWave" => {
+                        if doc.get("DBClusterGroupIdentifier").is_none() {
+                            return Err(state_error("Upgrade waves require a cluster group"));
+                        }
+                        doc[key] = json!(cluster_groups::wave(input)?);
+                    }
                     "BacktrackWindow" => { backtrack::configure(input, &mut doc, false)?; }
                     "BackupRetentionPeriod" => { doc[key] = json!(crate::rds::backups::retention(input,1)?); }
                     "EngineVersion"
@@ -1119,6 +1128,9 @@ pub(super) async fn dispatch(
             capacity::configure(input,&mut doc)?;
             if let Some(scaling) = scaling(input, doc.get("ServerlessV2ScalingConfiguration"))? {
                 doc["ServerlessV2ScalingConfiguration"] = scaling;
+            }
+            if let Some(group) = text(&doc, "DBClusterGroupIdentifier") {
+                cluster_groups::validate_member(&load(&*store.lock()?, ctx, "cluster-group", group)?, &doc)?;
             }
             let credentials_changed = modify_credentials(store, runtime, ctx, input, &mut doc, #[cfg(feature = "discovery")] services).await?;
             if !credentials_changed && input.get("MasterUserPassword").is_some() {

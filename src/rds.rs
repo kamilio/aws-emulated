@@ -262,7 +262,10 @@ fn handle_checked(
             let global_context;
             let ctx=if kind=="global-cluster"{global_context=global::context(ctx);&global_context}else{ctx};
             let normalized;
-            let name = if matches!(kind, "auto-backup" | "cluster-auto-backup") {
+            let name = if kind == "cluster-group" {
+                normalized = instances::cluster_groups::identifier(&tx, ctx, resource_name)?;
+                normalized.as_str()
+            } else if matches!(kind, "auto-backup" | "cluster-auto-backup") {
                 normalized = name.to_lowercase();
                 normalized.as_str()
             } else { name };
@@ -412,6 +415,10 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
                 "DBClusterAutomatedBackupNotFoundFault"
             } else if kind == "auto-backup" || kind == "db-restore" {
                 "DBInstanceAutomatedBackupNotFound"
+            } else if kind == "cluster-group" {
+                "DBClusterGroupNotFound"
+            } else if kind == "cluster-group-snapshot" {
+                "DBClusterGroupSnapshotNotFound"
             } else if kind == "cluster-snapshot" {
                 "DBClusterSnapshotNotFoundFault"
             } else if kind == "snapshot" {
@@ -460,6 +467,10 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
                 "OptionGroupAlreadyExistsFault"
             } else if matches!(kind, "pg" | "cluster-pg") {
                 "DBParameterGroupAlreadyExists"
+            } else if kind == "cluster-group" {
+                "DBClusterGroupAlreadyExists"
+            } else if kind == "cluster-group-snapshot" {
+                "DBClusterGroupSnapshotAlreadyExists"
             } else if kind == "cluster-snapshot" {
                 "DBClusterSnapshotAlreadyExistsFault"
             } else if kind == "snapshot" {
@@ -523,7 +534,7 @@ fn public(mut document: Value) -> Value {
     }
     if let Some(map) = document.as_object_mut() {
         if let Some(tags) = map.remove("Tags")
-            && (map.contains_key("DBInstanceIdentifier") || map.contains_key("DBClusterIdentifier") || map.contains_key("BranchName"))
+            && (map.contains_key("DBInstanceIdentifier") || map.contains_key("DBClusterIdentifier") || map.contains_key("DBClusterGroupIdentifier") || map.contains_key("BranchName"))
             && !map.contains_key("DBClusterEndpointIdentifier")
             && let Some(tags) = tags.as_object()
         {
@@ -560,7 +571,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "branch" | "integration" | "shard-group" | "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup" | "ri" | "blue-green-deployment") || name.is_empty() {
+    if !matches!(kind, "branch" | "integration" | "shard-group" | "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-group" | "cluster-group-snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup" | "ri" | "blue-green-deployment") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))
@@ -633,6 +644,7 @@ fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
 }
 fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error> {
     let member = match prefix {
+        "MemberClusterOverrides" => "MemberClusterOverride",
         "Tags" => "Tag",
         "AdditionalEncryptionContext" => "entry",
         "EventCategories" => "EventCategory",

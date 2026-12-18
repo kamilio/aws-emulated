@@ -74,6 +74,9 @@ pub(super) async fn dispatch(
         } else {
             None
         };
+        if source.as_ref().is_some_and(|(_, doc)| doc.get("DBClusterGroupIdentifier").is_some()) {
+            return Err(clusters::state_error("Remove the cluster from its group first"));
+        }
         if source.is_some()
             && [
                 "Engine",

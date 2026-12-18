@@ -291,6 +291,9 @@ fn create(
     }
     if cluster["EngineMode"]=="serverless" { return Err(Error::new("InvalidDBClusterStateFault","Serverless v1 clusters manage capacity without DB instance members")); }
     let class = required(input, "DBInstanceClass")?;
+    if cluster.get("DBClusterGroupIdentifier").is_some() && class.starts_with("db.t") {
+        return Err(invalid("Cluster groups do not support burstable instances"));
+    }
     if class == "db.serverless" && cluster.get("ServerlessV2ScalingConfiguration").is_none() {
         return Err(Error::new("InvalidParameterCombination", "Configure the cluster ServerlessV2ScalingConfiguration before creating a db.serverless member"));
     }
@@ -643,6 +646,9 @@ pub(super) async fn dispatch(
                     clusters::boolean(input, key, false)?;
                 }
                 "DBInstanceClass" if value.as_str().is_some_and(|v| v.starts_with("db.")) => {
+                    if cluster.get("DBClusterGroupIdentifier").is_some() && value.as_str().is_some_and(|class| class.starts_with("db.t")) {
+                        return Err(invalid("Cluster groups do not support burstable instances"));
+                    }
                     if value == "db.serverless" && cluster.get("ServerlessV2ScalingConfiguration").is_none() {
                         return Err(Error::new("InvalidParameterCombination", "Configure the cluster ServerlessV2ScalingConfiguration before using db.serverless"));
                     }
