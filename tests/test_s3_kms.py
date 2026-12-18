@@ -130,6 +130,7 @@ def test_legacy_s3_schema_migrates_without_changing_objects(encrypted, emulator)
     process.terminate()
     process.wait(timeout=10)
     with sqlite3.connect(database) as db:
+        db.execute("DROP INDEX s3_objects_tiering")
         db.execute("ALTER TABLE s3_objects DROP COLUMN size")
         db.execute("ALTER TABLE s3_upload_parts DROP COLUMN size")
     emulator()
