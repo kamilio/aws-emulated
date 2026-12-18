@@ -147,11 +147,32 @@ pub(crate) async fn handle(
     if task["kind"] == "launch" {
         return Ok(json!({"instancesSet":[instance]}));
     }
-    if task["kind"] != "terminate" || request["InstanceId.1"] != iid {
+    if !matches!(task["kind"].as_str(), Some("terminate" | "start" | "stop"))
+        || request["InstanceId.1"] != iid
+    {
         return Err(Error::new(
             "InvalidParameterValue",
             "Invalid Auto Scaling instance operation",
         ));
+    }
+    if matches!(task["kind"].as_str(), Some("start" | "stop")) {
+        let starting = task["kind"] == "start";
+        let state = instance["instanceState"]["name"].as_str();
+        if (starting && matches!(state, Some("pending" | "running")))
+            || (!starting && matches!(state, Some("stopping" | "stopped")))
+        {
+            return Ok(json!({"instancesSet":[instance]}));
+        }
+        super::handle(
+            app,
+            ctx,
+            if starting { "StartInstances" } else { "StopInstances" },
+            &json!({"InstanceId.1":iid}),
+        )
+        .await?;
+        let db = app.store.lock()?;
+        let instance = load(&db, ctx, "instance", iid)?;
+        return Ok(json!({"instancesSet":[instance]}));
     }
     if instance["instanceState"]["name"] == "terminated" {
         return Ok(json!({}));

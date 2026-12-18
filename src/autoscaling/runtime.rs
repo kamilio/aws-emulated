@@ -25,7 +25,7 @@ pub(super) fn activity(
     id: &str,
     document: &Value,
 ) -> Result<(), Error> {
-    notifications::activity(db,ctx,name,document)?;
+    notifications::activity(db, ctx, name, document)?;
     db.execute("INSERT INTO autoscaling_activities(id,account,region,group_name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET document=excluded.document",params![id,ctx.account,ctx.region,name,document.to_string()])?;
     Ok(())
 }
@@ -54,6 +54,7 @@ fn prepare_launch(
             .as_array()
             .into_iter()
             .flatten()
+            .chain(internal["warm"].as_array().into_iter().flatten())
             .filter(|member| member["AvailabilityZone"] == zone["availabilityZone"])
             .count();
         let subnet_count = internal["subnets"]
@@ -114,8 +115,13 @@ fn prepare_launch(
         request[format!("TagSpecification.{tag_index}.Tag.{}.Value", index + 1)] =
             tag["Value"].clone();
     }
-    let slot = group["Instances"].as_array().into_iter().flatten()
-        .filter(|m| m["LifecycleState"] != "Standby").count() as i64 + 1;
+    let slot = group["Instances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["LifecycleState"] != "Standby")
+        .count() as i64
+        + 1;
     let warmup = internal["stepLaunches"]
         .as_array()
         .into_iter()
@@ -155,7 +161,12 @@ fn health_replacement(
     if internal["deleting"] == true
         || desired == 0
         || desired < pair["desired"].as_u64().unwrap_or(desired)
-        || (!pair.is_object() && members.iter().filter(|m|m["LifecycleState"] != "Standby").count() as u64 > desired)
+        || (!pair.is_object()
+            && members
+                .iter()
+                .filter(|m| m["LifecycleState"] != "Standby")
+                .count() as u64
+                > desired)
         || recovered
         || !launch_before_terminate(db, ctx)?
     {
@@ -347,9 +358,15 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         let owner = required(&group, "AutoScalingGroupARN")?.to_owned();
         // Preserve local members and in-flight work until EC2 returns. Empty
         // groups can still report launch failures and finish deletion.
-        if !remote && !cfg!(feature = "ec2")
+        if !remote
+            && !cfg!(feature = "ec2")
             && (internal.get("task").is_some()
-                || group["Instances"].as_array().is_some_and(|rows| !rows.is_empty()))
+                || group["Instances"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+                || internal["warm"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty()))
         {
             continue;
         }
@@ -426,11 +443,14 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                     removed.insert(id.to_owned());
                 }
                 Ok(instance) => {
-                    let target_unhealthy = member["LifecycleState"] != "Standby" && group["HealthCheckType"] == "ELB"
+                    let target_unhealthy = member["LifecycleState"] != "Standby"
+                        && group["HealthCheckType"] == "ELB"
                         && now - health_start(&internal, id)
                             >= group["HealthCheckGracePeriod"].as_i64().unwrap_or(0)
                         && targets::unhealthy(&tx, &ctx, &group, id, &checked)?;
-                    if member["LifecycleState"] != "Standby" && (instance["instanceState"]["name"] == "stopped" || target_unhealthy) {
+                    if member["LifecycleState"] != "Standby"
+                        && (instance["instanceState"]["name"] == "stopped" || target_unhealthy)
+                    {
                         member["HealthStatus"] = json!("Unhealthy");
                     }
                     member["InstanceType"] = instance["instanceType"].clone();
@@ -462,7 +482,10 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             }
         }
         group["Instances"] = json!(members);
-        let active_count = members.iter().filter(|m| m["LifecycleState"] != "Standby").count();
+        let active_count = members
+            .iter()
+            .filter(|m| m["LifecycleState"] != "Standby")
+            .count();
         if let Some(launches) = internal["stepLaunches"].as_array_mut() {
             launches.retain(|l| l["to"].as_i64().is_some_and(|to| to > active_count as i64));
         }
@@ -478,7 +501,49 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                 remote: false,
             }));
         }
-        if deleting && members.is_empty() {
+        let mut warm = internal["warm"].as_array().cloned().unwrap_or_default();
+        let mut alive = Vec::new();
+        for mut member in warm.drain(..) {
+            match catalog::resource(
+                &tx,
+                &ctx,
+                "instance",
+                required(&member, "InstanceId")?,
+                &checked,
+            ) {
+                Ok(instance)
+                    if matches!(
+                        text(&instance["instanceState"], "name"),
+                        "terminated" | "shutting-down"
+                    ) => {}
+                Err(error) if error.code == "InvalidInstanceID.NotFound" => {}
+                Err(error) => return Err(error),
+                Ok(instance) => {
+                    member["LifecycleState"] =
+                        json!(match text(&instance["instanceState"], "name") {
+                            "running" => "Warmed:Running",
+                            "stopped" => "Warmed:Stopped",
+                            _ => "Warmed:Pending",
+                        });
+                    alive.push(member);
+                }
+            }
+        }
+        warm = alive;
+        if group["WarmPoolConfiguration"].is_object() || internal["warm"].is_array() {
+            internal["warm"] = json!(warm);
+        }
+        if group["WarmPoolConfiguration"].is_object() {
+            group["WarmPoolSize"] = json!(warm.len());
+            if group["WarmPoolConfiguration"]["Status"] == "PendingDelete" && warm.is_empty() {
+                group
+                    .as_object_mut()
+                    .expect("group")
+                    .remove("WarmPoolConfiguration");
+                group.as_object_mut().expect("group").remove("WarmPoolSize");
+            }
+        }
+        if deleting && members.is_empty() && warm.is_empty() {
             tx.execute(
                 "DELETE FROM autoscaling_groups WHERE account=?1 AND region=?2 AND name=?3",
                 params![ctx.account, ctx.region, name],
@@ -537,12 +602,28 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             refresh =
                 health_replacement(&tx, &ctx, &group, &mut internal, unhealthy, now, &checked)?;
         }
-        let task = if let Some(intent) = refresh {
+        let pool = &group["WarmPoolConfiguration"];
+        let pool_enabled = pool.is_object() && pool["Status"] != "PendingDelete" && !deleting;
+        let pool_target = warm_pool::desired(&group) as usize;
+        let pool_running = pool["PoolState"] == "Running";
+        let reuse = pool_enabled && pool["InstanceReusePolicy"]["ReuseOnScaleIn"] == true;
+        let task = if !warm.is_empty()
+            && (!pool_enabled || (active_count >= desired && warm.len() > pool_target))
+            && (deleting || pool["Status"] == "PendingDelete" || !suspended(&group, "Terminate"))
+        {
+            let iid = required(&warm[0], "InstanceId")?;
+            Some(
+                json!({"kind":"terminate","id":id,"instance":iid,"warm":true,"request":{"InstanceId.1":iid}}),
+            )
+        } else if let Some(intent) = refresh {
             match text(&intent, "kind") {
                 "launch" => {
                     let mut selected = group.clone();
                     if intent["template"]["LaunchTemplateId"].is_string() {
-                        selected.as_object_mut().expect("group").remove("LaunchConfigurationName");
+                        selected
+                            .as_object_mut()
+                            .expect("group")
+                            .remove("LaunchConfigurationName");
                         selected["LaunchTemplate"] = intent["template"].clone();
                     }
                     match prepare_launch(&tx, &ctx, &selected, &internal, &id, now, &checked) {
@@ -585,18 +666,64 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                     member["LifecycleState"] = json!("Terminating");
                 }
             }
-            Some(json!({"kind":"terminate","id":id,"instance":iid,"request":{"InstanceId.1":iid}}))
-        } else if active_count < desired && !suspended(&group, "Launch") {
-            match prepare_launch(&tx, &ctx, &group, &internal, &id, now, &checked) {
-                Ok(task) => Some(task),
-                Err(error) => {
-                    let doc = json!({"ActivityId":id,"AutoScalingGroupName":name,"Description":"Launching an EC2 instance","Cause":"Desired capacity exceeds current capacity","StartTime":chrono::Utc::now().to_rfc3339(),"EndTime":chrono::Utc::now().to_rfc3339(),"StatusCode":"Failed","StatusMessage":error.message,"Progress":0,"Details":"{}"});
-                    activity(&tx, &ctx, &name, &id, &doc)?;
-                    internal["nextAttempt"] = json!(now + 10);
-                    save(&tx, &ctx, &group, &internal)?;
-                    tx.commit()?;
-                    continue;
+            if reuse
+                && !deleting
+                && unhealthy.is_none()
+                && abandoned.is_none()
+                && warm.len() < pool_target
+            {
+                Some(
+                    json!({"kind":if pool_running {"start"} else {"stop"},"id":id,"instance":iid,"reuse":true,"warm":true,"request":{"InstanceId.1":iid}}),
+                )
+            } else {
+                Some(
+                    json!({"kind":"terminate","id":id,"instance":iid,"request":{"InstanceId.1":iid}}),
+                )
+            }
+        } else if active_count < desired
+            && pool_enabled
+            && !warm.is_empty()
+            && !suspended(&group, "Launch")
+        {
+            let iid = required(&warm[0], "InstanceId")?;
+            Some(
+                json!({"kind":"start","id":id,"instance":iid,"promote":true,"request":{"InstanceId.1":iid}}),
+            )
+        } else if !suspended(&group, "Launch") {
+            if active_count >= desired
+                && pool_enabled
+                && let Some(member) = warm.iter().find(|m| {
+                    m["LifecycleState"]
+                        != if pool_running {
+                            "Warmed:Running"
+                        } else {
+                            "Warmed:Stopped"
+                        }
+                })
+            {
+                let iid = required(member, "InstanceId")?;
+                Some(
+                    json!({"kind":if pool_running {"start"} else {"stop"},"id":id,"instance":iid,"warm":true,"request":{"InstanceId.1":iid}}),
+                )
+            } else if active_count < desired || (pool_enabled && warm.len() < pool_target) {
+                match prepare_launch(&tx, &ctx, &group, &internal, &id, now, &checked) {
+                    Ok(mut task) => {
+                        if active_count >= desired {
+                            task["warm"] = json!(true);
+                        }
+                        Some(task)
+                    }
+                    Err(error) => {
+                        let doc = json!({"ActivityId":id,"AutoScalingGroupName":name,"Description":"Launching an EC2 instance","Cause":"Desired capacity exceeds current capacity","StartTime":chrono::Utc::now().to_rfc3339(),"EndTime":chrono::Utc::now().to_rfc3339(),"StatusCode":"Failed","StatusMessage":error.message,"Progress":0,"Details":"{}"});
+                        activity(&tx, &ctx, &name, &id, &doc)?;
+                        internal["nextAttempt"] = json!(now + 10);
+                        save(&tx, &ctx, &group, &internal)?;
+                        tx.commit()?;
+                        continue;
+                    }
                 }
+            } else {
+                None
             }
         } else {
             None
@@ -605,7 +732,7 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             let task = {
                 let mut task = task;
                 targets::reconcile(&tx, &ctx, &group, &mut internal, &checked)?;
-                if task["kind"] == "terminate" {
+                if task["kind"] == "terminate" || task["reuse"] == true {
                     task["readyAt"] = json!(targets::termination_deadline(
                         &tx,
                         &ctx,
@@ -617,7 +744,7 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                 }
                 task
             };
-            let held = if task["kind"] == "terminate" {
+            let held = if task["kind"] == "terminate" && task["warm"] != true {
                 lifecycle::begin(
                     &tx,
                     &ctx,
@@ -631,7 +758,7 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             } else {
                 false
             };
-            let doc = json!({"ActivityId":id,"AutoScalingGroupName":name,"Description":if task["kind"]=="launch"{"Launching an EC2 instance"}else{"Terminating an EC2 instance"},"Cause":if deleting{"Deleting the Auto Scaling group"}else{"Reconciling instance health and desired capacity"},"StartTime":chrono::Utc::now().to_rfc3339(),"StatusCode":"InProgress","Progress":0,"Details":"{}"});
+            let doc = json!({"ActivityId":id,"AutoScalingGroupName":name,"Description":match text(&task,"kind") {"launch"=>"Launching an EC2 instance","start"=>"Starting a warm pool instance","stop"=>"Stopping a warm pool instance",_=>"Terminating an EC2 instance"},"Cause":if deleting{"Deleting the Auto Scaling group"}else{"Reconciling instance health and desired capacity"},"StartTime":chrono::Utc::now().to_rfc3339(),"StatusCode":"InProgress","Progress":0,"Details":"{}"});
             activity(&tx, &ctx, &name, &id, &doc)?;
             internal["task"] = task.clone();
             save(&tx, &ctx, &group, &internal)?;
@@ -694,6 +821,43 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                 } else {
                     ec2::handle(app, &job.ctx, "RunInstances", &job.task["request"]).await
                 }
+            } else if job.task["kind"] == "start" || job.task["kind"] == "stop" {
+                let state = {
+                    let db = app.store.lock()?;
+                    ec2::load(&db, &job.ctx, "instance", text(&job.task, "instance"))
+                };
+                let wanted = if job.task["kind"] == "start" {
+                    "running"
+                } else {
+                    "stopped"
+                };
+                match state {
+                    Err(error) => Err(error),
+                    Ok(state)
+                        if state["instanceState"]["name"] == wanted
+                            || matches!(
+                                text(&state["instanceState"], "name"),
+                                "pending" | "stopping"
+                            ) =>
+                    {
+                        Ok(json!({"instancesSet":[state]}))
+                    }
+                    Ok(_) => {
+                        let action = if job.task["kind"] == "start" {
+                            "StartInstances"
+                        } else {
+                            "StopInstances"
+                        };
+                        match ec2::handle(app, &job.ctx, action, &job.task["request"]).await {
+                            Ok(_) => {
+                                let db = app.store.lock()?;
+                                ec2::load(&db, &job.ctx, "instance", text(&job.task, "instance"))
+                                    .map(|instance| json!({"instancesSet":[instance]}))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
             } else {
                 // Auto Scaling owns termination of its members; EC2 API termination
                 // protection does not protect an instance from its owning group.
@@ -746,6 +910,16 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                     .as_str()
                     .unwrap_or("The instance failed to start"),
             ))
+        } else if (job.task["kind"] == "start" || job.task["kind"] == "stop")
+            && !matches!(
+                text(&instance["instanceState"], "name"),
+                "running" | "pending" | "stopping" | "stopped"
+            )
+        {
+            Err(Error::new(
+                "InstanceStateFailure",
+                "The warm pool instance is no longer available",
+            ))
         } else {
             Ok(result)
         }
@@ -787,18 +961,31 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                 } else {
                     member["LaunchTemplate"] = job.task["template"].clone();
                 }
-                group["Instances"].as_array_mut().expect("instances").push(member);
+                if job.task["warm"] == true {
+                    member["LifecycleState"] = json!("Warmed:Running");
+                    internal["warm"]
+                        .as_array_mut()
+                        .expect("warm pool")
+                        .push(member);
+                } else {
+                    group["Instances"]
+                        .as_array_mut()
+                        .expect("instances")
+                        .push(member);
+                }
                 internal["memberTimes"][id] = json!(now);
-                lifecycle::begin(
-                    &tx,
-                    &job.ctx,
-                    &mut group,
-                    &mut internal,
-                    id,
-                    true,
-                    text(&job.task, "id"),
-                    now,
-                )?;
+                if job.task["warm"] != true {
+                    lifecycle::begin(
+                        &tx,
+                        &job.ctx,
+                        &mut group,
+                        &mut internal,
+                        id,
+                        true,
+                        text(&job.task, "id"),
+                        now,
+                    )?;
+                }
                 if job.task["healthReplacement"] == true {
                     internal["healthReplacement"]["new"] = json!(id);
                 }
@@ -817,8 +1004,78 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                 }
                 refreshes::delivered(&tx, &job.ctx, &job.task, Some(id), None)?;
                 doc["Description"] = json!(format!("Launching a new EC2 instance: {id}"));
+            } else if job.task["kind"] == "start" || job.task["kind"] == "stop" {
+                let wanted = if job.task["kind"] == "start" {
+                    "running"
+                } else {
+                    "stopped"
+                };
+                if result["instancesSet"][0]["instanceState"]["name"] != wanted {
+                    internal["task"]["readyAt"] =
+                        json!(chrono::Utc::now().timestamp_millis() + 500);
+                    save(&tx, &job.ctx, &group, &internal)?;
+                    tx.commit()?;
+                    return Ok(());
+                }
+                let id = required(&job.task, "instance")?;
+                if job.task["reuse"] == true {
+                    let members = group["Instances"].as_array_mut().expect("instances");
+                    let index = members
+                        .iter()
+                        .position(|m| m["InstanceId"] == id)
+                        .ok_or_else(|| invalid("Missing reused instance"))?;
+                    let member = members.remove(index);
+                    internal["warm"]
+                        .as_array_mut()
+                        .expect("warm pool")
+                        .push(member);
+                }
+                let warm = internal["warm"].as_array_mut().expect("warm pool");
+                let index = warm
+                    .iter()
+                    .position(|m| m["InstanceId"] == id)
+                    .ok_or_else(|| invalid("Missing warm instance"))?;
+                if job.task["promote"] == true {
+                    let mut member = warm.remove(index);
+                    member["LifecycleState"] = json!("InService");
+                    member["HealthStatus"] = json!("Healthy");
+                    group["Instances"]
+                        .as_array_mut()
+                        .expect("instances")
+                        .push(member);
+                    if !internal["healthStarts"].is_object() {
+                        internal["healthStarts"] = json!({});
+                    }
+                    internal["healthStarts"][id] = json!(now);
+                    if let Some(warmup) = group["DefaultInstanceWarmup"].as_i64() {
+                        if !internal["memberWarmups"].is_object() {
+                            internal["memberWarmups"] = json!({});
+                        }
+                        internal["memberWarmups"][id] = json!(now.saturating_add(warmup));
+                    }
+                    lifecycle::begin(
+                        &tx,
+                        &job.ctx,
+                        &mut group,
+                        &mut internal,
+                        id,
+                        true,
+                        text(&job.task, "id"),
+                        now,
+                    )?;
+                } else {
+                    warm[index]["LifecycleState"] = json!(if wanted == "running" {
+                        "Warmed:Running"
+                    } else {
+                        "Warmed:Stopped"
+                    });
+                }
+                doc["Description"] = json!(format!("Changing warm pool instance state: {id}"));
             } else {
                 let id = required(&job.task, "instance")?;
+                if let Some(warm) = internal["warm"].as_array_mut() {
+                    warm.retain(|m| m["InstanceId"] != id);
+                }
                 group["Instances"]
                     .as_array_mut()
                     .expect("instances")
@@ -854,7 +1111,9 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
             } else {
                 "Successful"
             });
-            if doc["StatusCode"] == "Successful" {
+            if doc["StatusCode"] == "Successful"
+                && (job.task["warm"] != true || job.task["reuse"] == true)
+            {
                 internal["lastScale"] = json!(now);
             }
             doc.as_object_mut()
@@ -907,6 +1166,9 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
     if !job.remote && internal["elbv2Owner"] != "remote" {
         targets::reconcile(&tx, &job.ctx, &group, &mut internal, &Value::Null)?;
     }
+    if group["WarmPoolConfiguration"].is_object() {
+        group["WarmPoolSize"] = json!(internal["warm"].as_array().map_or(0, Vec::len));
+    }
     save(&tx, &job.ctx, &group, &internal)?;
     tx.commit()?;
     Ok(())
@@ -918,7 +1180,9 @@ pub(crate) async fn monitor(app: Weak<App>) {
         let Some(app) = app.upgrade() else {
             return;
         };
-        if let Err(error)=notifications::deliver(&app){tracing::warn!(%error,"Auto Scaling notification delivery will retry");}
+        if let Err(error) = notifications::deliver(&app) {
+            tracing::warn!(%error,"Auto Scaling notification delivery will retry");
+        }
         if let Err(error) = target_catalog::cleanup(&app).await {
             tracing::warn!(%error,"Auto Scaling target reference cleanup will retry");
         }

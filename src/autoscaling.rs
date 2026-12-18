@@ -13,6 +13,7 @@ mod runtime;
 mod schedules;
 mod target_catalog;
 mod targets;
+mod warm_pool;
 pub(crate) use alarms::monitor as monitor_alarm_cleanup;
 pub(crate) use runtime::{monitor, recover};
 
@@ -625,7 +626,14 @@ fn handle_checked(
         return Err(error);
     }
     protect_managed(&tx, ctx, action, input)?;
+    if matches!(action, "PutLifecycleHook" | "StartInstanceRefresh") {
+        let (group, _) = load(&tx, ctx, required(input, "AutoScalingGroupName")?)?;
+        if group["WarmPoolConfiguration"].is_object() {
+            return Err(Error::unsupported("Lifecycle hooks and instance refresh with a warm pool"));
+        }
+    }
     let result = match action {
+        "PutWarmPool" | "DescribeWarmPool" | "DeleteWarmPool" => warm_pool::handle(&tx,ctx,action,input)?,
         "TerminateInstanceInAutoScalingGroup" => membership::terminate(&tx, ctx, input)?,
         "EnterStandby" | "ExitStandby" | "DetachInstances" | "AttachInstances" => membership::handle(&tx,ctx,action,input)?,
         "PutNotificationConfiguration" | "DeleteNotificationConfiguration" | "DescribeNotificationConfigurations" | "DescribeAutoScalingNotificationTypes" => notifications::handle(&tx,ctx,action,input)?,
@@ -785,6 +793,7 @@ fn handle_checked(
                 "DeleteAutoScalingGroup" => {
                     if !boolean(input, "ForceDelete", false)?
                         && (group["Instances"].as_array().is_some_and(|v| !v.is_empty())
+                            || internal["warm"].as_array().is_some_and(|v| !v.is_empty())
                             || internal.get("task").is_some())
                     {
                         return Err(Error::new(

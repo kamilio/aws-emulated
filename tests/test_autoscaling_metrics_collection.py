@@ -24,11 +24,10 @@ def test_metric_configuration_validation_and_real_minute_samples(emulator):
     cw = cloudwatch(endpoint)
     catalog = api.describe_metric_collection_types()
     supported = {m['Metric'] for m in catalog['Metrics']}
-    assert len(supported) == 13 and catalog['Granularities'] == [{'Granularity':'1Minute'}]
-    assert not any('WarmPool' in m for m in supported)
+    assert len(supported) == 20 and catalog['Granularities'] == [{'Granularity':'1Minute'}]
+    assert sum('WarmPool' in m for m in supported) == 7
     error('ValidationError', api.enable_metrics_collection, AutoScalingGroupName='first', Granularity='5Minute')
     error('ValidationError', api.enable_metrics_collection, AutoScalingGroupName='first', Granularity='1Minute', Metrics=['made-up'])
-    error('NotImplemented', api.enable_metrics_collection, AutoScalingGroupName='first', Granularity='1Minute', Metrics=['WarmPoolDesiredCapacity'])
     error('ValidationError', api.enable_metrics_collection, AutoScalingGroupName='missing', Granularity='1Minute')
     assert group(api)['EnabledMetrics'] == []
     api.set_desired_capacity(AutoScalingGroupName='first', DesiredCapacity=2)
@@ -51,9 +50,9 @@ def test_metric_configuration_validation_and_real_minute_samples(emulator):
     assert points(cw,'GroupTotalInstances')[-1]['Timestamp'] < updated[-1]['Timestamp']
     # Enabling a subset is additive and duplicate names don't duplicate observations.
     api.enable_metrics_collection(AutoScalingGroupName='first', Granularity='1Minute', Metrics=['GroupTotalInstances','GroupTotalInstances'])
-    assert len(group(api)['EnabledMetrics']) == 13
+    assert len(group(api)['EnabledMetrics']) == len(supported)
     error('ValidationError', api.disable_metrics_collection, AutoScalingGroupName='first', Metrics=['invalid'])
-    assert len(group(api)['EnabledMetrics']) == 13
+    assert len(group(api)['EnabledMetrics']) == len(supported)
     api.disable_metrics_collection(AutoScalingGroupName='first')
     assert group(api)['EnabledMetrics'] == []
     assert not cloudwatch(endpoint, region='eu-west-1').list_metrics(Namespace='AWS/AutoScaling')['Metrics']
@@ -109,3 +108,50 @@ def test_failed_metric_enqueue_does_not_block_scheduled_capacity(emulator):
     assert until(lambda: points(cw,'GroupDesiredCapacity'))[-1]['Average'] == 2
     api.disable_metrics_collection(AutoScalingGroupName='first')
     cleanup(api,ec2,resources)
+
+
+def test_warm_capacity_metrics_and_configuration_validation(emulator):
+    _, endpoint, _, api, ec2, resources = setup(emulator)
+    cw = cloudwatch(endpoint)
+    args = {'AutoScalingGroupName': 'first'}
+    api.set_desired_capacity(**args, DesiredCapacity=2)
+    api.put_warm_pool(**args, MinSize=3, MaxGroupPreparedCapacity=1)
+    saved = api.describe_warm_pool(**args)['WarmPoolConfiguration']
+    import boto3
+    from botocore.config import Config
+    unchecked = boto3.client('autoscaling', region_name='us-east-1', endpoint_url=endpoint,
+                             aws_access_key_id='test', aws_secret_access_key='test',
+                             config=Config(parameter_validation=False))
+    for changes in [{'PoolState': 'Invalid'}, {'MinSize': -1}, {'MaxGroupPreparedCapacity': -2}]:
+        error('ValidationError', unchecked.put_warm_pool, **args, **changes)
+    error('NotImplemented', api.put_warm_pool, **args, PoolState='Hibernated')
+    assert api.describe_warm_pool(**args)['WarmPoolConfiguration'] == saved
+    assert 'WarmPoolConfiguration' not in group(api, 'second')
+    expected = {'WarmPoolDesiredCapacity': 3, 'WarmPoolPendingCapacity': 0,
+                'WarmPoolWarmedCapacity': 0, 'WarmPoolTerminatingCapacity': 0,
+                'WarmPoolTotalCapacity': 0, 'GroupAndWarmPoolDesiredCapacity': 5,
+                'GroupAndWarmPoolTotalCapacity': 0}
+    api.enable_metrics_collection(**args, Granularity='1Minute', Metrics=list(expected))
+    for metric, value in expected.items():
+        assert until(lambda: points(cw, metric))[-1]['Average'] == value
+    api.delete_warm_pool(**args)
+    until(lambda: 'WarmPoolConfiguration' not in group(api))
+    assert api.describe_warm_pool(**args)['Instances'] == []
+    cleanup(api, ec2, resources)
+
+
+def test_warm_launch_failure_preserves_active_group_and_leaks_no_instances(emulator):
+    _, _, _, api, ec2, resources = setup(emulator)
+    args = {'AutoScalingGroupName': 'first'}
+    api.put_warm_pool(**args, MaxGroupPreparedCapacity=1)
+    api.resume_processes(**args, ScalingProcesses=['Launch'])
+    def failure():
+        rows = api.describe_scaling_activities(**args)['Activities']
+        return next((row for row in rows if row['StatusCode'] == 'Failed'), None)
+    assert 'AMI' in until(failure)['StatusMessage']
+    assert api.describe_warm_pool(**args)['Instances'] == []
+    assert group(api)['WarmPoolSize'] == 0
+    assert group(api)['DesiredCapacity'] == 0
+    assert ec2.describe_instances()['Reservations'] == []
+    assert ec2.describe_network_interfaces()['NetworkInterfaces'] == []
+    cleanup(api, ec2, resources)

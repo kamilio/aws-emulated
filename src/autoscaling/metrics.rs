@@ -15,6 +15,13 @@ const METRICS: &[&str] = &[
     "GroupStandbyCapacity",
     "GroupTerminatingCapacity",
     "GroupTotalCapacity",
+    "WarmPoolDesiredCapacity",
+    "WarmPoolWarmedCapacity",
+    "WarmPoolPendingCapacity",
+    "WarmPoolTerminatingCapacity",
+    "WarmPoolTotalCapacity",
+    "GroupAndWarmPoolDesiredCapacity",
+    "GroupAndWarmPoolTotalCapacity",
 ];
 
 pub(super) fn handle(
@@ -36,9 +43,6 @@ pub(super) fn handle(
     let requested = strings(input, "Metrics");
     for metric in &requested {
         if !METRICS.contains(&metric.as_str()) {
-            if metric.starts_with("WarmPool") || metric.starts_with("GroupAndWarmPool") {
-                return Err(Error::unsupported("Auto Scaling warm pool metrics"));
-            }
             return Err(invalid(format!("Unknown Auto Scaling metric {metric}")));
         }
     }
@@ -95,7 +99,7 @@ fn values(group: &Value, internal: &Value) -> BTreeMap<&'static str, u64> {
         }
     }
     // Launch intents precede membership. Count an in-flight launch once, not desired-but-unlaunched capacity.
-    if internal["task"]["kind"] == "launch"
+    if internal["task"]["kind"] == "launch" && internal["task"]["warm"] != true
         && !group["Instances"]
             .as_array()
             .into_iter()
@@ -134,6 +138,34 @@ fn values(group: &Value, internal: &Value) -> BTreeMap<&'static str, u64> {
     ] {
         result.insert(instances, value);
         result.insert(capacity, value);
+    }
+    if group["WarmPoolConfiguration"].is_object() {
+        let desired = warm_pool::desired(group) as u64;
+        let task = &internal["task"];
+        let mut warmed = 0;
+        let mut pending = u64::from(task["warm"] == true && task["kind"] == "launch");
+        let mut terminating = 0;
+        for member in internal["warm"].as_array().into_iter().flatten() {
+            if task["warm"] == true && task["instance"] == member["InstanceId"] {
+                if task["kind"] == "terminate" {
+                    terminating += 1;
+                } else {
+                    pending += 1;
+                }
+            } else {
+                warmed += 1;
+            }
+        }
+        let total = warmed + pending + terminating;
+        result.extend([
+            ("WarmPoolDesiredCapacity", desired),
+            ("WarmPoolWarmedCapacity", warmed),
+            ("WarmPoolPendingCapacity", pending),
+            ("WarmPoolTerminatingCapacity", terminating),
+            ("WarmPoolTotalCapacity", total),
+            ("GroupAndWarmPoolDesiredCapacity", desired + result["GroupDesiredCapacity"]),
+            ("GroupAndWarmPoolTotalCapacity", total + result["GroupTotalCapacity"]),
+        ]);
     }
     result
 }

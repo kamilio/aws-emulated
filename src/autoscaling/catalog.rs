@@ -91,6 +91,7 @@ async fn fetch_ec2(
         .as_array()
         .into_iter()
         .flatten()
+        .chain(internal["warm"].as_array().into_iter().flatten())
         .map(|v| v["InstanceId"].clone())
         .collect::<Vec<_>>();
     let mut facts =
