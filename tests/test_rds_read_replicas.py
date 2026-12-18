@@ -183,3 +183,35 @@ def test_restart_finishes_interrupted_promotion_without_reseeding_promoted_write
     assert admin(postgres,state,source,'SELECT count(*) FROM pg_replication_slots')=='0'
     assert sql(postgres,other,state,'SELECT 1')=='1'
     for name in ['source','replica','unrelated']:api.delete_db_instance(DBInstanceIdentifier=name,SkipFinalSnapshot=True)
+
+
+def test_replica_connection_limit_reboot_order(emulator, postgres):
+    process, endpoint, state = emulator('--postgres-bin', str(postgres))
+    api = client(endpoint)
+    source = create(api)
+    replica = api.create_db_instance_read_replica(DBInstanceIdentifier='replica',
+        SourceDBInstanceIdentifier='source')['DBInstance']
+    api.create_db_parameter_group(DBParameterGroupName='larger', DBParameterGroupFamily='postgres16',
+        Description='Higher connection limit')
+    api.modify_db_parameter_group(DBParameterGroupName='larger', Parameters=[
+        dict(ParameterName='max_connections', ParameterValue='125', ApplyMethod='pending-reboot')])
+    api.modify_db_instance(DBInstanceIdentifier='source', DBParameterGroupName='larger', ApplyImmediately=False)
+    error('InvalidDBInstanceState', api.reboot_db_instance, DBInstanceIdentifier='source')
+    assert sql(postgres, source, state, 'SHOW max_connections') == '100'
+    api.modify_db_instance(DBInstanceIdentifier='replica', DBParameterGroupName='larger')
+    api.reboot_db_instance(DBInstanceIdentifier='replica')
+    assert sql(postgres, replica, state, 'SHOW max_connections') == '125'
+    process.terminate()
+    process.wait(timeout=20)
+    emulator()
+    assert sql(postgres, replica, state, 'SHOW max_connections') == '125'
+    assert sql(postgres, source, state, 'SHOW max_connections') == '100'
+    api.reboot_db_instance(DBInstanceIdentifier='source')
+    api.modify_db_instance(DBInstanceIdentifier='replica', DBParameterGroupName='default.postgres16')
+    error('InvalidDBInstanceState', api.reboot_db_instance, DBInstanceIdentifier='replica')
+    sql(postgres, source, state, 'CREATE TABLE intact AS SELECT 42 AS n')
+    until_sql(postgres, replica, state, "SELECT count(*) FROM pg_tables WHERE tablename='intact'", '1')
+    assert sql(postgres, replica, state, 'SELECT n FROM intact') == '42'
+    for name in ['replica', 'source']:
+        api.delete_db_instance(DBInstanceIdentifier=name, SkipFinalSnapshot=True)
+    api.delete_db_parameter_group(DBParameterGroupName='larger')

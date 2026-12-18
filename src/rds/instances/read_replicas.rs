@@ -21,6 +21,35 @@ pub(super) fn has_replicas(doc: &Value) -> bool {
         .as_array()
         .is_some_and(|ids| !ids.is_empty())
 }
+// A PostgreSQL standby cannot replay WAL from a source with a higher limit.
+// Validate before stopping either server so the user can reboot readers first.
+pub(super) fn validate_connections(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), Error> {
+    if mysql::engine(doc) {
+        return Ok(());
+    }
+    let limit = |instance: &Value| {
+        required(&instance["Local"]["Parameters"]["max_connections"], "ParameterValue")?
+            .parse::<u32>().map_err(runtime_error)
+    };
+    let check = |source: &Value, reader: &Value| {
+        if limit(reader)? < limit(source)? {
+            return Err(Error::new("InvalidDBInstanceState", "Read replica max_connections must be at least the source value"));
+        }
+        Ok(())
+    };
+    if is_replica(doc) && !terminated(doc) {
+        let (region, name) = link(ctx, required(doc, "ReadReplicaSourceDBInstanceIdentifier")?)?;
+        check(&load(db, &region, "db", &name)?, doc)?;
+    }
+    if let Some(readers) = doc["ReadReplicaDBInstanceIdentifiers"].as_array() {
+        for reader in readers.iter().filter_map(Value::as_str) {
+            let (region, name) = link(ctx, reader)?;
+            check(doc, &load(db, &region, "db", &name)?)?;
+        }
+    }
+    Ok(())
+}
+
 fn slot(doc: &Value) -> Result<String, Error> {
     Ok(format!(
         "reader_{}",

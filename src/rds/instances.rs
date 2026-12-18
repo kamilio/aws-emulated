@@ -1237,7 +1237,7 @@ pub async fn dispatch_discovered(
                 if key == "BackupRetentionPeriod" {
                     return false;
                 }
-                !matches!(key.as_str(), "Action"|"Version"|"DBInstanceIdentifier"|"ApplyImmediately"|"DeletionProtection"|"AutoMinorVersionUpgrade"|"CopyTagsToSnapshot"|"PubliclyAccessible")
+                !matches!(key.as_str(), "Action"|"Version"|"DBInstanceIdentifier"|"ApplyImmediately"|"DBParameterGroupName"|"DBInstanceClass"|"DeletionProtection"|"AutoMinorVersionUpgrade"|"CopyTagsToSnapshot"|"PubliclyAccessible")
             }) {
                 return Err(Error::unsupported("Modify read replica settings after promotion"));
             }
@@ -1273,6 +1273,19 @@ pub async fn dispatch_discovered(
                     "CertificateRotationRestart" if value == "true" || value == "false" => {}
                     key if key == "VpcSecurityGroupIds" || key.starts_with("VpcSecurityGroupIds.") => {}
                     "ManageMasterUserPassword" if value == "true" || value == "false" => {}
+                    "DBParameterGroupName" => {
+                        let group = required(input, key)?.to_lowercase();
+                        if document["DBParameterGroups"][0][key] != group {
+                            let family = mysql::family(required(&document, "Engine")?, required(&document, "EngineVersion")?);
+                            let mut pending = instance_settings(&*store.lock()?, ctx, &group, &family, databases.pglite.is_some())?;
+                            pending.retain(|name, setting| {
+                                setting["ParameterValue"] != document["Local"]["Parameters"][name]["ParameterValue"]
+                            });
+                            document["DBParameterGroups"][0][key] = json!(group);
+                            document["Local"]["PendingParameters"] = json!(pending);
+                            parameters::status(&mut document);
+                        }
+                    }
                     "OptionGroupName" => {}
                     "MasterUserSecretKmsKeyId" => {}
                     "RotateMasterUserPassword" if value == "true" || value == "false" => {}
@@ -1296,8 +1309,8 @@ pub async fn dispatch_discovered(
                                     .as_str()
                                     .and_then(|v| v.split('.').next()) => {}
                     "ApplyImmediately" if value == "true" => {}
-                    "ApplyImmediately" if value == "false" && input.get("OptionGroupName").is_some()
-                        && input.as_object().unwrap().keys().all(|key|matches!(key.as_str(),"Action"|"Version"|"DBInstanceIdentifier"|"OptionGroupName"|"ApplyImmediately")) => {}
+                    "ApplyImmediately" if value == "false" && (input.get("OptionGroupName").is_some() || input.get("DBParameterGroupName").is_some())
+                        && input.as_object().unwrap().keys().all(|key|matches!(key.as_str(),"Action"|"Version"|"DBInstanceIdentifier"|"OptionGroupName"|"DBParameterGroupName"|"ApplyImmediately")) => {}
                     "ApplyImmediately" if value == "false"
                         && (input.get("MaxAllocatedStorage").is_some() || network::changing_groups(input))
                         && input.as_object().unwrap().keys().all(|key| matches!(key.as_str(),
@@ -1499,6 +1512,7 @@ pub async fn dispatch_discovered(
             }
             if matches!(action, "StartDBInstance" | "RebootDBInstance") {
                 parameters::reboot(&mut document)?;
+                read_replicas::validate_connections(&*store.lock()?, ctx, &document)?;
             }
             if action == "StopDBInstance" {
                 history::maintain(databases, store, ctx, &mut document).await?;
@@ -1587,6 +1601,23 @@ fn max_allocated_storage(input: &Value, allocated: u64, default: u64) -> Result<
         return Err(invalid("MaxAllocatedStorage must equal AllocatedStorage to disable autoscaling, or be at least 10% greater"));
     }
     Ok(maximum)
+}
+
+fn instance_settings(
+    db: &Connection,
+    ctx: &Context,
+    group: &str,
+    family: &str,
+    pglite: bool,
+) -> Result<std::collections::BTreeMap<String, Value>, Error> {
+    let parameters = load(db, ctx, "pg", group)?;
+    if parameters["DBParameterGroupFamily"] != family {
+        return Err(invalid("Parameter group family must match the database engine version"));
+    }
+    if pglite && group != format!("default.{family}") {
+        return Err(Error::unsupported("PGlite custom parameter groups"));
+    }
+    parameters::settings(&parameters)
 }
 
 fn create(
@@ -1772,18 +1803,7 @@ fn create(
     let group = text(input, "DBParameterGroupName")
         .unwrap_or(&default_group)
         .to_lowercase();
-    let parameters = load(db, ctx, "pg", &group)?;
-    if parameters["DBParameterGroupFamily"]
-        != family
-    {
-        return Err(invalid(
-            "Parameter group family must match the database engine version",
-        ));
-    }
-    if runtime.pglite.is_some() && group != default_group {
-        return Err(Error::unsupported("PGlite custom parameter groups"));
-    }
-    let settings = super::parameters::settings(&parameters)?;
+    let settings = instance_settings(db, ctx, &group, &family, runtime.pglite.is_some())?;
     let loopback = runtime.pglite.is_none() && readers::endpoint_address(runtime).is_some();
     let port = if runtime.pglite.is_some() {
         0

@@ -118,8 +118,8 @@ pub(super) async fn start_reader(
     )).await?.trim() == "1";
     let initialized = data.join("PG_VERSION").exists();
     // Recovery cannot start below the old primary's shared-memory settings.
-    // Re-seed after max_connections changes so the checkpoint matches the
-    // current primary, including when the setting was reduced on reboot.
+    // Compare with the reader target. Independent readers may intentionally
+    // reserve more connections than their source.
     let same_connections = if initialized {
         output(
             runtime
@@ -131,7 +131,7 @@ pub(super) async fn start_reader(
         .await?
         .trim()
             == required(
-                &cluster["Local"]["Parameters"]["max_connections"],
+                &reader["Local"]["Parameters"]["max_connections"],
                 "ParameterValue",
             )?
     } else {

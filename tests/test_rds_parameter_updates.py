@@ -17,6 +17,40 @@ def status(api, name='application'):
     return api.describe_db_instances(DBInstanceIdentifier=name)['DBInstances'][0]['DBParameterGroups'][0]['ParameterApplyStatus']
 
 
+def test_parameter_group_association_waits_for_reboot_and_accepts_dynamic_edits(emulator, postgres):
+    _, endpoint, state = emulator('--postgres-bin', str(postgres))
+    api = client(endpoint)
+    create_parameters(api, 'original')
+    create_parameters(api, 'replacement')
+    api.create_db_parameter_group(DBParameterGroupName='incompatible', DBParameterGroupFamily='postgres17', Description='Different engine version')
+    api.modify_db_parameter_group(DBParameterGroupName='original', Parameters=[change('statement_timeout', '150')])
+    api.modify_db_parameter_group(DBParameterGroupName='replacement', Parameters=[
+        change('statement_timeout', '200'), change('max_connections', '45', 'pending-reboot')])
+    instance = create(api, DBParameterGroupName='original')
+    before = api.describe_db_instances(DBInstanceIdentifier='application')['DBInstances'][0]
+    error('InvalidParameterValue', api.modify_db_instance, DBInstanceIdentifier='application',
+        DBParameterGroupName='incompatible', AllocatedStorage=30, ApplyImmediately=True)
+    assert api.describe_db_instances(DBInstanceIdentifier='application')['DBInstances'][0] == before
+    assert sql(postgres, instance, state, 'SHOW statement_timeout; SHOW max_connections;') == '150ms\n100'
+
+    modified = api.modify_db_instance(DBInstanceIdentifier='application', DBParameterGroupName='replacement', ApplyImmediately=True)['DBInstance']
+    assert modified['DBParameterGroups'] == [{'DBParameterGroupName': 'replacement', 'ParameterApplyStatus': 'pending-reboot'}]
+    assert sql(postgres, instance, state, 'SHOW statement_timeout; SHOW max_connections;') == '150ms\n100'
+    api.delete_db_parameter_group(DBParameterGroupName='original')
+    error('InvalidDBParameterGroupState', api.delete_db_parameter_group, DBParameterGroupName='replacement')
+
+    api.modify_db_parameter_group(DBParameterGroupName='replacement', Parameters=[change('statement_timeout', '300')])
+    assert sql(postgres, instance, state, 'SHOW statement_timeout; SHOW max_connections;') == '300ms\n100'
+    assert status(api) == 'pending-reboot'
+    api.reboot_db_instance(DBInstanceIdentifier='application')
+    assert sql(postgres, instance, state, 'SHOW statement_timeout; SHOW max_connections;') == '300ms\n45'
+    assert status(api) == 'in-sync'
+    error('InvalidDBParameterGroupState', api.delete_db_parameter_group, DBParameterGroupName='replacement')
+    api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
+    api.delete_db_parameter_group(DBParameterGroupName='replacement')
+    api.delete_db_parameter_group(DBParameterGroupName='incompatible')
+
+
 def test_live_dynamic_and_pending_static_settings_survive_restart(emulator, postgres):
     process, endpoint, state = emulator('--postgres-bin', str(postgres))
     api = client(endpoint)
@@ -142,3 +176,23 @@ def test_reload_failure_remains_visible_and_recovers_without_losing_other_instan
         assert sql(postgres, instance, state, 'SHOW statement_timeout;') == '750ms'
         api.delete_db_instance(DBInstanceIdentifier=instance['DBInstanceIdentifier'], SkipFinalSnapshot=True)
     api.delete_db_parameter_group(DBParameterGroupName='shared')
+
+
+def test_reassociation_discards_previous_pending_values_and_survives_failover(emulator, postgres):
+    _, endpoint, state = emulator('--postgres-bin', str(postgres))
+    api = client(endpoint)
+    create_parameters(api, 'original')
+    api.modify_db_parameter_group(DBParameterGroupName='original', Parameters=[change('statement_timeout', '150')])
+    instance = create(api, DBParameterGroupName='original', MultiAZ=True)
+    api.modify_db_parameter_group(DBParameterGroupName='original',
+        Parameters=[change('max_connections', '45', 'pending-reboot')])
+    api.modify_db_instance(DBInstanceIdentifier='application', DBParameterGroupName='default.postgres16',
+        ApplyImmediately=False)
+    api.reboot_db_instance(DBInstanceIdentifier='application', ForceFailover=True)
+    assert status(api) == 'pending-reboot'
+    assert sql(postgres, instance, state, 'SHOW statement_timeout; SHOW max_connections;') == '150ms\n100'
+    api.reboot_db_instance(DBInstanceIdentifier='application')
+    assert status(api) == 'in-sync'
+    assert sql(postgres, instance, state, 'SHOW statement_timeout; SHOW max_connections;') == '0\n100'
+    api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
+    api.delete_db_parameter_group(DBParameterGroupName='original')
