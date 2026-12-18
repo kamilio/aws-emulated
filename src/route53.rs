@@ -10,6 +10,8 @@ pub use discovered::handle as handle_discovered;
 pub use cloudmap::{apply as apply_cloudmap, get_zone as get_cloudmap_zone};
 mod traffic;
 mod health;
+mod sources;
+mod source_network;
 mod probes;
 pub use probes::monitor;
 mod guardrails;
@@ -222,6 +224,9 @@ fn member(key: &str) -> Option<&'static str> {
         "ResourceTagSets" => Some("ResourceTagSet"),
         "DelegationSets" => Some("DelegationSet"),
         "RecordData" => Some("RecordDataEntry"),
+        "HealthCheckSources" => Some("HealthCheckSource"),
+        "SubnetConfigurationList" => Some("SubnetConfiguration"),
+        "SecurityGroupIdList" => Some("SecurityGroupId"),
         "HealthChecks" => Some("HealthCheck"),
         "ChildHealthChecks" => Some("ChildHealthCheck"),
         "HealthCheckObservations" => Some("HealthCheckObservation"),
@@ -416,6 +421,8 @@ pub fn respond(result: Result<(StatusCode, &'static str, Value), Error>) -> Resp
             Some(format!("/2013-04-01/queryloggingconfig/{}", text(config, "Id")))
         } else if let Some(collection) = output.get("Collection") {
             Some(format!("/2013-04-01/cidrcollection/{}", text(collection, "Id")))
+        } else if let Some(source) = output["HealthCheckSourceId"].as_str() {
+            Some(format!("/2013-04-01/healthchecksource/{source}"))
         } else if let Some(check) = output.get("HealthCheck") {
             Some(format!("/2013-04-01/healthcheck/{}", text(check, "Id")))
         } else if root == "CreateReusableDelegationSetResponse" {

@@ -120,7 +120,7 @@ fn due(store: &Store) -> Result<Vec<(String, Value)>, Error> {
     let db = store.lock()?;
     let mut stmt = db.prepare(
         "SELECT account,document FROM route53_health_checks
-        WHERE json_extract(document,'$.HealthCheckConfig.IPAddress')='127.0.0.1'
+        WHERE json_extract(document,'$.HealthCheckConfig.Port') IS NOT NULL
           AND NOT json_extract(document,'$.HealthCheckConfig.Disabled')
           AND coalesce(json_extract(internal,'$.NextCheck'),0) <= ?1",
     )?;
@@ -198,7 +198,9 @@ pub async fn monitor(store: Arc<Store>) {
                     let store = store.clone();
                     tasks.spawn(async move {
                         let config = &doc["HealthCheckConfig"];
-                        let ok = probe(&client, config).await.unwrap_or(false);
+                        let reachable = config.get("HealthCheckSourceId").is_none()
+                            || source_network::reachable(&store, &account, config).unwrap_or(false);
+                        let ok = reachable && probe(&client, config).await.unwrap_or(false);
                         if let Err(error) = record(&store, &account, &doc, ok) {
                             tracing::warn!(%error,"Failed to store Route 53 health check");
                         }

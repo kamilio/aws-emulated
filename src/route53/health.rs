@@ -40,7 +40,7 @@ fn save(db: &Connection, ctx: &Context, doc: &Value, internal: &Value) -> Result
     )?;
     Ok(())
 }
-fn config(input: &Value) -> Result<Value, Error> {
+fn config(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let kind = required(input, "Type")?;
     let tls = matches!(kind, "HTTPS" | "HTTPS_STR_MATCH");
     let matching = matches!(kind, "HTTP_STR_MATCH" | "HTTPS_STR_MATCH");
@@ -48,6 +48,13 @@ fn config(input: &Value) -> Result<Value, Error> {
     if !network && !matches!(kind, "CLOUDWATCH_METRIC" | "CALCULATED") {
         return Err(Error::unsupported(
             "Route53 supports local TCP, HTTP(S) with optional string matching, CLOUDWATCH_METRIC and CALCULATED health checks",
+        ));
+    }
+    if !network
+        && (input.get("HealthCheckSourceId").is_some() || input["EndpointType"] == "PRIVATE")
+    {
+        return Err(invalid(
+            "Only endpoint health checks support a private source",
         ));
     }
     for key in input
@@ -65,6 +72,7 @@ fn config(input: &Value) -> Result<Value, Error> {
                         | "FailureThreshold"
                         | "FullyQualifiedDomainName"
                 ))
+            && !(network && matches!(key.as_str(), "EndpointType" | "HealthCheckSourceId"))
             && !(network && kind != "TCP" && key == "ResourcePath")
             && !(matching && key == "SearchString")
             && !(tls && key == "EnableSNI")
@@ -82,15 +90,6 @@ fn config(input: &Value) -> Result<Value, Error> {
         }
     }
     if network {
-        let address = required(input, "IPAddress")?;
-        address
-            .parse::<std::net::IpAddr>()
-            .map_err(|_| invalid("Invalid IPAddress"))?;
-        if address != "127.0.0.1" {
-            return Err(Error::unsupported(
-                "Network health checks support only 127.0.0.1",
-            ));
-        }
         let port = integer(input, "Port", if tls { 443 } else { 80 }, 65535)?;
         let interval = integer(input, "RequestInterval", 30, 30)?;
         let threshold = integer(input, "FailureThreshold", 3, 10)?;
@@ -99,7 +98,36 @@ fn config(input: &Value) -> Result<Value, Error> {
                 "Port must be 1-65535, FailureThreshold 1-10, and RequestInterval 10 or 30",
             ));
         }
-        let mut out = json!({"Type":kind,"IPAddress":address,"Port":port,"RequestInterval":interval,"FailureThreshold":threshold,"Inverted":boolean(input,"Inverted",false)?,"Disabled":boolean(input,"Disabled",false)?});
+        let mut out = json!({"Type":kind,"Port":port,"RequestInterval":interval,"FailureThreshold":threshold,"Inverted":boolean(input,"Inverted",false)?,"Disabled":boolean(input,"Disabled",false)?});
+        let private = input["EndpointType"] == "PRIVATE";
+        if private {
+            let source = required(input, "HealthCheckSourceId")?;
+            sources::ready(db, ctx, source)?;
+            out["HealthCheckSourceId"] = json!(source);
+        } else if input.get("HealthCheckSourceId").is_some() {
+            return Err(invalid("HealthCheckSourceId requires a PRIVATE endpoint"));
+        }
+        if let Some(endpoint) = input.get("EndpointType") {
+            if !private && endpoint != "PUBLIC" {
+                return Err(invalid("Invalid EndpointType"));
+            }
+            out["EndpointType"] = endpoint.clone();
+        }
+        if private && input.get("IPAddress").is_none() {
+            let name = required(input, "FullyQualifiedDomainName")?;
+            Name::from_ascii(name).map_err(|_| invalid("Invalid FullyQualifiedDomainName"))?;
+        } else {
+            let address = required(input, "IPAddress")?;
+            address
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| invalid("Invalid IPAddress"))?;
+            if address != "127.0.0.1" {
+                return Err(Error::unsupported(
+                    "Network health checks support only 127.0.0.1",
+                ));
+            }
+            out["IPAddress"] = json!(address);
+        }
         for key in ["FullyQualifiedDomainName", "ResourcePath", "SearchString"] {
             if let Some(value) = input.get(key) {
                 let value = value
@@ -300,7 +328,7 @@ fn evaluate(
     evaluated: &BTreeMap<String, bool>,
 ) -> Result<bool, Error> {
     let config = &doc["HealthCheckConfig"];
-    if config.get("IPAddress").is_some() && config["Disabled"] != true {
+    if config.get("Port").is_some() && config["Disabled"] != true {
         return Ok(internal["Healthy"].as_bool().unwrap_or(true) ^ (config["Inverted"] == true));
     }
     let calculated = config["Type"] == "CALCULATED";
@@ -353,8 +381,13 @@ fn evaluate(
     save(db, ctx, doc, &internal)?;
     Ok(result)
 }
-fn tagset(doc: &Value, internal: &Value) -> Value {
-    json!({"ResourceType":"healthcheck","ResourceId":doc["Id"],"Tags":internal["Tags"]})
+fn tagset(db: &Connection, ctx: &Context, kind: &str, identifier: &str) -> Result<Value, Error> {
+    let internal = if kind == "healthchecksource" {
+        sources::load(db, ctx, identifier)?.1
+    } else {
+        load(db, ctx, identifier)?.1
+    };
+    Ok(json!({"ResourceType":kind,"ResourceId":identifier,"Tags":internal["Tags"]}))
 }
 pub(super) fn dispatch(
     db: &Connection,
@@ -375,7 +408,7 @@ pub(super) fn dispatch(
             if reference.len() > 64 {
                 return Err(invalid("CallerReference exceeds 64 characters"));
             }
-            let config = config(&input["HealthCheckConfig"])?;
+            let config = config(db, ctx, &input["HealthCheckConfig"])?;
             let existing: Option<String> = db
                 .query_row(
                     "SELECT document FROM route53_health_checks WHERE account=?1 AND reference=?2",
@@ -415,17 +448,24 @@ pub(super) fn dispatch(
             )?;
             ("GetHealthCheckCount", json!({"HealthCheckCount":count}))
         }
-        ("GET", ["healthcheck"]) => {
+        ("GET", ["healthcheck"] | ["healthchecks", "source", _]) => {
+            let source = parts.get(2).copied();
+            if let Some(identifier) = source {
+                sources::get(db, ctx, identifier)?;
+            }
             let max = integer(query, "maxitems", 1000, u64::MAX)?.min(1000);
             if max == 0 {
                 return Err(invalid("MaxItems must be positive"));
             }
             let marker = text(query, "marker");
-            let mut statement=db.prepare("SELECT document FROM route53_health_checks WHERE account=?1 AND id>=?2 ORDER BY id LIMIT ?3")?;
+            let mut statement=db.prepare("SELECT document FROM route53_health_checks WHERE account=?1 AND id>=?2
+                AND (?4 IS NULL OR json_extract(document,'$.HealthCheckConfig.HealthCheckSourceId')=?4)
+                ORDER BY id LIMIT ?3")?;
             let mut rows = statement
-                .query_map(params![ctx.account, marker, (max + 1) as i64], |r| {
-                    r.get::<_, String>(0)
-                })?
+                .query_map(
+                    params![ctx.account, marker, (max + 1) as i64, source],
+                    |r| r.get::<_, String>(0),
+                )?
                 .map(|r| Ok(serde_json::from_str::<Value>(&r?)?))
                 .collect::<Result<Vec<_>, Error>>()?;
             let next = (rows.len() > max as usize).then(|| rows.pop().unwrap()["Id"].take());
@@ -433,7 +473,14 @@ pub(super) fn dispatch(
             if let Some(marker) = next {
                 out["NextMarker"] = marker;
             }
-            ("ListHealthChecks", out)
+            (
+                if source.is_some() {
+                    "ListHealthChecksBySource"
+                } else {
+                    "ListHealthChecks"
+                },
+                out,
+            )
         }
         ("GET", ["healthcheck", identifier]) => {
             let (doc, _) = load(db, ctx, identifier)?;
@@ -479,6 +526,7 @@ pub(super) fn dispatch(
                         | "ResourcePath"
                         | "FullyQualifiedDomainName"
                         | "SearchString"
+                        | "HealthCheckSourceId"
                         | "EnableSNI"
                         | "FailureThreshold"
                 ) {
@@ -497,7 +545,7 @@ pub(super) fn dispatch(
                     let key = element
                         .as_str()
                         .ok_or_else(|| invalid("Invalid ResetElements"))?;
-                    let network = next.get("IPAddress").is_some();
+                    let network = next.get("Port").is_some();
                     if !((key == "ChildHealthChecks" && next["Type"] == "CALCULATED")
                         || (key == "FullyQualifiedDomainName" && network)
                         || (key == "ResourcePath" && network && next["Type"] != "TCP"))
@@ -512,7 +560,7 @@ pub(super) fn dispatch(
                     next.as_object_mut().unwrap().remove(key);
                 }
             }
-            next = config(&next)?;
+            next = config(db, ctx, &next)?;
             if input.get("ChildHealthChecks").is_some() {
                 validate_children(db, ctx, &next, required(&doc, "Id")?)?;
             }
@@ -520,7 +568,7 @@ pub(super) fn dispatch(
                 doc["CloudWatchAlarmConfiguration"] = alarm(db, ctx, &next)?;
                 internal.as_object_mut().unwrap().remove("LastKnownHealthy");
             }
-            if next.get("IPAddress").is_some() {
+            if next.get("Port").is_some() {
                 for key in ["Healthy", "Streak", "CheckedTime", "NextCheck"] {
                     internal.as_object_mut().unwrap().remove(key);
                 }
@@ -560,33 +608,30 @@ pub(super) fn dispatch(
                 json!({"HealthCheckObservations":observations}),
             )
         }
-        ("POST", ["tags", "healthcheck"]) => {
+        ("POST", ["tags", kind]) => {
             let ids = list(input, "ResourceIds");
             if !(1..=10).contains(&ids.len()) {
                 return Err(invalid("ResourceIds requires 1 to 10 IDs"));
             }
             let mut sets = Vec::new();
             for identifier in ids {
-                let (doc, internal) = load(
+                sets.push(tagset(
                     db,
                     ctx,
+                    kind,
                     identifier
                         .as_str()
                         .ok_or_else(|| invalid("Invalid resource ID"))?,
-                )?;
-                sets.push(tagset(&doc, &internal));
+                )?);
             }
             ("ListTagsForResources", json!({"ResourceTagSets":sets}))
         }
-        ("GET" | "POST", ["tags", "healthcheck", identifier]) => {
-            let (doc, mut internal) = load(db, ctx, identifier)?;
+        ("GET" | "POST", ["tags", kind, identifier]) => {
+            let set = tagset(db, ctx, kind, identifier)?;
             if method == Method::GET {
-                (
-                    "ListTagsForResource",
-                    json!({"ResourceTagSet":tagset(&doc,&internal)}),
-                )
+                ("ListTagsForResource", json!({"ResourceTagSet":set}))
             } else {
-                let mut tags = list(&internal, "Tags")
+                let mut tags = list(&set, "Tags")
                     .into_iter()
                     .map(|t| (text(&t, "Key").to_owned(), text(&t, "Value").to_owned()))
                     .collect::<BTreeMap<_, _>>();
@@ -607,12 +652,17 @@ pub(super) fn dispatch(
                 if tags.len() > 50 {
                     return Err(invalid("At most 50 tags are supported"));
                 }
-                internal["Tags"] = json!(
+                let tags = json!(
                     tags.into_iter()
                         .map(|(k, v)| json!({"Key":k,"Value":v}))
                         .collect::<Vec<_>>()
                 );
-                save(db, ctx, &doc, &internal)?;
+                let table = if *kind == "healthchecksource" {
+                    "route53_health_sources"
+                } else {
+                    "route53_health_checks"
+                };
+                db.execute(&format!("UPDATE {table} SET internal=json_set(internal,'$.Tags',json(?3)) WHERE account=?1 AND id=?2"),params![ctx.account,identifier,tags.to_string()])?;
                 ("ChangeTagsForResource", json!({}))
             }
         }

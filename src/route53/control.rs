@@ -714,8 +714,11 @@ pub(crate) fn dispatch(
     if parts.first().is_some_and(|p| p.starts_with("trafficpolic")) {
         return traffic::dispatch(db, ctx, method, &parts, query, input);
     }
-    if matches!(parts.first(), Some(&"healthcheck" | &"healthcheckcount" | &"checkeripranges"))
-        || parts.first() == Some(&"tags") && parts.get(1) == Some(&"healthcheck")
+    if parts.first() == Some(&"healthchecksource") {
+        return sources::dispatch(db, ctx, method, &parts, query, input);
+    }
+    if matches!(parts.first(), Some(&"healthcheck" | &"healthchecks" | &"healthcheckcount" | &"checkeripranges"))
+        || parts.first() == Some(&"tags") && matches!(parts.get(1), Some(&"healthcheck" | &"healthchecksource"))
     {
         return health::dispatch(db, ctx, method, &parts, query, input);
     }
