@@ -1,7 +1,27 @@
 """Native stream cursors, atomic append scripts and explicit consumer recovery."""
 import pytest
+import redis
 
 from test_elasticache_streams import serverless_ready, streams
+
+
+@pytest.mark.parametrize('protocol', [2, 3])
+def test_empty_stream_preserves_last_generated_id(streams, protocol):
+    connection = streams['connect'](protocol)
+    key = '{jobs}:empty-stream'
+    assert connection.xadd(key, {'value': 'original'}, id='42-7') == b'42-7'
+    assert connection.xdel(key, '42-7') == 1
+    assert connection.xlen(key) == 0
+    assert connection.exists(key) == 1
+    assert connection.xinfo_stream(key)['last-generated-id'] == b'42-7'
+    for entry_id in ['42-6', '42-7']:
+        with pytest.raises(redis.ResponseError, match='equal or smaller'):
+            connection.xadd(key, {'value': 'rejected'}, id=entry_id)
+    assert connection.xlen(key) == 0
+    assert connection.xadd(key, {'value': 'next'}, id='42-*') == b'42-8'
+    assert connection.xrange(key) == [(b'42-8', {b'value': b'next'})]
+    assert connection.delete(key) == 1
+    assert connection.xadd(key, {'value': 'reset'}, id='1-0') == b'1-0'
 
 
 @pytest.mark.parametrize('streams', ['serverless'], indirect=True)
