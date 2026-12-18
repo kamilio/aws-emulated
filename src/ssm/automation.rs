@@ -2,6 +2,7 @@ use super::*;
 mod actions;
 mod history;
 mod inputs;
+mod preview;
 #[cfg(feature = "stepfunctions")]
 mod workflow;
 
@@ -89,6 +90,8 @@ pub(super) fn handle(
 ) -> Result<Value, Error> {
     let now = maintenance_windows::timestamp();
     match action {
+        "StartExecutionPreview" => return preview::start(db, ctx, input),
+        "GetExecutionPreview" => return preview::get(db, ctx, input),
         "StartAutomationExecution" => return start(db, ctx, input, now),
         "StopAutomationExecution" | "SendAutomationSignal" => {}
         _ => return history::handle(db, ctx, action, input),

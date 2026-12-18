@@ -2213,6 +2213,7 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS ssm_window_due ON ssm_maintenance_windows(
                 CASE WHEN json_type(document,'$._Due') IS NULL THEN 0 ELSE json_extract(document,'$._Due') END) WHERE json_extract(document,'$.Enabled')=1;
+            CREATE TABLE IF NOT EXISTS ssm_execution_previews(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
             CREATE TABLE IF NOT EXISTS ssm_automations(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
             CREATE INDEX IF NOT EXISTS ssm_automation_due ON ssm_automations(json_extract(document,'$._Due'));
             CREATE UNIQUE INDEX IF NOT EXISTS ssm_automation_token ON ssm_automations(account,region,json_extract(document,'$._Request.ClientToken'));

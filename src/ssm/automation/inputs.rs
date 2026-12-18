@@ -96,6 +96,33 @@ pub(super) fn prepare(db: &Connection, ctx: &Context, input: &Value) -> Result<V
             return Err(invalid_book());
         }
     }
+    let parameters = parameters(&book, input.get("Parameters"))?;
+    let mut variables = json!({});
+    if let Some(definitions) = book.get("variables") {
+        for (name, def) in definitions
+            .as_object()
+            .ok_or_else(|| bad("Invalid variables"))?
+        {
+            let value = def
+                .get("default")
+                .ok_or_else(|| bad("Variable requires a default"))?;
+            check_type(def["type"].as_str().unwrap_or(""), value)?;
+            variables[name] = if def["type"] == "StringList" {
+                value.clone()
+            } else {
+                json!([value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string())])
+            };
+        }
+    }
+    Ok(
+        json!({"DocumentName":name,"DocumentVersion":document["DocumentVersion"],"Parameters":parameters,"Variables":variables,"_Book":book}),
+    )
+}
+
+pub(super) fn parameters(book: &Value, supplied: Option<&Value>) -> Result<Value, Error> {
     let empty = serde_json::Map::new();
     let definitions = match book.get("parameters") {
         Some(v) => v
@@ -103,7 +130,7 @@ pub(super) fn prepare(db: &Connection, ctx: &Context, input: &Value) -> Result<V
             .ok_or_else(|| bad("Invalid parameter definitions"))?,
         None => &empty,
     };
-    let supplied = match input.get("Parameters") {
+    let supplied = match supplied {
         Some(v) => v
             .as_object()
             .ok_or_else(|| bad("Parameters must be an object"))?,
@@ -154,29 +181,7 @@ pub(super) fn prepare(db: &Connection, ctx: &Context, input: &Value) -> Result<V
         }
         parameters[name] = values;
     }
-    let mut variables = json!({});
-    if let Some(definitions) = book.get("variables") {
-        for (name, def) in definitions
-            .as_object()
-            .ok_or_else(|| bad("Invalid variables"))?
-        {
-            let value = def
-                .get("default")
-                .ok_or_else(|| bad("Variable requires a default"))?;
-            check_type(def["type"].as_str().unwrap_or(""), value)?;
-            variables[name] = if def["type"] == "StringList" {
-                value.clone()
-            } else {
-                json!([value
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| value.to_string())])
-            };
-        }
-    }
-    Ok(
-        json!({"DocumentName":name,"DocumentVersion":document["DocumentVersion"],"Parameters":parameters,"Variables":variables,"_Book":book}),
-    )
+    Ok(parameters)
 }
 
 fn reference(run: &Value, name: &str) -> Result<Value, Error> {

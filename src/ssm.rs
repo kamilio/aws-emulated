@@ -88,7 +88,7 @@ fn handle_inner(
     let mut tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
-        "StartAutomationExecution" | "StopAutomationExecution" | "SendAutomationSignal"
+        "StartExecutionPreview" | "GetExecutionPreview" | "StartAutomationExecution" | "StopAutomationExecution" | "SendAutomationSignal"
         | "GetAutomationExecution" | "DescribeAutomationExecutions" | "DescribeAutomationStepExecutions" => automation::handle(&tx, ctx, action, input)?,
         "GetMaintenanceWindowExecution" | "GetMaintenanceWindowExecutionTask"
         | "GetMaintenanceWindowExecutionTaskInvocation" | "DescribeMaintenanceWindowExecutions"

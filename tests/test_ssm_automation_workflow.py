@@ -82,6 +82,10 @@ def test_runbook_exports_and_reuses_child_outputs(emulator):
             'inputs': {'Name': 'variable:child', 'Value': '{{ workflow.name }}'},
         }],
     }))
+    preview = api.start_execution_preview(DocumentName='reuse-output')
+    result = api.get_execution_preview(ExecutionPreviewId=preview['ExecutionPreviewId'])
+    assert result['ExecutionPreview']['Automation']['StepPreviews'] == {'Undetermined': 1, 'NonMutating': 1}
+    assert workflows.list_executions(stateMachineArn=arn)['executions'] == []
     run = api.start_automation_execution(DocumentName='reuse-output')['AutomationExecutionId']
     result = complete(api, run)
     assert result['AutomationExecutionStatus'] == 'Success'
