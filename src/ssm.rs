@@ -19,6 +19,7 @@ mod instances;
 pub mod maintenance_windows;
 mod ops_metadata;
 mod ops_items;
+mod ops_summary;
 mod authorization;
 mod reference;
 #[cfg(feature = "discovery")]
@@ -110,6 +111,7 @@ fn handle_inner(
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" if input["ResourceType"] == "Document" => documents::tags(&tx,ctx,action,input)?,
         "GetCalendarState" => calendar::state(&tx, ctx, input)?,
         "ListDocumentMetadataHistory" | "UpdateDocumentMetadata" | "CreateDocument" | "UpdateDocument" | "DeleteDocument" | "DescribeDocument" | "GetDocument" | "ListDocuments" | "ListDocumentVersions" | "UpdateDocumentDefaultVersion" => documents::handle(&tx, ctx, action, input)?,
+        "GetOpsSummary" => ops_summary::handle(&tx, ctx, input)?,
         "CreateOpsItem" | "GetOpsItem" | "UpdateOpsItem" | "DeleteOpsItem" | "DescribeOpsItems" | "AssociateOpsItemRelatedItem" | "DisassociateOpsItemRelatedItem" | "ListOpsItemRelatedItems" | "ListOpsItemEvents" => {
             ops_items::handle(&tx, ctx, action, input)?
         }

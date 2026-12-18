@@ -34,8 +34,8 @@ def test_source_sync_lifecycle_scope_and_restart(emulator):
     after = api.list_resource_data_sync(SyncType='SyncFromSource')['ResourceDataSyncItems'][0]
     assert after['SyncCreatedTime'] == before['SyncCreatedTime']
     assert all(after['SyncSource'][key] == value for key, value in updated.items())
-    assert after['LastStatus'] == 'Failed'
-    assert after['LastSyncStatusMessage']
+    assert after['LastStatus'] == 'InProgress'
+    assert 'LastSyncStatusMessage' not in after
     assert 'LastSyncTime' not in after and 'LastSuccessfulSyncTime' not in after
     error('ResourceDataSyncNotFoundException', api.delete_resource_data_sync, SyncName=args['SyncName'])
     api.delete_resource_data_sync(**args)
@@ -138,3 +138,63 @@ def test_independent_inventory_and_explorer_quotas(emulator):
               SyncName='sixth', **config)
         api.delete_resource_data_sync(SyncName='sync-0', SyncType=config['SyncType'])
         api.create_resource_data_sync(SyncName='sixth', **config)
+
+
+def test_explorer_collects_selected_regions_on_demand(emulator):
+    from test_ssm_ops_items import create
+
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    west = client(endpoint, region='us-west-2')
+    other = client(endpoint, account='111111111111')
+    east_id = create(api)['OpsItemId']
+    west_id = create(west)['OpsItemId']
+    create(other)
+    create(client(endpoint, region='eu-west-1'))
+    source = dict(SourceType='SingleAccountMultiRegions', SourceRegions=['us-east-1', 'us-west-2'])
+    sync = dict(SyncName='regional', SyncType='SyncFromSource')
+    query = dict(SyncName='regional')
+
+    def status():
+        return api.list_resource_data_sync(SyncType='SyncFromSource')['ResourceDataSyncItems'][0]
+
+    api.create_resource_data_sync(**sync, SyncSource=source)
+    for scoped in [other, west]:
+        error('ResourceDataSyncNotFoundException', scoped.get_ops_summary, **query)
+    error('InvalidNextToken', api.get_ops_summary, **query, NextToken='invalid')
+    assert 'LastSuccessfulSyncTime' not in status()
+    page = api.get_ops_summary(**query, MaxResults=1)
+    token = page['NextToken']
+    error('InvalidNextToken', api.get_ops_summary, NextToken=token)
+    rows = page['Entities'] + api.get_ops_summary(**query, NextToken=token)['Entities']
+    assert len(rows) == 2
+    assert {row['Id']: row['Data']['AWS:OpsItem']['Content'][0]['Region'] for row in rows} == {
+        east_id: 'us-east-1', west_id: 'us-west-2'}
+    grouped, = api.get_ops_summary(**query, Aggregators=[
+        dict(TypeName='AWS:OpsItem', AggregatorType='count', AttributeName='Region')])['Entities']
+    assert grouped['Data']['AWS:OpsItem']['Content'] == [
+        dict(Region='us-east-1', Count='1'), dict(Region='us-west-2', Count='1')]
+    before = status()
+    assert before['LastStatus'] == 'Successful'
+    assert before['LastSyncTime'] == before['LastSuccessfulSyncTime']
+    process.terminate()
+    process.wait(timeout=15)
+    emulator()
+    assert status() == before
+    api.update_resource_data_sync(**sync, SyncSource=dict(source, SourceRegions=['us-west-2']))
+    assert [row['Id'] for row in api.get_ops_summary(**query)['Entities']] == [west_id]
+    west.delete_ops_item(OpsItemId=west_id)
+    assert api.get_ops_summary(**query)['Entities'] == []
+    api.delete_resource_data_sync(**sync)
+    error('ResourceDataSyncNotFoundException', api.get_ops_summary, **query)
+
+
+def test_explorer_organization_collection_is_explicitly_unsupported(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    api.create_resource_data_sync(SyncName='organization', SyncType='SyncFromSource',
+        SyncSource=dict(SourceType='AwsOrganizations', SourceRegions=['us-east-1'],
+                        AwsOrganizationsSource=dict(OrganizationSourceType='EntireOrganization')))
+    error('NotImplemented', api.get_ops_summary, SyncName='organization')
+    sync, = api.list_resource_data_sync(SyncType='SyncFromSource')['ResourceDataSyncItems']
+    assert sync['LastStatus'] == 'Failed' and 'LastSuccessfulSyncTime' not in sync

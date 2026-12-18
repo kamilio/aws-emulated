@@ -62,9 +62,7 @@ fn source(value: &Value) -> Result<Value, Error> {
             "AwsOrganizationsSource requires SourceType AwsOrganizations",
         ));
     }
-    let mut result = value.clone();
-    result["State"] = json!("NotSupported");
-    Ok(result)
+    Ok(value.clone())
 }
 
 fn destination(value: &Value) -> Result<Value, Error> {
@@ -87,6 +85,49 @@ fn destination(value: &Value) -> Result<Value, Error> {
         }
     }
     Ok(value.clone())
+}
+
+// Local Explorer collects on demand. The timestamp update and summary query
+// share one transaction, so a rejected query never reports a successful sync.
+pub(super) fn ops_regions(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+) -> Result<Vec<String>, Error> {
+    let Some(name) = input.get("SyncName") else {
+        return Ok(vec![ctx.region.clone()]);
+    };
+    let name = string(name, 64)?;
+    let source: String = db
+        .query_row(
+            "UPDATE ssm_syncs SET document=json_remove(json_set(document,
+         '$.LastStatus','Successful','$.LastSyncTime',?4,'$.LastSuccessfulSyncTime',?4),
+         '$.LastSyncStatusMessage','$.SyncSource.State')
+         WHERE account=?1 AND region=?2 AND name=?3 AND kind='SyncFromSource'
+         RETURNING json_extract(document,'$.SyncSource')",
+            params![ctx.account, ctx.region, name, now()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            Error::new(
+                "ResourceDataSyncNotFoundException",
+                "Explorer sync does not exist",
+            )
+        })?;
+    let mut source: Value = serde_json::from_str(&source)?;
+    if source["SourceType"] != "SingleAccountMultiRegions" {
+        return Err(Error::unsupported("Explorer organization sources"));
+    }
+    let regions: BTreeSet<String> = serde_json::from_value(source["SourceRegions"].take())?;
+    Ok(regions.into_iter().collect())
+}
+
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64()
 }
 
 pub(super) fn handle(
@@ -131,10 +172,7 @@ pub(super) fn handle(
             |r| r.get(0),
         )
         .optional()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_secs_f64();
+    let now = now();
     let mut document = match action {
         "CreateResourceDataSync" => {
             if existing.is_some() {
@@ -201,9 +239,18 @@ pub(super) fn handle(
     };
     document["SyncLastModifiedTime"] = json!(now);
     if kind == "SyncFromSource" {
-        document["LastStatus"] = json!("Failed");
-        document["LastSyncStatusMessage"] =
-            json!("Remote account and region source collection is unavailable in this emulator.");
+        if document["SyncSource"]["SourceType"] == "SingleAccountMultiRegions" {
+            document["LastStatus"] = json!("InProgress");
+            document
+                .as_object_mut()
+                .unwrap()
+                .remove("LastSyncStatusMessage");
+        } else {
+            document["LastStatus"] = json!("Failed");
+            document["SyncSource"]["State"] = json!("OrganizationNotExists");
+            document["LastSyncStatusMessage"] =
+                json!("Explorer organization sources are unavailable locally.");
+        }
     }
     db.execute("INSERT INTO ssm_syncs(account,region,name,kind,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name,kind) DO UPDATE SET document=excluded.document", params![ctx.account,ctx.region,name,kind,document.to_string()])?;
     Ok(json!({}))
