@@ -1,4 +1,4 @@
-use super::super::required;
+use super::super::{authorization, required};
 use super::invalid;
 use crate::{Context, Error};
 use rusqlite::Connection;
@@ -77,7 +77,7 @@ fn destination(uri: &str) -> Result<(&str, &str), Error> {
 // A failed destination must not undo another destination or partially replace a table.
 pub(super) fn deliver(
     db: &Connection,
-    ctx: &Context,
+    mut callers: std::collections::BTreeMap<&str, Result<Context, Error>>,
     scheduled: &Value,
     execution_id: &str,
     results: &Value,
@@ -92,16 +92,18 @@ pub(super) fn deliver(
             continue;
         };
         db.execute_batch("SAVEPOINT scheduled_destination")?;
-        let delivered = if kind == "S3" {
-            deliver_s3(db, ctx, scheduled, execution_id, results)
-        } else {
-            super::super::lookup::replace_results(db, ctx, config, &results["results"]).map(
+        let delivered = callers.remove(field).ok_or_else(|| Error::internal("Missing destination role"))?.and_then(|ctx| {
+            if kind == "S3" {
+                return deliver_s3(db, &ctx, scheduled, execution_id, results);
+            }
+            authorization::check(db, &ctx, "GetQueryResults", &json!({"queryId":execution_id}))?;
+            super::super::lookup::replace_results(db, &ctx, config, &results["results"]).map(
                 |table| {
                     json!({"destinationType":kind,"destinationIdentifier":config[identifier_field],
                     "status":"COMPLETE","processedIdentifier":table["lookupTableArn"]})
                 },
             )
-        };
+        });
         destinations.push(match delivered {
             Ok(value) => {
                 db.execute_batch("RELEASE scheduled_destination")?;
@@ -131,6 +133,24 @@ fn deliver_s3(
     let (bucket, prefix) = destination(uri)?;
     #[cfg(feature = "s3")]
     {
+        // AWS documents the row format, but not object naming. Stable names also prevent
+        // a retry from producing a second object for the same execution.
+        let identifier = scheduled["scheduledQueryArn"]
+            .as_str()
+            .unwrap_or("scheduled-query")
+            .rsplit(':')
+            .next()
+            .unwrap_or("scheduled-query");
+        let key = format!(
+            "{}{identifier}/{execution_id}.json",
+            if prefix.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", prefix.trim_end_matches('/'))
+            }
+        );
+        authorization::destination_write(db, ctx, "s3:PutObject",
+            &format!("arn:{}:s3:::{bucket}/{key}", ctx.partition()))?;
         let rows = results["results"]
             .as_array()
             .ok_or_else(|| invalid("Query results must contain result rows"))?;
@@ -157,22 +177,6 @@ fn deliver_s3(
             }
         }
         output.push(b']');
-        // AWS documents the row format, but not object naming. Stable names also prevent
-        // a retry from producing a second object for the same execution.
-        let identifier = scheduled["scheduledQueryArn"]
-            .as_str()
-            .unwrap_or("scheduled-query")
-            .rsplit(':')
-            .next()
-            .unwrap_or("scheduled-query");
-        let key = format!(
-            "{}{identifier}/{execution_id}.json",
-            if prefix.is_empty() {
-                String::new()
-            } else {
-                format!("{}/", prefix.trim_end_matches('/'))
-            }
-        );
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             "content-type",

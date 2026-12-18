@@ -120,6 +120,17 @@ fn snapshot(db: &Connection, ctx: &Context, id: &str, action: &str) -> Result<Va
     Ok(snapshot)
 }
 
+pub(super) fn destination_write(db: &Connection, ctx: &Context, action: &str, resource: &str) -> Result<(), Error> {
+    let Some(id) = identity(ctx)? else { return Ok(()) };
+    let snapshot = snapshot(db, ctx, id, action)?;
+    let mut context = iam_policy::context(ctx, &snapshot["Entity"]);
+    context.insert("aws:resourceaccount".into(), json!(ctx.account));
+    if !iam_policy::grants(&snapshot, ctx, action, resource, &context, &Value::Null, false)? {
+        return Err(denied(ctx, action, resource));
+    }
+    Ok(())
+}
+
 pub(super) fn allows_delivery(db: &Connection, ctx: &Context, owner: &str, arn: &str, policy: &Value) -> Result<bool, Error> {
     let mut caller = ctx.clone();
     let snapshot = if let Some(id) = identity(ctx)? {

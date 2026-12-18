@@ -81,13 +81,14 @@ pub(super) fn next(document: &Value, after_ms: i64) -> Result<Option<i64>, Error
     Ok(None)
 }
 
-async fn execution_role(
+async fn assume_role(
     store: &Store,
     ctx: &Context,
     config: &Value,
+    role: &Value,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Context, Error> {
-    let input = json!({"RoleArn":config["executionRoleArn"], "Service":"logs", "SourceArn":config["scheduledQueryArn"]});
+    let input = json!({"RoleArn":role, "Service":"logs", "SourceArn":config["scheduledQueryArn"]});
     #[cfg(feature = "discovery")]
     let identity = crate::service_role::resolve(store, ctx, &input, services).await?;
     #[cfg(not(feature = "discovery"))]
@@ -122,7 +123,7 @@ pub(crate) async fn tick(
         .collect::<Result<Vec<_>, _>>()?
     };
     for (id, account, region, raw, due) in due {
-        let config: Value = serde_json::from_str(&raw)?;
+        let mut config: Value = serde_json::from_str(&raw)?;
         let ctx = context(account, region);
         // Skip missed cron slots after downtime; retain the accepted due time as the query window anchor.
         let following = next(&config, clock)?;
@@ -131,7 +132,7 @@ pub(crate) async fn tick(
         // used an execution role must keep requiring it across module changes.
         let requires_role = roles || config["_requiresRole"] == true;
         let caller = if requires_role && config["state"] != "DISABLED" {
-            execution_role(store, &ctx, &config,
+            assume_role(store, &ctx, &config, &config["executionRoleArn"],
                 #[cfg(feature = "discovery")]
                 services,
             ).await
@@ -208,6 +209,7 @@ pub(crate) async fn tick(
         history["triggeredTimestamp"] = json!(due);
         tx.execute("UPDATE logs_scheduled_queries SET document=json_set(document,'$.lastTriggeredTime',?2,'$.lastExecutionStatus',?3,'$._requiresRole',json(?4)) WHERE id=?1",
             params![id,due,history["executionStatus"].as_str(),requires_role.to_string()])?;
+        config["_requiresRole"] = json!(requires_role);
         let runtime = if phase == "done" {
             json!({"phase":"done"})
         } else {
@@ -220,7 +222,10 @@ pub(crate) async fn tick(
         )?;
         tx.commit()?;
     }
-    reconcile(store)
+    reconcile(store, roles,
+        #[cfg(feature = "discovery")]
+        services,
+    ).await
 }
 fn context(account: String, region: String) -> Context {
     Context {
@@ -232,22 +237,45 @@ fn context(account: String, region: String) -> Context {
     }
 }
 
-fn reconcile(store: &Store) -> Result<(), Error> {
+async fn reconcile(
+    store: &Store,
+    roles: bool,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<(), Error> {
     let pending = {
         let db = store.lock()?;
-        let mut stmt=db.prepare("SELECT h.id FROM logs_scheduled_query_history h LEFT JOIN logs_queries q ON q.id=h.id WHERE json_extract(h.runtime,'$.phase')='query' AND (q.status IS NULL OR q.status NOT IN ('Scheduled','Running')) AND coalesce(json_extract(h.runtime,'$.retryAfter'),0)<=?1 ORDER BY h.triggered,h.id LIMIT 16")?;
-        stmt.query_map([now()], |r| r.get::<_, String>(0))?
+        let mut stmt=db.prepare("SELECT h.id,s.account,s.region,CASE WHEN q.status='Complete' AND json_type(h.runtime,'$.config.destinationConfiguration')='object' THEN json_extract(h.runtime,'$.config') END FROM logs_scheduled_query_history h JOIN logs_scheduled_queries s ON s.id=h.scheduled_query_id LEFT JOIN logs_queries q ON q.id=h.id WHERE json_extract(h.runtime,'$.phase')='query' AND (q.status IS NULL OR q.status NOT IN ('Scheduled','Running')) AND coalesce(json_extract(h.runtime,'$.retryAfter'),0)<=?1 ORDER BY h.triggered,h.id LIMIT 16")?;
+        stmt.query_map([now()], |r| Ok((r.get::<_,String>(0)?, r.get(1)?, r.get(2)?, r.get::<_,Option<String>>(3)?)))?
             .collect::<Result<Vec<_>, _>>()?
     };
-    for id in pending {
-        if let Err(error) = reconcile_one(store, &id) {
+    for (id, account, region, config) in pending {
+        // Resolve each destination independently using the configuration saved at trigger time.
+        // No SQLite guard is held while contacting standalone IAM or STS.
+        let mut callers = std::collections::BTreeMap::new();
+        if let Some(raw) = config {
+            let config: Value = serde_json::from_str(&raw)?;
+            let ctx = context(account, region);
+            for field in ["s3Configuration", "lookupTableConfiguration"] {
+                let Some(destination) = config["destinationConfiguration"].get(field) else { continue };
+                let caller = if roles || config["_requiresRole"] == true {
+                    assume_role(store, &ctx, &config, &destination["roleArn"],
+                        #[cfg(feature = "discovery")]
+                        services,
+                    ).await
+                } else {
+                    Ok(ctx.clone())
+                };
+                callers.insert(field, caller);
+            }
+        }
+        if let Err(error) = reconcile_one(store, &id, callers) {
             store.lock()?.execute("UPDATE logs_scheduled_query_history SET runtime=json_set(runtime,'$.retryAfter',?2) WHERE id=?1",params![id,now()+5000])?;
             tracing::warn!(%id,%error,"Scheduled query completion will retry");
         }
     }
     Ok(())
 }
-fn reconcile_one(store: &Store, id: &str) -> Result<(), Error> {
+fn reconcile_one(store: &Store, id: &str, callers: std::collections::BTreeMap<&str, Result<Context, Error>>) -> Result<(), Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let row:Option<(String,String,String,String,Option<String>,Option<String>)>=tx.query_row("SELECT h.document,h.runtime,s.account,s.region,q.status,q.error FROM logs_scheduled_query_history h JOIN logs_scheduled_queries s ON s.id=h.scheduled_query_id LEFT JOIN logs_queries q ON q.id=h.id WHERE h.id=?1 AND json_extract(h.runtime,'$.phase')='query'",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
@@ -297,7 +325,7 @@ fn reconcile_one(store: &Store, id: &str) -> Result<(), Error> {
             }
             results["results"] = Value::Array(output);
             document["destinations"] =
-                super::delivery::deliver(&tx, &ctx, &runtime["config"], id, &results)?;
+                super::delivery::deliver(&tx, callers, &runtime["config"], id, &results)?;
         }
         super::delivery::completed(
             &tx,

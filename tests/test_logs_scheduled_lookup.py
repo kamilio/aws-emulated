@@ -21,7 +21,7 @@ def rows(api, arn):
 
 def update(api, arn, name, destinations, query='fields text | sort text asc'):
     api.update_scheduled_query(identifier=arn, queryLanguage='CWLI', queryString=query,
-        scheduleExpression='cron(* * * * ? *)', executionRoleArn=query_role(api),
+        scheduleExpression='cron(0 0 1 1 ? 2199)', executionRoleArn=query_role(api),
         logGroupIdentifiers=[name], destinationConfiguration=destinations)
 
 

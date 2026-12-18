@@ -18,30 +18,34 @@ def service(endpoint, name):
                        config=Config(retries={'max_attempts': 0}))
 
 
-def query_role(api):
+def query_role(api, name="query"):
     endpoint = api.meta.endpoint_url
     services = requests.get(endpoint + '/health', timeout=5).json()['services']
     if not {'iam', 'sts'}.issubset(services):
-        return 'arn:aws:iam::000000000000:role/query'
+        return f'arn:aws:iam::000000000000:role/{name}'
     iam = service(endpoint, 'iam')
     try:
-        return iam.get_role(RoleName='query')['Role']['Arn']
+        return iam.get_role(RoleName=name)['Role']['Arn']
     except ClientError as error:
         if error.response['Error']['Code'] != 'NoSuchEntity':
             raise
-    role = iam.create_role(RoleName='query', AssumeRolePolicyDocument=json.dumps({
+    role = iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps({
         'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow',
             'Principal': {'Service': 'logs.amazonaws.com'}, 'Action': 'sts:AssumeRole'}]}))['Role']['Arn']
-    iam.put_role_policy(RoleName='query', PolicyName='query', PolicyDocument=json.dumps({
+    actions = (['logs:StartQuery', 'logs:GetQueryResults', 'logs:DescribeLogGroups'] if name == 'query'
+               else ['logs:CreateLookupTable', 'logs:UpdateLookupTable', 'logs:GetQueryResults', 's3:PutObject'])
+    iam.put_role_policy(RoleName=name, PolicyName=name, PolicyDocument=json.dumps({
         'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow',
-            'Action': ['logs:StartQuery', 'logs:GetQueryResults', 'logs:DescribeLogGroups'],
+            'Action': actions,
             'Resource': '*'}]}))
     return role
 
 
 def create(api, name, destination, query='fields text | sort text asc'):
+    if any(item.get('roleArn') == 'arn:aws:iam::000000000000:role/delivery' for item in destination.values()):
+        query_role(api, 'delivery')
     return api.create_scheduled_query(name=name, queryLanguage='CWLI', queryString=query,
-        logGroupIdentifiers=[name], scheduleExpression='cron(* * * * ? *)',
+        logGroupIdentifiers=[name], scheduleExpression='cron(0 0 1 1 ? 2199)',
         executionRoleArn=query_role(api),
         destinationConfiguration=destination)['scheduledQueryArn']
 
