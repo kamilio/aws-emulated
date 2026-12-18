@@ -9,6 +9,7 @@ mod suppression;
 mod endpoints;
 mod contacts;
 mod account;
+mod pools;
 mod dashboard;
 mod metrics;
 mod insights;
@@ -562,7 +563,7 @@ pub fn dispatch(
                 "ArchivingOptions",
             ] {
                 if let Some(value) = input.get(key) {
-                    configuration_option(ctx, key, value)?;
+                    configuration_option(db, ctx, key, value)?;
                     v[key] = value.clone();
                 }
             }
@@ -674,7 +675,7 @@ pub fn dispatch(
                 v.as_object_mut().unwrap().remove(field);
             }
             if let Some(value) = v.get(field) {
-                configuration_option(ctx, field, value)?;
+                configuration_option(db, ctx, field, value)?;
             }
             save(db, ctx, "configuration-set", n, &v)?;
             Ok(json!({}))
@@ -753,6 +754,10 @@ pub fn dispatch(
                 json!({"SendDataPoints":points.into_iter().map(|(period,count)|json!({"Timestamp":chrono::DateTime::from_timestamp(period,0).unwrap().to_rfc3339(),"DeliveryAttempts":count,"Bounces":0,"Complaints":0,"Rejects":0})).collect::<Vec<_>>()}),
             )
         }
+        "CreateDedicatedIpPool" | "GetDedicatedIpPool" | "ListDedicatedIpPools"
+        | "DeleteDedicatedIpPool" | "PutDedicatedIpPoolScalingAttributes"
+        | "GetDedicatedIp" | "GetDedicatedIps" | "PutDedicatedIpInPool"
+        | "PutDedicatedIpWarmupAttributes" => pools::handle(db,ctx,action,input),
         "GetAccountSendingEnabled" => Ok(json!({"Enabled":account::settings(db,ctx)?["SendingEnabled"]})),
         "UpdateAccountSendingEnabled" | "PutAccountSendingAttributes" | "PutAccountDetails"
         | "PutAccountPricingAttributes" | "PutAccountVdmAttributes" | "PutAccountDedicatedIpWarmupAttributes" =>
@@ -777,7 +782,7 @@ pub fn dispatch(
             let (kind, n) = supplied
                 .strip_prefix(&prefix)
                 .and_then(|s| s.split_once('/'))
-                .filter(|(k, _)| ["identity", "configuration-set", "template", verification::KIND, "tenant", "multi-region-endpoint", "contact-list"].contains(k))
+                .filter(|(k, _)| ["identity", "configuration-set", "template", verification::KIND, "dedicated-ip-pool", "tenant", "multi-region-endpoint", "contact-list"].contains(k))
                 .ok_or_else(|| invalid("Invalid resource ARN"))?;
             let n=if kind=="tenant" {n.split_once('/').map(|(name,_)|name).ok_or_else(||invalid("Invalid tenant ARN"))?}else{n};
             let mut v = load(db, ctx, kind, n)?;
@@ -809,7 +814,7 @@ pub fn dispatch(
         _ => Err(Error::unsupported(&format!("SES {action}"))),
     }
 }
-fn configuration_option(ctx:&Context, field: &str, value: &Value) -> Result<(), Error> {
+fn configuration_option(db: &Connection, ctx: &Context, field: &str, value: &Value) -> Result<(), Error> {
     if field == "VdmOptions" {
         return account::vdm(value, false);
     }
@@ -832,7 +837,12 @@ fn configuration_option(ctx:&Context, field: &str, value: &Value) -> Result<(), 
                 if v.as_str().is_some_and(|s| {
                     ["Require", "Optional", "REQUIRE", "OPTIONAL"].contains(&s)
                 }) => {}
-            ("DeliveryOptions", "SendingPoolName") if v.as_str().is_some_and(|s| !s.is_empty()) => {}
+            ("DeliveryOptions", "SendingPoolName") => {
+                let pool = required(value, key)?;
+                if pool != "ses-shared-pool" {
+                    pools::pool(db, ctx, pool)?;
+                }
+            }
             ("DeliveryOptions", "MaxDeliverySeconds") if v.as_u64().is_some_and(|n| (300..=50400).contains(&n)) => {}
             ("TrackingOptions", "HttpsPolicy") if v.as_str().is_some_and(|s| ["REQUIRE", "REQUIRE_OPEN_ONLY", "OPTIONAL"].contains(&s)) => {}
             ("TrackingOptions", "CustomRedirectDomain") if v.as_str().is_some_and(domain) => {}
@@ -1156,6 +1166,14 @@ fn send_local(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Re
     }
     let id = uuid::Uuid::new_v4().to_string();
     record["Id"] = json!(id);
+    if let Some(pool) = configuration.as_ref().and_then(|set| set["DeliveryOptions"]["SendingPoolName"].as_str())
+        && record["AcceptedRecipients"].as_array().is_some_and(|addresses| !addresses.is_empty())
+    {
+        record["SendingPoolName"] = json!(pool);
+        if let Some(ip) = pools::select(db,ctx,pool)? {
+            record["OutgoingIp"] = json!(ip);
+        }
+    }
     let encoded = record.to_string();
     if encoded.len()
         > if input.get("Content").is_some() {

@@ -359,6 +359,33 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
         ("POST", ["outbound-emails"]) => "SendEmail",
         ("POST", ["outbound-bulk-emails"]) => "SendBulkEmail",
         ("POST", ["templates", name, "render"]) => {input["TemplateName"]=json!(name); "TestRenderEmailTemplate"},
+        ("POST", ["dedicated-ip-pools"]) => "CreateDedicatedIpPool",
+        ("GET", ["dedicated-ip-pools"]) => "ListDedicatedIpPools",
+        ("GET", ["dedicated-ips"]) => "GetDedicatedIps",
+        (method, ["dedicated-ip-pools", pool]) => {
+            input["PoolName"] = json!(pool);
+            match method {
+                "GET" => "GetDedicatedIpPool",
+                "DELETE" => "DeleteDedicatedIpPool",
+                _ => return Err(Error::unsupported("SES dedicated IP pool method")),
+            }
+        }
+        ("PUT", ["dedicated-ip-pools", pool, "scaling"]) => {
+            input["PoolName"] = json!(pool);
+            "PutDedicatedIpPoolScalingAttributes"
+        }
+        ("GET", ["dedicated-ips", ip]) => {
+            input["Ip"] = json!(ip);
+            "GetDedicatedIp"
+        }
+        ("PUT", ["dedicated-ips", ip, setting]) => {
+            input["Ip"] = json!(ip);
+            match *setting {
+                "pool" => "PutDedicatedIpInPool",
+                "warmup" => "PutDedicatedIpWarmupAttributes",
+                _ => return Err(Error::unsupported("SES dedicated IP setting")),
+            }
+        }
         ("POST", ["account", "details"]) => "PutAccountDetails",
         ("PUT", ["account", "pricing-attributes"]) => "PutAccountPricingAttributes",
         ("PUT", ["account", "vdm"]) => "PutAccountVdmAttributes",

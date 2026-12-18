@@ -8,6 +8,9 @@ pub(super) fn emit(
     destinations: &[Value],
 ) -> Result<(), Error> {
     let mut tags = json!({"ses:configuration-set":[record["ConfigurationSetName"]]});
+    if let Some(ip) = record.get("OutgoingIp") {
+        tags["ses:outgoing-ip"] = json!([ip]);
+    }
     for tag in record["Tags"].as_array().into_iter().flatten() {
         let values = &mut tags[required(tag, "Name")?];
         if values.is_null() {

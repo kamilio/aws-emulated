@@ -81,6 +81,7 @@ def test_configuration_updates_preserve_unrelated_metadata(emulator):
     error('NotFoundException', api.update_configuration_set, **args)
     api.create_configuration_set(**args, Tags=[{'Key': 'owner', 'Value': 'local'}])
     api.create_configuration_set_event_destination(**args, EventDestinationName='events', EventDestination=sns())
+    api.create_dedicated_ip_pool(PoolName='local-pool')
     delivery = {'TlsPolicy': 'REQUIRE', 'SendingPoolName': 'local-pool', 'MaxDeliverySeconds': 600}
     tracking = {'CustomRedirectDomain': 'tracking.example.test', 'HttpsPolicy': 'REQUIRE_OPEN_ONLY'}
     api.put_configuration_set_delivery_options(**args, **delivery)

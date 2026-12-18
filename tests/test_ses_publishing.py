@@ -130,3 +130,32 @@ def test_custom_verification_send_publishes_configured_event(emulator):
     assert mail['destination'] == ['new@example.org']
     assert mail['tags']['ses:configuration-set'] == ['local']
     assert data['TemplateContent'] not in str(event)
+
+
+def test_managed_pool_address_in_send_event(emulator):
+    process, endpoint, api = setup_mail(emulator)
+    api.create_dedicated_ip_pool(PoolName='managed', ScalingMode='MANAGED')
+    api.put_configuration_set_delivery_options(ConfigurationSetName='local', SendingPoolName='managed')
+    api.put_account_suppression_attributes(SuppressedReasons=['BOUNCE'])
+    api.put_suppressed_destination(EmailAddress='blocked@example.test', Reason='BOUNCE')
+    send(api, Destination={'ToAddresses': ['blocked@example.test']})
+    assert api.get_dedicated_ips(PoolName='managed')['DedicatedIps'] == []
+    events, sqs = client(endpoint, 'events'), client(endpoint, 'sqs')
+    url, arn = queue(sqs, 'pool')
+    rule(events, pattern={'source': ['aws.ses']})
+    events.put_targets(Rule='orders', Targets=[{'Id': 'mail', 'Arn': arn}])
+    configure(api, 'bus', ['SEND'], EventBridgeDestination={
+        'EventBusArn': 'arn:aws:events:us-east-1:000000000000:event-bus/default'})
+    send(api)
+    address, = api.get_dedicated_ips(PoolName='managed')['DedicatedIps']
+    assert address['Ip'].startswith('192.0.2.')
+    event = json.loads(messages(sqs, url, count=1)[0]['Body'])
+    assert event['detail']['mail']['tags']['ses:outgoing-ip'] == [address['Ip']]
+    process.terminate()
+    process.wait(timeout=10)
+    start(emulator)
+    send(api)
+    assert api.get_dedicated_ips(PoolName='managed')['DedicatedIps'] == [address]
+    api.put_configuration_set_delivery_options(ConfigurationSetName='local')
+    api.delete_dedicated_ip_pool(PoolName='managed')
+    assert api.get_dedicated_ips()['DedicatedIps'] == []
