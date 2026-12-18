@@ -64,6 +64,9 @@ pub async fn handle(
 ) -> Result<Value, Error> {
     defaults::initialize(app, ctx)?;
     protect_managed(app, ctx, action, input)?;
+    if action == "GetGroupsForCapacityReservation" {
+        return reservations::groups(app, ctx, input).await;
+    }
     if reservations::handles(action) || matches!(action, "RunInstances" | "CreateFleet" | "StartInstances" | "DescribeInstances") {
         reservations::reconcile_groups(app, ctx).await?;
     }

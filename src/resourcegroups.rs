@@ -86,6 +86,29 @@ fn selected(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Erro
     }
     Ok(doc)
 }
+/// Reverse lookup for EC2. Only explicitly grouped reservations have pool membership.
+pub fn reservation_groups(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let reservation = text(input, "ReservationArn")?;
+    reservation_id(ctx, reservation).map_err(bad)?;
+    let after = input["After"].as_str().unwrap_or("");
+    let limit = input["Limit"].as_i64().filter(|n| (1..=1000).contains(n))
+        .ok_or_else(|| bad("Invalid page size"))?;
+    let mut statement = db.prepare(
+        "SELECT name FROM resource_groups WHERE account=?1 AND region=?2 AND name>?3
+         AND EXISTS (SELECT 1 FROM json_each(document,'$.members') WHERE value=?4)
+         ORDER BY name LIMIT ?5",
+    )?;
+    let mut names = statement.query_map(params![ctx.account,ctx.region,after,reservation,limit+1],
+        |row| row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+    let mut result = json!({});
+    if names.len() > limit as usize {
+        names.pop();
+        result["After"] = json!(names.last());
+    }
+    result["Groups"] = names.iter().map(|name| json!({"groupArn":arn(ctx,name),"ownerId":ctx.account})).collect();
+    Ok(result)
+}
+
 /// Read the current pool inside an EC2 admission transaction.
 pub fn members(db: &Connection, ctx: &Context, group: &str) -> Result<Vec<String>, Error> {
     if !group.starts_with("arn:") {
@@ -789,6 +812,11 @@ pub async fn http(
         };
         if !input.is_object() {
             return Err(bad("The request must contain a JSON object"));
+        }
+        if method == Method::POST && uri.path() == "/"
+            && headers.get("x-amz-target").is_some_and(|v| v == "Local.ReservationGroups")
+        {
+            return reservation_groups(&*store.lock()?, &ctx, &input);
         }
         if uri.path() == "/groups-list" {
             for (key, value) in

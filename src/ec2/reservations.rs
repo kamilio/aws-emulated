@@ -723,15 +723,65 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     Ok(json!({"capacityReservation":reservation}))
 }
 
-fn page(ctx: &Context, rows: Vec<Value>, input: &Value) -> Result<Value, Error> {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    let limit = input["MaxResults"]
+fn page_limit(input: &Value) -> Result<usize, Error> {
+    input["MaxResults"]
         .as_str()
         .unwrap_or("1000")
         .parse::<usize>()
         .ok()
         .filter(|n| (1..=1000).contains(n))
-        .ok_or_else(|| invalid("MaxResults must be between 1 and 1000"))?;
+        .ok_or_else(|| invalid("MaxResults must be between 1 and 1000"))
+}
+
+pub(super) async fn groups(app: &App, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let id = required(input, "CapacityReservationId")?;
+    let reservation = load(&*app.store.lock()?, ctx, KIND, id)?;
+    let arn = required(&reservation, "capacityReservationArn")?;
+    let mut request = json!({"ReservationArn":arn,"Limit":page_limit(input)?});
+    if let Some(token) = input["NextToken"].as_str() {
+        let bad = || {
+            Error::new(
+                "InvalidNextToken",
+                "Invalid capacity group continuation token",
+            )
+        };
+        let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| bad())?;
+        let (scope, after): (String, String) = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        if scope != arn || after.is_empty() {
+            return Err(bad());
+        }
+        request["After"] = json!(after);
+    }
+    #[cfg(feature = "resourcegroups")]
+    let mut page =
+        aws_mock::resourcegroups::reservation_groups(&*app.store.lock()?, ctx, &request)?;
+    #[cfg(not(feature = "resourcegroups"))]
+    let mut page = app
+        .services
+        .as_ref()
+        .ok_or_else(|| {
+            Error::new(
+                "ServiceDisabled",
+                "Resource Groups service discovery is required",
+            )
+        })?
+        .json(ctx, "resource-groups", "Local.ReservationGroups", &request)
+        .await?;
+    if !page["Groups"].is_array() {
+        return Err(Error::internal("Invalid reservation groups response"));
+    }
+    let mut result = json!({});
+    result["capacityReservationGroupSet"] = page["Groups"].take();
+    if let Some(after) = page["After"].as_str() {
+        result["nextToken"] = json!(URL_SAFE_NO_PAD.encode(json!([arn, after]).to_string()));
+    }
+    Ok(result)
+}
+
+fn page(ctx: &Context, rows: Vec<Value>, input: &Value) -> Result<Value, Error> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let limit = page_limit(input)?;
     let mut query = input.clone();
     query.as_object_mut().expect("request").remove("NextToken");
     query.as_object_mut().expect("request").remove("MaxResults");
