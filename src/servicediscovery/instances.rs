@@ -25,7 +25,7 @@ pub(super) fn rows(db: &Connection, service: &str) -> Result<Vec<(Value, String)
         })
         .collect()
 }
-fn validate(service: &Value, id: &str, attributes: &Value) -> Result<(), Error> {
+fn validate(ctx: &Context, service: &Value, id: &str, attributes: &Value) -> Result<(), Error> {
     if id.len() > 64
         || id.is_empty()
         || !id
@@ -54,9 +54,6 @@ fn validate(service: &Value, id: &str, attributes: &Value) -> Result<(), Error> 
     if custom > 30 || size > 5000 {
         return Err(invalid("Instance attributes exceed 30 custom keys or 5000 characters"));
     }
-    if attributes.get("AWS_ALIAS_DNS_NAME").is_some() {
-        return Err(Error::unsupported("Cloud Map load-balancer aliases"));
-    }
     if let Some(ip) = attributes.get("AWS_INSTANCE_IPV4") {
         ip.as_str()
             .and_then(|v| v.parse::<std::net::Ipv4Addr>().ok())
@@ -78,6 +75,19 @@ fn validate(service: &Value, id: &str, attributes: &Value) -> Result<(), Error> 
         .is_some_and(|v| v != "HEALTHY" && v != "UNHEALTHY")
     {
         return Err(invalid("Invalid AWS_INIT_HEALTH_STATUS"));
+    }
+    if attributes.get("AWS_ALIAS_DNS_NAME").is_some() {
+        let target = required(attributes, "AWS_ALIAS_DNS_NAME")?;
+        if ctx.partition() == "aws-us-gov"
+            || service["DnsConfig"]["RoutingPolicy"] != "WEIGHTED"
+            || attributes.as_object().unwrap().keys().any(|k| k.starts_with("AWS_INSTANCE_") || k == "AWS_EC2_INSTANCE_ID")
+            || service["DnsConfig"]["DnsRecords"].as_array().is_none_or(|records|
+                records.iter().any(|r| !matches!(r["Type"].as_str(), Some("A" | "AAAA"))))
+            || hickory_proto::rr::Name::from_ascii(target).is_err()
+        {
+            return Err(invalid("A load balancer alias requires a weighted A or AAAA service without instance addresses"));
+        }
+        return Ok(());
     }
     if let Some(records) = service["DnsConfig"]["DnsRecords"].as_array() {
         for record in records {
@@ -226,7 +236,7 @@ pub(crate) fn handle(
         "RegisterInstance" => {
             let id = required(input, "InstanceId")?;
             let attrs = services::attributes(&input["Attributes"], 100)?;
-            validate(&service, id, &attrs)?;
+            validate(ctx, &service, id, &attrs)?;
             let previous: Option<String> = db
                 .query_row(
                     "SELECT health FROM discovery_instances WHERE service=?1 AND id=?2",

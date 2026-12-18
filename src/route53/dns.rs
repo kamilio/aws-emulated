@@ -5,6 +5,39 @@ use hickory_proto::{
     op::{Message, ResponseCode},
     rr::{Record, rdata::A},
 };
+pub(super) fn load_balancer(
+    db: &Connection,
+    account: &str,
+    name: &str,
+) -> Result<Option<(String, std::net::Ipv4Addr)>, Error> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='elbv2_resources' AND type='table')",
+        [], |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    let name = name.strip_prefix("dualstack.").unwrap_or(name);
+    let mut matched = None;
+    let mut stmt = db.prepare_cached(
+        "SELECT document FROM elbv2_resources WHERE account=?1 AND kind='loadbalancer'",
+    )?;
+    for row in stmt.query_map([account], |r| r.get::<_, String>(0))? {
+        let lb: Value = serde_json::from_str(&row?)?;
+        let advertised = crate::elbv2_catalog::load_balancer_name(&lb)
+            .map(|name| dns_name(&name)).transpose()?;
+        if (dns_name(text(&lb, "DNSName"))? == name || advertised.as_deref() == Some(name))
+            && let Ok(ip) = text(&lb, "DNSName").parse()
+        {
+            if matched.is_some() {
+                return Ok(None);
+            }
+            matched = Some((required(&lb, "CanonicalHostedZoneId")?.to_owned(), ip));
+        }
+    }
+    Ok(matched)
+}
+
 fn wire_record(owner: &Name, value: &Value) -> Result<Vec<Record>, Error> {
     let kind = RecordType::from_str(required(value, "Type")?)
         .map_err(|_| Error::internal("Invalid stored DNS type"))?;
@@ -399,38 +432,13 @@ impl Resolver<'_> {
                 return Ok(());
             }
         }
-        let exists:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='elbv2_resources' AND type='table')",[],|r|r.get(0))?;
-        if exists {
-            let mut stmt = self.db.prepare(
-                "SELECT document FROM elbv2_resources WHERE account=?1 AND kind='loadbalancer'",
-            )?;
-            let mut addresses = vec![];
-            for row in stmt.query_map([self.account], |r| r.get::<_, String>(0))? {
-                let lb: Value = serde_json::from_str(&row?)?;
-                let target_name = target_name
-                    .strip_prefix("dualstack.")
-                    .unwrap_or(target_name);
-                let advertised = crate::elbv2_catalog::load_balancer_name(&lb)
-                    .map(|name| dns_name(&name))
-                    .transpose()?;
-                if lb["CanonicalHostedZoneId"] == zone
-                    && (dns_name(text(&lb, "DNSName"))? == target_name
-                        || advertised.as_deref() == Some(target_name))
-                    && let Ok(ip) = text(&lb, "DNSName").parse::<std::net::Ipv4Addr>()
-                {
-                    addresses.push(ip)
-                }
+        if let Some((target_zone, ip)) = load_balancer(self.db, self.account, target_name)?
+            && target_zone == zone
+        {
+            if kind == RecordType::A {
+                response.answers.push(Record::from_rdata(owner.clone(), 60, RData::A(A(ip))));
             }
-            if addresses.len() == 1 {
-                if kind == RecordType::A {
-                    response.answers.push(Record::from_rdata(
-                        owner.clone(),
-                        60,
-                        RData::A(A(addresses[0])),
-                    ))
-                }
-                return Ok(());
-            }
+            return Ok(());
         }
         Err(Error::internal("Unsupported or missing DNS alias target"))
     }

@@ -131,6 +131,44 @@ pub(crate) fn clear_records(db: &Connection, service: &str) -> Result<(), Error>
 }
 
 #[cfg(any(feature = "servicediscovery", feature = "discovery"))]
+pub(crate) fn resolve_alias(
+    db: &Connection,
+    ctx: &Context,
+    service: &str,
+    previous: &mut Option<BTreeMap<String, Value>>,
+    entry: &mut Value,
+) -> Result<(), Error> {
+    if entry["record"].get("AliasTarget").is_some() {
+        // Keep unchanged bindings even after the load balancer has been deleted.
+        if previous.is_none() {
+            let mut query = db.prepare_cached(
+                "SELECT json_extract(e.value,'$.instance'), json_extract(e.value,'$.record.AliasTarget')
+                 FROM route53_service_records r, json_each(r.document) e
+                 WHERE r.service=?1 AND json_type(e.value,'$.record.AliasTarget')='object'",
+            )?;
+            let mut saved = BTreeMap::new();
+            for row in query.query_map([service], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+                let (instance, target) = row?;
+                saved.insert(instance, serde_json::from_str(&target)?);
+            }
+            *previous = Some(saved);
+        }
+        let instance = required(entry, "instance")?;
+        let name = dns_name(required(&entry["record"]["AliasTarget"], "DNSName")?)?;
+        let target = match previous.as_ref().and_then(|old| old.get(instance)) {
+            Some(old) if old["DNSName"] == name => old.clone(),
+            _ => {
+                let (zone, _) = dns::load_balancer(db, &ctx.account, &name)?
+                    .ok_or_else(|| invalid("Cloud Map alias target must be an existing load balancer"))?;
+                json!({"DNSName":name,"HostedZoneId":zone,"EvaluateTargetHealth":true})
+            }
+        };
+        entry["record"]["AliasTarget"] = target;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "servicediscovery", feature = "discovery"))]
 pub(crate) fn replace_records(
     db: &Connection,
     ctx: &Context,
@@ -207,7 +245,7 @@ fn apply_records(
     input: &Value,
 ) -> Result<(), Error> {
     let (doc, _) = owned(db, ctx, zone, namespace)?;
-    db.execute("DELETE FROM route53_service_records WHERE zone=?1", [zone])?;
+    let mut replacements = Vec::new();
     let services = input["Services"]
         .as_array()
         .ok_or_else(|| invalid("Services must be an array"))?;
@@ -217,6 +255,7 @@ fn apply_records(
         if !sid.starts_with("srv-") || !seen.insert(sid) {
             return Err(invalid("Invalid or duplicate service ID"));
         }
+        let mut previous = None;
         let mut groups = BTreeMap::new();
         for group in service["Groups"]
             .as_array()
@@ -245,18 +284,24 @@ fn apply_records(
                 if !matches!(health, "HEALTHY" | "UNHEALTHY" | "UNKNOWN") || !ids.insert(instance) {
                     return Err(invalid("Invalid instance health or duplicate instance"));
                 }
-                let mut raw = entry["record"].clone();
+                let mut resolved = entry.clone();
+                resolve_alias(db, ctx, sid, &mut previous, &mut resolved)?;
+                let mut raw = resolved["record"].take();
                 let map = raw
                     .as_object_mut()
                     .ok_or_else(|| invalid("Invalid managed DNS record"))?;
                 for key in ["Weight", "SetIdentifier", "MultiValueAnswer"] {
                     map.remove(key);
                 }
+                let alias = raw.get("AliasTarget").is_some();
+                if alias && (policy != "WEIGHTED" || !matches!(kind, "A" | "AAAA")) {
+                    return Err(invalid("Invalid load balancer alias routing policy or record type"));
+                }
                 let mut record = control::canonical_record(&raw, required(&doc, "Name")?)?;
                 if record["Name"] != name
                     || record["Type"] != kind
                     || record["Name"] == doc["Name"]
-                    || record["ResourceRecords"]
+                    || !alias && record["ResourceRecords"]
                         .as_array()
                         .is_none_or(|r| r.len() != 1)
                 {
@@ -283,6 +328,10 @@ fn apply_records(
                 return Err(invalid("Duplicate managed record group"));
             }
         }
+        replacements.push((sid, groups));
+    }
+    db.execute("DELETE FROM route53_service_records WHERE zone=?1", [zone])?;
+    for (sid, groups) in replacements {
         replace_records(db, ctx, zone, namespace, sid, groups)?;
     }
     Ok(())
