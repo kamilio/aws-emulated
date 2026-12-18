@@ -76,7 +76,7 @@ logs = ["dep:csv", "dep:chrono-tz", "dep:croner", "axum/http2", "dep:crc", "dep:
 
 cloudwatch = ["dep:regex", "dep:chrono-tz", "dep:croner", "dep:prost", "dep:base64", "dep:chrono", "dep:sha2", "dep:flate2", "dep:ciborium", "dep:png", "dep:font8x8"]
 
-eventbridge = ["dep:croner", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision"]
+eventbridge = ["dep:reqwest", "dep:futures-util", "dep:croner", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision"]
 
 stepfunctions = ["dep:flate2", "dep:zstd", "dep:csv", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision", "dep:seuil", "dep:bumpalo", "dep:base64", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde_json_path"]
 

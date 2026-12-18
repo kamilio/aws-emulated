@@ -1164,6 +1164,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     #[cfg(feature = "eventbridge")]
+    let api_destination_worker = {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                interval.tick().await;
+                let Some(app) = app.upgrade() else { break; };
+                if let Err(error) = aws_mock::eventbridge::tick_api_destinations(&app.store).await {
+                    tracing::error!(%error,"EventBridge API destination delivery failed");
+                }
+            }
+        })
+    };
+    #[cfg(feature = "eventbridge")]
     let event_worker = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1926,7 +1940,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "scheduler")]
     let _ = scheduler_worker.await;
     #[cfg(feature = "eventbridge")]
-    event_worker.abort();
+    {
+        api_destination_worker.abort();
+        event_worker.abort();
+        let _ = api_destination_worker.await;
+    }
     #[cfg(feature = "applicationautoscaling")]
     {
         application_scaling_worker.abort();

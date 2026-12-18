@@ -87,7 +87,7 @@ pub async fn tick(store: &Store, services: &Discovery) -> Result<usize, Error> {
         super::schedule::tick(&tx, clock)?;
         #[cfg(feature="logs")]
         bus_logs::drain(&tx)?;
-        let rows = targets::due(&tx, clock)?;
+        let rows = targets::due(&tx, clock, false)?;
         tx.commit()?;
         rows
     };

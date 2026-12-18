@@ -2558,6 +2558,13 @@ impl Store {
                 PRIMARY KEY(account,region,bus,name),
                 FOREIGN KEY(account,region,bus) REFERENCES eventbridge_buses(account,region,name) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS eventbridge_connections (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL,
+                PRIMARY KEY(account,region,name));
+            CREATE TABLE IF NOT EXISTS eventbridge_api_destinations (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, document TEXT NOT NULL,
+                window INTEGER NOT NULL DEFAULT 0, calls INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(account,region,name));
             CREATE TABLE IF NOT EXISTS eventbridge_targets (
                 account TEXT NOT NULL, region TEXT NOT NULL, bus TEXT NOT NULL, rule TEXT NOT NULL, id TEXT NOT NULL,
                 document TEXT NOT NULL,

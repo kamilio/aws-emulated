@@ -41,6 +41,10 @@ pub(super) fn service<'a>(ctx: &Context, resource: &'a str) -> Result<&'a str, E
         name(path[1],256)?;
         return Ok("eventsv2");
     }
+    if resource.starts_with(&arn(ctx, "api-destination/")) && parts.len() == 6 {
+        destinations::resource_name(resource, "api-destination")?;
+        return Ok("api-destination");
+    }
     if parts[2] == "events" && parts.len() == 6 {
         let selected = parts[5]
             .strip_prefix("event-bus/")
@@ -131,9 +135,9 @@ fn validate(ctx: &Context, target: &Value) -> Result<(), Error> {
             "Cross-account bus targets do not support input transformations",
         ));
     }
-    if matches!(kind, "states" | "firehose") && target.get("RoleArn").is_none() {
+    if matches!(kind, "states" | "firehose" | "api-destination") && target.get("RoleArn").is_none() {
         return Err(invalid(
-            "Step Functions and Firehose targets require RoleArn",
+            "Step Functions, Firehose and API destination targets require RoleArn",
         ));
     }
     if let Some(v) = target.get("RoleArn") {
@@ -143,7 +147,7 @@ fn validate(ctx: &Context, target: &Value) -> Result<(), Error> {
         "RunCommandParameters",
         "EcsParameters",
         "BatchParameters",
-        "HttpParameters",
+
         "RedshiftDataParameters",
         "SageMakerPipelineParameters",
         "AppSyncParameters",
@@ -151,6 +155,9 @@ fn validate(ctx: &Context, target: &Value) -> Result<(), Error> {
         if target.get(field).is_some() {
             return Err(Error::unsupported(&format!("EventBridge {field}")));
         }
+    }
+    if target.get("HttpParameters").is_some() && kind != "api-destination" {
+        return Err(invalid("HttpParameters requires an API destination"));
     }
     if let Some(parameters) = target.get("KinesisParameters") {
         if kind != "kinesis" || !parameters.is_object() {
@@ -259,6 +266,9 @@ pub(super) fn handle(
                 db.execute("DELETE FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 AND id=?5",params![ctx.account,ctx.region,selected,n,id])?;
             } else {
                 validate(ctx, value)?;
+                if service(ctx, required(value, "Arn")?)? == "api-destination" {
+                    destinations::validate_target(db, ctx, value)?;
+                }
                 let id = required(value, "Id")?;
                 let count:i64=db.query_row("SELECT count(*) FROM eventbridge_targets WHERE account=?1 AND region=?2 AND bus=?3 AND rule=?4 AND id<>?5",params![ctx.account,ctx.region,selected,n,id],|r|r.get(0))?;
                 if count >= 5 {
@@ -599,10 +609,12 @@ pub(super) struct Delivery {
     pub chain_depth: u32,
 }
 
-pub(super) fn due(db: &Connection, clock: f64) -> Result<Vec<Delivery>, Error> {
-    let mut stmt = db.prepare("SELECT id,account,region,rule,target,event,created,attempts,terminal_error,chain_depth FROM eventbridge_deliveries WHERE available<=?1 ORDER BY id LIMIT 100")?;
+pub(super) fn due(db: &Connection, clock: f64, http: bool) -> Result<Vec<Delivery>, Error> {
+    let mut stmt = db.prepare("SELECT id,account,region,rule,target,event,created,attempts,terminal_error,chain_depth FROM eventbridge_deliveries WHERE available<=?1
+        AND (terminal_error IS NULL AND instr(json_extract(target,'$.Arn'),':api-destination/')>0)=?2
+        ORDER BY id LIMIT 100")?;
     let rows = stmt
-        .query_map([clock], |r| {
+        .query_map(params![clock,http], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -656,7 +668,6 @@ pub(super) fn due(db: &Connection, clock: f64) -> Result<Vec<Delivery>, Error> {
 impl Delivery {
     // Accepted events retain their original rule/target snapshots, even after deletion.
     // Only pending delivery state determines whether an asynchronous result is current.
-    #[cfg(feature = "discovery")]
     pub fn pending(&self, db: &Connection) -> Result<bool, Error> {
         Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM eventbridge_deliveries WHERE id=?1 AND attempts=?2 AND terminal_error IS ?3 AND available<=?4)",
@@ -718,12 +729,14 @@ impl Delivery {
         let limit = self.target["RetryPolicy"]["MaximumRetryAttempts"]
             .as_i64()
             .unwrap_or(185);
+        let retry_after = error.details.get("RetryAfter").and_then(Value::as_i64).unwrap_or(0);
         let retryable = error.status.is_server_error()
+            || (error.code == "HttpError" && matches!(error.status.as_u16(), 401 | 407 | 409 | 429))
             || matches!(
                 error.code.as_str(),
                 "ThrottlingException" | "TooManyRequestsException" | "ResourceInUseException" | "RequestThrottled"
             );
-        let terminal=self.terminal.is_some() || expired || !retryable || self.attempts >= limit;
+        let terminal=retry_after < 0 || self.terminal.is_some() || expired || !retryable || self.attempts >= limit;
         #[cfg(feature="logs")]
         if self.terminal.is_none() {bus_logs::failed(db,self,error,terminal);}
         if terminal {
@@ -743,7 +756,7 @@ impl Delivery {
             self.terminal = Some(terminal);
             Ok(Some(condition))
         } else {
-            db.execute("UPDATE eventbridge_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![self.id,self.attempts+1,clock+(1i64<<self.attempts.min(6)).min(60) as f64,error.to_string()])?;
+            db.execute("UPDATE eventbridge_deliveries SET attempts=?2,available=?3,last_error=?4 WHERE id=?1",params![self.id,self.attempts+1,clock+(1i64<<self.attempts.min(6)).min(60).max(retry_after) as f64,error.to_string()])?;
             Ok(None)
         }
     }
@@ -773,7 +786,7 @@ pub fn tick(store: &Store) -> Result<usize, Error> {
     #[cfg(feature="logs")]
     bus_logs::drain(&tx)?;
     let mut sent = 0;
-    for mut delivery in due(&tx, clock)? {
+    for mut delivery in due(&tx, clock, false)? {
         #[cfg(feature="logs")]
         bus_logs::started(&tx,&delivery);
         tx.execute_batch("SAVEPOINT eventbridge_delivery")?;

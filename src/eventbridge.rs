@@ -19,6 +19,9 @@ use crate::event_pattern as pattern;
 pub use discovered::tick as tick_discovered;
 mod schedule;
 mod targets;
+mod connections;
+mod destinations;
+pub use destinations::tick as tick_api_destinations;
 #[cfg(any(feature = "logs", feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig", feature = "autoscaling", feature = "resourcegroups", feature = "ses", feature = "xray", feature = "ecr"))]
 pub(crate) use targets::route;
 pub use targets::tick;
@@ -398,6 +401,8 @@ pub(crate) fn dispatch(db: &Connection, ctx: &Context, action: &str, input: &Val
     default_bus(db, ctx)?;
     partners::expire(db, ctx)?;
     match action {
+        "CreateConnection" | "UpdateConnection" | "DescribeConnection" | "DeleteConnection" | "DeauthorizeConnection" | "ListConnections" => connections::handle(db,ctx,action,input),
+        "CreateApiDestination" | "UpdateApiDestination" | "DescribeApiDestination" | "DeleteApiDestination" | "ListApiDestinations" => destinations::handle(db,ctx,action,input),
         "CreateEndpoint"|"UpdateEndpoint"|"DeleteEndpoint"|"DescribeEndpoint"|"ListEndpoints"=>endpoints::handle(db,ctx,action,input),
         "CreatePartnerEventSource"|"DeletePartnerEventSource"|"DescribePartnerEventSource"|"ListPartnerEventSources"|"ListPartnerEventSourceAccounts"|"DescribeEventSource"|"ListEventSources"|"ActivateEventSource"|"DeactivateEventSource"=>partners::handle(db,ctx,action,input),
         "PutPartnerEvents"=>put_events_inner(db,ctx,input,0,false,true),
