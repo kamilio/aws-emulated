@@ -182,10 +182,17 @@ pub(in crate::rds::instances) async fn forward(
     require_tls: bool,
     certificates: Arc<super::super::transport::Certificates>,
     settings: tokio::sync::watch::Receiver<Value>,
+    budget: Option<members::Budget>,
 ) -> std::io::Result<()> {
     let Some(port) = selected.filter(|port| *port != 0) else {
         return Ok(());
     };
+    let _session = if let Some(budget) = budget {
+        let Some(session) = members::borrow(budget, port, settings.clone()).await else {
+            return send(&mut client, 0, b"\xff\x1d\x25#HY000Timed-out waiting to acquire database connection.").await;
+        };
+        Some(session)
+    } else { None };
     let settings = settings.borrow().clone();
     let proxy = settings["IdleClientTimeout"].is_number();
     client.set_nodelay(true)?;

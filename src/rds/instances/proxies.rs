@@ -174,6 +174,7 @@ async fn reconcile_one(
     let endpoints = endpoints::refresh(&*store.lock()?, ctx, doc)?;
     let selected = target(&*store.lock()?, ctx, doc)?;
     let mut port = 0;
+    let mut capacity = 100u64;
     let mut reader_ports = Vec::new();
     let mut id = "none".to_owned();
     if let Some(mut selected) = selected {
@@ -210,6 +211,8 @@ async fn reconcile_one(
                 doc["Local"]["CertificateReady"] = json!(true);
             }
             port = native_port(&selected)? as u16;
+            capacity = required(&selected["Local"]["Parameters"]["max_connections"], "ParameterValue")?
+                .parse::<u64>().map_err(runtime_error)?;
             if let Some(members) = selected["DBClusterMembers"].as_array() {
                 let db = store.lock()?;
                 for member in members
@@ -253,6 +256,8 @@ async fn reconcile_one(
     for key in stale {
         members::stop(runtime, &key).await?;
     }
+    let percent = doc["Local"]["Pool"]["MaxConnectionsPercent"].as_u64().unwrap_or(100);
+    let limit = (capacity * percent / 100).max(1);
     for endpoint in endpoints {
         let key = format!(
             "proxy:{}:{}:{id}",
@@ -269,7 +274,7 @@ async fn reconcile_one(
             .map_err(runtime_error)?;
         members::start(
             runtime,
-            &json!({"Local":{"Id":key},"EngineFamily":doc["EngineFamily"],"Port":if doc["EngineFamily"] == "MYSQL" {3306} else {5432},"RequireTLS":doc["RequireTLS"],"ConnectionPoolConfig":doc["Local"]["Pool"],"IdleClientTimeout":doc["IdleClientTimeout"]}),
+            &json!({"Local":{"Id":key,"ProxyPrefix":prefix,"Limit":limit},"EngineFamily":doc["EngineFamily"],"Port":if doc["EngineFamily"] == "MYSQL" {3306} else {5432},"RequireTLS":doc["RequireTLS"],"ConnectionPoolConfig":doc["Local"]["Pool"],"IdleClientTimeout":doc["IdleClientTimeout"]}),
             address,
             target,
             true,

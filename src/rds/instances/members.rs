@@ -2,7 +2,58 @@
 use super::*;
 use tokio::task::{JoinHandle, JoinSet};
 
+// All endpoints of a proxy share counts by physical target. Each passthrough
+// connection pins a backend until its task ends, including on cancellation.
+pub(super) type Budget = tokio::sync::watch::Sender<BTreeMap<u16, usize>>;
+
+pub(super) struct Session(Budget, u16);
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.0.send_modify(|active| {
+            if let Some(count) = active.get_mut(&self.1) {
+                *count -= 1;
+                if *count == 0 { active.remove(&self.1); }
+            }
+        });
+    }
+}
+
+pub(super) fn try_borrow(budget: &Budget, port: u16, settings: &Value) -> Option<Session> {
+    let limit = settings["Limit"].as_u64()? as usize;
+    let mut admitted = false;
+    budget.send_if_modified(|active| {
+        let count = active.entry(port).or_default();
+        if *count < limit {
+            *count += 1;
+            admitted = true;
+        }
+        false // Only releases and settings changes can admit another waiter.
+    });
+    admitted.then(|| Session(budget.clone(), port))
+}
+
+pub(super) async fn borrow(
+    budget: Budget, port: u16, mut settings: tokio::sync::watch::Receiver<Value>,
+) -> Option<Session> {
+    let mut released = budget.subscribe();
+    let seconds = settings.borrow()["ConnectionBorrowTimeout"].as_u64().unwrap_or(120);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    loop {
+        released.borrow_and_update();
+        if let Some(session) = try_borrow(&budget, port, &settings.borrow_and_update()) {
+            return Some(session);
+        }
+        if tokio::time::Instant::now() >= deadline { return None; }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return None,
+            _ = released.changed() => (),
+            result = settings.changed() => result.ok()?,
+        }
+    }
+}
+
 pub(super) struct Relay {
+    budget: Option<Budget>,
     task: JoinHandle<()>,
     initialization: tokio::sync::watch::Sender<Value>,
     pub(super) targets: tokio::sync::watch::Sender<Vec<u16>>,
@@ -84,6 +135,7 @@ pub(super) fn start(
     let mut initialization = doc["ConnectionPoolConfig"].clone();
     if let Some(timeout) = doc.get("IdleClientTimeout") {
         initialization["IdleClientTimeout"] = timeout.clone();
+        initialization["Limit"] = doc["Local"]["Limit"].clone();
     }
     let mut relays = runtime.relays.lock().map_err(runtime_error)?;
     let id = required(&doc["Local"], "Id")?;
@@ -96,6 +148,12 @@ pub(super) fn start(
         });
         return Ok(());
     }
+    let budget = text(&doc["Local"], "ProxyPrefix").map(|prefix| {
+        relays.iter().find_map(|(id, relay)| {
+            if id.starts_with(prefix) { relay.budget.clone() } else { None }
+        }).unwrap_or_else(|| tokio::sync::watch::channel(BTreeMap::new()).0)
+    });
+    let shared = budget.clone();
     let listener = TcpListener::bind((bind, native_port(doc)? as u16)).map_err(runtime_error)?;
     listener.set_nonblocking(true).map_err(runtime_error)?;
     let listener = tokio::net::TcpListener::from_std(listener).map_err(runtime_error)?;
@@ -142,11 +200,12 @@ pub(super) fn start(
                     if let Some(port) = selected { *active.entry(port).or_default() += 1; }
                     let certificates = certificates.clone();
                     let initialization = settings.clone();
+                    let budget = shared.clone();
                     connections.spawn(async move {
                         if mysql {
-                            let _ = mysql::transport::forward(client,address,selected,require_tls,certificates,initialization).await;
+                            let _ = mysql::transport::forward(client,address,selected,require_tls,certificates,initialization,budget).await;
                         } else {
-                            let _ = transport::forward(client,address,selected,cancel_ports,require_tls,route_cancellation,certificates,initialization).await;
+                            let _ = transport::forward(client,address,selected,cancel_ports,require_tls,route_cancellation,certificates,initialization,budget).await;
                         }
                         selected
                     });
@@ -154,7 +213,7 @@ pub(super) fn start(
             }
         }
     });
-    relays.insert(id.to_owned(), Relay { task, targets, initialization });
+    relays.insert(id.to_owned(), Relay { task, targets, initialization, budget });
     Ok(())
 }
 pub(super) async fn stop(runtime: &Databases, id: &str) -> Result<(), Error> {

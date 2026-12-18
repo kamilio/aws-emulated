@@ -131,6 +131,31 @@ async fn copy(
     Ok(())
 }
 
+async fn connect_tls(address: IpAddr, port: u16, direct: bool, connector: TlsConnector)
+    -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>>
+{
+    let mut upstream = connect(address, port).await?;
+    if !direct {
+        upstream.write_all(&SSL).await?;
+        if tokio::time::timeout(Duration::from_secs(5), upstream.read_u8()).await?? != b'S' {
+            return Err(std::io::Error::other("PostgreSQL declined TLS"));
+        }
+    }
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        connector.connect(ServerName::try_from("localhost").unwrap(), upstream),
+    )
+    .await?
+}
+
+async fn timeout_error(client: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+    let fields = b"SFATAL\0VFATAL\0C08000\0MTimed-out waiting to acquire database connection.\0\0";
+    client.write_u8(b'E').await?;
+    client.write_u32(fields.len() as u32 + 4).await?;
+    client.write_all(fields).await?;
+    client.shutdown().await
+}
+
 pub(super) async fn forward(
     client: TcpStream,
     address: IpAddr,
@@ -140,6 +165,7 @@ pub(super) async fn forward(
     route_cancellation: bool,
     certificates: Arc<Certificates>,
     initialization: tokio::sync::watch::Receiver<Value>,
+    budget: Option<members::Budget>,
 ) -> std::io::Result<()> {
     client.set_nodelay(true)?;
     let mut client = BufReader::new(client);
@@ -166,6 +192,12 @@ pub(super) async fn forward(
         let Some(port) = selected else {
             return Ok(());
         };
+        let _session = if let Some(budget) = budget {
+            let Some(session) = members::borrow(budget, port, initialization.clone()).await else {
+                return timeout_error(&mut client).await;
+            };
+            Some(session)
+        } else { None };
         let mut upstream = connect(address, port).await?;
         if direct {
             tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
@@ -186,28 +218,23 @@ pub(super) async fn forward(
     let Some(port) = selected.or_else(|| cancel_ports.first().copied()) else {
         return Ok(());
     };
-    let connector = {
+    let (connector, fallback) = {
         let identities = certificates
             .lock()
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         let Some(identity) = identities.get(&port).and_then(|identities| identities.last()) else {
             return Ok(());
         };
-        identity.connector.clone()
+        (identity.connector.clone(), identity.acceptor.clone())
     };
-    let mut upstream = connect(address, port).await?;
-    if !direct {
-        upstream.write_all(&SSL).await?;
-        if tokio::time::timeout(Duration::from_secs(5), upstream.read_u8()).await?? != b'S' {
-            return Ok(());
-        }
-    }
-    let mut upstream = tokio::time::timeout(
-        Duration::from_secs(5),
-        connector.connect(ServerName::try_from("localhost").unwrap(), upstream),
-    )
-    .await??;
-    let acceptor = {
+    // Match the live server certificate during rotation for channel binding.
+    // At capacity, negotiate with the client first so CancelRequest can still
+    // reach a busy backend and queued clients consume no database connections.
+    let mut session = budget.as_ref().and_then(|b| members::try_borrow(b, port, &initialization.borrow()));
+    let upstream = if budget.is_some() && session.is_none() { None } else {
+        Some(connect_tls(address, port, direct, connector.clone()).await?)
+    };
+    let acceptor = if let Some(upstream) = &upstream {
         let identities = certificates
             .lock()
             .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -224,7 +251,7 @@ pub(super) async fn forward(
             return Ok(());
         };
         identity.acceptor.clone()
-    };
+    } else { fallback };
     if !direct {
         client.write_all(b"S").await?;
     }
@@ -242,6 +269,14 @@ pub(super) async fn forward(
     if selected.is_none() {
         return Ok(());
     }
+    if let Some(budget) = budget && session.is_none() {
+        session = members::borrow(budget, port, initialization.clone()).await;
+        if session.is_none() { return timeout_error(&mut client).await; }
+    }
+    let mut upstream = match upstream {
+        Some(stream) => stream,
+        None => connect_tls(address, port, direct, connector).await?,
+    };
     copy(
         &mut client,
         &mut upstream,
