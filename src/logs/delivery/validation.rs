@@ -137,6 +137,8 @@ pub(super) fn check(action: &str, input: &Value) -> Result<(), Error> {
         | "DeleteDeliverySource"
         | "GetDeliveryDestination"
         | "DeleteDeliveryDestination" => &["name"],
+        "PutDeliveryDestinationPolicy" => &["deliveryDestinationName", "deliveryDestinationPolicy"],
+        "GetDeliveryDestinationPolicy" | "DeleteDeliveryDestinationPolicy" => &["deliveryDestinationName"],
         "CreateDelivery" => &["deliverySourceName", "deliveryDestinationArn"],
         "GetDelivery" | "UpdateDeliveryConfiguration" | "DeleteDelivery" => &["id"],
         "TagResource" => &["resourceArn", "tags"],
@@ -198,7 +200,8 @@ pub(super) fn check(action: &str, input: &Value) -> Result<(), Error> {
             continue;
         }
         match key.as_str() {
-            "name" | "deliverySourceName" => text(value, key, 1, 60, Some(NAME))?,
+            "deliveryDestinationPolicy" => text(value, key, 1, 51200, None)?,
+            "name" | "deliverySourceName" | "deliveryDestinationName" => text(value, key, 1, 60, Some(NAME))?,
             "id" => text(value, key, 1, 64, Some(ID))?,
             "resourceArn" | "roleArn" | "deliveryDestinationArn" => {
                 text(value, key, 0, usize::MAX, None)?
@@ -272,6 +275,39 @@ pub(super) fn check(action: &str, input: &Value) -> Result<(), Error> {
                 }
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn policy(raw: &str) -> Result<(), Error> {
+    use crate::iam_policy;
+    let invalid = || validation("Invalid delivery destination policy");
+    let policy: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+    let statements = iam_policy::statements(&policy).map_err(|_| invalid())?;
+    if statements.is_empty() {
+        return Err(invalid());
+    }
+    for statement in statements {
+        if !matches!(statement["Effect"].as_str(), Some("Allow" | "Deny"))
+            || statement.get("Condition").is_some_and(|v| !v.is_object())
+        {
+            return Err(invalid());
+        }
+        for (key, inverse) in [("Principal", "NotPrincipal"), ("Action", "NotAction"), ("Resource", "NotResource")] {
+            let value = match (statement.get(key), statement.get(inverse)) {
+                (Some(v), None) | (None, Some(v)) => v,
+                _ => return Err(invalid()),
+            };
+            let valid = |v: &Value| iam_policy::strings(v)
+                .is_ok_and(|items| !items.is_empty() && items.iter().all(|s| !s.is_empty()));
+            if let Some(principals) = value.as_object().filter(|_| key == "Principal") {
+                if principals.is_empty() || !principals.values().all(valid) {
+                    return Err(invalid());
+                }
+            } else if !valid(value) {
+                return Err(invalid());
+            }
         }
     }
     Ok(())

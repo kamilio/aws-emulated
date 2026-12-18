@@ -131,3 +131,40 @@ def test_s3_delivery_updates_and_recreation_change_actual_records(emulator):
     for records in rows.values():
         assert len(records) == len(NO_MATCH_TRACE)
         assert {row['message_type'] for row in records} == NO_MATCH_TRACE
+
+
+@pytest.mark.parametrize('sink', ['s3', 'firehose'])
+def test_cross_account_trace_to_destination_bucket(emulator, sink):
+    _, endpoint, _ = emulator()
+    api = client(endpoint, '111122223333')
+    source = aws(endpoint, 'logs', '111122223333')
+    owner = aws(endpoint, 'logs')
+    s3 = aws(endpoint, 's3')
+    bucket = 'central-logs'
+    s3.create_bucket(Bucket=bucket)
+    target = 'arn:aws:s3:::' + bucket
+    if sink == 'firehose':
+        target = create(aws(endpoint, 'firehose'), bucket)['DeliveryStreamARN']
+    bus = api.create_event_bus(Name='orders', LogConfig={'Level': 'TRACE'})['EventBusArn']
+    source.put_delivery_source(name='orders', resourceArn=bus, logType='TRACE_LOGS')
+    arn = owner.put_delivery_destination(
+        name='central', outputFormat='json',
+        deliveryDestinationConfiguration={'destinationResourceArn': target}
+    )['deliveryDestination']['arn']
+    owner.put_delivery_destination_policy(
+        deliveryDestinationName='central',
+        deliveryDestinationPolicy=json.dumps({'Version': '2012-10-17', 'Statement': [{
+            'Effect': 'Allow', 'Principal': {'AWS': '111122223333'},
+            'Action': 'logs:CreateDelivery', 'Resource': arn,
+        }]}))
+    source.create_delivery(deliverySourceName='orders', deliveryDestinationArn=arn)
+    eid = event(api, bus='orders')
+    rows = []
+    for obj in objects(s3, bucket, 4 if sink == 's3' else 1):
+        data = s3.get_object(Bucket=bucket, Key=obj['Key'])['Body'].read()
+        if sink == 's3':
+            assert obj['Key'].startswith('AWSLogs/111122223333/events/')
+            data = gzip.decompress(data)
+        rows.extend(json.loads(line) for line in data.splitlines())
+    assert {row['message_type'] for row in rows} == NO_MATCH_TRACE
+    assert all(row['event_id'] == eid and row['resource_arn'] == bus for row in rows)

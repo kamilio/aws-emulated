@@ -287,3 +287,29 @@ def test_delivery_projection_and_delete(emulator):
     second = event(api)
     wait_records(logs, 'replacement', second, NO_MATCH_INFO)
     assert not records(logs, 'projection', second)
+
+
+def test_cross_account_bus_logs_reach_only_destination_owner(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint, '111122223333')
+    source = service(endpoint, 'logs', '111122223333')
+    owner = service(endpoint, 'logs', '444455556666')
+    bus = api.create_event_bus(Name='orders', LogConfig={'Level': 'INFO'})['EventBusArn']
+    source.put_delivery_source(name='orders', resourceArn=bus, logType='INFO_LOGS')
+    for logs, account in [(source, '111122223333'), (owner, '444455556666')]:
+        logs.create_log_group(logGroupName='central')
+        destination = logs.put_delivery_destination(
+            name='central', outputFormat='json', deliveryDestinationConfiguration={
+                'destinationResourceArn': f'arn:aws:logs:us-east-1:{account}:log-group:central'
+            })['deliveryDestination']
+    owner.put_delivery_destination_policy(
+        deliveryDestinationName='central',
+        deliveryDestinationPolicy=json.dumps({'Version': '2012-10-17', 'Statement': [{
+            'Effect': 'Allow', 'Principal': {'AWS': 'arn:aws:iam::111122223333:root'},
+            'Action': 'logs:CreateDelivery', 'Resource': destination['arn'],
+        }]}))
+    source.create_delivery(deliverySourceName='orders', deliveryDestinationArn=destination['arn'])
+    eid = event(api, bus='orders')
+    rows = wait_records(owner, 'central', eid, NO_MATCH_INFO)
+    assert all(row['resource_arn'] == bus for row in rows)
+    assert records(source, 'central') == []

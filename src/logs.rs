@@ -495,6 +495,7 @@ fn dispatch_prepared(
         }
         "DescribeConfigurationTemplates" | "PutDeliverySource" | "GetDeliverySource" | "DeleteDeliverySource" | "DescribeDeliverySources"
         | "PutDeliveryDestination" | "GetDeliveryDestination" | "DeleteDeliveryDestination"
+        | "PutDeliveryDestinationPolicy" | "GetDeliveryDestinationPolicy" | "DeleteDeliveryDestinationPolicy"
         | "DescribeDeliveryDestinations" | "CreateDelivery" | "GetDelivery"
         | "UpdateDeliveryConfiguration" | "DeleteDelivery" | "DescribeDeliveries" => {
             delivery::handle(db, ctx, action, input)?

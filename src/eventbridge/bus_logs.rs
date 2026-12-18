@@ -51,7 +51,7 @@ impl<'a> Trace<'a> {
             .into_iter()
             .filter(|(region, _, _, _)| region == &ctx.region)
             .map(|(_, source, delivery, dest)| {
-                let target=json!({"Kind":dest["deliveryDestinationType"],"Arn":dest["deliveryDestinationConfiguration"]["destinationResourceArn"],
+                let target=json!({"DestinationAccount":dest["arn"].as_str().and_then(|v|v.split(':').nth(4)), "Kind":dest["deliveryDestinationType"],"Arn":dest["deliveryDestinationConfiguration"]["destinationResourceArn"],
                     "S3":delivery["s3DeliveryConfiguration"],"EventBusName":name,"Format":"json","Fields":delivery["recordFields"]});
                 (limit.min(level(&source)),target.to_string())
             })

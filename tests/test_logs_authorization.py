@@ -311,3 +311,46 @@ def test_stream_wildcards_match_unicode_characters(owners):
     logs.create_log_stream(logGroupName='application',logStreamName='🚀')
     denied(logs.create_log_stream,logGroupName='application',logStreamName='🚀🚀')
     assert owners['logs'].describe_log_streams(logGroupName='application')['logStreams'][0]['logStreamName']=='🚀'
+
+
+def test_destination_policy_permissions_follow_destination_arn(owners):
+    root = owners['logs']
+    logs, _ = caller(owners)
+    destinations = [root.put_delivery_destination(
+        name=name, deliveryDestinationConfiguration={'destinationResourceArn': 'arn:aws:s3:::' + name}
+    )['deliveryDestination'] for name in ('central', 'other')]
+    arn = destinations[0]['arn']
+    document = policy({'Effect': 'Allow', 'Principal': {'AWS': '444455556666'},
+                       'Action': 'logs:CreateDelivery', 'Resource': arn})
+    args = {'deliveryDestinationName': 'central'}
+    denied(logs.put_delivery_destination_policy, **args, deliveryDestinationPolicy=document)
+    permission(owners, grant(['logs:PutDeliveryDestinationPolicy', 'logs:GetDeliveryDestinationPolicy'], arn))
+    logs.put_delivery_destination_policy(**args, deliveryDestinationPolicy=document)
+    assert logs.get_delivery_destination_policy(**args)['policy']['deliveryDestinationPolicy'] == document
+    denied(logs.put_delivery_destination_policy, deliveryDestinationName='other', deliveryDestinationPolicy=document)
+    denied(logs.delete_delivery_destination_policy, **args)
+    permission(owners, grant('logs:DeleteDeliveryDestinationPolicy', arn))
+    logs.delete_delivery_destination_policy(**args)
+
+
+def test_delivery_requires_both_source_and_destination_grants(owners):
+    root = owners['logs']
+    logs, _ = caller(owners)
+    owner = api('logs', root.meta.endpoint_url, account='444455556666')
+    root.put_delivery_source(name='orders', logType='ERROR_LOGS',
+                             resourceArn=f'arn:aws:events:us-east-1:{ACCOUNT}:event-bus/orders')
+    destination = owner.put_delivery_destination(
+        name='central', deliveryDestinationConfiguration={'destinationResourceArn': 'arn:aws:s3:::central'}
+    )['deliveryDestination']['arn']
+    request = dict(deliverySourceName='orders', deliveryDestinationArn=destination)
+    permission(owners, grant('logs:CreateDelivery'))
+    denied(logs.create_delivery, **request)
+    owner.put_delivery_destination_policy(
+        deliveryDestinationName='central', deliveryDestinationPolicy=policy({
+            'Effect': 'Allow', 'Principal': {'AWS': ACCOUNT}, 'Action': 'logs:CreateDelivery',
+            'Resource': destination, 'Condition': {'StringEquals': {'aws:PrincipalAccount': ACCOUNT}},
+        }))
+    permission(owners, grant('logs:CreateDelivery', f'arn:aws:logs:us-east-1:{ACCOUNT}:*'))
+    denied(logs.create_delivery, **request)
+    permission(owners, grant('logs:CreateDelivery'))
+    assert logs.create_delivery(**request)['delivery']['deliveryDestinationArn'] == destination

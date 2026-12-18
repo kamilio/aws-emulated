@@ -74,6 +74,9 @@ pub(crate) fn s3(db: &Connection, ctx: &Context, target: &Value, data: &[u8]) ->
         .collect::<Vec<_>>()
         .join("/");
     let mut destination = ctx.clone();
+    if let Some(owner) = target["DestinationAccount"].as_str() {
+        destination.account = owner.into();
+    }
     if let Some(region) = db
         .query_row(
             "SELECT region FROM s3_buckets WHERE name=?1",
@@ -109,7 +112,7 @@ pub(crate) fn firehose(
         || parts[0] != "arn"
         || parts[1] != ctx.partition()
         || parts[2] != "firehose"
-        || parts[4] != ctx.account
+        || parts[4] != target["DestinationAccount"].as_str().unwrap_or(&ctx.account)
     {
         return Err(invalid("Invalid Firehose delivery ARN"));
     }
@@ -118,6 +121,7 @@ pub(crate) fn firehose(
         .filter(|name| !name.is_empty())
         .ok_or_else(|| invalid("Invalid Firehose delivery stream"))?;
     let mut destination = ctx.clone();
+    destination.account = parts[4].into();
     destination.region = parts[3].into();
     crate::firehose::dispatch(
         db,
@@ -188,7 +192,9 @@ pub(crate) fn bindings(
         FROM logs_delivery_resources s
         CROSS JOIN logs_delivery_resources d INDEXED BY logs_delivery_pair ON d.account=s.account AND d.region=s.region
           AND d.kind='delivery' AND json_extract(d.document,'$.deliverySourceName')=json_extract(s.document,'$.name')
-        CROSS JOIN logs_delivery_resources t ON t.account=s.account AND t.region=s.region
+        CROSS JOIN logs_delivery_resources t ON t.region=s.region
+          AND t.account=substr(json_extract(d.document,'$.deliveryDestinationArn'),
+                               length('arn:'||?3||':logs:'||s.region||':')+1,12)
           AND t.kind='delivery-destination'
           AND t.name=substr(json_extract(d.document,'$.deliveryDestinationArn'),
                             length('arn:'||?3||':logs:'||s.region||':'||s.account||':delivery-destination:')+1)
@@ -214,6 +220,11 @@ pub(crate) fn cloudwatch(
     stream: &str,
     message: &str,
 ) -> Result<(), Error> {
+    let mut destination = ctx.clone();
+    if let Some(owner) = target["DestinationAccount"].as_str() {
+        destination.account = owner.into();
+    }
+    let ctx = &destination;
     let prefix = format!(
         "arn:{}:logs:{}:{}:log-group:",
         ctx.partition(),

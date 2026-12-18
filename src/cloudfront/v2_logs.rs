@@ -36,7 +36,7 @@ pub(super) fn snapshot(
             .unwrap_or_else(|| json!(crate::cloudfront_v2_fields().collect::<Vec<_>>()));
         targets.push(json!({
             "Operation":"V2","DeliveryId":delivery["id"],"Owner":"local","Bucket":arn,"Region":ctx.region,
-            "Kind":kind,"Arn":arn,"Format":format,"DistributionId":id,
+            "DestinationAccount":dest["arn"].as_str().and_then(|v|v.split(':').nth(4)), "Kind":kind,"Arn":arn,"Format":format,"DistributionId":id,
             "Fields":fields,"Delimiter":delivery["fieldDelimiter"],
             "S3":delivery["s3DeliveryConfiguration"]
         }));

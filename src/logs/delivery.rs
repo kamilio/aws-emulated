@@ -5,6 +5,7 @@ mod validation;
 
 const SOURCE: &str = "delivery-source";
 const DESTINATION: &str = "delivery-destination";
+const POLICY: &str = "delivery-destination-policy";
 const DELIVERY: &str = "delivery";
 
 pub(super) fn arn(ctx: &Context, kind: &str, name: &str) -> String {
@@ -43,6 +44,7 @@ fn missing(kind: &str) -> Error {
     let what = match kind {
         SOURCE => "Delivery Source",
         DESTINATION => "Delivery Destination",
+        POLICY => "Delivery Destination Policy",
         _ => "Delivery",
     };
     Error::new(
@@ -168,6 +170,24 @@ pub(super) fn handle(
             put(db, ctx, DESTINATION, name, &doc, input)?;
             Ok(json!({"deliveryDestination":doc}))
         }
+        "PutDeliveryDestinationPolicy" | "GetDeliveryDestinationPolicy" | "DeleteDeliveryDestinationPolicy" => {
+            let name = required(input, "deliveryDestinationName")?;
+            get(db, ctx, DESTINATION, name)?;
+            if action == "DeleteDeliveryDestinationPolicy" {
+                get(db, ctx, POLICY, name)?;
+                db.execute("DELETE FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
+                    params![ctx.account,ctx.region,POLICY,name])?;
+                return Ok(json!({}));
+            }
+            if action == "GetDeliveryDestinationPolicy" {
+                return Ok(json!({"policy":get(db, ctx, POLICY, name)?}));
+            }
+            let raw = required(input, "deliveryDestinationPolicy")?;
+            validation::policy(raw)?;
+            let doc = json!({"deliveryDestinationPolicy":raw});
+            put(db, ctx, POLICY, name, &doc, &json!({}))?;
+            Ok(json!({"policy":doc}))
+        }
         "DescribeConfigurationTemplates" => templates::describe(ctx,input),
         "CreateDelivery" => create(db, ctx, input),
         "UpdateDeliveryConfiguration" => {
@@ -200,8 +220,15 @@ pub(super) fn handle(
             let name = input[field].as_str().expect("validated name");
             get(db, ctx, kind, name)?;
             if kind != DELIVERY {
-                let in_use: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind='delivery' AND ((?3='delivery-source' AND json_extract(document,'$.deliverySourceName')=?4) OR (?3='delivery-destination' AND json_extract(document,'$.deliveryDestinationArn')=?5)))",
-                    params![ctx.account,ctx.region,kind,name,arn(ctx,kind,name)],|r|r.get(0))?;
+                let in_use: bool = if kind == SOURCE {
+                    db.query_row("SELECT EXISTS(SELECT 1 FROM logs_delivery_resources WHERE kind='delivery'
+                        AND account=?1 AND region=?2 AND json_extract(document,'$.deliverySourceName')=?3)",
+                        params![ctx.account,ctx.region,name], |r| r.get(0))?
+                } else {
+                    db.query_row("SELECT EXISTS(SELECT 1 FROM logs_delivery_resources WHERE kind='delivery'
+                        AND json_extract(document,'$.deliveryDestinationArn')=?1)",
+                        [arn(ctx,kind,name)], |r| r.get(0))?
+                };
                 if in_use {
                     let what = if kind == SOURCE {
                         "source"
@@ -213,7 +240,7 @@ pub(super) fn handle(
                     )));
                 }
             }
-            db.execute("DELETE FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name])?;
+            db.execute("DELETE FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND name=?4 AND (kind=?3 OR (?3=?5 AND kind=?6))",params![ctx.account,ctx.region,kind,name,DESTINATION,POLICY])?;
             Ok(json!({}))
         }
         "DescribeDeliverySources" | "DescribeDeliveryDestinations" | "DescribeDeliveries" => {
@@ -231,10 +258,21 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
     let destination_arn = input["deliveryDestinationArn"]
         .as_str()
         .expect("validated ARN");
-    let (kind, destination_name) = resource(ctx, destination_arn)
+    let account = arn_parts(destination_arn).filter(|parts| parts[4].len() == 12 && parts[4].bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| missing(DESTINATION))?[4];
+    let owner = Context { account: account.into(), ..ctx.clone() };
+    let (kind, destination_name) = resource(&owner, destination_arn)
         .filter(|(kind, _)| *kind == DESTINATION)
         .ok_or_else(|| missing(DESTINATION))?;
-    let destination = get(db, ctx, kind, destination_name)?;
+    let destination = get(db, &owner, kind, destination_name)?;
+    if account != ctx.account {
+        let denied = || Error::new("AccessDeniedException", "Destination policy does not allow logs:CreateDelivery");
+        let doc = get(db, &owner, POLICY, destination_name).map_err(|e| if e.code == "ResourceNotFoundException" { denied() } else { e })?;
+        let policy = serde_json::from_str(required(&doc, "deliveryDestinationPolicy")?)?;
+        if !authorization::allows_delivery(db, ctx, account, destination_arn, &policy)? {
+            return Err(denied());
+        }
+    }
     let taken: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind='delivery' AND json_extract(document,'$.deliverySourceName')=?3 AND json_extract(document,'$.deliveryDestinationArn')=?4)",params![ctx.account,ctx.region,name,destination_arn],|r|r.get(0))?;
     if taken {
         return Err(conflict(format!(
@@ -382,6 +420,8 @@ pub(super) fn targets(
         "PutDeliveryDestination" | "GetDeliveryDestination" | "DeleteDeliveryDestination" => {
             vec![arn(ctx, DESTINATION, name)]
         }
+        "PutDeliveryDestinationPolicy" | "GetDeliveryDestinationPolicy" | "DeleteDeliveryDestinationPolicy" =>
+            vec![arn(ctx, DESTINATION, input["deliveryDestinationName"].as_str().unwrap_or_default())],
         // AWS's service reference authorizes source deletion on its delivery destinations.
         "DeleteDeliverySource" => {
             let mut statement = db.prepare("SELECT DISTINCT json_extract(document,'$.deliveryDestinationArn') FROM logs_delivery_resources WHERE account=?1 AND region=?2 AND kind='delivery' AND json_extract(document,'$.deliverySourceName')=?3")?;

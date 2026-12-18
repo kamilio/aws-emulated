@@ -103,15 +103,7 @@ pub(super) async fn resolve(
     Ok(ctx)
 }
 
-pub(super) fn check(
-    db: &Connection,
-    ctx: &Context,
-    action: &str,
-    input: &Value,
-) -> Result<(), Error> {
-    let Some(id) = identity(ctx)? else {
-        return Ok(());
-    };
+fn snapshot(db: &Connection, ctx: &Context, id: &str, action: &str) -> Result<Value, Error> {
     let remote: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM logs_iam_sources WHERE account=?1 AND partition=?2 AND identity_id=?3 AND source='iam')",params![ctx.account,ctx.partition(),id],|r|r.get(0))?;
     let snapshot = if remote {
         ctx.identity
@@ -125,6 +117,32 @@ pub(super) fn check(
     if !snapshot["Entity"].is_object() {
         return Err(denied(ctx, &format!("logs:{action}"), "*"));
     }
+    Ok(snapshot)
+}
+
+pub(super) fn allows_delivery(db: &Connection, ctx: &Context, owner: &str, arn: &str, policy: &Value) -> Result<bool, Error> {
+    let mut caller = ctx.clone();
+    let snapshot = if let Some(id) = identity(ctx)? {
+        snapshot(db, ctx, id, "CreateDelivery")?
+    } else {
+        caller.identity = Some(json!({"Arn":format!("arn:{}:iam::{}:root", ctx.partition(), ctx.account), "UserId":ctx.account}));
+        json!({"Entity":caller.identity,"Policies":[],"Boundary":null})
+    };
+    let mut context = iam_policy::context(&caller, &snapshot["Entity"]);
+    context.insert("aws:resourceaccount".into(), json!(owner));
+    iam_policy::grants(&snapshot, &caller, "logs:CreateDelivery", arn, &context, policy, true)
+}
+
+pub(super) fn check(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<(), Error> {
+    let Some(id) = identity(ctx)? else {
+        return Ok(());
+    };
+    let snapshot = snapshot(db, ctx, id, action)?;
     let mut context = iam_policy::context(ctx, &snapshot["Entity"]);
     let mut tag_keys = Vec::new();
     if let Some(tags) = input["tags"].as_object() {
