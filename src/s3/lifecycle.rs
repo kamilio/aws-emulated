@@ -312,6 +312,10 @@ pub(super) fn configuration(
         );
     }
     let mut config = config.clone();
+    config
+        .as_object_mut()
+        .expect("bucket config")
+        .remove("lifecycleAfterKey");
     let status = if method == Method::PUT {
         parse(body)?;
         let minimum = if headers.contains_key("x-amz-transition-default-minimum-object-size") {
@@ -421,15 +425,26 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
         let db = store.lock()?;
         let mut stmt = db.prepare_cached("SELECT name FROM s3_buckets WHERE json_type(configuration,'$.lifecycle')='text'
             UNION SELECT name FROM (SELECT name FROM s3_buckets WHERE coalesce(json_extract(configuration,'$.tieringScannedAt'),0)<?1 AND EXISTS(SELECT 1 FROM s3_objects WHERE bucket=s3_buckets.name AND deleted=0 AND coalesce(size,length(body))>=131072 AND json_extract(headers,'$.\"x-amz-storage-class\"')='INTELLIGENT_TIERING') ORDER BY coalesce(json_extract(configuration,'$.tieringScannedAt'),0),name LIMIT 16) ORDER BY name")?;
-        stmt.query_map([now()], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
+        let mut names = stmt
+            .query_map([now()], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(last) = db
+            .query_row("SELECT bucket FROM s3_lifecycle_cursor", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            let start = names.partition_point(|name| name <= &last);
+            names.rotate_left(start);
+        }
+        names
     };
     let mut count = 0;
     let mut failure = None;
     for bucket in buckets {
         // Roll back failed notifications and object mutations together. Other
         // buckets can still make progress and the next tick retries the failure.
-        match sweep_bucket(store, &bucket, BATCH - count) {
+        match sweep_bucket(store, &bucket, BATCH - count, true) {
             Ok(n) => count += n,
             Err(error) => {
                 failure.get_or_insert(error);
@@ -463,10 +478,15 @@ pub(super) fn expire_request(
 }
 
 pub(super) fn expire_bucket(store: &Store, bucket: &str) -> Result<(), Error> {
-    sweep_bucket(store, bucket, BATCH).map(|_| ())
+    sweep_bucket(store, bucket, BATCH, false).map(|_| ())
 }
 
-fn sweep_bucket(store: &Store, bucket: &str, limit: usize) -> Result<usize, Error> {
+fn sweep_bucket(
+    store: &Store,
+    bucket: &str,
+    limit: usize,
+    background: bool,
+) -> Result<usize, Error> {
     if bucket.is_empty() {
         return Ok(0);
     }
@@ -489,7 +509,32 @@ fn sweep_bucket(store: &Store, bucket: &str, limit: usize) -> Result<usize, Erro
         if rules.is_empty() || count >= limit {
             break 'lifecycle;
         }
-        let keys = if rules.iter().any(|rule| {
+        // Reserve up to half the remaining work for abandoned uploads. Collect
+        // only matching IDs, so unrelated prefixes cannot consume the budget.
+        let mut uploads = Vec::new();
+        if let Some(days) = rules.iter().filter_map(|rule| rule.abort).min() {
+            let before = (at.div_euclid(86400) - days) * 86400;
+            let mut stmt = tx.prepare_cached(
+                "SELECT id,key,created FROM s3_uploads WHERE bucket=?1 AND created<?2 ORDER BY created,id",
+            )?;
+            let mut rows = stmt.query(params![bucket, before])?;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(1)?;
+                let created = row.get(2)?;
+                if rules.iter().any(|rule| {
+                    rule.abort
+                        .is_some_and(|days| after_days(created, days) <= at)
+                        && key.starts_with(&rule.filter.prefix)
+                }) {
+                    uploads.push(row.get::<_, String>(0)?);
+                    if uploads.len() == limit - count {
+                        break;
+                    }
+                }
+            }
+        }
+        let object_limit = limit - uploads.len().min((limit - count) / 2);
+        let mut keys = if rules.iter().any(|rule| {
             matches!(rule.expiration, Some(Expiration::Date(date)) if date <= at)
                 || rule
                     .transitions
@@ -565,9 +610,15 @@ fn sweep_bucket(store: &Store, bucket: &str, limit: usize) -> Result<usize, Erro
             }
             keys.into_iter().collect()
         };
+        // Both candidate paths produce sorted, distinct keys. Resume after
+        // the last full batch even if earlier keys were added in the meantime.
+        if let Some(last) = config["lifecycleAfterKey"].as_str() {
+            let start = keys.partition_point(|key| key.as_str() <= last);
+            keys.rotate_left(start);
+        }
         for key in keys {
             let versions = {
-                let mut stmt=tx.prepare("SELECT version,deleted,COALESCE(size,length(body)),modified,noncurrent_at,tags FROM s3_objects WHERE bucket=?1 AND key=?2 ORDER BY id DESC")?;
+                let mut stmt=tx.prepare_cached("SELECT version,deleted,COALESCE(size,length(body)),modified,noncurrent_at,tags FROM s3_objects WHERE bucket=?1 AND key=?2 ORDER BY id DESC")?;
                 stmt.query_map(params![bucket, key], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -597,7 +648,7 @@ fn sweep_bucket(store: &Store, bucket: &str, limit: usize) -> Result<usize, Erro
                         break;
                     }
                 }
-                if count >= limit {
+                if count >= object_limit {
                     break;
                 }
                 let Some(object) = load_object(&tx, bucket, &key, Some(version), false, None)?
@@ -656,7 +707,7 @@ fn sweep_bucket(store: &Store, bucket: &str, limit: usize) -> Result<usize, Erro
                         }
                     }
                 }
-                if count < limit {
+                if count < object_limit {
                     let object = load_object(&tx, bucket, &key, Some(version), false, None)?
                         .expect("selected version");
                     let transition = if *deleted {
@@ -691,43 +742,23 @@ fn sweep_bucket(store: &Store, bucket: &str, limit: usize) -> Result<usize, Erro
                     }
                 }
             }
-            if count >= limit {
+            if count >= object_limit {
+                tx.execute("UPDATE s3_buckets SET configuration=json_set(configuration,'$.lifecycleAfterKey',?2) WHERE name=?1",params![bucket,key])?;
                 break;
             }
         }
-        if count >= limit {
-            break 'lifecycle;
+        let mut abort = tx.prepare_cached("DELETE FROM s3_uploads WHERE id=?1")?;
+        for id in uploads.into_iter().take(limit - count) {
+            count += abort.execute([id])?;
         }
-        let Some(days) = rules.iter().filter_map(|rule| rule.abort).min() else {
-            break 'lifecycle;
-        };
-        let before = (at.div_euclid(86400) - days) * 86400;
-        let uploads = {
-            let mut stmt = tx.prepare(
-                "SELECT id,key,created FROM s3_uploads WHERE bucket=?1 AND created<?2 ORDER BY created,id",
-            )?;
-            stmt.query_map(params![bucket, before], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-        };
-        for (id, key, created) in uploads {
-            if rules.iter().any(|rule| {
-                rule.abort
-                    .is_some_and(|days| after_days(created, days) <= at)
-                    && key.starts_with(&rule.filter.prefix)
-            }) {
-                tx.execute("DELETE FROM s3_uploads WHERE id=?1", [id])?;
-                count += 1;
-                if count >= limit {
-                    break;
-                }
-            }
-        }
+    }
+    // Advance only with a committed, full background batch. A request-time
+    // sweep must not move the scheduler past buckets it never visited.
+    if background && count == limit {
+        tx.execute(
+            "INSERT OR REPLACE INTO s3_lifecycle_cursor(singleton,bucket) VALUES(1,?1)",
+            [bucket],
+        )?;
     }
     tx.commit()?;
     Ok(count)
