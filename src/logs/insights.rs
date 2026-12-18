@@ -101,6 +101,16 @@ pub(super) fn source_groups<'a>(db: &Connection, ctx: &Context, source: &'a str)
     if names.len()>10000 { return Err(invalid("SOURCE matched more than 10000 log groups")); }
     Ok(Some((names,parts.get(2).map_or("fields @timestamp, @message", |part|part.as_str()))))
 }
+pub(super) fn scheduled_unmask(source: &str) -> bool {
+    let body = if source.split_whitespace().next().is_some_and(|v| v.eq_ignore_ascii_case("SOURCE")) {
+        source.split_once('|').map_or("", |(_, body)| body)
+    } else {
+        source
+    };
+    body.split(|ch: char| ch.is_whitespace() || ch == '|').any(|word| word.eq_ignore_ascii_case("unmask"))
+        && Query::parse(body, 10000).is_ok_and(|query| query.unmask)
+}
+
 pub(super) fn validate_managed_query(db: &Connection, ctx: &Context, source: &str) -> Result<(), Error> {
     let selected = source_groups(db, ctx, source)?;
     let query = selected.as_ref().map_or(source, |(_, body)| *body);
@@ -210,8 +220,8 @@ pub(super) fn start(db: &Connection, ctx: &Context, input: &Value, scheduled: bo
         && let Ok(query) = Query::parse(execution, limit)
     {
         if query.unmask {
-            if scheduled {
-                return Err(Error::unsupported("Scheduled Insights unmask requires execution-role support"));
+            if scheduled && ctx.identity.is_none() {
+                return Err(Error::unsupported("Scheduled unmask requires a Logs execution role"));
             }
             if db.query_row("SELECT EXISTS(SELECT 1 FROM logs_groups WHERE id IN (SELECT value FROM json_each(?1))
                 AND coalesce(json_extract(document,'$.logGroupClass'),'STANDARD')!='STANDARD')",
@@ -489,7 +499,11 @@ pub(super) fn start_worker_bound(
             if scheduled_tick.elapsed() >= std::time::Duration::from_secs(1) {
                 scheduled_tick = std::time::Instant::now();
                 if let Some(owner) = store.upgrade() {
-                    if let Err(error) = super::scheduled::runtime::tick(&owner) {
+                    if let Err(error) = super::scheduled::runtime::tick(
+                        &owner,
+                        #[cfg(feature = "discovery")]
+                        services.as_ref(),
+                    ).await {
                         tracing::warn!(%error,"Logs scheduled query progress will retry");
                     }
                 }

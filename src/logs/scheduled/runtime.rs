@@ -81,16 +81,32 @@ pub(super) fn next(document: &Value, after_ms: i64) -> Result<Option<i64>, Error
     Ok(None)
 }
 
-pub(crate) fn tick(store: &Store) -> Result<(), Error> {
+async fn execution_role(
+    store: &Store,
+    ctx: &Context,
+    config: &Value,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<Context, Error> {
+    let input = json!({"RoleArn":config["executionRoleArn"], "Service":"logs", "SourceArn":config["scheduledQueryArn"]});
+    #[cfg(feature = "discovery")]
+    let identity = crate::service_role::resolve(store, ctx, &input, services).await?;
+    #[cfg(not(feature = "discovery"))]
+    let identity = crate::service_role::identity(&*store.lock()?, ctx, &input)?;
+    let caller = Context { identity: Some(identity), ..ctx.clone() };
+    #[cfg(feature = "discovery")]
+    let caller = authorization::resolve(store, services, &caller).await?;
+    Ok(caller)
+}
+
+pub(crate) async fn tick(
+    store: &Store,
+    #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
+) -> Result<(), Error> {
     let clock = now();
-    let mut db = store.lock()?;
-    let tx = db.transaction()?;
-    tx.execute(
-        "DELETE FROM logs_scheduled_query_history WHERE triggered<?1",
-        [clock - 30 * 86400000],
-    )?;
     let due = {
-        let mut stmt=tx.prepare("SELECT id,account,region,document,next_run FROM logs_scheduled_queries WHERE next_run<=?1 ORDER BY next_run,id LIMIT 16")?;
+        let db = store.lock()?;
+        db.execute("DELETE FROM logs_scheduled_query_history WHERE triggered<?1", [clock - 30 * 86400000])?;
+        let mut stmt=db.prepare("SELECT id,account,region,document,next_run FROM logs_scheduled_queries WHERE next_run<=?1 ORDER BY next_run,id LIMIT 16")?;
         stmt.query_map([clock], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -107,11 +123,27 @@ pub(crate) fn tick(store: &Store) -> Result<(), Error> {
         let ctx = context(account, region);
         // Skip missed cron slots after downtime; retain the accepted due time as the query window anchor.
         let following = next(&config, clock)?;
-        tx.execute(
-            "UPDATE logs_scheduled_queries SET next_run=?2 WHERE id=?1",
-            params![id, following],
-        )?;
+        let query_string = config["queryString"].as_str().unwrap_or_default();
+        let unmask = config["state"] != "DISABLED" && insights::scheduled_unmask(query_string);
+        let caller = if unmask {
+            execution_role(store, &ctx, &config,
+                #[cfg(feature = "discovery")]
+                services,
+            ).await
+        } else {
+            Ok(ctx)
+        };
+        // Discovery runs outside SQLite. Discard a prepared role if the schedule changed meanwhile.
+        let mut db = store.lock()?;
+        let mut tx = db.transaction()?;
+        if tx.execute(
+            "UPDATE logs_scheduled_queries SET next_run=?2 WHERE id=?1 AND next_run=?3 AND document=?4",
+            params![id, following, due, raw],
+        )? == 0 {
+            continue;
+        }
         if config["state"] == "DISABLED" {
+            tx.commit()?;
             continue;
         }
         let start = (due / 1000)
@@ -121,18 +153,28 @@ pub(crate) fn tick(store: &Store) -> Result<(), Error> {
             .saturating_sub(config["endTimeOffset"].as_i64().unwrap_or(0))
             .max(0);
         let query_string = if let Some(aggregation) = config["_logAlarmAggregation"].as_str() {
-            super::managed::query(
-                config["queryString"].as_str().unwrap_or_default(),
-                aggregation,
-            )?
+            super::managed::query(query_string, aggregation)?
         } else {
-            required(&config, "queryString")?.to_owned()
+            query_string.to_owned()
         };
         let mut input = json!({"queryString":query_string,"queryLanguage":config["queryLanguage"],"startTime":start,"endTime":end});
         if let Some(groups) = config.get("logGroupIdentifiers") {
             input["logGroupIdentifiers"] = groups.clone();
         }
-        let (query, mut history, phase) = match insights::start(&tx, &ctx, &input, true) {
+        let admitted = caller.and_then(|ctx| {
+            if !unmask {
+                return insights::start(&tx, &ctx, &input, true);
+            }
+            if !input["logGroupIdentifiers"].is_array() {
+                authorization::check(&tx, &ctx, "DescribeLogGroups", &json!({}))?;
+            }
+            let admission = tx.savepoint()?;
+            let result = insights::start(&admission, &ctx, &input, true)?;
+            authorization::check(&admission, &ctx, "GetQueryResults", &result)?;
+            admission.commit()?;
+            Ok(result)
+        });
+        let (query, mut history, phase) = match admitted {
             Ok(result) => {
                 let query = required(&result, "queryId")?.to_owned();
                 (query, json!({"executionStatus":"Running"}), "query")
@@ -169,9 +211,8 @@ pub(crate) fn tick(store: &Store) -> Result<(), Error> {
             "UPDATE logs_queries SET expires=?2 WHERE id=?1",
             params![query, clock + 30 * 86400000],
         )?;
+        tx.commit()?;
     }
-    tx.commit()?;
-    drop(db);
     reconcile(store)
 }
 fn context(account: String, region: String) -> Context {
