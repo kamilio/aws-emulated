@@ -146,6 +146,9 @@ async fn select_primary(
             "No synchronized replica is available for promotion",
         ));
     };
+    if planned {
+        group["Local"]["TestFailover"] = json!({"Shard":"0001","Primary":current});
+    }
     group["Local"]["Primary"] = json!(selected);
     group["Local"]["PreviousPrimary"] = json!(current);
     group["Local"]["FailoverPending"] = json!(true);
@@ -363,6 +366,12 @@ async fn reconcile_group(
     } else if observed.get("role").is_none_or(|v| v != "master") {
         command(caches,&primary,&["REPLICAOF".into(),"NO".into(),"ONE".into()]).await?;
     }
+    if let Some(test) = group["Local"].get_mut("TestFailover")
+        && test.get("Promoted").is_none()
+    {
+        test["Promoted"] = json!(selected);
+        save_group(store, &group)?;
+    }
     if super::global::owns(&group) && global_ready && observed.get("role").is_some_and(|role|role=="slave") {
         group["Local"]["GlobalSynced"]=primary["Local"]["Id"].clone();
         group["Local"].as_object_mut().unwrap().remove("GlobalNeedsRejoin");
@@ -448,7 +457,9 @@ async fn reconcile_group(
         "modifying"
     });
     if group["Status"] == "available" {
-        group["Local"].as_object_mut().unwrap().remove("FailoverPending");
+        let local = group["Local"].as_object_mut().unwrap();
+        local.remove("FailoverPending");
+        local.remove("TestFailover");
     }
     group["NodeGroups"][0]["Status"] = group["Status"].clone();
     roles(&mut group)?;

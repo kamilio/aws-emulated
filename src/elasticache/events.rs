@@ -60,6 +60,7 @@ pub(super) fn record(
         (None, Some(_)) => "created".to_owned(),
         (Some(_), None) => "deleted".to_owned(),
         (Some(before), Some(after)) => {
+            let phase_changed = before["Local"]["TestFailover"] != after["Local"]["TestFailover"];
             let mut before = before.clone();
             let mut after = after.clone();
             for value in [&mut before, &mut after] {
@@ -67,7 +68,7 @@ pub(super) fn record(
                     value.as_object_mut().expect("resource").remove(key);
                 }
             }
-            if before == after {
+            if before == after && !phase_changed {
                 return Ok(());
             }
             if status(&before) != status(&after) {
@@ -83,9 +84,72 @@ pub(super) fn record(
         "DELETE FROM elasticache_events WHERE time<?1",
         [now - RETENTION],
     )?;
-    db.execute("INSERT INTO elasticache_events(account,region,source,name,time,message) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![ctx.account,ctx.region,source,name,now,format!("{source} {name} {change}")])?;
-    Ok(())
+    let emit = |source: &str, name: &str, message: &str| -> Result<(), Error> {
+        db.execute("INSERT INTO elasticache_events(account,region,source,name,time,message) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![ctx.account,ctx.region,source,name,now,message])?;
+        Ok(())
+    };
+    // TestFailover admission and recovery are committed with the group's state.
+    // The event history outlives group deletion and the rolling quota window.
+    if source == "replication-group"
+        && let (Some(before), Some(after)) = (previous, current)
+    {
+        if let Some(test) = before["Local"].get("TestFailover") {
+            let old = required(test, "Primary")?;
+            if let Some(current) = after["Local"].get("TestFailover") {
+                if test.get("Promoted").is_none()
+                    && let Some(new) = text(current, "Promoted")
+                {
+                    let message =
+                        format!("Failover from primary node {old} to replica node {new} completed");
+                    emit("cache-cluster", old, &message)?;
+                    emit(source, name, &message)?;
+                    emit("cache-cluster", old, "Recovering cache nodes 0001")?;
+                }
+                return Ok(());
+            }
+            if after["Status"] == "available" {
+                return emit(
+                    "cache-cluster",
+                    old,
+                    "Finished recovery for cache nodes 0001",
+                );
+            }
+        }
+        if let Some(test) = after["Local"].get("TestFailover") {
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM elasticache_events WHERE account=?1 AND region=?2
+                 AND time>?3 AND source='replication-group'
+                 AND message GLOB 'Test Failover API called for node group *'",
+                params![ctx.account, ctx.region, now - 86_400_000],
+                |row| row.get(0),
+            )?;
+            if count >= 15 {
+                return Err(Error::new(
+                    "TestFailoverNotAvailableFault",
+                    "Only 15 shard failover tests are allowed in a rolling 24-hour period",
+                ));
+            }
+            let shard = required(test, "Shard")?;
+            return emit(
+                source,
+                name,
+                &format!("Test Failover API called for node group {shard}"),
+            );
+        }
+    }
+    if source == "cache-cluster" && matches!(change.as_str(), "rebooting" | "available")
+        && let Some(group) = text(doc, "ReplicationGroupId")
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM elasticache_resources WHERE account=?1 AND region=?2
+             AND kind='replicationgroup' AND name=?3 AND json_extract(document,'$.Local.TestFailover.Primary')=?4)",
+            params![ctx.account, ctx.region, group, name],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(());
+    }
+    emit(source, name, &format!("{source} {name} {change}"))
 }
 
 pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {

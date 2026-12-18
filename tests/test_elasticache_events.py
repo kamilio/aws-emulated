@@ -140,6 +140,63 @@ def test_replication_and_serverless_events_use_public_resource_names(streams):
         assert not any(e['SourceType'] in ['cache-cluster', 'replication-group', 'cache-subnet-group'] for e in events)
 
 
+@pytest.mark.parametrize('engine,shard_index', [('redis', 0), ('valkey', 1)])
+def test_native_test_failover_events_are_ordered_and_preserve_streams(emulator, engine, shard_index):
+    import os
+    import redis
+    from redis.crc import key_slot
+    from test_elasticache import runtime
+    from test_elasticache_replication import ready
+
+    args = ['--redis-server', str(runtime())]
+    if engine == 'valkey':
+        executable = os.environ.get('AWS_MOCK_VALKEY_SERVER')
+        if not executable:
+            pytest.skip('Set AWS_MOCK_VALKEY_SERVER to a native Valkey executable')
+        args += ['--cache-runtime', executable]
+    _, endpoint, _ = emulator(*args)
+    api = client(endpoint, 'elasticache')
+    topology = dict(NumNodeGroups=2, ReplicasPerNodeGroup=1) if shard_index else dict(NumCacheClusters=2)
+    api.create_replication_group(ReplicationGroupId='events', ReplicationGroupDescription='Failover events',
+                                 Engine=engine, CacheNodeType='cache.t3.micro',
+                                 AutomaticFailoverEnabled=True, SnapshotRetentionLimit=0, **topology)
+    group = ready(api, 'events')
+    shard = group['NodeGroups'][shard_index]
+    old = next(m['CacheClusterId'] for m in shard['NodeGroupMembers'] if m['CurrentRole'] == 'primary')
+    key = 'jobs'
+    if shard_index:
+        first, last = map(int, shard['Slots'].split('-'))
+        key = next(f'jobs:{i}' for i in range(100) if first <= key_slot(f'jobs:{i}'.encode()) <= last)
+    address = shard['PrimaryEndpoint']
+    with redis.Redis(host=address['Address'], port=address['Port'], socket_timeout=10) as connection:
+        message = connection.xadd(key, {'event': 'preserved'})
+        assert connection.wait(1, 5000) == 1
+    before = api.describe_events()['Events']
+    api.test_failover(ReplicationGroupId='events', NodeGroupId=shard['NodeGroupId'])
+    group = ready(api, 'events')
+    recovered = group['NodeGroups'][shard_index]
+    new = next(m['CacheClusterId'] for m in recovered['NodeGroupMembers'] if m['CurrentRole'] == 'primary')
+    assert new != old
+    completed = f'Failover from primary node {old} to replica node {new} completed'
+    events = api.describe_events()['Events']
+    assert events[:len(before)] == before
+    assert [(e['SourceType'], e['SourceIdentifier'], e['Message']) for e in events[len(before):]] == [
+        ('replication-group', 'events', f"Test Failover API called for node group {shard['NodeGroupId']}"),
+        ('cache-cluster', old, completed),
+        ('replication-group', 'events', completed),
+        ('cache-cluster', old, 'Recovering cache nodes 0001'),
+        ('cache-cluster', old, 'Finished recovery for cache nodes 0001'),
+    ]
+    for _ in range(3):
+        api.describe_replication_groups(ReplicationGroupId='events')
+        api.describe_cache_clusters()
+        assert api.describe_events()['Events'] == events
+    address = recovered['PrimaryEndpoint']
+    with redis.Redis(host=address['Address'], port=address['Port'], socket_timeout=10) as connection:
+        assert connection.xrange(key) == [(message, {b'event': b'preserved'})]
+    api.delete_replication_group(ReplicationGroupId='events')
+
+
 @pytest.mark.parametrize('streams', ['serverless'], indirect=True)
 def test_serverless_snapshot_events_use_snapshot_name(streams):
     from test_elasticache_serverless_snapshots import snapshot
@@ -152,3 +209,71 @@ def test_serverless_snapshot_events_use_snapshot_name(streams):
     assert events[-1]['Message'].endswith('available')
     api.delete_serverless_cache_snapshot(ServerlessCacheSnapshotName='events-backup')
     assert api.describe_events(**query)['Events'][-1]['Message'].endswith('deleted')
+
+
+def test_failover_rolling_limit_survives_restart_and_excludes_rejected_calls(emulator):
+    import sqlite3
+    from test_elasticache import runtime
+    from test_elasticache_replication import create as create_group, primary, ready
+
+    args = ['--redis-server', str(runtime())]
+    process, endpoint, database = emulator(*args)
+    api = client(endpoint, 'elasticache')
+    create_group(api, NumCacheClusters=2)
+    group = ready(api)
+    request = dict(ReplicationGroupId='replicated', NodeGroupId='0001')
+    now = int(datetime.now(timezone.utc).timestamp() * 1000)
+    with sqlite3.connect(database) as db:
+        db.executemany("""INSERT INTO elasticache_events(account,region,source,name,time,message)
+            VALUES(?, 'us-east-1', 'replication-group', 'retired', ?,
+                   'Test Failover API called for node group 0001')""",
+            [('000000000000', now - 3600000)] * 14 + [('111122223333', now)])
+    with pytest.raises(ClientError, match='NodeGroupNotFoundFault'):
+        api.test_failover(**dict(request, NodeGroupId='0002'))
+    api.test_failover(**request)
+    promoted = primary(ready(api, previous=primary(group)))
+    process.kill(); process.wait(timeout=10)
+    emulator(*args)
+    ready(api)
+    before = api.describe_events(Duration=1440)['Events']
+    with pytest.raises(ClientError, match='TestFailoverNotAvailableFault'):
+        api.test_failover(**request)
+    assert primary(ready(api)) == promoted
+    assert api.describe_events(Duration=1440)['Events'] == before
+    with sqlite3.connect(database) as db:
+        db.execute("""UPDATE elasticache_events SET time=? WHERE id=(
+            SELECT min(id) FROM elasticache_events WHERE name='retired')""", [now - 86400000])
+    api.test_failover(**request)
+    ready(api, previous=promoted)
+    api.delete_replication_group(ReplicationGroupId='replicated')
+
+
+def test_failover_recovery_event_commits_once_after_interruption(emulator):
+    import sqlite3
+    from test_elasticache import runtime
+    from test_elasticache_replication import create as create_group, primary, ready
+
+    args = ['--redis-server', str(runtime())]
+    process, endpoint, database = emulator(*args)
+    api = client(endpoint, 'elasticache')
+    create_group(api, NumCacheClusters=2)
+    old = primary(ready(api))
+    with sqlite3.connect(database) as db:
+        db.execute("""CREATE TRIGGER reject_recovery BEFORE INSERT ON elasticache_events
+            WHEN NEW.message LIKE 'Finished recovery for cache nodes %'
+            BEGIN SELECT RAISE(ABORT,'interrupted recovery'); END""")
+    try:
+        api.test_failover(ReplicationGroupId='replicated', NodeGroupId='0001')
+    except ClientError as error:
+        assert error.response['Error']['Code'] == 'InternalError'
+    before = api.describe_events()['Events']
+    assert before[-1]['Message'] == 'Recovering cache nodes 0001'
+    process.kill(); process.wait(timeout=10)
+    with sqlite3.connect(database) as db:
+        db.execute('DROP TRIGGER reject_recovery')
+    emulator(*args)
+    ready(api, previous=old)
+    events = api.describe_events()['Events']
+    assert events[:-1] == before
+    assert events[-1]['Message'] == 'Finished recovery for cache nodes 0001'
+    api.delete_replication_group(ReplicationGroupId='replicated')

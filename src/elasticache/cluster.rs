@@ -506,7 +506,9 @@ pub(super) async fn reconcile(
         "modifying"
     });
     if group["Status"] == "available" {
-        group["Local"].as_object_mut().unwrap().remove("FailoverPending");
+        let local = group["Local"].as_object_mut().unwrap();
+        local.remove("FailoverPending");
+        local.remove("TestFailover");
     }
     let status = group["Status"].clone();
     for shard in group["NodeGroups"].as_array_mut().unwrap() {
@@ -637,6 +639,9 @@ async fn promote(
             .await?;
         }
         let selected = required(&node, "CacheClusterId")?.to_owned();
+        if planned && let Some(test) = group["Local"].get_mut("TestFailover") {
+            test["Promoted"] = json!(selected);
+        }
         group["Local"]["Shards"][&shard]["Primary"] = json!(selected);
         group["Local"]["FailoverPending"] = json!(true);
         group["Local"]
@@ -697,6 +702,9 @@ pub(super) async fn test_failover(
             "Group must be available",
         ));
     }
+    group["Local"]["TestFailover"] = json!({
+        "Shard": shard, "Primary": group["Local"]["Shards"][shard]["Primary"]
+    });
     group["Local"]["FailoverShard"] = json!(shard);
     group["Status"] = json!("modifying");
     save(&*store.lock()?, ctx, "replicationgroup", id, &group)?;
