@@ -120,6 +120,52 @@ def test_native_sns_sqs_filters_source_changes_and_durable_retry(emulator, postg
 
 
 @pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL')
+def test_native_data_group_events_source_filters_and_deleted_history(emulator, postgres):
+    from test_discovered_logs import until
+    from test_rds_clusters import create as create_cluster
+    from test_rds_data_groups import ready
+    from test_rds_members import create as create_member
+    _, endpoint, _ = emulator('--postgres-bin', str(postgres))
+    api, sns, sqs = client(endpoint), client(endpoint, 'sns'), client(endpoint, 'sqs')
+    target = topic(sns)
+    url, arn = queue(sqs, 'data-group-events')
+    sns.subscribe(TopicArn=target, Protocol='sqs', Endpoint=arn)
+    create_cluster(api, StorageType='aurora-iopt1')
+    create_member(api)
+    group = api.create_data_group(DBClusterIdentifier='application', DataGroupName='tenant42')['DataGroup']
+    identifier = group['DataGroupIdentifier']
+    ready(api, identifier)
+    api.create_event_subscription(SubscriptionName='tenant', SnsTopicArn=target,
+        SourceType='data-group', SourceIds=[identifier], EventCategories=['deletion'])
+    other = api.create_data_group(DBClusterIdentifier='application', DataGroupName='other')['DataGroup']
+    ready(api, other['DataGroupIdentifier'])
+    api.delete_data_group(DataGroupIdentifier=other['DataGroupIdentifier'])
+    until(lambda: len(api.describe_data_groups()['DataGroups']) == 1)
+    assert messages(sqs,url,wait=1) == []
+    api.delete_data_group(DataGroupIdentifier=identifier)
+    until(lambda: api.describe_data_groups()['DataGroups'] == [])
+    deleted, = drain(sqs,url,1)
+    assert deleted['Event Source'] == 'data-group' and deleted['Source ID'] == identifier
+    assert deleted['Event Message'] == 'Data group deleted' and deleted['Event Categories'] == ['deletion']
+    history = api.describe_events(SourceType='data-group', SourceIdentifier=identifier)['Events']
+    assert [event['Message'] for event in history] == ['Data group created', 'Data group deleted']
+    assert all(event['SourceArn'] == group['DataGroupArn'] for event in history)
+    api.remove_source_identifier_from_subscription(SubscriptionName='tenant', SourceIdentifier=identifier)
+    api.modify_event_subscription(SubscriptionName='tenant', EventCategories=['creation'])
+    group = api.create_data_group(DBClusterIdentifier='application', DataGroupName='tenant42')['DataGroup']
+    ready(api, group['DataGroupIdentifier'])
+    created, = drain(sqs,url,1)
+    assert created['Event Source'] == 'data-group' and created['Source ID'] == group['DataGroupIdentifier']
+    assert created['Event Message'] == 'Data group created' and created['Event Categories'] == ['creation']
+    api.delete_data_group(DataGroupIdentifier=group['DataGroupIdentifier'])
+    until(lambda: api.describe_data_groups()['DataGroups'] == [])
+    assert messages(sqs,url,wait=1) == []
+    api.delete_event_subscription(SubscriptionName='tenant')
+    api.delete_db_instance(DBInstanceIdentifier='writer')
+    api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
+
+
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL')
 def test_independent_sns_delivery_retries_without_blocking_native_lifecycle(services, postgres):
     rds_process, endpoint, state = services('rds', '--postgres-bin', str(postgres))
     api = client(endpoint)

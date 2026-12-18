@@ -43,6 +43,8 @@ def test_execute_move_crash_recovers_databases(services, postgres, tmp_path, int
     request = dict(DataGroupIdentifier=identifier, TargetDBClusterIdentifier='target')
     api.move_data_group(**request, MoveOperation='prepare-move')
     ready(api, identifier, 'ready-to-move')
+    event_scope = dict(SourceType='data-group', SourceIdentifier=identifier, EventCategories=['failure'])
+    assert api.describe_events(**event_scope)['Events'] == []
 
     marker = tmp_path / 'interrupted'
     # The emulator owns this child. Do not leave an orphan shell waiting forever
@@ -88,7 +90,7 @@ exit "$status"
         except BotoCoreError:
             assert process.returncode is not None
 
-    services('rds', '--postgres-bin', str(postgres))
+    process, _, _ = services('rds', '--postgres-bin', str(postgres))
     expected = 'ready-to-move' if interruption == 'second-restore' else 'active'
     recovered = ready(api, identifier, expected)
     assert recovered['DBClusterIdentifier'] == ('source' if interruption == 'second-restore' else 'target')
@@ -101,6 +103,22 @@ exit "$status"
     assert not list(state.with_suffix('.rds').glob('*/data-move-*'))
     assert sql(postgres, target, state, "SELECT count(*) FROM pg_tablespace WHERE left(spcname, 3)='dg_'") == '0'
 
+    failures = api.describe_events(**event_scope)['Events']
+    if interruption == 'second-restore':
+        assert len(failures) == 1
+        assert failures[0]['SourceType'] == 'data-group'
+        assert failures[0]['SourceIdentifier'] == identifier
+        assert failures[0]['SourceArn'] == group['DataGroupArn']
+        assert failures[0]['EventCategories'] == ['failure']
+        assert 'RDS-EVENT-0534' in failures[0]['Message']
+        process.terminate()
+        process.wait(timeout=30)
+        services('rds', '--postgres-bin', str(postgres))
+        recovered = ready(api, identifier, expected)
+        assert api.describe_events(**event_scope)['Events'] == failures
+    else:
+        assert failures == []
+
     if interruption == 'second-restore':
         assert recovered['TargetDBClusterIdentifier'] == 'target'
         assert sql(postgres, target, state,
@@ -111,6 +129,7 @@ exit "$status"
         recovered = ready(api, identifier)
 
     assert recovered['DBClusterIdentifier'] == 'target'
+    assert api.describe_events(**event_scope)['Events'] == failures
     assert not recovered.get('TargetDBClusterIdentifier')
     assert recovered['Endpoint'] == group['Endpoint']
     assert sql(postgres, address, state, limits) == 'tenantfirst|7\ntenantsecond|11'

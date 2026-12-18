@@ -48,9 +48,15 @@ pub(super) async fn transfer(
             "SELECT EXISTS(SELECT FROM pg_database WHERE datname={}) OR NOT EXISTS(SELECT FROM pg_roles WHERE rolname={})", quote(db_name), quote(owner)
         )).await?;
         if check.trim() != "f" {
-            return Err(invalid(format!(
-                "Target database {db_name} already exists or its owner {owner} is missing"
-            )));
+            let reason =
+                format!("Target database {db_name} already exists or its owner {owner} is missing");
+            events::data_group_failure(
+                &*store.lock()?,
+                ctx,
+                doc,
+                &format!("RDS-EVENT-0534: {reason}"),
+            )?;
+            return Err(invalid(reason));
         }
     }
     let token = uuid::Uuid::new_v4().simple().to_string();

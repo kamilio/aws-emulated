@@ -315,7 +315,20 @@ pub(super) async fn dispatch(
                 history::maintain(runtime, store, ctx, &mut source).await?;
                 history::checkpoint(runtime, store, ctx, &mut source).await?;
             }
-            drop_space(runtime, &source, &name).await?;
+            if let Err(error) = drop_space(runtime, &source, &name).await {
+                let occupied = runtime.admin_sql(&source, &format!(
+                    "SELECT EXISTS(SELECT FROM pg_tablespace t CROSS JOIN LATERAL pg_tablespace_databases(t.oid) WHERE t.spcname={})", quote(&name)
+                )).await?;
+                if occupied.trim() == "t" {
+                    events::data_group_failure(
+                        &*store.lock()?,
+                        ctx,
+                        &doc,
+                        "Data group not empty and cannot be deleted",
+                    )?;
+                }
+                return Err(error);
+            }
             doc["Status"] = json!("deleting");
             removed = true;
         }

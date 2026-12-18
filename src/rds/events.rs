@@ -14,6 +14,10 @@ const SOURCES: &[&str] = &[
     "custom-engine-version",
     "db-shard-group",
     "zero-etl",
+    "db-cluster-group",
+    "integration-s3tables",
+    "db-cluster-group-snapshot",
+    "data-group",
 ];
 
 pub(super) fn categories(input: &Value) -> Result<Value, Error> {
@@ -33,6 +37,7 @@ pub(super) fn categories(input: &Value) -> Result<Value, Error> {
             "db-cluster",
             "configuration change,creation,failover,failure,maintenance,notification,read replica",
         ),
+        ("data-group", "creation,deletion,failure,notification"),
         ("db-parameter-group", "configuration change"),
         ("db-security-group", "configuration change,failure"),
         (
@@ -125,7 +130,59 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
                 VALUES({row}.account,{row}.region,'{source}',{name},COALESCE(json_extract({row}.document,'$.{arn}'),''),CAST(unixepoch('subsec')*1000 AS INTEGER),{category},'{source} ' || {name} || ' ' || {state}); END;", trigger_kind=kind.replace('-',"_")))?;
         }
     }
+    // Aurora data group events follow the identifier across cluster moves.
+    // https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-data-groups-reference.html
+    db.execute_batch(&format!("
+        DROP TRIGGER IF EXISTS rds_data_group_update;
+        CREATE TRIGGER rds_data_group_update AFTER UPDATE ON rds_resources
+        WHEN NEW.kind='data-group' AND OLD.document->>'Status' IS NOT NEW.document->>'Status' BEGIN
+            DELETE FROM rds_events WHERE time < CAST(unixepoch('subsec')*1000 AS INTEGER)-{RETENTION};
+            INSERT INTO rds_events(account,region,source,name,arn,time,category,message)
+            SELECT NEW.account,NEW.region,'data-group',NEW.name,NEW.document->>'DataGroupArn',
+                CAST(unixepoch('subsec')*1000 AS INTEGER),
+                CASE transition WHEN 'creating:active' THEN 'creation'
+                    WHEN 'move-in-progress:ready-to-move' THEN 'failure' ELSE 'notification' END,
+                CASE transition
+                    WHEN 'creating:active' THEN 'Data group created'
+                    WHEN 'active:preparing-for-move' THEN printf('Started data group prepare-move from %s to %s',NEW.document->>'DBClusterIdentifier',NEW.document->>'TargetDBClusterIdentifier')
+                    WHEN 'preparing-for-move:ready-to-move' THEN 'Data group ready for move (prepare complete)'
+                    WHEN 'move-in-progress:active' THEN 'Data group move complete - execute done'
+                    WHEN 'move-in-progress:ready-to-move' THEN 'RDS-EVENT-0534: Move interrupted before all databases were copied. Changes rolled back.'
+                    WHEN 'preparing-for-move:cancelling-move' THEN cancelled
+                    WHEN 'ready-to-move:cancelling-move' THEN cancelled
+                END AS detail
+            FROM (SELECT (OLD.document->>'Status') || ':' || (NEW.document->>'Status') AS transition,
+                printf('Data group prepare-move from %s to %s was cancelled',OLD.document->>'DBClusterIdentifier',OLD.document->>'TargetDBClusterIdentifier') AS cancelled)
+            WHERE detail IS NOT NULL;
+        END;
+        DROP TRIGGER IF EXISTS rds_data_group_delete;
+        CREATE TRIGGER rds_data_group_delete AFTER DELETE ON rds_resources
+        WHEN OLD.kind='data-group' BEGIN
+            INSERT INTO rds_events(account,region,source,name,arn,time,category,message)
+            VALUES(OLD.account,OLD.region,'data-group',OLD.name,OLD.document->>'DataGroupArn',
+                CAST(unixepoch('subsec')*1000 AS INTEGER),'deletion','Data group deleted');
+        END;"))?;
     super::subscriptions::initialize(db)?;
+    Ok(())
+}
+
+pub(super) fn data_group_failure(
+    db: &Connection,
+    ctx: &Context,
+    group: &Value,
+    message: &str,
+) -> Result<(), Error> {
+    db.execute(
+        "INSERT INTO rds_events(account,region,source,name,arn,time,category,message)
+        VALUES(?1,?2,'data-group',?3,?4,CAST(unixepoch('subsec')*1000 AS INTEGER),'failure',?5)",
+        params![
+            ctx.account,
+            ctx.region,
+            required(group, "DataGroupIdentifier")?,
+            required(group, "DataGroupArn")?,
+            message
+        ],
+    )?;
     Ok(())
 }
 

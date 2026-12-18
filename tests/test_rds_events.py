@@ -22,6 +22,11 @@ def test_categories_and_validation(emulator):
     assert {'creation', 'deletion', 'failover', 'failure', 'notification'} <= set(instance['EventCategories'])
     assert api.describe_event_categories(SourceType='db-instance')['EventCategoriesMapList'] == [instance]
     assert events(api) == []
+    model = api.meta.service_model.operation_model('DescribeEvents')
+    for source in model.input_shape.members['SourceType'].enum:
+        assert events(api, SourceType=source) == []
+    groups, = api.describe_event_categories(SourceType='data-group')['EventCategoriesMapList']
+    assert set(groups['EventCategories']) == {'creation', 'deletion', 'failure', 'notification'}
     error('InvalidParameterCombination', api.describe_events, SourceIdentifier='application')
     for fields in [dict(SourceType='invalid'), dict(Duration=-1), dict(Duration=20161), dict(MaxRecords=19),
                    dict(Marker='invalid'), dict(StartTime=datetime.now(timezone.utc)+timedelta(days=1)),

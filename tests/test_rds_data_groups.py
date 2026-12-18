@@ -105,6 +105,16 @@ def test_empty_data_group_move_preserves_endpoint_and_port(services, postgres):
     api.move_data_group(**request, MoveOperation='execute-move')
     moved = ready(api, group['DataGroupIdentifier'])
     assert moved['Status'] == 'active' and moved['DBClusterIdentifier'] == 'target'
+    history = api.describe_events(SourceType='data-group', SourceIdentifier=identifier)['Events']
+    assert [event['Message'] for event in history] == [
+        'Data group created',
+        'Started data group prepare-move from source to target',
+        'Data group ready for move (prepare complete)',
+        'Data group prepare-move from source to target was cancelled',
+        'Started data group prepare-move from source to target',
+        'Data group ready for move (prepare complete)',
+        'Data group move complete - execute done',
+    ]
     assert not moved.get('TargetDBClusterIdentifier')
     for key in ['DataGroupIdentifier', 'DataGroupArn', 'Endpoint', 'ReaderEndpoint']:
         assert moved[key] == group[key]
@@ -151,6 +161,11 @@ def test_populated_data_group_move_preserves_database(services, postgres):
         'SELECT id FROM orders', database='tenantdb') == '42'
     assert sql(postgres, source, state, "SELECT count(*) FROM pg_database WHERE datname='tenantdb'") == '0'
     error('InvalidDataGroupStateFault', api.delete_data_group, DataGroupIdentifier=group['DataGroupIdentifier'])
+    failures = api.describe_events(SourceType='data-group', SourceIdentifier=group['DataGroupIdentifier'],
+        EventCategories=['failure'])['Events']
+    assert len(failures) == 2
+    assert 'RDS-EVENT-0534' in failures[0]['Message'] and 'tenantdb' in failures[0]['Message']
+    assert failures[1]['Message'] == 'Data group not empty and cannot be deleted'
     sql(postgres, target, state, 'DROP DATABASE tenantdb')
     api.delete_data_group(DataGroupIdentifier=group['DataGroupIdentifier'])
     until(lambda: api.describe_data_groups()['DataGroups'] == [])

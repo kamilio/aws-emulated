@@ -113,6 +113,7 @@ fn source_exists(db: &Connection, ctx: &Context, source: &str, id: &str) -> Resu
         "db-cluster-snapshot" => "cluster-snapshot",
         "db-parameter-group" => "pg",
         "db-proxy" => "db-proxy",
+        "data-group" => "data-group",
         _ => return Err(missing("SourceNotFound", "Event source does not exist")),
     };
     let exists = if kind == "db-proxy" {
