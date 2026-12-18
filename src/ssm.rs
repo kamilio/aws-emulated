@@ -10,6 +10,7 @@ mod settings;
 mod documents;
 mod calendar;
 mod automation;
+mod associations;
 mod inventory;
 mod sync;
 mod inventory_export;
@@ -88,6 +89,9 @@ fn handle_inner(
     let mut tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let result = match action {
+        "CreateAssociation" | "CreateAssociationBatch" | "UpdateAssociation" | "DeleteAssociation"
+        | "DescribeAssociation" | "ListAssociations" | "ListAssociationVersions" | "StartAssociationsOnce"
+        | "DescribeAssociationExecutions" | "DescribeAssociationExecutionTargets" => associations::handle(&mut tx, ctx, action, input)?,
         "StartExecutionPreview" | "GetExecutionPreview" | "StartAutomationExecution" | "StopAutomationExecution" | "SendAutomationSignal"
         | "GetAutomationExecution" | "DescribeAutomationExecutions" | "DescribeAutomationStepExecutions" => automation::handle(&tx, ctx, action, input)?,
         "GetMaintenanceWindowExecution" | "GetMaintenanceWindowExecutionTask"

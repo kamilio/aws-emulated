@@ -100,3 +100,21 @@ def test_express_fails_before_launch(emulator):
     result = complete(api, start(api, 'unsupported-express', [workflow_step(arn)]))
     assert result['AutomationExecutionStatus'] == 'Failed'
     assert 'Express' in result['FailureMessage']
+
+
+def test_state_manager_association_tracks_child_workflow(emulator):
+    _, endpoint, _ = emulator()
+    api, workflows = client(endpoint), workflow_client(endpoint)
+    arn = machine(workflows)['stateMachineArn']
+    api.create_document(Name='association-workflow', DocumentType='Automation', Content=json.dumps({
+        'schemaVersion': '0.3', 'mainSteps': [workflow_step(arn)],
+    }))
+    association = api.create_association(Name='association-workflow')['AssociationDescription']['AssociationId']
+    run = api.describe_association_executions(AssociationId=association)['AssociationExecutions'][0]
+    target = api.describe_association_execution_targets(
+        AssociationId=association, ExecutionId=run['ExecutionId'])['AssociationExecutionTargets'][0]
+    automation = complete(api, target['OutputSource']['OutputSourceId'])
+    assert automation['AutomationExecutionStatus'] == 'Success'
+    child = workflows.describe_execution(executionArn=automation['StepExecutions'][0]['Outputs']['executionArn'][0])
+    assert json.loads(child['output']) == {'hello': 'world'}
+    assert api.describe_association(AssociationId=association)['AssociationDescription']['Overview']['Status'] == 'Success'

@@ -2,9 +2,79 @@ use super::*;
 mod actions;
 mod history;
 mod inputs;
+pub(super) use inputs::prepare;
 mod preview;
 #[cfg(feature = "stepfunctions")]
 mod workflow;
+
+pub(super) fn targets(automation: &Value, parameter_key: &str) -> Result<Vec<Value>, Error> {
+    let mut sets = Vec::new();
+    if let Some(targets) = automation.get("Targets") {
+        if automation.get("TargetMaps").is_some() {
+            return Err(invalid("Targets and TargetMaps are mutually exclusive"));
+        }
+        let name = required(automation, parameter_key)?;
+        let target = &targets
+            .as_array()
+            .filter(|v| v.len() == 1)
+            .ok_or_else(|| invalid("Expected one target"))?[0];
+        if required(target, "Key")? != "ParameterValues" {
+            return Err(Error::unsupported("Automation target discovery"));
+        }
+        let values = target["Values"]
+            .as_array()
+            .filter(|v| !v.is_empty() && v.len() <= 50)
+            .ok_or_else(|| invalid("Expected target values"))?;
+        for value in values {
+            sets.push(json!({(name):[value]}));
+        }
+    } else if let Some(maps) = automation.get("TargetMaps") {
+        for map in maps
+            .as_array()
+            .filter(|v| !v.is_empty() && v.len() <= 300)
+            .ok_or_else(|| invalid("Invalid TargetMaps"))?
+        {
+            let fields = map
+                .as_object()
+                .filter(|m| !m.is_empty() && m.len() <= 20)
+                .ok_or_else(|| invalid("Invalid target map"))?;
+            let count = fields
+                .values()
+                .next()
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if !(1..=25).contains(&count)
+                || fields
+                    .values()
+                    .any(|v| v.as_array().is_none_or(|a| a.len() != count))
+            {
+                return Err(invalid("Target map lists must have equal nonzero lengths"));
+            }
+            for index in 0..count {
+                let mut row = json!({});
+                for (key, values) in fields {
+                    row[key] = json!([values[index]]);
+                }
+                sets.push(row);
+            }
+        }
+    }
+    if let Some(base) = automation.get("Parameters") {
+        let fields = base
+            .as_object()
+            .filter(|v| (1..=200).contains(&v.len()))
+            .ok_or_else(|| invalid("Invalid Parameters"))?;
+        if sets.iter().any(|set| {
+            set.as_object()
+                .unwrap()
+                .keys()
+                .any(|key| fields.contains_key(key))
+        }) {
+            return Err(invalid("Target parameter also supplied in Parameters"));
+        }
+    }
+    Ok(sets)
+}
 
 pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     let raw: String = db
@@ -19,9 +89,12 @@ pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Er
 }
 fn save(db: &Connection, ctx: &Context, run: &Value) -> Result<(), Error> {
     db.execute("INSERT INTO ssm_automations VALUES(?1,?2,?3,?4) ON CONFLICT(account,region,id) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,required(run,"AutomationExecutionId")?,run.to_string()])?;
+    if run["ExecutionEndTime"].is_number() && run["_Association"].is_object() {
+        associations::completed(db, ctx, run)?;
+    }
     Ok(())
 }
-fn start(db: &Connection, ctx: &Context, input: &Value, now: f64) -> Result<Value, Error> {
+pub(super) fn start(db: &Connection, ctx: &Context, input: &Value, now: f64, association: Option<&Value>) -> Result<Value, Error> {
     if let Some(token) = input.get("ClientToken") {
         let token = token
             .as_str()
@@ -64,6 +137,9 @@ fn start(db: &Connection, ctx: &Context, input: &Value, now: f64) -> Result<Valu
     run.as_object_mut()
         .unwrap()
         .append(fields.as_object_mut().unwrap());
+    if let Some(link) = association {
+        run["_Association"] = link.clone();
+    }
     save(db, ctx, &run)?;
     Ok(json!({"AutomationExecutionId":id}))
 }
@@ -92,7 +168,7 @@ pub(super) fn handle(
     match action {
         "StartExecutionPreview" => return preview::start(db, ctx, input),
         "GetExecutionPreview" => return preview::get(db, ctx, input),
-        "StartAutomationExecution" => return start(db, ctx, input, now),
+        "StartAutomationExecution" => return start(db, ctx, input, now, None),
         "StopAutomationExecution" | "SendAutomationSignal" => {}
         _ => return history::handle(db, ctx, action, input),
     }

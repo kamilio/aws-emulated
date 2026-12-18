@@ -408,6 +408,18 @@ pub(super) fn handle(
             page(ctx, action, input, values, "DocumentVersions")
         }
         "DeleteDocument" => {
+            let version = if input.get("DocumentVersion").is_some() || input.get("VersionName").is_some() {
+                select(&doc, input)?["DocumentVersion"].as_str()
+            } else { None };
+            let attached: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ssm_associations a WHERE account=?1 AND region=?2
+                 AND version=(SELECT max(version) FROM ssm_associations WHERE account=?1 AND region=?2 AND id=a.id)
+                 AND json_extract(document,'$.Name')=?3 AND (?4 IS NULL OR json_extract(document,'$.DocumentVersion')=?4))",
+                params![ctx.account,ctx.region,name,version], |r|r.get(0),
+            )?;
+            if attached {
+                return Err(Error::new("AssociatedInstances","Delete the document association first"));
+            }
             if input.get("DocumentVersion").is_some() || input.get("VersionName").is_some() {
                 let version = select(&doc, input)?["DocumentVersion"].clone();
                 if version == doc["DefaultVersion"] {

@@ -17,6 +17,7 @@ impl Worker {
         let mut db = store.lock()?;
         let mut tx = db.transaction()?;
         let now = timestamp();
+        super::super::associations::tick(&mut tx, endpoint, now)?;
         super::super::automation::tick(&tx, endpoint, now)?;
         let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Context, String)> {
             Ok((

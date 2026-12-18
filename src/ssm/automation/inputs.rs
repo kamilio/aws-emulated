@@ -52,7 +52,7 @@ fn check_type(kind: &str, value: &Value) -> Result<(), Error> {
     }
 }
 
-pub(super) fn prepare(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(in crate::ssm) fn prepare(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let name = required(input, "DocumentName")?;
     let mut query = json!({"Name":name,"DocumentFormat":"JSON"});
     if let Some(version) = input.get("DocumentVersion") {
