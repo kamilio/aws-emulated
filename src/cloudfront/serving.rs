@@ -65,7 +65,7 @@ fn hop(name: &str, headers: &HeaderMap) -> bool {
         .flat_map(|v| v.split(','))
         .any(|s| s.trim().eq_ignore_ascii_case(name))
 }
-fn selects(config: &Value, category: &str, name: &str) -> bool {
+pub(super) fn selects(config: &Value, category: &str, name: &str) -> bool {
     let (key, mode, values) = match category {
         "headers" => ("HeadersConfig", "HeaderBehavior", "Headers"),
         "cookies" => ("CookiesConfig", "CookieBehavior", "Cookies"),
@@ -88,7 +88,7 @@ fn selects(config: &Value, category: &str, name: &str) -> bool {
         _ => false,
     }
 }
-fn forwards(behavior: &Value, cache: &Value, origin: &Value, category: &str, name: &str) -> bool {
+pub(super) fn forwards(behavior: &Value, cache: &Value, origin: &Value, category: &str, name: &str) -> bool {
     if !text(behavior, "CachePolicyId").is_empty() {
         return selects(
             &cache["ParametersInCacheKeyAndForwardedToOrigin"],
@@ -212,7 +212,7 @@ pub(super) fn select(
     }
     if explicit.is_none() {
         let mut tenants = db.prepare(
-            "SELECT t.partition,t.account,d.document,
+            "SELECT t.partition,t.account,d.document,t.id,t.etag,
                     json_extract(t.document,'$.Enabled') AND coalesce(json_extract(g.document,'$.Enabled'),0)
              FROM cloudfront_tenant_domains h
              JOIN cloudfront_tenants t ON t.partition=h.partition AND t.account=h.account AND t.id=h.tenant
@@ -231,7 +231,9 @@ pub(super) fn select(
             let partition = row.get(0)?;
             let account = row.get(1)?;
             let mut doc: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
-            doc["_TenantEnabled"] = json!(row.get::<_, bool>(3)?);
+            doc["_TenantId"] = json!(row.get::<_, String>(3)?);
+            doc["_TenantVersion"] = json!(row.get::<_, String>(4)?);
+            doc["_TenantEnabled"] = json!(row.get::<_, bool>(5)?);
             selected = Some((doc, partition, account));
             score = usize::MAX;
             ambiguous = false;
@@ -528,22 +530,21 @@ async fn serve(
         "response-headers-policy",
         text(behavior, "ResponseHeadersPolicyId"),
     )?;
-    let mut result = route(
-        store,
-        services,
-        &ctx,
-        &doc,
-        behavior,
-        method,
-        uri,
-        headers,
-        body,
-        peer,
-        https,
-        upgrade.is_some(),
-        false,
-    )
-    .await?;
+    let policy = policies::config(&*store.lock()?, &ctx, "cache-policy", text(behavior,"CachePolicyId"))?;
+    let lookup = if upgrade.is_none() && body.is_empty() {
+        cache::lookup(store,&doc,behavior,&policy,method,uri,headers).await
+    } else { cache::Lookup::Bypass };
+    let (mut result, fill, hit) = match lookup {
+        cache::Lookup::Hit(response) => (response, None, true),
+        miss => {
+            let response = route(store,services,&ctx,&doc,behavior,method,uri,headers,body,peer,https,upgrade.is_some(),false).await?;
+            let fill = match miss {
+                cache::Lookup::Miss(fill) if response.status()==StatusCode::OK => Some(fill),
+                _ => None,
+            };
+            (response, fill, false)
+        }
+    };
     if (result.status().is_client_error() || result.status().is_server_error())
         && let Some(custom) = items(&config["CustomErrorResponses"])
             .iter()
@@ -614,6 +615,10 @@ async fn serve(
     for key in remove {
         parts.headers.remove(key);
     }
+    let body = match fill {
+        Some(fill) => fill.capture(behavior, &policy, &parts.headers, body),
+        None => body,
+    };
     if tunnel.is_some() {
         insert(&mut parts.headers, "connection", "upgrade", true)?;
         insert(&mut parts.headers, "upgrade", "websocket", true)?;
@@ -627,7 +632,7 @@ async fn serve(
             &mut parts.headers,
         )?;
     }
-    insert(&mut parts.headers, "x-cache", "Miss from cloudfront", true)?;
+    insert(&mut parts.headers, "x-cache", if hit { "Hit from cloudfront" } else { "Miss from cloudfront" }, true)?;
     insert(&mut parts.headers, "x-amz-cf-id", &etag(), true)?;
     if let Some((incoming, outgoing)) = tunnel {
         incoming.relay(outgoing);

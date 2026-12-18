@@ -37,12 +37,13 @@ def test_continuous_deployment_routing_cache_promotion_restart_and_lifecycle(emu
         headers={'Host':original['Distribution']['DomainName']}
         def get(staged=False,path='/asset'):
             return requests.get(url+path,headers={**headers,**({'aws-cf-cd-test':'stage'} if staged else {})},timeout=10)
-        for _ in range(3):
-            assert get().text=='primary/asset'
-            assert get(True).text=='staging/asset'
-        # The local serving engine does not implement an edge response cache.
-        assert len(primary[2])==3 and len(staging[2])==3
-        assert get().headers["X-Cache"]=="Miss from cloudfront"
+        for index in range(3):
+            response=get();stage_response=get(True)
+            assert response.text=='primary/asset'
+            assert stage_response.text=='staging/asset'
+            expected='Miss from cloudfront' if index==0 else 'Hit from cloudfront'
+            assert response.headers['X-Cache']==stage_response.headers['X-Cache']==expected
+        assert len(primary[2])==1 and len(staging[2])==1
         assert requests.get(url+'/asset',headers={'Host':stage['DomainName']},timeout=10).status_code==403
         primary[1]['/forward?token=one']={'headers':{'Vary':'Cookie'}}
         staging[1]['/forward']={'headers':{'Vary':'Accept-Encoding'}}
@@ -54,13 +55,21 @@ def test_continuous_deployment_routing_cache_promotion_restart_and_lifecycle(emu
         failure('ContinuousDeploymentPolicyInUse',api.delete_continuous_deployment_policy,Id=pid,IfMatch=created['ETag'])
         failure('NoSuchContinuousDeploymentPolicy',client(url,key='111111111111').get_continuous_deployment_policy,Id=pid)
         process.kill();process.wait(timeout=10);emulator()
-        assert get(True).text=='staging/asset'
+        response=get(True)
+        assert response.text=='staging/asset' and response.headers['X-Cache']=='Miss from cloudfront'
+        response=get()
+        assert response.text=='primary/asset' and response.headers['X-Cache']=='Miss from cloudfront'
+        assert len(primary[2])==3 and len(staging[2])==3
         primary_version=api.get_distribution(Id=identifier)['ETag'];stage_version=api.get_distribution(Id=sid)['ETag']
         failure('InvalidIfMatchVersion',api.update_distribution_with_staging_config,Id=identifier,StagingDistributionId=sid,IfMatch=primary_version)
         promoted=api.update_distribution_with_staging_config(Id=identifier,StagingDistributionId=sid,IfMatch=primary_version+', '+stage_version)
         assert not promoted['Distribution']['DistributionConfig']['Staging']
         assert promoted['Distribution']['DistributionConfig']['CallerReference']==cfg['CallerReference']
         assert not api.get_continuous_deployment_policy(Id=pid)['ContinuousDeploymentPolicy']['ContinuousDeploymentPolicyConfig']['Enabled']
+        response=get()
+        assert response.text=='staging/asset' and response.headers['X-Cache']=='Miss from cloudfront'
+        assert get().headers['X-Cache']=='Hit from cloudfront'
+        assert len(primary[2])==3 and len(staging[2])==4
         assert get(path='/promoted').text=='staging/promoted'
         update(api,identifier,ContinuousDeploymentPolicyId='')
         latest=api.get_continuous_deployment_policy(Id=pid)

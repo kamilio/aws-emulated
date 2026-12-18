@@ -29,7 +29,10 @@ def backend(label):
             payload = route.get('body', label.encode() + self.path.encode())
             if 'chunks' in route: payload = b''.join(part for _, part in route['chunks'])
             try:
-                self.send_response(route.get('status', 200))
+                if 'Date' in route.get('headers', {}):
+                    self.send_response_only(route.get('status', 200))
+                else:
+                    self.send_response(route.get('status', 200))
                 self.send_header('Content-Length', str(route.get('length', len(payload))))
                 self.send_header('Content-Type', 'text/plain')
                 self.send_header('X-Origin', label)

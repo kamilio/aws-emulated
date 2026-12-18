@@ -5,6 +5,8 @@ use std::{
 };
 
 pub struct Store {
+    #[cfg(feature = "cloudfront")]
+    pub(crate) edge_cache: std::sync::Arc<Mutex<crate::cloudfront::cache::Cache>>,
     #[cfg(feature = "apigatewayv2")]
     pub(crate) gateway_connections: crate::apigatewayv2::connections::Registry,
     #[cfg(feature = "logs")]
@@ -2908,6 +2910,8 @@ impl Store {
             connection.execute("UPDATE s3_buckets SET configuration=json_set(configuration,'$.kms_source',?1) WHERE json_type(configuration,'$.kms_source') IS NULL", [if local { "local" } else { "kms" }])?;
         }
         Ok(Self {
+            #[cfg(feature = "cloudfront")]
+            edge_cache: Default::default(),
             #[cfg(feature = "apigatewayv2")]
             gateway_connections: Default::default(),
             #[cfg(feature = "logs")]

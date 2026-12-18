@@ -444,3 +444,17 @@ def test_failed_destination_backlog_does_not_block_healthy_bucket(services):
         update(api,bad,Comment='repair-grant')
         until(lambda:granted(s3))
         until(lambda:len(files(s3))==150 and pending(database)==0,timeout=25)
+
+
+def test_cache_hit_logged_for_second_viewer_request(services):
+    _, s3, _, _, api, endpoint, _ = setup(services)
+    with backend('origin') as (port, _, seen, _):
+        cfg = config(port=port)
+        cfg['Logging'] = logging()
+        cfg['DefaultCacheBehavior'].update(DefaultTTL=60, MaxTTL=120)
+        dist = api.create_distribution(DistributionConfig=cfg)['Distribution']['Id']
+        for _ in range(2):
+            assert request(endpoint, dist, '/cached')[0] == 200
+        assert len(seen) == 1
+        until(lambda: len(files(s3)) == 2)
+        assert sorted(row['x-edge-result-type'] for _, row in files(s3)) == ['Hit', 'Miss']

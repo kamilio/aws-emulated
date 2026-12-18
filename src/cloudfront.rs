@@ -4,6 +4,8 @@ mod anycast;
 pub(crate) mod certificates;
 mod connection_groups;
 mod control;
+pub(crate) mod cache;
+mod ttl;
 mod deployment;
 pub(crate) mod functions;
 mod keys;
@@ -314,12 +316,25 @@ fn commit(
 ) -> Result<Output, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    let before = tx.total_changes();
     let out = if let Some(write) = write {
         write.save(&tx, ctx, token, logging)?
     } else {
         control::dispatch(&tx, ctx, method, uri.path(), &query, headers, root, input)?
     };
+    let changed = tx.total_changes() != before;
     tx.commit()?;
+    if changed {
+        let parts = uri.path().split('/').collect::<Vec<_>>();
+        match parts.as_slice() {
+            [_, _, "distribution" | "distribution-tenant", id, "invalidation"] if method==Method::POST =>
+                store.edge_cache.lock().unwrap().invalidate(id,items(&out.value["InvalidationBatch"]["Paths"])),
+            [_, _, "distribution" | "distribution-tenant", id] if matches!(*method,Method::PUT|Method::DELETE) =>
+                store.edge_cache.lock().unwrap().invalidate(id,&[]),
+            _ if out.root == "Distribution" => store.edge_cache.lock().unwrap().invalidate(text(&out.value,"Id"),&[]),
+            _ => {}
+        }
+    }
     Ok(out)
 }
 pub fn respond(result: Result<Output, Error>) -> Response {

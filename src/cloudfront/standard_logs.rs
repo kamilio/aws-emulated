@@ -368,6 +368,8 @@ impl Record {
         self.fields[8] = response.status().as_u16().to_string();
         self.fields[13] = if response.status().as_u16() >= 400 {
             "Error"
+        } else if response.headers().get("x-cache").is_some_and(|h|h=="Hit from cloudfront") {
+            "Hit"
         } else {
             "Miss"
         }

@@ -23,6 +23,8 @@ def oac(api, name='origin', mode='always'):
 
 def distribution(api, bucket, access='', identity='', reference='s3-origin'):
     c = config(reference)
+    # These origin tests need every request to observe changes at S3 immediately.
+    c["DefaultCacheBehavior"].update(DefaultTTL=0, MaxTTL=0)
     c['DefaultRootObject'] = 'index.html'
     c['Origins'] = {'Quantity':1,'Items':[{'Id':'app','DomainName':bucket+'.s3.amazonaws.com','S3OriginConfig':{'OriginAccessIdentity':identity},'OriginAccessControlId':access}]}
     return api.create_distribution(DistributionConfig=c)
@@ -263,3 +265,25 @@ def test_origin_without_default_root_does_not_list_bucket(emulator):
     response=requests.get(target,timeout=10)
     assert response.status_code==404 and '<Code>NoSuchKey</Code>' in response.text
     assert 'private.txt' not in response.text
+
+
+def test_cached_object_remains_until_invalidation(emulator):
+    _, endpoint, _ = emulator()
+    api, objects = client(endpoint), s3(endpoint)
+    bucket = 'cached-assets'
+    objects.create_bucket(Bucket=bucket)
+    objects.put_object(Bucket=bucket, Key='asset', Body=b'first', CacheControl='max-age=600')
+    created = distribution(api, bucket, access=oac(api)['OriginAccessControl']['Id'])
+    doc = created['Distribution']
+    policy(objects, bucket, grant(bucket, {'Service': 'cloudfront.amazonaws.com'}, doc['ARN']))
+    cfg = doc['DistributionConfig']
+    cfg['DefaultCacheBehavior'].update(DefaultTTL=0, MaxTTL=600)
+    api.update_distribution(Id=doc['Id'], IfMatch=created['ETag'], DistributionConfig=cfg)
+    target = url(endpoint, created, '/asset')
+    assert requests.get(target, timeout=5).content == b'first'
+    objects.put_object(Bucket=bucket, Key='asset', Body=b'updated', CacheControl='max-age=600')
+    cached = requests.get(target, timeout=5)
+    assert cached.content == b'first' and cached.headers['X-Cache'] == 'Hit from cloudfront'
+    api.create_invalidation(DistributionId=doc['Id'], InvalidationBatch={
+        'CallerReference': 'updated', 'Paths': {'Quantity': 1, 'Items': ['/asset']}})
+    assert requests.get(target, timeout=5).content == b'updated'
