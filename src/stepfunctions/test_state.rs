@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) struct Inspection {
+    pub config: Value,
     pub mock: Value,
     pub context: Value,
     pub data: Value,
@@ -93,8 +94,13 @@ pub(super) fn handle(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             return Err(invalid("Invalid fieldValidationMode"));
         }
         if mock.get("result").is_some() {
-            payload(&mock, "result", Value::Null)?;
-            if mode != "NONE" {
+            let result = payload(&mock, "result", Value::Null)?;
+            if kind == "Parallel"
+                && result.as_array().map(Vec::len) != state["Branches"].as_array().map(Vec::len)
+            {
+                return Err(invalid("Parallel requires one mock result per branch"));
+            }
+            if kind == "Task" && mode != "NONE" {
                 return Err(Error::unsupported(
                     "TestState API-model mock validation; set fieldValidationMode=NONE",
                 ));
@@ -141,11 +147,41 @@ pub(super) fn handle(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         return Err(invalid("stateConfiguration must be an object"));
     }
     for key in config.as_object().unwrap().keys() {
-        if key != "retrierRetryCount" {
+        if key == "mapItemReaderData" && state.get("ItemReader").is_some() {
+            if config[key].as_str().is_none_or(|raw| raw.len() > 262144) {
+                return Err(invalid("Invalid mapItemReaderData"));
+            }
+        } else if key == "mapIterationFailureCount" && map_runs::distributed(&state) {
+            if !config[key].is_u64() {
+                return Err(invalid("Invalid mapIterationFailureCount"));
+            }
+        } else if key == "errorCausedByState" && matches!(kind, "Map" | "Parallel") {
+            let name = required(&config, key)?;
+            if name.len() > 80
+                || mock.get("errorOutput").is_none()
+                || !state["Branches"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(state.get("ItemProcessor"))
+                    .chain(state.get("Iterator"))
+                    .any(|graph| graph["States"].get(name).is_some())
+            {
+                return Err(invalid(
+                    "errorCausedByState must name a child state for a mock error",
+                ));
+            }
+        } else if key != "retrierRetryCount" {
             return Err(Error::unsupported(&format!(
                 "TestState configuration {key}"
             )));
         }
+    }
+    if matches!(kind, "Map" | "Parallel")
+        && mock.get("errorOutput").is_some()
+        && config.get("errorCausedByState").is_none()
+    {
+        return Err(invalid("Mock child errors require errorCausedByState"));
     }
     let retries = match config.get("retrierRetryCount") {
         Some(v) => v
@@ -175,7 +211,8 @@ pub(super) fn handle(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         runtime["attempts"][index.to_string()] = json!(retries);
     }
     let mut inspection = Inspection {
-        mock: mock.clone(),
+        config,
+        mock,
         context,
         error: None,
         data: json!({"input":data.to_string()}),
@@ -202,6 +239,12 @@ pub(super) fn handle(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         );
         let mut response = json!({"status":"SUCCEEDED"});
         if let Err(error) = until.as_ref() {
+            if matches!(
+                error.code.as_str(),
+                "ValidationException" | "NotImplemented"
+            ) {
+                return Err(until.unwrap_err());
+            }
             runtime["outcome"] = json!({"error":{"code":error.code,"message":error.message}});
         }
         if let Some(error) = runtime["outcome"].get("error") {

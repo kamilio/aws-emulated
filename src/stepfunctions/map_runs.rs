@@ -280,6 +280,175 @@ fn abort_children(db: &Connection, id: &str, parent: &str) -> Result<(), Error> 
     }
     Ok(())
 }
+fn exceeded(doc: &Value, internal: &Value, failed: u64, total: u64) -> bool {
+    let has_count = internal["has_toleratedFailureCount"] == true;
+    let has_percent = internal["has_toleratedFailurePercentage"] == true;
+    failed > 0
+        && ((!has_count && !has_percent)
+            || has_count && failed > doc["toleratedFailureCount"].as_u64().unwrap()
+            || has_percent
+                && failed as f64 * 100.0 / total as f64
+                    > doc["toleratedFailurePercentage"].as_f64().unwrap())
+}
+
+fn prepare(
+    state: &Value,
+    input: &Value,
+    context: &Value,
+    variables: &Value,
+    items: &[Value],
+    object_items: bool,
+    source: Value,
+) -> Result<(Value, Value), Error> {
+    let doc = json!({"maxConcurrency":setting(state,"MaxConcurrency",input,context,variables,json!(0))?,"toleratedFailureCount":setting(state,"ToleratedFailureCount",input,context,variables,json!(0))?,"toleratedFailurePercentage":setting(state,"ToleratedFailurePercentage",input,context,variables,json!(0))?});
+    for (key, max, integer) in [
+        ("maxConcurrency", 10000.0, true),
+        ("toleratedFailureCount", u64::MAX as f64, true),
+        ("toleratedFailurePercentage", 100.0, false),
+    ] {
+        if doc[key].as_f64().is_none_or(|v| v < 0.0 || v > max)
+            || integer && doc[key].as_u64().is_none()
+        {
+            return Err(Error::new("States.Runtime", format!("Invalid {key}")));
+        }
+    }
+    let mut internal = json!({"source":source,"objectItems":object_items,"items":items,"next":0,"input":input,"has_toleratedFailureCount":state.get("ToleratedFailureCount").or_else(||state.get("ToleratedFailureCountPath")).is_some(),"has_toleratedFailurePercentage":state.get("ToleratedFailurePercentage").or_else(||state.get("ToleratedFailurePercentagePath")).is_some()});
+    if let Some(batcher) = state.get("ItemBatcher") {
+        let max_items = setting(
+            batcher,
+            "MaxItemsPerBatch",
+            input,
+            context,
+            variables,
+            json!(u64::MAX),
+        )?;
+        let max_bytes = setting(
+            batcher,
+            "MaxInputBytesPerBatch",
+            input,
+            context,
+            variables,
+            json!(262144),
+        )?;
+        if max_items.as_u64().is_none_or(|v| v == 0)
+            || max_bytes.as_u64().is_none_or(|v| v == 0 || v > 262144)
+        {
+            return Err(Error::new(
+                "States.Runtime",
+                "Invalid resolved ItemBatcher limit",
+            ));
+        }
+        internal["batcher"] = json!({"maxItems":max_items,"maxBytes":max_bytes});
+        if let Some(batch_input) = batcher.get("BatchInput") {
+            internal["batcher"]["BatchInput"] =
+                data::template(batch_input, input, context, variables)?;
+        }
+    }
+
+    Ok((doc, internal))
+}
+
+pub(super) fn inspect(
+    test: &mut test_state::Inspection,
+    state: &Value,
+    input: &Value,
+    context: &Value,
+    variables: &Value,
+) -> Result<bool, Error> {
+    let jsonata = state["QueryLanguage"] == "JSONata";
+    let (selected, source) = if let Some(reader) = state.get("ItemReader") {
+        let raw = test.config["mapItemReaderData"]
+            .as_str()
+            .ok_or_else(|| invalid("ItemReader requires mapItemReaderData"))?;
+        let params = data::template(&reader["Parameters"], input, context, variables)?;
+        let items = item_reader::inspect(reader, raw, input, context, variables)?;
+        let selected = Value::Array(items);
+        if reader["ReaderConfig"].get("ItemsPointer").is_some() {
+            test.data["afterItemsPointer"] = json!(selected.to_string());
+        }
+        (
+            selected,
+            json!(format!(
+                "S3://{}/{}",
+                required(&params, "Bucket")?,
+                required(&params, "Key")?
+            )),
+        )
+    } else if jsonata {
+        (
+            state.get("Items").cloned().unwrap_or_else(|| input.clone()),
+            json!("STATE_DATA"),
+        )
+    } else {
+        let selected = data::select(
+            state["ItemsPath"].as_str().unwrap_or("$"),
+            input,
+            context,
+            variables,
+        )?;
+        test.data["afterItemsPath"] = json!(selected.to_string());
+        (selected, json!("STATE_DATA"))
+    };
+    let (items, object_items) = branches::map_items(selected, jsonata)?;
+    let total = items.len();
+    let failed = test.config["mapIterationFailureCount"]
+        .as_u64()
+        .unwrap_or(0);
+    if failed > total as u64 {
+        return Err(invalid("mapIterationFailureCount exceeds input item count"));
+    }
+    let (limits, mut internal) = prepare(
+        state,
+        input,
+        context,
+        variables,
+        &items,
+        object_items,
+        source,
+    )?;
+    if !distributed(state) && limits["maxConcurrency"].as_u64().unwrap() > 40 {
+        return Err(Error::new(
+            if jsonata {
+                "States.QueryEvaluationError"
+            } else {
+                "States.Runtime"
+            },
+            "Inline Map concurrency exceeds 40",
+        ));
+    }
+    test.data["maxConcurrency"] = limits["maxConcurrency"].clone();
+    if distributed(state) {
+        for key in ["toleratedFailureCount", "toleratedFailurePercentage"] {
+            test.data[key] = limits[key].clone();
+        }
+    }
+    let mut ctx = context.clone();
+    let mut selected = Vec::new();
+    let mut batches = Vec::new();
+    let mut bytes = 2;
+    while selected.len() < total {
+        let (value, _) = batch_input(&mut internal, selected.len(), state, &mut ctx, variables)?;
+        bytes += value.to_string().len() + usize::from(!selected.is_empty());
+        if bytes > 262144 {
+            return Err(Error::new(
+                "States.DataLimitExceeded",
+                "Map inspection exceeds 256 KiB",
+            ));
+        }
+        if internal.get("batcher").is_some() {
+            selected.extend_from_slice(value["Items"].as_array().unwrap());
+            batches.push(value);
+        } else {
+            selected.push(value);
+        }
+    }
+    test.data["afterItemSelector"] = json!(Value::Array(selected).to_string());
+    if internal.get("batcher").is_some() {
+        test.data["afterItemBatcher"] = json!(Value::Array(batches).to_string());
+    }
+    Ok(exceeded(&limits, &internal, failed, total as u64))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     db: &Connection,
@@ -325,50 +494,17 @@ pub(super) fn run(
             "mapRun",
             &format!("{}/{label}:{id}", required(snapshot, "name")?),
         );
-        let mut doc = json!({"mapRunArn":run_arn,"executionArn":parent["executionArn"],"stateMachineArn":machine,"status":"RUNNING","startDate":clock,"maxConcurrency":setting(state,"MaxConcurrency",input,context,&variables,json!(0))?,"toleratedFailureCount":setting(state,"ToleratedFailureCount",input,context,&variables,json!(0))?,"toleratedFailurePercentage":setting(state,"ToleratedFailurePercentage",input,context,&variables,json!(0))?,"redriveCount":0});
-        for (key, max, integer) in [
-            ("maxConcurrency", 10000.0, true),
-            ("toleratedFailureCount", u64::MAX as f64, true),
-            ("toleratedFailurePercentage", 100.0, false),
-        ] {
-            if doc[key].as_f64().is_none_or(|v| v < 0.0 || v > max)
-                || integer && doc[key].as_u64().is_none()
-            {
-                return Err(Error::new("States.Runtime", format!("Invalid {key}")));
-            }
-        }
-        let mut internal = json!({"source":source,"state":runtime["state"],"objectItems":object_items,"items":items,"next":0,"input":input,"has_toleratedFailureCount":state.get("ToleratedFailureCount").or_else(||state.get("ToleratedFailureCountPath")).is_some(),"has_toleratedFailurePercentage":state.get("ToleratedFailurePercentage").or_else(||state.get("ToleratedFailurePercentagePath")).is_some()});
-        if let Some(batcher) = state.get("ItemBatcher") {
-            let max_items = setting(
-                batcher,
-                "MaxItemsPerBatch",
-                input,
-                context,
-                &variables,
-                json!(u64::MAX),
-            )?;
-            let max_bytes = setting(
-                batcher,
-                "MaxInputBytesPerBatch",
-                input,
-                context,
-                &variables,
-                json!(262144),
-            )?;
-            if max_items.as_u64().is_none_or(|v| v == 0)
-                || max_bytes.as_u64().is_none_or(|v| v == 0 || v > 262144)
-            {
-                return Err(Error::new(
-                    "States.Runtime",
-                    "Invalid resolved ItemBatcher limit",
-                ));
-            }
-            internal["batcher"] = json!({"maxItems":max_items,"maxBytes":max_bytes});
-            if let Some(batch_input) = batcher.get("BatchInput") {
-                internal["batcher"]["BatchInput"] =
-                    data::template(batch_input, input, context, &variables)?;
-            }
-        }
+        let (mut doc, mut internal) = prepare(
+            state,
+            input,
+            context,
+            &variables,
+            &items,
+            object_items,
+            source,
+        )?;
+        doc.as_object_mut().unwrap().extend(json!({"mapRunArn":run_arn,"executionArn":parent["executionArn"],"stateMachineArn":machine,"status":"RUNNING","startDate":clock,"redriveCount":0}).as_object().unwrap().clone());
+        internal["state"] = runtime["state"].clone();
         if let Some(writer) = state.get("ResultWriter") {
             internal["resultWriter"] =
                 result_writer::configure(writer, input, context, &variables)?;
@@ -397,18 +533,9 @@ pub(super) fn run(
         + count["timedOut"].as_u64().unwrap()
         + count["aborted"].as_u64().unwrap();
     let total = count["total"].as_u64().unwrap();
-    let has_count = internal["has_toleratedFailureCount"] == true;
-    let has_percent = internal["has_toleratedFailurePercentage"] == true;
     let active = doc["executionCounts"]["running"].as_u64().unwrap() as usize;
     let pending_redrive = count["pendingRedrive"].as_u64().unwrap();
-    if internal.get("failure").is_none()
-        && failed > 0
-        && ((!has_count && !has_percent)
-            || has_count && failed > doc["toleratedFailureCount"].as_u64().unwrap()
-            || has_percent
-                && failed as f64 * 100.0 / total as f64
-                    > doc["toleratedFailurePercentage"].as_f64().unwrap())
-    {
+    if internal.get("failure").is_none() && exceeded(&doc, &internal, failed, total) {
         abort_children(db, &id, required(parent, "executionArn")?)?;
         internal["failure"] = json!({"error":"States.ExceedToleratedFailureThreshold","cause":"Distributed Map failure threshold exceeded"});
     }
@@ -816,7 +943,15 @@ fn selected_item(
             None => json!("STATE_DATA"),
         };
         context["Map"] = branches::map_context(internal, index, source);
-        data::template(selector, &internal["input"], context, variables)
+        if state["QueryLanguage"] == "JSONata" {
+            jsonata::evaluate(
+                selector,
+                &json!({"input":internal["input"],"context":context}),
+                variables,
+            )
+        } else {
+            data::template(selector, &internal["input"], context, variables)
+        }
     } else {
         Ok(item.clone())
     }

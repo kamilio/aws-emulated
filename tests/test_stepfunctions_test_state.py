@@ -80,7 +80,7 @@ def test_state_mocked_cleanup_task_success_retry_catch_and_context(emulator):
 
 
 @pytest.mark.parametrize('state',[
-    {'Type':'Parallel','Branches':[{'StartAt':'Done','States':{'Done':{'Type':'Succeed'}}}],'End':True},
+    {'Type':'Parallel','Branches':[{'StartAt':'Done','States':{'Done':{'Type':'Succeed'}}}]*2,'End':True},
     {'Type':'Map','Iterator':{'StartAt':'Done','States':{'Done':{'Type':'Succeed'}}},'End':True},
     {'Type':'Task','Resource':'arn:aws:states:us-east-1:000000000000:activity:absent','End':True},
 ])

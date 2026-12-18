@@ -213,6 +213,57 @@ fn headers(value: &Value) -> Result<Vec<String>, Error> {
     Ok(result)
 }
 #[cfg(feature = "s3")]
+fn item_limit(config: &Value, input: &Value, context: &Value, variables: &Value) -> Result<usize, Error> {
+    let limit = if let Some(path) = config["MaxItemsPath"].as_str() {
+        data::select(path, input, context, variables)?
+    } else {
+        config.get("MaxItems").cloned().unwrap_or(json!(100_000_000))
+    };
+    limit
+        .as_u64()
+        .filter(|n| *n > 0 && *n <= 100_000_000)
+        .map(|n| n as usize)
+        .ok_or_else(|| failed("Resolved MaxItems must be between 1 and 100000000"))
+}
+
+#[cfg(feature = "s3")]
+pub(super) fn inspect(
+    reader: &Value,
+    raw: &str,
+    input: &Value,
+    context: &Value,
+    variables: &Value,
+) -> Result<Vec<Value>, Error> {
+    validate(reader)?;
+    let config = &reader["ReaderConfig"];
+    if reader["Resource"]
+        .as_str()
+        .is_some_and(|resource| resource.ends_with(":::s3:listObjectsV2"))
+        || config.get("ManifestType").is_some()
+        || !matches!(config["InputType"].as_str(), Some("JSON" | "JSONL" | "CSV"))
+    {
+        return Err(Error::unsupported(
+            "TestState mapItemReaderData supports getObject JSON, JSONL and CSV datasets",
+        ));
+    }
+    let limit = item_limit(config, input, context, variables)?;
+    let mut items = Vec::new();
+    parse(raw.as_bytes(), config, limit, &mut items, &mut 2, &mut 0)?;
+    Ok(items)
+}
+
+#[cfg(not(feature = "s3"))]
+pub(super) fn inspect(
+    _reader: &Value,
+    _raw: &str,
+    _input: &Value,
+    _context: &Value,
+    _variables: &Value,
+) -> Result<Vec<Value>, Error> {
+    Err(Error::unsupported("ItemReader requires the S3 feature"))
+}
+
+#[cfg(feature = "s3")]
 pub(super) fn read(
     db: &Connection,
     ctx: &Context,
@@ -246,19 +297,7 @@ pub(super) fn read(
         })
         .transpose()?;
     let config = &reader["ReaderConfig"];
-    let limit = if let Some(path) = config["MaxItemsPath"].as_str() {
-        data::select(path, input, context, variables)?
-    } else {
-        config
-            .get("MaxItems")
-            .cloned()
-            .unwrap_or(json!(100_000_000))
-    };
-    let limit = limit
-        .as_u64()
-        .filter(|n| *n > 0 && *n <= 100_000_000)
-        .ok_or_else(|| failed("Resolved MaxItems must be between 1 and 100000000"))?
-        as usize;
+    let limit = item_limit(config, input, context, variables)?;
     if reader["Resource"]
         .as_str()
         .is_some_and(|r| r.ends_with(":::s3:listObjectsV2"))

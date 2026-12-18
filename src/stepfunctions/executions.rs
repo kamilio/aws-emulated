@@ -1053,12 +1053,19 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
             input
         }
         "Task" | "Map" | "Parallel" if inspection.is_some() => {
-            let mock = inspection.as_ref().expect("inspection").mock.clone();
-            if let Some(error) = mock.get("errorOutput") {
-                inspection.as_mut().expect("inspection").error = Some((required(error,"error")?.into(),error["cause"].as_str().unwrap_or("").into()));
-                return task_failure(db, doc, runtime, state, &Error::new(required(error,"error")?, error["cause"].as_str().unwrap_or("")), clock, &context, budget);
+            let test = inspection.as_mut().expect("inspection");
+            let threshold = kind == "Map" && map_runs::inspect(test, state, &input, &context, &variables)?;
+            let mock = &test.mock;
+            let failure = if threshold {
+                Some(("States.ExceedToleratedFailureThreshold", "Distributed Map failure threshold exceeded"))
+            } else if let Some(error) = mock.get("errorOutput") {
+                Some((required(error, "error")?, error["cause"].as_str().unwrap_or("")))
+            } else { None };
+            if let Some((code, cause)) = failure {
+                test.error = Some((code.into(), cause.into()));
+                return task_failure(db, doc, runtime, state, &Error::new(code, cause), clock, &context, budget);
             }
-            let result: Value = serde_json::from_str(required(&mock,"result")?).map_err(|_| invalid("mock.result must contain JSON"))?;
+            let result: Value = serde_json::from_str(required(mock,"result")?).map_err(|_| invalid("mock.result must contain JSON"))?;
             size(&result)?;
             test_state::record(&mut inspection,"result",&result);
             if assign.is_some() { assignment_result = Some(result.clone()); }
