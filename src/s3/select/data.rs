@@ -4,7 +4,26 @@ pub(super) struct Rows {
     pub columns: Vec<String>,
     pub values: Vec<Vec<Value>>,
 }
-pub(super) fn parse(input: roxmltree::Node<'_, '_>, bytes: &[u8]) -> Result<Rows, Error> {
+// Advance both boundaries to the next record start, retaining a partial final record.
+fn lines(bytes: &[u8], range: std::ops::Range<usize>, delimiter: u8) -> &[u8] {
+    let next = |pos: usize| {
+        if pos == 0 || bytes[pos - 1] == delimiter {
+            pos
+        } else {
+            bytes[pos..]
+                .iter()
+                .position(|b| *b == delimiter)
+                .map_or(bytes.len(), |i| pos + i + 1)
+        }
+    };
+    &bytes[next(range.start)..next(range.end)]
+}
+
+pub(super) fn parse(
+    input: roxmltree::Node<'_, '_>,
+    bytes: &[u8],
+    range: Option<std::ops::Range<usize>>,
+) -> Result<(Rows, usize), Error> {
     let csv = child(input, "CSV");
     let json = child(input, "JSON");
     let parquet = child(input, "Parquet");
@@ -17,7 +36,54 @@ pub(super) fn parse(input: roxmltree::Node<'_, '_>, bytes: &[u8]) -> Result<Rows
         ));
     }
     if parquet.is_some() {
-        return Err(Error::unsupported("S3 Select Parquet input"));
+        use parquet::file::reader::FileReader;
+        let (reader, processed) = crate::parquet_rows::open(bytes, false, range)
+            .map_err(|message| failure("ParquetParsingError", message))?;
+        let metadata = reader.metadata().file_metadata();
+        let fields = metadata.schema().get_fields();
+        let count = reader
+            .metadata()
+            .row_groups()
+            .iter()
+            .try_fold(0usize, |n, group| n.checked_add(group.num_rows() as usize))
+            .ok_or_else(|| failure("ParquetParsingError", "Invalid row count"))?;
+        if processed > MAX_BYTES
+            || count > 100_000
+            || fields.len() > 1000
+            || count * fields.len() > 2_000_000
+        {
+            return Err(Error::unsupported("S3 Select local Parquet input limits"));
+        }
+        let columns = fields.iter().map(|field| field.name().to_owned()).collect();
+        let invalid = |error| {
+            failure(
+                "ParquetParsingError",
+                format!("Invalid Parquet record: {error}"),
+            )
+        };
+        let mut values = Vec::with_capacity(count);
+        let mut decoded = 0;
+        for row in reader.get_row_iter(None).map_err(invalid)? {
+            let row = row.map_err(invalid)?;
+            let cells: Vec<_> = row
+                .get_column_iter()
+                .map(|(_, field)| match field {
+                    parquet::record::Field::ListInternal(list) => list
+                        .elements()
+                        .last()
+                        .map_or(Value::Null, |last| last.to_json_value()),
+                    _ => field.to_json_value(),
+                })
+                .collect();
+            decoded += serde_json::to_vec(&cells)?.len();
+            if decoded > MAX_BYTES || values.len() >= count {
+                return Err(Error::unsupported(
+                    "S3 Select local decoded Parquet input limits",
+                ));
+            }
+            values.push(cells);
+        }
+        return Ok((Rows { columns, values }, processed));
     }
     if let Some(config) = csv {
         let header = option(config, "FileHeaderInfo", "NONE");
@@ -48,7 +114,22 @@ pub(super) fn parse(input: roxmltree::Node<'_, '_>, bytes: &[u8]) -> Result<Rows
             csv::Terminator::Any(record)
         });
         builder.comment(Some(single(config, "Comments", b'#')?));
-        let mut reader = builder.from_reader(bytes);
+        let (prefix, bytes) = if let Some(mut range) = range {
+            let header_end = if header == "NONE" {
+                0
+            } else {
+                bytes
+                    .iter()
+                    .position(|b| *b == record)
+                    .map_or(bytes.len(), |i| i + 1)
+            };
+            range.start = range.start.max(header_end);
+            range.end = range.end.max(header_end);
+            (&bytes[..header_end], lines(bytes, range, record))
+        } else {
+            (&bytes[..0], bytes)
+        };
+        let mut reader = builder.from_reader(prefix.chain(bytes));
         let mut columns = Vec::new();
         let mut values = Vec::new();
         for (index, record) in reader.records().enumerate() {
@@ -94,8 +175,9 @@ pub(super) fn parse(input: roxmltree::Node<'_, '_>, bytes: &[u8]) -> Result<Rows
         for row in &mut values {
             row.resize(columns.len(), Value::Null);
         }
-        return Ok(Rows { columns, values });
+        return Ok((Rows { columns, values }, bytes.len()));
     }
+    let bytes = range.map_or(bytes, |r| lines(bytes, r, b'\n'));
     let config = json.expect("JSON input");
     let mut records = Vec::new();
     match option(config, "Type", "") {
@@ -149,7 +231,7 @@ pub(super) fn parse(input: roxmltree::Node<'_, '_>, bytes: &[u8]) -> Result<Rows
                 .collect()
         })
         .collect();
-    Ok(Rows { columns, values })
+    Ok((Rows { columns, values }, bytes.len()))
 }
 
 pub(super) fn serialize(output: roxmltree::Node<'_, '_>, rows: &Rows) -> Result<Vec<u8>, Error> {

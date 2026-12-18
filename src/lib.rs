@@ -114,6 +114,8 @@ mod eks_catalog;
 
 #[cfg(feature = "s3")]
 pub mod s3;
+#[cfg(feature = "s3")]
+mod parquet_rows;
 
 #[cfg(feature = "kms")]
 pub mod kms;

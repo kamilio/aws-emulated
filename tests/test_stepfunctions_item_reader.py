@@ -115,5 +115,5 @@ def test_large_source_item_can_be_reduced_by_selector(emulator):
 
 def test_unsupported_reader_options_are_explicit(emulator):
     api, _ = setup(emulator)
-    for kind, config in [('PARQUET', {}), ('JSON', {'MaxItems': 0}), ('JSON', {'MaxItems': 1, 'MaxItemsPath': '$.n'}), ('CSV', {'CSVHeaderLocation': 'GIVEN'}), ('JSONL', {'CSVHeaders': ['x']}), ('JSON', {'Transformation': 'LOAD_AND_FLATTEN'})]:
+    for kind, config in [('JSON', {'MaxItems': 0}), ('JSON', {'MaxItems': 1, 'MaxItemsPath': '$.n'}), ('CSV', {'CSVHeaderLocation': 'GIVEN'}), ('JSONL', {'CSVHeaders': ['x']}), ('JSON', {'Transformation': 'LOAD_AND_FLATTEN'})]:
         with pytest.raises(ClientError): create(api, kind, config)

@@ -114,9 +114,6 @@ fn execute(
                 "Expression is required and must not exceed 256 KiB",
             )
         })?;
-    if child(root, "ScanRange").is_some() {
-        return Err(Error::unsupported("S3 Select ScanRange"));
-    }
     let input = child(root, "InputSerialization")
         .ok_or_else(|| failure("InvalidRequest", "InputSerialization is required"))?;
     let output = child(root, "OutputSerialization")
@@ -155,7 +152,50 @@ fn execute(
         tiering::access(&db, bucket, key, &object)?;
         object
     };
-    let scanned = object.body.len();
+    if child(input, "Parquet").is_some() && option(input, "CompressionType", "NONE") != "NONE" {
+        return Err(failure(
+            "InvalidRequest",
+            "Parquet supports column compression only, not whole-object compression",
+        ));
+    }
+    let size = object.body.len();
+    let range = child(root, "ScanRange")
+        .map(|node| {
+            let invalid = || {
+                failure(
+                    "InvalidRequest",
+                    "Invalid ScanRange or incompatible input format",
+                )
+            };
+            if option(input, "CompressionType", "NONE") != "NONE"
+                || child(input, "CSV").is_some_and(|csv| {
+                    option(csv, "AllowQuotedRecordDelimiter", "false") != "false"
+                })
+                || child(input, "JSON").is_some_and(|json| option(json, "Type", "") != "LINES")
+            {
+                return Err(invalid());
+            }
+            let bound = |key| {
+                child(node, key)
+                    .map(|value| {
+                        value
+                            .text()
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .ok_or_else(invalid)
+                    })
+                    .transpose()
+            };
+            match (bound("Start")?, bound("End")?) {
+                (Some(start), Some(end)) if start <= end => {
+                    Ok(start.min(size)..end.saturating_add(1).min(size))
+                }
+                (Some(start), None) => Ok(start.min(size)..size),
+                (None, Some(length)) => Ok(size.saturating_sub(length)..size),
+                _ => Err(invalid()),
+            }
+        })
+        .transpose()?;
+    let scanned = range.as_ref().map_or(size, |r| r.len());
     let bytes = match option(input, "CompressionType", "NONE") {
         "NONE" => object.body,
         "GZIP" => {
@@ -179,7 +219,7 @@ fn execute(
             "S3 Select local decompressed input limit (64 MiB)",
         ));
     }
-    let rows = data::parse(input, &bytes)?;
+    let (rows, processed) = data::parse(input, &bytes, range)?;
     let selected = query::run(expression, &rows)?;
     let records = data::serialize(output, &selected)?;
     if records.len() > MAX_BYTES {
@@ -189,7 +229,7 @@ fn execute(
     }
     let statistics = format!(
         "<BytesScanned>{scanned}</BytesScanned><BytesProcessed>{}</BytesProcessed><BytesReturned>{}</BytesReturned>",
-        bytes.len(),
+        processed,
         records.len()
     );
     let mut stream = Vec::new();

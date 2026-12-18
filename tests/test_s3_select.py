@@ -128,10 +128,7 @@ def test_input_errors_and_existing_object_semantics(s3_select):
     assert caught.value.response['Error']['Code'] == 'JSONParsingError'
     with pytest.raises(ClientError) as caught:
         select(api, input={'Parquet': {}})
-    assert caught.value.response['Error']['Code'] == 'NotImplemented'
-    with pytest.raises(ClientError) as caught:
-        select(api, ScanRange={'Start': 0, 'End': 10})
-    assert caught.value.response['Error']['Code'] == 'NotImplemented'
+    assert caught.value.response['Error']['Code'] == 'ParquetParsingError'
     api.delete_object(Bucket='select-local', Key='data')
     with pytest.raises(ClientError) as caught:
         select(api)
@@ -180,3 +177,57 @@ def test_encrypted_objects_and_local_limits(s3_select):
     with pytest.raises(ClientError) as caught:
         select(api, input={'CSV': {}, 'CompressionType': 'GZIP'})
     assert caught.value.response['Error']['Code'] == 'TruncatedInput'
+
+
+@pytest.mark.parametrize('format', ['CSV', 'JSON'])
+def test_scan_range_record_starts_and_partial_records(s3_select, format):
+    if format == 'CSV':
+        header = b'name,amount\n'
+        lines = [b'alice,12\n', b'bob,8\n', b'carol,30']
+        input = {'CSV': {'FileHeaderInfo': 'USE'}}
+        expected = [{'name': 'alice', 'amount': '12'}, {'name': 'bob', 'amount': '8'},
+                    {'name': 'carol', 'amount': '30'}]
+    else:
+        header = b''
+        expected = [{'name': 'alice', 'amount': 12}, {'name': 'bob', 'amount': 8},
+                    {'name': 'carol', 'amount': 30}]
+        lines = [json.dumps(row).encode() + b'\n' for row in expected]
+        lines[-1] = lines[-1].rstrip(b'\n')
+        input = {'JSON': {'Type': 'LINES'}}
+    body = header + b''.join(lines)
+    starts = [len(header), len(header) + len(lines[0]), len(header) + len(lines[0]) + len(lines[1])]
+    s3_select.put_object(Bucket='select-local', Key='data', Body=body)
+    for scan, rows in [
+        ({'Start': starts[0], 'End': starts[0]}, expected[:1]),
+        ({'Start': starts[0] + 1, 'End': starts[1]}, expected[1:2]),
+        ({'Start': starts[1], 'End': starts[1] + 2}, expected[1:2]),
+        ({'Start': starts[0] + 1, 'End': starts[1] - 1}, []),
+        ({'Start': starts[1]}, expected[1:]),
+        ({'End': len(lines[-1])}, expected[-1:]),
+        ({'End': len(lines[-1]) - 1}, []),
+        ({'Start': len(body)}, []),
+    ]:
+        records, _, _ = select(s3_select, input=input, ScanRange=scan)
+        assert [json.loads(row) for row in records.splitlines()] == rows
+
+
+@pytest.mark.parametrize('scan', [{}, {'Start': 10, 'End': 1}, {'Start': -1}, {'End': -1}])
+def test_invalid_scan_ranges(s3_select, scan):
+    s3_select.put_object(Bucket='select-local', Key='data', Body=b'name\nalice\n')
+    with pytest.raises(ClientError) as caught:
+        select(s3_select, ScanRange=scan)
+    assert caught.value.response['Error']['Code'] == 'InvalidRequest'
+
+
+@pytest.mark.parametrize('input,body', [
+    ({'CSV': {'FileHeaderInfo': 'USE'}, 'CompressionType': 'GZIP'}, gzip.compress(b'name\nalice\n')),
+    ({'CSV': {'AllowQuotedRecordDelimiter': True}}, b'"multi\nline"\n'),
+    ({'JSON': {'Type': 'DOCUMENT'}}, b'{"name":"alice"}'),
+    ({'JSON': {'Type': 'LINES'}, 'CompressionType': 'GZIP'}, gzip.compress(b'{"name":"alice"}\n')),
+    ({'CSV': {}, 'CompressionType': 'BZIP2'}, b'compressed input is rejected before reading'),
+])
+def test_scan_range_rejects_incompatible_inputs(s3_select, input, body):
+    s3_select.put_object(Bucket='select-local', Key='data', Body=body)
+    with pytest.raises(ClientError) as caught:
+        select(s3_select, input=input, ScanRange={'Start': 0})
+    assert caught.value.response['Error']['Code'] == 'InvalidRequest'

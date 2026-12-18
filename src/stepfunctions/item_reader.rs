@@ -125,11 +125,16 @@ pub(super) fn validate(reader: &Value) -> Result<(), Error> {
     }
     if !inventory
         && !(list && transformation == "NONE" && !config.contains_key("InputType"))
-        && !matches!(kind, "JSON" | "JSONL" | "CSV")
+        && !matches!(kind, "JSON" | "JSONL" | "CSV" | "PARQUET")
     {
         return Err(Error::unsupported(
-            "ItemReader supports JSON, JSONL and CSV",
+            "ItemReader supports JSON, JSONL, CSV and PARQUET",
         ));
+    }
+    if kind == "PARQUET"
+        && (params.contains_key("VersionId") || params.contains_key("VersionId.$"))
+    {
+        return Err(bad("VersionId is not supported for PARQUET input"));
     }
     if config.contains_key("MaxItems") && config.contains_key("MaxItemsPath") {
         return Err(bad("MaxItems and MaxItemsPath are mutually exclusive"));
@@ -386,6 +391,19 @@ fn parse(
     decoded_bytes: &mut usize,
     expanded_bytes: &mut usize,
 ) -> Result<(), Error> {
+    if config["InputType"] == "PARQUET" {
+        use parquet::file::reader::FileReader;
+        let (reader, size) = crate::parquet_rows::open(bytes, true, None).map_err(failed)?;
+        if size > MAX_OBJECT.saturating_sub(*expanded_bytes) {
+            return Err(failed("Local ItemReader expanded dataset exceeds 16 MiB"));
+        }
+        *expanded_bytes += size;
+        let invalid = |error| failed(format!("Invalid Parquet record: {error}"));
+        for row in reader.get_row_iter(None).map_err(invalid)?.take(limit) {
+            push(items, row.map_err(invalid)?.to_json_value(), decoded_bytes)?;
+        }
+        return Ok(());
+    }
     let decoded = compression::decode(bytes)?;
     let bytes = decoded.as_ref();
     *expanded_bytes += bytes.len();
