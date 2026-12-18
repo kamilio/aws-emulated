@@ -75,6 +75,17 @@ fn normalize(
     config: &mut Value,
 ) -> Result<(), Error> {
     required(config, "CallerReference")?;
+    match config.get("ConnectionMode").and_then(Value::as_str) {
+        None | Some("direct") => {}
+        Some("tenant-only") => {
+            if !items(&config["Aliases"]).is_empty()
+                || config.get("Staging").map(boolean).transpose()?.unwrap_or(false)
+            {
+                return Err(invalid("Tenant-only distributions cannot have aliases or be staging distributions"));
+            }
+        }
+        _ => return Err(invalid("Invalid connection mode")),
+    }
     if !config["Comment"].is_string() {
         return Err(invalid("Comment is required"));
     }
@@ -277,8 +288,13 @@ fn normalize(
     {
         return Err(invalid("Invalid or duplicate aliases"));
     }
+    let mut binding = config["AnycastIpListId"].as_str().filter(|s| !s.is_empty());
     for other in all(db, ctx)? {
         if Some(text(&other, "Id")) == id {
+            // Older databases can have a binding predating the Anycast catalog.
+            if other["DistributionConfig"]["AnycastIpListId"] == config["AnycastIpListId"] {
+                binding = None;
+            }
             continue;
         }
         if items(&other["DistributionConfig"]["Aliases"])
@@ -291,6 +307,9 @@ fn normalize(
                 StatusCode::CONFLICT,
             ));
         }
+    }
+    if let Some(list) = binding {
+        anycast::check(db, ctx, list)?;
     }
     defaults(
         config,
@@ -356,6 +375,7 @@ pub(super) fn page(rows: Vec<Value>, query: &Value) -> Result<Value, Error> {
 pub(super) fn summary(doc: Value) -> Value {
     let mut row = doc["DistributionConfig"].clone();
     row.as_object_mut().unwrap().remove("CallerReference");
+    if row.get("ConnectionMode").is_none() { row["ConnectionMode"] = json!("direct"); }
     for k in ["Id", "ARN", "Status", "LastModifiedTime", "DomainName"] {
         row[k] = doc[k].clone();
     }
@@ -528,6 +548,9 @@ pub(super) fn dispatch(
         .strip_prefix("/2020-05-31/")
         .ok_or_else(|| Error::unsupported(path))?;
     let segments: Vec<_> = path.split('/').collect();
+    if segments[0] == "anycast-ip-list" {
+        return anycast::dispatch(db, ctx, method, &segments, query, headers, &input);
+    }
     if segments[0]=="continuous-deployment-policy" {return deployment::dispatch(db,ctx,method,&segments,query,headers,input);}
     if matches!(
         segments[0],
@@ -603,13 +626,8 @@ pub(super) fn dispatch(
                     })
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
-            // Anycast allocation is not emulated; existing bindings are the known IDs.
             if policy.is_none() && rows.is_empty() {
-                return Err(error(
-                    "EntityNotFound",
-                    "No distribution references this Anycast IP list",
-                    StatusCode::NOT_FOUND,
-                ));
+                anycast::check(db, ctx, id)?;
             }
             let result = page(rows, query)?;
             Ok(Output::new(
@@ -621,10 +639,18 @@ pub(super) fn dispatch(
                 result,
             ))
         }
-        ("GET", ["distribution"]) => Ok(Output::new(
-            "DistributionList",
-            page(all(db, ctx)?.into_iter().map(summary).collect(), query)?,
-        )),
+        ("GET", ["distribution"] | ["distributionsByConnectionMode", _]) => {
+            let mode = segments.get(1).copied();
+            if !matches!(mode, None | Some("direct" | "tenant-only")) {
+                return Err(invalid("Invalid connection mode"));
+            }
+            let rows = all(db, ctx)?
+                .into_iter()
+                .map(summary)
+                .filter(|row| mode.is_none_or(|mode| row["ConnectionMode"] == mode))
+                .collect();
+            Ok(Output::new("DistributionList", page(rows, query)?))
+        }
         ("GET", ["distribution", id]) => {
             let (doc, version) = load(db, ctx, id)?;
             Ok(Output::new("Distribution", doc).version(version))
@@ -660,26 +686,17 @@ pub(super) fn dispatch(
         }
         (_, ["tagging"]) => {
             let arn = required(query, "Resource")?;
-            let prefix = format!(
-                "arn:{}:cloudfront::{}:distribution/",
-                ctx.partition(),
-                ctx.account
-            );
-            let id = arn.strip_prefix(&prefix).ok_or_else(|| {
-                error(
-                    "NoSuchResource",
-                    "Resource does not exist",
-                    StatusCode::NOT_FOUND,
-                )
-            })?;
-            load(db, ctx, id).map_err(|_| {
-                error(
-                    "NoSuchResource",
-                    "Resource does not exist",
-                    StatusCode::NOT_FOUND,
-                )
-            })?;
-            let mut stored:Value=serde_json::from_str(&db.query_row("SELECT tags FROM cloudfront_distributions WHERE partition=?1 AND account=?2 AND id=?3",params![ctx.partition(),ctx.account,id],|r|r.get::<_,String>(0))?)?;
+            let prefix = format!("arn:{}:cloudfront::{}:", ctx.partition(), ctx.account);
+            let missing = || error("NoSuchResource", "Resource does not exist", StatusCode::NOT_FOUND);
+            let (kind,id) = arn.strip_prefix(&prefix).and_then(|s| s.split_once('/')).ok_or_else(missing)?;
+            let table = match kind {
+                "distribution" => "cloudfront_distributions",
+                "anycast-ip-list" => "cloudfront_anycast",
+                _ => return Err(missing()),
+            };
+            let raw = db.query_row(&format!("SELECT tags FROM {table} WHERE partition=?1 AND account=?2 AND id=?3"),
+                params![ctx.partition(),ctx.account,id],|r| r.get::<_,String>(0)).optional()?.ok_or_else(missing)?;
+            let mut stored: Value = serde_json::from_str(&raw)?;
             if method == Method::GET {
                 return Ok(Output::new(
                     "Tags",
@@ -709,7 +726,7 @@ pub(super) fn dispatch(
             } else {
                 return Err(invalid("Invalid tagging operation"));
             }
-            db.execute("UPDATE cloudfront_distributions SET tags=?1 WHERE partition=?2 AND account=?3 AND id=?4",params![stored.to_string(),ctx.partition(),ctx.account,id])?;
+            db.execute(&format!("UPDATE {table} SET tags=?1 WHERE partition=?2 AND account=?3 AND id=?4"),params![stored.to_string(),ctx.partition(),ctx.account,id])?;
             Ok(Output::empty(StatusCode::NO_CONTENT))
         }
         (_, ["distribution", id, "invalidation", ..]) => {

@@ -1,5 +1,6 @@
 //! CloudFront management and local origin delivery.
 mod access;
+mod anycast;
 pub(crate) mod certificates;
 mod control;
 mod deployment;

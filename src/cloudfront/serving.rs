@@ -384,6 +384,9 @@ async fn serve(
     upgrade: Option<super::websocket::Upgrade>,
 ) -> Result<Response, Error> {
     let config = &doc["DistributionConfig"];
+    if config["ConnectionMode"] == "tenant-only" {
+        return Err(Error::unsupported("CloudFront distribution tenant routing"));
+    }
     if !boolean(&config["Enabled"])? {
         return Err(error(
             "AccessDenied",

@@ -4,6 +4,12 @@ fn member(parent: &str, key: &str) -> Option<&'static str> {
     if key == "AliasICPRecordals" {
         return Some("AliasICPRecordal");
     }
+    if key == "AnycastIps" {
+        return Some("AnycastIp");
+    }
+    if key == "IpamCidrConfigs" {
+        return Some("IpamCidrConfig");
+    }
     if key == "EndPoints" {return Some("member");}
     if key == "Fields" {return Some("Field");}
     if key != "Items" {
@@ -43,6 +49,7 @@ fn member(parent: &str, key: &str) -> Option<&'static str> {
         "KeyValueStoreAssociations" => "KeyValueStoreAssociation",
         "DistributionList" => "DistributionSummary",
         "DistributionIdList" => "DistributionId",
+        "AnycastIpListCollection" => "AnycastIpListSummary",
         "RealtimeLogConfigs" => "RealtimeLogConfig",
         "InvalidationList" => "InvalidationSummary",
         "CachePolicyList" => "CachePolicySummary",

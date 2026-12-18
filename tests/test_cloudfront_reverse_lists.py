@@ -77,15 +77,17 @@ def test_managed_policy_lookup_is_scoped_and_empty_lists_are_valid(emulator):
 
 def test_anycast_existing_binding_reverse_lookup_uses_distribution_summaries(emulator):
     _,endpoint,_=emulator();api=client(endpoint);ids=[]
+    primary, other = [api.create_anycast_ip_list(Name=name, IpCount=3)['AnycastIpList']['Id']
+                      for name in ['local-anycast','other-anycast']]
     for i in range(3):
-        cfg=config(str(i));cfg['AnycastIpListId']='local-anycast' if i<2 else 'other-anycast'
+        cfg=config(str(i));cfg['AnycastIpListId']=primary if i<2 else other
         identifier=api.create_distribution(DistributionConfig=cfg)['Distribution']['Id']
         if i<2:ids.append(identifier)
-    first=api.list_distributions_by_anycast_ip_list_id(AnycastIpListId='local-anycast',MaxItems='1')['DistributionList']
+    first=api.list_distributions_by_anycast_ip_list_id(AnycastIpListId=primary,MaxItems='1')['DistributionList']
     assert first['IsTruncated'] and first['Quantity']==1 and first['Items'][0]['Id']==min(ids)
-    assert first['Items'][0]['AnycastIpListId']=='local-anycast' and 'DefaultCacheBehavior' in first['Items'][0]
-    last=api.list_distributions_by_anycast_ip_list_id(AnycastIpListId='local-anycast',Marker=first['NextMarker'])['DistributionList']
+    assert first['Items'][0]['AnycastIpListId']==primary and 'DefaultCacheBehavior' in first['Items'][0]
+    last=api.list_distributions_by_anycast_ip_list_id(AnycastIpListId=primary,Marker=first['NextMarker'])['DistributionList']
     assert not last['IsTruncated'] and last['Items'][0]['Id']==max(ids)
     failure('EntityNotFound',api.list_distributions_by_anycast_ip_list_id,AnycastIpListId='missing')
-    failure('EntityNotFound',client(endpoint,key='222222222222').list_distributions_by_anycast_ip_list_id,AnycastIpListId='local-anycast')
-    failure('InvalidArgument',api.list_distributions_by_anycast_ip_list_id,AnycastIpListId='local-anycast',MaxItems='0')
+    failure('EntityNotFound',client(endpoint,key='222222222222').list_distributions_by_anycast_ip_list_id,AnycastIpListId=primary)
+    failure('InvalidArgument',api.list_distributions_by_anycast_ip_list_id,AnycastIpListId=primary,MaxItems='0')
