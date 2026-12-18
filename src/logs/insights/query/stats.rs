@@ -14,6 +14,14 @@ enum Operation {
     Count,
     Distinct,
     Latest,
+    Earliest,
+    First,
+    Last,
+    Percentile(f64),
+    Variance,
+    Stddev,
+    Values,
+    Top(usize),
     Average,
     Sum,
     Minimum,
@@ -28,7 +36,7 @@ impl Stats {
         static BY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+by\s+").unwrap());
         static AGGREGATE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
-            r"(?i)^(count|count_distinct|countDistinct|latest|avg|sum|min|max)\(\s*(\*|[@A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)?\s*\)(?:\s+as\s+([@A-Za-z_][A-Za-z0-9_]*))?$"
+            r"(?i)^([a-z_]+)\(\s*(?:([0-9]+)\s*,\s*)?(\*|[@A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)?\s*(?:,\s*([0-9]+(?:\.[0-9]+)?)\s*)?\)(?:\s+as\s+([@A-Za-z_][A-Za-z0-9_]*))?$"
         ).unwrap()
         });
         static BIN: LazyLock<Regex> =
@@ -39,26 +47,64 @@ impl Stats {
         };
         let mut names = HashSet::new();
         let mut aggregates = Vec::new();
-        for token in aggregate_text.split(',').map(str::trim) {
+        let mut arguments = false;
+        for token in aggregate_text
+            .split(|c| {
+                match c {
+                    '(' => arguments = true,
+                    ')' => arguments = false,
+                    _ => {}
+                }
+                c == ',' && !arguments
+            })
+            .map(str::trim)
+        {
             let matched = AGGREGATE
                 .captures(token)
                 .ok_or("Unsupported stats aggregate")?;
-            let operation = match matched[1].to_ascii_lowercase().as_str() {
+            let function = matched[1].to_ascii_lowercase();
+            if (function == "topk") != matched.get(2).is_some()
+                || (function == "pct") != matched.get(4).is_some()
+            {
+                return Err("Invalid stats arguments".into());
+            }
+            let operation = match function.as_str() {
+                "count_distinct" | "countdistinct" => Operation::Distinct,
+                "earliest" => Operation::Earliest,
+                "sortsfirst" => Operation::First,
+                "sortslast" => Operation::Last,
+                "variance" => Operation::Variance,
+                "stddev" => Operation::Stddev,
+                "values" | "collect_values" => Operation::Values,
+                "topk" => Operation::Top(
+                    matched[2]
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|k| (1..=10000).contains(k))
+                        .ok_or("Invalid topk size")?,
+                ),
+                "pct" => Operation::Percentile(
+                    matched[4]
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|p| (0.0..=100.0).contains(p))
+                        .ok_or("Invalid percentile")?,
+                ),
                 "count" => Operation::Count,
                 "latest" => Operation::Latest,
                 "avg" => Operation::Average,
                 "sum" => Operation::Sum,
                 "min" => Operation::Minimum,
                 "max" => Operation::Maximum,
-                _ => Operation::Distinct,
+                _ => return Err("Unsupported stats aggregate".into()),
             };
-            let field = matched.get(2).map(|v| v.as_str()).filter(|v| *v != "*");
+            let field = matched.get(3).map(|v| v.as_str()).filter(|v| *v != "*");
             if field.is_some_and(|v| !valid_field(v))
                 || (field.is_none() && !matches!(operation, Operation::Count))
             {
                 return Err("Invalid stats field".into());
             }
-            let name = matched.get(3).map_or(token, |v| v.as_str());
+            let name = matched.get(5).map_or(token, |v| v.as_str());
             if !names.insert(name.to_owned()) {
                 return Err("Duplicate stats output name".into());
             }
@@ -67,6 +113,13 @@ impl Stats {
                 field: field.map(str::to_owned),
                 operation,
             });
+        }
+        if (aggregates.len() != 1 || group_text.is_some())
+            && aggregates
+                .iter()
+                .any(|a| matches!(a.operation, Operation::Top(_)))
+        {
+            return Err("topk must be the only aggregate and cannot group results".into());
         }
         let mut groups = Vec::new();
         if let Some(group_text) = group_text {
@@ -108,7 +161,18 @@ impl Stats {
             .map(|v| match v.operation {
                 Operation::Count => Accumulator::Count(0),
                 Operation::Distinct => Accumulator::Distinct(HashSet::new()),
-                Operation::Latest => Accumulator::Latest(None),
+                Operation::Latest | Operation::Earliest | Operation::First | Operation::Last => {
+                    Accumulator::Selected(None)
+                }
+                Operation::Percentile(p) => Accumulator::Percentile(p, Vec::new()),
+                Operation::Variance | Operation::Stddev => Accumulator::Moments {
+                    sum: BigDecimal::default(),
+                    squares: BigDecimal::default(),
+                    count: 0,
+                    root: matches!(v.operation, Operation::Stddev),
+                },
+                Operation::Top(k) => Accumulator::Top(k, HashMap::new()),
+                Operation::Values => Accumulator::Values(HashSet::new()),
                 Operation::Average | Operation::Sum | Operation::Minimum | Operation::Maximum => {
                     Accumulator::Numeric {
                         value: None,
@@ -170,14 +234,45 @@ impl Stats {
                         });
                     }
                 }
-                Accumulator::Latest(latest) => {
+                Accumulator::Selected(selected) => {
                     if let Some(value) = value {
-                        if latest
-                            .as_ref()
-                            .is_none_or(|(timestamp, _)| row.timestamp >= *timestamp)
-                        {
-                            *latest = Some((row.timestamp, value));
+                        if selected.as_ref().is_none_or(|(time, previous)| {
+                            match aggregate.operation {
+                                Operation::Earliest => row.timestamp < *time,
+                                Operation::First => natural_order(&value, previous).is_lt(),
+                                Operation::Last => natural_order(&value, previous).is_gt(),
+                                _ => row.timestamp >= *time,
+                            }
+                        }) {
+                            *selected = Some((row.timestamp, value));
                         }
+                    }
+                }
+                Accumulator::Percentile(_, numbers) => {
+                    if let Some(n) = value.and_then(|v| BigDecimal::from_str(&v).ok()) {
+                        numbers.push(n);
+                    }
+                }
+                Accumulator::Moments {
+                    sum,
+                    squares,
+                    count,
+                    ..
+                } => {
+                    if let Some(n) = value.and_then(|v| BigDecimal::from_str(&v).ok()) {
+                        *squares += &n * &n;
+                        *sum += n;
+                        *count += 1;
+                    }
+                }
+                Accumulator::Top(_, frequencies) => {
+                    if let Some(value) = value {
+                        *frequencies.entry(value).or_default() += 1;
+                    }
+                }
+                Accumulator::Values(values) => {
+                    if let Some(value) = value {
+                        values.insert(value);
                     }
                 }
             }
@@ -216,7 +311,56 @@ impl Stats {
                                 .to_string()
                             })
                             .unwrap_or_default(),
-                        Accumulator::Latest(value) => {
+                        Accumulator::Percentile(p, mut numbers) => {
+                            if numbers.is_empty() {
+                                return String::new();
+                            }
+                            // Nearest rank, with pct(0) selecting the minimum.
+                            let rank = (p * numbers.len() as f64 / 100.0).ceil() as usize;
+                            numbers
+                                .select_nth_unstable(rank.saturating_sub(1))
+                                .1
+                                .normalized()
+                                .to_string()
+                        }
+                        Accumulator::Moments {
+                            sum,
+                            squares,
+                            count,
+                            root,
+                        } => {
+                            if count == 0 {
+                                return String::new();
+                            }
+                            let n = BigDecimal::from(count);
+                            let variance = (squares * &n - &sum * &sum) / (&n * &n);
+                            if root {
+                                variance.sqrt().unwrap_or_default()
+                            } else {
+                                variance
+                            }
+                            .normalized()
+                            .to_string()
+                        }
+                        Accumulator::Values(values) => {
+                            let mut values: Vec<_> = values.into_iter().collect();
+                            values.sort_unstable();
+                            json!(values).to_string()
+                        }
+                        Accumulator::Top(k, frequencies) => {
+                            let mut ranked: Vec<_> = frequencies
+                                .into_iter()
+                                .map(|(v, n)| (std::cmp::Reverse(n), v))
+                                .collect();
+                            if ranked.len() > k {
+                                ranked.select_nth_unstable(k);
+                                ranked.truncate(k);
+                            }
+                            ranked.sort_unstable();
+                            json!(ranked.into_iter().map(|(_, v)| v).collect::<Vec<_>>())
+                                .to_string()
+                        }
+                        Accumulator::Selected(value) => {
                             value.map(|(_, value)| value).unwrap_or_default()
                         }
                     })
@@ -232,17 +376,24 @@ impl Stats {
             .collect();
         if let Some((field, descending)) = sort {
             if let Some(index) = names.iter().position(|name| *name == field) {
-                let numeric = self
-                    .aggregates
-                    .get(index)
-                    .is_some_and(|v| !matches!(v.operation, Operation::Latest));
+                let numeric = self.aggregates.get(index).is_some_and(|v| {
+                    !matches!(
+                        v.operation,
+                        Operation::Latest
+                            | Operation::Earliest
+                            | Operation::First
+                            | Operation::Last
+                            | Operation::Values
+                            | Operation::Top(_)
+                    )
+                });
                 rows.sort_by(|a, b| {
                     let order = if numeric {
                         BigDecimal::from_str(&a[index])
                             .ok()
                             .cmp(&BigDecimal::from_str(&b[index]).ok())
                     } else {
-                        a[index].cmp(&b[index])
+                        natural_order(&a[index], &b[index])
                     };
                     if *descending { order.reverse() } else { order }
                 });
@@ -275,7 +426,16 @@ pub(super) struct Groups {
 enum Accumulator {
     Count(u64),
     Distinct(HashSet<String>),
-    Latest(Option<(i64, String)>),
+    Selected(Option<(i64, String)>),
+    Percentile(f64, Vec<BigDecimal>),
+    Moments {
+        sum: BigDecimal,
+        squares: BigDecimal,
+        count: u64,
+        root: bool,
+    },
+    Top(usize, HashMap<String, usize>),
+    Values(HashSet<String>),
     Numeric {
         value: Option<BigDecimal>,
         count: u64,

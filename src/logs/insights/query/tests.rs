@@ -182,7 +182,7 @@ fn stats_count_latest_and_grouping_preserve_null_and_encounter_semantics() {
         ),
         vec![json!({"count_distinct(value)":"0"})]
     );
-    // Distinct strings are exact, and latest output sorts lexically even for numeric-looking values.
+    // Distinct strings remain exact while latest output uses natural order.
     let events = [
         (1, json!({"kind":"a", "value":"02"})),
         (2, json!({"kind":"a","value":2})),
@@ -194,8 +194,8 @@ fn stats_count_latest_and_grouping_preserve_null_and_encounter_semantics() {
             &events
         ),
         vec![
-            json!({"kind":"b", "last":"10", "unique":"1"}),
             json!({"kind":"a", "last":"2", "unique":"2"}),
+            json!({"kind":"b", "last":"10", "unique":"1"}),
         ]
     );
 }

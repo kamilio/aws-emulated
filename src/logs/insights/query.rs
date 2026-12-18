@@ -416,12 +416,47 @@ struct Key {
     sequence: i64,
     descending: bool,
 }
+// CWLI places all-digit strings after mixed text. Embedded digit runs
+// compare by length first, so no integer conversion or overflow is needed.
+fn natural_order(a: &str, b: &str) -> Ordering {
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    match (numeric(a), numeric(b)) {
+        (true, true) => {
+            let x = a.trim_start_matches('0');
+            let y = b.trim_start_matches('0');
+            return x.len().cmp(&y.len()).then_with(|| x.cmp(y)).then_with(|| a.cmp(b));
+        }
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        _ => {}
+    }
+    let (mut x, mut y) = (a.as_bytes(), b.as_bytes());
+    while let (Some(left), Some(right)) = (x.first(), y.first()) {
+        if left.is_ascii_digit() && right.is_ascii_digit() {
+            let m = x.iter().take_while(|c| c.is_ascii_digit()).count();
+            let n = y.iter().take_while(|c| c.is_ascii_digit()).count();
+            let order = m.cmp(&n).then_with(|| x[..m].cmp(&y[..n]));
+            if !order.is_eq() {
+                return order;
+            }
+            x = &x[m..];
+            y = &y[n..];
+        } else if left != right {
+            return left.cmp(right);
+        } else {
+            x = &x[1..];
+            y = &y[1..];
+        }
+    }
+    x.len().cmp(&y.len())
+}
+
 impl Ord for Key {
     fn cmp(&self, other: &Self) -> Ordering {
-        let order = self
-            .primary
-            .cmp(&other.primary)
-            .then(self.sequence.cmp(&other.sequence));
+        let order = match (&self.primary, &other.primary) {
+            (SortValue::Text(a), SortValue::Text(b)) => natural_order(a, b),
+            (a, b) => a.cmp(b),
+        }.then(self.sequence.cmp(&other.sequence));
         if self.descending {
             order.reverse()
         } else {

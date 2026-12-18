@@ -147,3 +147,26 @@ def test_scheduled_query_completion_without_destination(emulator,name):
     assert detail['statistics']['recordsMatched']==2
     assert detail['statistics']['logGroupsScanned']==1
     assert 'results' not in detail
+
+
+def test_scheduled_cleanup_latency_report_to_s3(emulator, name):
+    _, endpoint, database = emulator()
+    api = client(endpoint)
+    s3 = service(endpoint, 's3')
+    setup(api, name)
+    s3.create_bucket(Bucket=name)
+    put(api, name, [{'job': job, 'duration': duration, 'failed': int(duration > 10)}
+                    for job, samples in [('job10', [1, 11]), ('job2', list(range(1, 21)))]
+                    for duration in samples])
+    query = ('stats pct(duration, 95) as p95, sum(failed) as failures, count(*) as runs '
+             'by job | sort job asc')
+    arn = create(api, name, destination(name), query)
+    trigger(database)
+    run = history(api, arn)
+    assert run['executionStatus'] == 'Complete', run
+    key = run['destinations'][0]['processedIdentifier'].removeprefix(f's3://{name}/')
+    body = s3.get_object(Bucket=name, Key=key)['Body'].read()
+    assert json.loads(body) == [
+        {'job': 'job2', 'p95': '19', 'failures': '10', 'runs': '20'},
+        {'job': 'job10', 'p95': '11', 'failures': '1', 'runs': '2'},
+    ]

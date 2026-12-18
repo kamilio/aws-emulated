@@ -136,9 +136,8 @@ def test_insights_dedup_top_limit_ties_and_tuple_boundaries(emulator,name):
     assert [v['id'] for v in execute(api,name,"fields id | filter score='same' | sort @timestamp desc")]==['tie3','tie2','tie1']
     put(api,name,[{'a':'x\u0000y','b':'z'},{'a':'x','b':'y\u0000z'}],base+200)
     assert len(execute(api,name,'fields a, b | filter a != "" | dedup a,b'))==3
-    # Numeric fields use Floci's lexical ordering for non-time sorts.
     put(api,name,[{'id':'n2','n':2},{'id':'n10','n':10}],base+300)
-    assert [v['id'] for v in execute(api,name,'fields id | filter n=2 or n=10 | sort n asc')]==['n10','n2']
+    assert [v['id'] for v in execute(api,name,'fields id | filter n=2 or n=10 | sort n asc')]==['n2','n10']
 
 
 def test_insights_invalid_syntax_is_failed_not_partial_success(emulator,name):
@@ -289,7 +288,7 @@ def test_insights_bounded_selection_matches_full_sort_and_dedup(emulator,name):
     put(api,name,messages)
     for descending in [False,True]:
         for dedup in [False,True]:
-            expected=sorted(messages,key=lambda v:v['score'],reverse=descending)
+            expected=sorted(messages,key=lambda v:int(v['score']),reverse=descending)
             if dedup:
                 seen=set();expected=[v for v in expected if v['id'] not in seen and not seen.add(v['id'])]
             query='fields id, score, sequence | sort score '+('desc' if descending else 'asc')
