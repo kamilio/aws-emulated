@@ -518,3 +518,174 @@ async fn local_group_admission_reads_current_members_inside_the_transaction() {
         "InsufficientInstanceCapacity"
     );
 }
+
+#[test]
+fn splitting_and_moving_use_available_capacity_before_running_open_instances() {
+    for action in [
+        "CreateCapacityReservationBySplitting",
+        "MoveCapacityReservationInstances",
+    ] {
+        let f = Fixture::new();
+        let source = f.create("open", "6");
+        let source_id = &source["capacityReservationId"];
+        for id in ["i-open-one", "i-open-two", "i-open-three", "i-targeted"] {
+            let mut i = instance(id, (id == "i-targeted").then_some(source_id), "open");
+            i["instanceState"] = json!({"code":16,"name":"running"});
+            assert_eq!(f.admit(i).unwrap()["capacityReservationId"], *source_id);
+        }
+        let destination = f.create("open", "1");
+        let destination_id = &destination["capacityReservationId"];
+        let before = list(&*f.store.lock().unwrap(), &f.ctx, "instance").unwrap();
+        let mut input = json!({"SourceCapacityReservationId":source_id,"InstanceCount":"1"});
+        if action == "MoveCapacityReservationInstances" {
+            input["DestinationCapacityReservationId"] = destination_id.clone();
+        }
+        let first = f.call(action, input.clone()).unwrap();
+        assert_eq!(first["instanceCount"], 1);
+        assert_eq!(f.get(source_id)["totalInstanceCount"], 5);
+        assert_eq!(f.get(source_id)["availableInstanceCount"], 1);
+        assert_eq!(
+            list(&*f.store.lock().unwrap(), &f.ctx, "instance").unwrap(),
+            before
+        );
+
+        input["InstanceCount"] = json!("2");
+        let result = f.call(action, input).unwrap();
+        let moved_to = &result["destinationCapacityReservation"]["capacityReservationId"];
+        assert!(moved_to.is_string());
+        assert_eq!(result["instanceCount"], 2);
+        assert_eq!(f.get(source_id)["totalInstanceCount"], 3);
+        assert_eq!(f.get(source_id)["availableInstanceCount"], 0);
+        let destination = f.get(moved_to);
+        assert_eq!(
+            destination["availableInstanceCount"].as_u64().unwrap(),
+            destination["totalInstanceCount"].as_u64().unwrap() - 1
+        );
+        let after = list(&*f.store.lock().unwrap(), &f.ctx, "instance").unwrap();
+        // Any one of the three eligible instances may be selected at random.
+        assert_eq!(
+            after
+                .iter()
+                .filter(|i| i["capacityReservationId"] == *moved_to)
+                .count(),
+            1
+        );
+        for original in &before {
+            let current = after
+                .iter()
+                .find(|i| i["instanceId"] == original["instanceId"])
+                .unwrap();
+            let mut expected = original.clone();
+            if original["instanceId"] == "i-targeted" {
+                assert_eq!(current["capacityReservationId"], *source_id);
+            } else {
+                assert!(
+                    current["capacityReservationId"] == *source_id
+                        || current["capacityReservationId"] == *moved_to
+                );
+                expected["capacityReservationId"] = current["capacityReservationId"].clone();
+            }
+            assert_eq!(*current, expected);
+        }
+    }
+}
+
+#[test]
+fn insufficient_eligible_used_capacity_leaves_reservations_and_instances_unchanged() {
+    for action in [
+        "CreateCapacityReservationBySplitting",
+        "MoveCapacityReservationInstances",
+    ] {
+        let f = Fixture::new();
+        let source = f.create("open", "4");
+        let source_id = &source["capacityReservationId"];
+        for (id, target, running) in [
+            ("i-running-open", None, true),
+            ("i-running-targeted", Some(source_id), true),
+            ("i-pending-open", None, false),
+        ] {
+            let mut i = instance(id, target, "open");
+            if running {
+                i["instanceState"] = json!({"code":16,"name":"running"});
+            }
+            f.admit(i).unwrap();
+        }
+        let destination = f.create("open", "1");
+        assert_eq!(f.get(source_id)["availableInstanceCount"], 1);
+        let before_reservations = list(&*f.store.lock().unwrap(), &f.ctx, KIND).unwrap();
+        let before_instances = list(&*f.store.lock().unwrap(), &f.ctx, "instance").unwrap();
+        let mut input = json!({"SourceCapacityReservationId":source_id,"InstanceCount":"3"});
+        if action == "MoveCapacityReservationInstances" {
+            input["DestinationCapacityReservationId"] =
+                destination["capacityReservationId"].clone();
+        }
+        assert!(f.call(action, input).is_err());
+        assert_eq!(
+            list(&*f.store.lock().unwrap(), &f.ctx, KIND).unwrap(),
+            before_reservations
+        );
+        assert_eq!(
+            list(&*f.store.lock().unwrap(), &f.ctx, "instance").unwrap(),
+            before_instances
+        );
+    }
+}
+
+#[test]
+fn moving_all_used_capacity_cancels_source_without_stopping_instances() {
+    let f = Fixture::new();
+    let source = f.create("open", "2");
+    let source_id = &source["capacityReservationId"];
+    for id in ["i-running-one", "i-running-two"] {
+        let mut i = instance(id, None, "open");
+        i["instanceState"] = json!({"code":16,"name":"running"});
+        f.admit(i).unwrap();
+    }
+    let destination = f.create("open", "1");
+    let destination_id = &destination["capacityReservationId"];
+    f.call(
+        "MoveCapacityReservationInstances",
+        json!({
+            "SourceCapacityReservationId":source_id,
+            "DestinationCapacityReservationId":destination_id,
+            "InstanceCount":"2"
+        }),
+    )
+    .unwrap();
+    assert_eq!(f.get(source_id)["state"], "cancelled");
+    assert_eq!(f.get(source_id)["availableInstanceCount"], 0);
+    assert_eq!(f.get(destination_id)["totalInstanceCount"], 3);
+    assert_eq!(f.get(destination_id)["availableInstanceCount"], 1);
+    for i in list(&*f.store.lock().unwrap(), &f.ctx, "instance").unwrap() {
+        assert_eq!(i["capacityReservationId"], *destination_id);
+        assert_eq!(i["instanceState"], json!({"code":16,"name":"running"}));
+    }
+}
+
+#[test]
+fn usage_reports_the_account_and_used_capacity() {
+    let f = Fixture::new();
+    let reservation = f.create("open", "4");
+    let id = &reservation["capacityReservationId"];
+    for (instance_id, target) in [("i-open", None), ("i-targeted", Some(id))] {
+        let mut i = instance(instance_id, target, "open");
+        i["instanceState"] = json!({"code":16,"name":"running"});
+        f.admit(i).unwrap();
+    }
+    let mut unreserved = instance("i-unreserved", None, "none");
+    unreserved["instanceState"] = json!({"code":16,"name":"running"});
+    f.admit(unreserved).unwrap();
+    let usage = f
+        .call(
+            "GetCapacityReservationUsage",
+            json!({"CapacityReservationId":id}),
+        )
+        .unwrap();
+    assert_eq!(usage["capacityReservationId"], *id);
+    assert_eq!(usage["totalInstanceCount"], 4);
+    assert_eq!(usage["availableInstanceCount"], 2);
+    assert_eq!(
+        usage["instanceUsageSet"],
+        json!([{"accountId":f.ctx.account,"usedInstanceCount":2}])
+    );
+}

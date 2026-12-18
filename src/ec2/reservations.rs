@@ -1,5 +1,6 @@
 //! Capacity ownership is persisted with instance admission in the EC2 transaction.
 use super::*;
+mod transfers;
 use chrono::{DateTime, Utc};
 
 const KIND: &str = "capacity-reservation";
@@ -9,6 +10,9 @@ pub(super) fn handles(action: &str) -> bool {
     matches!(
         action,
         "CreateCapacityReservation"
+            | "CreateCapacityReservationBySplitting"
+            | "MoveCapacityReservationInstances"
+            | "GetCapacityReservationUsage"
             | "DescribeCapacityReservations"
             | "ModifyCapacityReservation"
             | "CancelCapacityReservation"
@@ -130,6 +134,12 @@ pub(super) fn refresh(db: &Connection, ctx: &Context) -> Result<(), Error> {
         return Ok(());
     }
     let mut instances = list(db, ctx, "instance")?;
+    let mut owners = std::collections::HashMap::<String, Vec<usize>>::new();
+    for (index, instance) in instances.iter().enumerate() {
+        if let Some(id) = instance["capacityReservationId"].as_str() {
+            owners.entry(id.to_owned()).or_default().push(index);
+        }
+    }
     for reservation in &mut reservations {
         let original = reservation.clone();
         let activated = reservation["state"] == "scheduled"
@@ -143,10 +153,9 @@ pub(super) fn refresh(db: &Connection, ctx: &Context) -> Result<(), Error> {
             reservation["state"] = json!("expired");
         }
         let mut used = 0;
-        for instance in &mut instances {
-            if instance["capacityReservationId"] != reservation["capacityReservationId"] {
-                continue;
-            }
+        let id = required(reservation, "capacityReservationId")?;
+        for index in owners.remove(id).unwrap_or_default() {
+            let instance = &mut instances[index];
             if holding(instance) && reservation["state"] == "active" {
                 used += 1;
             } else {
@@ -468,7 +477,11 @@ pub(super) fn control(
 ) -> Result<Value, Error> {
     refresh(db, ctx)?;
     match action {
-        "CreateCapacityReservation" => create(db, ctx, input),
+        "CreateCapacityReservation" => create(db, ctx, &normalize(input)),
+        "CreateCapacityReservationBySplitting" | "MoveCapacityReservationInstances" => {
+            transfers::apply(db, ctx, action, &normalize(input))
+        }
+        "GetCapacityReservationUsage" => transfers::usage(db, ctx, input),
         "DescribeCapacityReservations" => {
             let rows = selected(db, ctx, KIND, "CapacityReservationId", input)?;
             page(ctx, rows, input)
@@ -546,7 +559,7 @@ pub(super) fn control(
         _ => Err(Error::unsupported(action)),
     }
 }
-fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+fn normalize(input: &Value) -> Value {
     // AWS SDKs use both EC2 Query spellings for creation tags.
     let mut normalized = input.clone();
     for (key, value) in input.as_object().into_iter().flatten() {
@@ -555,7 +568,9 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             normalized[format!("TagSpecification.{suffix}")] = value.clone();
         }
     }
-    let input = &normalized;
+    normalized
+}
+fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     let instance_type = required(input, "InstanceType")?;
     let platform = required(input, "InstancePlatform")?;
     if ![

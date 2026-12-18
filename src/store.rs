@@ -2080,6 +2080,7 @@ impl Store {
             CREATE UNIQUE INDEX IF NOT EXISTS ec2_transit_gateway_vpc ON ec2_resources(
                 account,region,json_extract(document,'$.transitGatewayId'),json_extract(document,'$.vpcId'))
                 WHERE kind='transit-gateway-attachment';
+            CREATE TABLE IF NOT EXISTS ec2_capacity_transfers(account TEXT NOT NULL,region TEXT NOT NULL,action TEXT NOT NULL,token TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,PRIMARY KEY(account,region,action,token));
             CREATE TABLE IF NOT EXISTS ec2_profile_credentials(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,instance TEXT NOT NULL,source TEXT NOT NULL,request TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ec2_elbv2_networks(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
             CREATE TABLE IF NOT EXISTS ec2_cache_networks(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL,released INTEGER NOT NULL,PRIMARY KEY(account,region,token));
