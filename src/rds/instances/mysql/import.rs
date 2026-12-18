@@ -1,5 +1,7 @@
-//! Restore plain, full Percona XtraBackup directories from local S3 objects.
+//! Restore plain Percona XtraBackup directories and incremental chains from local S3 objects.
 use super::*;
+#[cfg(feature = "s3")]
+mod chain;
 
 pub(in crate::rds::instances) struct Import {
     pub(in crate::rds::instances) fields: Value,
@@ -102,8 +104,9 @@ async fn prepare_directory(
     let directory = fs::canonicalize(directory).map_err(runtime_error)?;
     let data = directory.join("mysql-data");
     let temporary = directory.join("prepare-tmp");
-    private_directory(&data).map_err(runtime_error)?;
     private_directory(&temporary).map_err(runtime_error)?;
+    let mut layers = BTreeMap::new();
+    let mut partners = Vec::new();
     {
         let db = store.lock()?;
         let bucket = required(input, "S3BucketName")?;
@@ -119,19 +122,34 @@ async fn prepare_directory(
                 ),
                 _ => e,
             })?;
-        if objects.is_empty() {
-            return Err(invalid("The S3 prefix contains no backup objects"));
+        let files = objects
+            .iter()
+            .map(|object| {
+                let key = required(object, "Key")?;
+                let relative = key.strip_prefix(prefix).unwrap();
+                let relative = if !prefix.is_empty() && !prefix.ends_with('/') {
+                    relative.strip_prefix('/').unwrap_or(relative)
+                } else {
+                    relative
+                };
+                Ok((key, relative, object["Size"] == 0))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        // Directory names carry no ordering information. Give each checkpoint
+        // its own work directory, even when increments live under the base.
+        for &(_, relative, _) in &files {
+            let path = Path::new(relative);
+            if path.ends_with("xtrabackup_checkpoints") && !relative.ends_with('/') {
+                let root = path.parent().unwrap();
+                layers.insert(root.to_owned(), temporary.join(layers.len().to_string()));
+            }
         }
-        for object in objects {
-            let key = required(&object, "Key")?;
-            let relative = key.strip_prefix(prefix).unwrap();
-            let relative = if !prefix.is_empty() && !prefix.ends_with('/') {
-                relative.strip_prefix('/').unwrap_or(relative)
-            } else {
-                relative
-            };
+        if layers.is_empty() {
+            return Err(invalid("The S3 prefix contains no XtraBackup checkpoints"));
+        }
+        for (key, relative, empty) in files {
             // S3 folder markers carry no backup bytes.
-            if relative.is_empty() && object["Size"] == 0 {
+            if relative.is_empty() && empty {
                 continue;
             }
             let name = relative.strip_suffix('/').unwrap_or(relative);
@@ -146,6 +164,21 @@ async fn prepare_directory(
             {
                 return Err(invalid(format!("Unsafe backup object path: {key}")));
             }
+            let path = Path::new(name);
+            let Some((root, layer)) = path.ancestors().find_map(|dir| layers.get_key_value(dir))
+            else {
+                if relative.ends_with('/') && empty {
+                    continue;
+                }
+                return Err(invalid("Backup files outside a checkpoint directory"));
+            };
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            if name.is_empty() && relative.ends_with('/') && empty {
+                continue;
+            }
+            if name.is_empty() || name.ends_with("/xtrabackup_info") {
+                return Err(invalid("Incomplete XtraBackup directory"));
+            }
             if matches!(name, "auto.cnf" | "mysqld-auto.cnf" | "binlog.index") {
                 continue;
             }
@@ -159,10 +192,10 @@ async fn prepare_directory(
                 ));
             }
             if relative.ends_with('/') {
-                if object["Size"] != 0 {
+                if !empty {
                     return Err(invalid("Backup directory markers must be empty"));
                 }
-                private_directory(&data.join(name)).map_err(runtime_error)?;
+                private_directory(&layer.join(name)).map_err(runtime_error)?;
                 continue;
             }
             if [
@@ -176,7 +209,6 @@ async fn prepare_directory(
                 ".xbstream",
                 ".tar",
                 ".zip",
-                ".delta",
                 ".isl",
             ]
             .iter()
@@ -184,10 +216,17 @@ async fn prepare_directory(
                 || name == "xtrabackup_keys"
             {
                 return Err(invalid(
-                    "Only plain, uncompressed, unencrypted full XtraBackup directories without external tablespaces are supported",
+                    "Only plain, uncompressed, unencrypted XtraBackup directories without external tablespaces are supported",
                 ));
             }
-            let path = data.join(name);
+            let path = layer.join(name);
+            // XtraBackup can skip a missing delta during prepare. Require both
+            // the changed pages and their tablespace metadata before merging.
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("meta") => partners.push(path.with_extension("delta")),
+                Some("delta") => partners.push(path.with_extension("meta")),
+                _ => {}
+            }
             private_directory(path.parent().unwrap()).map_err(runtime_error)?;
             let body = crate::s3::source_object(&db, ctx, bucket, key, None, usize::MAX)?;
             if name == "xtrabackup_tablespaces" {
@@ -201,41 +240,27 @@ async fn prepare_directory(
             private_write(&path, &body)?;
         }
     }
-    let info = metadata(&data.join("xtrabackup_info"))?;
-    let checkpoints = metadata(&data.join("xtrabackup_checkpoints"))?;
-    if info.get("tool_name").map(String::as_str) != Some("xtrabackup")
-        || !matches!(info.get("partial").map(String::as_str), Some("N"))
-        || !matches!(info.get("incremental").map(String::as_str), Some("N"))
-        || !matches!(info.get("compressed").map(String::as_str), Some("N"))
-        || info.get("encrypted").is_some_and(|value| value != "N")
-        || !matches!(
-            checkpoints.get("backup_type").map(String::as_str),
-            Some("full-backuped" | "full-prepared")
-        )
-        || checkpoints.get("from_lsn").map(String::as_str) != Some("0")
-        || !data.join("ibdata1").is_file()
-        || !data.join("mysql.ibd").is_file()
-    {
-        return Err(invalid(
-            "Expected a complete, uncompressed full Percona XtraBackup 8 backup",
-        ));
+    if partners.iter().any(|path| !path.is_file()) {
+        return Err(invalid("Missing XtraBackup delta or metadata file"));
     }
-    let server = info
-        .get("server_version")
-        .ok_or_else(|| invalid("Backup server_version is missing"))?;
-    let server = server.split('-').next().unwrap();
-    let tool = info
-        .get("tool_version")
-        .ok_or_else(|| invalid("Backup tool_version is missing"))?;
-    let family = version.split('.').take(2).collect::<Vec<_>>().join(".");
-    if !matches!(family.as_str(), "8.0" | "8.4")
-        || !compatible_version(version, server, false)
-        || !tool.starts_with(&format!("{family}."))
-    {
-        return Err(invalid(
-            "The backup server and XtraBackup versions must match the requested MySQL 8 version",
-        ));
+    let ordered = chain::order(layers.into_values().collect(), version)?;
+    for layer in &ordered {
+        configure(layer)?;
     }
+    fs::rename(&ordered[0], &data).map_err(runtime_error)?;
+    for (index, layer) in ordered.iter().enumerate() {
+        let incremental = (index != 0).then_some(layer.as_path());
+        apply(&data, &temporary, incremental, index + 1 < ordered.len()).await?;
+    }
+    if !data.join("mysql").is_dir() {
+        return Err(invalid("Prepared backup lacks the mysql schema"));
+    }
+    fs::remove_dir_all(temporary).map_err(runtime_error)?;
+    Ok(())
+}
+
+#[cfg(feature = "s3")]
+fn configure(data: &Path) -> Result<(), Error> {
     // XtraBackup reads backup-my.cnf even with --no-defaults. Rebuild it from
     // scalar engine settings so an uploaded configuration cannot name host paths.
     let settings = metadata(&data.join("backup-my.cnf"))?;
@@ -276,17 +301,34 @@ async fn prepare_directory(
         configuration.push_str(&format!("{name}={value}\n"));
     }
     private_write(&data.join("backup-my.cnf"), configuration.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(feature = "s3")]
+async fn apply(
+    data: &Path,
+    temporary: &Path,
+    incremental: Option<&Path>,
+    more: bool,
+) -> Result<(), Error> {
     let mut prepare = command(Path::new("xtrabackup"));
     prepare
         .args(["--no-defaults", "--prepare"])
         .arg(format!("--target-dir={}", data.display()))
         .arg(format!("--tmpdir={}", temporary.display()))
-        .env("TMPDIR", &temporary)
-        .env("HOME", &directory)
-        .current_dir(&data)
+        .env("TMPDIR", temporary)
+        .env("HOME", temporary)
+        .current_dir(data)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Undo must wait until the last increment has been applied.
+    if more {
+        prepare.arg("--apply-log-only");
+    }
+    if let Some(delta) = incremental {
+        prepare.arg(format!("--incremental-dir={}", delta.display()));
+    }
     let mut child = prepare.spawn().map_err(|error| runtime_error(format!(
         "Cannot run xtrabackup: {error}; install the matching Percona XtraBackup 8 binary in PATH"
     )))?;
@@ -301,10 +343,6 @@ async fn prepare_directory(
     if !status.success() {
         return Err(invalid("XtraBackup could not prepare the supplied backup"));
     }
-    if !data.join("mysql").is_dir() {
-        return Err(invalid("Prepared backup lacks the mysql schema"));
-    }
-    fs::remove_dir_all(temporary).map_err(runtime_error)?;
     Ok(())
 }
 

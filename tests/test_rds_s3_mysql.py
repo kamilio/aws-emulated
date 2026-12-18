@@ -1,5 +1,6 @@
 """Import ordinary XtraBackup files through the native RDS S3 restore APIs."""
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,7 +14,8 @@ from test_rds_mysql import client, create, mysql, pytestmark, sql
 
 
 @pytest.fixture
-def source_backup(emulator, mysql, tmp_path):
+def source_backup(emulator, mysql, tmp_path, request):
+    prefix = getattr(request, "param", "full")
     tool = shutil.which('xtrabackup')
     if not tool:
         pytest.skip('Install Percona XtraBackup matching the local MySQL 8 server')
@@ -39,28 +41,58 @@ def source_backup(emulator, mysql, tmp_path):
     alias.symlink_to(sockets[0].parent, target_is_directory=True)
     environment = {key: value for key, value in os.environ.items() if not key.startswith('MYSQL')}
     environment['MYSQL_TEST_LOGIN_FILE'] = '/dev/null'
-    try:
-        result = subprocess.run([
+
+    def take_backup(target, base=None):
+        arguments = [
             tool, '--defaults-file=' + str(configs[0].resolve()),
             '--backup', '--datadir=' + str(directory / 'mysql-data'),
-            '--target-dir=' + str(backup), '--tmpdir=' + str(scratch),
+            '--target-dir=' + str(target), '--tmpdir=' + str(scratch),
             '--socket=' + str(alias / 'mysql.sock'),
-        ], cwd=directory / 'mysql-data', env=environment, text=True,
-            capture_output=True, timeout=180)
+        ]
+        if base is not None:
+            arguments.append('--incremental-basedir=' + str(base))
+        result = subprocess.run(arguments, cwd=directory / 'mysql-data', env=environment,
+                                text=True, capture_output=True, timeout=180)
         assert result.returncode == 0, result.stderr
+        assert (target / 'xtrabackup_checkpoints').is_file()
+        assert not list(target.glob('.aws-emulated-*'))
+
+    layers = [('full/', backup)]
+    try:
+        take_backup(backup)
+        if prefix != 'full':
+            first = (tmp_path / 'first-incremental').resolve()
+            second = (tmp_path / 'second-incremental').resolve()
+            sql(mysql, state, source['Endpoint'],
+                "UPDATE saved SET body='first incremental update' WHERE id=1; "
+                "DELETE FROM saved WHERE id=2; "
+                "INSERT INTO saved VALUES(3,'first incremental insert'),(4,'temporary row')")
+            take_backup(first, backup)
+            sql(mysql, state, source['Endpoint'],
+                "UPDATE saved SET body='second incremental update' WHERE id=3; "
+                "DELETE FROM saved WHERE id=4; "
+                "INSERT INTO saved VALUES(5,'second incremental insert')")
+            take_backup(second, first)
+            # Lexical order is the reverse of checkpoint order.
+            layers = [('chain/z-full/', backup), ('chain/m-first/', first),
+                      ('chain/a-second/', second)]
+            if prefix == 'nested':
+                layers = [('nested/', backup), ('nested/changes/z/', first),
+                          ('nested/changes/a/', second)]
     finally:
         alias.unlink()
-    assert (backup / 'xtrabackup_checkpoints').is_file()
-    assert not list(backup.glob('.aws-emulated-*'))
     s3 = aws_client(endpoint, 's3')
     s3.create_bucket(Bucket='mysql-import')
-    for path in backup.rglob('*'):
-        if path.is_file():
-            s3.put_object(Bucket='mysql-import', Key='full/' + path.relative_to(backup).as_posix(),
-                          Body=path.read_bytes())
+    for folder, target in layers:
+        for path in target.rglob('*'):
+            if path.is_file():
+                s3.put_object(Bucket='mysql-import', Key=folder + path.relative_to(target).as_posix(),
+                              Body=path.read_bytes())
     # The restored database must represent the backup, not the live source.
-    sql(mysql, state, source['Endpoint'], "INSERT INTO saved VALUES(3,'after backup')")
-    return api, state, version
+    sql(mysql, state, source['Endpoint'],
+        "UPDATE saved SET body='after backup' WHERE id=1; "
+        "DELETE FROM saved WHERE id=5; INSERT INTO saved VALUES(6,'after backup')")
+    return api, state, version, prefix
 
 
 def restore(api, kind, prefix='full/', version='8.0'):
@@ -93,9 +125,24 @@ def imported_sql(mysql, state, address, statement, password='Imported-local-pass
 
 
 @pytest.mark.parametrize('kind', ['instance', 'cluster'])
-def test_plain_xtrabackup_s3_restore_credentials_data_and_restart(emulator, mysql, source_backup, kind):
-    api, state, version = source_backup
-    restored = restore(api, kind, prefix='full' if kind == 'cluster' else 'full/', version=version)
+@pytest.mark.parametrize('source_backup', ['full', 'chain'], indirect=True)
+def test_plain_xtrabackup_s3_restore_credentials_data_and_restart(
+        emulator, mysql, source_backup, kind):
+    api, state, version, prefix = source_backup
+    if prefix == 'chain':
+        s3 = aws_client(api.meta.endpoint_url, 's3')
+        key = 'chain/m-first/xtrabackup_checkpoints'
+        checkpoint = s3.get_object(Bucket='mysql-import', Key=key)['Body'].read()
+        s3.delete_object(Bucket='mysql-import', Key=key)
+        directories = set(state.with_suffix('.rds').iterdir())
+        error('InvalidParameterValue', restore, api=api, kind=kind, prefix='chain/', version=version)
+        assert not list(state.with_suffix('.rds').glob('s3-import-*'))
+        assert set(state.with_suffix('.rds').iterdir()) == directories
+        assert [instance['DBInstanceIdentifier'] for instance in
+                api.describe_db_instances()['DBInstances']] == ['source']
+        assert not api.describe_db_clusters()['DBClusters']
+        s3.put_object(Bucket='mysql-import', Key=key, Body=checkpoint)
+    restored = restore(api, kind, prefix=prefix if kind == 'cluster' else prefix + '/', version=version)
     duplicate = 'DBInstanceAlreadyExists' if kind == 'instance' else 'DBClusterAlreadyExistsFault'
     error(duplicate, restore, api=api, kind=kind, version=version)
     assert not list(state.with_suffix('.rds').glob('s3-import-*'))
@@ -112,14 +159,16 @@ def test_plain_xtrabackup_s3_restore_credentials_data_and_restart(emulator, mysq
         address = dict(Address=restored['Endpoint'], Port=restored['Port'])
     assert restored['MasterUsername'] == 'imported'
     assert imported_sql(mysql, state, address, 'SELECT current_user()') == 'imported@%'
-    assert imported_sql(mysql, state, address, 'SELECT id,body FROM saved ORDER BY id') == (
-        '1\tfrom plain xtrabackup\n2\tsecond row')
+    expected = ('1\tfrom plain xtrabackup\n2\tsecond row' if prefix == 'full' else
+                '1\tfirst incremental update\n3\tsecond incremental update\n5\tsecond incremental insert')
+    assert imported_sql(mysql, state, address, 'SELECT id,body FROM saved ORDER BY id') == expected
     assert 'Access denied' in imported_sql(mysql, state, address, 'SELECT 1',
                                           password='wrong-local-password', success=False)
-    imported_sql(mysql, state, address, "INSERT INTO saved VALUES(4,'written after restore')")
+    imported_sql(mysql, state, address, "INSERT INTO saved VALUES(7,'written after restore')")
     emulator.stop()
     emulator()
-    assert imported_sql(mysql, state, address, 'SELECT GROUP_CONCAT(id ORDER BY id) FROM saved') == '1,2,4'
+    assert imported_sql(mysql, state, address, 'SELECT id,body FROM saved ORDER BY id') == (
+        expected + '\n7\twritten after restore')
     if kind == 'cluster':
         api.delete_db_instance(DBInstanceIdentifier='imported-writer', SkipFinalSnapshot=True)
         api.delete_db_cluster(DBClusterIdentifier='imported', SkipFinalSnapshot=True)
@@ -159,3 +208,36 @@ def test_s3_restore_bucket_scope_and_version(emulator, mysql, kind):
     error('InvalidS3BucketFault', restore, api=api, kind=kind)
     error('InvalidParameterValue', restore, api=api, kind=kind, version='8.0.999')
     assert not list(state.with_suffix('.rds').glob('s3-import-*'))
+
+
+@pytest.mark.parametrize('source_backup', ['chain'], indirect=True)
+def test_inconsistent_incremental_metadata_is_rejected_before_admission(source_backup):
+    api, state, version, prefix = source_backup
+    s3 = aws_client(api.meta.endpoint_url, 's3')
+    bucket = 'mysql-import'
+
+    def reject(key, edit, reason):
+        original = s3.get_object(Bucket=bucket, Key=key)['Body'].read()
+        if edit is None:
+            s3.delete_object(Bucket=bucket, Key=key)
+        else:
+            changed = edit(original)
+            assert changed != original
+            s3.put_object(Bucket=bucket, Key=key, Body=changed)
+        response = error('InvalidParameterValue', restore, api=api, kind='instance',
+                         prefix=prefix + '/', version=version)
+        assert reason in response['Error']['Message']
+        assert not list(state.with_suffix('.rds').glob('s3-import-*'))
+        s3.put_object(Bucket=bucket, Key=key, Body=original)
+
+    reject('chain/z-full/xtrabackup_checkpoints',
+           lambda b: b.replace(b'full-backuped', b'full-prepared'), 'prepared full backup')
+    reject('chain/m-first/xtrabackup_info',
+           lambda b: b.replace(b'tool_version = ', b'tool_version = 9.'), 'same XtraBackup release')
+    reject('chain/a-second/xtrabackup_checkpoints',
+           lambda b: re.sub(rb'to_lsn = [0-9]+', b'to_lsn = 0', b),
+           'Invalid backup LSN range')
+    reject('chain/a-second/xtrabackup_checkpoints',
+           lambda b: re.sub(rb'from_lsn = [0-9]+', b'from_lsn = 1', b), 'contiguous')
+    reject('chain/m-first/app/saved.ibd.delta', None, 'Missing XtraBackup delta')
+    assert [row['DBInstanceIdentifier'] for row in api.describe_db_instances()['DBInstances']] == ['source']
