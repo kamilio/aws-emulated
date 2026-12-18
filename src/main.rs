@@ -999,6 +999,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     #[cfg(feature = "servicediscovery")]
+    if let Some(services) = app.services.clone() {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            loop {
+                let Some(app) = app.upgrade() else { break };
+                if let Err(error) = aws_mock::servicediscovery::refresh_health(&app.store, &services).await {
+                    tracing::warn!(%error, "Cloud Map health refresh will retry");
+                }
+                drop(app);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+    #[cfg(feature = "servicediscovery")]
     let cloudmap_dns = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -2861,6 +2875,8 @@ async fn dispatch(
         "AwsEmulatedCloudMap" if request.action == "DiscoverGatewayInstances" => aws_mock::servicediscovery::gateway_instances(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "route53")]
         "AwsEmulatedRoute53" if request.action == "GetCloudMapZone" => aws_mock::route53::get_cloudmap_zone(&app.store, &context, &request.input),
+        #[cfg(feature = "route53")]
+        "AwsEmulatedRoute53" if request.action == "GetCloudMapHealth" => aws_mock::route53::cloudmap_health(&app.store, &context, &request.input),
         #[cfg(feature = "route53")]
         "AwsEmulatedRoute53" if request.action == "ApplyCloudMap" => aws_mock::route53::apply_cloudmap(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "kinesis")]

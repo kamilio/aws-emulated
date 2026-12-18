@@ -110,6 +110,9 @@ pub(super) fn before(
     )? {
         return Err(Error::new("ResourceInUse", PENDING));
     }
+    if ns["Type"] == "HTTP" && svc.as_ref().and_then(|s| s.get("HealthCheckConfig")).is_none() {
+        return Ok(None);
+    }
     if !matches!(
         action,
         "DeleteNamespace"
@@ -197,16 +200,52 @@ pub(super) fn after(
     let nid = required(&ns, "Id")?;
     let (vpc,revision):(Option<String>,i64)=db.query_row("UPDATE discovery_remote_namespaces SET revision=revision+1 WHERE namespace=?1 RETURNING vpc,revision",[nid],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let mut groups = vec![];
+    let mut checks = vec![];
     let mut stmt =
         db.prepare("SELECT document FROM discovery_services WHERE namespace=?1 ORDER BY id")?;
     for row in stmt.query_map([nid], |r| r.get::<_, String>(0))? {
         let svc: Value = serde_json::from_str(&row?)?;
+        let sid = required(&svc, "Id")?;
+        if svc.get("HealthCheckConfig").is_some()
+            || (undo["Service"]["Id"] == sid && undo["Service"].get("HealthCheckConfig").is_some())
+        {
+            let mut endpoints = Vec::new();
+            if svc.get("HealthCheckConfig").is_some() {
+                for (instance, _) in instances::rows(db, sid)? {
+                    let attrs = &instance["Attributes"];
+                    if attrs.get("AWS_ALIAS_DNS_NAME").is_some() {
+                        continue;
+                    }
+                    let mut endpoint = json!({"Id":instance["Id"],"Attributes":{}});
+                    for key in ["AWS_INSTANCE_IPV4", "AWS_INSTANCE_IPV6", "AWS_INSTANCE_PORT"] {
+                        if let Some(value) = attrs.get(key) {
+                            endpoint["Attributes"][key] = value.clone();
+                        }
+                    }
+                    endpoints.push(endpoint);
+                }
+            }
+            checks.push(json!({"ServiceId":sid,"Config":svc["HealthCheckConfig"],"Instances":endpoints}));
+        }
         let records=dns::groups(db,&svc,&ns)?.into_iter().map(|((name,kind),(policy,records))|json!({"Name":name,"Type":kind,"Policy":policy,"Records":records})).collect::<Vec<_>>();
         if !records.is_empty() {
             groups.push(json!({"ServiceId":svc["Id"],"Groups":records}));
         }
     }
-    let request = json!({"NamespaceArn":ns["Arn"],"Revision":revision,"Action":if action.starts_with("Create") {"CREATE"} else if action=="DeleteNamespace" {"DELETE"} else {"UPDATE"},"Name":ns["Name"],"Vpc":vpc,"TTL":ns["Properties"]["DnsProperties"]["SOA"]["TTL"],"Services":groups});
+    let mut request = if ns["Type"] == "HTTP" {
+        json!({"NamespaceArn":ns["Arn"],"Revision":revision,"Action":"HEALTH"})
+    } else {
+        let change = match action {
+            "DeleteNamespace" => "DELETE",
+            "CreatePrivateDnsNamespace" | "CreatePublicDnsNamespace" => "CREATE",
+            _ => "UPDATE",
+        };
+        json!({"NamespaceArn":ns["Arn"],"Revision":revision,"Action":change,"Name":ns["Name"],
+            "Vpc":vpc,"TTL":ns["Properties"]["DnsProperties"]["SOA"]["TTL"],"Services":groups})
+    };
+    if !checks.is_empty() {
+        request["HealthChecks"] = Value::Array(checks);
+    }
     db.execute("INSERT INTO discovery_dns_jobs(namespace,account,region,action,request,undo,operation) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![nid,ctx.account,ctx.region,action,request.to_string(),undo.to_string(),op])?;
     if let Some(op) = op {
         db.execute("UPDATE discovery_operations SET document=json_set(document,'$.Status','PENDING') WHERE id=?1",[op])?;
@@ -245,6 +284,61 @@ fn rollback(db: &Connection, nid: &str, undo: &Value) -> Result<(), Error> {
                     )?;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "discovery")]
+fn apply_health(db: &Connection, namespace: &str, response: &Value) -> Result<(), Error> {
+    if !response["Health"].is_object() {
+        return Err(Error::internal("Route 53 did not return managed check status"));
+    }
+    db.execute(
+        "UPDATE discovery_instances AS i SET health=h.value
+         FROM json_each(?1) s, json_each(s.value) h
+         WHERE i.service=s.key AND i.id=h.key AND i.health<>h.value
+           AND h.value IN ('HEALTHY','UNHEALTHY')
+           AND i.service IN (SELECT id FROM discovery_services WHERE namespace=?2
+               AND json_type(document,'$.HealthCheckConfig')='object')",
+        params![response["Health"].to_string(), namespace],
+    )?;
+    Ok(())
+}
+
+/// Refresh active checks independently of the durable operation queue.
+#[cfg(feature = "discovery")]
+pub async fn refresh_health(store: &Store, services: &crate::discovery::Discovery) -> Result<(), Error> {
+    let owners = {
+        let db = store.lock()?;
+        let mut stmt = db.prepare_cached(
+            "SELECT n.id,n.account,n.region,json_extract(n.document,'$.Arn'),r.revision
+             FROM discovery_remote_namespaces r JOIN discovery_namespaces n ON n.id=r.namespace
+             WHERE NOT EXISTS(SELECT 1 FROM discovery_dns_jobs WHERE namespace=n.id)
+               AND EXISTS(SELECT 1 FROM discovery_services s WHERE s.namespace=n.id
+                   AND json_type(s.document,'$.HealthCheckConfig')='object'
+                   AND EXISTS(SELECT 1 FROM discovery_instances i WHERE i.service=s.id))",
+        )?;
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?,
+            r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))?.collect::<Result<Vec<_>, _>>()?
+    };
+    for (nid, account, region, arn, revision) in owners {
+        let ctx = Context { account, region, endpoint: String::new(), access_key: String::new(), identity: None };
+        let response = match services.json(&ctx, "route53", "AwsEmulatedRoute53.GetCloudMapHealth",
+            &json!({"NamespaceArn":arn})).await {
+            Ok(response) => response,
+            Err(error) if error.code == "InternalError" || error.code == "ServiceDisabled" => return Err(error),
+            Err(error) => {
+                tracing::warn!(%error, %nid, "Cannot refresh namespace health");
+                continue;
+            }
+        };
+        let db = store.lock()?;
+        if response["Revision"] == revision && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM discovery_remote_namespaces WHERE namespace=?1 AND revision=?2)",
+            params![nid, revision], |row| row.get::<_, bool>(0),
+        )? {
+            apply_health(&db, &nid, &response)?;
         }
     }
     Ok(())
@@ -358,9 +452,18 @@ pub async fn deliver(
         rollback(&tx, &nid, &serde_json::from_str(&undo)?)?;
     } else if action == "DeleteNamespace" {
         tx.execute("DELETE FROM discovery_namespaces WHERE id=?1", [&nid])?;
-    } else {
+    } else if input["Action"] != "HEALTH" {
         let zone = required(&response, "HostedZoneId")?;
         tx.execute("UPDATE discovery_namespaces SET document=json_set(document,'$.Properties.DnsProperties.HostedZoneId',?2) WHERE id=?1",params![nid,zone])?;
+    }
+    if response.get("Error").is_none() && input.get("HealthChecks").is_some() {
+        for check in input["HealthChecks"].as_array().expect("health checks") {
+            if check["Config"].is_null() {
+                tx.execute("UPDATE discovery_instances SET health='UNKNOWN' WHERE service=?1",
+                    [required(check, "ServiceId")?])?;
+            }
+        }
+        apply_health(&tx, &nid, &response)?;
     }
     if let Some(op) = op {
         let raw: String = tx.query_row(

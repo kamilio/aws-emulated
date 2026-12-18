@@ -73,8 +73,14 @@ fn managed_health(db: &Connection, ns: &Value, doc: &mut Value, config: &Value) 
     } else if config.get("ResourcePath").is_some() {
         return Err(invalid("TCP health checks cannot specify ResourcePath"));
     }
-    if !cfg!(feature = "route53") || remote::is_remote(db, required(ns, "Id")?)? {
-        return Err(Error::unsupported("Managed health checks require a local Route 53 owner"));
+    if !cfg!(feature = "route53") {
+        if !cfg!(feature = "discovery") {
+            return Err(Error::new("ServiceDisabled", "Managed health checks require Route 53"));
+        }
+        if ns["Type"] == "HTTP" {
+            db.execute("INSERT OR IGNORE INTO discovery_remote_namespaces(namespace,revision) VALUES(?1,0)",
+                [required(ns, "Id")?])?;
+        }
     }
     doc["HealthCheckConfig"] = check;
     Ok(())
@@ -231,7 +237,8 @@ pub(super) fn handle(
             }
             if let Some(config) = update.get("HealthCheckConfig") {
                 managed_health(db, &ns, &mut doc, config)?;
-            } else if doc.as_object_mut().expect("service").remove("HealthCheckConfig").is_some() {
+            } else if doc.as_object_mut().expect("service").remove("HealthCheckConfig").is_some()
+                && !remote::is_remote(db, required(&ns, "Id")?)? {
                 #[cfg(feature = "route53")]
                 crate::route53::cloudmap::sync_checks(db, ctx, &doc)?;
                 #[cfg(not(feature = "route53"))]

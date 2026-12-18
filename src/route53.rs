@@ -7,7 +7,7 @@ mod discovered;
 #[cfg(feature = "discovery")]
 pub use discovered::handle as handle_discovered;
 #[cfg(feature = "discovery")]
-pub use cloudmap::{apply as apply_cloudmap, get_zone as get_cloudmap_zone};
+pub use cloudmap::{apply as apply_cloudmap, check_status as cloudmap_health, get_zone as get_cloudmap_zone};
 mod traffic;
 mod health;
 mod sources;

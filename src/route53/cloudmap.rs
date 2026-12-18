@@ -129,21 +129,54 @@ pub(crate) fn sync_checks(
     service: &Value,
 ) -> Result<BTreeMap<String, String>, Error> {
     let sid = required(service, "Id")?;
+    let namespace = format!("arn:{}:servicediscovery:{}:{}:namespace/{}",
+        ctx.partition(), ctx.region, ctx.account, required(service, "NamespaceId")?);
+    let instances = crate::servicediscovery::instances::rows(db, sid)?
+        .into_iter().map(|(doc, _)| doc).collect::<Vec<_>>();
+    reconcile_checks(db, ctx, &namespace, sid, &service["HealthCheckConfig"], &instances, true)
+}
+
+#[cfg(any(feature = "servicediscovery", feature = "discovery"))]
+fn reconcile_checks(
+    db: &Connection,
+    ctx: &Context,
+    namespace: &str,
+    sid: &str,
+    config: &Value,
+    instances: &[Value],
+    local: bool,
+) -> Result<BTreeMap<String, String>, Error> {
+    let mut seen = std::collections::BTreeSet::new();
+    for instance in instances {
+        if !seen.insert(required(instance, "Id")?) {
+            return Err(invalid("Duplicate health check instance"));
+        }
+    }
     let mut previous = BTreeMap::new();
     let mut query = db.prepare_cached(
         "SELECT json_extract(internal,'$.CloudMapInstance'),document,internal
-         FROM route53_health_checks WHERE account=?1 AND json_extract(internal,'$.CloudMapService')=?2",
+         FROM route53_health_checks WHERE account=?1 AND json_extract(internal,'$.CloudMapService')=?2 AND (json_extract(internal,'$.CloudMapNamespace')=?3 OR (?4 AND json_extract(internal,'$.CloudMapNamespace') IS NULL))",
     )?;
-    for row in query.query_map(params![ctx.account, sid], |r| {
+    for row in query.query_map(params![ctx.account, sid, namespace, local], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
     })? {
         let (instance, raw, state) = row?;
         previous.insert(instance, (serde_json::from_str::<Value>(&raw)?, state));
     }
     let mut checks = BTreeMap::new();
-    if let Some(config) = service.get("HealthCheckConfig").filter(|v| !v.is_null()) {
-        for (doc, _) in crate::servicediscovery::instances::rows(db, sid)? {
-            let instance = required(&doc, "Id")?;
+    if !config.is_null() {
+        let kind = required(config, "Type")?;
+        if !matches!(kind, "HTTP" | "HTTPS" | "TCP") {
+            return Err(invalid("Invalid managed health check type"));
+        }
+        let mut endpoint = json!({"Type":kind});
+        for field in ["FailureThreshold", "ResourcePath"] {
+            if let Some(value) = config.get(field) {
+                endpoint[field] = value.clone();
+            }
+        }
+        for doc in instances {
+            let instance = required(doc, "Id")?;
             let attrs = &doc["Attributes"];
             if attrs.get("AWS_ALIAS_DNS_NAME").is_some() {
                 continue;
@@ -151,7 +184,7 @@ pub(crate) fn sync_checks(
             let address = attrs["AWS_INSTANCE_IPV4"].as_str()
                 .or_else(|| attrs["AWS_INSTANCE_IPV6"].as_str())
                 .ok_or_else(|| invalid("Managed health checks require AWS_INSTANCE_IPV4 or AWS_INSTANCE_IPV6"))?;
-            let mut input = config.clone();
+            let mut input = endpoint.clone();
             input["IPAddress"] = json!(address);
             input["Port"] = json!(required(attrs, "AWS_INSTANCE_PORT")?);
             let identifier = if let Some((mut old, state)) = previous.remove(instance) {
@@ -161,7 +194,9 @@ pub(crate) fn sync_checks(
                     checks.insert(instance.to_owned(), id);
                     continue;
                 }
-                health::update_config(db, ctx, &mut old, serde_json::from_str(&state)?, desired)?;
+                let mut state: Value = serde_json::from_str(&state)?;
+                state["CloudMapNamespace"] = json!(namespace);
+                health::update_config(db, ctx, &mut old, state, desired)?;
                 id
             } else {
                 let (_, _, created) = health::dispatch(db, ctx, &Method::POST,
@@ -169,20 +204,27 @@ pub(crate) fn sync_checks(
                     &json!({"CallerReference":uuid::Uuid::new_v4().to_string(),"HealthCheckConfig":input}))?;
                 let id = required(&created["HealthCheck"], "Id")?;
                 db.execute("UPDATE route53_health_checks SET document=json_set(document,'$.LinkedService.ServicePrincipal','servicediscovery.amazonaws.com'),
-                    internal=json_set(internal,'$.CloudMapService',?3,'$.CloudMapInstance',?4) WHERE account=?1 AND id=?2",
-                    params![ctx.account, id, sid, instance])?;
+                    internal=json_set(internal,'$.CloudMapService',?3,'$.CloudMapInstance',?4,'$.CloudMapNamespace',?5) WHERE account=?1 AND id=?2",
+                    params![ctx.account, id, sid, instance, namespace])?;
                 id.to_owned()
             };
-            db.execute("UPDATE discovery_instances SET health='HEALTHY' WHERE service=?1 AND id=?2",
-                params![sid, instance])?;
+            #[cfg(feature = "servicediscovery")]
+            if local {
+                db.execute("UPDATE discovery_instances SET health='HEALTHY' WHERE service=?1 AND id=?2",
+                    params![sid, instance])?;
+            }
             checks.insert(instance.to_owned(), identifier);
         }
     }
     for (instance, (check, _)) in previous {
         db.execute("DELETE FROM route53_health_checks WHERE account=?1 AND id=?2",
             params![ctx.account, required(&check, "Id")?])?;
-        db.execute("UPDATE discovery_instances SET health='UNKNOWN' WHERE service=?1 AND id=?2",
-            params![sid, instance])?;
+        #[cfg(feature = "servicediscovery")]
+        if local {
+            db.execute("UPDATE discovery_instances SET health='UNKNOWN' WHERE service=?1 AND id=?2",
+                params![sid, instance])?;
+        }
+        let _ = instance;
     }
     Ok(checks)
 }
@@ -309,6 +351,7 @@ fn apply_records(
     zone: &str,
     namespace: &str,
     input: &Value,
+    checks: &BTreeMap<&str, BTreeMap<String, String>>,
 ) -> Result<(), Error> {
     let (doc, _) = owned(db, ctx, zone, namespace)?;
     let mut replacements = Vec::new();
@@ -356,7 +399,7 @@ fn apply_records(
                 let map = raw
                     .as_object_mut()
                     .ok_or_else(|| invalid("Invalid managed DNS record"))?;
-                for key in ["Weight", "SetIdentifier", "MultiValueAnswer"] {
+                for key in ["Weight", "SetIdentifier", "MultiValueAnswer", "HealthCheckId"] {
                     map.remove(key);
                 }
                 let alias = raw.get("AliasTarget").is_some();
@@ -373,6 +416,9 @@ fn apply_records(
                 {
                     return Err(invalid("Invalid managed record name, type or value count"));
                 }
+                if !alias && let Some(check) = checks.get(sid).and_then(|ids| ids.get(instance)) {
+                    record["HealthCheckId"] = json!(check);
+                }
                 if policy != "SIMPLE" {
                     record["SetIdentifier"] = json!(instance);
                 }
@@ -382,6 +428,9 @@ fn apply_records(
                 if policy == "MULTIVALUE" {
                     record["MultiValueAnswer"] = json!(true);
                 }
+                // Managed checks use live Route 53 results. Never retain an old probe
+                // snapshot as custom health when the service removes its checks.
+                let health = if checks.contains_key(sid) { "UNKNOWN" } else { health };
                 records.push(json!({"record":record,"instance":instance,"health":health}));
             }
             if groups
@@ -459,6 +508,36 @@ pub async fn apply(
     tx.execute_batch("SAVEPOINT cloudmap_dns")?;
     let applied = (|| {
         let checked = checked?;
+        let mut checks = BTreeMap::new();
+        if let Some(services) = input.get("HealthChecks") {
+            let services = services.as_array().ok_or_else(|| invalid("HealthChecks must be an array"))?;
+            for service in services {
+                let sid = required(service, "ServiceId")?;
+                if sid.strip_prefix("srv-").is_none_or(|v| v.len() != 16 || !v.bytes().all(|b| b.is_ascii_hexdigit())) || checks.contains_key(sid) {
+                    return Err(invalid("Invalid or duplicate service ID"));
+                }
+                let config = service.get("Config").ok_or_else(|| invalid("Config is required"))?;
+                if !config.is_null() && !config.is_object() {
+                    return Err(invalid("Config must be an object or null"));
+                }
+                let instances = service["Instances"].as_array().ok_or_else(|| invalid("Instances must be an array"))?;
+                let ids = reconcile_checks(&tx, ctx, namespace, sid, config, instances, false)
+                    .map_err(|error| {
+                        if error.status == StatusCode::NOT_IMPLEMENTED {
+                            invalid(&error.message)
+                        } else {
+                            error
+                        }
+                    })?;
+                checks.insert(sid, ids);
+            }
+        }
+        if action == "HEALTH" {
+            if old_zone.is_some() {
+                return Err(invalid("HEALTH is only valid for HTTP namespaces"));
+            }
+            return Ok(None);
+        }
         let ttl = input["TTL"]
             .as_u64()
             .filter(|v| *v <= 2147483647)
@@ -483,7 +562,7 @@ pub async fn apply(
                     ttl,
                     checked.as_ref(),
                 )?;
-                apply_records(&tx, ctx, &zone, namespace, input)?;
+                apply_records(&tx, ctx, &zone, namespace, input, &checks)?;
                 Ok(Some(zone))
             }
             "UPDATE" => {
@@ -491,7 +570,7 @@ pub async fn apply(
                     .as_deref()
                     .ok_or_else(|| invalid("Namespace has no hosted zone"))?;
                 update_soa(&tx, ctx, zone, namespace, ttl)?;
-                apply_records(&tx, ctx, zone, namespace, input)?;
+                apply_records(&tx, ctx, zone, namespace, input, &checks)?;
                 Ok(Some(zone.to_owned()))
             }
             "DELETE" => {
@@ -507,10 +586,11 @@ pub async fn apply(
     let (zone, response) = match applied {
         Ok(zone) => {
             tx.execute_batch("RELEASE cloudmap_dns")?;
-            (
-                zone.clone(),
-                json!({"Revision":revision,"HostedZoneId":zone}),
-            )
+            let mut response = json!({"Revision":revision,"HostedZoneId":zone});
+            if input.get("HealthChecks").is_some() {
+                response["Health"] = namespace_health(&tx, ctx, namespace)?;
+            }
+            (zone, response)
         }
         Err(error) => {
             tx.execute_batch("ROLLBACK TO cloudmap_dns; RELEASE cloudmap_dns")?;
@@ -555,4 +635,34 @@ pub fn get_zone(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Er
     let zone = required(input, "HostedZoneId")?;
     let (_, internal) = owned(&*store.lock()?, ctx, zone, namespace)?;
     Ok(json!({"NamespaceArn":namespace,"HostedZoneId":zone,"VPCs":internal["VPCs"]}))
+}
+
+#[cfg(feature = "discovery")]
+fn namespace_health(db: &Connection, ctx: &Context, namespace: &str) -> Result<Value, Error> {
+    // Managed checks are endpoint probes and cannot be inverted or disabled.
+    let mut result = json!({});
+    let mut query = db.prepare_cached(
+        "SELECT json_extract(internal,'$.CloudMapService'),json_extract(internal,'$.CloudMapInstance'),
+                coalesce(json_extract(internal,'$.Healthy'),1)
+         FROM route53_health_checks WHERE account=?1 AND json_extract(internal,'$.CloudMapNamespace')=?2",
+    )?;
+    let mut rows = query.query(params![ctx.account, namespace])?;
+    while let Some(row) = rows.next()? {
+        let service: String = row.get(0)?;
+        let instance: String = row.get(1)?;
+        result[&service][&instance] = json!(if row.get::<_, bool>(2)? { "HEALTHY" } else { "UNHEALTHY" });
+    }
+    Ok(result)
+}
+
+/// Read the latest committed revision and the namespace's managed check status.
+#[cfg(feature = "discovery")]
+pub fn check_status(store: &Store, ctx: &Context, input: &Value) -> Result<Value, Error> {
+    let namespace = required(input, "NamespaceArn")?;
+    validate_namespace(ctx, namespace)?;
+    let db = store.lock()?;
+    let revision: Option<i64> = db.query_row(
+        "SELECT revision FROM route53_cloudmap_requests WHERE namespace=?1", [namespace], |r| r.get(0),
+    ).optional()?;
+    Ok(json!({"Revision":revision.unwrap_or(0),"Health":namespace_health(&db, ctx, namespace)?}))
 }

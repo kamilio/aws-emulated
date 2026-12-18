@@ -9,7 +9,7 @@ pub use gateway::instances as gateway_instances;
 pub use gateway::registry as ecs_registry;
 pub(crate) mod remote;
 #[cfg(feature = "discovery")]
-pub use remote::deliver;
+pub use remote::{deliver, refresh_health};
 pub(crate) mod instances;
 pub(crate) mod limits;
 mod namespaces;

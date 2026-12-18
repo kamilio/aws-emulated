@@ -124,7 +124,7 @@ pub(super) fn handle(
                 ));
             }
             let id = required(&doc, "Id")?;
-            if !remote::is_remote(db, id)? {
+            if doc["Type"] == "HTTP" || !remote::is_remote(db, id)? {
                 if let Some(zone) = doc["Properties"]["DnsProperties"]["HostedZoneId"].as_str() {
                     #[cfg(feature = "route53")]
                     crate::route53::cloudmap::delete_zone(db, ctx, zone, required(&doc, "Arn")?)?;
