@@ -111,7 +111,7 @@ pub(super) async fn call(
 }
 
 // Persist only receipt metadata; the queue remains the owner of encrypted bodies.
-fn save(store: &Store, job: &Mapping, discarded: &[Value], claimed: bool) -> Result<bool, Error> {
+fn save(store: &Store, job: &Mapping, discarded: &[Value], polled: Option<usize>, claimed: bool) -> Result<bool, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     if !current(&tx, job)? {
@@ -121,7 +121,7 @@ fn save(store: &Store, job: &Mapping, discarded: &[Value], claimed: bool) -> Res
             &job.ctx,
             &job.id,
             job.queue_remote,
-            required(&job.document, "EventSourceArn")?,
+            &job.document,
             discarded,
             &ids(discarded),
             Some(0),
@@ -134,11 +134,17 @@ fn save(store: &Store, job: &Mapping, discarded: &[Value], claimed: bool) -> Res
         &job.ctx,
         &job.id,
         job.queue_remote,
-        required(&job.document, "EventSourceArn")?,
+        &job.document,
         discarded,
         &HashSet::new(),
         None,
     )?;
+    if let Some(count) = polled.filter(|_| event_counts(&job.document)) {
+        metric(&tx, &job.ctx, &job.id, "PolledEventCount", count)?;
+        if count > 0 && job.document.get("FilterCriteria").is_some() {
+            metric(&tx, &job.ctx, &job.id, "FilteredOutEventCount", discarded.len())?;
+        }
+    }
     let pending = job
         .pending
         .iter()
@@ -198,7 +204,7 @@ pub(in crate::lambda::mappings) async fn run(
     if job.pending.is_empty() {
         job.window_started = None;
     }
-    if !save(store, job, &[], true)? {
+    if !save(store, job, &[], None, true)? {
         return Ok(());
     }
     let mut full = false;
@@ -223,7 +229,7 @@ pub(in crate::lambda::mappings) async fn run(
         let result=call(store,&job.ctx,job.queue_remote,"ReceiveLambdaMessages",&json!({"SourceARN":source,"Bytes":(6*1024*1024usize).saturating_sub(size),"MaxNumberOfMessages":(batch-job.pending.len()).min(10),"VisibilityTimeout":timeout+window as i64+30}),#[cfg(feature = "discovery")] services).await?;
         full = result["Full"] == true;
         let messages = result["Messages"].as_array().cloned().unwrap_or_default();
-        let empty = messages.is_empty();
+        let polled = messages.len();
         let mut discarded = Vec::new();
         for message in messages {
             if filters::sqs(&patterns, record(&message, &source, &job.ctx.region)) {
@@ -238,10 +244,10 @@ pub(in crate::lambda::mappings) async fn run(
         if !job.pending.is_empty() && job.window_started.is_none() {
             job.window_started = Some(now());
         }
-        if !save(store, job, &discarded, true)? {
+        if !save(store, job, &discarded, Some(polled), true)? {
             return Ok(());
         }
-        if empty {
+        if polled == 0 {
             break;
         }
     }
@@ -250,7 +256,7 @@ pub(in crate::lambda::mappings) async fn run(
             || job.pending.len() >= batch
             || window == 0.0
             || job.window_started.is_some_and(|t| now() - t >= window));
-    if !save(store, job, &[], ready)? || !ready {
+    if !save(store, job, &[], None, ready)? || !ready {
         return Ok(());
     }
     let (function, code, _) = {
@@ -287,12 +293,25 @@ pub(in crate::lambda::mappings) async fn run(
         false,
         &request,
         None,
-        || Ok(()),
+        || {
+            if event_counts(&job.document) {
+                metric(&*store.lock()?, &job.ctx, &job.id, "InvokedEventCount", job.pending.len())?;
+            }
+            Ok(())
+        },
     );
     tokio::pin!(invocation);
     let output = loop {
         tokio::select! {
-            output=&mut invocation=>break output?,
+            output=&mut invocation=>match output {
+                Ok(output) => break output,
+                Err(error) => {
+                    if event_counts(&job.document) {
+                        metric(&*store.lock()?, &job.ctx, &job.id, "FailedInvokeEventCount", job.pending.len())?;
+                    }
+                    return Err(error);
+                }
+            },
             _=tokio::time::sleep(Duration::from_secs(5))=>{
                 let receipts=job.pending.iter().map(|m|json!({"MessageId":m["MessageId"],"ReceiptHandle":m["ReceiptHandle"]})).collect::<Vec<_>>();
                 if let Err(error)=call(store,&job.ctx,job.queue_remote,"SettleLambdaMessages",&json!({"SourceARN":source,"Messages":receipts,"Retained":ids(&job.pending),"VisibilityTimeout":timeout+30}),#[cfg(feature = "discovery")] services).await {
@@ -315,12 +334,15 @@ pub(in crate::lambda::mappings) async fn run(
     };
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    if event_counts(&job.document) && !failed.is_empty() {
+        metric(&tx, &job.ctx, &job.id, "FailedInvokeEventCount", failed.len())?;
+    }
     enqueue(
         &tx,
         &job.ctx,
         &job.id,
         job.queue_remote,
-        &source,
+        &job.document,
         &job.pending,
         &failed,
         None,

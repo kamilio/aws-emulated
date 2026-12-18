@@ -192,7 +192,7 @@ pub mod scheduler;
 
 #[cfg(feature = "stepfunctions")]
 pub mod stepfunctions;
-#[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs", feature = "kinesis", feature = "s3", feature = "autoscaling"))]
+#[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs", feature = "kinesis", feature = "s3", feature = "autoscaling", feature = "lambda"))]
 pub mod service_metrics;
 
 #[cfg(feature = "apigateway")]

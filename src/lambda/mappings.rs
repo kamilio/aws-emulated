@@ -380,21 +380,16 @@ fn queue_configuration(
             )));
         }
     }
-    for (field, child) in [
-        ("MetricsConfig", "Metrics"),
-        ("SourceAccessConfigurations", ""),
-    ] {
-        if let Some(value) = input.get(field) {
-            let value = if child.is_empty() {
-                value
-            } else {
-                &value[child]
-            };
-            if !value.is_null() && value.as_array().is_none_or(|v| !v.is_empty()) {
-                return Err(Error::unsupported(&format!(
-                    "SQS event-source mapping {field}"
-                )));
-            }
+    if input.get("SourceAccessConfigurations")
+        .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return Err(Error::unsupported("SQS event-source mapping SourceAccessConfigurations"));
+    }
+    if let Some(config) = input.get("MetricsConfig") {
+        let metrics = config["Metrics"].as_array()
+            .ok_or_else(|| invalid("MetricsConfig.Metrics must be an array"))?;
+        if metrics.len() > 1 || metrics.iter().any(|m| m != "EventCount") {
+            return Err(invalid("SQS mappings support only EventCount metrics"));
         }
     }
     if input.get("KMSKeyArn").is_some_and(|v| v != "") {
@@ -412,6 +407,7 @@ fn queue_configuration(
         "EventSourceArn",
         "BatchSize",
         "MaximumBatchingWindowInSeconds",
+        "MetricsConfig",
         "FunctionResponseTypes",
     ] {
         if let Some(value) = input.get(field) {

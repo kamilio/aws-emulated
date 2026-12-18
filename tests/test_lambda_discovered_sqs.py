@@ -82,18 +82,28 @@ def test_native_envelope_partial_failures_logs_and_separate_restarts(source,serv
         assert not db.execute("SELECT name FROM sqlite_master WHERE name IN ('queues','messages','sqs_keys','logs_groups')").fetchall()
 
 
-def test_queue_acknowledgement_checkpoint_replay_does_not_reinvoke(source):
+@pytest.mark.parametrize('metrics', [False, True])
+def test_queue_acknowledgement_checkpoint_replay_does_not_reinvoke(source,services,metrics):
     s=source
+    if metrics:
+        from test_lambda_sqs_metrics import points
+        cw=client(services('cloudwatch')[1],'cloudwatch')
     with sqlite3.connect(s.database) as db:db.execute("CREATE TRIGGER fail_ack BEFORE DELETE ON lambda_sqs_settlements BEGIN SELECT RAISE(ABORT,'ack checkpoint failed'); END")
-    attach(s,BatchSize=1)
+    options={'MetricsConfig':{'Metrics':['EventCount']}} if metrics else {}
+    mapping=attach(s,BatchSize=1,**options)
     message=send(s,'only one successful invocation')
     assert receive(s.sqs,s.audit)['records'][0]['messageId']==message
     wait_empty(s.sqs,s.queue);until(lambda:acknowledgements(s)==1)
+    if metrics:
+        assert not points(cw,mapping['UUID'],'DeletedEventCount')
     s.process.kill();s.process.wait(timeout=15)
     with sqlite3.connect(s.database) as db:db.execute('DROP TRIGGER fail_ack')
     s.process,_,_=s.restart();until(lambda:acknowledgements(s)==0)
     assert not s.sqs.receive_message(QueueUrl=s.audit,WaitTimeSeconds=2).get('Messages')
     with sqlite3.connect(s.qd) as db:assert db.execute('SELECT count(*) FROM sqs_lambda_settlements').fetchone()[0]==1
+    if metrics:
+        for metric in ['PolledEventCount','InvokedEventCount','DeletedEventCount']:
+            until(lambda:sum(p['Sum'] for p in points(cw,mapping['UUID'],metric))==1)
 
 
 def test_pending_encrypted_body_outage_and_deleted_mapping_release(source,services):
@@ -324,3 +334,23 @@ def test_ten_thousand_record_configuration_across_independent_processes(source):
         received.extend(batch['ids'])
     assert received==sent
     wait_empty(s.sqs,s.queue)
+
+
+def test_handler_deleted_message_does_not_count_as_poller_deletion(source, services):
+    from test_lambda_sqs_metrics import points
+    s = source
+    cw = client(services('cloudwatch')[1], 'cloudwatch')
+    mapping = attach(s, Enabled=False, BatchSize=1, MetricsConfig={'Metrics': ['EventCount']})
+    message = send(s, 'application deletes receipt')
+    with cw_delay(s, services, 'SettleLambdaMessages', service='sqs', before=True,
+                  first_only=True) as (entered, release, _):
+        s.api.update_event_source_mapping(UUID=mapping['UUID'], Enabled=True)
+        record = receive(s.sqs, s.audit)['records'][0]
+        assert record['messageId'] == message
+        assert entered.wait(5)
+        s.sqs.delete_message(QueueUrl=s.queue, ReceiptHandle=record['receiptHandle'])
+        release.set()
+        until(lambda: acknowledgements(s) == 0)
+    samples = until(lambda: points(cw, mapping['UUID'], 'DeletedEventCount'))
+    assert sum(p['Sum'] for p in samples) == 0
+    assert sum(p['SampleCount'] for p in samples) == 1

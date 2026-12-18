@@ -32,12 +32,24 @@ pub(super) fn attributes(
     }
 }
 
+fn event_counts(document: &Value) -> bool {
+    document["MetricsConfig"]["Metrics"][0] == "EventCount"
+}
+
+fn metric(db: &Connection, ctx: &Context, id: &str, name: &str, count: usize) -> Result<(), Error> {
+    crate::service_metrics::enqueue(db, ctx, &json!({
+        "Namespace":"AWS/Lambda",
+        "MetricData":[{"MetricName":name,"Timestamp":now(),"Value":count,"Unit":"Count",
+            "Dimensions":[{"Name":"EventSourceMappingUUID","Value":id}]}]
+    }))
+}
+
 pub(super) fn enqueue(
     db: &Connection,
     ctx: &Context,
     mapping: &str,
     remote: bool,
-    source: &str,
+    document: &Value,
     messages: &[Value],
     retained: &HashSet<String>,
     visibility: Option<i64>,
@@ -45,6 +57,7 @@ pub(super) fn enqueue(
     if messages.is_empty() {
         return Ok(());
     }
+    let source = required(document, "EventSourceArn")?;
     let id = uuid::Uuid::new_v4().to_string();
     let messages = messages
         .iter()
@@ -52,6 +65,10 @@ pub(super) fn enqueue(
         .collect::<Vec<_>>();
     let mut input =
         json!({"RequestId":id,"SourceARN":source,"Messages":messages,"Retained":retained});
+    // Preserve opt-in across mapping updates and acknowledgement retries.
+    if event_counts(document) && messages.len() > retained.len() {
+        input["MetricMapping"] = json!(mapping);
+    }
     if let Some(principal) = principal(ctx) {
         input["ExecutionPrincipal"] = principal;
     }
@@ -93,7 +110,7 @@ pub(super) fn release(db: &Connection, id: &str, document: &Value) -> Result<(),
         &ctx,
         id,
         remote(db, id)?,
-        required(document, "EventSourceArn")?,
+        document,
         &pending,
         &ids(&pending),
         Some(0),
@@ -117,7 +134,7 @@ pub(super) fn stale(db: &Connection, job: &Mapping) -> Result<(), Error> {
         &job.ctx,
         &job.id,
         job.queue_remote,
-        required(&job.document, "EventSourceArn")?,
+        &job.document,
         &job.pending,
         &ids(&job.pending),
         Some(0),
@@ -163,32 +180,40 @@ pub async fn deliver_settlements(
             identity: None,
             access_key: String::new(),
         };
+        let mut input: Value = serde_json::from_str(&input)?;
+        let mapping = input.as_object_mut().expect("settlement").remove("MetricMapping");
         let result = delivery::call(
             store,
             &ctx,
             remote,
             "SettleLambdaMessages",
-            &serde_json::from_str(&input)?,
+            &input,
             #[cfg(feature = "discovery")]
             services,
         )
         .await;
-        let db = store.lock()?;
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        if let Some(id) = mapping.as_ref().and_then(Value::as_str) {
+            let deleted = result.as_ref().ok().and_then(|v| v["DeletedCount"].as_u64()).unwrap_or(0);
+            metric(&tx, &ctx, id, "DeletedEventCount", deleted as usize)?;
+        }
         match result {
             Ok(_) => {
-                db.execute("DELETE FROM lambda_sqs_settlements WHERE id=?1", [id])?;
+                tx.execute("DELETE FROM lambda_sqs_settlements WHERE id=?1", [id])?;
             }
             Err(error) if error.code == "QueueDoesNotExist" => {
-                db.execute("DELETE FROM lambda_sqs_settlements WHERE id=?1", [id])?;
+                tx.execute("DELETE FROM lambda_sqs_settlements WHERE id=?1", [id])?;
             }
             Err(error) => {
-                db.execute(
+                tx.execute(
                     "UPDATE lambda_sqs_settlements SET next_poll=?1 WHERE id=?2",
                     params![now() + 1.0, id],
                 )?;
                 tracing::debug!(%error,"Independent SQS acknowledgement will retry");
             }
         }
+        tx.commit()?;
     }
     Ok(())
 }

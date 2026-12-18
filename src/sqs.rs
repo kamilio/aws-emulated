@@ -1802,8 +1802,9 @@ pub(crate) fn settle_lambda_batch(
     messages: &[Value],
     retained: &HashSet<String>,
     visibility_seconds: Option<i64>,
-) -> Result<(), Error> {
+) -> Result<i64, Error> {
     let (_, queue) = queue_from_arn(db, arn)?;
+    let mut deleted = 0;
     for message in messages {
         let receipt = required(message, "ReceiptHandle")?;
         let result = if retained.contains(required(message, "MessageId")?) {
@@ -1832,7 +1833,7 @@ pub(crate) fn settle_lambda_batch(
             }
             result
         } else {
-            delete(db, &queue, &json!({"ReceiptHandle":receipt}))
+            delete(db, &queue, &json!({"ReceiptHandle":receipt})).inspect(|_| deleted += 1)
         };
         match result {
             Ok(_) => {}
@@ -1840,7 +1841,7 @@ pub(crate) fn settle_lambda_batch(
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    Ok(deleted)
 }
 
 #[cfg(feature = "stepfunctions")]

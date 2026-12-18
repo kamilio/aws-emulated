@@ -91,33 +91,33 @@ fn handle_prepared(
                 .transpose()?;
             let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(input)?));
             if let Some(request) = request {
-                let saved: Option<(String, String, String)> = tx
+                let saved: Option<(String, String, String, i64)> = tx
                     .query_row(
-                        "SELECT account,region,fingerprint FROM sqs_lambda_settlements WHERE id=?1",
+                        "SELECT account,region,fingerprint,deleted_count FROM sqs_lambda_settlements WHERE id=?1",
                         [request],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;
-                if let Some((account, region, old)) = saved {
+                if let Some((account, region, old, deleted)) = saved {
                     if account != ctx.account || region != ctx.region || old != fingerprint {
                         return Err(Error::new(
                             "InvalidParameterValue",
                             "Settlement request ID was reused with different input",
                         ));
                     }
-                    return Ok(json!({}));
+                    return Ok(json!({"DeletedCount":deleted}));
                 }
             }
-            settle_lambda_batch(&tx, arn, records, &retained, visibility)?;
+            let deleted = settle_lambda_batch(&tx, arn, records, &retained, visibility)?;
             if let Some(request) = request {
-                tx.execute("INSERT INTO sqs_lambda_settlements(id,account,region,fingerprint,applied) VALUES(?1,?2,?3,?4,?5)",params![request,ctx.account,ctx.region,fingerprint,now()])?;
+                tx.execute("INSERT INTO sqs_lambda_settlements(id,account,region,fingerprint,applied,deleted_count) VALUES(?1,?2,?3,?4,?5,?6)",params![request,ctx.account,ctx.region,fingerprint,now(),deleted])?;
                 // No SQS message survives the maximum fourteen-day retention period.
                 tx.execute(
                     "DELETE FROM sqs_lambda_settlements WHERE applied<?1",
                     [now() - 1_209_600_000],
                 )?;
             }
-            json!({})
+            json!({"DeletedCount":deleted})
         }
         _ => return Err(Error::unsupported("SQS Lambda source operation")),
     };

@@ -1755,7 +1755,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS messages_receive ON messages(queue, sequence, available, group_id, receipt);
             CREATE INDEX IF NOT EXISTS messages_expiry ON messages(queue, expires);
             DROP INDEX IF EXISTS messages_queue;
-            CREATE TABLE IF NOT EXISTS sqs_lambda_settlements(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,fingerprint TEXT NOT NULL,applied INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS sqs_lambda_settlements(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,fingerprint TEXT NOT NULL,applied INTEGER NOT NULL,deleted_count INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS sqs_lambda_settlement_expiry ON sqs_lambda_settlements(applied);
             CREATE TABLE IF NOT EXISTS sqs_metric_clock(id INTEGER PRIMARY KEY CHECK(id=1),slot INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS sqs_receive_attempts (
@@ -1794,6 +1794,9 @@ impl Store {
         {
             #[cfg(any(feature = "kms", feature = "discovery"))]
             crate::sqs::data_keys::init(&connection)?;
+            if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sqs_lambda_settlements') WHERE name='deleted_count')",[],|r|r.get::<_,bool>(0))? {
+                connection.execute("ALTER TABLE sqs_lambda_settlements ADD COLUMN deleted_count INTEGER NOT NULL DEFAULT 0",[])?;
+            }
             if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('queues') WHERE name='identity')",[],|r|r.get::<_,bool>(0))? {
                 connection.execute_batch("BEGIN;
                     ALTER TABLE queues ADD COLUMN identity TEXT NOT NULL DEFAULT '';
@@ -2798,7 +2801,7 @@ impl Store {
                 connection.execute("ALTER TABLE stepfunctions_callbacks ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 31536000", [])?;
             }
         }
-        #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs", feature = "kinesis", feature = "s3", feature = "autoscaling"))]
+        #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs", feature = "kinesis", feature = "s3", feature = "autoscaling", feature = "lambda"))]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS service_metric_owners (
             account TEXT NOT NULL, region TEXT NOT NULL, namespace TEXT NOT NULL, remote INTEGER NOT NULL,
             PRIMARY KEY(account,region,namespace)
