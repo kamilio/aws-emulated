@@ -199,10 +199,12 @@ fn handle_prepared(
     }
     let website_bucket = website::bucket(uri, headers);
     let result = if let Some(bucket) = website_bucket {
-        expire(store).and_then(|_| website::dispatch(store, &ctx, bucket, method, uri, headers))
+        lifecycle::expire_bucket(store, bucket).and_then(|_| website::dispatch(store, &ctx, bucket, method, uri, headers))
     } else {
         ctx.resolve_credentials(store, headers, uri).and_then(|_| {
-            expire(store)?;
+            if prepared.is_none() {
+                lifecycle::expire_request(store, &ctx, uri, headers)?;
+            }
             if header(headers, "content-encoding")
                 .split(',')
                 .any(|value| value.trim().eq_ignore_ascii_case("aws-chunked"))

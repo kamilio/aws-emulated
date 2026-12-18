@@ -15,24 +15,20 @@ pub(super) fn access(
     }
     Ok(())
 }
-pub(super) fn sweep(db: &Connection) -> Result<usize, Error> {
-    let buckets = {
-        let mut statement =
-            db.prepare("SELECT name,configuration FROM s3_buckets WHERE coalesce(json_extract(configuration,'$.tieringScannedAt'),0)<?1 AND EXISTS(SELECT 1 FROM s3_objects WHERE bucket=s3_buckets.name AND deleted=0 AND coalesce(size,length(body))>=131072 AND json_extract(headers,'$.\"x-amz-storage-class\"')='INTELLIGENT_TIERING') ORDER BY coalesce(json_extract(configuration,'$.tieringScannedAt'),0),name LIMIT 16")?;
-        statement
-            .query_map([now()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-    };
+pub(super) fn sweep(
+    db: &Connection,
+    bucket: &str,
+    config: &mut Value,
+    limit: usize,
+) -> Result<usize, Error> {
     let mut changed = 0;
-    for (bucket, raw) in buckets {
-        let mut config: Value = serde_json::from_str(&raw)?;
+    if config["tieringScannedAt"].as_i64().unwrap_or(0) < now() {
+        let limit = limit.min(256);
         let cursor = config["tieringCursor"].as_i64().unwrap_or(0);
         let rows = {
-            let mut statement=db.prepare("SELECT id,key,coalesce(accessed,modified),tags,access_tier FROM s3_objects WHERE bucket=?1 AND id>?2 AND deleted=0 AND coalesce(size,length(body))>=131072 AND json_extract(headers,'$.\"x-amz-storage-class\"')='INTELLIGENT_TIERING' ORDER BY id LIMIT 256")?;
+            let mut statement=db.prepare("SELECT id,key,coalesce(accessed,modified),tags,access_tier FROM s3_objects WHERE bucket=?1 AND id>?2 AND deleted=0 AND coalesce(size,length(body))>=131072 AND json_extract(headers,'$.\"x-amz-storage-class\"')='INTELLIGENT_TIERING' ORDER BY id LIMIT ?3")?;
             statement
-                .query_map(params![bucket, cursor], |r| {
+                .query_map(params![bucket, cursor, limit as i64], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
@@ -43,7 +39,10 @@ pub(super) fn sweep(db: &Connection) -> Result<usize, Error> {
                 })?
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let next = if rows.len() == 256 {
+        if rows.is_empty() && cursor == 0 {
+            return Ok(0);
+        }
+        let next = if rows.len() == limit {
             rows.last().unwrap().0
         } else {
             0
@@ -104,7 +103,15 @@ pub(super) fn sweep(db: &Connection) -> Result<usize, Error> {
                 )?;
                 if archived(Some(target)) {
                     let (version,size,etag):(String,i64,String)=db.query_row("SELECT version,coalesce(size,length(body)),etag FROM s3_objects WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-                    notifications::emit(db,&bucket,&key,&config,"IntelligentTiering",&version,Some((size as usize,&etag)))?;
+                    notifications::emit(
+                        db,
+                        bucket,
+                        &key,
+                        config,
+                        "IntelligentTiering",
+                        &version,
+                        Some((size as usize, &etag)),
+                    )?;
                 }
             }
         }

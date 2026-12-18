@@ -412,29 +412,82 @@ pub(super) fn header(
     }))
 }
 
+const BATCH: usize = 1000;
+
 /// Apply up to 1,000 lifecycle deletions, transitions and aborts with their notifications.
 /// The standalone server runs this each second; embedded S3 also runs it on API access.
 pub fn expire(store: &Store) -> Result<usize, Error> {
-    let mut db = store.lock()?;
-    let tx = db.transaction()?;
     let buckets = {
-        let mut stmt=tx.prepare("SELECT name,configuration FROM s3_buckets WHERE json_type(configuration,'$.lifecycle')='text' ORDER BY name")?;
-        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        let db = store.lock()?;
+        let mut stmt = db.prepare_cached("SELECT name FROM s3_buckets WHERE json_type(configuration,'$.lifecycle')='text'
+            UNION SELECT name FROM (SELECT name FROM s3_buckets WHERE coalesce(json_extract(configuration,'$.tieringScannedAt'),0)<?1 AND EXISTS(SELECT 1 FROM s3_objects WHERE bucket=s3_buckets.name AND deleted=0 AND coalesce(size,length(body))>=131072 AND json_extract(headers,'$.\"x-amz-storage-class\"')='INTELLIGENT_TIERING') ORDER BY coalesce(json_extract(configuration,'$.tieringScannedAt'),0),name LIMIT 16) ORDER BY name")?;
+        stmt.query_map([now()], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?
     };
-    let at = now();
-    let mut count = tiering::sweep(&tx)?;
-    for (bucket, configuration) in buckets {
-        let config: Value = serde_json::from_str(&configuration)?;
-        let rules = parse(
-            config["lifecycle"]
-                .as_str()
-                .expect("lifecycle config")
-                .as_bytes(),
-        )?;
+    let mut count = 0;
+    let mut failure = None;
+    for bucket in buckets {
+        // Roll back failed notifications and object mutations together. Other
+        // buckets can still make progress and the next tick retries the failure.
+        match sweep_bucket(store, &bucket, BATCH - count) {
+            Ok(n) => count += n,
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+        if count == BATCH {
+            break;
+        }
+    }
+    failure.map_or(Ok(count), Err)
+}
+
+pub(super) fn expire_request(
+    store: &Store,
+    ctx: &Context,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<(), Error> {
+    if control::is_request(uri, headers) {
+        return Ok(());
+    }
+    let path = decode(uri.path().strip_prefix('/').unwrap_or_default())?;
+    let (bucket, _) = bucket_key(ctx, &path, headers)?;
+    if headers.contains_key("x-amz-copy-source") {
+        let (source, _, _) = copy_location(headers)?;
+        if source != bucket {
+            expire_bucket(store, &source)?;
+        }
+    }
+    expire_bucket(store, bucket)
+}
+
+pub(super) fn expire_bucket(store: &Store, bucket: &str) -> Result<(), Error> {
+    sweep_bucket(store, bucket, BATCH).map(|_| ())
+}
+
+fn sweep_bucket(store: &Store, bucket: &str, limit: usize) -> Result<usize, Error> {
+    if bucket.is_empty() {
+        return Ok(0);
+    }
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    let raw: Option<String> = tx
+        .prepare_cached("SELECT configuration FROM s3_buckets WHERE name=?1")?
+        .query_row([bucket], |row| row.get(0))
+        .optional()?;
+    let Some(raw) = raw else { return Ok(0) };
+    let mut config: Value = serde_json::from_str(&raw)?;
+    let mut count = tiering::sweep(&tx, bucket, &mut config, limit)?;
+    'lifecycle: {
+        let Some(xml) = config["lifecycle"].as_str() else {
+            break 'lifecycle;
+        };
+        let at = now();
+        let rules = parse(xml.as_bytes())?;
         let rules = rules.iter().filter(|rule| rule.enabled).collect::<Vec<_>>();
-        if rules.is_empty() {
-            continue;
+        if rules.is_empty() || count >= limit {
+            break 'lifecycle;
         }
         let keys = if rules.iter().any(|rule| {
             matches!(rule.expiration, Some(Expiration::Date(date)) if date <= at)
@@ -445,7 +498,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
         }) {
             let mut stmt =
                 tx.prepare("SELECT DISTINCT key FROM s3_objects WHERE bucket=?1 ORDER BY key")?;
-            stmt.query_map([&bucket], |r| r.get::<_, String>(0))?
+            stmt.query_map([bucket], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             // Read only indexed candidate keys before loading version metadata, which
@@ -479,7 +532,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
             {
                 let mut stmt =
                     tx.prepare("SELECT key FROM s3_objects WHERE bucket=?1 AND deleted=1")?;
-                for key in stmt.query_map([&bucket], |r| r.get::<_, String>(0))? {
+                for key in stmt.query_map([bucket], |r| r.get::<_, String>(0))? {
                     keys.insert(key?);
                 }
             }
@@ -490,7 +543,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                 let mut stmt = tx.prepare(
                     "SELECT key FROM s3_objects WHERE bucket=?1 AND noncurrent_at IS NOT NULL",
                 )?;
-                for key in stmt.query_map([&bucket], |r| r.get::<_, String>(0))? {
+                for key in stmt.query_map([bucket], |r| r.get::<_, String>(0))? {
                     keys.insert(key?);
                 }
             } else if let Some(days) = rules
@@ -544,17 +597,17 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                         break;
                     }
                 }
-                if count >= 1000 {
+                if count >= limit {
                     break;
                 }
-                let Some(object) = load_object(&tx, &bucket, &key, Some(version), false, None)?
+                let Some(object) = load_object(&tx, bucket, &key, Some(version), false, None)?
                 else {
                     continue;
                 };
                 if due {
                     match object_lock::protect(&object, false) {
                         Ok(()) => {
-                            delete_object(&tx, &bucket, &key, Some(version), &config, false, true)?;
+                            delete_object(&tx, bucket, &key, Some(version), &config, false, true)?;
                             count += 1;
                             continue;
                         }
@@ -574,7 +627,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                     )?
                 {
                     count += usize::from(transitions::apply(
-                        &tx, &bucket, &key, &config, &object, class,
+                        &tx, bucket, &key, &config, &object, class,
                     )?);
                 }
             }
@@ -603,8 +656,8 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                         }
                     }
                 }
-                if count < 1000 {
-                    let object = load_object(&tx, &bucket, &key, Some(version), false, None)?
+                if count < limit {
+                    let object = load_object(&tx, bucket, &key, Some(version), false, None)?
                         .expect("selected version");
                     let transition = if *deleted {
                         None
@@ -618,7 +671,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                     if transition_wins {
                         count += usize::from(transitions::apply(
                             &tx,
-                            &bucket,
+                            bucket,
                             &key,
                             &config,
                             &object,
@@ -627,7 +680,7 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                     } else if !expiry.is_empty() {
                         delete_object(
                             &tx,
-                            &bucket,
+                            bucket,
                             &key,
                             if *deleted { Some(version) } else { None },
                             &config,
@@ -638,15 +691,15 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
                     }
                 }
             }
-            if count >= 1000 {
+            if count >= limit {
                 break;
             }
         }
-        if count >= 1000 {
-            break;
+        if count >= limit {
+            break 'lifecycle;
         }
         let Some(days) = rules.iter().filter_map(|rule| rule.abort).min() else {
-            continue;
+            break 'lifecycle;
         };
         let before = (at.div_euclid(86400) - days) * 86400;
         let uploads = {
@@ -670,13 +723,10 @@ pub fn expire(store: &Store) -> Result<usize, Error> {
             }) {
                 tx.execute("DELETE FROM s3_uploads WHERE id=?1", [id])?;
                 count += 1;
-                if count >= 1000 {
+                if count >= limit {
                     break;
                 }
             }
-        }
-        if count >= 1000 {
-            break;
         }
     }
     tx.commit()?;

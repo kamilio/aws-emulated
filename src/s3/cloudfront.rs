@@ -464,7 +464,7 @@ pub(super) fn handle(store: &Store, ctx: &Context, body: &[u8]) -> Response {
         Err(_) => return error_response(invalid("Invalid CloudFront origin request")),
     };
     let result = (|| {
-        expire(store)?;
+        lifecycle::expire_bucket(store, value(&input, "Bucket"))?;
         let mut viewer = viewer(&input)?;
         if let Some((ctx, headers, uri)) = &mut viewer {
             ctx.resolve_credentials(store, headers, uri)?;
@@ -481,7 +481,7 @@ pub async fn read(
     input: &Value,
 ) -> Response {
     let result = async {
-        expire(store)?;
+        lifecycle::expire_bucket(store, value(input, "Bucket"))?;
         let mut viewer = viewer(input)?;
         if let Some((ctx, headers, uri)) = &mut viewer {
             ctx.resolve_credentials_discovered(store, services, headers, uri)

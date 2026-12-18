@@ -192,21 +192,26 @@ def test_transition_write_and_notification_failures_roll_back_atomically(emulato
     api.put_bucket_notification_configuration(Bucket=name,NotificationConfiguration={'QueueConfigurations':[configuration('arn:aws:sqs:us-east-1:000000000000:transitions',events=['s3:LifecycleTransition'])],'EventBridgeConfiguration':{}},SkipDestinationValidation=True)
     api.put_object(Bucket=name,Key='data',Body=b'preserved');age(database,name,200)
     with sqlite3.connect(database) as db:
-        db.execute('DELETE FROM s3_notifications')
+        # The delivery worker can drain the outbox between assertions. Capture
+        # each insert in the same transaction so failed writes roll back too.
+        db.execute('CREATE TABLE committed_events(document TEXT NOT NULL)')
+        db.execute('CREATE TRIGGER capture_transition AFTER INSERT ON s3_notifications '
+                   'BEGIN INSERT INTO committed_events VALUES(NEW.document); END')
         db.execute("CREATE TRIGGER fail_transition BEFORE UPDATE OF headers ON s3_objects BEGIN SELECT RAISE(ABORT,'injected transition failure'); END")
     configure(api,name,rule(filter={'ObjectSizeGreaterThan':0},Transitions=[{'Days':1,'StorageClass':'GLACIER'}]))
     rejected('InternalError',api.list_objects_v2,Bucket=name)
     with sqlite3.connect(database) as db:
         assert 'x-amz-storage-class' not in json.loads(db.execute('SELECT headers FROM s3_objects').fetchone()[0])
-        assert db.execute('SELECT count(*) FROM s3_notifications').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM committed_events').fetchone()[0]==0
         db.execute('DROP TRIGGER fail_transition')
         db.execute("CREATE TRIGGER fail_transition BEFORE INSERT ON s3_notifications BEGIN SELECT RAISE(ABORT,'injected notification failure'); END")
     rejected('InternalError',api.list_objects_v2,Bucket=name)
     with sqlite3.connect(database) as db:
         assert 'x-amz-storage-class' not in json.loads(db.execute('SELECT headers FROM s3_objects').fetchone()[0])
+        assert db.execute('SELECT count(*) FROM committed_events').fetchone()[0]==0
         db.execute('DROP TRIGGER fail_transition')
     assert classes(api,name)=={'data':'GLACIER'}
-    with sqlite3.connect(database) as db:events=[json.loads(r[0]) for r in db.execute('SELECT document FROM s3_notifications')]
+    with sqlite3.connect(database) as db:events=[json.loads(r[0]) for r in db.execute('SELECT document FROM committed_events')]
     assert len(events)==2
     event=next(e for e in events if 'Records' in e)['Records'][0]
     assert event['eventName']=='LifecycleTransition' and event['eventVersion']=='2.3'
@@ -216,7 +221,7 @@ def test_transition_write_and_notification_failures_roll_back_atomically(emulato
     assert bridge['detail-type']=='Object Storage Class Changed'
     assert bridge['detail']['destination-storage-class']=='GLACIER' and 'deletion-type' not in bridge['detail']
     assert classes(api,name)=={'data':'GLACIER'}
-    with sqlite3.connect(database) as db:assert db.execute('SELECT count(*) FROM s3_notifications').fetchone()[0]==2
+    with sqlite3.connect(database) as db:assert db.execute('SELECT count(*) FROM committed_events').fetchone()[0]==2
 
 
 def test_encrypted_transition_and_durable_delivery_to_independent_sqs(services,name):

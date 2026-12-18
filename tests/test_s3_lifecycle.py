@@ -299,6 +299,43 @@ def test_s3_lifecycle_failed_notification_rolls_back_expiration_and_aging(emulat
     assert len(s3.list_object_versions(Bucket=name)['DeleteMarkers'])==1
 
 
+def test_s3_lifecycle_notification_failure_isolated_across_buckets_and_restart(emulator,name):
+    process,endpoint,database=emulator()
+    failing=name+'-a-failing';healthy=name+'-z-healthy'
+    s3=setup(endpoint,failing,'Enabled');setup(endpoint,healthy)
+    sqs=client(endpoint,'sqs');_,arn=queue(sqs,name)
+    s3.put_bucket_notification_configuration(Bucket=failing,NotificationConfiguration={'QueueConfigurations':[configuration(arn,events=['s3:LifecycleExpiration:*'])]},SkipDestinationValidation=True)
+    version=s3.put_object(Bucket=failing,Key='rollback',Body=b'data')['VersionId']
+    s3.put_object(Bucket=healthy,Key='expire',Body=b'old')
+    s3.put_object(Bucket=healthy,Key='keep',Body=b'healthy')
+    configure(s3,failing,rule())
+    configure(s3,healthy,rule(filter={'Prefix':'expire'}))
+    with sqlite3.connect(database) as db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute("CREATE TRIGGER fail_lifecycle BEFORE INSERT ON s3_notifications BEGIN SELECT RAISE(ABORT,'injected lifecycle notification failure'); END")
+        db.execute('UPDATE s3_objects SET modified=modified-? WHERE bucket IN (?,?)',[3*86400,failing,healthy])
+    # Observe background progress before any API request can run a lifecycle sweep.
+    assert [row[0] for row in stored(database,healthy,1)]==['keep']
+    assert s3.get_object(Bucket=healthy,Key='keep')['Body'].read()==b'healthy'
+    assert [item['Key'] for item in s3.list_objects_v2(Bucket=healthy)['Contents']]==['keep']
+    with pytest.raises(ClientError,match='NoSuchKey'):s3.get_object(Bucket=healthy,Key='expire')
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT version,deleted,noncurrent_at FROM s3_objects WHERE bucket=?',[failing]).fetchall()==[(version,0,None)]
+        assert db.execute('SELECT count(*) FROM s3_notifications').fetchone()[0]==0
+    process.kill();process.wait(timeout=10);emulator()
+    assert s3.get_object(Bucket=healthy,Key='keep')['Body'].read()==b'healthy'
+    assert [item['Key'] for item in s3.list_objects_v2(Bucket=healthy)['Contents']]==['keep']
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT version,deleted,noncurrent_at FROM s3_objects WHERE bucket=?',[failing]).fetchall()==[(version,0,None)]
+        db.execute('DROP TRIGGER fail_lifecycle')
+    rows=stored(database,failing,2)
+    assert sum(row[2] for row in rows)==1
+    for _ in range(2):
+        with pytest.raises(ClientError,match='NoSuchKey'):s3.get_object(Bucket=failing,Key='rollback')
+        assert len(s3.list_object_versions(Bucket=failing)['DeleteMarkers'])==1
+    assert s3.get_object(Bucket=failing,Key='rollback',VersionId=version)['Body'].read()==b'data'
+
+
 def test_s3_lifecycle_absolute_dates_legacy_prefix_and_day_rounding(emulator,name):
     _,endpoint,database=emulator();s3=setup(endpoint,name)
     s3.put_object(Bucket=name,Key='past/object',Body=b'expire')
@@ -376,7 +413,37 @@ def test_s3_lifecycle_embedded_s3_router_expires_without_cli_or_other_services(t
             tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             # S3 request metrics use the shared durable metric outbox.
             assert all(table.startswith(('s3_','sqlite_')) or table in {'service_metric_owners','service_metric_pending'} for table in tables)
+        destination=name+'-destination'
+        s3.create_bucket(Bucket=destination)
+        s3.list_buckets()
+        # An unrelated request leaves this embedded bucket alone. Copy must
+        # expire its source before reading it, even across bucket boundaries.
+        with sqlite3.connect(database) as db:
+            assert db.execute('SELECT count(*) FROM s3_objects').fetchone()[0]==1
+        with pytest.raises(ClientError,match='NoSuchKey'):
+            s3.copy_object(Bucket=destination,Key='copy',CopySource={'Bucket':name,'Key':'old'})
+        assert s3.list_objects_v2(Bucket=destination)['KeyCount']==0
         with pytest.raises(ClientError,match='NoSuchKey'):s3.get_object(Bucket=name,Key='old')
         with sqlite3.connect(database) as db:assert db.execute('SELECT count(*) FROM s3_objects').fetchone()[0]==0
     finally:
         process.terminate();process.wait(timeout=10)
+
+
+def test_legacy_lifecycle_round_trip_and_expiration_after_restart(emulator, name):
+    process, endpoint, database = emulator()
+    s3 = setup(endpoint, name)
+    for key in ['expiry/item', 'keep/item']:
+        s3.put_object(Bucket=name, Key=key, Body=b'data')
+    rules = [{'ID': 'legacy', 'Status': 'Enabled', 'Prefix': 'expiry/', 'Expiration': {'Days': 2}}]
+    s3.put_bucket_lifecycle(Bucket=name, LifecycleConfiguration={'Rules': rules})
+    assert s3.get_bucket_lifecycle(Bucket=name)['Rules'] == rules
+    process.terminate()
+    process.wait(timeout=10)
+    age(database, name, days=4)
+    emulator()
+    assert s3.get_bucket_lifecycle(Bucket=name)['Rules'] == rules
+    assert s3.get_bucket_lifecycle_configuration(Bucket=name)['Rules'] == rules
+    assert [row['Key'] for row in s3.list_objects_v2(Bucket=name)['Contents']] == ['keep/item']
+    s3.delete_bucket_lifecycle(Bucket=name)
+    with pytest.raises(ClientError, match='NoSuchLifecycleConfiguration'):
+        s3.get_bucket_lifecycle(Bucket=name)

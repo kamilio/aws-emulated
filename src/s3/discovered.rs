@@ -57,7 +57,7 @@ async fn handle_request(
         || control::is_request(uri, headers)
     {
         let prepared = async {
-            expire(store)?;
+            lifecycle::expire_request(store, ctx, uri, headers)?;
             let (headers, body) = if header(headers, "content-encoding").split(',').any(|value| value.trim().eq_ignore_ascii_case("aws-chunked")) {
                 let (headers, body) = chunked::decode(headers, &body)?;
                 (headers, Bytes::from(body))
@@ -100,7 +100,7 @@ async fn handle_request(
     let mut ctx = ctx.clone();
     let prepared = (|| {
         ctx.resolve_credentials(store, headers, uri)?;
-        expire(store)?;
+        lifecycle::expire_bucket(store, bucket)?;
         let (headers, body) = if header(headers, "content-encoding")
             .split(',')
             .any(|v| v.trim().eq_ignore_ascii_case("aws-chunked"))
