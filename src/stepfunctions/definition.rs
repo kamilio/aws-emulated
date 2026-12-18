@@ -46,7 +46,7 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
         ));
     }
     let action = if sdk && callbacks::is_callback(resource) {
-        if !matches!(service, "ecs" | "scheduler" | "eventbridge" | "cloudwatch" | "dynamodb" | "sns" | "sqs") {
+        if !matches!(service, "ecs" | "scheduler" | "eventbridge" | "cloudwatch" | "dynamodb" | "kinesis" | "sns" | "sqs") {
             return Err(Error::unsupported("AWS SDK callback integration"));
         }
         let operation = action.strip_suffix(".waitForTaskToken").expect("callback");
@@ -150,6 +150,28 @@ pub(super) fn task(resource: &str) -> Result<(&str, &str, bool), Error> {
         | "startOTelEnrichment" | "stopMetricStreams" | "stopOTelEnrichment"
         | "tagResource" | "untagResource" | "updateOTelEnrichment"
         | "updateResourceMetricsConfiguration"
+    ) {
+        return Ok((service, action, sdk));
+    }
+    if sdk && service == "kinesis" && matches!(action,
+        "acknowledgeDeadLetterQueueRecords" | "acknowledgeQueueRecords" | "addTagsToStream"
+        | "createChannel" | "createQueue" | "createStream"
+        | "decreaseStreamRetentionPeriod" | "deleteChannel" | "deleteQueue"
+        | "deleteStream" | "deregisterStreamConsumer" | "describeAccountSettings"
+        | "describeChannel" | "describeLimits" | "describeQueue"
+        | "describeStream" | "describeStreamConsumer" | "describeStreamSummary"
+        | "disableEnhancedMonitoring" | "enableEnhancedMonitoring" | "getRecords"
+        | "getShardIterator" | "increaseStreamRetentionPeriod" | "listChannels"
+        | "listQueues" | "listShards" | "listStreamConsumers"
+        | "listStreams" | "listTagsForResource" | "listTagsForStream"
+        | "mergeShards" | "putRecord" | "putRecords"
+        | "receiveDeadLetterQueueRecords" | "receiveQueueRecords" | "registerStreamConsumer"
+        | "removeTagsFromStream" | "restoreDeadLetterQueueRecords" | "splitShard"
+        | "startStreamEncryption" | "stopStreamEncryption" | "tagResource"
+        | "untagResource" | "updateAccountSettings" | "updateChannel"
+        | "updateDeadLetterQueueRecordsVisibility" | "updateMaxRecordSize" | "updateQueue"
+        | "updateQueueRecordsVisibility" | "updateShardCount" | "updateStreamMode"
+        | "updateStreamRecordDistributionStrategy" | "updateStreamWarmThroughput"
     ) {
         return Ok((service, action, sdk));
     }

@@ -628,7 +628,7 @@ pub(super) fn task_failure(
     runtime["outcome"] = json!({"error":{"code":error.code,"message":error.message}});
     Ok(clock)
 }
-#[cfg(any(feature = "cloudwatch", feature = "eventbridge", feature = "scheduler"))]
+#[cfg(any(feature = "cloudwatch", feature = "eventbridge", feature = "kinesis", feature = "scheduler"))]
 fn sdk_timestamp(value: &mut Value) {
     if let Some(text) = value.as_str()
         && let Ok(time) = chrono::DateTime::parse_from_rfc3339(text)
@@ -661,7 +661,7 @@ fn task(
     }
     #[allow(unused_mut, unused_variables)]
     let mut input = input.clone();
-    #[cfg(any(feature = "cloudwatch", feature = "dynamodb", feature = "eventbridge", feature = "scheduler", feature = "sqs", feature = "sns"))]
+    #[cfg(any(feature = "cloudwatch", feature = "dynamodb", feature = "eventbridge", feature = "kinesis", feature = "scheduler", feature = "sqs", feature = "sns"))]
     let action = || format!("{}{}", _action[..1].to_ascii_uppercase(), &_action[1..]);
     let result = match service {
         #[cfg(feature = "sqs")]
@@ -709,6 +709,34 @@ fn task(
             } else {
                 crate::sns::publish(_db, ctx, &input, 0)
             }
+        }
+        #[cfg(feature = "kinesis")]
+        "kinesis" => {
+            for key in ["Timestamp", "StreamCreationTimestamp"] {
+                if let Some(value) = input.get_mut(key) {
+                    sdk_timestamp(value);
+                }
+            }
+            if let Some(value) = input.pointer_mut("/ShardFilter/Timestamp") {
+                sdk_timestamp(value);
+            }
+            for (field, path) in [
+                ("StreamConfigurationList", "/StartingPosition/Timestamp"),
+                ("StreamFilter", "/StreamCreationTimestamp"),
+            ] {
+                if let Some(entries) = input.get_mut(field).and_then(Value::as_array_mut) {
+                    for entry in entries {
+                        if let Some(value) = entry.pointer_mut(path) {
+                            sdk_timestamp(value);
+                        }
+                    }
+                }
+            }
+            crate::kinesis::dispatch(_db, ctx, &action(), &input, None).inspect(|result| {
+                if result["QueueRecords"].as_array().is_some_and(Vec::is_empty) {
+                    *_wait = input["WaitTimeSeconds"].as_i64().unwrap_or(9);
+                }
+            })
         }
         #[cfg(feature = "dynamodb")]
         "dynamodb" => crate::dynamodb::dispatch(_db, ctx, &action(), &input),
@@ -786,9 +814,10 @@ fn task(
                         ("events" | "eventbridge", _) => "EventBridge",
                         ("scheduler", true) => "Scheduler",
                         ("cloudwatch", true) => "CloudWatch",
+                        ("kinesis", true) => "Kinesis",
                         _ => "DynamoDb",
                     },
-                    if (matches!(service, "cloudwatch" | "eventbridge" | "events") || matches!(service, "sqs" | "sns") && _sdk) && !error.code.ends_with("Exception") {
+                    if (matches!(service, "cloudwatch" | "eventbridge" | "events" | "kinesis") || matches!(service, "sqs" | "sns") && _sdk) && !error.code.ends_with("Exception") {
                         format!("{}Exception", error.code)
                     } else {
                         error.code
@@ -1083,6 +1112,7 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                 || service == "scheduler" && cfg!(feature = "scheduler")
                 || service == "cloudwatch" && cfg!(feature = "cloudwatch")
                 || service == "dynamodb" && cfg!(feature = "dynamodb")
+                || service == "kinesis" && cfg!(feature = "kinesis")
                 || service == "lambda" && cfg!(feature = "lambda")
                 || service == "ecs" && cfg!(any(feature = "ecs", feature = "discovery"));
             if !enabled && cached.is_none() {
@@ -1232,6 +1262,8 @@ fn run(db: &Connection, ctx: &Context, doc: &Value, snapshot: &Value, runtime: &
                 let result = if let Some(poll) = &poll && clock >= poll["until"].as_f64().expect("poll deadline") {
                     if poll["timeout"] == true {
                         Err(Error::new("States.Timeout", "Task exceeded its timeout"))
+                    } else if service == "kinesis" {
+                        Ok((json!({"QueueRecords":[]}), None))
                     } else {
                         Ok((json!({}), None))
                     }

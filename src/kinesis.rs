@@ -406,17 +406,29 @@ fn handle_prepared(
     input: &Value,
     decryption: Option<&encryption::Decryption>,
 ) -> Result<Value, Error> {
-    validate_request(input)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    let result = dispatch(&tx, ctx, action, input, decryption)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn dispatch(
+    tx: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+    decryption: Option<&encryption::Decryption>,
+) -> Result<Value, Error> {
+    validate_request(input)?;
     tx.execute(
         "DELETE FROM kinesis_tokens WHERE expires<?1",
         [now() - 86400.0],
     )?;
-    capacity::settle(&tx,ctx)?;
+    capacity::settle(tx,ctx)?;
     let result = match action {
-        action if channels::handles(action, input) => channels::handle(&tx, ctx, action, input)?,
-        action if queues::handles(action, input) => queues::handle(&tx, ctx, action, input)?,
+        action if channels::handles(action, input) => channels::handle(tx, ctx, action, input)?,
+        action if queues::handles(action, input) => queues::handle(tx, ctx, action, input)?,
         "CreateStream" => {
             let name = required(input, "StreamName")?;
             if !valid_name(name) {
@@ -438,7 +450,7 @@ fn handle_prepared(
             } else {
                 number(input, "ShardCount", 0, 1, 10000)?
             };
-            capacity::admit(&tx, ctx, mode, count)?;
+            capacity::admit(tx, ctx, mode, count)?;
             let max_record_size = number(input, "MaxRecordSizeInKiB", 1024, 1024, 10240)?;
             let tags = match input.get("Tags") {
                 None => Map::new(),
@@ -451,7 +463,7 @@ fn handle_prepared(
             let mut doc = json!({"StreamName":name,"StreamARN":format!("arn:{}:kinesis:{}:{}:stream/{name}",ctx.partition(),ctx.region,ctx.account),"StreamStatus":"ACTIVE","StreamModeDetails":{"StreamMode":mode},"RetentionPeriodHours":24,"StreamCreationTimestamp":(now()*1000.0).floor()/1000.0,"EnhancedMonitoring":[{"ShardLevelMetrics":[]}],"EncryptionType":"NONE","OpenShardCount":count,"ConsumerCount":0,"MaxRecordSizeInKiB":max_record_size});
             doc["RecordDistributionStrategy"] = json!(capacity::strategy(input,mode)?);
             if input.get("WarmThroughputMiBps").is_some() {
-                let warm=capacity::warm(&tx,ctx,mode,input)?;
+                let warm=capacity::warm(tx,ctx,mode,input)?;
                 doc["WarmThroughput"]=json!({"CurrentMiBps":warm,"TargetMiBps":warm});
             }
             tx.execute("INSERT INTO kinesis_streams(account,region,name,document,tags) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,ctx.region,name,doc.to_string(),serde_json::to_string(&tags)?])?;
@@ -485,7 +497,7 @@ fn handle_prepared(
                 if input.get("ExclusiveStartStreamName").is_some() {
                     return Err(invalid("NextToken excludes ExclusiveStartStreamName"));
                 }
-                required(&untoken(&tx, ctx, "streams", next)?, "start")?.to_owned()
+                required(&untoken(tx, ctx, "streams", next)?, "start")?.to_owned()
             } else {
                 input["ExclusiveStartStreamName"]
                     .as_str()
@@ -509,28 +521,28 @@ fn handle_prepared(
                 json!({"StreamNames":names,"HasMoreStreams":more,"StreamSummaries":docs});
             if more {
                 result["NextToken"] =
-                    json!(token(&tx, ctx, "streams", json!({"start":names.last()}))?);
+                    json!(token(tx, ctx, "streams", json!({"start":names.last()}))?);
             }
             result
         }
-        "DescribeAccountSettings" => json!({"MinimumThroughputBillingCommitment":capacity::account(&tx,ctx)?}),
-        "UpdateAccountSettings" => capacity::update_account(&tx,ctx,input)?,
-        "DescribeLimits" => capacity::limits(&tx, ctx)?,
+        "DescribeAccountSettings" => json!({"MinimumThroughputBillingCommitment":capacity::account(tx,ctx)?}),
+        "UpdateAccountSettings" => capacity::update_account(tx,ctx,input)?,
+        "DescribeLimits" => capacity::limits(tx, ctx)?,
         "RegisterStreamConsumer"
         | "DescribeStreamConsumer"
         | "DeregisterStreamConsumer"
-        | "ListStreamConsumers" => consumers::handle(&tx, ctx, action, input)?,
+        | "ListStreamConsumers" => consumers::handle(tx, ctx, action, input)?,
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["ResourceARN"]
                 .as_str()
                 .is_some_and(|v| v.contains("/consumer/")) =>
         {
-            consumers::handle(&tx, ctx, action, input)?
+            consumers::handle(tx, ctx, action, input)?
         }
-        "GetRecords" => records::get(&tx, ctx, input, decryption)?,
-        "ListShards" => list_shards(&tx, ctx, input)?,
+        "GetRecords" => records::get(tx, ctx, input, decryption)?,
+        "ListShards" => list_shards(tx, ctx, input)?,
         _ => {
-            let mut stream = load(&tx, ctx, input)?;
+            let mut stream = load(tx, ctx, input)?;
             tx.execute(
                 "DELETE FROM kinesis_records WHERE stream=?1 AND arrival<?2",
                 params![
@@ -540,11 +552,11 @@ fn handle_prepared(
             )?;
             match action {
                 "SplitShard" | "MergeShards" | "UpdateShardCount" => {
-                    resharding::handle(&tx, ctx, &mut stream, action, input)?
+                    resharding::handle(tx, ctx, &mut stream, action, input)?
                 }
                 "DescribeStreamSummary" => {
-                    capacity::describe(&tx,ctx,&mut stream.doc)?;
-                    channels::settle(&tx)?;
+                    capacity::describe(tx,ctx,&mut stream.doc)?;
+                    channels::settle(tx)?;
                     let (queues, channels) = tx.query_row(
                         "SELECT (SELECT count(*) FROM kinesis_queues WHERE stream=?1), (SELECT count(*) FROM kinesis_channels WHERE stream=?1)",
                         [stream.id],
@@ -562,7 +574,7 @@ fn handle_prepared(
                         fields.remove(key);
                     }
                     let limit = number(input, "Limit", 100, 1, 10000)? as usize;
-                    let all = shards(&tx, stream.id)?;
+                    let all = shards(tx, stream.id)?;
                     let start = input["ExclusiveStartShardId"].as_str().unwrap_or_default();
                     let mut selected: Vec<_> = all
                         .into_iter()
@@ -578,7 +590,7 @@ fn handle_prepared(
                     json!({"StreamDescription":stream.doc})
                 }
                 "DeleteStream" => {
-                    attached(&tx, stream.id)?;
+                    attached(tx, stream.id)?;
                     if input
                         .get("EnforceConsumerDeletion")
                         .is_some_and(|v| !v.is_boolean())
@@ -596,11 +608,11 @@ fn handle_prepared(
                     tx.execute("DELETE FROM kinesis_streams WHERE id=?1", [stream.id])?;
                     json!({})
                 }
-                "PutRecord" | "PutRecords" => records::put(&tx, ctx, &stream, action, input)?,
+                "PutRecord" | "PutRecords" => records::put(tx, ctx, &stream, action, input)?,
                 "StartStreamEncryption" | "StopStreamEncryption" => {
-                    encryption::configure(&tx, ctx, &mut stream, action, input)?
+                    encryption::configure(tx, ctx, &mut stream, action, input)?
                 }
-                "GetShardIterator" => records::iterator(&tx, ctx, &stream, input)?,
+                "GetShardIterator" => records::iterator(tx, ctx, &stream, input)?,
                 "IncreaseStreamRetentionPeriod" | "DecreaseStreamRetentionPeriod" => {
                     let hours = number(input, "RetentionPeriodHours", 0, 24, 8760)?;
                     let old = stream.doc["RetentionPeriodHours"].as_u64().unwrap_or(24);
@@ -610,25 +622,25 @@ fn handle_prepared(
                         return Err(invalid("Retention direction does not match operation"));
                     }
                     stream.doc["RetentionPeriodHours"] = json!(hours);
-                    save(&tx, &stream)?;
+                    save(tx, &stream)?;
                     json!({})
                 }
                 "UpdateStreamRecordDistributionStrategy" => {
                     required(input,"StreamARN")?;
                     required(input,"RecordDistributionStrategy")?;
                     stream.doc["RecordDistributionStrategy"]=json!(capacity::strategy(input,required(&stream.doc["StreamModeDetails"],"StreamMode")?)?);
-                    save(&tx,&stream)?;
+                    save(tx,&stream)?;
                     json!({})
                 }
                 "UpdateStreamWarmThroughput" => {
-                    let warm=capacity::warm(&tx,ctx,required(&stream.doc["StreamModeDetails"],"StreamMode")?,input)?;
+                    let warm=capacity::warm(tx,ctx,required(&stream.doc["StreamModeDetails"],"StreamMode")?,input)?;
                     if stream.doc["StreamStatus"] == "UPDATING" {
                         return Err(Error::new("ResourceInUseException","Warm throughput update is in progress"));
                     }
                     let current=stream.doc["WarmThroughput"]["CurrentMiBps"].as_u64().unwrap_or(4);
                     stream.doc["WarmThroughput"]=json!({"CurrentMiBps":current,"TargetMiBps":warm});
                     stream.doc["StreamStatus"]=json!("UPDATING");
-                    save(&tx,&stream)?;
+                    save(tx,&stream)?;
                     tx.execute("UPDATE kinesis_streams SET warm_ready=?1 WHERE id=?2",params![now()+1.0,stream.id])?;
                     json!({"StreamARN":stream.doc["StreamARN"],"StreamName":stream.doc["StreamName"],"WarmThroughput":stream.doc["WarmThroughput"]})
                 }
@@ -636,23 +648,23 @@ fn handle_prepared(
                     let size = number(input, "MaxRecordSizeInKiB", 0, 1024, 10240)
                         .map_err(|error| Error::new("ValidationException", error.message))?;
                     stream.doc["MaxRecordSizeInKiB"] = json!(size);
-                    save(&tx, &stream)?;
+                    save(tx, &stream)?;
                     json!({})
                 }
                 "UpdateStreamMode" => {
                     required(&input["StreamModeDetails"], "StreamMode")?;
                     let mode=stream_mode(input)?;
                     if mode == "PROVISIONED" {
-                        attached(&tx, stream.id)?;
+                        attached(tx, stream.id)?;
                     }
                     if mode=="PROVISIONED" && stream.doc["RecordDistributionStrategy"]=="AUTO" {
                         return Err(invalid("Switch to USER_PARTITION_KEY before provisioned mode"));
                     }
                     if stream.doc["StreamModeDetails"]["StreamMode"] != mode {
-                        capacity::admit(&tx, ctx, mode, stream.doc["OpenShardCount"].as_u64().unwrap())?;
+                        capacity::admit(tx, ctx, mode, stream.doc["OpenShardCount"].as_u64().unwrap())?;
                     }
                     stream.doc["StreamModeDetails"] = json!({"StreamMode":mode});
-                    save(&tx, &stream)?;
+                    save(tx, &stream)?;
                     json!({})
                 }
                 "AddTagsToStream" | "TagResource" => {
@@ -661,7 +673,7 @@ fn handle_prepared(
                         .ok_or_else(|| invalid("Tags must be a map"))?;
                     stream.tags.extend(tags.clone());
                     validate_tags(&stream.tags)?;
-                    save(&tx, &stream)?;
+                    save(tx, &stream)?;
                     json!({})
                 }
                 "RemoveTagsFromStream" | "UntagResource" => {
@@ -674,7 +686,7 @@ fn handle_prepared(
                                 .ok_or_else(|| invalid("Tag key must be a string"))?,
                         );
                     }
-                    save(&tx, &stream)?;
+                    save(tx, &stream)?;
                     json!({})
                 }
                 "ListTagsForResource" => {
@@ -696,12 +708,11 @@ fn handle_prepared(
                     }
                     json!({"Tags":tags,"HasMoreTags":more})
                 }
-                "EnableEnhancedMonitoring" | "DisableEnhancedMonitoring" => metrics::configure(&tx, &mut stream, input, action == "EnableEnhancedMonitoring")?,
+                "EnableEnhancedMonitoring" | "DisableEnhancedMonitoring" => metrics::configure(tx, &mut stream, input, action == "EnableEnhancedMonitoring")?,
                 _ => return Err(Error::unsupported(&format!("Kinesis {action}"))),
             }
         }
     };
-    tx.commit()?;
     Ok(result)
 }
 fn list_shards(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
