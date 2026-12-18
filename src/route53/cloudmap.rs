@@ -292,7 +292,7 @@ pub(crate) fn resolve_alias(
         let target = match previous.as_ref().and_then(|old| old.get(instance)) {
             Some(old) if old["DNSName"] == name => old.clone(),
             _ => {
-                let (zone, _) = dns::load_balancer(db, &ctx.account, &name)?
+                let (zone, _, _) = dns::load_balancer(db, &ctx.account, &name)?
                     .ok_or_else(|| invalid("Cloud Map alias target must be an existing load balancer"))?;
                 json!({"DNSName":name,"HostedZoneId":zone,"EvaluateTargetHealth":true})
             }

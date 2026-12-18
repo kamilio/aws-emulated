@@ -9,7 +9,7 @@ pub(super) fn load_balancer(
     db: &Connection,
     account: &str,
     name: &str,
-) -> Result<Option<(String, std::net::Ipv4Addr)>, Error> {
+) -> Result<Option<(String, std::net::Ipv4Addr, String)>, Error> {
     let exists: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='elbv2_resources' AND type='table')",
         [], |r| r.get(0),
@@ -18,11 +18,11 @@ pub(super) fn load_balancer(
     if !exists {
         #[cfg(all(feature = "discovery", not(feature = "elbv2")))]
         {
-            let row: Option<(String, String)> = db.query_row(
-                "SELECT zone,address FROM route53_elb_aliases WHERE account=?1 AND name=?2 AND expires>unixepoch()",
-                params![account, name], |r| Ok((r.get(0)?, r.get(1)?)),
+            let row: Option<(String, String, String)> = db.query_row(
+                "SELECT zone,address,ip_address_type FROM route53_elb_aliases WHERE account=?1 AND name=?2 AND expires>unixepoch()",
+                params![account, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             ).optional()?;
-            return Ok(row.and_then(|(zone, ip)| ip.parse().ok().map(|ip| (zone, ip))));
+            return Ok(row.and_then(|(zone, ip, ip_address_type)| ip.parse().ok().map(|ip| (zone, ip, ip_address_type))));
         }
         #[cfg(any(not(feature = "discovery"), feature = "elbv2"))]
         return Ok(None);
@@ -41,7 +41,7 @@ pub(super) fn load_balancer(
             if matched.is_some() {
                 return Ok(None);
             }
-            matched = Some((required(&lb, "CanonicalHostedZoneId")?.to_owned(), ip));
+            matched = Some((required(&lb, "CanonicalHostedZoneId")?.to_owned(), ip, text(&lb, "IpAddressType").to_owned()));
         }
     }
     Ok(matched)
@@ -483,12 +483,17 @@ impl Resolver<'_> {
                 return Ok(());
             }
         }
-        if let Some((target_zone, ip)) = load_balancer(self.db, self.account, target_name)?
+        if let Some((target_zone, ip, ip_address_type)) = load_balancer(self.db, self.account, target_name)?
             && target_zone == zone
         {
-            if kind == RecordType::A {
-                response.answers.push(Record::from_rdata(owner.clone(), 60, RData::A(A(ip))));
-            }
+            let data = match kind {
+                RecordType::A if ip_address_type != "dualstack-without-public-ipv4" => RData::A(A(ip)),
+                RecordType::AAAA if matches!(ip_address_type.as_str(), "dualstack" | "dualstack-without-public-ipv4") => {
+                    RData::AAAA(hickory_proto::rr::rdata::AAAA(std::net::Ipv6Addr::LOCALHOST))
+                }
+                _ => return Ok(()),
+            };
+            response.answers.push(Record::from_rdata(owner.clone(), 60, data));
             return Ok(());
         }
         Err(Error::internal("Unsupported or missing DNS alias target"))

@@ -51,7 +51,11 @@ pub(super) async fn prepare(
     }
     if !matches!(
         action,
-        "CreateLoadBalancer" | "CreateTargetGroup" | "SetSubnets" | "SetSecurityGroups"
+        "CreateLoadBalancer"
+            | "CreateTargetGroup"
+            | "SetSubnets"
+            | "SetSecurityGroups"
+            | "SetIpAddressType"
     ) {
         return Ok(Value::Null);
     }
@@ -153,7 +157,9 @@ pub(super) async fn prepare(
         || network["token"] != token
         || !network["VpcId"].is_string()
         || kind == "loadbalancer"
-            && (!network["AvailabilityZones"].is_array() || !network["SecurityGroups"].is_array())
+            && (!network["AvailabilityZones"].is_array()
+                || !network["SecurityGroups"].is_array()
+                || !network["Ipv6Enabled"].is_boolean())
     {
         return Err(Error::internal("Invalid discovered load balancer network"));
     }

@@ -18,7 +18,7 @@ const LIMIT: usize = 128 * 1024 * 1024;
 pub(crate) struct Listeners {
     pub(super) operations: Mutex<()>,
     pub(super) network_operations: tokio::sync::Mutex<()>,
-    tasks: Mutex<BTreeMap<String, JoinHandle<()>>>,
+    tasks: Mutex<BTreeMap<(String, bool), JoinHandle<()>>>,
     client: reqwest::Client,
     requests: super::selection::Requests,
 }
@@ -47,6 +47,7 @@ impl Listeners {
         socket: std::net::TcpListener,
     ) -> Result<(), Error> {
         let id = required(listener, "ListenerArn")?.to_owned();
+        let ipv6 = socket.local_addr().map_err(|e| Error::internal(e.to_string()))?.is_ipv6();
         let socket = tokio::net::TcpListener::from_std(socket)
             .map_err(|e| Error::internal(e.to_string()))?;
         let (shutdown, closed) = tokio::sync::watch::channel(());
@@ -114,17 +115,21 @@ impl Listeners {
             .tasks
             .lock()
             .map_err(|_| Error::internal("Listener state is poisoned"))?;
-        if let Some(previous) = tasks.insert(id, task) {
+        if let Some(previous) = tasks.insert((id, ipv6), task) {
             previous.abort();
         }
         Ok(())
     }
     pub(super) fn stop(&self, arn: &str) -> Result<(), Error> {
+        self.stop_family(arn, false)?;
+        self.stop_family(arn, true)
+    }
+    pub(super) fn stop_family(&self, arn: &str, ipv6: bool) -> Result<(), Error> {
         if let Some(task) = self
             .tasks
             .lock()
             .map_err(|_| Error::internal("Listener state is poisoned"))?
-            .remove(arn)
+            .remove(&(arn.to_owned(), ipv6))
         {
             task.abort();
         }
@@ -204,9 +209,11 @@ pub(crate) fn restore(app: &Arc<App>) -> Result<(), Error> {
             )?
         };
         let (_, mut private) = load(&*app.store.lock()?, &ctx, "listener", required(&listener, "ListenerArn")?)?;
-        let socket = super::control::bind(&lb, &listener, &mut private, app.native_aws)?;
+        let sockets = super::control::bind(&lb, &listener, &mut private, app.native_aws)?;
         if app.native_aws { save(&*app.store.lock()?, &ctx, "listener", &listener, &private)?; }
-        app.load_balancers.start(app, ctx, &listener, socket)?;
+        for socket in sockets {
+            app.load_balancers.start(app, ctx.clone(), &listener, socket)?;
+        }
     }
     Ok(())
 }

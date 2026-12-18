@@ -176,8 +176,16 @@ pub(crate) async fn handle(
         let mut zones = BTreeSet::new();
         let mut vpc = None;
         let mut placements = vec![];
+        let mut ipv6_enabled = true;
         for id in subnets {
             let subnet = load(&tx, ctx, "subnet", &id).map_err(|e| bad(e.message))?;
+            ipv6_enabled &= subnet["ipv6CidrBlockAssociationSet"]
+                .as_array()
+                .is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|block| block["ipv6CidrBlockState"]["state"] == "associated")
+                });
             if !zones.insert(required(&subnet, "availabilityZone")?.to_owned()) {
                 return Err(bad("Only one subnet per Availability Zone is allowed"));
             }
@@ -211,6 +219,7 @@ pub(crate) async fn handle(
         }
         response["VpcId"] = json!(vpc);
         response["AvailabilityZones"] = json!(placements);
+        response["Ipv6Enabled"] = json!(ipv6_enabled);
         response["SecurityGroups"] = json!(groups);
     }
     tx.execute("INSERT INTO ec2_elbv2_networks(account,region,token,owner,request,response,released) VALUES(?1,?2,?3,?4,?5,?6,0)",params![ctx.account,ctx.region,token,owner,input.to_string(),response.to_string()])?;

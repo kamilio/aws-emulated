@@ -59,6 +59,7 @@ pub(crate) fn alias_catalog(db: &Connection, account: &str) -> Result<Vec<Value>
                 targets.insert(arn, json!({
                     "DNSName":lb["DNSName"],
                     "AdvertisedName":load_balancer_name(&lb),
+                    "IpAddressType":lb["IpAddressType"],
                     "CanonicalHostedZoneId":lb["CanonicalHostedZoneId"],
                     "Healthy":matches!(text(&lb["State"], "Code"), "active" | "active_impaired"),
                 }));

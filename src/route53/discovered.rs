@@ -164,14 +164,14 @@ pub(crate) async fn refresh_elb(store: &Store, ctx: &Context, services: &Discove
     tx.execute("DELETE FROM route53_elb_aliases WHERE account=?1 OR expires<=unixepoch()", [&ctx.account])?;
     {
         let mut insert = tx.prepare_cached(
-            "INSERT INTO route53_elb_aliases(account,name,zone,address,healthy,expires) VALUES(?1,?2,?3,?4,?5,unixepoch()+60)
+            "INSERT INTO route53_elb_aliases(account,name,zone,address,ip_address_type,healthy,expires) VALUES(?1,?2,?3,?4,?5,?6,unixepoch()+60)
              ON CONFLICT(account,name) DO UPDATE SET address='',healthy=0",
         )?;
         for target in targets {
             let address = required(target, "DNSName")?;
             let zone = required(target, "CanonicalHostedZoneId")?;
             for name in [address, required(target, "AdvertisedName")?] {
-                insert.execute(params![ctx.account, dns_name(name)?, zone, address, target["Healthy"] != false])?;
+                insert.execute(params![ctx.account, dns_name(name)?, zone, address, text(target, "IpAddressType"), target["Healthy"] != false])?;
             }
         }
     }

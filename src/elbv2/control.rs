@@ -73,7 +73,17 @@ pub(super) fn network(
     lb: &mut Value,
     checked: &Value,
 ) -> Result<(), Error> {
+    let dual = match text(lb, "IpAddressType") {
+        "ipv4" => false,
+        "dualstack" => true,
+        "dualstack-without-public-ipv4" if lb["Type"] == "application" && lb["Scheme"] == "internet-facing" => true,
+        _ => return Err(Error::new("InvalidConfigurationRequest", "Invalid IP address type for this load balancer")),
+    };
+    let missing_ipv6 = || Error::new("InvalidSubnet", "Every dual-stack subnet requires an associated IPv6 CIDR");
     if checked["network"].is_object() {
+        if dual && checked["network"]["Ipv6Enabled"] != true {
+            return Err(missing_ipv6());
+        }
         if lb.get("VpcId").is_some() && lb["VpcId"] != checked["network"]["VpcId"] {
             return Err(Error::new("InvalidConfigurationRequest", "A load balancer cannot move to another VPC"));
         }
@@ -94,13 +104,21 @@ pub(super) fn network(
         if input.get("SubnetMappings").is_some() {
             return Err(Error::unsupported("Subnet mappings"));
         }
-        let subnets = strings(input, "Subnets");
+        let mut subnets = strings(input, "Subnets");
+        if dual && subnets.is_empty() {
+            subnets = list(lb, "AvailabilityZones").iter().map(|z| text(z, "SubnetId").to_owned()).collect();
+        }
         if !subnets.is_empty() {
             let mut zones = BTreeSet::new();
             let mut vpc = None;
             let mut placements = vec![];
             for id in subnets {
                 let subnet = ec2::load(db, ctx, "subnet", &id).map_err(|e| invalid(e.message))?;
+                if dual && !list(&subnet, "ipv6CidrBlockAssociationSet").iter()
+                    .any(|a| a["ipv6CidrBlockState"]["state"] == "associated")
+                {
+                    return Err(missing_ipv6());
+                }
                 if !zones.insert(text(&subnet, "availabilityZone").to_owned()) {
                     return Err(invalid("Only one subnet per Availability Zone is allowed"));
                 }
@@ -603,11 +621,8 @@ fn remove_listener(db: &Connection, ctx: &Context, arn: &str) -> Result<(), Erro
     }
     delete(db, ctx, "listener", arn)
 }
-pub(super) fn bind(lb: &Value, listener: &Value, private: &mut Value, native: bool) -> Result<TcpListener, Error> {
-    let socket = TcpListener::bind((
-        required(lb, "DNSName")?,
-        if native { private["nativePort"].as_u64().unwrap_or(0) } else { listener["Port"].as_u64().expect("port") } as u16,
-    ))
+fn bind_socket(host: &str, port: u16) -> Result<TcpListener, Error> {
+    let socket = TcpListener::bind((host, port))
     .map_err(|e| {
         Error::new(
             "InvalidConfigurationRequest",
@@ -617,9 +632,25 @@ pub(super) fn bind(lb: &Value, listener: &Value, private: &mut Value, native: bo
     socket
         .set_nonblocking(true)
         .map_err(|e| Error::internal(e.to_string()))?;
-    if native { private["nativePort"] = json!(socket.local_addr().map_err(|e| Error::internal(e.to_string()))?.port()); }
     Ok(socket)
 }
+
+pub(super) fn bind(
+    lb: &Value, listener: &Value, private: &mut Value, native: bool,
+) -> Result<Vec<TcpListener>, Error> {
+    let port = if native { private["nativePort"].as_u64().unwrap_or(0) } else { listener["Port"].as_u64().expect("port") };
+    let socket = bind_socket(required(lb, "DNSName")?, port as u16)?;
+    let port = socket.local_addr().map_err(|e| Error::internal(e.to_string()))?.port();
+    if native {
+        private["nativePort"] = json!(port);
+    }
+    let mut sockets = vec![socket];
+    if lb["IpAddressType"] != "ipv4" {
+        sockets.push(bind_socket("::1", port)?);
+    }
+    Ok(sockets)
+}
+
 pub(super) fn prepare_load_balancer(
     app: &App,
     db: &Connection,
@@ -631,10 +662,9 @@ pub(super) fn prepare_load_balancer(
     if input["Type"]
         .as_str()
         .is_some_and(|v| !matches!(v, "application" | "network"))
-        || input["IpAddressType"].as_str().is_some_and(|v| v != "ipv4")
     {
         return Err(Error::unsupported(
-            "Only IPv4 application and network load balancers are supported",
+            "Only application and network load balancers are supported",
         ));
     }
     for k in [
@@ -660,7 +690,7 @@ pub(super) fn prepare_load_balancer(
     );
     let kind = input["Type"].as_str().unwrap_or("application");
     let prefix = if kind == "network" { "net" } else { "app" };
-    let mut lb = json!({"LoadBalancerArn":arn(ctx,&format!("loadbalancer/{prefix}/{name}/{}",&id[..16])),"LoadBalancerName":name,"DNSName":address,"CanonicalHostedZoneId":aws_mock::elbv2_catalog::HOSTED_ZONE,"CreatedTime":chrono::Utc::now().to_rfc3339(),"Scheme":scheme,"Type":kind,"IpAddressType":"ipv4","State":{"Code":"active"}});
+    let mut lb = json!({"LoadBalancerArn":arn(ctx,&format!("loadbalancer/{prefix}/{name}/{}",&id[..16])),"LoadBalancerName":name,"DNSName":address,"CanonicalHostedZoneId":aws_mock::elbv2_catalog::HOSTED_ZONE,"CreatedTime":chrono::Utc::now().to_rfc3339(),"Scheme":scheme,"Type":kind,"IpAddressType":input["IpAddressType"].as_str().unwrap_or("ipv4"),"State":{"Code":"active"}});
     if checked["network"].is_object() {
         lb["LoadBalancerArn"] = checked["network"]["owner"].clone();
     }
@@ -726,7 +756,8 @@ pub(super) fn handle(
         .operations
         .lock()
         .map_err(|_| Error::internal("Listener state is poisoned"))?;
-    let mut start = None;
+    let mut starts = Vec::new();
+    let mut stop_ipv6 = Vec::new();
     let mut stops = vec![];
     let result = {
         let mut db = app.store.lock()?;
@@ -849,17 +880,29 @@ pub(super) fn handle(
                         ));
                     }
                 }
+                let was_ipv4 = lb["IpAddressType"] == "ipv4";
                 if action == "SetIpAddressType" {
-                    if required(input, "IpAddressType")? != "ipv4" {
-                        return Err(Error::unsupported("IPv6 load balancing"));
-                    }
-                } else {
-                    network(&tx, ctx, input, &mut lb, checked)?;
-                    if let Some(units) = private["capacity"]["units"].as_i64() {
-                        super::capacity::validate(&lb, units)?;
-                    }
-                    if checked["network"].is_object() {
-                        private["network"] = checked["network"]["token"].clone();
+                    lb["IpAddressType"] = json!(required(input, "IpAddressType")?);
+                }
+                network(&tx, ctx, input, &mut lb, checked)?;
+                if let Some(units) = private["capacity"]["units"].as_i64() {
+                    super::capacity::validate(&lb, units)?;
+                }
+                if checked["network"].is_object() {
+                    private["network"] = checked["network"]["token"].clone();
+                }
+                if was_ipv4 != (lb["IpAddressType"] == "ipv4") {
+                    for (listener, state) in resources(&tx, ctx, "listener")? {
+                        if listener["LoadBalancerArn"] != lb["LoadBalancerArn"] {
+                            continue;
+                        }
+                        if was_ipv4 {
+                            let port = state["nativePort"].as_u64().or_else(|| listener["Port"].as_u64())
+                                .ok_or_else(|| Error::internal("Missing listener port"))?;
+                            starts.push((listener, bind_socket("::1", port as u16)?));
+                        } else {
+                            stop_ipv6.push(required(&listener, "ListenerArn")?.to_owned());
+                        }
                     }
                 }
                 if let Some(value) =
@@ -1141,7 +1184,9 @@ pub(super) fn handle(
                 }
                 if creating || old_port != listener["Port"] {
                     private.as_object_mut().expect("listener state").remove("nativePort");
-                    start = Some((listener.clone(), bind(&lb, &listener, &mut private, app.native_aws)?));
+                    for socket in bind(&lb, &listener, &mut private, app.native_aws)? {
+                        starts.push((listener.clone(), socket));
+                    }
                 }
                 save(&tx, ctx, "listener", &listener, &private)?;
                 if lb["Type"] != "network" {
@@ -1382,7 +1427,10 @@ pub(super) fn handle(
     for arn in stops {
         app.load_balancers.stop(&arn)?;
     }
-    if let Some((listener, socket)) = start {
+    for arn in stop_ipv6 {
+        app.load_balancers.stop_family(&arn, true)?;
+    }
+    for (listener, socket) in starts {
         app.load_balancers
             .start(app, ctx.clone(), &listener, socket)?;
     }
