@@ -521,6 +521,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     autoscaling::recover(&app)?;
     #[cfg(feature = "elbv2")]
     elbv2::restore(&app)?;
+    #[cfg(all(feature = "route53", not(feature = "elbv2")))]
+    if let Some(services) = app.services.clone() {
+        let app = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            while let Some(owner) = app.upgrade() {
+                if let Err(error) = aws_mock::route53::refresh_aliases(&owner.store, &services).await {
+                    tracing::debug!(%error, "Route 53 alias refresh will retry");
+                }
+                drop(owner);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
     #[cfg(feature = "route53")]
     let route53_monitor = tokio::spawn(aws_mock::route53::monitor(app.store.clone()));
     #[cfg(feature = "elbv2")]
@@ -2911,6 +2924,8 @@ async fn dispatch(
         "AwsEmulatedEcs" if request.action == "ResolveEndpoint" => aws_mock::ecs::endpoints::resolve(&app.store, &context, &request.input),
         #[cfg(feature = "elbv2")]
         "AwsEmulatedElbv2" if matches!(request.action.as_str(), "AcquireEcsTargets" | "GetEcsTargets" | "ReleaseEcsTargets" | "RegisterEcsTaskTargets" | "GetEcsTaskTargets" | "ReleaseEcsTaskTargets" | "ApplyEcsDeploymentTraffic") => elbv2::ecs::handle(&app, &context, &request.action, &request.input),
+        #[cfg(feature = "elbv2")]
+        "AwsEmulatedElbv2" if request.action == "ListAliasTargets" => aws_mock::elbv2_catalog::alias_targets(&app.store, &context),
         #[cfg(feature = "elbv2")]
         "AwsEmulatedElbv2" if request.action == "GetGatewayListener" => aws_mock::elbv2_catalog::gateway_listener_discovered(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "ec2")]

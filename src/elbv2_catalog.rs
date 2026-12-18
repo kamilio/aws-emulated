@@ -11,6 +11,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+pub const HOSTED_ZONE: &str = "Z35SXDOTRQ7X7K";
+
 pub fn load_balancer_name(document: &Value) -> Option<String> {
     let arn = document["LoadBalancerArn"].as_str()?;
     let region = arn.split(':').nth(3)?;
@@ -31,6 +33,24 @@ pub fn load_balancer_name(document: &Value) -> Option<String> {
     } else {
         format!("{internal}{name}-{id}.{region}.elb.{suffix}")
     })
+}
+
+#[cfg(feature = "elbv2")]
+pub fn alias_targets(store: &crate::Store, ctx: &Context) -> Result<Value, Error> {
+    let db = store.lock()?;
+    let mut stmt = db.prepare(
+        "SELECT document FROM elbv2_resources WHERE account=?1 AND kind='loadbalancer' ORDER BY arn",
+    )?;
+    let mut targets = Vec::new();
+    for row in stmt.query_map([&ctx.account], |r| r.get::<_, String>(0))? {
+        let document: Value = serde_json::from_str(&row?)?;
+        targets.push(json!({
+            "DNSName": document["DNSName"],
+            "AdvertisedName": load_balancer_name(&document),
+            "CanonicalHostedZoneId": document["CanonicalHostedZoneId"],
+        }));
+    }
+    Ok(json!({"Targets": targets}))
 }
 
 fn invalid(message: impl Into<String>) -> Error {

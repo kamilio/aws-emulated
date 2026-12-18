@@ -235,6 +235,12 @@ pub async fn http_discovered(
         ctx.resolve_credentials_discovered(store, services, headers, uri)
             .await?;
         let (action, input) = request(method, uri, headers, &body)?;
+        #[cfg(all(feature = "route53", not(feature = "elbv2")))]
+        if action == "RegisterInstance" && input["Attributes"].get("AWS_ALIAS_DNS_NAME").is_some()
+            && let Some(services) = services
+        {
+            crate::route53::discovered::refresh_elb(store, &ctx, services).await?;
+        }
         // Terraform submits registrations concurrently and does not retry
         // ResourceInUse. Wait for admission without retaining a database lock.
         // Dependency outages still produce a bounded response; accepted work

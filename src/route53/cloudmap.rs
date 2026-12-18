@@ -239,6 +239,42 @@ pub(crate) fn clear_records(db: &Connection, service: &str) -> Result<(), Error>
 }
 
 #[cfg(any(feature = "servicediscovery", feature = "discovery"))]
+fn saved_aliases(db: &Connection, service: &str) -> Result<BTreeMap<String, Value>, Error> {
+    let mut query = db.prepare_cached(
+        "SELECT json_extract(e.value,'$.instance'), json_extract(e.value,'$.record.AliasTarget')
+         FROM route53_service_records r, json_each(r.document) e
+         WHERE r.service=?1 AND json_type(e.value,'$.record.AliasTarget')='object'",
+    )?;
+    let mut saved = BTreeMap::new();
+    for row in query.query_map([service], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+        let (instance, target) = row?;
+        saved.insert(instance, serde_json::from_str(&target)?);
+    }
+    Ok(saved)
+}
+
+#[cfg(all(feature = "discovery", not(feature = "elbv2")))]
+fn needs_elb(db: &Connection, input: &Value) -> Result<bool, Error> {
+    for service in input["Services"].as_array().into_iter().flatten() {
+        let mut saved = None;
+        for group in service["Groups"].as_array().into_iter().flatten() {
+            for entry in group["Records"].as_array().into_iter().flatten() {
+                let Some(name) = entry["record"]["AliasTarget"]["DNSName"].as_str() else { continue };
+                if saved.is_none() {
+                    saved = Some(saved_aliases(db, required(service, "ServiceId")?)?);
+                }
+                let old = saved.as_ref().and_then(|aliases| aliases.get(text(entry, "instance")));
+                if old.is_none_or(|old| !text(old, "DNSName").trim_end_matches('.')
+                    .eq_ignore_ascii_case(name.trim_end_matches('.'))) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(any(feature = "servicediscovery", feature = "discovery"))]
 pub(crate) fn resolve_alias(
     db: &Connection,
     ctx: &Context,
@@ -249,17 +285,7 @@ pub(crate) fn resolve_alias(
     if entry["record"].get("AliasTarget").is_some() {
         // Keep unchanged bindings even after the load balancer has been deleted.
         if previous.is_none() {
-            let mut query = db.prepare_cached(
-                "SELECT json_extract(e.value,'$.instance'), json_extract(e.value,'$.record.AliasTarget')
-                 FROM route53_service_records r, json_each(r.document) e
-                 WHERE r.service=?1 AND json_type(e.value,'$.record.AliasTarget')='object'",
-            )?;
-            let mut saved = BTreeMap::new();
-            for row in query.query_map([service], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
-                let (instance, target) = row?;
-                saved.insert(instance, serde_json::from_str(&target)?);
-            }
-            *previous = Some(saved);
+            *previous = Some(saved_aliases(db, service)?);
         }
         let instance = required(entry, "instance")?;
         let name = dns_name(required(&entry["record"]["AliasTarget"], "DNSName")?)?;
@@ -469,6 +495,12 @@ pub async fn apply(
         .ok_or_else(|| invalid("Revision must be positive"))?;
     if let Some(response) = receipt(&*store.lock()?, namespace, revision, input)? {
         return Ok(response);
+    }
+    #[cfg(not(feature = "elbv2"))]
+    if let Some(services) = services
+        && needs_elb(&*store.lock()?, input)?
+    {
+        super::discovered::refresh_elb(store, ctx, services).await?;
     }
     let action = required(input, "Action")?;
     let checked = if action == "CREATE" && !cfg!(feature = "ec2") {

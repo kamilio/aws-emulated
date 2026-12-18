@@ -660,7 +660,7 @@ pub(super) fn prepare_load_balancer(
     );
     let kind = input["Type"].as_str().unwrap_or("application");
     let prefix = if kind == "network" { "net" } else { "app" };
-    let mut lb = json!({"LoadBalancerArn":arn(ctx,&format!("loadbalancer/{prefix}/{name}/{}",&id[..16])),"LoadBalancerName":name,"DNSName":address,"CanonicalHostedZoneId":"Z35SXDOTRQ7X7K","CreatedTime":chrono::Utc::now().to_rfc3339(),"Scheme":scheme,"Type":kind,"IpAddressType":"ipv4","State":{"Code":"active"}});
+    let mut lb = json!({"LoadBalancerArn":arn(ctx,&format!("loadbalancer/{prefix}/{name}/{}",&id[..16])),"LoadBalancerName":name,"DNSName":address,"CanonicalHostedZoneId":aws_mock::elbv2_catalog::HOSTED_ZONE,"CreatedTime":chrono::Utc::now().to_rfc3339(),"Scheme":scheme,"Type":kind,"IpAddressType":"ipv4","State":{"Code":"active"}});
     if checked["network"].is_object() {
         lb["LoadBalancerArn"] = checked["network"]["owner"].clone();
     }

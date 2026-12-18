@@ -14,10 +14,19 @@ pub(super) fn load_balancer(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='elbv2_resources' AND type='table')",
         [], |r| r.get(0),
     )?;
+    let name = name.strip_prefix("dualstack.").unwrap_or(name);
     if !exists {
+        #[cfg(all(feature = "discovery", not(feature = "elbv2")))]
+        {
+            let row: Option<(String, String)> = db.query_row(
+                "SELECT zone,address FROM route53_elb_aliases WHERE account=?1 AND name=?2 AND expires>unixepoch()",
+                params![account, name], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            return Ok(row.and_then(|(zone, ip)| ip.parse().ok().map(|ip| (zone, ip))));
+        }
+        #[cfg(any(not(feature = "discovery"), feature = "elbv2"))]
         return Ok(None);
     }
-    let name = name.strip_prefix("dualstack.").unwrap_or(name);
     let mut matched = None;
     let mut stmt = db.prepare_cached(
         "SELECT document FROM elbv2_resources WHERE account=?1 AND kind='loadbalancer'",

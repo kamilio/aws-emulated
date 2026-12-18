@@ -13,7 +13,7 @@ pub async fn handle(
 ) -> Response {
     // A compiled-in EC2 catalog remains authoritative. Existing persisted EC2
     // records also remain usable after removing that module.
-    let Some(services) = services.filter(|_| !cfg!(feature = "ec2")) else {
+    let Some(services) = services.filter(|_| !cfg!(all(feature = "ec2", feature = "elbv2"))) else {
         return super::handle(store, ctx, method, uri, headers, body);
     };
     let result = async {
@@ -21,6 +21,13 @@ pub async fn handle(
         ctx.resolve_credentials_discovered(store, Some(services), headers, uri)
             .await?;
         let input = decode(&body)?;
+        #[cfg(not(feature = "elbv2"))]
+        if input["ChangeBatch"]["Changes"].as_array().is_some_and(|changes| changes.iter().any(|c|
+            c["Action"] != "DELETE" && c["ResourceRecordSet"]["AliasTarget"]["HostedZoneId"] == crate::elbv2_catalog::HOSTED_ZONE
+        )) {
+            // Route 53 permits dangling aliases. A temporary owner outage must not reject the change.
+            let _ = refresh_elb(store, &ctx, services).await;
+        }
         let decoded = control::path_parts(uri.path())?;
         let parts = decoded.iter().map(|s| id(s)).collect::<Vec<_>>();
         let reference = if method == Method::POST {
@@ -145,4 +152,50 @@ pub(crate) async fn validate_vpc(
         }
     }
     Ok(reference)
+}
+
+/// Keep the DNS request path synchronous. Only the ELB owner reads its catalog.
+#[cfg(not(feature = "elbv2"))]
+pub(crate) async fn refresh_elb(store: &Store, ctx: &Context, services: &Discovery) -> Result<(), Error> {
+    let result = services.json(ctx, "elasticloadbalancing", "AwsEmulatedElbv2.ListAliasTargets", &json!({})).await?;
+    let targets = result["Targets"].as_array().ok_or_else(|| invalid("Invalid load balancer catalog"))?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM route53_elb_aliases WHERE account=?1 OR expires<=unixepoch()", [&ctx.account])?;
+    {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO route53_elb_aliases(account,name,zone,address,expires) VALUES(?1,?2,?3,?4,unixepoch()+60)
+             ON CONFLICT(account,name) DO UPDATE SET address=''",
+        )?;
+        for target in targets {
+            let address = required(target, "DNSName")?;
+            let zone = required(target, "CanonicalHostedZoneId")?;
+            for name in [address, required(target, "AdvertisedName")?] {
+                insert.execute(params![ctx.account, dns_name(name)?, zone, address])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(not(feature = "elbv2"))]
+pub async fn refresh_aliases(store: &Store, services: &Discovery) -> Result<(), Error> {
+    let accounts = {
+        let db = store.lock()?;
+        let mut stmt = db.prepare_cached(
+            "SELECT DISTINCT z.account FROM route53_zones z JOIN (
+                SELECT zone FROM route53_records WHERE json_type(document,'$.AliasTarget')='object'
+                    AND json_extract(document,'$.AliasTarget.HostedZoneId')=?1
+                UNION SELECT zone FROM route53_service_records WHERE instr(document,'AliasTarget')>0
+             ) a ON a.zone=z.id",
+        )?;
+        stmt.query_map([crate::elbv2_catalog::HOSTED_ZONE], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for account in accounts {
+        let ctx = Context { account, region: "us-east-1".into(), endpoint: String::new(), identity: None, access_key: String::new() };
+        refresh_elb(store, &ctx, services).await?;
+    }
+    Ok(())
 }

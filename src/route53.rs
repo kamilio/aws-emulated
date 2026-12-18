@@ -3,7 +3,9 @@ pub(crate) mod cloudmap;
 pub(crate) mod control;
 mod protections;
 #[cfg(feature = "discovery")]
-mod discovered;
+pub(crate) mod discovered;
+#[cfg(all(feature = "discovery", not(feature = "elbv2")))]
+pub use discovered::refresh_aliases;
 #[cfg(feature = "discovery")]
 pub use discovered::handle as handle_discovered;
 #[cfg(feature = "discovery")]
