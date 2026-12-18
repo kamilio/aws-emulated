@@ -634,6 +634,10 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS ses_resources(account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,name TEXT NOT NULL,document TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(account,region,kind,name));
             CREATE INDEX IF NOT EXISTS ses_resource_address ON ses_resources(account,region,kind,lower(name));
             CREATE INDEX IF NOT EXISTS ses_endpoint_id ON ses_resources(account,json_extract(document,'$.EndpointId')) WHERE kind='multi-region-endpoint';
+            CREATE INDEX IF NOT EXISTS ses_pending_exports ON ses_resources(created) WHERE kind='export-job' AND json_extract(document,'$.JobStatus') IN ('CREATED','PROCESSING');
+            CREATE TABLE IF NOT EXISTS ses_export_files(job TEXT PRIMARY KEY,format TEXT NOT NULL,body BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS ses_export_links(id TEXT PRIMARY KEY,job TEXT NOT NULL,expires REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS ses_export_expiry ON ses_export_links(expires);
             CREATE TABLE IF NOT EXISTS ses_messages(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,document TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS ses_message_scope ON ses_messages(account,region);
             CREATE TABLE IF NOT EXISTS ses_cognito_receipts(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,digest TEXT NOT NULL,response TEXT NOT NULL,PRIMARY KEY(account,region,id));

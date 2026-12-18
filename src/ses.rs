@@ -8,6 +8,10 @@ mod tenants;
 mod suppression;
 mod endpoints;
 mod contacts;
+mod metrics;
+mod insights;
+mod exports;
+pub use exports::run_exports;
 #[cfg(feature = "s3")]
 mod import_rows;
 #[cfg(feature = "s3")]
@@ -282,6 +286,8 @@ pub fn dispatch(
         | "ListReceiptFilters" => receipts::handle(db, ctx, action, input),
         #[cfg(feature = "s3")]
         "CreateImportJob" | "GetImportJob" | "ListImportJobs" => imports::handle(db, ctx, action, input),
+        "BatchGetMetricData" => metrics::batch(db, ctx, input),
+        "CreateExportJob" | "GetExportJob" | "ListExportJobs" | "CancelExportJob" => exports::handle(db, ctx, action, input),
         "GetMessageInsights" => {
             let id = required(input, "MessageId")?;
             let row: String = db.query_row(

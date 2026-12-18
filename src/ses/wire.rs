@@ -61,6 +61,9 @@ pub fn router(
     data: impl AsRef<std::path::Path>,
 ) -> Result<axum::Router, Box<dyn std::error::Error>> {
     let store = Arc::new(Store::open(data.as_ref())?);
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(exports::run_exports(Arc::downgrade(&store)));
+    }
     Ok(axum::Router::new()
         .fallback(
             |State(store): State<Arc<Store>>,
@@ -216,6 +219,17 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
         ("GET", ["insights", id, ""]) | ("GET", ["insights", id]) => {
             input["MessageId"] = json!(id);
             "GetMessageInsights"
+        }
+        ("POST", ["metrics", "batch"]) => "BatchGetMetricData",
+        ("POST", ["export-jobs"]) => "CreateExportJob",
+        ("POST", ["list-export-jobs"]) => "ListExportJobs",
+        ("GET", ["export-jobs", id]) => {
+            input["JobId"] = json!(id);
+            "GetExportJob"
+        }
+        ("PUT", ["export-jobs", id, "cancel"]) => {
+            input["JobId"] = json!(id);
+            "CancelExportJob"
         }
         ("POST", ["import-jobs"]) => "CreateImportJob",
         ("POST", ["import-jobs", "list"]) => "ListImportJobs",
@@ -403,12 +417,18 @@ pub fn http_context(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Response {
+    if *method == Method::GET && let Some(id) = uri.path().strip_prefix("/v2/email/export-files/") {
+        return exports::download(store, id).unwrap_or_else(|e| e.json_response());
+    }
     let v2 = uri.path().starts_with("/v2/email/");
     let inbox = uri.path() == "/_aws/ses";
     let mut action = String::new();
     let result = (|| {
         let mut ctx = ctx.clone();
         ctx.resolve_credentials(store, headers, uri)?;
+        if ctx.endpoint.is_empty() && let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()) {
+            ctx.endpoint = format!("http://{host}");
+        }
         if inbox {
             return inspect(store, &ctx, method, uri);
         }

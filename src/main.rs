@@ -1236,6 +1236,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    #[cfg(feature = "ses")]
+    let ses_exports = tokio::spawn(aws_mock::ses::run_exports(Arc::downgrade(&app.store)));
     #[cfg(feature = "dynamodb")]
     let ttl_monitor = {
         let app = Arc::downgrade(&app);
@@ -1933,6 +1935,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     lifecycle_monitor.abort();
     #[cfg(feature = "s3")]
     let _ = lifecycle_monitor.await;
+    #[cfg(feature = "ses")]
+    {
+        ses_exports.abort();
+        let _ = ses_exports.await;
+    }
     #[cfg(feature = "dynamodb")]
     ttl_monitor.abort();
     #[cfg(feature = "dynamodb")]
