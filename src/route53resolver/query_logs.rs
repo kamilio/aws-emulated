@@ -1,0 +1,238 @@
+use super::*;
+
+pub(super) fn handle(
+    db: &Connection,
+    ctx: &Context,
+    action: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    match action {
+        "CreateResolverQueryLogConfig" => {
+            let name = required(input, "Name")?;
+            if name.len() > 64
+                || name.bytes().all(|b| b.is_ascii_digit())
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_ ".contains(&b))
+            {
+                return Err(invalid("Invalid query logging configuration Name"));
+            }
+            required(input, "CreatorRequestId")?;
+            let destination = required(input, "DestinationArn")?;
+            let parts: Vec<_> = destination.splitn(6, ':').collect();
+            if parts.len() != 6 || parts[0] != "arn" || destination.len() > 600 {
+                return Err(invalid("Invalid DestinationArn"));
+            }
+            if matches!(parts[2], "s3" | "firehose" | "kinesis") {
+                return Err(Error::unsupported("S3 and Firehose query log destinations"));
+            }
+            if parts[1] != ctx.partition()
+                || parts[2] != "logs"
+                || parts[3] != ctx.region
+                || parts[4] != ctx.account
+            {
+                return Err(invalid(
+                    "DestinationArn must identify a CloudWatch Logs group in this account and region",
+                ));
+            }
+            let group = parts[5]
+                .strip_prefix("log-group:")
+                .ok_or_else(|| invalid("DestinationArn must identify a CloudWatch Logs group"))?;
+            let group = group.strip_suffix(":*").unwrap_or(group);
+            if group.is_empty()
+                || group.len() > 512
+                || !group
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_/#".contains(&b))
+            {
+                return Err(invalid("Invalid destination log group name"));
+            }
+            let parsed_tags = tags(input.get("Tags"), "InvalidParameterException")?;
+            let request = selected(input, &["Name", "DestinationArn"]);
+            if let Some(doc) = replay(db, ctx, "resolver-query-log-config", input, &request)? {
+                return Ok(json!({"ResolverQueryLogConfig":doc}));
+            }
+            if !cfg!(feature = "logs") {
+                return Err(Error::unsupported(
+                    "Resolver query logging requires local CloudWatch Logs",
+                ));
+            }
+            if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM logs_groups WHERE account=?1 AND region=?2 AND name=?3)",
+                params![ctx.account, ctx.region, group], |row| row.get::<_,bool>(0),
+            )? {
+                return Err(missing());
+            }
+            let id = id("rqlc");
+            let doc = json!({"Id":id,"Arn":arn(ctx,"resolver-query-log-config",&id),
+                "Name":name,"DestinationArn":destination,"CreatorRequestId":input["CreatorRequestId"],
+                "OwnerId":ctx.account,"Status":"CREATED","ShareStatus":"NOT_SHARED",
+                "AssociationCount":0,"CreationTime":now()});
+            insert(
+                db,
+                ctx,
+                "resolver-query-log-config",
+                &id,
+                &doc,
+                &parsed_tags,
+                input,
+                &request,
+            )?;
+            Ok(json!({"ResolverQueryLogConfig":doc}))
+        }
+        "DeleteResolverQueryLogConfig" => {
+            let id = required(input, "ResolverQueryLogConfigId")?;
+            let mut doc = load(db, ctx, "resolver-query-log-config", id)?;
+            if rows(db, ctx, "query-log-config-association")?
+                .iter()
+                .any(|v| v["ResolverQueryLogConfigId"] == id)
+            {
+                return Err(Error::new(
+                    "InvalidRequestException",
+                    "Disassociate every VPC before deleting the query logging configuration",
+                ));
+            }
+            remove(db, ctx, "resolver-query-log-config", id)?;
+            doc["Status"] = json!("DELETING");
+            Ok(json!({"ResolverQueryLogConfig":doc}))
+        }
+        "GetResolverQueryLogConfig" => Ok(json!({"ResolverQueryLogConfig":
+            load(db,ctx,"resolver-query-log-config",required(input,"ResolverQueryLogConfigId")?)?})),
+        "GetResolverQueryLogConfigAssociation" => Ok(json!({"ResolverQueryLogConfigAssociation":
+            load(db,ctx,"query-log-config-association",required(input,"ResolverQueryLogConfigAssociationId")?)?})),
+        "AssociateResolverQueryLogConfig" | "DisassociateResolverQueryLogConfig" => {
+            let config_id = required(input, "ResolverQueryLogConfigId")?;
+            let resource = required(input, "ResourceId")?;
+            let mut config = load(db, ctx, "resolver-query-log-config", config_id)?;
+            let associations = rows(db, ctx, "query-log-config-association")?;
+            let doc = if action == "AssociateResolverQueryLogConfig" {
+                if associations.iter().any(|v| v["ResourceId"] == resource) {
+                    return Err(Error::new(
+                        "ResourceExistsException",
+                        "The VPC is already associated with a query logging configuration",
+                    ));
+                }
+                let id = id("rqlca");
+                let doc = json!({"Id":id,"ResolverQueryLogConfigId":config_id,"ResourceId":resource,
+                    "Status":"ACTIVE","Error":"NONE","ErrorMessage":"","CreationTime":now()});
+                insert(
+                    db,
+                    ctx,
+                    "query-log-config-association",
+                    &id,
+                    &doc,
+                    &json!({}),
+                    &json!({}),
+                    &json!({}),
+                )?;
+                config["AssociationCount"] = json!(
+                    associations
+                        .iter()
+                        .filter(|v| v["ResolverQueryLogConfigId"] == config_id)
+                        .count()
+                        + 1
+                );
+                doc
+            } else {
+                let mut doc = associations
+                    .iter()
+                    .find(|v| {
+                        v["ResolverQueryLogConfigId"] == config_id && v["ResourceId"] == resource
+                    })
+                    .cloned()
+                    .ok_or_else(missing)?;
+                remove(
+                    db,
+                    ctx,
+                    "query-log-config-association",
+                    required(&doc, "Id")?,
+                )?;
+                config["AssociationCount"] = json!(
+                    associations
+                        .iter()
+                        .filter(|v| v["ResolverQueryLogConfigId"] == config_id)
+                        .count()
+                        - 1
+                );
+                doc["Status"] = json!("DELETING");
+                doc
+            };
+            save(db, ctx, "resolver-query-log-config", config_id, &config)?;
+            Ok(json!({"ResolverQueryLogConfigAssociation":doc}))
+        }
+        "ListResolverQueryLogConfigs" | "ListResolverQueryLogConfigAssociations" => {
+            let (kind, member) = if action == "ListResolverQueryLogConfigs" {
+                ("resolver-query-log-config", "ResolverQueryLogConfigs")
+            } else {
+                (
+                    "query-log-config-association",
+                    "ResolverQueryLogConfigAssociations",
+                )
+            };
+            let fields: &[&str] = if action == "ListResolverQueryLogConfigs" {
+                &[
+                    "Arn",
+                    "AssociationCount",
+                    "CreationTime",
+                    "CreatorRequestId",
+                    "DestinationArn",
+                    "Id",
+                    "Name",
+                    "OwnerId",
+                    "ShareStatus",
+                    "Status",
+                ]
+            } else {
+                &[
+                    "CreationTime",
+                    "Error",
+                    "Id",
+                    "ResolverQueryLogConfigId",
+                    "ResourceId",
+                    "Status",
+                ]
+            };
+            let sort = input.get("SortBy").map_or("Id", |_| text(input, "SortBy"));
+            if !fields.contains(&sort)
+                || input
+                    .get("SortOrder")
+                    .is_some_and(|v| v != "ASCENDING" && v != "DESCENDING")
+            {
+                return Err(invalid("Invalid query logging sort field or order"));
+            }
+            let mut values = rows(db, ctx, kind)?;
+            let total = values.len();
+            if let Some(filters) = input.get("Filters") {
+                for filter in filters
+                    .as_array()
+                    .ok_or_else(|| invalid("Filters must be a list"))?
+                {
+                    let name = required(filter, "Name")?
+                        .replace('_', "")
+                        .to_ascii_lowercase();
+                    let field = fields
+                        .iter()
+                        .copied()
+                        .find(|field| field.eq_ignore_ascii_case(&name))
+                        .ok_or_else(|| invalid("Unsupported query log filter"))?;
+                    let accepted = filter["Values"]
+                        .as_array()
+                        .filter(|v| !v.is_empty() && v.iter().all(Value::is_string))
+                        .ok_or_else(|| invalid("Filter Values must contain strings"))?;
+                    values.retain(|v| {
+                        accepted.iter().any(|a| {
+                            &v[field] == a
+                                || field == "AssociationCount" && v[field].to_string() == *a
+                        })
+                    });
+                }
+            }
+            let count = values.len();
+            let mut result = page(db, ctx, action, input, member, sort, values)?;
+            result["TotalCount"] = json!(total);
+            result["TotalFilteredCount"] = json!(count);
+            Ok(result)
+        }
+        _ => Err(Error::unsupported(action)),
+    }
+}

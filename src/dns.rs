@@ -79,7 +79,7 @@ pub(crate) async fn bind_scoped(
                     #[cfg(feature = "discovery")]
                     let services = udp_services.clone();
                     requests.spawn(async move {
-                        if let Some(reply) = bound_answer(&store, &account, vpc.as_ref(), recursive, &packet, false, #[cfg(feature = "discovery")] services.as_ref()).await {
+                        if let Some(reply) = bound_answer(&store, &account, vpc.as_ref(), recursive, &packet, false, peer, #[cfg(feature = "discovery")] services.as_ref()).await {
                             let _ = udp.send_to(&reply, peer).await;
                         }
                     });
@@ -93,7 +93,7 @@ pub(crate) async fn bind_scoped(
             tokio::select! {
                 _=connections.join_next(),if !connections.is_empty()=>{},
                 accepted=tcp.accept()=>{
-                    let (mut stream,_)=match accepted{Ok(value)=>value,Err(error)=>{tracing::error!(%error,"DNS accept failed");tokio::time::sleep(Duration::from_millis(100)).await;continue}};
+                    let (mut stream,peer)=match accepted{Ok(value)=>value,Err(error)=>{tracing::error!(%error,"DNS accept failed");tokio::time::sleep(Duration::from_millis(100)).await;continue}};
                     let store=store.clone();let account=account.clone();let vpc=vpc.clone();
                     #[cfg(feature = "discovery")] let services=services.clone();
                     connections.spawn(async move{
@@ -102,7 +102,7 @@ pub(crate) async fn bind_scoped(
                                 let length=stream.read_u16().await?;let mut packet=vec![0;length as usize];stream.read_exact(&mut packet).await?;Ok::<_,std::io::Error>(packet)
                             };
                             let packet=match tokio::time::timeout(Duration::from_secs(30),read).await{Ok(Ok(packet))=>packet,_=>break};
-                            let Some(reply)=bound_answer(&store,&account,vpc.as_ref(),recursive,&packet,true,#[cfg(feature = "discovery")] services.as_ref()).await else{break};
+                            let Some(reply)=bound_answer(&store,&account,vpc.as_ref(),recursive,&packet,true,peer,#[cfg(feature = "discovery")] services.as_ref()).await else{break};
                             let write=async{stream.write_u16(reply.len() as u16).await?;stream.write_all(&reply).await};
                             if !matches!(tokio::time::timeout(Duration::from_secs(30),write).await,Ok(Ok(()))){break}
                         }
@@ -124,6 +124,7 @@ async fn bound_answer(
     recursive: bool,
     packet: &[u8],
     tcp: bool,
+    _peer: SocketAddr,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Option<Vec<u8>> {
     if recursive && let Some(vpc) = vpc {
@@ -141,7 +142,7 @@ async fn bound_answer(
     }
     #[cfg(feature = "discovery")]
     if let Some(vpc) = vpc {
-        return discovered::answer(store, services, account, vpc, packet, tcp).await;
+        return discovered::answer(store, services, account, vpc, packet, tcp, _peer).await;
     }
     answer(store, account, vpc, true, packet, tcp)
 }
@@ -351,6 +352,8 @@ pub async fn resolve_discovered(
             reply
         }
     };
+    #[cfg(all(feature = "route53resolver", feature = "logs"))]
+    resolver::log_query(store, account, vpc, &request.queries[0], &reply, tcp, None);
     reply.metadata.authoritative = false;
     reply.metadata.recursion_available = true;
     reply.metadata.recursion_desired = request.metadata.recursion_desired;

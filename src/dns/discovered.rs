@@ -327,6 +327,7 @@ pub(super) async fn answer(
     vpc: &(String, String),
     packet: &[u8],
     tcp: bool,
+    _peer: std::net::SocketAddr,
 ) -> Option<Vec<u8>> {
     let request = match Message::from_vec(packet) {
         Ok(request) => request,
@@ -358,6 +359,8 @@ pub(super) async fn answer(
             reply
         }
     };
+    #[cfg(all(feature = "route53resolver", feature = "logs"))]
+    super::resolver::log_query(store, account, vpc, &request.queries[0], &reply, tcp, Some(_peer));
     reply.metadata.recursion_desired = request.metadata.recursion_desired;
     if request.edns.is_some() && reply.edns.is_none() {
         let mut edns = Edns::new();

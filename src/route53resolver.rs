@@ -1,5 +1,6 @@
 //! Regional Route 53 Resolver resources, DNS rules and independently owned endpoints.
 mod endpoints;
+mod query_logs;
 pub mod dns;
 pub mod wire;
 use crate::{Context, Error, Store, discovery::Discovery};
@@ -17,6 +18,7 @@ pub(crate) fn schema(db: &Connection) -> Result<(), Error> {
         PRIMARY KEY(account,region,kind,id));
         CREATE UNIQUE INDEX IF NOT EXISTS resolver_creator_token ON resolver_resources(account,region,kind,token) WHERE token IS NOT NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS resolver_association ON resolver_resources(account,region,json_extract(document,'$.ResolverRuleId'),json_extract(document,'$.VPCId')) WHERE kind='association';
+        CREATE INDEX IF NOT EXISTS resolver_query_log_vpc ON resolver_resources(account,region,json_extract(document,'$.ResourceId')) WHERE kind='query-log-config-association';
         CREATE TABLE IF NOT EXISTS resolver_firewall_domains(account TEXT NOT NULL,region TEXT NOT NULL,list_id TEXT NOT NULL,domain TEXT NOT NULL,PRIMARY KEY(account,region,list_id,domain));
         CREATE TABLE IF NOT EXISTS resolver_pages(token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,action TEXT NOT NULL,binding TEXT NOT NULL,last TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS resolver_network_intents(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,owner TEXT NOT NULL,request TEXT NOT NULL,release INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,region,id));")?;
@@ -300,14 +302,38 @@ fn page(
     } else {
         String::new()
     };
-    rows.sort_by(|a, b| text(a, key).cmp(text(b, key)));
-    rows.retain(|r| text(r, key) > last.as_str());
+    let query_logs = matches!(action, "ListResolverQueryLogConfigs" | "ListResolverQueryLogConfigAssociations");
+    let descending = query_logs && input["SortOrder"] == "DESCENDING";
+    // A non-unique sort field needs the resource ID as a stable tie breaker.
+    let cursor = |row: &Value| {
+        if query_logs && key != "Id" {
+            let id = text(row, "Id");
+            if key == "AssociationCount" {
+                format!("{:020}\0{id}", row[key].as_u64().unwrap_or_default())
+            } else {
+                format!("{}\0{id}", text(row, key))
+            }
+        } else {
+            text(row, key).to_owned()
+        }
+    };
+    if query_logs {
+        rows.sort_by_cached_key(cursor);
+    } else {
+        rows.sort_by(|a, b| text(a, key).cmp(text(b, key)));
+    }
+    if descending {
+        rows.reverse();
+    }
+    if !last.is_empty() {
+        rows.retain(|r| if descending { cursor(r) < last } else { cursor(r) > last });
+    }
     let more = rows.len() > max;
     rows.truncate(max);
     let mut output = json!({});
     if more {
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let last = text(rows.last().unwrap(), key);
+        let last = cursor(rows.last().unwrap());
         db.execute("INSERT INTO resolver_pages(token,account,region,action,binding,last) VALUES(?1,?2,?3,?4,?5,?6)",params![token,ctx.account,ctx.region,action,binding.to_string(),last])?;
         output["NextToken"] = json!(token);
     }
@@ -334,6 +360,7 @@ pub async fn handle(
     if matches!(
         action,
         "GetResolverDnssecConfig" | "UpdateResolverDnssecConfig" | "AssociateResolverRule"
+            | "AssociateResolverQueryLogConfig"
     ) {
         endpoints::vpc(
             store,
@@ -358,6 +385,12 @@ pub async fn handle(
 }
 fn control(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     match action {
+        "CreateResolverQueryLogConfig" | "GetResolverQueryLogConfig"
+        | "DeleteResolverQueryLogConfig" | "ListResolverQueryLogConfigs"
+        | "AssociateResolverQueryLogConfig" | "DisassociateResolverQueryLogConfig"
+        | "GetResolverQueryLogConfigAssociation" | "ListResolverQueryLogConfigAssociations" => {
+            query_logs::handle(db, ctx, action, input)
+        }
         "CreateFirewallDomainList" | "CreateResolverRule" => {
             let firewall = action == "CreateFirewallDomainList";
             let kind = if firewall {
@@ -680,7 +713,7 @@ fn control(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
                 .strip_prefix(&prefix)
                 .and_then(|s| s.split_once('/'))
                 .filter(|(kind, _)| {
-                    ["resolver-rule", "resolver-endpoint", "firewall-domain-list"].contains(kind)
+                    ["resolver-rule", "resolver-endpoint", "firewall-domain-list", "resolver-query-log-config"].contains(kind)
                 })
                 .ok_or_else(missing)?;
             if load(db, ctx, kind, id)?["Arn"] != resource {
