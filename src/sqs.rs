@@ -1733,6 +1733,7 @@ fn receive_in_tx(
 
 /// Deliver within the caller's transaction so acknowledgement and queue insertion are atomic.
 #[cfg(any(
+    feature = "autoscaling",
     feature = "sns",
     feature = "lambda",
     feature = "eventbridge",

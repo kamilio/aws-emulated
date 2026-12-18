@@ -45,7 +45,7 @@ pub(super) fn terminate(db: &Connection, ctx: &Context, input: &Value) -> Result
     let now = chrono::Utc::now();
     targets::reconcile(db, ctx, &group, &mut internal, &Value::Null)?;
     let ready = targets::termination_deadline(db, ctx, &group, &internal, iid, &Value::Null)?;
-    lifecycle::begin(db, ctx, &mut group, &mut internal, iid, false, &id, now.timestamp())?;
+    lifecycle::begin(db, ctx, &mut group, &mut internal, iid, "AutoScalingGroup", "EC2", &id, now.timestamp())?;
     let activity = json!({"ActivityId":id,"AutoScalingGroupName":name,"Description":format!("Terminating EC2 instance: {iid}"),"Cause":"User requested instance termination","StartTime":now.to_rfc3339(),"StatusCode":"InProgress","Progress":0,"Details":"{}"});
     runtime::activity(db, ctx, &name, &id, &activity)?;
     internal["task"] = json!({"kind":"terminate","id":id,"instance":iid,"request":{"InstanceId.1":iid},"readyAt":ready});

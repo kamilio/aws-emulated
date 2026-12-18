@@ -411,17 +411,25 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             }
         }
         if let Some(task) = internal.get("task") {
-            if task["kind"] == "terminate" && lifecycle::waiting(&internal, text(task, "instance"))
-            {
+            if lifecycle::waiting(&internal, text(task, "instance")) {
                 continue;
             }
             if task["readyAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp_millis() {
                 continue;
             }
+            let mut task = task.clone();
+            if task["reuse"] == true
+                && internal["lifecycleAbandoned"][text(&task, "instance")] == true
+            {
+                task["kind"] = json!("terminate");
+                task["reuse"] = json!(false);
+                internal["task"] = task.clone();
+                save(&tx, &ctx, &group, &internal)?;
+            }
             let job = Job {
                 ctx,
                 name,
-                task: task.clone(),
+                task,
                 owner,
                 remote,
             };
@@ -504,6 +512,7 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         let mut warm = internal["warm"].as_array().cloned().unwrap_or_default();
         let mut alive = Vec::new();
         for mut member in warm.drain(..) {
+            let iid = required(&member, "InstanceId")?;
             match catalog::resource(
                 &tx,
                 &ctx,
@@ -515,9 +524,15 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                     if matches!(
                         text(&instance["instanceState"], "name"),
                         "terminated" | "shutting-down"
-                    ) => {}
-                Err(error) if error.code == "InvalidInstanceID.NotFound" => {}
+                    ) =>
+                {
+                    lifecycle::removed(&tx, &ctx, &mut group, &mut internal, iid, now)?
+                }
+                Err(error) if error.code == "InvalidInstanceID.NotFound" => {
+                    lifecycle::removed(&tx, &ctx, &mut group, &mut internal, iid, now)?
+                }
                 Err(error) => return Err(error),
+                Ok(_) if lifecycle::waiting(&internal, iid) => alive.push(member),
                 Ok(instance) => {
                     member["LifecycleState"] =
                         json!(match text(&instance["instanceState"], "name") {
@@ -607,11 +622,16 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
         let pool_target = warm_pool::desired(&group) as usize;
         let pool_running = pool["PoolState"] == "Running";
         let reuse = pool_enabled && pool["InstanceReusePolicy"]["ReuseOnScaleIn"] == true;
-        let task = if !warm.is_empty()
-            && (!pool_enabled || (active_count >= desired && warm.len() > pool_target))
-            && (deleting || pool["Status"] == "PendingDelete" || !suspended(&group, "Terminate"))
-        {
-            let iid = required(&warm[0], "InstanceId")?;
+        let ready = warm
+            .iter()
+            .find(|m| !lifecycle::waiting(&internal, text(m, "InstanceId")));
+        let rejected = warm
+            .iter()
+            .find(|m| internal["lifecycleAbandoned"][text(m, "InstanceId")] == true);
+        let trim = (!pool_enabled || (active_count >= desired && warm.len() > pool_target))
+            && (deleting || pool["Status"] == "PendingDelete" || !suspended(&group, "Terminate"));
+        let task = if let Some(member) = rejected.or(ready.filter(|_| trim)) {
+            let iid = required(member, "InstanceId")?;
             Some(
                 json!({"kind":"terminate","id":id,"instance":iid,"warm":true,"request":{"InstanceId.1":iid}}),
             )
@@ -682,10 +702,10 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             }
         } else if active_count < desired
             && pool_enabled
-            && !warm.is_empty()
             && !suspended(&group, "Launch")
+            && let Some(member) = ready
         {
-            let iid = required(&warm[0], "InstanceId")?;
+            let iid = required(member, "InstanceId")?;
             Some(
                 json!({"kind":"start","id":id,"instance":iid,"promote":true,"request":{"InstanceId.1":iid}}),
             )
@@ -693,12 +713,13 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
             if active_count >= desired
                 && pool_enabled
                 && let Some(member) = warm.iter().find(|m| {
-                    m["LifecycleState"]
-                        != if pool_running {
-                            "Warmed:Running"
-                        } else {
-                            "Warmed:Stopped"
-                        }
+                    !lifecycle::waiting(&internal, text(m, "InstanceId"))
+                        && m["LifecycleState"]
+                            != if pool_running {
+                                "Warmed:Running"
+                            } else {
+                                "Warmed:Stopped"
+                            }
                 })
             {
                 let iid = required(member, "InstanceId")?;
@@ -744,14 +765,44 @@ async fn claim(app: &App) -> Result<Option<Job>, Error> {
                 }
                 task
             };
-            let held = if task["kind"] == "terminate" && task["warm"] != true {
+            let held = if task["reuse"] == true {
+                let iid = required(&task, "instance")?;
+                let members = group["Instances"].as_array_mut().expect("instances");
+                let index = members
+                    .iter()
+                    .position(|m| m["InstanceId"] == iid)
+                    .expect("scale-in member");
+                let mut member = members.remove(index);
+                member["LifecycleState"] = json!("Warmed:Pending");
+                internal["warm"]
+                    .as_array_mut()
+                    .expect("warm pool")
+                    .push(member);
+                group["WarmPoolSize"] = json!(warm.len() + 1);
+                lifecycle::begin(
+                    &tx,
+                    &ctx,
+                    &mut group,
+                    &mut internal,
+                    iid,
+                    "AutoScalingGroup",
+                    "WarmPool",
+                    &id,
+                    now,
+                )?
+            } else if task["kind"] == "terminate" && rejected.is_none() {
                 lifecycle::begin(
                     &tx,
                     &ctx,
                     &mut group,
                     &mut internal,
                     required(&task, "instance")?,
-                    false,
+                    if task["warm"] == true {
+                        "WarmPool"
+                    } else {
+                        "AutoScalingGroup"
+                    },
+                    "EC2",
                     &id,
                     now,
                 )?
@@ -974,18 +1025,21 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                         .push(member);
                 }
                 internal["memberTimes"][id] = json!(now);
-                if job.task["warm"] != true {
-                    lifecycle::begin(
-                        &tx,
-                        &job.ctx,
-                        &mut group,
-                        &mut internal,
-                        id,
-                        true,
-                        text(&job.task, "id"),
-                        now,
-                    )?;
-                }
+                lifecycle::begin(
+                    &tx,
+                    &job.ctx,
+                    &mut group,
+                    &mut internal,
+                    id,
+                    "EC2",
+                    if job.task["warm"] == true {
+                        "WarmPool"
+                    } else {
+                        "AutoScalingGroup"
+                    },
+                    text(&job.task, "id"),
+                    now,
+                )?;
                 if job.task["healthReplacement"] == true {
                     internal["healthReplacement"]["new"] = json!(id);
                 }
@@ -1018,7 +1072,12 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                     return Ok(());
                 }
                 let id = required(&job.task, "instance")?;
-                if job.task["reuse"] == true {
+                // Older persisted reuse tasks still have the instance in the active group.
+                if job.task["reuse"] == true
+                    && group["Instances"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|m| m["InstanceId"] == id))
+                {
                     let members = group["Instances"].as_array_mut().expect("instances");
                     let index = members
                         .iter()
@@ -1059,7 +1118,8 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                         &mut group,
                         &mut internal,
                         id,
-                        true,
+                        "WarmPool",
+                        "AutoScalingGroup",
                         text(&job.task, "id"),
                         now,
                     )?;
@@ -1104,7 +1164,8 @@ async fn deliver(app: &Arc<App>, job: Job) -> Result<(), Error> {
                 }
                 doc["Description"] = json!(format!("Terminating EC2 instance: {id}"));
             }
-            doc["StatusCode"] = json!(if job.task["kind"] == "launch"
+            doc["StatusCode"] = json!(if (job.task["kind"] == "launch"
+                || job.task["promote"] == true)
                 && lifecycle::waiting(&internal, text(&result["instancesSet"][0], "instanceId"))
             {
                 "MidLifecycleAction"

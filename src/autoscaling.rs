@@ -626,10 +626,10 @@ fn handle_checked(
         return Err(error);
     }
     protect_managed(&tx, ctx, action, input)?;
-    if matches!(action, "PutLifecycleHook" | "StartInstanceRefresh") {
+    if action == "StartInstanceRefresh" {
         let (group, _) = load(&tx, ctx, required(input, "AutoScalingGroupName")?)?;
         if group["WarmPoolConfiguration"].is_object() {
-            return Err(Error::unsupported("Lifecycle hooks and instance refresh with a warm pool"));
+            return Err(Error::unsupported("Instance refresh with a warm pool"));
         }
     }
     let result = match action {
@@ -802,6 +802,7 @@ fn handle_checked(
                         ));
                     }
                     policies::delete_for_group(&tx, ctx, name)?;
+                    warm_pool::cancel_actions(&tx, ctx, &mut group, &mut internal)?;
                     internal["deleting"] = json!(true);
                     group["Status"] = json!("Delete in progress");
                     group["DesiredCapacity"] = json!(0);

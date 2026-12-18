@@ -146,7 +146,9 @@ fn values(group: &Value, internal: &Value) -> BTreeMap<&'static str, u64> {
         let mut pending = u64::from(task["warm"] == true && task["kind"] == "launch");
         let mut terminating = 0;
         for member in internal["warm"].as_array().into_iter().flatten() {
-            if task["warm"] == true && task["instance"] == member["InstanceId"] {
+            if text(member,"LifecycleState").starts_with("Warmed:Pending") {
+                pending += 1;
+            } else if task["warm"] == true && task["instance"] == member["InstanceId"] {
                 if task["kind"] == "terminate" {
                     terminating += 1;
                 } else {

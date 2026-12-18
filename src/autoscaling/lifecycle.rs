@@ -240,13 +240,15 @@ pub(super) fn begin(
     group: &mut Value,
     internal: &mut Value,
     id: &str,
-    launch: bool,
+    origin: &str,
+    destination: &str,
     activity: &str,
     now: i64,
 ) -> Result<bool, Error> {
     if waiting(internal, id) {
         return Ok(true);
     }
+    let launch = origin != "AutoScalingGroup" && destination != "EC2";
     let transition = if launch { LAUNCH } else { TERMINATE };
     let hooks = internal["lifecycleHooks"]
         .as_object()
@@ -255,7 +257,11 @@ pub(super) fn begin(
         .filter(|(_, h)| h["LifecycleTransition"] == transition)
         .map(|(_, h)| h.clone())
         .collect::<Vec<_>>();
-    if hooks.is_empty() || internal["deleting"] == true {
+    if hooks.is_empty()
+        || internal["deleting"] == true
+        || ((origin == "WarmPool" || destination == "WarmPool")
+            && group["WarmPoolConfiguration"]["Status"] == "PendingDelete")
+    {
         return Ok(false);
     }
     if !internal["lifecycleActions"].is_array() {
@@ -264,9 +270,21 @@ pub(super) fn begin(
     for hook in hooks {
         let token = uuid::Uuid::new_v4().to_string();
         let heartbeat = hook["HeartbeatTimeout"].as_i64().unwrap();
-        let detail = json!({"LifecycleHookName":hook["LifecycleHookName"],"AutoScalingGroupName":group["AutoScalingGroupName"],"LifecycleActionToken":token,"EC2InstanceId":id,"LifecycleTransition":transition,"NotificationMetadata":hook.get("NotificationMetadata").cloned().unwrap_or_else(||json!("")),"Origin":if launch{"EC2"}else{"AutoScalingGroup"},"Destination":if launch{"AutoScalingGroup"}else{"EC2"}});
+        let detail = json!({"LifecycleHookName":hook["LifecycleHookName"],"AutoScalingGroupName":group["AutoScalingGroupName"],"LifecycleActionToken":token,"EC2InstanceId":id,"LifecycleTransition":transition,"NotificationMetadata":hook.get("NotificationMetadata").cloned().unwrap_or_else(||json!("")),"Origin":origin,"Destination":destination});
         notify(db, ctx, group, &hook, detail)?;
-        internal["lifecycleActions"].as_array_mut().unwrap().push(json!({"token":token,"hook":hook["LifecycleHookName"],"instance":id,"transition":transition,"heartbeat":heartbeat,"deadline":now+heartbeat,"globalDeadline":now+hook["GlobalTimeout"].as_i64().unwrap(),"default":hook["DefaultResult"],"activity":activity}));
+        internal["lifecycleActions"].as_array_mut().unwrap().push(json!({"token":token,"hook":hook["LifecycleHookName"],"instance":id,"transition":transition,"origin":origin,"destination":destination,"started":now,"heartbeat":heartbeat,"deadline":now+heartbeat,"globalDeadline":now+hook["GlobalTimeout"].as_i64().unwrap(),"default":hook["DefaultResult"],"activity":activity}));
+    }
+    if destination == "WarmPool" || (origin == "WarmPool" && destination == "EC2") {
+        for member in internal["warm"].as_array_mut().into_iter().flatten() {
+            if member["InstanceId"] == id {
+                member["LifecycleState"] = json!(if destination == "WarmPool" {
+                    "Warmed:Pending:Wait"
+                } else {
+                    "Warmed:Terminating:Wait"
+                });
+            }
+        }
+        return Ok(true);
     }
     for member in group["Instances"].as_array_mut().unwrap() {
         if member["InstanceId"] == id {
@@ -306,6 +324,29 @@ fn finish(
     if waiting(internal, id) {
         return Ok(());
     }
+    if action["destination"] == "WarmPool"
+        || (action["origin"] == "WarmPool" && action["destination"] == "EC2")
+    {
+        for member in internal["warm"].as_array_mut().into_iter().flatten() {
+            if member["InstanceId"] == id {
+                member["LifecycleState"] = json!(if action["destination"] == "WarmPool" {
+                    "Warmed:Pending:Proceed"
+                } else {
+                    "Warmed:Terminating:Proceed"
+                });
+            }
+        }
+        if action["destination"] == "WarmPool" && result == "ABANDON" {
+            if !internal["lifecycleAbandoned"].is_object() {
+                internal["lifecycleAbandoned"] = json!({});
+            }
+            internal["lifecycleAbandoned"][id] = json!(true);
+        }
+        if launch {
+            finish_launch(db, ctx, group, &action, result)?;
+        }
+        return Ok(());
+    }
     for member in group["Instances"].as_array_mut().unwrap() {
         if member["InstanceId"] != id {
             continue;
@@ -334,28 +375,50 @@ fn finish(
         }
         internal["healthStarts"][id] = json!(now);
         if let Some(until) = internal["memberWarmups"][id].as_i64() {
-            internal["memberWarmups"][id] =
-                json!(until + now - internal["memberTimes"][id].as_i64().unwrap_or(now));
+            internal["memberWarmups"][id] = json!(
+                until + now
+                    - action["started"]
+                        .as_i64()
+                        .or_else(|| internal["memberTimes"][id].as_i64())
+                        .unwrap_or(now)
+            );
         }
-        let raw:Option<String>=db.query_row("SELECT document FROM autoscaling_activities WHERE id=?1 AND account=?2 AND region=?3",params![text(&action,"activity"),ctx.account,ctx.region],|r|r.get(0)).optional()?;
-        if let Some(raw) = raw {
-            let mut activity: Value = serde_json::from_str(&raw)?;
-            activity["StatusCode"] = json!(if result == "CONTINUE" {
-                "Successful"
-            } else {
-                "Cancelled"
-            });
-            activity["Progress"] = json!(100);
-            activity["EndTime"] = json!(chrono::Utc::now().to_rfc3339());
-            notifications::activity(db,ctx,required(group,"AutoScalingGroupName")?,&activity)?;
-            db.execute(
-                "UPDATE autoscaling_activities SET document=?2 WHERE id=?1",
-                params![text(&action, "activity"), activity.to_string()],
-            )?;
-        }
+        finish_launch(db, ctx, group, &action, result)?;
     }
     Ok(())
 }
+fn finish_launch(
+    db: &Connection,
+    ctx: &Context,
+    group: &Value,
+    action: &Value,
+    result: &str,
+) -> Result<(), Error> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT document FROM autoscaling_activities WHERE id=?1 AND account=?2 AND region=?3",
+            params![text(&action, "activity"), ctx.account, ctx.region],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = raw {
+        let mut activity: Value = serde_json::from_str(&raw)?;
+        activity["StatusCode"] = json!(if result == "CONTINUE" {
+            "Successful"
+        } else {
+            "Cancelled"
+        });
+        activity["Progress"] = json!(100);
+        activity["EndTime"] = json!(chrono::Utc::now().to_rfc3339());
+        notifications::activity(db, ctx, required(group, "AutoScalingGroupName")?, &activity)?;
+        db.execute(
+            "UPDATE autoscaling_activities SET document=?2 WHERE id=?1",
+            params![text(&action, "activity"), activity.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn removed(
     db: &Connection,
     ctx: &Context,
