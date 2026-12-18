@@ -61,6 +61,14 @@ pub(super) fn handle(
                 e.details.insert("NamespaceId".into(), json!(id));
                 return Err(e);
             }
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM discovery_namespaces WHERE account=?1 AND region=?2",
+                params![ctx.account, ctx.region],
+                |row| row.get(0),
+            )?;
+            if count >= 50 {
+                return Err(Error::new("ResourceLimitExceeded", "Regional limit of 50 namespaces reached"));
+            }
             let id = identifier("ns");
             let token = input["CreatorRequestId"]
                 .as_str()

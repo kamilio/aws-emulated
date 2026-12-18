@@ -34,6 +34,26 @@ fn validate(service: &Value, id: &str, attributes: &Value) -> Result<(), Error> 
     {
         return Err(invalid("Invalid instance ID"));
     }
+    let mut custom = 0;
+    let mut size = 0;
+    for (name, value) in attributes.as_object().expect("validated attributes") {
+        let value = value.as_str().expect("validated attribute value");
+        if !name.bytes().all(|b| b.is_ascii_graphic())
+            || value.starts_with([' ', '\t'])
+            || !value.bytes().all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t'))
+        {
+            return Err(invalid("Invalid instance attribute characters"));
+        }
+        size += name.len() + value.len();
+        if !matches!(name.as_str(), "AWS_ALIAS_DNS_NAME" | "AWS_EC2_INSTANCE_ID"
+            | "AWS_INIT_HEALTH_STATUS" | "AWS_INSTANCE_CNAME" | "AWS_INSTANCE_IPV4"
+            | "AWS_INSTANCE_IPV6" | "AWS_INSTANCE_PORT") {
+            custom += 1;
+        }
+    }
+    if custom > 30 || size > 5000 {
+        return Err(invalid("Instance attributes exceed 30 custom keys or 5000 characters"));
+    }
     if attributes.get("AWS_ALIAS_DNS_NAME").is_some() {
         return Err(Error::unsupported("Cloud Map load-balancer aliases"));
     }
@@ -197,6 +217,20 @@ pub(crate) fn handle(
                     |r| r.get(0),
                 )
                 .optional()?;
+            if previous.is_none() {
+                if service["InstanceCount"].as_u64().unwrap_or(0) >= 1000 {
+                    return Err(Error::new("ResourceLimitExceeded", "Service limit of 1000 instances reached"));
+                }
+                let count: i64 = db.query_row(
+                    "SELECT count(*) FROM discovery_services s JOIN discovery_instances i
+                     ON i.service=s.id WHERE s.namespace=?1",
+                    [required(&service, "NamespaceId")?],
+                    |row| row.get(0),
+                )?;
+                if count >= 2000 {
+                    return Err(Error::new("ResourceLimitExceeded", "Namespace limit of 2000 instances reached"));
+                }
+            }
             let health = if service.get("HealthCheckCustomConfig").is_some() {
                 attrs["AWS_INIT_HEALTH_STATUS"]
                     .as_str()

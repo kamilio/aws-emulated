@@ -257,3 +257,124 @@ def test_cloud_map_and_direct_changes_share_zone_capacity(emulator):
     change(dns, zone, ('DELETE', record('r0.capacity.test')))
     operation(api, api.register_instance(InstanceId='second', **args))
     assert dns.get_hosted_zone_limit(HostedZoneId=zone, Type='MAX_RRSETS_BY_ZONE')['Count'] == 10000
+
+
+def test_service_instance_capacity_replay_replacement_and_released_slot(emulator, name):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    ns = namespace(api, name)
+    service = api.create_service(Name='worker', NamespaceId=ns['Id'])['Service']
+    first = dict(ServiceId=service['Id'], InstanceId='task-0',
+                 CreatorRequestId='first-instance', Attributes={'version': 'one'})
+    created = api.register_instance(**first)
+    operation(api, created)
+    for i in range(1, 1000):
+        api.register_instance(ServiceId=service['Id'], InstanceId=f'task-{i}', Attributes={'version': 'one'})
+    assert api.get_service(Id=service['Id'])['Service']['InstanceCount'] == 1000
+    revision = api.discover_instances_revision(NamespaceName=name, ServiceName='worker')['InstancesRevision']
+    rejected = dict(ServiceId=service['Id'], InstanceId='overflow',
+                    CreatorRequestId='retry-after-service-capacity', Attributes={'version': 'one'})
+    with pytest.raises(ClientError, match='ResourceLimitExceeded'):
+        api.register_instance(**rejected)
+    with pytest.raises(ClientError, match='InstanceNotFound'):
+        api.get_instance(ServiceId=service['Id'], InstanceId='overflow')
+    assert api.get_service(Id=service['Id'])['Service']['InstanceCount'] == 1000
+    assert api.discover_instances_revision(NamespaceName=name, ServiceName='worker')['InstancesRevision'] == revision
+    assert api.register_instance(**first)['OperationId'] == created['OperationId']
+    assert api.discover_instances_revision(NamespaceName=name, ServiceName='worker')['InstancesRevision'] == revision
+    operation(api, api.register_instance(**(first | {
+        'CreatorRequestId': 'replace-at-service-capacity', 'Attributes': {'version': 'two'}})))
+    assert api.get_instance(ServiceId=service['Id'], InstanceId='task-0')['Instance']['Attributes'] == {'version': 'two'}
+    assert api.get_service(Id=service['Id'])['Service']['InstanceCount'] == 1000
+    other = api.create_service(Name='other', NamespaceId=ns['Id'])['Service']
+    operation(api, api.register_instance(ServiceId=other['Id'], InstanceId='task-0', Attributes={'version': 'one'}))
+    operation(api, api.deregister_instance(ServiceId=service['Id'], InstanceId='task-1'))
+    assert api.get_service(Id=service['Id'])['Service']['InstanceCount'] == 999
+    operation(api, api.register_instance(**rejected))
+    assert api.get_instance(ServiceId=service['Id'], InstanceId='overflow')['Instance']['Attributes'] == rejected['Attributes']
+    assert api.get_service(Id=service['Id'])['Service']['InstanceCount'] == 1000
+
+
+def test_namespace_instance_capacity_shared_across_services_and_released_slot(emulator, name):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    ns = namespace(api, name)
+    services = [api.create_service(Name=f'worker-{i}', NamespaceId=ns['Id'])['Service'] for i in range(3)]
+    first = dict(ServiceId=services[0]['Id'], InstanceId='task-0',
+                 CreatorRequestId='first-instance', Attributes={'version': 'one'})
+    created = api.register_instance(**first)
+    operation(api, created)
+    for index, count in enumerate([800, 800, 400]):
+        for i in range(1 if index == 0 else 0, count):
+            api.register_instance(ServiceId=services[index]['Id'], InstanceId=f'task-{i}', Attributes={'version': 'one'})
+    assert [api.get_service(Id=s['Id'])['Service']['InstanceCount'] for s in services] == [800, 800, 400]
+    revisions = [api.discover_instances_revision(NamespaceName=name, ServiceName=s['Name'])['InstancesRevision'] for s in services]
+    rejected = dict(ServiceId=services[2]['Id'], InstanceId='overflow',
+                    CreatorRequestId='retry-after-namespace-capacity', Attributes={'version': 'one'})
+    for service in services:
+        with pytest.raises(ClientError, match='ResourceLimitExceeded'):
+            api.register_instance(**(rejected | {'ServiceId': service['Id']}))
+        with pytest.raises(ClientError, match='InstanceNotFound'):
+            api.get_instance(ServiceId=service['Id'], InstanceId='overflow')
+    assert [api.get_service(Id=s['Id'])['Service']['InstanceCount'] for s in services] == [800, 800, 400]
+    assert [api.discover_instances_revision(NamespaceName=name, ServiceName=s['Name'])['InstancesRevision'] for s in services] == revisions
+    assert api.register_instance(**first)['OperationId'] == created['OperationId']
+    assert [api.discover_instances_revision(NamespaceName=name, ServiceName=s['Name'])['InstancesRevision'] for s in services] == revisions
+    operation(api, api.register_instance(**(first | {
+        'CreatorRequestId': 'replace-at-namespace-capacity', 'Attributes': {'version': 'two'}})))
+    assert api.get_instance(ServiceId=services[0]['Id'], InstanceId='task-0')['Instance']['Attributes'] == {'version': 'two'}
+    assert [api.get_service(Id=s['Id'])['Service']['InstanceCount'] for s in services] == [800, 800, 400]
+    other_ns = namespace(api, name + '-other')
+    other = api.create_service(Name='worker-0', NamespaceId=other_ns['Id'])['Service']
+    operation(api, api.register_instance(ServiceId=other['Id'], InstanceId='task-0', Attributes={'version': 'one'}))
+    assert api.get_service(Id=other['Id'])['Service']['InstanceCount'] == 1
+    operation(api, api.deregister_instance(ServiceId=services[0]['Id'], InstanceId='task-1'))
+    operation(api, api.register_instance(**rejected))
+    assert api.get_instance(ServiceId=services[2]['Id'], InstanceId='overflow')['Instance']['Attributes'] == rejected['Attributes']
+    assert [api.get_service(Id=s['Id'])['Service']['InstanceCount'] for s in services] == [799, 800, 401]
+
+
+def test_namespace_capacity_spans_types_and_survives_restart(emulator):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    first = api.create_http_namespace(Name='first', CreatorRequestId='first')
+    identifier = operation(api, first)['NAMESPACE']
+    for i in range(48):
+        api.create_http_namespace(Name=f'ns-{i}')
+    namespace(api, 'last.test', 'DNS_PUBLIC')
+    process.terminate()
+    assert process.wait(timeout=10) == 0
+    emulator()
+    assert api.create_http_namespace(Name='first', CreatorRequestId='first')['OperationId'] == first['OperationId']
+    with pytest.raises(ClientError, match='NamespaceAlreadyExists'):
+        api.create_http_namespace(Name='first')
+    with pytest.raises(ClientError, match='ResourceLimitExceeded'):
+        api.create_http_namespace(Name='overflow')
+    retry = dict(Name='overflow.test', CreatorRequestId='retry')
+    with pytest.raises(ClientError, match='ResourceLimitExceeded'):
+        api.create_public_dns_namespace(**retry)
+    assert route53(endpoint).get_hosted_zone_count()['HostedZoneCount'] == 1
+    for other in [client(endpoint, region='eu-west-1'), client(endpoint, key='222222222222')]:
+        namespace(other, 'first')
+    operation(api, api.delete_namespace(Id=identifier))
+    operation(api, api.create_public_dns_namespace(**retry))
+    assert route53(endpoint).get_hosted_zone_count()['HostedZoneCount'] == 2
+
+
+def test_instance_attribute_quotas_preserve_previous_registration(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    ns = namespace(api, 'attributes')
+    svc = api.create_service(Name='worker', NamespaceId=ns['Id'])['Service']
+    key = dict(ServiceId=svc['Id'], InstanceId='task')
+    custom = {f'key{i}': 'x' for i in range(30)}
+    valid = dict(custom, AWS_INSTANCE_IPV4='192.0.2.1', AWS_INSTANCE_PORT='80')
+    operation(api, api.register_instance(**key, Attributes=valid))
+    assert api.get_instance(**key)['Instance']['Attributes'] == valid
+    full = {str(i): 'x' * 999 for i in range(5)}
+    operation(api, api.register_instance(**key, Attributes=full))
+    for attrs in [dict(custom, extra='x'), {**full, '0': 'x' * 1000},
+                  {'invalid key': 'x'}, {'key': ' leading'}, {'key': 'line\nbreak'}]:
+        with pytest.raises(ClientError, match='InvalidInput'):
+            api.register_instance(**key, Attributes=attrs)
+        assert api.get_instance(**key)['Instance']['Attributes'] == full

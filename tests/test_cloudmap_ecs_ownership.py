@@ -94,3 +94,26 @@ def test_remote_dns_outage_release_and_failed_checkpoint_recover(services):
     until(lambda:call('ReleaseEcsInstance',request)['released'])
     assert not api.list_instances(ServiceId=registry['Id'])['Instances']
     assert not records(rd,'SELECT service FROM route53_service_records WHERE service=?',[registry['Id']])
+
+
+def test_concurrent_ecs_registrations_share_last_service_slot(services):
+    _, endpoint, _, api, registry, request, call = setup(services)
+    sid = registry['Id']
+    for index in range(999):
+        api.register_instance(ServiceId=sid, InstanceId=str(index), Attributes={'role': 'manual'})
+    tasks = [dict(request, TaskArn=request['TaskArn'].rsplit('/', 1)[0] + '/' + uuid.uuid4().hex)
+             for _ in range(3)]
+    with ThreadPoolExecutor(3) as pool:
+        replies = list(pool.map(lambda task: rpc(endpoint, 'SyncEcsInstance', task), tasks))
+    assert sum(reply.ok for reply in replies) == 1
+    assert api.get_service(Id=sid)['Service']['InstanceCount'] == 1000
+    for reply in replies:
+        if not reply.ok:
+            assert 'ResourceLimitExceeded' in reply.text
+    winner = next(task for task, reply in zip(tasks, replies) if reply.ok)
+    retry = next(task for task, reply in zip(tasks, replies) if not reply.ok)
+    call('SyncEcsInstance', winner)
+    api.deregister_instance(ServiceId=sid, InstanceId='0')
+    call('SyncEcsInstance', retry)
+    assert api.get_service(Id=sid)['Service']['InstanceCount'] == 1000
+    assert api.get_instance(ServiceId=sid, InstanceId=retry['TaskArn'].rsplit('/', 1)[1])['Instance']['Attributes'] == request['Attributes']
