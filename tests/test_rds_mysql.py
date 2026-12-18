@@ -139,11 +139,28 @@ def test_aurora_mysql_reader_replication_tls_and_snapshot(emulator, mysql):
     api.register_db_proxy_targets(DBProxyName='application-proxy',DBClusterIdentifiers=['application'])
     proxied = dict(Address=proxy['Endpoint'],Port=3306)
     assert sql(mysql,state,proxied,'SELECT id FROM jobs') == '42'
+
+    def check_targets(writer):
+        instances = {db['DBInstanceIdentifier']: db for db in api.describe_db_instances()['DBInstances']}
+        targets = api.describe_db_proxy_targets(DBProxyName='application-proxy')['Targets']
+        members = [target for target in targets if target['Type'] == 'RDS_INSTANCE']
+        assert sorted(t['RdsResourceId'] for t in members) == ['reader', 'writer']
+        for target in members:
+            name = target['RdsResourceId']
+            assert target['TrackedClusterId'] == 'application'
+            assert target['Role'] == ('READ_WRITE' if name == writer else 'READ_ONLY')
+            assert target['TargetArn'] == instances[name]['DBInstanceArn']
+            assert target['Endpoint'] == instances[name]['Endpoint']['Address']
+            assert target['Port'] == instances[name]['Endpoint']['Port']
+            assert target['TargetHealth']['State'] == 'AVAILABLE'
+
+    check_targets('writer')
     readonly = api.create_db_proxy_endpoint(DBProxyName='application-proxy',DBProxyEndpointName='read-only',VpcSubnetIds=subnets,TargetRole='READ_ONLY')['DBProxyEndpoint']
     readonly_address = dict(Address=readonly['Endpoint'],Port=3306)
     assert sql(mysql,state,readonly_address,'SELECT @@read_only,id FROM jobs') == '1\t42'
     api.failover_db_cluster(DBClusterIdentifier='application',TargetDBInstanceIdentifier='reader')
     until(lambda: api.describe_db_clusters(DBClusterIdentifier='application')['DBClusters'][0]['Status'] == 'available',timeout=90)
+    check_targets('reader')
     assert sql(mysql,state,proxied,'SELECT id FROM jobs') == '42'
     sql(mysql,state,proxied,'INSERT INTO jobs VALUES(43)')
     until(lambda: sql(mysql,state,reader,'SELECT COUNT(*) FROM jobs') == '2')

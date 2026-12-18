@@ -12,10 +12,11 @@ from test_rds_clusters import create as cluster
 from test_rds_instances import postgres, create as instance, sql
 from test_rds_members import create as member
 
-pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL')
+native = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL')
 
 
 @pytest.mark.parametrize('kind', ['cluster', 'instance'])
+@native
 def test_proxy_native_sql_tls_targets_and_restart(services, postgres, kind):
     process, endpoint, state = services('rds', '--postgres-bin', str(postgres))
     api = client(endpoint)
@@ -112,6 +113,7 @@ def test_proxy_native_sql_tls_targets_and_restart(services, postgres, kind):
     secrets.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True)
 
 
+@native
 def test_proxy_validation_does_not_advertise_unsupported_authentication(services, postgres):
     _, endpoint, _ = services('rds', '--postgres-bin', str(postgres))
     api = client(endpoint)
@@ -146,6 +148,7 @@ def test_proxy_validation_does_not_advertise_unsupported_authentication(services
         api.delete_db_proxy(DBProxyName=name)
 
 
+@native
 def test_proxy_requires_tls_even_when_database_allows_plaintext(services, postgres):
     _, endpoint, state = services('rds', '--postgres-bin', str(postgres))
     api = client(endpoint)
@@ -171,6 +174,7 @@ def test_proxy_requires_tls_even_when_database_allows_plaintext(services, postgr
 
 
 @pytest.mark.parametrize("separate", [False, True])
+@native
 def test_proxy_validates_vpc_and_target_placement(emulator, services, postgres, separate, tmp_path):
     from test_rds_discovered_network import network, subnet_group
     if separate:
@@ -228,3 +232,31 @@ def test_proxy_validates_vpc_and_target_placement(emulator, services, postgres, 
     api.delete_db_proxy(DBProxyName='placed')
     for name in ['application', 'foreign']:
         api.delete_db_cluster(DBClusterIdentifier=name, SkipFinalSnapshot=True)
+
+
+def test_proxy_account_region_and_auth_limits(services):
+    _, endpoint, _ = services('rds')
+    api = client(endpoint)
+    auth = [dict(SecretArn=f'arn:aws:secretsmanager:us-east-1:000000000000:secret:login-{i}')
+            for i in range(201)]
+    request = dict(EngineFamily='POSTGRESQL', VpcSubnetIds=['subnet-one', 'subnet-two'],
+                   RoleArn='arn:aws:iam::000000000000:role/local-proxy', Auth=auth[:200])
+    error('InvalidParameterValue', api.create_db_proxy, DBProxyName='too-many-auth', **dict(request, Auth=auth))
+    assert api.describe_db_proxies()['DBProxies'] == []
+    first = api.create_db_proxy(DBProxyName='proxy-zero', **request)['DBProxy']
+    assert len(first['Auth']) == 200
+    assert len(api.modify_db_proxy(DBProxyName='proxy-zero', Auth=auth[:200])['DBProxy']['Auth']) == 200
+    error('InvalidParameterValue', api.modify_db_proxy, DBProxyName='proxy-zero', Auth=auth)
+    assert api.describe_db_proxies(DBProxyName='proxy-zero')['DBProxies'][0]['Auth'] == first['Auth']
+    for i in range(1, 20):
+        api.create_db_proxy(DBProxyName=f'proxy-{i}', **dict(request, Auth=auth[:1]))
+    error('DBProxyQuotaExceededFault', api.create_db_proxy, DBProxyName='overflow', **request)
+    quota = next(q for q in api.describe_account_attributes()['AccountQuotas']
+                 if q['AccountQuotaName'] == 'DBProxies')
+    assert quota['Used'] == quota['Max'] == 20
+    for scoped in [client(endpoint, region='eu-west-1'), client(endpoint, account='111122223333')]:
+        scoped.create_db_proxy(DBProxyName='overflow', **request)
+        assert len(scoped.describe_db_proxies()['DBProxies']) == 1
+    api.delete_db_proxy(DBProxyName='proxy-zero')
+    api.create_db_proxy(DBProxyName='replacement', **request)
+    assert len(api.describe_db_proxies()['DBProxies']) == 20

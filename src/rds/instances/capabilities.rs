@@ -40,7 +40,7 @@ pub(super) fn account(store: &Store, ctx: &Context) -> Result<Value, Error> {
     let db = store.lock()?;
     let mut quotas = Vec::new();
     // https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html
-    // These are AWS defaults, not enforced local resource limits. Host capacity wins.
+    // Only some defaults, including the regional proxy quota, are enforced locally.
     let mumbai = ctx.region == "ap-south-1";
     for (name, kind, maximum) in [
         ("DBInstances", "db", if mumbai { 20 } else { 40 }),
@@ -51,7 +51,7 @@ pub(super) fn account(store: &Store, ctx: &Context) -> Result<Value, Error> {
         ("OptionGroups", "og", 20),
         ("ManualSnapshots", "snapshot", 100),
         ("ManualClusterSnapshots", "cluster-snapshot", 100),
-        ("DBProxies", "db-proxy", 20),
+        ("DBProxies", "db-proxy", proxies::MAX_PROXIES),
     ] {
         let mut resources = list(&db, ctx, kind)?;
         if matches!(kind, "pg" | "cluster-pg" | "og") {

@@ -47,7 +47,9 @@ def test_reader_writer_endpoints_tls_failover_restart_and_cleanup(services, post
     api.create_db_cluster(DBClusterIdentifier='application',Engine='aurora-postgresql',EngineVersion=major,
         MasterUsername='developer',MasterUserPassword="local'pass\\word1",DatabaseName='app',BackupRetentionPeriod=0)
     member(api); original=proxy(api)
-    api.register_db_proxy_targets(DBProxyName='application-proxy',DBClusterIdentifiers=['application'])
+    registered = api.register_db_proxy_targets(DBProxyName='application-proxy',DBClusterIdentifiers=['application'])
+    assert [(t['Type'], t['RdsResourceId']) for t in registered['DBProxyTargets']] == [
+        ('TRACKED_CLUSTER', 'application'), ('RDS_INSTANCE', 'writer')]
     reader=endpoint(api,'reads','READ_ONLY',Tags=[dict(Key='role',Value='reader')])
     writer=endpoint(api,'writes')
     assert sql(postgres,address(reader),state,'SELECT 1',success=False)
@@ -77,13 +79,20 @@ def test_reader_writer_endpoints_tls_failover_restart_and_cleanup(services, post
     process.kill();process.wait(timeout=15);services('rds','--postgres-bin',str(postgres))
     assert sql(postgres,address(reader),state,'SELECT sum(value) FROM endpoint_data')=='85'
     assert api.list_tags_for_resource(ResourceName=default['DBProxyEndpointArn'])['TagList']==[dict(Key='default',Value='yes')]
+    targets = api.describe_db_proxy_targets(DBProxyName='renamed-proxy')['Targets']
+    assert {t['RdsResourceId']: t['Role'] for t in targets if t['Type'] == 'RDS_INSTANCE'} == {
+        'writer': 'READ_ONLY', 'reader': 'READ_WRITE'}
     api.stop_db_cluster(DBClusterIdentifier='application')
+    stopped = api.describe_db_proxy_targets(DBProxyName='renamed-proxy')['Targets']
+    assert len(stopped) == 3 and all(t['TargetHealth']['State'] == 'UNAVAILABLE' for t in stopped)
     assert sql(postgres,address(reader),state,'SELECT 1',success=False)
     api.start_db_cluster(DBClusterIdentifier='application')
     api.describe_db_proxy_targets(DBProxyName='renamed-proxy')
     assert sql(postgres,address(reader),state,'SELECT sum(value) FROM endpoint_data')=='85'
     api.delete_db_instance(DBInstanceIdentifier='writer')  # The only remaining reader.
-    api.describe_db_proxy_targets(DBProxyName='renamed-proxy')
+    active = api.describe_db_proxy_targets(DBProxyName='renamed-proxy')['Targets']
+    assert {t['RdsResourceId'] for t in active} == {'application', 'reader'}
+    assert all(t['TargetHealth']['State'] == 'AVAILABLE' for t in active)
     assert sql(postgres,address(reader),state,'INSERT INTO endpoint_data VALUES(0)',success=False)
     assert sql(postgres,address(writer),state,'SELECT sum(value) FROM endpoint_data')=='85'
     api.delete_db_proxy_endpoint(DBProxyEndpointName='reader-renamed')

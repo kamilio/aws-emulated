@@ -1,7 +1,8 @@
-//! Password-authenticated PostgreSQL passthrough behind the RDS Proxy API.
-//! Native PostgreSQL owns authentication and SQL sessions; there is no pool here.
+//! Native MySQL and PostgreSQL passthrough with one backend session per client.
 use super::*;
 mod endpoints;
+
+pub(super) const MAX_PROXIES: usize = 20;
 
 fn missing() -> Error {
     let mut error = Error::new("DBProxyNotFoundFault", "DB proxy does not exist");
@@ -44,6 +45,9 @@ fn auth(input: &Value, engine: &str) -> Result<Vec<Value>, Error> {
         return Err(invalid(
             "Auth must contain a Secrets Manager authentication configuration",
         ));
+    }
+    if entries.len() > 200 {
+        return Err(invalid("Auth must contain at most 200 authentication configurations"));
     }
     for entry in &mut entries {
         if text(entry, "AuthScheme").is_some_and(|value| value != "SECRETS") {
@@ -115,8 +119,8 @@ fn targets(db: &Connection, ctx: &Context, doc: &Value) -> Result<Vec<Value>, Er
     if cluster {
         result["TrackedClusterId"] = selected["Name"].clone();
     }
-    if let Some(target) = target {
-        if global::secondary(&target) {result["Role"]=json!("READ_ONLY");}
+    if let Some(target) = &target {
+        if global::secondary(target) {result["Role"]=json!("READ_ONLY");}
         result["Endpoint"] = if cluster {
             target["Endpoint"].clone()
         } else {
@@ -128,7 +132,29 @@ fn targets(db: &Connection, ctx: &Context, doc: &Value) -> Result<Vec<Value>, Er
         result["TargetHealth"]["Description"] =
             json!("The registered database is unavailable or was replaced");
     }
-    Ok(vec![result])
+    let mut results = vec![result];
+    // Resolve membership on each request so promotion and replica removal are visible immediately.
+    if let Some(cluster) = target
+        && let Some(members) = cluster["DBClusterMembers"].as_array()
+    {
+        for member in members {
+            let name = required(member, "DBInstanceIdentifier")?;
+            let instance = load(db, ctx, "db", name)?;
+            let writer = member["IsClusterWriter"] == true && !global::secondary(&cluster);
+            let ready = available && instance["DBInstanceStatus"] == "available";
+            results.push(json!({
+                "TargetArn": instance["DBInstanceArn"],
+                "TrackedClusterId": selected["Name"],
+                "RdsResourceId": name,
+                "Endpoint": instance["Endpoint"]["Address"],
+                "Port": instance["Endpoint"]["Port"],
+                "Type": "RDS_INSTANCE",
+                "Role": if writer { "READ_WRITE" } else { "READ_ONLY" },
+                "TargetHealth": {"State": if ready { "AVAILABLE" } else { "UNAVAILABLE" }},
+            }));
+        }
+    }
+    Ok(results)
 }
 fn group(doc: &Value) -> Value {
     json!({"DBProxyName":doc["DBProxyName"],"TargetGroupName":"default","TargetGroupArn":doc["Local"]["TargetGroupArn"],
@@ -396,7 +422,8 @@ pub(super) async fn dispatch(
         if name.len() > 63 {
             return Err(invalid("DBProxyName must be at most 63 characters"));
         }
-        if list(&*store.lock()?, ctx, "db-proxy")?
+        let proxies = list(&*store.lock()?, ctx, "db-proxy")?;
+        if proxies
             .iter()
             .any(|doc| doc["DBProxyName"] == name)
             || list(&*store.lock()?, ctx, "db-proxy-endpoint")?
@@ -406,6 +433,12 @@ pub(super) async fn dispatch(
             return Err(Error::new(
                 "DBProxyAlreadyExistsFault",
                 "DB proxy or its default endpoint name already exists",
+            ));
+        }
+        if proxies.len() >= MAX_PROXIES {
+            return Err(Error::new(
+                "DBProxyQuotaExceededFault",
+                "The regional DB proxy quota has been reached",
             ));
         }
         for field in ["EndpointNetworkType", "TargetConnectionNetworkType"] {
