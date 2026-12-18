@@ -71,7 +71,8 @@ def test_route53_limits_track_persisted_resources(emulator):
     api = client(endpoint)
     expected = {'MAX_HOSTED_ZONES_BY_OWNER': 500, 'MAX_HEALTH_CHECKS_BY_OWNER': 200,
                 'MAX_REUSABLE_DELEGATION_SETS_BY_OWNER': 100, 'MAX_TRAFFIC_POLICIES_BY_OWNER': 50,
-                'MAX_TRAFFIC_POLICY_INSTANCES_BY_OWNER': 5}
+                'MAX_TRAFFIC_POLICY_INSTANCES_BY_OWNER': 5, 'MAX_HEALTH_CHECK_SOURCES_BY_OWNER': 5}
+    assert set(expected) == set(api.meta.service_model.operation_model('GetAccountLimit').input_shape.members['Type'].enum)
     for kind, value in expected.items():
         result = api.get_account_limit(Type=kind)
         assert result['Limit'] == {'Type': kind, 'Value': value} and result['Count'] == 0
@@ -113,3 +114,22 @@ def test_dns_answer_uses_local_zone_records_cname_alias_and_negative_answers(emu
     assert api.test_dns_answer(HostedZoneId=zone, RecordName='www.answer.test', RecordType='A')['RecordData'] == ['192.0.2.33']
     error('InvalidInput', api.test_dns_answer, HostedZoneId=zone, RecordName='outside.test', RecordType='A')
     assert api.test_dns_answer(HostedZoneId=zone, RecordName='www.answer.test', RecordType='A', ResolverIP='192.0.2.1')['RecordData'] == ['192.0.2.33']
+
+
+def test_zone_and_delegation_account_limits_release_on_delete(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    other = client(endpoint, key='222222222222')
+    for index in range(100):
+        delegation = api.create_reusable_delegation_set(CallerReference=str(index))['DelegationSet']
+    error('LimitsExceeded', api.create_reusable_delegation_set, CallerReference='overflow')
+    assert other.create_reusable_delegation_set(CallerReference='overflow')
+    api.delete_reusable_delegation_set(Id=delegation['Id'])
+    assert api.create_reusable_delegation_set(CallerReference='overflow')
+    for index in range(500):
+        zone = create_zone(api, f'z{index}.test', str(index))['HostedZone']
+    error('TooManyHostedZones', api.create_hosted_zone, Name='extra.test', CallerReference='extra')
+    assert api.get_account_limit(Type='MAX_HOSTED_ZONES_BY_OWNER')['Count'] == 500
+    assert create_zone(other, 'extra.test', 'extra')
+    api.delete_hosted_zone(Id=zone['Id'])
+    assert create_zone(api, 'extra.test', 'extra')

@@ -526,6 +526,7 @@ pub(super) fn dispatch(
                     json!({"HealthCheck":doc}),
                 ));
             }
+            delegation::check_limit(db, ctx, "MAX_HEALTH_CHECKS_BY_OWNER")?;
             let identifier = uuid::Uuid::new_v4().to_string();
             validate_children(db, ctx, &config, &identifier)?;
             let mut doc = json!({"Id":identifier,"CallerReference":reference,"HealthCheckConfig":config,"HealthCheckVersion":1});

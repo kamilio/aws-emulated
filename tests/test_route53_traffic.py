@@ -25,6 +25,55 @@ def instance(api, zone, p, name='app.traffic.test', version=1):
                                             TrafficPolicyId=p['Id'], TrafficPolicyVersion=version)
 
 
+def test_traffic_policy_account_limit_and_slot_reuse(emulator):
+    _, endpoint, _ = emulator(); api = client(endpoint)
+    kind = 'MAX_TRAFFIC_POLICIES_BY_OWNER'
+    limit = api.get_account_limit(Type=kind)
+    assert limit['Limit'] == {'Type': kind, 'Value': 50} and limit['Count'] == 0
+    policies = [policy(api, f'policy-{i}') for i in range(50)]
+    assert api.get_account_limit(Type=kind)['Count'] == 50
+    error('TooManyTrafficPolicies', policy, api=api, name='overflow')
+    assert {p['Id'] for p in api.list_traffic_policies()['TrafficPolicySummaries']} == {p['Id'] for p in policies}
+    other = client(endpoint, key='222222222222')
+    policy(other)
+    assert other.get_account_limit(Type=kind)['Count'] == 1
+    pid = policies[0]['Id']
+    api.create_traffic_policy_version(Id=pid, Document=document('192.0.2.2'))
+    assert api.get_account_limit(Type=kind)['Count'] == 50
+    api.delete_traffic_policy(Id=pid, Version=1)
+    error('TooManyTrafficPolicies', policy, api=api, name='overflow')
+    api.delete_traffic_policy(Id=pid, Version=2)
+    assert api.get_account_limit(Type=kind)['Count'] == 49
+    policy(api, 'overflow')
+    assert api.get_account_limit(Type=kind)['Count'] == 50
+
+
+def test_traffic_instance_account_limit_and_slot_reuse(emulator):
+    _, endpoint, _ = emulator(); api = client(endpoint)
+    kind = 'MAX_TRAFFIC_POLICY_INSTANCES_BY_OWNER'
+    limit = api.get_account_limit(Type=kind)
+    assert limit['Limit'] == {'Type': kind, 'Value': 5} and limit['Count'] == 0
+    zones = [api.create_hosted_zone(Name='traffic.test', CallerReference=str(i))['HostedZone']['Id'] for i in range(2)]
+    p = policy(api)
+    items = [instance(api, zones[i % 2], p, name=f'app{i}.traffic.test')['TrafficPolicyInstance'] for i in range(5)]
+    assert api.get_account_limit(Type=kind)['Count'] == 5
+    rows = [api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] for zone in zones]
+    error('TooManyTrafficPolicyInstances', instance, api=api, zone=zones[1], p=p, name='overflow.traffic.test')
+    assert [api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] for zone in zones] == rows
+    assert {i['Id'] for i in api.list_traffic_policy_instances()['TrafficPolicyInstances']} == {i['Id'] for i in items}
+    assert api.get_traffic_policy_instance_count()['TrafficPolicyInstanceCount'] == 5
+    other = client(endpoint, key='222222222222')
+    other_zone = other.create_hosted_zone(Name='traffic.test', CallerReference='other')['HostedZone']['Id']
+    instance(other, other_zone, policy(other))
+    assert other.get_account_limit(Type=kind)['Count'] == 1
+    api.delete_traffic_policy_instance(Id=items[0]['Id'])
+    assert api.get_account_limit(Type=kind)['Count'] == 4
+    assert all(r['Name'] != 'app0.traffic.test.' for r in api.list_resource_record_sets(HostedZoneId=zones[0])['ResourceRecordSets'])
+    replacement = instance(api, zones[1], p, name='overflow.traffic.test')['TrafficPolicyInstance']
+    assert api.get_account_limit(Type=kind)['Count'] == 5
+    assert any(r.get('TrafficPolicyInstanceId') == replacement['Id'] for r in api.list_resource_record_sets(HostedZoneId=zones[1])['ResourceRecordSets'])
+
+
 def test_traffic_policy_versions_comments_pagination_scope_and_restart(emulator):
     process, endpoint, _ = emulator(); api = client(endpoint)
     response = api.create_traffic_policy(Name='first', Document=document(), Comment='one & <two>')
@@ -104,8 +153,8 @@ def test_traffic_instance_all_listing_variants_and_account_scope(emulator):
     p = policy(api)
     api.create_traffic_policy_version(Id=p['Id'], Document=document('192.0.2.2'))
     expected = []
-    for zone in zones:
-        for i in range(3):
+    for index, zone in enumerate(zones):
+        for i in range(3 - index):
             expected.append(instance(api, zone, p, name=f'app{i}.traffic.test', version=1+i%2)['TrafficPolicyInstance'])
     for method, args, rows in [
         (api.list_traffic_policy_instances, {}, expected),

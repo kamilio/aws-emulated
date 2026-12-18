@@ -80,6 +80,7 @@ pub(super) fn dispatch(
                     "A traffic policy with that name exists",
                 ));
             }
+            delegation::check_limit(db, ctx, "MAX_TRAFFIC_POLICIES_BY_OWNER")?;
             let id = uuid::Uuid::new_v4().to_string();
             let doc = policy_document(input, &id, name, 1)?;
             db.execute(

@@ -138,6 +138,33 @@ def test_invalid_source_vpc(sources):
     assert api.list_health_check_sources()['HealthCheckSources'] == []
 
 
+def test_source_account_limit_replay_and_release(sources):
+    api, config = sources
+    kind = 'MAX_HEALTH_CHECK_SOURCES_BY_OWNER'
+    result = api.get_account_limit(Type=kind)
+    assert result['Limit'] == {'Type': kind, 'Value': 5}
+    assert result['Count'] == 0
+    identifiers = []
+    for index in range(5):
+        identifiers.append(create_source(api, config, f'quota-{index}'))
+        assert api.get_account_limit(Type=kind)['Count'] == index + 1
+    error('TooManyHealthCheckSources', api.create_health_check_source,
+          CallerReference='overflow', HealthCheckSourceConfig=config)
+    assert api.get_account_limit(Type=kind)['Count'] == 5
+    assert create_source(api, config, 'quota-0') == identifiers[0]
+    assert api.get_account_limit(Type=kind)['Count'] == 5
+    assert {source['HealthCheckSourceId'] for source in
+            api.list_health_check_sources()['HealthCheckSources']} == set(identifiers)
+    api.delete_health_check_source(HealthCheckSourceId=identifiers[0])
+    deadline = time.monotonic() + 10
+    while api.get_account_limit(Type=kind)['Count'] != 4:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    replacement = create_source(api, config, 'overflow')
+    assert replacement not in identifiers
+    assert api.get_account_limit(Type=kind)['Count'] == 5
+
+
 @pytest.mark.parametrize('field,value,reason', [
     ('SubnetId', 'subnet-00000000000000000', 'INVALID_SUBNET'),
     ('AvailabilityZoneId', 'use1-az999', 'INVALID_SUBNET'),

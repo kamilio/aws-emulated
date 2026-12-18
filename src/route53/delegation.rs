@@ -1,5 +1,34 @@
 use super::*;
 
+fn account_limit(db: &Connection, ctx: &Context, kind: &str) -> Result<(i64, i64, &'static str), Error> {
+    let (table, limit, code) = match kind {
+        "MAX_HOSTED_ZONES_BY_OWNER" => ("route53_zones", 500, "TooManyHostedZones"),
+        "MAX_HEALTH_CHECKS_BY_OWNER" => ("route53_health_checks", 200, "TooManyHealthChecks"),
+        "MAX_HEALTH_CHECK_SOURCES_BY_OWNER" => ("route53_health_sources", 5, "TooManyHealthCheckSources"),
+        "MAX_REUSABLE_DELEGATION_SETS_BY_OWNER" => ("route53_delegation_sets", 100, "LimitsExceeded"),
+        "MAX_TRAFFIC_POLICIES_BY_OWNER" => ("route53_traffic_policies", 50, "TooManyTrafficPolicies"),
+        "MAX_TRAFFIC_POLICY_INSTANCES_BY_OWNER" => ("route53_traffic_instances", 5, "TooManyTrafficPolicyInstances"),
+        _ => return Err(invalid("Invalid account limit type")),
+    };
+    if table == "route53_health_sources" {
+        sources::reap_deleted(db, ctx)?;
+    }
+    let count = db.query_row(
+        &format!("SELECT count(*) FROM {table} WHERE account=?1"),
+        [&ctx.account],
+        |r| r.get(0),
+    )?;
+    Ok((count, limit, code))
+}
+
+pub(super) fn check_limit(db: &Connection, ctx: &Context, kind: &str) -> Result<(), Error> {
+    let (count, limit, code) = account_limit(db, ctx, kind)?;
+    if count >= limit {
+        return Err(Error::new(code, format!("Account limit {kind} reached ({limit})")));
+    }
+    Ok(())
+}
+
 pub(super) fn load(db: &Connection, ctx: &Context, identifier: &str) -> Result<Value, Error> {
     let raw: Option<String> = db
         .query_row(
@@ -85,17 +114,7 @@ pub(super) fn dispatch(
                     "CallerReference has already been used",
                 ));
             }
-            let total: i64 = db.query_row(
-                "SELECT count(*) FROM route53_delegation_sets WHERE account=?1",
-                [&ctx.account],
-                |r| r.get(0),
-            )?;
-            if total >= 100 {
-                return Err(Error::new(
-                    "LimitsExceeded",
-                    "Reusable delegation set limit reached",
-                ));
-            }
+            check_limit(db, ctx, "MAX_REUSABLE_DELEGATION_SETS_BY_OWNER")?;
             let identifier = format!(
                 "N{}",
                 uuid::Uuid::new_v4().simple().to_string().to_uppercase()
@@ -190,29 +209,7 @@ pub(super) fn dispatch(
             ("ListReusableDelegationSets", out)
         }
         ("GET", ["accountlimit", kind]) => {
-            let (sql, limit) = match *kind {
-                "MAX_HOSTED_ZONES_BY_OWNER" => {
-                    ("SELECT count(*) FROM route53_zones WHERE account=?1", 500)
-                }
-                "MAX_HEALTH_CHECKS_BY_OWNER" => (
-                    "SELECT count(*) FROM route53_health_checks WHERE account=?1",
-                    200,
-                ),
-                "MAX_REUSABLE_DELEGATION_SETS_BY_OWNER" => (
-                    "SELECT count(*) FROM route53_delegation_sets WHERE account=?1",
-                    100,
-                ),
-                "MAX_TRAFFIC_POLICIES_BY_OWNER" => (
-                    "SELECT count(*) FROM route53_traffic_policies WHERE account=?1",
-                    50,
-                ),
-                "MAX_TRAFFIC_POLICY_INSTANCES_BY_OWNER" => (
-                    "SELECT count(*) FROM route53_traffic_instances WHERE account=?1",
-                    5,
-                ),
-                _ => return Err(invalid("Invalid account limit type")),
-            };
-            let count: i64 = db.query_row(sql, [&ctx.account], |r| r.get(0))?;
+            let (count, limit, _) = account_limit(db, ctx, kind)?;
             (
                 "GetAccountLimit",
                 json!({"Limit":{"Type":kind,"Value":limit},"Count":count}),

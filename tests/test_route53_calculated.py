@@ -1,3 +1,6 @@
+import sqlite3
+import uuid
+
 import boto3
 from botocore.config import Config
 
@@ -154,11 +157,41 @@ def test_shared_child_counts_for_both_parents_until_reset(emulator):
     assert healthy(api, right)
 
 
-def test_maximum_child_count_and_threshold(emulator):
-    _, endpoint, _ = emulator()
+def test_health_check_account_quota_and_replay(emulator):
+    process, endpoint, _ = emulator()
     api = client(endpoint)
-    children = [calculated(api, str(i), threshold=0)['Id'] for i in range(256)]
-    parent = calculated(api, 'all', children, 256)['Id']
+    kind = 'MAX_HEALTH_CHECKS_BY_OWNER'
+    checks = [calculated(api, str(i), threshold=0)['Id'] for i in range(200)]
+    assert api.get_account_limit(Type=kind)['Count'] == 200
+    process.terminate()
+    assert process.wait(timeout=10) == 0
+    emulator()
+    assert calculated(api, '0', threshold=0)['Id'] == checks[0]
+    error('HealthCheckAlreadyExists', calculated, api=api, reference='0', threshold=1)
+    error('TooManyHealthChecks', calculated, api=api, reference='overflow')
+    assert api.get_health_check_count()['HealthCheckCount'] == 200
+    assert calculated(client(endpoint, key='222222222222'), 'overflow')
+    api.delete_health_check(HealthCheckId=checks.pop())
+    assert api.get_account_limit(Type=kind)['Count'] == 199
+    assert calculated(api, 'overflow')['Id'] not in checks
+
+
+def test_maximum_child_count_and_threshold(emulator):
+    process, endpoint, database = emulator()
+    api = client(endpoint)
+    parent = calculated(api, 'all')['Id']
+    seed = calculated(api, 'seed', threshold=0)['Id']
+    process.terminate()
+    assert process.wait(timeout=10) == 0
+    # Import an account above the default 200-check quota to exercise the model's 256 children.
+    children = [str(uuid.uuid4()) for _ in range(256)]
+    with sqlite3.connect(database) as db:
+        db.executemany("""INSERT INTO route53_health_checks(account,id,reference,document,internal)
+            SELECT account,?1,?1,json_set(document,'$.Id',?1,'$.CallerReference',?1),internal
+            FROM route53_health_checks WHERE id=?2""", [(child, seed) for child in children])
+    emulator()
+    error('TooManyHealthChecks', calculated, api=api, reference='overflow')
+    api.update_health_check(HealthCheckId=parent, ChildHealthChecks=children, HealthThreshold=256)
     assert healthy(api, parent)
     api.update_health_check(HealthCheckId=children[-1], Inverted=True)
     assert not healthy(api, parent)

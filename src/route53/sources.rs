@@ -1,6 +1,18 @@
 //! Private health-check source lifecycle.
 use super::*;
 
+const DELETE_MS: i64 = 400;
+
+pub(super) fn reap_deleted(db: &Connection, ctx: &Context) -> Result<(), Error> {
+    db.execute(
+        "DELETE FROM route53_health_sources WHERE account=?1
+         AND json_extract(document,'$.HealthCheckSourceStatus') IN ('DELETE_PENDING','DELETE_IN_PROGRESS')
+         AND json_extract(internal,'$.Started') <= ?2",
+        params![ctx.account, chrono::Utc::now().timestamp_millis() - DELETE_MS],
+    )?;
+    Ok(())
+}
+
 fn missing() -> Error {
     let mut error = Error::new(
         "NoSuchHealthCheckSource",
@@ -44,7 +56,7 @@ pub(super) fn load(
         let elapsed =
             chrono::Utc::now().timestamp_millis() - internal["Started"].as_i64().unwrap_or(0);
         let deleting = status.starts_with("DELETE");
-        if deleting && elapsed >= 400 {
+        if deleting && elapsed >= DELETE_MS {
             db.execute(
                 "DELETE FROM route53_health_sources WHERE account=?1 AND id=?2",
                 params![ctx.account, id(identifier)],
@@ -247,6 +259,7 @@ pub(super) fn dispatch(
                     Err(e) => return Err(e),
                 }
             }
+            delegation::check_limit(db, ctx, "MAX_HEALTH_CHECK_SOURCES_BY_OWNER")?;
             let internal = provision(&tags)?;
             let identifier = uuid::Uuid::new_v4().to_string();
             let doc = json!({"HealthCheckSourceId":identifier,"HealthCheckSourceStatus":"CREATE_PENDING","HealthCheckSourceConfig":config});

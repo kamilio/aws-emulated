@@ -785,6 +785,7 @@ pub(crate) fn dispatch(
                 error.status = StatusCode::CONFLICT;
                 return Err(error);
             }
+            delegation::check_limit(db, ctx, "MAX_HOSTED_ZONES_BY_OWNER")?;
             let identifier = format!(
                 "Z{}",
                 &uuid::Uuid::new_v4().simple().to_string().to_uppercase()[..20]

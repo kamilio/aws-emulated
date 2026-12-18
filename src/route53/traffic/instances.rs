@@ -93,6 +93,7 @@ pub(super) fn dispatch(
                     "A traffic policy instance already owns this name and type",
                 ));
             }
+            delegation::check_limit(db, ctx, "MAX_TRAFFIC_POLICY_INSTANCES_BY_OWNER")?;
             let mut doc =
                 json!({"Id":uuid::Uuid::new_v4().to_string(),"HostedZoneId":zone,"Name":name});
             materialize(db, ctx, &mut doc, input)?;
