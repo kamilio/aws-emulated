@@ -27,7 +27,11 @@ def test_gateway_account_unimplemented_paths_and_s3_collisions(emulator):
         reduced=boto3.client('apigateway',**(options|{'region_name':'eu-south-1'})).get_account()
         assert reduced['throttleSettings']=={'rateLimit':2500.0,'burstLimit':1250}
         rest_id=rest.create_rest_api(name='existing')['id']
-    else:unsupported(rest.get_account)
+        with pytest.raises(rest.exceptions.BadRequestException):
+            rest.update_account(patchOperations=[])
+    else:
+        unsupported(rest.get_account)
+        unsupported(rest.update_account, patchOperations=[])
     if 'apigatewayv2' in services:
         http_id=v2.create_api(Name='existing',ProtocolType='HTTP')['ApiId']
         assert v2.get_api(ApiId=http_id)['Name']=='existing'
@@ -55,7 +59,6 @@ def test_gateway_account_unimplemented_paths_and_s3_collisions(emulator):
         else:
             unsupported(call, **params)
     for call,params in [
-        (rest.update_account,dict(patchOperations=[])),
         (v2.list_portals,{}),(v2.get_portal,dict(PortalId='fixture')),
         (v2.update_portal,dict(PortalId='fixture')),
         (v2.delete_portal,dict(PortalId=http_id)),

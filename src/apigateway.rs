@@ -14,6 +14,8 @@ mod conditions;
 pub use hosts::{is_custom_domain, routing_rule};
 mod versions;
 mod models;
+mod sdk;
+mod sdk_types;
 mod responses;
 mod openapi;
 mod runtime;
@@ -159,6 +161,12 @@ fn parse(method: &Method, uri: &Uri, body: &[u8]) -> Result<Value, Error> {
 }
 
 fn apply(store: &Store, ctx: &Context, method: &Method, uri: &Uri, headers: &HeaderMap, input: &Value, checked: &[Value]) -> Result<Response, Error> {
+    if *method == Method::GET && uri.path().contains("/sdks/") {
+        let parts = uri.path().trim_matches('/').split('/').collect::<Vec<_>>();
+        if let ["restapis", aid, "stages", stage, "sdks", kind] = parts.as_slice() {
+            return sdk::generate(store, ctx, uri, aid, stage, kind);
+        }
+    }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     for lb in checked {

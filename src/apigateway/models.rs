@@ -142,6 +142,123 @@ fn validator(value: &Value) -> Result<(), Error> {
     }
     Ok(())
 }
+// AWS's default template is an editable sample, with literal example values.
+// Resolve references only against persisted models in this API.
+fn sample(
+    schema: &Value,
+    base: &url::Url,
+    schemas: &BTreeMap<String, Value>,
+    active: &mut Vec<String>,
+    remaining: &mut usize,
+    depth: usize,
+) -> Result<Value, Error> {
+    if depth >= 64 || *remaining == 0 {
+        return Err(invalid("Model template is too complex"));
+    }
+    *remaining -= 1;
+    if schema.get("id").is_some() {
+        return Err(Error::unsupported("Model template schema id scopes"));
+    }
+    if let Some(reference) = schema["$ref"].as_str() {
+        let mut address = base
+            .join(reference)
+            .map_err(|_| invalid("Invalid model template reference"))?;
+        let identity = address.to_string();
+        if active.contains(&identity) {
+            return Ok(Value::Null);
+        }
+        let pointer = percent_encoding::percent_decode_str(address.fragment().unwrap_or_default())
+            .decode_utf8()
+            .map_err(|_| invalid("Invalid model template reference"))?
+            .into_owned();
+        address.set_fragment(None);
+        let target = schemas
+            .get(address.as_str())
+            .and_then(|root| root.pointer(&pointer))
+            .ok_or_else(|| invalid("Unresolved model template reference"))?;
+        active.push(identity);
+        let result = sample(target, &address, schemas, active, remaining, depth + 1);
+        active.pop();
+        return result;
+    }
+    if ["allOf", "anyOf", "oneOf", "not"]
+        .iter()
+        .any(|key| schema.get(key).is_some())
+    {
+        return Err(Error::unsupported("Composed model templates"));
+    }
+    if let Some(value) = schema.get("default").or_else(|| schema["enum"].get(0)) {
+        return Ok(value.clone());
+    }
+    if schema["type"].is_array() {
+        return Err(Error::unsupported("Union model templates"));
+    }
+    let kind = schema["type"].as_str().unwrap_or_else(|| {
+        if schema.get("properties").is_some() {
+            "object"
+        } else if schema.get("items").is_some() {
+            "array"
+        } else {
+            "null"
+        }
+    });
+    match kind {
+        "object" => {
+            let mut value = serde_json::Map::new();
+            if let Some(properties) = schema["properties"].as_object() {
+                for (key, property) in properties {
+                    value.insert(
+                        key.clone(),
+                        sample(property, base, schemas, active, remaining, depth + 1)?,
+                    );
+                }
+            }
+            Ok(Value::Object(value))
+        }
+        "array" => {
+            let mut items = Vec::new();
+            match schema.get("items") {
+                Some(Value::Array(tuple)) => {
+                    for item in tuple {
+                        items.push(sample(item, base, schemas, active, remaining, depth + 1)?);
+                    }
+                }
+                Some(item) => {
+                    items.push(sample(item, base, schemas, active, remaining, depth + 1)?);
+                }
+                None => {}
+            }
+            Ok(Value::Array(items))
+        }
+        "string" => Ok(json!("foo")),
+        "number" => Ok(json!(1.5)),
+        "integer" => Ok(json!(1)),
+        "boolean" => Ok(json!(true)),
+        _ => Ok(Value::Null),
+    }
+}
+fn template(db: &Connection, aid: &str, model: &Value) -> Result<String, Error> {
+    let schema = document(model)?.unwrap_or_else(|| json!({"type":"object"}));
+    let mut schemas = BTreeMap::new();
+    for other in resources(db, aid, "models")? {
+        if let Some(schema) = document(&other)? {
+            schemas.insert(url(aid, required(&other, "name")?), schema);
+        }
+    }
+    let base = url::Url::parse(&url(aid, required(model, "name")?))
+        .map_err(|_| invalid("Invalid model template URL"))?;
+    let value = sample(&schema, &base, &schemas, &mut Vec::new(), &mut 10000, 0)?;
+    // JSON escapes preserve model text without interpreting it as VTL directives.
+    let body = serde_json::to_string_pretty(&value)
+        .expect("JSON value")
+        .replace('$', "\\u0024")
+        .replace('#', "\\u0023");
+    let template = format!("#set($inputRoot = $input.path('$'))\n{body}");
+    if template.len() > 300 * 1024 {
+        return Err(invalid("Model template exceeds 300 KiB"));
+    }
+    Ok(template)
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) fn control(
     db: &Connection,
@@ -185,6 +302,10 @@ pub(super) fn control(
             }
             _ => Err(Error::unsupported("Model or request validator operation")),
         };
+    }
+    if model && p.len() == 5 && p[4] == "default_template" && *method == Method::GET {
+        let value = resource(db, aid, kind, p[3])?;
+        return Ok((StatusCode::OK, json!({"value":template(db, aid, &value)?})));
     }
     if p.len() != 4 {
         return Err(Error::unsupported("Model template generation"));

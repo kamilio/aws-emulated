@@ -25,11 +25,10 @@ pub(crate) fn dispatch(
         };
     }
     if p == ["account"] {
-        if *method != Method::GET { return Err(Error::unsupported("REST account updates")); }
-        // Published account defaults; local execution does not impose these rate limits.
-        // https://docs.aws.amazon.com/apigateway/latest/developerguide/limits.html
-        let reduced = matches!(ctx.region.as_str(), "af-south-1" | "eu-south-1" | "ap-southeast-3" | "me-central-1" | "ap-south-2" | "ap-southeast-4" | "eu-south-2" | "eu-central-2" | "il-central-1" | "ca-west-1" | "ap-southeast-5" | "ap-southeast-7" | "mx-central-1");
-        return Ok((StatusCode::OK,json!({"throttleSettings":{"rateLimit":if reduced {2500.0} else {10000.0},"burstLimit":if reduced {1250} else {5000}},"features":["UsagePlans"]})));
+        return account(db, ctx, method, input);
+    }
+    if p.first() == Some(&"sdktypes") && *method == Method::GET {
+        return sdk_types::control(ctx, uri, &p);
     }
     if uri.path().starts_with("/tags/") {
         return tags(db, ctx, method, uri, input);
@@ -806,4 +805,52 @@ fn tags(
 fn publish_endpoint(db: &Connection, aid: &str) -> Result<(), Error> {
     db.execute("UPDATE rest_gateway_apis SET disabled=coalesce(json_extract(document,'$.disableExecuteApiEndpoint'),0) WHERE id=?1",[aid])?;
     Ok(())
+}
+
+fn account(
+    db: &Connection,
+    ctx: &Context,
+    method: &Method,
+    input: &Value,
+) -> Result<(StatusCode, Value), Error> {
+    let mut role: Option<String> = db.query_row(
+        "SELECT cloudwatch_role FROM rest_gateway_accounts WHERE account=?1 AND region=?2",
+        params![ctx.account, ctx.region], |row| row.get(0),
+    ).optional()?;
+    if *method == Method::PATCH {
+        let operations = input["patchOperations"].as_array().filter(|ops| !ops.is_empty())
+            .ok_or_else(|| invalid("patchOperations is required"))?;
+        for op in operations {
+            match (required(op, "op")?, required(op, "path")?) {
+                ("replace", "/cloudwatchRoleArn") => {
+                    // Providers clear this optional setting with an empty replacement.
+                    role = match op.get("value").and_then(Value::as_str) {
+                        None | Some("") => None,
+                        Some(arn) if validation::role_account(arn)? == ctx.account
+                            && arn.split(':').nth(1) == Some(ctx.partition()) => Some(arn.to_owned()),
+                        _ => return Err(invalid("Expected a role ARN for the current account")),
+                    };
+                }
+                ("add", "/features") if op["value"] == "UsagePlans" => {}
+                _ => return Err(invalid("Unsupported account patch operation")),
+            }
+        }
+        if let Some(arn) = &role {
+            db.execute("INSERT INTO rest_gateway_accounts(account,region,cloudwatch_role) VALUES(?1,?2,?3)
+                ON CONFLICT(account,region) DO UPDATE SET cloudwatch_role=excluded.cloudwatch_role",
+                params![ctx.account, ctx.region, arn])?;
+        } else {
+            db.execute("DELETE FROM rest_gateway_accounts WHERE account=?1 AND region=?2", params![ctx.account, ctx.region])?;
+        }
+    } else if *method != Method::GET {
+        return Err(missing());
+    }
+    // Published account defaults; local execution does not impose these rate limits.
+    // https://docs.aws.amazon.com/apigateway/latest/developerguide/limits.html
+    let reduced = matches!(ctx.region.as_str(), "af-south-1" | "eu-south-1" | "ap-southeast-3" | "me-central-1" | "ap-south-2" | "ap-southeast-4" | "eu-south-2" | "eu-central-2" | "il-central-1" | "ca-west-1" | "ap-southeast-5" | "ap-southeast-7" | "mx-central-1");
+    let mut value = json!({"throttleSettings":{"rateLimit":if reduced {2500.0} else {10000.0},"burstLimit":if reduced {1250} else {5000}},"features":["UsagePlans"]});
+    if let Some(arn) = role {
+        value["cloudwatchRoleArn"] = json!(arn);
+    }
+    Ok((StatusCode::OK, value))
 }
