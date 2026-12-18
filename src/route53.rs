@@ -10,6 +10,7 @@ pub use discovered::handle as handle_discovered;
 pub use cloudmap::{apply as apply_cloudmap, get_zone as get_cloudmap_zone};
 mod traffic;
 mod health;
+mod history;
 mod delegation;
 mod cidr;
 mod geo;
@@ -182,9 +183,9 @@ fn records(db: &Connection, zone: &str) -> Result<Vec<Value>, Error> {
 fn change(db: &Connection, ctx: &Context, comment: &str) -> Result<Value, Error> {
     let identifier = format!(
         "C{}",
-        uuid::Uuid::new_v4().simple().to_string().to_uppercase()
+        &uuid::Uuid::new_v4().simple().to_string().to_uppercase()[..31]
     );
-    let doc = json!({"Id":format!("/change/{identifier}"),"Status":"INSYNC","SubmittedAt":chrono::Utc::now().to_rfc3339(),"Comment":comment});
+    let doc = json!({"Id":format!("/change/{identifier}"),"Status":"INSYNC","SubmittedAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"Comment":comment});
     db.execute(
         "INSERT INTO route53_changes(id,account,document) VALUES(?1,?2,?3)",
         params![identifier, ctx.account, doc.to_string()],
@@ -199,6 +200,8 @@ fn member(key: &str) -> Option<&'static str> {
         "TrafficPolicySummaries" => Some("TrafficPolicySummary"),
         "TrafficPolicyInstances" => Some("TrafficPolicyInstance"),
         "Changes" => Some("Change"),
+        "ChangeBatchSummaries" => Some("ChangeBatchSummary"),
+        "ResourceRecordSetChanges" => Some("ResourceRecordSetChange"),
         "CidrList" => Some("Cidr"),
         "CidrCollections" | "CidrLocations" | "CidrBlocks" => Some("member"),
         "ResourceRecords" => Some("ResourceRecord"),
@@ -392,6 +395,9 @@ pub fn respond(result: Result<(StatusCode, &'static str, Value), Error>) -> Resp
         encode(&output)
     );
     let mut response = (status, [("content-type", "text/xml")], xml).into_response();
+    if let Some(change) = output["ChangeInfo"]["Id"].as_str() {
+        response.headers_mut().insert("x-amzn-requestid", id(change).parse().expect("change ID"));
+    }
     if status == StatusCode::CREATED
         && let Some(zone) = output["HostedZone"]["Id"].as_str()
     {

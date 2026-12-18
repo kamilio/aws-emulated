@@ -188,7 +188,7 @@ def test_route53_zones_records_tags_global_scope_restart_and_delete(emulator):
     response=api.create_hosted_zone(Name='Example.TEST',CallerReference='first-zone',HostedZoneConfig={'Comment':'local & persistent'})
     zone=response['HostedZone']['Id']
     assert response['HostedZone']['Name']=='example.test.' and response['HostedZone']['ResourceRecordSetCount']==2
-    assert response['HostedZone']['Config']=={'PrivateZone':False,'Comment':'local & persistent'}
+    assert response['HostedZone']['Config']=={'PrivateZone':False,'Comment':'local & persistent','HostedZoneTier':'STANDARD'}
     assert len(response['DelegationSet']['NameServers'])==4
     assert response['ResponseMetadata']['HTTPStatusCode']==201
     assert api.get_change(Id=response['ChangeInfo']['Id'])['ChangeInfo']['Status']=='INSYNC'

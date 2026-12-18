@@ -12,8 +12,28 @@ pub(super) fn sort_name(name: &str) -> String {
         .join(".")
         + "."
 }
+fn set_tier(zone: &mut Value, tier: &str) -> Result<(), Error> {
+    let history = match tier {
+        "ADVANCED" => json!({"Status":"ENABLED","RetentionStartsAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)}),
+        "STANDARD" => json!({"Status":"DISABLED"}),
+        _ => return Err(invalid("Invalid HostedZoneTier")),
+    };
+    zone["Config"]["HostedZoneTier"] = json!(tier);
+    zone["Features"]["ChangeHistory"] = history;
+    Ok(())
+}
+
 fn zone_view(db: &Connection, zone: &Value) -> Result<Value, Error> {
     let mut zone = zone.clone();
+    if zone["Config"].get("HostedZoneTier").is_none() {
+        set_tier(&mut zone,"STANDARD")?;
+    }
+    if let Some(start) = zone["Features"]["ChangeHistory"]["RetentionStartsAt"].as_str() {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(365)).to_rfc3339_opts(chrono::SecondsFormat::Millis,true);
+        if start < cutoff.as_str() {
+            zone["Features"]["ChangeHistory"]["RetentionStartsAt"] = json!(cutoff);
+        }
+    }
     zone["ResourceRecordSetCount"] = json!(records(db, required(&zone, "Id")?)?.len());
     Ok(zone)
 }
@@ -392,6 +412,9 @@ pub(super) fn batch(
     let (zone, _) = load(db, ctx, identifier)?;
     let name = required(&zone, "Name")?;
     let batch = &input["ChangeBatch"];
+    if text(batch, "Comment").chars().count() > 256 {
+        return Err(invalid("Comment exceeds 256 characters"));
+    }
     let changes = batch["Changes"]
         .as_array()
         .filter(|v| !v.is_empty() && v.len() <= 1000)
@@ -401,6 +424,8 @@ pub(super) fn batch(
                 "Changes must contain 1 to 1000 entries",
             )
         })?;
+    let mut history = (instance.is_none() && zone["Config"]["HostedZoneTier"] == "ADVANCED")
+        .then(|| Vec::with_capacity(changes.len()));
     let discovery = discovery_records(db, identifier)?;
     let mut by_name = db.prepare_cached(
         "SELECT document FROM route53_records WHERE zone=?1 AND name=?2",
@@ -443,6 +468,9 @@ pub(super) fn batch(
                 && v["SetIdentifier"] == record["SetIdentifier"]
         });
         let action = required(change, "Action")?;
+        if let Some(rows) = &mut history {
+            rows.push(json!({"Action":action,"ResourceRecordSet":record}));
+        }
         let owner = text(&record, "Name");
         let kind = text(&record, "Type");
         if let Some(comment) = protected
@@ -624,7 +652,11 @@ pub(super) fn batch(
             _ => return Err(Error::new("InvalidChangeBatch", "Invalid change action")),
         }
     }
-    Ok(json!({"ChangeInfo":change(db,ctx,text(batch,"Comment"))?}))
+    let info = change(db,ctx,text(batch,"Comment"))?;
+    if let Some(rows) = history {
+        history::record(db, ctx, &zone, &info, "ChangeResourceRecordSets", rows)?;
+    }
+    Ok(json!({"ChangeInfo":info}))
 }
 fn max_items(query: &Value) -> Result<usize, Error> {
     let n = integer(query, "maxitems", 100, 1000)?;
@@ -733,7 +765,9 @@ pub(crate) fn dispatch(
                 "Z{}",
                 &uuid::Uuid::new_v4().simple().to_string().to_uppercase()[..20]
             );
-            let zone = json!({"Id":format!("/hostedzone/{identifier}"),"Name":name,"CallerReference":reference,"Config":{"PrivateZone":vpc.is_some(),"Comment":text(&input["HostedZoneConfig"],"Comment")},"ResourceRecordSetCount":2});
+            let mut zone = json!({"Id":format!("/hostedzone/{identifier}"),"Name":name,"CallerReference":reference,"Config":{"PrivateZone":vpc.is_some(),"Comment":text(&input["HostedZoneConfig"],"Comment")},"ResourceRecordSetCount":2});
+            let tier = input["HostedZoneConfig"]["HostedZoneTier"].as_str().unwrap_or("STANDARD");
+            set_tier(&mut zone,tier)?;
             let delegation = if input.get("DelegationSetId").is_some() {
                 delegation::for_zone(db, ctx, required(input, "DelegationSetId")?, &name)?
             } else {
@@ -752,7 +786,11 @@ pub(crate) fn dispatch(
                 &identifier,
                 &json!({"Name":name,"Type":"SOA","TTL":900,"ResourceRecords":[{"Value":format!("{} hostmaster.{name} 1 7200 900 1209600 86400", delegation["NameServers"][0].as_str().expect("nameserver"))}]}),
             )?;
-            let mut result = json!({"HostedZone":zone,"ChangeInfo":change(db,ctx,"")?});
+            let info = change(db,ctx,"")?;
+            if tier == "ADVANCED" {
+                history::record(db, ctx, &zone, &info, "CreateHostedZone", Vec::new())?;
+            }
+            let mut result = json!({"HostedZone":zone,"ChangeInfo":info});
             if let Some(vpc) = vpc {
                 result["VPC"] = vpc
             } else {
@@ -771,6 +809,25 @@ pub(crate) fn dispatch(
             }
             ("GetHostedZone", result)
         }
+        ("POST", ["hostedzone", identifier, "tier"]) => {
+            let (mut zone, private) = load(db, ctx, identifier)?;
+            let tier = required(input,"HostedZoneTier")?;
+            if boolean(input,"DryRun",false)? { return Err(Error::unsupported("UpdateHostedZoneTier DryRun")); }
+            if zone["Config"]["HostedZoneTier"] != tier {
+                set_tier(&mut zone,tier)?;
+                if tier == "STANDARD" {
+                    db.execute("DELETE FROM route53_history WHERE zone=?1",[identifier])?;
+                }
+                save(db,&zone,&private)?;
+            }
+            ("UpdateHostedZoneTier",json!({}))
+        }
+        ("GET", ["hostedzone", identifier, "changebatches", change]) => (
+            "GetHostedZoneChangeBatch",history::read(db,ctx,identifier,Some(change),false,query)?),
+        ("GET", ["hostedzone", identifier, "changebatches"]) => (
+            "ListHostedZoneChangeBatches",history::read(db,ctx,identifier,None,false,query)?),
+        ("GET", ["hostedzone", identifier, "rrsetchanges"]) => (
+            "ListResourceRecordSetChanges",history::read(db,ctx,identifier,None,true,query)?),
         ("POST", ["hostedzone", identifier, "features"]) => {
             let (mut zone, private) = load(db, ctx, identifier)?;
             if zone["Config"]["PrivateZone"] == true || input.get("EnableAcceleratedRecovery").is_none() {
