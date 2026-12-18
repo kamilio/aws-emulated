@@ -4,7 +4,7 @@ fn missing(code: &str, message: &str) -> Error {
     e.status = StatusCode::NOT_FOUND;
     e
 }
-fn sort_name(name: &str) -> String {
+pub(super) fn sort_name(name: &str) -> String {
     name.trim_end_matches('.')
         .split('.')
         .rev()
@@ -400,6 +400,7 @@ pub(super) fn batch(
     let mut by_name = db.prepare_cached(
         "SELECT document FROM route53_records WHERE zone=?1 AND name=?2",
     )?;
+    let mut protected = db.prepare_cached("SELECT coalesce(comment,'') FROM route53_protections WHERE zone=?1 AND name=?2 AND kind=?3")?;
     for change in changes {
         let mut record = canonical_record(&change["ResourceRecordSet"], name)?;
         // Read only this owner, including writes from earlier changes in this transaction.
@@ -436,7 +437,19 @@ pub(super) fn batch(
                 && v["Type"] == record["Type"]
                 && v["SetIdentifier"] == record["SetIdentifier"]
         });
-        match required(change, "Action")? {
+        let action = required(change, "Action")?;
+        let owner = text(&record, "Name");
+        let kind = text(&record, "Type");
+        if let Some(comment) = protected
+            .query_row(params![id(identifier), owner, kind], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            if action == "UPSERT" && previous.is_some_and(|p| equivalent(p, &record)) {
+                continue;
+            }
+            return Err(Error::new("InvalidChangeBatch", format!("RRSet with DNS name {owner}, type {kind} is protected and cannot be changed. {comment}")));
+        }
+        match action {
             "CREATE" | "UPSERT" => {
                 if let Some(check) = record["HealthCheckId"].as_str() {
                     if !health::exists(db, &ctx.account, check)? {
@@ -753,12 +766,29 @@ pub(crate) fn dispatch(
             }
             ("GetHostedZone", result)
         }
+        ("POST", ["hostedzone", identifier, "features"]) => {
+            let (mut zone, private) = load(db, ctx, identifier)?;
+            if zone["Config"]["PrivateZone"] == true || input.get("EnableAcceleratedRecovery").is_none() {
+                return Err(invalid("Specify EnableAcceleratedRecovery for a public hosted zone"));
+            }
+            let enabled = boolean(input, "EnableAcceleratedRecovery", false)?;
+            // Local changes commit synchronously in the single Route 53 store.
+            zone["Features"]["AcceleratedRecoveryStatus"] = json!(if enabled { "ENABLED" } else { "DISABLED" });
+            save(db, &zone, &private)?;
+            ("UpdateHostedZoneFeatures", json!({}))
+        }
         ("DELETE", ["hostedzone", identifier]) => {
             let (zone, private) = load(db, ctx, identifier)?;
+            if zone["Features"]["AcceleratedRecoveryStatus"] == "ENABLED" {
+                return Err(invalid("Disable accelerated recovery before deleting the hosted zone"));
+            }
             if private.get("CloudMapNamespace").is_some() {
                 return Err(invalid(
                     "Delete the owning Cloud Map namespace to remove this hosted zone",
                 ));
+            }
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM route53_protections WHERE zone=?1)", [identifier], |r| r.get::<_, bool>(0))? {
+                return Err(Error::new("HostedZoneNotEmpty", "Delete record set protections first"));
             }
             if records(db, identifier)?
                 .iter()
@@ -910,6 +940,17 @@ pub(crate) fn dispatch(
                 result,
             )
         }
+        ("POST", ["hostedzone", identifier, "rrsetprotection"]) => {
+            protections::update(db, ctx, identifier, input, true)?;
+            ("CreateResourceRecordSetProtections", json!({}))
+        }
+        ("POST", ["hostedzone", identifier, "rrsetprotection", "delete"]) => {
+            protections::update(db, ctx, identifier, input, false)?;
+            ("DeleteResourceRecordSetProtections", json!({}))
+        }
+        ("GET", ["hostedzone", identifier, "rrsetprotection"]) => (
+            "ListResourceRecordSetProtections", protections::page(db, ctx, identifier, query)?
+        ),
         ("POST", ["hostedzone", identifier, "rrset"]) => (
             "ChangeResourceRecordSets",
             batch(db, ctx, identifier, None, input)?,

@@ -1,6 +1,7 @@
 //! Modular Route 53 hosted zones and DNS record management.
 pub(crate) mod cloudmap;
 pub(crate) mod control;
+mod protections;
 #[cfg(feature = "discovery")]
 mod discovered;
 #[cfg(feature = "discovery")]
@@ -201,6 +202,9 @@ fn member(key: &str) -> Option<&'static str> {
         "CidrList" => Some("Cidr"),
         "CidrCollections" | "CidrLocations" | "CidrBlocks" => Some("member"),
         "ResourceRecords" => Some("ResourceRecord"),
+        "ResourceRecordSetProtections" => Some("ResourceRecordSetProtection"),
+        "Protections" => Some("ResourceRecordSetProtectionConfig"),
+        "Errors" => Some("ProtectionError"),
         "ResourceRecordSets" => Some("ResourceRecordSet"),
         "HostedZones" => Some("HostedZone"),
         "HostedZoneSummaries" => Some("HostedZoneSummary"),
@@ -238,7 +242,9 @@ fn node_value(node: roxmltree::Node<'_, '_>, depth: usize) -> Result<Value, Erro
     if let Some(expected) = member(node.tag_name().name()) {
         let expected = if node.tag_name().name() == "Changes"
             && node.parent_element().is_some_and(|p| p.tag_name().name() == "ChangeCidrCollectionRequest")
-        { "member" } else { expected };
+        { "member" } else if node.tag_name().name() == "Protections"
+            && node.parent_element().is_some_and(|p| p.tag_name().name() == "DeleteResourceRecordSetProtectionsRequest")
+        { "ResourceRecordSetProtectionKey" } else { expected };
         if children.iter().any(|n| n.tag_name().name() != expected) {
             return Err(invalid("Invalid XML list member"));
         }
@@ -374,11 +380,11 @@ pub fn handle(
 pub fn respond(result: Result<(StatusCode, &'static str, Value), Error>) -> Response {
     let (status, root, output) = match result {
         Ok((status, action, output)) => (status, format!("{action}Response"), output),
-        Err(error) => (
-            error.status,
-            "ErrorResponse".to_owned(),
-            json!({"Error":{"Code":error.code,"Message":error.message,"Type":"Sender"},"RequestId":uuid::Uuid::new_v4().to_string()}),
-        ),
+        Err(error) => {
+            let mut body = json!({"Error":{"Code":error.code,"Message":error.message,"Type":"Sender"},"RequestId":uuid::Uuid::new_v4().to_string()});
+            body["Error"].as_object_mut().unwrap().extend(error.details);
+            (error.status, "ErrorResponse".to_owned(), body)
+        }
     };
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><{root} xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\">{}</{root}>",

@@ -573,6 +573,11 @@ impl Store {
             CREATE TABLE IF NOT EXISTS route53_delegation_sets(account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,id),UNIQUE(account,reference));
             CREATE INDEX IF NOT EXISTS route53_zone_delegation ON route53_zones(account,json_extract(internal,'$.DelegationSet.Id')) WHERE json_extract(internal,'$.DelegationSet.Id') IS NOT NULL;
             CREATE TABLE IF NOT EXISTS route53_health_checks(account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,PRIMARY KEY(account,id),UNIQUE(account,reference));
+            CREATE TABLE IF NOT EXISTS route53_protections (
+                zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,
+                name TEXT NOT NULL, kind TEXT NOT NULL, sort_name TEXT NOT NULL, comment TEXT,
+                PRIMARY KEY(zone,name,kind));
+            CREATE INDEX IF NOT EXISTS route53_protection_order ON route53_protections(zone,sort_name,kind);
             CREATE TABLE IF NOT EXISTS route53_records (zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,identifier TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,PRIMARY KEY(zone,name,kind,identifier));
             CREATE TABLE IF NOT EXISTS route53_traffic_policies(
                 account TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,sequence INTEGER NOT NULL,

@@ -74,3 +74,21 @@ def test_private_zone_rejects_cloudfront_traffic_instance(emulator):
     error('InvalidChangeBatch', instance, api=api, zone=zone, p=policy)
     assert not api.list_traffic_policy_instances()['TrafficPolicyInstances']
     assert api.get_hosted_zone(Id=zone)['HostedZone']['ResourceRecordSetCount'] == 2
+
+
+def test_private_zone_protections_without_accelerated_recovery(emulator):
+    from test_route53 import change, record
+
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    vpc = ec2_client(endpoint).create_vpc(CidrBlock='10.91.0.0/16')['Vpc']['VpcId']
+    zone = api.create_hosted_zone(Name='jobs.internal', CallerReference='jobs',
+        VPC={'VPCId': vpc, 'VPCRegion': 'us-east-1'})['HostedZone']['Id']
+    error('InvalidInput', api.update_hosted_zone_features, HostedZoneId=zone, EnableAcceleratedRecovery=True)
+    key = {'RecordName': 'worker.jobs.internal.', 'RecordType': 'A'}
+    entry = record(key['RecordName'])
+    api.create_resource_record_set_protections(HostedZoneId=zone, Protections=[key])
+    error('InvalidChangeBatch', lambda: change(api, zone, ('CREATE', entry)))
+    api.delete_resource_record_set_protections(HostedZoneId=zone, Protections=[key])
+    change(api, zone, ('CREATE', entry))
+    assert api.get_hosted_zone(Id=zone)['HostedZone']['ResourceRecordSetCount'] == 3
