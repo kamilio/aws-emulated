@@ -41,7 +41,8 @@ fn failure_record(
     attempts: i64,
     request_id: &str,
 ) -> Value {
-    let payload = payload(job, bootstrap, topic, partition, &json!(records)).to_string();
+    let payload = payload(job, bootstrap, topic, partition, &json!(records));
+    let encoded = payload.to_string();
     let timestamp = |record: &Value| {
         chrono::DateTime::from_timestamp_millis(record["timestamp"].as_i64().unwrap_or(0))
             .unwrap_or_default()
@@ -61,7 +62,7 @@ fn failure_record(
         "KafkaBatchInfo":{
             "eventSourceArn":job.document["EventSourceArn"],
             "bootstrapServers":bootstrap,
-            "payloadSize":payload.len(),
+            "payloadSize":encoded.len(),
             "batchSize":records.len(),
             "recordsInfo":{format!("{topic}-{partition}"):{
                 "firstRecordOffset":first["offset"].to_string(),
@@ -71,8 +72,13 @@ fn failure_record(
             }}
         }
     });
-    if destinations::is_s3(job) {
-        record["payload"] = json!(payload);
+    if job.document["DestinationConfig"]["OnFailure"]["Destination"]
+        .as_str()
+        .is_some_and(|v| v.starts_with("kafka://"))
+    {
+        record["payload"] = payload;
+    } else if destinations::is_s3(job) {
+        record["payload"] = json!(encoded);
     }
     record
 }
@@ -161,20 +167,23 @@ pub(in crate::lambda::mappings) async fn run(
     store: &Store,
     runtimes: &Runtimes,
 ) -> Result<(), Error> {
-    #[cfg(feature = "discovery")]
-    if destinations::discovered::finish(store, job, runtimes.services.as_ref()).await? {
-        return Ok(());
-    }
-    {
-        let mut db = store.lock()?;
-        let tx = db.transaction()?;
-        if destinations::finish(&tx, job)? {
-            tx.commit()?;
+    let saved = destinations::saved_delivery(&*store.lock()?, job)?;
+    if let Some((partition, raw)) = saved {
+        let document: Value = serde_json::from_str(&raw)?;
+        if let Some(target) = required(&document, "destination")?.strip_prefix("kafka://") {
+            return poll(job, store, runtimes, Some((target, &partition, &document))).await;
+        }
+        #[cfg(feature = "discovery")]
+        if destinations::discovered::finish(store, job, runtimes.services.as_ref()).await? {
             return Ok(());
         }
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        destinations::finish(&tx, job)?;
         tx.commit()?;
+        return Ok(());
     }
-    poll(job, store, runtimes).await?;
+    poll(job, store, runtimes, None).await?;
     store.lock()?.execute(
         "UPDATE lambda_mappings SET claimed=0,next_poll=?2 WHERE id=?1",
         params![job.id, now() + 0.1],
@@ -182,11 +191,22 @@ pub(in crate::lambda::mappings) async fn run(
     Ok(())
 }
 
-async fn poll(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Result<(), Error> {
+async fn poll(
+    job: &Mapping,
+    store: &Store,
+    runtimes: &Runtimes,
+    delivery: Option<(&str, &str, &Value)>,
+) -> Result<(), Error> {
     let topic = job.document["Topics"][0].as_str().expect("topic");
     {
         let db = store.lock()?;
         if !current(&db, job)? {
+            if delivery.is_some() {
+                db.execute(
+                    "UPDATE lambda_mappings SET claimed=0 WHERE id=?1",
+                    [&job.id],
+                )?;
+            }
             return Ok(());
         }
     }
@@ -219,6 +239,9 @@ async fn poll(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Result<(), E
         ports: &ports,
         credentials,
     };
+    if let Some((target, partition, document)) = delivery {
+        return deliver_topic(store, job, &client, target, partition, document).await;
+    }
     let metadata = client.metadata(topic).await.inspect_err(polling)?;
     let url = url::Url::parse(required(&source, "Endpoint")?)
         .map_err(|e| Error::internal(e.to_string()))?;
@@ -784,6 +807,79 @@ async fn process(
         )?;
     }
     finish(&tx, job, partition.partition_index, now() + 0.1, "OK")?;
+    tx.commit()?;
+    Ok(())
+}
+
+async fn deliver_topic(
+    store: &Store,
+    job: &Mapping,
+    client: &wire::Client<'_>,
+    target: &str,
+    partition: &str,
+    document: &Value,
+) -> Result<(), Error> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let cursor: i64 = store.lock()?.query_row(
+        "SELECT destination_cursor FROM lambda_kafka_sources WHERE mapping=?1",
+        [&job.id],
+        |r| r.get(0),
+    )?;
+    let mut envelope = document["record"].clone();
+    let source = format!(
+        "{}-{partition}",
+        job.document["Topics"][0].as_str().expect("topic")
+    );
+    let records = envelope["payload"]["records"][&source].take();
+    let records = records
+        .as_array()
+        .ok_or_else(|| Error::internal("Missing failed Kafka records"))?;
+    if envelope["requestContext"]["condition"] == "RetryAttemptsExhausted" {
+        envelope["requestContext"]["condition"] = json!("RetriesExhausted");
+    }
+    let batch = &mut envelope["KafkaBatchInfo"];
+    batch
+        .as_object_mut()
+        .expect("Kafka batch")
+        .remove("recordsInfo");
+    batch["batchSize"] = json!(1);
+    let mut messages = Vec::with_capacity(records.len());
+    let mut unkeyed = 0;
+    for record in records {
+        let key = record["key"]
+            .as_str()
+            .map(|v| STANDARD.decode(v))
+            .transpose()
+            .map_err(|e| Error::internal(e.to_string()))?;
+        unkeyed += i64::from(key.is_none());
+        envelope["payload"]["records"][&source] = json!([record]);
+        envelope["KafkaBatchInfo"]["payloadSize"] =
+            json!(serde_json::to_vec(&envelope["payload"])?.len());
+        envelope["KafkaBatchInfo"]["recordInfo"] = json!({
+            "offset":record["offset"].to_string(),
+            "timestamp":chrono::DateTime::from_timestamp_millis(record["timestamp"].as_i64().unwrap_or(0))
+                .unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)
+        });
+        messages.push((key, serde_json::to_vec(&envelope)?));
+    }
+    client
+        .produce(target, messages, cursor as usize)
+        .await
+        .inspect_err(|_| report(store, job, "OnFailureDestinationDeliveryErrorCount"))?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE lambda_kafka_sources SET destination_cursor=destination_cursor+?2 WHERE mapping=?1",
+        params![job.id, unkeyed],
+    )?;
+    destinations::advance(
+        &tx,
+        job,
+        partition,
+        document,
+        required(document, "result")?,
+        true,
+    )?;
     tx.commit()?;
     Ok(())
 }

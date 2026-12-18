@@ -35,7 +35,11 @@ pub(super) fn configuration(
         let arn = arn
             .as_str()
             .ok_or_else(|| invalid("Destination ARN must be a string"))?;
-        if !arn.is_empty() && !observed.is_some_and(|v| v["Destination"] == arn) {
+        let kafka_topic = arn.starts_with("kafka://")
+            && doc["EventSourceArn"]
+                .as_str()
+                .is_some_and(|v| v.contains(":kafka:"));
+        if !kafka_topic && !arn.is_empty() && !observed.is_some_and(|v| v["Destination"] == arn) {
             validate(db, ctx, arn)?;
         }
         if doc.get("DestinationConfig").is_none() {
@@ -196,7 +200,10 @@ pub(super) fn save(
     }
     Ok(())
 }
-fn saved_delivery(db: &Connection, job: &Mapping) -> Result<Option<(String, String)>, Error> {
+pub(super) fn saved_delivery(
+    db: &Connection,
+    job: &Mapping,
+) -> Result<Option<(String, String)>, Error> {
     let sql = if job.document["EventSourceArn"]
         .as_str()
         .is_some_and(|arn| arn.contains(":kafka:"))
@@ -255,7 +262,7 @@ fn complete(
     advance(db, job, shard, document, &status, delivered)?;
     Ok(true)
 }
-fn advance(
+pub(super) fn advance(
     db: &Connection,
     job: &Mapping,
     shard: &str,

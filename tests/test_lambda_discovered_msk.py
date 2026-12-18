@@ -383,3 +383,29 @@ def handler(event, context):
     until(lambda: total('CommittedEventCount') == 1)
     assert total('InvokedEventCount') == 1
     assert total('FailedInvokeEventCount') == 0
+
+
+def test_independent_kafka_dead_topic_across_source_partitions(source):
+    s = source
+    s.api.update_function_configuration(
+        FunctionName=s.name, Environment={'Variables': dict(s.env, MODE='fail')})
+    dead = s.topic + '-failed'
+    admin = AdminClient(s.config)
+    admin.create_topics([NewTopic(dead, num_partitions=2, replication_factor=2)])[dead].result(20)
+    item = attach(s, BatchSize=1, MaximumRetryAttempts=0,
+                  ProvisionedPollerConfig={'MinimumPollers': 1, 'MaximumPollers': 2},
+                  DestinationConfig={'OnFailure': {'Destination': 'kafka://' + dead}})
+    send(s, b'first', partition=0)
+    send(s, b'second', partition=1)
+    settled(s.database, item['UUID'], {0: 1, 1: 1})
+    consumer = Consumer(dict(s.config, **{'group.id': 'dead-reader', 'enable.auto.commit': False}))
+    try:
+        consumer.assign([TopicPartition(dead, partition, 0) for partition in range(2)])
+        messages = consumer.consume(2, timeout=15)
+        assert len(messages) == 2 and all(not m.error() for m in messages)
+        assert {m.partition() for m in messages} == {0, 1}
+        assert sorted(values(json.loads(m.value())['payload'])[0] for m in messages) == [
+            b'first', b'second']
+        assert consumer.poll(1) is None
+    finally:
+        consumer.close()

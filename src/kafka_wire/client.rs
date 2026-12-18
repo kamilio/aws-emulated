@@ -55,7 +55,7 @@ impl Client<'_> {
         .map_err(|_| failure("Request timed out"))?
     }
 
-    #[cfg(any(feature="lambda", feature="firehose"))]
+    #[cfg(any(feature = "lambda", feature = "firehose"))]
     pub(crate) async fn metadata(
         &self,
         topic: &str,
@@ -100,6 +100,121 @@ impl Client<'_> {
         }
         Err(last.unwrap_or_else(|| failure("No brokers available")))
     }
+    #[cfg(feature = "lambda")]
+    pub(crate) async fn produce(
+        &self,
+        topic: &str,
+        messages: Vec<(Option<Vec<u8>>, Vec<u8>)>,
+        cursor: usize,
+    ) -> Result<(), Error> {
+        use kafka_protocol::records::{
+            Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
+        };
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let mut metadata = self
+            .metadata_optional(topic)
+            .await?
+            .ok_or_else(|| failure("Topic does not exist"))?;
+        metadata
+            .partitions
+            .sort_by_key(|partition| partition.partition_index);
+        if metadata.partitions.is_empty() {
+            return Err(failure("Topic has no partitions"));
+        }
+        let mut partitions: Vec<Vec<_>> =
+            (0..metadata.partitions.len()).map(|_| Vec::new()).collect();
+        let mut cursor = cursor;
+        for (key, value) in messages {
+            let index = match &key {
+                Some(key) => (murmur2(key) & 0x7fff_ffff) as usize % partitions.len(),
+                None => {
+                    let index = cursor % partitions.len();
+                    cursor = cursor.wrapping_add(1);
+                    index
+                }
+            };
+            partitions[index].push((key, value));
+        }
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(failure)?
+            .as_millis() as i64;
+        for (partition, messages) in metadata.partitions.iter().zip(partitions) {
+            let mut messages = messages.into_iter().peekable();
+            while messages.peek().is_some() {
+                let mut records = Vec::new();
+                let mut size = 61;
+                while let Some((key, value)) = messages.peek() {
+                    // Include the maximum record framing overhead in the byte bound.
+                    let record_size = key.as_ref().map_or(0, Vec::len) + value.len() + 64;
+                    if (!records.is_empty() && size + record_size > 900_000)
+                        || records.len() >= 1000
+                    {
+                        break;
+                    }
+                    let (key, value) = messages.next().unwrap();
+                    records.push(Record {
+                        transactional: false,
+                        control: false,
+                        delete_horizon: false,
+                        partition_leader_epoch: -1,
+                        producer_id: -1,
+                        producer_epoch: -1,
+                        timestamp_type: TimestampType::Creation,
+                        offset: records.len() as i64,
+                        sequence: records.len() as i32 - 1,
+                        timestamp,
+                        key: key.map(Into::into),
+                        value: Some(value.into()),
+                        headers: Default::default(),
+                    });
+                    size += record_size;
+                }
+                let mut bytes = bytes::BytesMut::new();
+                RecordBatchEncoder::encode(
+                    &mut bytes,
+                    &records,
+                    &RecordEncodeOptions {
+                        version: 2,
+                        compression: if size > 900_000 {
+                            Compression::Gzip
+                        } else {
+                            Compression::None
+                        },
+                    },
+                )
+                .map_err(failure)?;
+                let request = ProduceRequest::default()
+                    .with_acks(-1)
+                    .with_timeout_ms(5000)
+                    .with_topic_data(vec![
+                        produce_request::TopicProduceData::default()
+                            .with_name(TopicName(topic.to_owned().into()))
+                            .with_partition_data(vec![
+                                produce_request::PartitionProduceData::default()
+                                    .with_index(partition.partition_index)
+                                    .with_records(Some(bytes.freeze())),
+                            ]),
+                    ]);
+                let response = self.request(partition.leader_id, 7, request).await?;
+                let response = response
+                    .responses
+                    .into_iter()
+                    .find(|response| response.name.as_str() == topic)
+                    .ok_or_else(|| failure("Topic missing from produce response"))?;
+                let response = response
+                    .partition_responses
+                    .into_iter()
+                    .find(|response| response.index == partition.partition_index)
+                    .ok_or_else(|| failure("Partition missing from produce response"))?;
+                check(response.error_code)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn coordinator(&self, group: &str) -> Result<BrokerId, Error> {
         let mut last = None;
         for (index, _) in self.ports.iter().enumerate() {
@@ -129,7 +244,8 @@ impl Client<'_> {
         topic: &str,
         partition: i32,
     ) -> Result<i64, Error> {
-        self.committed_offsets(group, topic, vec![partition]).await?
+        self.committed_offsets(group, topic, vec![partition])
+            .await?
             .remove(&partition)
             .ok_or_else(|| failure("Partition missing from offset response"))
     }
@@ -156,10 +272,14 @@ impl Client<'_> {
             .into_iter()
             .find(|v| v.name.as_str() == topic)
             .ok_or_else(|| failure("Topic missing from offset response"))?;
-        topic.partitions.into_iter().map(|partition| {
-            check(partition.error_code)?;
-            Ok((partition.partition_index, partition.committed_offset))
-        }).collect()
+        topic
+            .partitions
+            .into_iter()
+            .map(|partition| {
+                check(partition.error_code)?;
+                Ok((partition.partition_index, partition.committed_offset))
+            })
+            .collect()
     }
     pub(crate) async fn offset(
         &self,
@@ -267,4 +387,28 @@ impl Client<'_> {
             .ok_or_else(|| failure("Partition missing from commit response"))?;
         check(result.error_code)
     }
+}
+
+// Kafka's default keyed partitioner uses the Java client's unsigned Murmur2 hash.
+#[cfg(feature = "lambda")]
+fn murmur2(bytes: &[u8]) -> u32 {
+    let mut hash = 0x9747_b28c ^ bytes.len() as u32;
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        let mut value = u32::from_le_bytes(chunk.try_into().unwrap());
+        value = value.wrapping_mul(0x5bd1_e995);
+        value ^= value >> 24;
+        value = value.wrapping_mul(0x5bd1_e995);
+        hash = hash.wrapping_mul(0x5bd1_e995) ^ value;
+    }
+    let tail = chunks.remainder();
+    for (index, byte) in tail.iter().enumerate() {
+        hash ^= u32::from(*byte) << (index * 8);
+    }
+    if !tail.is_empty() {
+        hash = hash.wrapping_mul(0x5bd1_e995);
+    }
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0x5bd1_e995);
+    hash ^ (hash >> 15)
 }

@@ -21,6 +21,19 @@ fn cluster(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
     }
 }
 
+fn validate_topic(topic: &str) -> Result<(), Error> {
+    if topic.is_empty()
+        || topic.len() > 249
+        || matches!(topic, "." | "..")
+        || !topic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(invalid("Invalid Kafka topic"));
+    }
+    Ok(())
+}
+
 pub(super) fn configuration(
     db: &Connection,
     ctx: &Context,
@@ -142,15 +155,7 @@ pub(super) fn configuration(
     let topic = doc["Topics"][0]
         .as_str()
         .ok_or_else(|| invalid("Invalid Kafka topic"))?;
-    if topic.is_empty()
-        || topic.len() > 249
-        || matches!(topic, "." | "..")
-        || !topic
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
-        return Err(invalid("Invalid Kafka topic"));
-    }
+    validate_topic(topic)?;
     if doc["AmazonManagedKafkaEventSourceConfig"]
         .as_object()
         .is_none_or(|v| v.keys().any(|k| k != "ConsumerGroupId"))
@@ -233,6 +238,22 @@ pub(super) fn configuration(
         });
     }
     stream_destinations::configuration(db, ctx, input, &mut doc, observed)?;
+    if let Some(target) = doc["DestinationConfig"]["OnFailure"]["Destination"]
+        .as_str()
+        .and_then(|v| v.strip_prefix("kafka://"))
+    {
+        validate_topic(target)?;
+        if doc["Topics"][0] == target {
+            return Err(invalid(
+                "Kafka destination must differ from the source topic",
+            ));
+        }
+        if !doc["ProvisionedPollerConfig"].is_object() {
+            return Err(invalid(
+                "Kafka topic destinations require provisioned pollers",
+            ));
+        }
+    }
     let local;
     let source = if let Some(source) = observed.filter(|v| v["Brokers"].is_array()) {
         source
