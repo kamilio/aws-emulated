@@ -4,6 +4,7 @@ import json
 import sqlite3
 
 import pytest
+import requests
 from botocore.exceptions import ClientError
 from test_sns import client
 from test_ecs_local_balancers import until
@@ -75,9 +76,8 @@ def test_filtered_request_metrics_measure_operations_bytes_errors_and_restart(em
     assert stats(cloud, bucket, 'both', 'AllRequests')['Sum'] == 4
     assert stats(cloud, bucket, 'both', 'BytesUploaded')['Sum'] == 6
     assert stats(cloud, bucket, 'both', 'BytesDownloaded')['Sum'] == 3
-    with pytest.raises(ClientError) as unsupported:
-        api.get_object_torrent(Bucket=bucket, Key='tracked/c')
-    assert unsupported.value.response['ResponseMetadata']['HTTPStatusCode'] == 501
+    unsupported = requests.get(f'{endpoint}/{bucket}/tracked/c?unknown-subresource', timeout=5)
+    assert unsupported.status_code == 501
     until(lambda: stats(cloud, bucket, 'prefix', '5xxErrors')['Sum'] == 1)
     api.list_objects_v2(Bucket=bucket)
     until(lambda: stats(cloud, bucket, 'all', 'ListRequests')['Sum'] == 1)
