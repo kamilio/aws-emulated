@@ -72,7 +72,7 @@ lambda = ["dep:crc", "dep:http-body-util", "dep:futures-util", "tokio/fs", "dep:
 
 rdsdata = ["dep:ipnet", "dep:bigdecimal", "dep:mysql_async", "discovery", "dep:tokio-postgres", "dep:bytes", "dep:base64", "dep:chrono", "dep:tokio-rustls", "dep:futures-util"]
 rds = ["dep:tar", "dep:lz4", "dep:zstd", "dep:sha2", "dep:tokio-rustls", "dep:base64", "dep:quick-xml", "dep:chrono", "dep:nix", "tokio/process"]
-logs = ["dep:prost", "dep:csv", "dep:chrono-tz", "dep:croner", "axum/http2", "dep:crc", "dep:futures-util", "dep:ipnet", "dep:flate2", "dep:sha2", "dep:base64", "dep:chrono", "dep:regex", "dep:bigdecimal", "serde_json/arbitrary_precision"]
+logs = ["dep:aes-gcm", "dep:prost", "dep:csv", "dep:chrono-tz", "dep:croner", "axum/http2", "dep:crc", "dep:futures-util", "dep:ipnet", "dep:flate2", "dep:sha2", "dep:base64", "dep:chrono", "dep:regex", "dep:bigdecimal", "serde_json/arbitrary_precision"]
 
 cloudwatch = ["dep:regex", "dep:chrono-tz", "dep:croner", "dep:prost", "dep:base64", "dep:chrono", "dep:sha2", "dep:flate2", "dep:ciborium", "dep:png", "dep:font8x8"]
 

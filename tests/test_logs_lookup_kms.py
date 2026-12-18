@@ -56,7 +56,7 @@ def test_encrypted_lookup_crud_metadata_tags_and_restart(emulator):
 
 
 def test_lookup_key_replacement_and_explicit_removal(emulator):
-    _, endpoint, _ = start(emulator)
+    _, endpoint, database = start(emulator)
     api, kms = client(endpoint), service(endpoint, 'kms')
     first, second = [kms.create_key()['KeyMetadata']['Arn'] for _ in range(2)]
     body = 'id,label\n1,retained\n'
@@ -70,6 +70,10 @@ def test_lookup_key_replacement_and_explicit_removal(emulator):
     api.update_lookup_table(lookupTableArn=arn, description='Replacement', tableBody=body)
     assert api.describe_lookup_tables()['lookupTables'][0]['kmsKeyId'] == second
     api.update_lookup_table(lookupTableArn=arn, tableBody=body, kmsKeyId='')
+    with sqlite3.connect(database) as db:
+        stored = db.execute('SELECT body FROM logs_lookup_tables').fetchone()[0]
+        assert isinstance(stored, bytes) and b'retained' not in stored
+    assert {item['KeyArn'] for item in kms.list_keys()['Keys']} == {first, second}
     kms.disable_key(KeyId=second)
     assert api.get_lookup_table(lookupTableArn=arn)['tableBody'] == body
     assert 'kmsKeyId' not in api.describe_lookup_tables()['lookupTables'][0]

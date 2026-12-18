@@ -1271,6 +1271,10 @@ impl Store {
             CREATE INDEX IF NOT EXISTS logs_scheduled_history_time ON logs_scheduled_query_history(scheduled_query_id,triggered,id);
             CREATE INDEX IF NOT EXISTS logs_scheduled_history_expiration ON logs_scheduled_query_history(triggered);
             CREATE INDEX IF NOT EXISTS logs_scheduled_history_phase ON logs_scheduled_query_history(json_extract(runtime,'$.phase'),triggered,id);
+            CREATE TABLE IF NOT EXISTS logs_lookup_keys (
+                account TEXT NOT NULL,region TEXT NOT NULL,material BLOB NOT NULL,
+                PRIMARY KEY(account,region)
+            );
             CREATE TABLE IF NOT EXISTS logs_lookup_tables (
                 account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
                 document TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,region,name)
@@ -1439,6 +1443,8 @@ impl Store {
                 document TEXT NOT NULL
             );",
         )?;
+        #[cfg(feature = "logs")]
+        crate::logs::lookup::encrypt_legacy(&connection)?;
         #[cfg(feature = "logs")]
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs_events') WHERE name='kms_key')", [], |r| r.get::<_,bool>(0))? {
             connection.execute_batch("BEGIN;

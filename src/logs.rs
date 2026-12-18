@@ -32,7 +32,7 @@ mod storage_tier;
 mod syslog;
 mod live;
 pub mod otlp;
-mod lookup;
+pub(crate) mod lookup;
 pub use live::start as start_live_tail;
 mod insights;
 mod metrics;

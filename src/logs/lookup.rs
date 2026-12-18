@@ -1,5 +1,6 @@
 //! Scoped reference tables shared by API uploads, query snapshots and scheduled refreshes.
 use super::*;
+use aes_gcm::{Aes256Gcm, KeyInit, aead::{AeadCore, AeadInPlace, OsRng}};
 use rusqlite::types::Value as SqlValue;
 use std::collections::BTreeSet;
 
@@ -103,11 +104,68 @@ pub(super) fn snapshot_metadata(db: &Connection, ctx: &Context, table: &str) -> 
     saved(db, ctx, table)?.ok_or_else(missing)
 }
 
+fn owned_key(db: &Connection, account: &str, region: &str) -> Result<Option<Aes256Gcm>, Error> {
+    let bytes: Option<Vec<u8>> = db.query_row(
+        "SELECT material FROM logs_lookup_keys WHERE account=?1 AND region=?2",
+        params![account, region], |r| r.get(0),
+    ).optional()?;
+    bytes.map(|key| Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| Error::internal("Invalid lookup table key"))).transpose()
+}
+
+fn seal(db: &Connection, account: &str, region: &str, name: &str, mut body: Vec<u8>) -> Result<Vec<u8>, Error> {
+    let cipher = if let Some(key) = owned_key(db, account, region)? {
+        key
+    } else {
+        let key = Aes256Gcm::generate_key(&mut OsRng);
+        db.execute("INSERT INTO logs_lookup_keys(account,region,material) VALUES(?1,?2,?3)",
+            params![account, region, key.as_slice()])?;
+        Aes256Gcm::new(&key)
+    };
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    body.reserve(28);
+    cipher.encrypt_in_place(&nonce, name.as_bytes(), &mut body)
+        .map_err(|_| Error::internal("Lookup table encryption failed"))?;
+    body.extend_from_slice(&nonce);
+    Ok(body)
+}
+
+// Older databases stored default-encrypted tables and in-flight snapshots as TEXT.
+// Read one body at a time, including snapshots whose source table has since been deleted.
+pub(crate) fn encrypt_legacy(db: &Connection) -> Result<(), Error> {
+    let tx = db.unchecked_transaction()?;
+    for (table, select) in [
+        ("logs_lookup_tables", "SELECT rowid,account,region,name FROM logs_lookup_tables WHERE typeof(body)='text'"),
+        ("logs_query_lookups", "SELECT l.rowid,q.account,q.region,l.name FROM logs_query_lookups l JOIN logs_queries q ON q.id=l.query_id WHERE typeof(l.body)='text'"),
+    ] {
+        let rows = tx.prepare(select)?.query_map([], |r| Ok((
+            r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?
+        )))?.collect::<Result<Vec<_>, _>>()?;
+        if rows.is_empty() { continue; }
+        let mut read = tx.prepare(&format!("SELECT body FROM {table} WHERE rowid=?1"))?;
+        let mut write = tx.prepare(&format!("UPDATE {table} SET body=?1 WHERE rowid=?2"))?;
+        for (id, account, region, name) in rows {
+            let body: String = read.query_row([id], |r| r.get(0))?;
+            let encrypted = seal(&tx, &account, &region, &name, body.into_bytes())?;
+            write.execute(params![encrypted, id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn read_body(
     db: &Connection, ctx: &Context, table: &str, key: Option<&str>, body: SqlValue,
 ) -> Result<String, Error> {
     match (key, body) {
-        (None, SqlValue::Text(csv)) => Ok(csv),
+        (None, SqlValue::Blob(mut body)) if body.len() >= 28 => {
+            let cipher = owned_key(db, &ctx.account, &ctx.region)?
+                .ok_or_else(|| invalid("Missing lookup table key"))?;
+            let nonce = body.split_off(body.len() - 12);
+            cipher.decrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), table.as_bytes(), &mut body)
+                .map_err(|_| invalid("Invalid encrypted lookup table"))?;
+            String::from_utf8(body).map_err(|_| invalid("Invalid encrypted lookup table"))
+        }
         #[cfg(feature = "kms")]
         (Some(key), SqlValue::Blob(ciphertext)) => {
             let data = crate::kms::decrypt_data(db, ctx, key, &ciphertext,
@@ -116,7 +174,6 @@ pub(super) fn read_body(
         }
         #[cfg(not(feature = "kms"))]
         (Some(_), _) => {
-            let _ = (db, ctx, table);
             Err(Error::unsupported("Reading encrypted lookup tables requires the kms feature"))
         }
         _ => Err(invalid("Lookup table encryption metadata does not match its body")),
@@ -174,7 +231,7 @@ fn write(
             return Err(Error::unsupported("Writing encrypted lookup tables requires the kms feature"));
         }
     } else {
-        SqlValue::Text(body)
+        SqlValue::Blob(seal(db, &ctx.account, &ctx.region, table, body.into_bytes())?)
     };
     db.execute("INSERT INTO logs_lookup_tables(account,region,name,document,body) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,body=excluded.body",params![ctx.account,ctx.region,table,document.to_string(),stored])?;
     Ok(document)
