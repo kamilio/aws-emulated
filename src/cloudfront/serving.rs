@@ -210,6 +210,33 @@ pub(super) fn select(
             selected = Some((doc, partition, account));
         }
     }
+    if explicit.is_none() {
+        let mut tenants = db.prepare(
+            "SELECT t.partition,t.account,d.document,
+                    json_extract(t.document,'$.Enabled') AND coalesce(json_extract(g.document,'$.Enabled'),0)
+             FROM cloudfront_tenant_domains h
+             JOIN cloudfront_tenants t ON t.partition=h.partition AND t.account=h.account AND t.id=h.tenant
+             JOIN cloudfront_distributions d ON d.partition=t.partition AND d.account=t.account
+                AND d.id=json_extract(t.document,'$.DistributionId')
+             LEFT JOIN cloudfront_connection_groups g ON g.partition=t.partition AND g.account=t.account
+                AND g.id=json_extract(t.document,'$.ConnectionGroupId')
+             WHERE h.domain=?1",
+        )?;
+        let mut rows = tenants.query([&host])?;
+        while let Some(row) = rows.next()? {
+            if score == usize::MAX {
+                ambiguous = true;
+                break;
+            }
+            let partition = row.get(0)?;
+            let account = row.get(1)?;
+            let mut doc: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+            doc["_TenantEnabled"] = json!(row.get::<_, bool>(3)?);
+            selected = Some((doc, partition, account));
+            score = usize::MAX;
+            ambiguous = false;
+        }
+    }
     if ambiguous {
         return Err(error(
             "Conflict",
@@ -384,8 +411,12 @@ async fn serve(
     upgrade: Option<super::websocket::Upgrade>,
 ) -> Result<Response, Error> {
     let config = &doc["DistributionConfig"];
-    if config["ConnectionMode"] == "tenant-only" {
-        return Err(Error::unsupported("CloudFront distribution tenant routing"));
+    if config["ConnectionMode"] == "tenant-only" && doc["_TenantEnabled"] != true {
+        return Err(error(
+            "AccessDenied",
+            "An enabled tenant and connection group are required",
+            StatusCode::FORBIDDEN,
+        ));
     }
     if !boolean(&config["Enabled"])? {
         return Err(error(

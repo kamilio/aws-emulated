@@ -51,31 +51,54 @@ fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Output, Error> 
         marker,
         max as i64 + 2
     ])?;
-    if !marker.is_empty()
-        && rows
-            .next()?
-            .map(|r| r.get::<_, String>(0))
-            .transpose()?
-            .as_deref()
-            != Some(marker)
-    {
-        return Err(invalid("Invalid marker"));
-    }
-    let mut summaries = Vec::new();
-    while summaries.len() < max
-        && let Some(row) = rows.next()?
-    {
-        let mut doc: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        doc.as_object_mut().unwrap().remove("Ipv6Enabled");
-        doc["ETag"] = json!(row.get::<_, String>(2)?);
-        summaries.push(doc);
-    }
-    let mut result = json!({});
-    if rows.next()?.is_some() {
-        result["NextMarker"] = summaries[max - 1]["Id"].clone();
-    }
-    result["ConnectionGroups"] = Value::Array(summaries);
+    let result = control::summary_page(&mut rows, marker, max, "ConnectionGroups")?;
     Ok(Output::new("ListConnectionGroupsResult", result))
+}
+
+pub(super) fn default_id(db: &Connection, ctx: &Context) -> Result<String, Error> {
+    if let Some(id)=db.query_row("SELECT id FROM cloudfront_connection_groups WHERE partition=?1 AND account=?2 AND json_extract(document,'$.IsDefault')=1",
+        params![ctx.partition(),ctx.account],|r|r.get(0)).optional()? {
+        return Ok(id);
+    }
+    let out = create(db, ctx, &json!({"Name":identifier("default-")}), true)?;
+    Ok(required(&out.value, "Id")?.to_owned())
+}
+
+fn create(db: &Connection, ctx: &Context, input: &Value, default: bool) -> Result<Output, Error> {
+    let name = required(input, "Name")?;
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err(invalid("Invalid connection group name"));
+    }
+    let id = identifier("CG");
+    let domain = if ctx.partition() == "aws-cn" {
+        "cloudfront.cn"
+    } else {
+        "cloudfront.net"
+    };
+    let endpoint = format!("{}.{}", identifier("D").to_ascii_lowercase(), domain);
+    let arn = format!(
+        "arn:{}:cloudfront::{}:connection-group/{id}",
+        ctx.partition(),
+        ctx.account
+    );
+    let mut doc = json!({"Id":id,"Name":name,"Arn":arn,"RoutingEndpoint":endpoint,"Enabled":true,
+                "Ipv6Enabled":true,"IsDefault":default,"Status":"Deployed","CreatedTime":now()});
+    configure(db, ctx, &mut doc, input)?;
+    let tags = control::tags(&input["Tags"])?;
+    let version = etag();
+    let inserted=db.execute("INSERT INTO cloudfront_connection_groups(partition,account,id,name,endpoint,document,etag,tags)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(partition,account,name) DO NOTHING",
+                params![ctx.partition(),ctx.account,id,name,endpoint,doc.to_string(),version,tags.to_string()])?;
+    if inserted == 0 {
+        return Err(error(
+            "EntityAlreadyExists",
+            "Connection group name already exists",
+            StatusCode::CONFLICT,
+        ));
+    }
+    let mut out = output(doc, version, &tags);
+    out.status = StatusCode::CREATED;
+    Ok(out)
 }
 
 pub(super) fn dispatch(
@@ -90,40 +113,7 @@ pub(super) fn dispatch(
     let (key, endpoint) = match (method.as_str(), path) {
         ("POST", ["connection-groups"]) => return list(db, ctx, input),
         ("POST", ["connection-group"]) => {
-            let name = required(input, "Name")?;
-            if name.trim().is_empty() || name.chars().any(char::is_control) {
-                return Err(invalid("Invalid connection group name"));
-            }
-            let id = identifier("CG");
-            let domain = if ctx.partition() == "aws-cn" {
-                "cloudfront.cn"
-            } else {
-                "cloudfront.net"
-            };
-            let endpoint = format!("{}.{}", identifier("D").to_ascii_lowercase(), domain);
-            let arn = format!(
-                "arn:{}:cloudfront::{}:connection-group/{id}",
-                ctx.partition(),
-                ctx.account
-            );
-            let mut doc = json!({"Id":id,"Name":name,"Arn":arn,"RoutingEndpoint":endpoint,"Enabled":true,
-                "Ipv6Enabled":true,"IsDefault":false,"Status":"Deployed","CreatedTime":now()});
-            configure(db, ctx, &mut doc, input)?;
-            let tags = control::tags(&input["Tags"])?;
-            let version = etag();
-            let inserted=db.execute("INSERT INTO cloudfront_connection_groups(partition,account,id,name,endpoint,document,etag,tags)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(partition,account,name) DO NOTHING",
-                params![ctx.partition(),ctx.account,id,name,endpoint,doc.to_string(),version,tags.to_string()])?;
-            if inserted == 0 {
-                return Err(error(
-                    "EntityAlreadyExists",
-                    "Connection group name already exists",
-                    StatusCode::CONFLICT,
-                ));
-            }
-            let mut out = output(doc, version, &tags);
-            out.status = StatusCode::CREATED;
-            return Ok(out);
+            return create(db, ctx, input, false);
         }
         ("GET", ["connection-group"]) => (
             required(query, "RoutingEndpoint")?.to_ascii_lowercase(),
@@ -176,6 +166,9 @@ pub(super) fn dispatch(
     }
     control::check_match(headers, &version)?;
     if method == Method::DELETE {
+        if doc["IsDefault"]==true || db.query_row("SELECT EXISTS(SELECT 1 FROM cloudfront_tenants WHERE partition=?1 AND account=?2 AND json_extract(document,'$.ConnectionGroupId')=?3)",params![ctx.partition(),ctx.account,key], |r|r.get::<_,bool>(0))? {
+            return Err(error("CannotDeleteEntityWhileInUse","Default or associated connection group",StatusCode::CONFLICT));
+        }
         if doc["Enabled"] == true {
             return Err(error(
                 "ResourceNotDisabled",

@@ -519,6 +519,20 @@ impl Store {
         crate::cloudfront::functions::migrate(&connection)?;
         #[cfg(feature = "cloudfront")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS cloudfront_distributions(partition TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,etag TEXT NOT NULL,tags TEXT NOT NULL,PRIMARY KEY(partition,account,id),UNIQUE(partition,account,reference));
+            CREATE TABLE IF NOT EXISTS cloudfront_tenants(
+                partition TEXT NOT NULL, account TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,
+                document TEXT NOT NULL, etag TEXT NOT NULL, tags TEXT NOT NULL,
+                PRIMARY KEY(partition,account,id), UNIQUE(partition,account,name)
+            );
+            CREATE INDEX IF NOT EXISTS cloudfront_tenant_distribution ON cloudfront_tenants(partition,account,json_extract(document,'$.DistributionId'));
+            CREATE INDEX IF NOT EXISTS cloudfront_tenant_group ON cloudfront_tenants(partition,account,json_extract(document,'$.ConnectionGroupId'));
+            CREATE TABLE IF NOT EXISTS cloudfront_tenant_domains(
+                partition TEXT NOT NULL, account TEXT NOT NULL, tenant TEXT NOT NULL, domain TEXT NOT NULL,
+                PRIMARY KEY(partition,domain),
+                FOREIGN KEY(partition,account,tenant) REFERENCES cloudfront_tenants(partition,account,id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS cloudfront_domain_lookup ON cloudfront_tenant_domains(domain);
+            CREATE INDEX IF NOT EXISTS cloudfront_domain_tenant ON cloudfront_tenant_domains(partition,account,tenant);
             CREATE TABLE IF NOT EXISTS cloudfront_connection_groups(
                 partition TEXT NOT NULL, account TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,
                 endpoint TEXT NOT NULL, document TEXT NOT NULL, etag TEXT NOT NULL, tags TEXT NOT NULL,

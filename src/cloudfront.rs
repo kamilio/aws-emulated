@@ -21,6 +21,7 @@ pub(crate) mod origins;
 mod policies;
 mod serving;
 mod signed;
+mod tenants;
 mod tls;
 mod transport;
 mod websocket;

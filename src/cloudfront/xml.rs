@@ -4,6 +4,12 @@ fn member(parent: &str, key: &str) -> Option<&'static str> {
     if key == "AliasICPRecordals" {
         return Some("AliasICPRecordal");
     }
+    if key == "DistributionTenantList" {
+        return Some("DistributionTenantSummary");
+    }
+    if matches!(key, "Domains" | "Parameters" | "ParameterDefinitions") {
+        return Some("member");
+    }
     if key == "ConnectionGroups" {
         return Some("ConnectionGroupSummary");
     }

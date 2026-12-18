@@ -86,6 +86,9 @@ fn normalize(
         }
         _ => return Err(invalid("Invalid connection mode")),
     }
+    if let Some(id) = id && config["ConnectionMode"] != "tenant-only" {
+        tenants::check_distribution_unused(db, ctx, id)?;
+    }
     if !config["Comment"].is_string() {
         return Err(invalid("Comment is required"));
     }
@@ -288,6 +291,12 @@ fn normalize(
     {
         return Err(invalid("Invalid or duplicate aliases"));
     }
+    for alias in &aliases {
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM cloudfront_tenant_domains WHERE partition=?1 AND domain=?2)",
+            params![ctx.partition(),alias], |row| row.get::<_,bool>(0))? {
+            return Err(error("CNAMEAlreadyExists","An alias belongs to a distribution tenant",StatusCode::CONFLICT));
+        }
+    }
     let mut binding = config["AnycastIpListId"].as_str().filter(|s| !s.is_empty());
     for other in all(db, ctx)? {
         if Some(text(&other, "Id")) == id {
@@ -354,6 +363,41 @@ pub(super) fn page_size(query: &Value) -> Result<usize, Error> {
         .filter(|n| *n > 0 && *n <= 1000)
         .map(|n| n as usize)
         .ok_or_else(|| invalid("MaxItems must be between 1 and 1000"))
+}
+
+// Group and tenant queries include the marker and one lookahead row.
+pub(super) fn summary_page(
+    rows: &mut rusqlite::Rows<'_>,
+    marker: &str,
+    max: usize,
+    field: &str,
+) -> Result<Value, Error> {
+    if !marker.is_empty()
+        && rows
+            .next()?
+            .map(|r| r.get::<_, String>(0))
+            .transpose()?
+            .as_deref()
+            != Some(marker)
+    {
+        return Err(invalid("Invalid marker"));
+    }
+    let mut summaries = Vec::new();
+    while summaries.len() < max
+        && let Some(row) = rows.next()?
+    {
+        let mut doc: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        doc.as_object_mut().unwrap().remove("Ipv6Enabled");
+        doc.as_object_mut().unwrap().remove("Parameters");
+        doc["ETag"] = json!(row.get::<_, String>(2)?);
+        summaries.push(doc);
+    }
+    let mut result = json!({});
+    if rows.next()?.is_some() {
+        result["NextMarker"] = summaries[max - 1]["Id"].clone();
+    }
+    result[field] = Value::Array(summaries);
+    Ok(result)
 }
 
 pub(super) fn page(rows: Vec<Value>, query: &Value) -> Result<Value, Error> {
@@ -557,6 +601,23 @@ pub(super) fn dispatch(
         .strip_prefix("/2020-05-31/")
         .ok_or_else(|| Error::unsupported(path))?;
     let segments: Vec<_> = path.split('/').collect();
+    if let [resource @ ("distribution-tenant" | "distribution"), id, "invalidation", ..] = segments.as_slice() {
+        if *resource == "distribution" {
+            load(db, ctx, id)?;
+        } else if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloudfront_tenants WHERE partition=?1 AND account=?2 AND id=?3)",
+            params![ctx.partition(), ctx.account, id], |row| row.get::<_, bool>(0),
+        )? {
+            return Err(error("EntityNotFound", "Unknown distribution tenant", StatusCode::NOT_FOUND));
+        }
+        if method == Method::POST && root != "InvalidationBatch" {
+            return Err(invalid("Expected InvalidationBatch"));
+        }
+        return invalidations(db, ctx, method, &segments, query, &input);
+    }
+    if matches!(segments[0], "distribution-tenant" | "distribution-tenants") {
+        return tenants::dispatch(db, ctx, method, &segments, query, headers, &input);
+    }
     if matches!(segments[0], "connection-group" | "connection-groups") {
         return connection_groups::dispatch(db, ctx, method, &segments, query, headers, &input);
     }
@@ -685,6 +746,7 @@ pub(super) fn dispatch(
                     StatusCode::CONFLICT,
                 ));
             }
+            tenants::check_distribution_unused(db, ctx, id)?;
             certificates::release(db, ctx, id)?;
             db.execute("DELETE FROM cloudfront_monitoring_subscriptions WHERE partition=?1 AND account=?2 AND distribution=?3", params![ctx.partition(), ctx.account, id])?;
             db.execute("DELETE FROM cloudfront_log_targets WHERE partition=?1 AND account=?2 AND distribution=?3",params![ctx.partition(),ctx.account,id])?;
@@ -705,6 +767,7 @@ pub(super) fn dispatch(
                 "distribution" => "cloudfront_distributions",
                 "anycast-ip-list" => "cloudfront_anycast",
                 "connection-group" => "cloudfront_connection_groups",
+                "distribution-tenant" => "cloudfront_tenants",
                 _ => return Err(missing()),
             };
             let raw = db.query_row(&format!("SELECT tags FROM {table} WHERE partition=?1 AND account=?2 AND id=?3"),
@@ -742,24 +805,20 @@ pub(super) fn dispatch(
             db.execute(&format!("UPDATE {table} SET tags=?1 WHERE partition=?2 AND account=?3 AND id=?4"),params![stored.to_string(),ctx.partition(),ctx.account,id])?;
             Ok(Output::empty(StatusCode::NO_CONTENT))
         }
-        (_, ["distribution", id, "invalidation", ..]) => {
-            invalidations(db, ctx, method, id, &segments[3..], query, root, input)
-        }
         _ => Err(Error::unsupported(path)),
     }
 }
-#[allow(clippy::too_many_arguments)]
 fn invalidations(
     db: &Connection,
     ctx: &Context,
     method: &Method,
-    id: &str,
-    tail: &[&str],
+    segments: &[&str],
     query: &Value,
-    root: &str,
-    input: Value,
+    input: &Value,
 ) -> Result<Output, Error> {
-    load(db, ctx, id)?;
+    let resource = segments[0];
+    let id = segments[1];
+    let tail = &segments[3..];
     let mut stmt=db.prepare("SELECT document FROM cloudfront_invalidations WHERE partition=?1 AND account=?2 AND distribution=?3 ORDER BY id")?;
     let rows = stmt
         .query_map(params![ctx.partition(), ctx.account, id], |r| {
@@ -769,11 +828,8 @@ fn invalidations(
         .collect::<Result<Vec<Value>, Error>>()?;
     match (method.as_str(), tail) {
         ("POST", []) => {
-            if root != "InvalidationBatch" {
-                return Err(invalid("Expected InvalidationBatch"));
-            }
-            let reference = required(&input, "CallerReference")?;
-            quantity(&input)?;
+            let reference = required(input, "CallerReference")?;
+            quantity(input)?;
             let paths = items(&input["Paths"]);
             if paths.is_empty()
                 || paths
@@ -786,14 +842,14 @@ fn invalidations(
                 .into_iter()
                 .find(|v| text(&v["InvalidationBatch"], "CallerReference") == reference)
             {
-                if existing["InvalidationBatch"] != input {
+                if existing["InvalidationBatch"] != *input {
                     return Err(Error::new(
                         "InvalidationBatchAlreadyExists",
                         "CallerReference identifies a different invalidation batch",
                     ));
                 }
                 let location = format!(
-                    "/2020-05-31/distribution/{id}/invalidation/{}",
+                    "/2020-05-31/{resource}/{id}/invalidation/{}",
                     text(&existing, "Id")
                 );
                 return Ok(Output::new("Invalidation", existing).created(location));
@@ -803,7 +859,7 @@ fn invalidations(
                 json!({"Id":inv,"Status":"Completed","CreateTime":now(),"InvalidationBatch":input});
             db.execute("INSERT INTO cloudfront_invalidations(partition,account,distribution,id,document) VALUES(?1,?2,?3,?4,?5)",params![ctx.partition(),ctx.account,id,inv,doc.to_string()])?;
             Ok(Output::new("Invalidation", doc)
-                .created(format!("/2020-05-31/distribution/{id}/invalidation/{inv}")))
+                .created(format!("/2020-05-31/{resource}/{id}/invalidation/{inv}")))
         }
         ("GET", []) => Ok(Output::new(
             "InvalidationList",
