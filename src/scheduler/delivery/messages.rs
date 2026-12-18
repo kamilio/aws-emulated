@@ -8,32 +8,80 @@ pub(super) fn validate(ctx: &Context, kind: &str, target: &Value) -> Result<(), 
     }
     let input: Value = serde_json::from_str(required(target, "Input")?)
         .map_err(|_| invalid("Universal target Input must be a JSON request object"))?;
+    if kind == "sqs" && required(target, "Arn")?.ends_with(":sqs:sendMessageBatch") {
+        let fields = input
+            .as_object()
+            .ok_or_else(|| invalid("Expected a message batch request object"))?;
+        for key in fields.keys() {
+            if !matches!(key.as_str(), "QueueUrl" | "Entries") {
+                return Err(invalid(format!(
+                    "Unsupported sqs batch request field {key}"
+                )));
+            }
+        }
+        let queue_url = required(&input, "QueueUrl")?;
+        let queue = queue::arn(ctx, queue_url)?;
+        let entries = input["Entries"]
+            .as_array()
+            .filter(|entries| (1..=10).contains(&entries.len()))
+            .ok_or_else(|| invalid("SendMessageBatch requires 1 to 10 Entries"))?;
+        let mut ids = std::collections::HashSet::new();
+        for entry in entries {
+            let id = required(entry, "Id")?;
+            if id.len() > 80
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                || !ids.insert(id)
+            {
+                return Err(invalid(
+                    "SendMessageBatch requires distinct valid entry IDs",
+                ));
+            }
+            validate_request(ctx, kind, entry, Some(queue.ends_with(".fifo")))?;
+        }
+        return Ok(());
+    }
+    validate_request(ctx, kind, &input, None)
+}
+
+fn validate_request(
+    ctx: &Context,
+    kind: &str,
+    input: &Value,
+    batch_fifo: Option<bool>,
+) -> Result<(), Error> {
     let fields = input
         .as_object()
         .ok_or_else(|| invalid("Expected a message request object"))?;
     for key in fields.keys() {
         match (kind, key.as_str()) {
-            ("sqs", "QueueUrl" | "MessageBody" | "DelaySeconds" | "MessageSystemAttributes")
+            ("sqs", "QueueUrl") if batch_fifo.is_none() => {}
+            ("sqs", "Id") if batch_fifo.is_some() => {}
+            ("sqs", "MessageBody" | "DelaySeconds" | "MessageSystemAttributes")
             | ("sns", "TopicArn" | "Message" | "Subject" | "MessageStructure")
             | (_, "MessageAttributes" | "MessageGroupId" | "MessageDeduplicationId") => {}
             _ => return Err(invalid(format!("Unsupported {kind} request field {key}"))),
         }
     }
     let fifo = if kind == "sqs" {
-        let queue = queue::arn(ctx, required(&input, "QueueUrl")?)?;
-        required(&input, "MessageBody")?;
+        let fifo = match batch_fifo {
+            Some(fifo) => fifo,
+            None => queue::arn(ctx, required(input, "QueueUrl")?)?.ends_with(".fifo"),
+        };
+        required(input, "MessageBody")?;
         if let Some(delay) = input.get("DelaySeconds") {
-            if queue.ends_with(".fifo") || delay.as_u64().is_none_or(|v| v > 900) {
+            if delay.as_u64().is_none_or(|v| v > 900 || (fifo && v > 0)) {
                 return Err(invalid("Invalid SendMessage DelaySeconds"));
             }
         }
-        queue.ends_with(".fifo")
+        fifo
     } else {
-        let topic = required(&input, "TopicArn")?;
+        let topic = required(input, "TopicArn")?;
         if universal(ctx, topic).is_some() || service(ctx, topic)? != "sns" {
             return Err(invalid("Expected a local SNS topic ARN"));
         }
-        required(&input, "Message")?;
+        required(input, "Message")?;
         if input.get("Subject").is_some_and(|s| {
             s.as_str()
                 .is_none_or(|v| v.chars().count() >= 100 || v.chars().any(char::is_control))
@@ -46,12 +94,11 @@ pub(super) fn validate(ctx: &Context, kind: &str, target: &Value) -> Result<(), 
         topic.ends_with(".fifo")
     };
     if fifo {
-        required(&input, "MessageGroupId")?;
+        required(input, "MessageGroupId")?;
     }
     for field in ["MessageGroupId", "MessageDeduplicationId"] {
         if input.get(field).is_some()
-            && (required(&input, field)?.len() > 128
-                || (!fifo && field == "MessageDeduplicationId"))
+            && (required(input, field)?.len() > 128 || (!fifo && field == "MessageDeduplicationId"))
         {
             return Err(invalid(format!("Invalid {field}")));
         }

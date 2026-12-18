@@ -1382,15 +1382,23 @@ fn batch(
     input: &Value,
 ) -> Result<Value, Error> {
     let entries = entries(queue, action, input)?;
+    run_batch(db, entries, |entry| match action {
+        "SendMessageBatch" => send(db, ctx, queue, entry),
+        "DeleteMessageBatch" => delete(db, queue, entry),
+        _ => visibility(db, queue, entry),
+    })
+}
+
+fn run_batch(
+    db: &Connection,
+    entries: &[Value],
+    mut apply: impl FnMut(&Value) -> Result<Value, Error>,
+) -> Result<Value, Error> {
     let mut successful = vec![];
     let mut failed = vec![];
     for entry in entries {
         db.execute_batch("SAVEPOINT batch_entry")?;
-        let result = match action {
-            "SendMessageBatch" => send(db, ctx, queue, entry),
-            "DeleteMessageBatch" => delete(db, queue, entry),
-            _ => visibility(db, queue, entry),
-        };
+        let result = apply(entry);
         match result {
             Ok(mut value) => {
                 db.execute_batch("RELEASE batch_entry")?;

@@ -51,3 +51,26 @@ def test_scheduler_truncates_oversized_dead_letter_to_standalone_queue(services)
     scheduler.create_schedule(**request)
     result = messages(sqs, dead, wait=5)[0]
     check_delivery(result, payload, cw, database)
+
+
+def test_scheduler_batch_partial_success_across_processes(services):
+    from test_scheduler_universal_sqs_batch import universal
+
+    _, iam, _ = services('iam')
+    services('sts')
+    execution_role(iam)
+    _, endpoint, _ = services('sqs')
+    sqs = client(endpoint, 'sqs')
+    _, endpoint, database = services('scheduler')
+    scheduler = client(endpoint, 'scheduler')
+    url, _ = queue(sqs, 'batch')
+    sqs.set_queue_attributes(QueueUrl=url, Attributes={'MaximumMessageSize': '1024'})
+    entries = [{'Id': 'first', 'MessageBody': 'first'},
+               {'Id': 'oversize', 'MessageBody': 'x' * 1025},
+               {'Id': 'last', 'MessageBody': 'last-<aws.scheduler.attempt-number>'}]
+    scheduler.create_schedule(**universal('partial', url, entries))
+    received = messages(sqs, url, count=2, wait=5)
+    assert sorted(row['Body'] for row in received) == ['first', 'last-1']
+    # SQS returns HTTP 200 with per-entry failures. Retrying the batch duplicates successes.
+    wait(lambda: not records(database, 'SELECT id FROM scheduler_deliveries'))
+    assert not sqs.receive_message(QueueUrl=url).get('Messages')

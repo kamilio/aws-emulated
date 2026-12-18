@@ -39,6 +39,9 @@ pub(crate) fn send(db: &Connection, ctx: &Context, input: &Value) -> Result<Valu
     let request = request(db, input)?;
     authorization::check(db, &caller, "SendMessage", &request)?;
     let (_, queue) = queue_from_arn(db, required(input,"QueueArn")?)?;
+    if request.get("Entries").is_some() {
+        return batch(db, &caller, &queue, "SendMessageBatch", &request);
+    }
     super::send(db, &caller, &queue, &request)
 }
 
@@ -63,7 +66,17 @@ pub(crate) async fn prepare(
         authorization::check(&db, &caller, "SendMessage", &request)?;
         (request, queue_from_arn(&db, required(input,"QueueArn")?)?.1)
     };
-    let encrypted = discovered::prepare_send(store, &caller, &queue, &request, services).await?;
+    let messages = if request.get("Entries").is_some() {
+        entries(&queue, "SendMessageBatch", &request)?
+    } else {
+        std::slice::from_ref(&request)
+    };
+    let mut encrypted = Vec::new();
+    if queue.kms_remote == Some(true) {
+        for message in messages {
+            encrypted.push(discovered::prepare_send(store, &caller, &queue, message, services).await);
+        }
+    }
     Ok(discovered::PreparedDelivery { queue, encrypted, caller: Some(caller) })
 }
 

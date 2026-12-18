@@ -61,7 +61,7 @@ pub(super) async fn prepare_send(
 // rechecks queue ownership/configuration while committing its own acknowledgement.
 pub(crate) struct PreparedDelivery {
     pub(super) queue: Queue,
-    pub(super) encrypted: Option<encryption::PreparedSend>,
+    pub(super) encrypted: Vec<Result<Option<encryption::PreparedSend>, Error>>,
     pub(super) caller: Option<Context>,
 }
 #[cfg(any(feature = "sns", feature = "eventbridge", feature = "scheduler"))]
@@ -73,7 +73,7 @@ pub(crate) async fn prepare_delivery(
 ) -> Result<PreparedDelivery, Error> {
     let (ctx, queue) = queue_from_arn(&*store.lock()?, arn)?;
     let encrypted = prepare_send(store, &ctx, &queue, input, Some(services)).await?;
-    Ok(PreparedDelivery { queue, encrypted, caller: None })
+    Ok(PreparedDelivery { queue, encrypted: encrypted.into_iter().map(|value| Ok(Some(value))).collect(), caller: None })
 }
 impl PreparedDelivery {
     pub(crate) fn send(&self, db: &Connection, arn: &str, input: &Value) -> Result<Value, Error> {
@@ -90,8 +90,28 @@ impl PreparedDelivery {
             request["QueueUrl"] = json!(queue_url(&ctx, &current.name));
             authorization::check(db, caller, "SendMessage", &request)?;
         }
-        send_prepared(db, caller, &current, input, self.encrypted.as_ref(), crate::request_metadata::trace_header().as_deref())
+        if self.caller.is_some() && input.get("Entries").is_some() {
+            let entries = entries(&current, "SendMessageBatch", input)?;
+            return send_batch_prepared(db, caller, &current, entries, &self.encrypted);
+        }
+        deliver(db, caller, &current, input, self.encrypted.first())
     }
+}
+
+fn deliver(
+    db: &Connection, ctx: &Context, queue: &Queue, entry: &Value,
+    prepared: Option<&Result<Option<encryption::PreparedSend>, Error>>,
+) -> Result<Value, Error> {
+    let encrypted = match prepared { Some(value) => value.as_ref().map_err(copy_error)?.as_ref(), None => None };
+    send_prepared(db, ctx, queue, entry, encrypted, crate::request_metadata::trace_header().as_deref())
+}
+
+fn send_batch_prepared(
+    db: &Connection, ctx: &Context, queue: &Queue, entries: &[Value],
+    prepared: &[Result<Option<encryption::PreparedSend>, Error>],
+) -> Result<Value, Error> {
+    let mut prepared = prepared.iter();
+    run_batch(db, entries, |entry| deliver(db, ctx, queue, entry, prepared.next()))
 }
 
 pub(super) async fn encrypt_message(
@@ -192,37 +212,13 @@ pub async fn handle(
         {
             return Err(encryption::changed());
         }
-        let mut successes = vec![];
-        let mut failures = vec![];
-        for (entry, prepared) in entries.iter().zip(&prepared) {
-            tx.execute_batch("SAVEPOINT batch_entry")?;
-            let result = match prepared {
-                Ok(prepared) => send_prepared(&tx, ctx, &current, entry, prepared.as_ref(), crate::request_metadata::trace_header().as_deref()),
-                Err(error) => Err(copy_error(error)),
-            };
-            match result {
-                Ok(mut value) => {
-                    tx.execute_batch("RELEASE batch_entry")?;
-                    if action == "SendMessageBatch" {
-                        value["Id"] = entry["Id"].clone();
-                    }
-                    successes.push(value);
-                }
-                Err(error) => {
-                    tx.execute_batch("ROLLBACK TO batch_entry; RELEASE batch_entry")?;
-                    if action == "SendMessage" {
-                        return Err(error);
-                    }
-                    failures.push(json!({"Id":entry["Id"],"Code":error.code,"Message":error.message,"SenderFault":error.status.is_client_error()}));
-                }
-            }
-        }
-        tx.commit()?;
-        if action == "SendMessageBatch" {
-            json!({"Successful":successes,"Failed":failures})
+        let result = if action == "SendMessageBatch" {
+            send_batch_prepared(&tx, ctx, &current, entries, &prepared)?
         } else {
-            successes.remove(0)
-        }
+            deliver(&tx, ctx, &current, &input, prepared.first())?
+        };
+        tx.commit()?;
+        result
     };
     messages.notify_waiters();
     Ok(result)

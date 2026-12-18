@@ -15,7 +15,7 @@ fn universal(ctx: &Context, arn: &str) -> Option<&'static str> {
         "kinesis:putRecord" | "kinesis:putRecords" => Some("kinesis"),
         "ecs:runTask" => Some("ecs"),
         "sfn:startExecution" => Some("states"),
-        "sqs:sendMessage" => Some("sqs"),
+        "sqs:sendMessage" | "sqs:sendMessageBatch" => Some("sqs"),
         "sns:publish" => Some("sns"),
         _ => None,
     }
@@ -291,6 +291,11 @@ fn payload(
             let mut request: Value=serde_json::from_str(&expanded)?;
             if kind == "events" {
                 events::expand(&mut request, &context)?;
+            }
+            if kind == "sqs" && let Some(entries) = request.get_mut("Entries").and_then(Value::as_array_mut) {
+                for entry in entries {
+                    entry["MessageBody"] = json!(substitute(required(entry, "MessageBody")?, &context));
+                }
             }
             let field = match kind { "sqs" => "MessageBody", "sns" => "Message", _ => "Input" };
             if let Some(nested) = request[field].as_str() {
