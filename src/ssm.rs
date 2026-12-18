@@ -392,6 +392,7 @@ fn handle_inner(
     if action == "PutInventory" || (action == "CreateResourceDataSync" && input.get("S3Destination").is_some()) {
         inventory_export::deliver(&mut tx, ctx, input)?;
     }
+    inventory_export::flush(&mut tx, &ctx.endpoint)?;
     tx.commit()?;
     Ok(result)
 }

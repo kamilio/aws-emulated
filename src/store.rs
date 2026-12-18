@@ -2238,6 +2238,28 @@ impl Store {
                 account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
                 document TEXT NOT NULL, PRIMARY KEY(account,region,name,kind)
             );
+            CREATE TABLE IF NOT EXISTS ssm_compliance_pending(
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+                resource TEXT NOT NULL, dirty INTEGER NOT NULL,
+                PRIMARY KEY(account,region,name,resource),
+                FOREIGN KEY(account,region,name,kind) REFERENCES ssm_syncs ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS ssm_compliance_dirty ON ssm_compliance_pending(account,region) WHERE dirty=1;
+            CREATE TRIGGER IF NOT EXISTS ssm_compliance_insert AFTER INSERT ON ssm_compliance BEGIN
+                INSERT INTO ssm_compliance_pending SELECT account,region,name,kind,NEW.resource,1
+                FROM ssm_syncs WHERE account=NEW.account AND region=NEW.region AND kind='SyncToDestination'
+                ON CONFLICT(account,region,name,resource) DO UPDATE SET dirty=1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS ssm_compliance_update AFTER UPDATE ON ssm_compliance BEGIN
+                INSERT INTO ssm_compliance_pending SELECT account,region,name,kind,NEW.resource,1
+                FROM ssm_syncs WHERE account=NEW.account AND region=NEW.region AND kind='SyncToDestination'
+                ON CONFLICT(account,region,name,resource) DO UPDATE SET dirty=1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS ssm_compliance_delete AFTER DELETE ON ssm_compliance BEGIN
+                INSERT INTO ssm_compliance_pending SELECT account,region,name,kind,OLD.resource,1
+                FROM ssm_syncs WHERE account=OLD.account AND region=OLD.region AND kind='SyncToDestination'
+                ON CONFLICT(account,region,name,resource) DO UPDATE SET dirty=1;
+            END;
             CREATE TABLE IF NOT EXISTS ssm_inventory(
                 account TEXT NOT NULL, region TEXT NOT NULL, instance TEXT NOT NULL, kind TEXT NOT NULL,
                 document TEXT NOT NULL, PRIMARY KEY(account,region,instance,kind)

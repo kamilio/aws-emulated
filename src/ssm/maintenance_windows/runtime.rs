@@ -91,6 +91,7 @@ impl Worker {
                 params![ctx.account,ctx.region,required(&run,"WindowExecutionId")?,run.to_string()])?;
             }
         }
+        super::super::inventory_export::flush(&mut tx,endpoint)?;
         tx.commit()?;
         drop(db);
         #[cfg(feature = "lambda")]

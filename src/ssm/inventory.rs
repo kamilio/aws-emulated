@@ -239,9 +239,9 @@ fn entries(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error
     }
     Ok(result)
 }
-const COMPLIANCE: [&str; 2] = ["AWS:ComplianceItem", "AWS:ComplianceSummary"];
+pub(super) const COMPLIANCE: [&str; 2] = ["AWS:ComplianceItem", "AWS:ComplianceSummary"];
 
-fn ids(db: &Connection, ctx: &Context, name: &str) -> Result<Vec<String>, Error> {
+pub(super) fn ids(db: &Connection, ctx: &Context, name: &str) -> Result<Vec<String>, Error> {
     let sql = if COMPLIANCE.contains(&name) {
         "SELECT instance FROM ssm_inventory WHERE account=?1 AND region=?2 AND kind=?3
          UNION SELECT resource FROM ssm_compliance WHERE account=?1 AND region=?2 ORDER BY 1"
@@ -254,7 +254,12 @@ fn ids(db: &Connection, ctx: &Context, name: &str) -> Result<Vec<String>, Error>
         .collect::<Result<_, _>>()?)
 }
 
-fn load(db: &Connection, ctx: &Context, id: &str, name: &str) -> Result<Option<Value>, Error> {
+pub(super) fn load(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+    name: &str,
+) -> Result<Option<Value>, Error> {
     if COMPLIANCE.contains(&name) {
         if let Some(doc) = compliance::inventory(db, ctx, id, name)? {
             return Ok(Some(doc));
