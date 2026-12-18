@@ -14,6 +14,9 @@ pub(crate) fn dispatch(
         .map(decode)
         .collect::<Result<Vec<_>, _>>()?;
     let p = parts.iter().map(String::as_str).collect::<Vec<_>>();
+    if p.first() == Some(&"vpclinks") {
+        return vpc_links::control(db, ctx, method, uri, &p, input);
+    }
     if p.first() == Some(&"domainnames") {
         return if p.get(2) == Some(&"basepathmappings") {
             mappings::control(db, ctx, method, uri, &p, input)
@@ -361,7 +364,7 @@ fn resource_control(
                 ] {
                     obj.entry(k).or_insert(v);
                 }
-                validation::integration(&value, &defined)?;
+                validation::integration(db, ctx, &value, &defined)?;
                 defined["methodIntegration"] = value.clone();
                 (StatusCode::CREATED, value)
             }
@@ -386,6 +389,9 @@ fn resource_control(
                         "type",
                         "httpMethod",
                         "uri",
+                        "connectionType",
+                        "connectionId",
+                        "integrationTarget",
                         "passthroughBehavior",
                         "timeoutInMillis",
                         "requestParameters",
@@ -394,7 +400,7 @@ fn resource_control(
                         "credentials",
                     ],
                 )?;
-                validation::integration(&value, &defined)?;
+                validation::integration(db, ctx, &value, &defined)?;
                 defined["methodIntegration"] = value.clone();
                 (StatusCode::OK, value)
             }
@@ -542,7 +548,7 @@ fn deployment_control(
                         let integration = defined
                             .get("methodIntegration")
                             .ok_or_else(|| invalid("No integration defined for method"))?;
-                        validation::integration(integration, defined)?;
+                        validation::integration(db, ctx, integration, defined)?;
                         if defined["authorizationType"] == "CUSTOM"
                             || integration["type"] == "AWS_PROXY"
                             || (integration["type"] == "AWS"
@@ -755,6 +761,7 @@ fn tags(
     let path = arn.strip_prefix(&root).ok_or_else(missing)?;
     let parts = path.split('/').collect::<Vec<_>>();
     let mut value = match parts.as_slice() {
+        ["vpclinks", id] => vpc_links::load(db, ctx, id)?,
         ["domainnames", name] => domains::load(db, ctx, name)?,
         ["restapis", aid] => api(db, ctx, aid)?,
         ["restapis", aid, "stages", stage] => {
@@ -785,6 +792,7 @@ fn tags(
         _ => return Err(Error::unsupported("Tag operation")),
     }
     match parts.as_slice() {
+        ["vpclinks", _] => vpc_links::save(db, ctx, &value)?,
         ["domainnames", name] => {
             db.execute("UPDATE apigateway_domains SET document=?4 WHERE account=?1 AND region=?2 AND name=?3", params![ctx.account,ctx.region,name,value.to_string()])?;
         }

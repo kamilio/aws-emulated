@@ -14,6 +14,43 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 const LIMIT: usize = 10 * 1024 * 1024;
+// A v2 link may still be deployed by a REST API when only the HTTP module
+// is loaded. Only stages pointing at a snapshot keep that snapshot in use.
+pub(crate) fn rest_link_in_use(
+    db: &rusqlite::Connection,
+    ctx: &crate::Context,
+    id: &str,
+) -> Result<bool, Error> {
+    if !db.table_exists(None, "rest_gateway_resources")? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "WITH stages AS (
+            SELECT s.api, json_extract(s.document,'$.deploymentId') AS deployment,
+                   json_extract(s.document,'$.variables') AS vars
+            FROM rest_gateway_resources s JOIN rest_gateway_apis a ON a.id=s.api
+            WHERE a.account=?1 AND a.region=?2 AND s.kind='stages'
+        ), nodes AS (
+            SELECT r.document AS node, s.vars FROM rest_gateway_resources r
+            JOIN rest_gateway_apis a ON a.id=r.api LEFT JOIN stages s ON r.api=s.api
+            WHERE a.account=?1 AND a.region=?2 AND r.kind='resources'
+            UNION ALL
+            SELECT n.value, s.vars FROM stages s JOIN rest_gateway_resources d
+            ON d.api=s.api AND d.kind='deployments' AND d.id=s.deployment,
+            json_each(d.snapshot,'$.resources') n
+        )
+        SELECT EXISTS(
+            SELECT 1 FROM nodes, json_each(node,'$.resourceMethods') m
+            WHERE json_extract(m.value,'$.methodIntegration.connectionType')='VPC_LINK'
+              AND (json_extract(m.value,'$.methodIntegration.connectionId')=?3
+                OR EXISTS(SELECT 1 FROM json_each(nodes.vars) v WHERE v.value=?3
+                  AND json_extract(m.value,'$.methodIntegration.connectionId')='${stageVariables.'||v.key||'}'))
+        )",
+        rusqlite::params![ctx.account,ctx.region,id],
+        |row| row.get(0),
+    )?)
+}
+
 fn failure(status: StatusCode, message: &str) -> Error {
     let mut e = Error::new("GatewayException", message);
     e.status = status;

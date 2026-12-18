@@ -133,7 +133,7 @@ pub async fn invoke_discovered(
         let timeout=Duration::from_millis(integration["timeoutInMillis"].as_u64().unwrap_or(29000));
         tokio::time::timeout(timeout,async{
             match integration["type"].as_str(){
-                Some("HTTP_PROXY"|"HTTP")=>http(&request,&snapshot["api"],defined,integration,target).await,
+                Some("HTTP_PROXY"|"HTTP")=>http(store,&request,&snapshot["api"],defined,integration,target).await,
                 Some("AWS") if target.split(':').nth(4)==Some("lambda")=>{
                     lambda_custom::invoke(store,#[cfg(feature="lambda")] runtimes,&request,&snapshot["api"],defined,integration,&target,
                         #[cfg(feature="discovery")] services).await
@@ -377,6 +377,7 @@ fn integration_request(
     Ok((method, target, headers, body))
 }
 async fn http(
+    store: &Store,
     request: &Request<'_>,
     api: &Value,
     method_definition: &Value,
@@ -386,9 +387,24 @@ async fn http(
     let (method, target, headers, body) = integration_request(request, api, integration, target)?;
     let client = reqwest::Client::builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| gateway())?;
+        .redirect(reqwest::redirect::Policy::none());
+    let (client, target, headers) = if integration["connectionType"] == "VPC_LINK" {
+        #[cfg(not(feature = "elbv2"))]
+        {
+            let _ = store;
+            return Err(gateway());
+        }
+        #[cfg(feature = "elbv2")]
+        {
+            let (mut target, mut headers) = (target, headers);
+            let client = private::route(store, &request.ctx, request.stage, integration, client, &mut target, &mut headers)
+                .map_err(|_| gateway())?;
+            (client, target, headers)
+        }
+    } else {
+        (client, target, headers)
+    };
+    let client = client.build().map_err(|_| gateway())?;
     let response =
         crate::gateway::forward(client.request(method, target).headers(headers).body(body)).await?;
     if integration["type"] == "HTTP_PROXY" {

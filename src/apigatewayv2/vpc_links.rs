@@ -3,7 +3,7 @@ pub(super) mod discovery;
 #[cfg(feature = "discovery")]
 pub(crate) mod network;
 
-pub(super) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<(Value, String), Error> {
+pub(crate) fn load(db: &Connection, ctx: &Context, id: &str) -> Result<(Value, String), Error> {
     let row: Option<(String, String)> = db.query_row(
         "SELECT document,vpc FROM apigateway_vpc_links WHERE account=?1 AND region=?2 AND id=?3",
         params![ctx.account, ctx.region, id], |r| Ok((r.get(0)?, r.get(1)?)),
@@ -146,7 +146,7 @@ pub(super) fn dispatch(
         }
         "DELETE" => {
             let used: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM apigateway_resources r JOIN apigateway_apis a ON a.id=r.api WHERE a.account=?1 AND a.region=?2 AND ((r.kind='integrations' AND json_extract(r.document,'$.connectionId')=?3) OR (r.kind='deployments' AND EXISTS(SELECT 1 FROM apigateway_resources s WHERE s.api=r.api AND s.kind='stages' AND json_extract(s.document,'$.deploymentId')=r.id) AND EXISTS(SELECT 1 FROM json_each(r.snapshot,'$.integrations') WHERE json_extract(value,'$.connectionId')=?3))))",params![ctx.account,ctx.region,id],|r|r.get(0))?;
-            if used {
+            if used || crate::gateway::rest_link_in_use(db, ctx, id)? {
                 return Err(conflict(
                     "VPC link is used by an integration or deployed stage",
                 ));

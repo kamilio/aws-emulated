@@ -148,7 +148,12 @@ pub(super) fn lambda_arn(uri: &str) -> Result<&str, Error> {
     }
     Ok(arn)
 }
-pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
+pub(super) fn integration(
+    db: &Connection,
+    ctx: &Context,
+    value: &Value,
+    method: &Value,
+) -> Result<(), Error> {
     if !matches!(
         value["type"].as_str(),
         Some("HTTP" | "HTTP_PROXY" | "AWS" | "AWS_PROXY" | "MOCK")
@@ -193,8 +198,12 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
             }
         }
     }
-    if value["connectionType"] != "INTERNET" {
-        return Err(Error::unsupported("REST VPC links"));
+    match value["connectionType"].as_str() {
+        Some("INTERNET") if value.get("connectionId").is_none() && value.get("integrationTarget").is_none() => {}
+        Some("VPC_LINK") if matches!(value["type"].as_str(), Some("HTTP" | "HTTP_PROXY")) => {
+            private::target(db, ctx, value, None)?;
+        }
+        _ => return Err(invalid("Invalid connection type or private integration fields")),
     }
     if value["timeoutInMillis"]
         .as_u64()
@@ -208,10 +217,8 @@ pub(super) fn integration(value: &Value, method: &Value) -> Result<(), Error> {
     ) {
         return Err(invalid("Invalid passthrough behavior"));
     }
-    for key in ["tlsConfig", "integrationTarget"] {
-        if value.get(key).is_some() {
-            return Err(Error::unsupported(key));
-        }
+    if value.get("tlsConfig").is_some() {
+        return Err(Error::unsupported("tlsConfig"));
     }
     if let Some(credentials) = value.get("credentials") {
         if value["type"] != "AWS" {

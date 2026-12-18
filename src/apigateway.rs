@@ -19,6 +19,8 @@ mod openapi;
 mod runtime;
 mod usage;
 mod validation;
+mod vpc_links;
+mod private;
 use crate::{Context, Error, Store};
 use axum::{
     body::Bytes,

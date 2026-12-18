@@ -21,7 +21,7 @@ mod models;
 mod responses;
 mod runtime;
 mod validation;
-mod vpc_links;
+pub(crate) mod vpc_links;
 use crate::{Context, Error, Store};
 use axum::{
     body::Bytes,

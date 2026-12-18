@@ -336,6 +336,7 @@ pub(super) fn import(
                         "uri",
                         "connectionType",
                         "connectionId",
+                        "integrationTarget",
                         "passthroughBehavior",
                         "timeoutInMillis",
                         "cacheNamespace",

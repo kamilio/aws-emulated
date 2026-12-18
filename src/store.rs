@@ -673,6 +673,9 @@ impl Store {
             account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,
             PRIMARY KEY(account,region,kind,arn)
         );
+        CREATE INDEX IF NOT EXISTS elbv2_listener_port ON elbv2_resources(
+            account,region,json_extract(document,'$.LoadBalancerArn'),json_extract(document,'$.Port')
+        ) WHERE kind='listener';
         CREATE TABLE IF NOT EXISTS elbv2_group_cookies (
             token TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,load_balancer TEXT NOT NULL,target_group TEXT NOT NULL,
             lb_kind TEXT NOT NULL DEFAULT 'loadbalancer' CHECK(lb_kind='loadbalancer'),
@@ -836,6 +839,10 @@ impl Store {
             id TEXT PRIMARY KEY, account TEXT NOT NULL, region TEXT NOT NULL, document TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS rest_gateway_scope ON rest_gateway_apis(account,region,id);
+        CREATE TABLE IF NOT EXISTS rest_gateway_vpc_links(
+            account TEXT NOT NULL, region TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL,
+            PRIMARY KEY(account,region,id)
+        );
         CREATE TABLE IF NOT EXISTS rest_gateway_mappings(
             account TEXT NOT NULL, region TEXT NOT NULL, domain TEXT NOT NULL, id TEXT NOT NULL,
             api TEXT NOT NULL REFERENCES rest_gateway_apis(id) ON DELETE CASCADE, document TEXT NOT NULL,
