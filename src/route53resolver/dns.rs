@@ -187,30 +187,73 @@ pub(crate) async fn dispatch(
     let vpc = required(input, "VpcId")?;
     match action {
         "GetVpcResolverDomains" => Ok(json!({"Domains":domains(store,ctx,vpc)?})),
-        "ResolveVpcQuery" => {
+        "ResolveVpcQuery" | "RecordVpcAnswer" => {
             let packet: Vec<u8> = serde_json::from_value(input["Packet"].clone())
                 .map_err(|_| invalid("Invalid DNS packet"))?;
             if packet.len() > 65535 {
                 return Err(invalid("DNS packet exceeds 65535 bytes"));
             }
             let request = Message::from_vec(&packet).map_err(|_| invalid("Invalid DNS packet"))?;
-            let reply = resolve(store, ctx, vpc, &request).await?;
-            // An in-process caller records the final DNS reply at its listener.
-            if forwarded && let Some(answer) = &reply {
+            if action == "RecordVpcAnswer" {
+                if request.metadata.message_type != MessageType::Response
+                    || request.metadata.op_code != OpCode::Query
+                    || request.queries.len() != 1
+                    || request.queries[0].query_class != DNSClass::IN
+                {
+                    return Err(invalid("Expected one DNS answer"));
+                }
+                let peer = input["Peer"]
+                    .as_str()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(|_| invalid("Invalid query peer"))?;
                 log_query(
                     store,
                     ctx,
                     vpc,
-                    &request.queries[0],
-                    answer,
+                    &request,
                     input["Tcp"] == true,
-                    None,
+                    peer,
+                    Some(required(input, "AssociationId")?),
                 );
+                return Ok(json!({}));
+            }
+            let deferred = input["DeferLog"] == true;
+            let association: Option<String> = if forwarded && deferred {
+                store.lock()?.prepare_cached(
+                    "SELECT id FROM resolver_resources WHERE account=?1 AND region=?2
+                     AND kind='query-log-config-association' AND json_extract(document,'$.ResourceId')=?3"
+                )?.query_row(params![ctx.account,ctx.region,vpc], |row|row.get(0)).optional()?
+            } else {
+                None
+            };
+            let reply = match resolve(store, ctx, vpc, &request).await {
+                Ok(reply) => reply,
+                Err(_) if association.is_some() && valid(&request) => {
+                    let mut failed = Message::error_msg(
+                        request.metadata.id,
+                        OpCode::Query,
+                        ResponseCode::ServFail,
+                    );
+                    failed.queries = request.queries.clone();
+                    Some(failed)
+                }
+                Err(error) => return Err(error),
+            };
+            if forwarded
+                && !deferred
+                && let Some(answer) = &reply
+            {
+                log_query(store, ctx, vpc, answer, input["Tcp"] == true, None, None);
             }
             let reply = reply
                 .map(|v| v.to_vec().map_err(|e| Error::internal(e.to_string())))
                 .transpose()?;
-            Ok(json!({"Packet":reply}))
+            let mut output = json!({"Packet":reply});
+            if let Some(id) = association {
+                output["LogAssociationId"] = json!(id);
+            }
+            Ok(output)
         }
         _ => Err(Error::unsupported(action)),
     }
@@ -220,11 +263,14 @@ pub(crate) fn log_query(
     store: &Store,
     ctx: &Context,
     vpc: &str,
-    query: &hickory_proto::op::Query,
     reply: &Message,
     tcp: bool,
     peer: Option<SocketAddr>,
+    association: Option<&str>,
 ) {
+    let Some(query) = reply.queries.first() else {
+        return;
+    };
     // A delivery failure must not change the DNS answer.
     let deliver = || -> Result<(), Error> {
         let account = &ctx.account;
@@ -238,6 +284,10 @@ pub(crate) fn log_query(
                AND json_extract(a.document,'$.ResourceId')=?3"
         )?.query_row(params![account,ctx.region,vpc], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,bool>(2)?,row.get::<_,bool>(3)?))).optional()?
         else { return Ok(()) };
+        // A VPC may have been rebound while the listener was resolving a CNAME.
+        if association.is_some_and(|expected| expected != id) {
+            return Ok(());
+        }
         let now = chrono::Utc::now();
         let answers = reply.answers.iter().map(|r| json!({
             "Rdata":r.data.to_string(),"Type":r.record_type().to_string(),"Class":r.dns_class.to_string()

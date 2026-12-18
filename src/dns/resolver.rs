@@ -105,7 +105,7 @@ pub(super) async fn reply(
     account: &str,
     vpc: &(String, String),
     request: &Message,
-    tcp: bool,
+    log: &mut Option<String>,
 ) -> Result<Option<Message>, Error> {
     // EC2's own DNS names must remain local even when a catch-all rule exists.
     let name = request.queries[0].name.to_ascii().to_ascii_lowercase();
@@ -130,12 +130,15 @@ pub(super) async fn reply(
         account,
         vpc,
         "ResolveVpcQuery",
-        &json!({"VpcId":vpc.1,"Packet":packet,"Tcp":tcp}),
+        &json!({"VpcId":vpc.1,"Packet":packet,"DeferLog":true}),
     )
     .await?
     else {
         return Ok(None);
     };
+    if log.is_none() {
+        *log = result["LogAssociationId"].as_str().map(str::to_owned);
+    }
     if result.get("Packet").is_some_and(Value::is_null) {
         return Ok(None);
     }
@@ -153,6 +156,48 @@ pub(super) async fn reply(
     }
     Ok(Some(reply))
 }
+// The listener alone knows the final response after private-zone selection,
+// CNAME expansion and UDP truncation. Report that response once per query.
+pub(super) async fn record(
+    store: &Store,
+    services: Option<&Discovery>,
+    account: &str,
+    vpc: &(String, String),
+    log: Option<String>,
+    reply: &Message,
+    packet: &[u8],
+    tcp: bool,
+    peer: Option<SocketAddr>,
+) {
+    if let Some(id) = log {
+        let input = json!({"VpcId":vpc.1,"AssociationId":id,"Packet":packet,"Tcp":tcp,"Peer":peer});
+        // Logging cannot turn an otherwise good answer into a failed query.
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                call(store, services, account, vpc, "RecordVpcAnswer", &input)
+            )
+            .await,
+            Ok(Ok(Some(_)))
+        ) {
+            tracing::warn!("Resolver did not acknowledge the DNS query log");
+        }
+    } else {
+        #[cfg(feature = "route53resolver")]
+        crate::route53resolver::dns::log_query(
+            store,
+            &context(account, vpc),
+            &vpc.1,
+            reply,
+            tcp,
+            peer,
+            None,
+        );
+        #[cfg(not(feature = "route53resolver"))]
+        let _ = reply;
+    }
+}
+
 #[cfg(feature = "ecs")]
 pub(super) async fn domains(
     store: &Store,
@@ -542,7 +587,7 @@ mod tests {
                 &ctx.account,
                 &(ctx.region.clone(), "vpc-one".into()),
                 &request,
-                false
+                &mut None
             )
             .await
             .unwrap()
@@ -556,7 +601,7 @@ mod tests {
                 &ctx.account,
                 &(ctx.region.clone(), "vpc-two".into()),
                 &request,
-                false
+                &mut None
             )
             .await
             .unwrap()
@@ -598,3 +643,13 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
+
+#[cfg(all(
+    test,
+    feature = "ec2",
+    feature = "ecs",
+    feature = "route53",
+    feature = "route53resolver",
+    feature = "logs"
+))]
+mod split_tests;

@@ -228,13 +228,13 @@ async fn query(
     vpc: &(String, String),
     request: &Message,
     depth: u8,
-    tcp: bool,
+    log: &mut Option<String>,
 ) -> Result<Message, Error> {
     if depth > 16 {
         return Err(Error::internal("DNS alias loop"));
     }
     let mut reply = if let Some(reply) =
-        super::resolver::reply(store, services, account, vpc, request, tcp).await?
+        super::resolver::reply(store, services, account, vpc, request, log).await?
     {
         reply
     } else if !enabled(store, account)? {
@@ -306,7 +306,7 @@ async fn query(
     {
         let mut next = request.clone();
         next.queries[0].name = target.0.clone();
-        let tail = Box::pin(query(store, services, account, vpc, &next, depth + 1, tcp)).await?;
+        let tail = Box::pin(query(store, services, account, vpc, &next, depth + 1, log)).await?;
         reply.answers = vec![record];
         if tail.metadata.response_code != ResponseCode::Refused {
             reply.answers.extend(tail.answers);
@@ -328,7 +328,7 @@ pub(super) async fn answer(
     vpc: &(String, String),
     packet: &[u8],
     tcp: bool,
-    _peer: std::net::SocketAddr,
+    peer: std::net::SocketAddr,
 ) -> Option<Vec<u8>> {
     let request = match Message::from_vec(packet) {
         Ok(request) => request,
@@ -347,8 +347,9 @@ pub(super) async fn answer(
     {
         return super::answer(store, account, Some(vpc), true, packet, tcp);
     }
+    let mut log = None;
     let mut reply = match tokio::time::timeout(Duration::from_secs(8), async {
-        query(store, services, account, vpc, &request, 0, tcp).await
+        query(store, services, account, vpc, &request, 0, &mut log).await
     })
     .await
     {
@@ -360,33 +361,15 @@ pub(super) async fn answer(
             reply
         }
     };
-    #[cfg(feature = "route53resolver")]
-    crate::route53resolver::dns::log_query(store, &super::resolver::context(account, vpc), &vpc.1, &request.queries[0], &reply, tcp, Some(_peer));
     reply.metadata.recursion_desired = request.metadata.recursion_desired;
     if request.edns.is_some() && reply.edns.is_none() {
         let mut edns = Edns::new();
         edns.set_max_payload(4096);
         reply.edns = Some(edns);
     }
-    let limit = if tcp {
-        65535
-    } else {
-        request.max_payload().clamp(512, 4096) as usize
-    };
-    if let Ok(bytes) = reply.to_vec()
-        && bytes.len() <= limit
-    {
-        return Some(bytes);
-    }
-    reply.answers.clear();
-    reply.authorities.clear();
-    reply.additionals.clear();
-    if tcp {
-        reply.metadata.response_code = ResponseCode::ServFail;
-    } else {
-        reply.metadata.truncation = true;
-    }
-    reply.to_vec().ok()
+    let bytes = super::encode_reply(&request, &mut reply, tcp)?;
+    super::resolver::record(store, services, account, vpc, log, &reply, &bytes, tcp, Some(peer)).await;
+    Some(bytes)
 }
 
 #[cfg(all(test, feature = "ec2", not(feature = "route53")))]

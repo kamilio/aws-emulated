@@ -454,3 +454,40 @@ def test_resolver_remote_s3_lost_ack_preserves_key_and_batch(services, authority
         body = s3.get_object(Bucket=bucket, Key=item['Key'], VersionId=item['VersionId'])['Body'].read()
         expected = 'first' if item['Key'] == original['Key'] else 'next'
         assert json.loads(gzip.decompress(body))['query_name'] == expected + '.ack.internal.'
+
+
+def test_deferred_answer_cannot_follow_replaced_association(emulator):
+    import dns.message
+    import requests
+
+    _, endpoint, _ = emulator()
+    api = client(endpoint, 'route53resolver')
+    logs = client(endpoint, 'logs')
+    logs.create_log_group(logGroupName=GROUP)
+    vpc = client(endpoint, 'ec2').create_vpc(CidrBlock='10.91.0.0/16')['Vpc']['VpcId']
+    binding = dict(ResolverQueryLogConfigId=create(api)['Id'], ResourceId=vpc)
+    api.associate_resolver_query_log_config(**binding)
+    query = dns.message.make_query('private.internal.', 'A')
+    answer = dns.message.make_response(query)
+
+    with requests.Session() as http:
+        http.trust_env = False
+
+        def send(action, packet, **fields):
+            response = http.post(endpoint, json=dict(VpcId=vpc, Packet=list(packet.to_wire()), **fields),
+                                 headers={'x-amz-target': 'AwsEmulatedResolver.' + action,
+                                          'authorization': 'AWS4-HMAC-SHA256 Credential=test/19700101/us-east-1/route53resolver/aws4_request, SignedHeaders=host, Signature=local'},
+                                 timeout=5)
+            response.raise_for_status()
+            return response.json()
+
+        first = send('ResolveVpcQuery', query, DeferLog=True)
+        assert first['Packet'] is None
+        api.disassociate_resolver_query_log_config(**binding)
+        api.associate_resolver_query_log_config(**binding)
+        current = send('ResolveVpcQuery', query, DeferLog=True)
+        assert current['LogAssociationId'] != first['LogAssociationId']
+        send('RecordVpcAnswer', answer, AssociationId=first['LogAssociationId'])
+        assert not events(logs, GROUP)
+        send('RecordVpcAnswer', answer, AssociationId=current['LogAssociationId'])
+        assert len(events(logs, GROUP)) == 1
