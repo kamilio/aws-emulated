@@ -37,7 +37,12 @@ pub(super) fn validate(ctx: &Context, configuration: &Value) -> Result<(), Error
                 return Err(invalid("Scheduled S3 encryption requires the KMS feature"));
             }
             let key = required(s3, "kmsKeyId").map_err(|error| invalid(error.message))?;
-            super::super::encryption::validate_key(ctx, key).map_err(|error| invalid(error.message))?;
+            let account = key.split(':').nth(4).unwrap_or_default();
+            if account.len() != 12 || !account.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("kmsKeyId must be a key ARN"));
+            }
+            let owner = Context { account: account.to_owned(), ..ctx.clone() };
+            super::super::encryption::validate_key(&owner, key).map_err(|error| invalid(error.message))?;
         }
         if let Some(owner) = s3.get("ownerAccountId") {
             let owner = owner
@@ -45,11 +50,6 @@ pub(super) fn validate(ctx: &Context, configuration: &Value) -> Result<(), Error
                 .ok_or_else(|| invalid("ownerAccountId must be a 12 digit account ID"))?;
             if owner.len() != 12 || !owner.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(invalid("ownerAccountId must be a 12 digit account ID"));
-            }
-            if owner != ctx.account {
-                return Err(invalid(
-                    "Scheduled query delivery supports same-account buckets only",
-                ));
             }
         }
     }
@@ -151,8 +151,13 @@ fn deliver_s3(
                 format!("{}/", prefix.trim_end_matches('/'))
             }
         );
+        let (owner, config) = crate::s3::delivery_bucket(db, ctx, bucket)?;
+        if configuration["s3Configuration"]["ownerAccountId"].as_str().is_some_and(|id| id != owner) {
+            return Err(invalid("Destination bucket owner does not match ownerAccountId"));
+        }
+        let policy = config["policy"].as_str().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null);
         authorization::destination_write(db, ctx, "s3:PutObject",
-            &format!("arn:{}:s3:::{bucket}/{key}", ctx.partition()))?;
+            &format!("arn:{}:s3:::{bucket}/{key}", ctx.partition()), &owner, &policy)?;
         let kms = configuration["s3Configuration"]["kmsKeyId"].as_str();
         let mut headers = crate::s3::delivery_headers(None, kms)?;
         headers.insert(
@@ -160,7 +165,7 @@ fn deliver_s3(
             axum::http::HeaderValue::from_static("application/json"),
         );
         #[cfg(feature = "kms")]
-        crate::s3::authorize_delivery_encryption(db, ctx, bucket, &key, &headers)?;
+        crate::s3::authorize_delivery_encryption(db, ctx, bucket, &key, &config, &headers)?;
         let rows = results["results"]
             .as_array()
             .ok_or_else(|| invalid("Query results must contain result rows"))?;
@@ -188,7 +193,7 @@ fn deliver_s3(
         }
         output.push(b']');
         crate::s3::put_delivery_object_with_headers(
-            db, ctx, bucket, &key, &output, &headers, None,
+            db, &Context { account: owner, ..ctx.clone() }, bucket, &key, &output, &headers, None,
         )?;
         Ok(
             json!({"destinationType":"S3", "destinationIdentifier":uri, "status":"COMPLETE", "processedIdentifier":format!("s3://{bucket}/{key}")}),

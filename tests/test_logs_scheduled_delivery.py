@@ -135,7 +135,7 @@ def test_scheduled_query_delivery_failure_and_empty_rows(emulator,name):
 
 @pytest.mark.parametrize('change',[
     {'kmsKeyId':'arn:aws:kms:us-west-2:000000000000:key/example'},
-    {'ownerAccountId':'111111111111'},
+    {'ownerAccountId':'11111111111x'},
     {'destinationIdentifier':'https://example.com/bucket'},
 ])
 def test_scheduled_query_unsupported_destinations_explicit(emulator,name,change):

@@ -845,6 +845,19 @@ pub(crate) fn destination_bucket(
     ctx: &Context,
     bucket: &str,
 ) -> Result<Value, Error> {
+    let (owner, config) = delivery_bucket(db, ctx, bucket)?;
+    if owner != ctx.account {
+        return Err(s3_error(StatusCode::FORBIDDEN, "AccessDenied",
+            "The destination bucket must belong to the caller account and region"));
+    }
+    Ok(config)
+}
+
+pub(crate) fn delivery_bucket(
+    db: &Connection,
+    ctx: &Context,
+    bucket: &str,
+) -> Result<(String, Value), Error> {
     let (owner, region, configuration): (String, String, String) = db
         .query_row(
             "SELECT account,region,configuration FROM s3_buckets WHERE name=?1",
@@ -859,14 +872,14 @@ pub(crate) fn destination_bucket(
                 "The destination bucket does not exist",
             )
         })?;
-    if owner != ctx.account || region != ctx.region {
+    if region != ctx.region {
         return Err(s3_error(
             StatusCode::FORBIDDEN,
             "AccessDenied",
             "The destination bucket must belong to the caller account and region",
         ));
     }
-    Ok(serde_json::from_str(&configuration)?)
+    Ok((owner, serde_json::from_str(&configuration)?))
 }
 
 // Reuse ordinary PUT behavior within the caller's checkpoint transaction.

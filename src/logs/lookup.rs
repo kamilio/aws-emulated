@@ -279,7 +279,7 @@ pub(super) fn replace_results(
     let table = required(config, "tableName")?;
     let previous = saved(db, ctx, table)?;
     let action = if previous.is_some() { "logs:UpdateLookupTable" } else { "logs:CreateLookupTable" };
-    authorization::destination_write(db, ctx, action, &arn(ctx, table))?;
+    authorization::destination_write(db, ctx, action, &arn(ctx, table), &ctx.account, &Value::Null)?;
     let body = results_csv(rows)?;
     write(db, ctx, table, config, &body, previous)
 }

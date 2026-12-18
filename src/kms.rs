@@ -714,7 +714,7 @@ pub(crate) fn authorize_s3_data_key(
     arn: &str,
     encryption_context: &Value,
 ) -> Result<(), Error> {
-    let key = load(db, ctx, arn)?;
+    let key = load_public(db, ctx, arn)?;
     let mut caller = ctx.clone();
     authorization::request_context(&mut caller);
     let suffix = if ctx.partition() == "aws-cn" { "amazonaws.com.cn" } else { "amazonaws.com" };

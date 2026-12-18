@@ -120,12 +120,18 @@ fn snapshot(db: &Connection, ctx: &Context, id: &str, action: &str) -> Result<Va
     Ok(snapshot)
 }
 
-pub(super) fn destination_write(db: &Connection, ctx: &Context, action: &str, resource: &str) -> Result<(), Error> {
-    let Some(id) = identity(ctx)? else { return Ok(()) };
+pub(super) fn destination_write(db: &Connection, ctx: &Context, action: &str, resource: &str, owner: &str, policy: &Value) -> Result<(), Error> {
+    let cross_account = owner != ctx.account;
+    let Some(id) = identity(ctx)? else {
+        return if cross_account { Err(denied(ctx, action, resource)) } else { Ok(()) };
+    };
     let snapshot = snapshot(db, ctx, id, action)?;
     let mut context = iam_policy::context(ctx, &snapshot["Entity"]);
-    context.insert("aws:resourceaccount".into(), json!(ctx.account));
-    if !iam_policy::grants(&snapshot, ctx, action, resource, &context, &Value::Null, false)? {
+    context.insert("aws:resourceaccount".into(), json!(owner));
+    if cross_account && !iam_policy::grants(&snapshot, ctx, action, resource, &context, &Value::Null, false)? {
+        return Err(denied(ctx, action, resource));
+    }
+    if !iam_policy::grants(&snapshot, ctx, action, resource, &context, policy, cross_account)? {
         return Err(denied(ctx, action, resource));
     }
     Ok(())
