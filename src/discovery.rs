@@ -188,6 +188,9 @@ impl Discovery {
                     .or_else(|| body["Message"].as_str())
                     .unwrap_or("Local service request failed"),
             );
+            if let Some(limit) = body.get("maxBodyBytes") {
+                error.details.insert("maxBodyBytes".into(), limit.clone());
+            }
             error.status = status;
             return Err(error);
         }

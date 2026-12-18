@@ -461,7 +461,7 @@ fn dead_letter_input(terminal: &Value) -> Value {
     for (key, value) in terminal["Attributes"].as_object().expect("attributes") {
         attributes[key] = json!({"DataType":"String","StringValue":value});
     }
-    json!({"MessageBody":terminal["Request"].to_string(),"MessageAttributes":attributes})
+    json!({"MessageBody":terminal["Request"].to_string(),"MessageAttributes":attributes,"DeadLetter":true})
 }
 
 fn metric(db: &Connection, ctx: &Context, document: &Value, name: &str) -> Result<(), Error> {
@@ -470,6 +470,73 @@ fn metric(db: &Connection, ctx: &Context, document: &Value, name: &str) -> Resul
     crate::service_metrics::enqueue(db, ctx, &json!({"Namespace":"AWS/Scheduler","MetricData":[
         sample(json!([])),sample(json!([{"Name":"ScheduleGroup","Value":group}]))
     ]}))
+}
+
+fn dead_letter_sent(db: &Connection, ctx: &Context, document: &Value, terminal: &Value) -> Result<(), Error> {
+    metric(db, ctx, document, "InvocationsSentToDeadLetterCount")?;
+    if terminal["Attributes"]["IS_PAYLOAD_TRUNCATED"] == "true" {
+        metric(db, ctx, document, "InvocationsSentToDeadLetterCount_Truncated_MessageSizeExceeded")?;
+    }
+    Ok(())
+}
+
+fn dead_letter_failed(db: &Connection, ctx: &Context, document: &Value, error: &Error) -> Result<(), Error> {
+    if error.code == "ServiceDisabled" { return Ok(()); }
+    let code = match error.code.as_str() {
+        "QueueDoesNotExist" => "AWS.SimpleQueueService.NonExistentQueue",
+        code => code,
+    };
+    metric(db, ctx, document, "InvocationsFailedToBeSentToDeadLetterCount")?;
+    metric(db, ctx, document, &format!("InvocationsFailedToBeSentToDeadLetterCount_{code}"))
+}
+
+// Only a definitive size rejection permits changing a saved dead letter.
+// Keep the original target and execution metadata across the retry.
+fn truncate_dead_letter(terminal: &mut Value, error: &Error) -> bool {
+    let Some(limit) = error.details.get("maxBodyBytes").and_then(Value::as_u64) else {
+        return false;
+    };
+    // "true" takes one byte less than "false" in the message attributes.
+    let limit = limit as usize + usize::from(terminal["Attributes"]["IS_PAYLOAD_TRUNCATED"] == "false");
+    let request = &mut terminal["Request"];
+    if request.as_object().is_some_and(|v| v.is_empty()) { return false; }
+    let original = request.to_string().len();
+    for field in ["MessageBody", "Message", "input", "Payload", "Data"] {
+        if let Some(text) = request[field].as_str() {
+            let overhead = original - (serde_json::to_string(text).unwrap().len() - 2);
+            let mut room = limit.saturating_sub(overhead);
+            let mut end = 0;
+            for ch in text.chars() {
+                let bytes = match ch {
+                    '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+                    '\0'..='\u{1f}' => 6,
+                    _ => ch.len_utf8(),
+                };
+                if bytes > room { break; }
+                room -= bytes;
+                end += ch.len_utf8();
+            }
+            request[field] = json!(&text[..end]);
+            break;
+        }
+    }
+    for (list, field) in [("Entries", "Detail"), ("Records", "Data")] {
+        if let Some(entries) = request.get_mut(list).and_then(Value::as_array_mut) {
+            for entry in entries {
+                if let Some(value) = entry.get_mut(field) {
+                    *value = json!("");
+                }
+            }
+        }
+    }
+    if let Some(overrides) = request.get_mut("overrides") {
+        *overrides = json!({});
+    }
+    if request.to_string().len() > limit {
+        *request = json!({});
+    }
+    terminal["Attributes"]["IS_PAYLOAD_TRUNCATED"] = json!("true");
+    true
 }
 
 fn attempt_metrics(db: &Connection, ctx: &Context, document: &Value, error: Option<&Error>) -> Result<(), Error> {
@@ -739,7 +806,7 @@ fn deliver_one(
         #[cfg(all(feature = "sqs", feature = "discovery"))]
         { prepared = None; }
     }
-    let terminal = terminal.expect("exhausted delivery");
+    let mut terminal = terminal.expect("exhausted delivery");
     tx.execute_batch("SAVEPOINT scheduler_deadletter")?;
     let result = if dead_letter_source == "local" {
         let authorized = if target["DeadLetterConfig"]["Arn"].is_string() {
@@ -766,14 +833,16 @@ fn deliver_one(
     match result {
         Ok(()) => {
             tx.execute_batch("RELEASE scheduler_deadletter")?;
-            if target["DeadLetterConfig"]["Arn"].is_string() { metric(&tx, &ctx, &document, "InvocationsSentToDeadLetterCount")?; }
+            if target["DeadLetterConfig"]["Arn"].is_string() { dead_letter_sent(&tx, &ctx, &document, &terminal)?; }
             tx.execute("DELETE FROM scheduler_deliveries WHERE id=?1", [&id])?;
             count += 1;
         }
         Err(error) => {
             tx.execute_batch("ROLLBACK TO scheduler_deadletter; RELEASE scheduler_deadletter")?;
-            if error.code != "ServiceDisabled" { metric(&tx, &ctx, &document, "InvocationsFailedToBeSentToDeadLetterCount")?; }
-            tx.execute("UPDATE scheduler_deliveries SET terminal=?2,available=?3,last_error=?4 WHERE id=?1",params![id,terminal.to_string(),clock+1.0,error.to_string()])?;
+            let truncated = truncate_dead_letter(&mut terminal, &error);
+            if !truncated { dead_letter_failed(&tx, &ctx, &document, &error)?; }
+            tx.execute("UPDATE scheduler_deliveries SET terminal=?2,available=?3,last_error=?4 WHERE id=?1",
+                params![id,terminal.to_string(),if truncated {clock} else {clock+1.0},error.to_string()])?;
         }
     }
     tx.commit()?;

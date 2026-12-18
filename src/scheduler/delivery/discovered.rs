@@ -21,7 +21,7 @@ pub(super) async fn deliver(
         if dead_letter_source == "local" {
             return Ok(None);
         }
-        let terminal: Value = serde_json::from_str(terminal.as_ref().expect("terminal"))?;
+        let mut terminal: Value = serde_json::from_str(terminal.as_ref().expect("terminal"))?;
         let document: Value = serde_json::from_str(raw)?;
         let arn = required(&document["Target"]["DeadLetterConfig"], "Arn")?;
         let result = async {
@@ -40,12 +40,14 @@ pub(super) async fn deliver(
                     "DELETE FROM scheduler_deliveries WHERE id=?1 AND attempts=?2 AND terminal IS ?3",
                     params![id, attempts, row.7],
                 )?;
-                if count > 0 { metric(&tx, &ctx, &document, "InvocationsSentToDeadLetterCount")?; }
+                if count > 0 { dead_letter_sent(&tx, &ctx, &document, &terminal)?; }
                 Ok(Some(count))
             },
             Err(error) => {
-                if error.code != "ServiceDisabled" { metric(&tx, &ctx, &document, "InvocationsFailedToBeSentToDeadLetterCount")?; }
-                tx.execute("UPDATE scheduler_deliveries SET available=?4,last_error=?5 WHERE id=?1 AND attempts=?2 AND terminal IS ?3", params![id,attempts,row.7,now()+1.0,error.to_string()])?;
+                let truncated = truncate_dead_letter(&mut terminal, &error);
+                let changed = tx.execute("UPDATE scheduler_deliveries SET available=?4,last_error=?5,terminal=?6 WHERE id=?1 AND attempts=?2 AND terminal IS ?3",
+                    params![id,attempts,row.7,if truncated {now()} else {now()+1.0},error.to_string(),terminal.to_string()])?;
+                if changed > 0 && !truncated { dead_letter_failed(&tx, &ctx, &document, &error)?; }
                 Ok(Some(0))
             }
         };

@@ -16,6 +16,18 @@ fn source(ctx: &Context, input: &Value) -> Result<(), Error> {
 
 fn request(db: &Connection, input: &Value) -> Result<Value, Error> {
     let (owner, queue) = queue_from_arn(db, required(input, "QueueArn")?)?;
+    // The internal Scheduler delivery path can retry with a smaller body.
+    // Account for the exact serialized attributes using the normal SQS limit.
+    if input["DeadLetter"] == true {
+        let size = message_size(input);
+        let maximum = attr_int(&queue, "MaximumMessageSize") as usize;
+        if size > maximum {
+            let mut error = Error::new("InvalidParameterValue", "Message exceeds MaximumMessageSize");
+            let overhead = size - required(input, "MessageBody")?.len();
+            error.details.insert("maxBodyBytes".into(), json!(maximum.saturating_sub(overhead)));
+            return Err(error);
+        }
+    }
     let mut request = input.clone();
     request["QueueUrl"] = json!(queue_url(&owner, &queue.name));
     Ok(request)

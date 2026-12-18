@@ -2,7 +2,8 @@
 import json
 
 from test_discovered_logs import services
-from test_scheduler import execution_role, records, wait
+from test_scheduler import config, execution_role, records, wait
+from test_scheduler_dlq_metrics import check_delivery
 from test_scheduler_universal_sns import universal as publish
 from test_scheduler_universal_sqs import universal as send
 from test_sns import client, messages, queue
@@ -28,3 +29,25 @@ def test_scheduler_delivers_to_standalone_queues_and_topics(services):
     event = json.loads(messages(sqs, fanout, wait=5)[0]['Body'])
     assert event['TopicArn'] == topic and event['Message'] == 'topic-1'
     wait(lambda: not records(database, 'SELECT id FROM scheduler_deliveries'))
+
+
+def test_scheduler_truncates_oversized_dead_letter_to_standalone_queue(services):
+    _, iam, _ = services('iam')
+    services('sts')
+    execution_role(iam)
+    _, endpoint, _ = services('sqs')
+    sqs = client(endpoint, 'sqs')
+    _, endpoint, _ = services('cloudwatch')
+    cw = client(endpoint, 'cloudwatch')
+    _, endpoint, database = services('scheduler')
+    scheduler = client(endpoint, 'scheduler')
+    dead, dead_arn = queue(sqs, 'dead')
+    sqs.set_queue_attributes(QueueUrl=dead, Attributes={'MaximumMessageSize': '1024'})
+    scheduler.create_schedule_group(Name='jobs')
+    payload = '雪🙂' * 2048
+    request = config(GroupName='jobs')
+    request['Target'].update(Input=payload, RetryPolicy={'MaximumRetryAttempts': 0},
+                             DeadLetterConfig={'Arn': dead_arn})
+    scheduler.create_schedule(**request)
+    result = messages(sqs, dead, wait=5)[0]
+    check_delivery(result, payload, cw, database)
