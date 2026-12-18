@@ -363,6 +363,7 @@ fn targets(
         | "GetLogEvents"
         | "GetLogGroupFields"
         | "PutLogEvents"
+        | "GetLogObject"
         | "DescribeLogStreams"
         | "FilterLogEvents"
         | "PutRetentionPolicy"

@@ -27,6 +27,7 @@ mod sources;
 mod storage_tier;
 mod syslog;
 mod live;
+pub mod otlp;
 mod lookup;
 pub use live::start as start_live_tail;
 mod insights;
@@ -164,6 +165,15 @@ fn router_bound(
                             ctx.resolve_credentials_discovered(&store, services.as_ref(), &headers, &uri).await?;
                             return crate::tagging_catalog::handle(&store, &ctx, action, &input, services.as_ref()).await.map(|value| axum::Json(value).into_response());
                         }
+                        if uri.path() == "/v1/logs" {
+                            let mut ctx = Context::from_request(&headers, &uri, "");
+                            #[cfg(feature = "discovery")]
+                            ctx.resolve_credentials_discovered(&store, services.as_ref(), &headers, &uri).await?;
+                            #[cfg(not(feature = "discovery"))]
+                            ctx.resolve_credentials(&store,&headers,&uri)?;
+                            return otlp::ingest(&store,&ctx,&headers,&body,
+                                #[cfg(feature = "discovery")] services.as_ref()).await;
+                        }
                         let action = headers
                             .get("x-amz-target")
                             .and_then(|v| v.to_str().ok())
@@ -184,12 +194,14 @@ fn router_bound(
                                 &uri,
                             )
                             .await?;
+                            if action == "GetLogObject" { return otlp::get(&store, &ctx, &input, services.as_ref()).await; }
                             if action == "StartLiveTail" { return start_live_tail(store.clone(), &ctx, &input, services.as_ref()).await; }
                             handle_discovered(&store, services.as_ref(), &ctx, action, &input).await.map(|value| axum::Json(value).into_response())
                         }
                         #[cfg(not(feature = "discovery"))]
                         {
                             ctx.resolve_credentials(&store, &headers, &uri)?;
+                            if action == "GetLogObject" { return otlp::get(&store, &ctx, &input).await; }
                             if action == "StartLiveTail" { return start_live_tail(store.clone(), &ctx, &input).await; }
                             handle(&store, &ctx, action, &input).map(|value| axum::Json(value).into_response())
                         }
@@ -199,7 +211,7 @@ fn router_bound(
                         Ok(response) => response,
                         Err(error) => error.json_response(),
                     };
-                    if response.headers().get("content-type").is_none_or(|v| v != "application/vnd.amazon.eventstream") {
+                    if uri.path() != "/v1/logs" && response.headers().get("content-type").is_none_or(|v| v != "application/vnd.amazon.eventstream") {
                     response.headers_mut().insert(
                         "content-type",
                         "application/x-amz-json-1.1".parse().expect("content type"),
@@ -451,7 +463,7 @@ fn dispatch_prepared(
             json!({})
         }
         "DescribeLogStreams" => describe_streams(db, ctx, input)?,
-        "PutLogEvents" => events::put(db, ctx, input)?,
+        "PutLogEvents" => events::put(db, ctx, input, Vec::new())?,
         "PutIndexPolicy" | "DeleteIndexPolicy" | "DescribeIndexPolicies" | "DescribeFieldIndexes" => indexes::handle(db,ctx,action,input)?,
         "PutTransformer" | "GetTransformer" | "DeleteTransformer" | "TestTransformer" => transformers::handle(db,ctx,action,input)?,
         "TestMetricFilter" => filter::test(input)?,

@@ -11,6 +11,7 @@ pub(super) struct Put<'a> {
     pub transformer: Option<String>,
     pub transformed: Vec<Option<String>>,
     rejected: Value,
+    objects: Vec<(String,String)>,
 }
 
 pub(super) fn prepare_put<'a>(
@@ -86,11 +87,16 @@ pub(super) fn prepare_put<'a>(
         transformer,
         transformed,
         rejected,
+        objects: Vec::new(),
     })
 }
 
-pub(super) fn put(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
-    let pending = prepare_put(db, ctx, input)?;
+pub(super) fn put(db: &Connection, ctx: &Context, input: &Value, objects: Vec<(String,String)>) -> Result<Value, Error> {
+    let mut pending = prepare_put(db, ctx, input)?;
+    if !objects.is_empty() && pending.group["kmsKeyId"].is_string() {
+        return Err(Error::unsupported("Encrypted large log objects"));
+    }
+    pending.objects = objects;
     if pending.binding.0 && pending.group["kmsKeyId"].is_string() {
         return Err(encryption::unavailable());
     }
@@ -215,6 +221,10 @@ pub(super) fn commit_put(
             entity.as_ref().ok().and_then(|v| v.as_deref())
         ])?;
         let event_id=db.last_insert_rowid();
+        for (pointer, content) in &pending.objects {
+            db.execute("INSERT INTO logs_objects(pointer,event_id,content) VALUES(?1,?2,?3)",
+                params![pointer,event_id,content.as_bytes()])?;
+        }
         super::indexes::ingest(db,ctx,&group_id,&index_fields,event_id,*time,now,transformed_message.unwrap_or(message),index_stream,group["logGroupName"].as_str().unwrap_or(""),&mut index_statistics)?;
         subscription_events.push(json!({"id":event_id.to_string(),"timestamp":time,"message":message}));
         if !transformed.is_empty() {transformed_events.push(json!({"id":event_id.to_string(),"timestamp":time,"message":transformed_message.unwrap_or(message)}));}

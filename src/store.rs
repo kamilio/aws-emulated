@@ -1295,6 +1295,12 @@ impl Store {
                 ingested INTEGER NOT NULL,
                 message TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS logs_objects (
+                pointer TEXT PRIMARY KEY,
+                event_id INTEGER NOT NULL REFERENCES logs_events(id) ON DELETE CASCADE,
+                content BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS logs_objects_event ON logs_objects(event_id);
             CREATE INDEX IF NOT EXISTS logs_event_order ON logs_events(stream_id,timestamp,ingested,id);
             CREATE TABLE IF NOT EXISTS logs_source_schemas (
                 group_id TEXT NOT NULL REFERENCES logs_groups(id) ON DELETE CASCADE,

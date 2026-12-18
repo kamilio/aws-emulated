@@ -2379,6 +2379,11 @@ async fn dispatch(
     if let Err(error) = context.resolve_credentials_discovered(&app.store, app.services.as_ref(), &headers, &uri).await {
         return credential_error(&method, &uri, &headers, &body, error);
     }
+    #[cfg(feature = "logs")]
+    if method == Method::POST && uri.path() == "/v1/logs" {
+        return logs::otlp::ingest(&app.store,&context,&headers,&body,app.services.as_ref()).await
+            .unwrap_or_else(|error| error.json_response());
+    }
     #[cfg(feature = "route53resolver")]
     if headers.get("smithy-protocol").is_some_and(|v| v == "rpc-v2-cbor")
         && aws_mock::route53resolver::wire::cbor_action(&uri).is_some() {
@@ -2595,6 +2600,11 @@ async fn dispatch(
     };
     if let Err(error) = credentials {
         return respond(Err(error));
+    }
+    #[cfg(feature = "logs")]
+    if request.service == "logs" && request.action == "GetLogObject" {
+        return logs::otlp::get(&app.store,&context,&request.input,app.services.as_ref()).await
+            .unwrap_or_else(|error| error.json_response());
     }
     #[cfg(feature = "logs")]
     if request.service == "logs" && request.action == "StartLiveTail" {
