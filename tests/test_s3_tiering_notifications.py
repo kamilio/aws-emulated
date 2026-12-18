@@ -48,7 +48,7 @@ def test_archive_tier_events_are_atomic_versioned_and_not_repeated(emulator,name
         wait(lambda:api.head_object(Bucket=name,Key=key).get('ArchiveStatus')==tier)
         direct=records(sqs,url)[0];event=received(sqs,event_url)
         assert direct['eventName']=='IntelligentTiering'
-        assert direct['eventVersion']=='2.3'
+        assert direct['eventVersion']=='2.7'
         assert direct['intelligentTieringEventData']=={'destinationAccessTier':tier}
         assert 'lifecycleEventData' not in direct
         obj=direct['s3']['object']

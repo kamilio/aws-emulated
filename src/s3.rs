@@ -1332,8 +1332,10 @@ fn object_operation(
                         .map(|(name, value)| (name.clone(), value.clone())),
                 );
             }
-            if header(headers, "x-amz-tagging-directive") != "REPLACE" {
-                tags = source.tags.clone();
+            match header(headers, "x-amz-tagging-directive") {
+                "" | "COPY" => tags = source.tags.clone(),
+                "REPLACE" => {}
+                _ => return Err(invalid("Invalid tagging directive")),
             }
             source.body.as_slice()
         } else {
@@ -1531,31 +1533,34 @@ fn object_operation(
         return torrent::get(db, bucket, key, &object, headers, prepared);
     }
     if query.contains_key("tagging") {
-        if method == Method::GET {
-            return Ok(xml_response(StatusCode::OK, "Tagging", &object.tags));
+        if config.get("directory_zone").is_some() {
+            return Err(Error::unsupported("Directory bucket object tagging"));
         }
-        let tags = if method == Method::DELETE {
-            "<TagSet/>".into()
-        } else if method == Method::PUT {
-            let document = xml(body)?;
-            validate_tags(&document, 10)?;
-            serialize_tags(&document)
+        let mut result = if method == Method::GET {
+            xml_response(StatusCode::OK, "Tagging", &object.tags)
         } else {
-            return Err(Error::unsupported("S3 object tagging method"));
-        };
-        db.execute(
-            "UPDATE s3_objects SET tags=?4 WHERE bucket=?1 AND key=?2 AND version=?3",
-            params![bucket, key, object.version, tags],
-        )?;
-        return response(
-            if method == Method::DELETE {
-                StatusCode::NO_CONTENT
+            let (tags, event, status) = if method == Method::DELETE {
+                ("<TagSet/>".into(), "ObjectTagging:Delete", StatusCode::NO_CONTENT)
+            } else if method == Method::PUT {
+                let document = xml(body)?;
+                validate_object_tags(&document)?;
+                (serialize_tags(&document), "ObjectTagging:Put", StatusCode::OK)
             } else {
-                StatusCode::OK
-            },
-            &[],
-            Vec::new(),
-        );
+                return Err(Error::unsupported("S3 object tagging method"));
+            };
+            db.execute(
+                "UPDATE s3_objects SET tags=?4 WHERE bucket=?1 AND key=?2 AND version=?3",
+                params![bucket, key, object.version, tags],
+            )?;
+            notifications::emit(db, bucket, key, config, event, &object.version,
+                Some((object.size, &object.etag)))?;
+            response(status, &[], Vec::new())?
+        };
+        if config.get("versioning").is_some() || version.is_some() {
+            result.headers_mut().insert("x-amz-version-id",
+                object.version.parse().map_err(|_| invalid("Invalid version"))?);
+        }
+        return Ok(result);
     }
     if method != Method::GET && method != Method::HEAD {
         return Err(Error::unsupported("S3 object operation"));
@@ -1640,6 +1645,13 @@ fn object_operation(
     if let Some(value) = storage::restore_header(&object) { result.push(("x-amz-restore", value)); }
     if config.get("versioning").is_some() || version.is_some() {
         result.push(("x-amz-version-id", object.version));
+    }
+    if !matches!(object.tags.as_str(), "" | "<TagSet/>" | "<TagSet></TagSet>") {
+        let tags = xml(object.tags.as_bytes())?;
+        let count = tags.descendants().filter(|n| n.has_tag_name("Tag")).count();
+        if count > 0 {
+            result.push(("x-amz-tagging-count", count.to_string()));
+        }
     }
     if let Some(count) = part_count {
         result.push(("x-amz-mp-parts-count", count.to_string()));
@@ -2579,7 +2591,7 @@ fn tag_header(value: &str) -> Result<String, Error> {
     let mut result = "<TagSet>".to_owned();
     let mut keys = BTreeSet::new();
     for (key, value) in tags {
-        if !keys.insert(key.clone()) || key.chars().count() > 128 || value.chars().count() > 256 {
+        if key.is_empty() || !keys.insert(key.clone()) || key.encode_utf16().count() > 128 || value.encode_utf16().count() > 256 {
             return Err(invalid("Invalid or duplicate tag"));
         }
         result.push_str(&format!(
@@ -2591,12 +2603,49 @@ fn tag_header(value: &str) -> Result<String, Error> {
     result.push_str("</TagSet>");
     Ok(result)
 }
+fn validate_object_tags(document: &roxmltree::Document<'_>) -> Result<(), Error> {
+    let malformed = || s3_error(StatusCode::BAD_REQUEST, "MalformedXML", "Expected Tagging with one TagSet and Key/Value pairs");
+    let root = document.root_element();
+    let mut children = root.children().filter(|n| n.is_element());
+    let set = children.next().filter(|n| n.has_tag_name("TagSet")).ok_or_else(malformed)?;
+    if !root.has_tag_name("Tagging") || children.next().is_some() {
+        return Err(malformed());
+    }
+    let has_text = |node: roxmltree::Node<'_, '_>| {
+        node.children().any(|c| c.is_text() && !c.text().unwrap_or_default().trim().is_empty())
+    };
+    if has_text(root) || has_text(set) {
+        return Err(malformed());
+    }
+    for tag in set.children().filter(|n| n.is_element()) {
+        if !tag.has_tag_name("Tag") || has_text(tag) {
+            return Err(malformed());
+        }
+        let mut key = false;
+        let mut value = false;
+        for field in tag.children().filter(|n| n.is_element()) {
+            if field.children().any(|child| child.is_element()) {
+                return Err(malformed());
+            }
+            match field.tag_name().name() {
+                "Key" if !key => key = true,
+                "Value" if !value => value = true,
+                _ => return Err(malformed()),
+            }
+        }
+        if !key || !value {
+            return Err(malformed());
+        }
+    }
+    validate_tags(document, 10)
+}
+
 fn validate_tags(document: &roxmltree::Document<'_>, limit: usize) -> Result<(), Error> {
     let mut keys = BTreeSet::new();
     for tag in document.descendants().filter(|n| n.has_tag_name("Tag")) {
         let key = child_text(tag, "Key").ok_or_else(|| invalid("Missing tag key"))?;
         let value = child_text(tag, "Value").unwrap_or_default();
-        if !keys.insert(key) || key.chars().count() > 128 || value.chars().count() > 256 {
+        if key.is_empty() || !keys.insert(key) || key.encode_utf16().count() > 128 || value.encode_utf16().count() > 256 {
             return Err(invalid("Invalid or duplicate tag"));
         }
     }

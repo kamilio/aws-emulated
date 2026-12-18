@@ -90,6 +90,9 @@ pub(super) fn parse(ctx: &Context, body: &[u8]) -> Result<(Vec<Target>, bool), E
                     | "s3:ObjectRemoved:*"
                     | "s3:ObjectRemoved:Delete"
                     | "s3:ObjectRemoved:DeleteMarkerCreated"
+                    | "s3:ObjectTagging:*"
+                    | "s3:ObjectTagging:Put"
+                    | "s3:ObjectTagging:Delete"
                     | "s3:LifecycleTransition"
                     | "s3:IntelligentTiering"
                     | "s3:LifecycleExpiration:*"
@@ -344,8 +347,9 @@ pub(super) fn emit(
         return Ok(());
     }
     let sequence:i64 = db.query_row("INSERT INTO s3_notification_sequences(bucket,key,sequence) VALUES(?1,?2,1) ON CONFLICT(bucket,key) DO UPDATE SET sequence=sequence+1 RETURNING sequence", params![bucket,key], |r| r.get(0))?;
-    let mut record = json!({"eventVersion":"2.1","eventSource":"aws:s3","awsRegion":ctx.region,"eventTime":timestamp(now()),"eventName":event,"userIdentity":{"principalId":ctx.account},"responseElements":{"x-amz-request-id":crate::request_metadata::id(),"x-amz-id-2":"local"},"s3":{"s3SchemaVersion":"1.0","bucket":{"name":bucket,"ownerIdentity":{"principalId":ctx.account},"arn":format!("arn:{}:s3:::{bucket}",ctx.partition())},"object":{"key":encoded(key),"sequencer":format!("{sequence:016X}")}}});
+    let mut record = json!({"eventVersion":"2.7","eventSource":"aws:s3","awsRegion":ctx.region,"eventTime":timestamp(now()),"eventName":event,"userIdentity":{"principalId":ctx.account},"responseElements":{"x-amz-request-id":crate::request_metadata::id(),"x-amz-id-2":"local"},"s3":{"s3SchemaVersion":"1.0","bucket":{"name":bucket,"ownerIdentity":{"principalId":ctx.account},"arn":format!("arn:{}:s3:::{bucket}",ctx.partition())},"object":{"key":encoded(key),"sequencer":format!("{sequence:016X}")}}});
     let intelligent = event == "IntelligentTiering";
+    let tagging = matches!(event, "ObjectTagging:Put" | "ObjectTagging:Delete");
     let access_tier: Option<String> = if intelligent { db.query_row("SELECT access_tier FROM s3_objects WHERE bucket=?1 AND key=?2 AND version=?3",params![bucket,key,version],|r|r.get(0))? } else {None};
     let transition = event == "LifecycleTransition";
     let lifecycle = event.starts_with("LifecycleExpiration:") || transition;
@@ -359,7 +363,6 @@ pub(super) fn emit(
     }
     if let Some(tier) = &access_tier { record["intelligentTieringEventData"] = json!({"destinationAccessTier":tier}); }
     if lifecycle || intelligent {
-        record["eventVersion"] = json!("2.3");
         record["userIdentity"]["principalId"] = json!("s3.amazonaws.com");
         record["requestParameters"] = json!({"sourceIPAddress":"s3.amazonaws.com"});
     }
@@ -396,6 +399,9 @@ pub(super) fn emit(
             detail["destination-access-tier"] = json!(tier);
             detail.as_object_mut().expect("detail").remove("reason");
         }
+        if tagging {
+            detail.as_object_mut().expect("detail").remove("reason");
+        }
         if let Some(class) = &storage_class {
             detail["destination-storage-class"] = json!(class);
         }
@@ -406,7 +412,7 @@ pub(super) fn emit(
                 "Permanently Deleted"
             });
         }
-        let envelope = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),"detail-type":if deleted {"Object Deleted"} else if transition {"Object Storage Class Changed"} else if intelligent {"Object Access Tier Changed"} else {"Object Created"},"source":"aws.s3","account":ctx.account,"time":record["eventTime"],"region":ctx.region,"resources":[record["s3"]["bucket"]["arn"]],"detail":detail});
+        let envelope = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),"detail-type":if deleted {"Object Deleted"} else if transition {"Object Storage Class Changed"} else if intelligent {"Object Access Tier Changed"} else if event == "ObjectTagging:Put" {"Object Tags Added"} else if event == "ObjectTagging:Delete" {"Object Tags Deleted"} else {"Object Created"},"source":"aws.s3","account":ctx.account,"time":record["eventTime"],"region":ctx.region,"resources":[record["s3"]["bucket"]["arn"]],"detail":detail});
         let target = format!(
             "arn:{}:events:{}:{}:event-bus/default",
             ctx.partition(),

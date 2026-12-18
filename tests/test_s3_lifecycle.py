@@ -268,7 +268,7 @@ def test_s3_lifecycle_notifications_use_service_identity_and_separate_event_type
     value=s3.put_object(Bucket=name,Key='object + ü',Body=b'data')['VersionId'];age(database,name)
     configure(s3,name,rule())
     event=records(sqs,direct)[0]
-    assert event['eventName']=='LifecycleExpiration:DeleteMarkerCreated' and event['eventVersion']=='2.3'
+    assert event['eventName']=='LifecycleExpiration:DeleteMarkerCreated' and event['eventVersion']=='2.7'
     assert event['userIdentity']['principalId']=='s3.amazonaws.com'
     assert event['requestParameters']['sourceIPAddress']=='s3.amazonaws.com'
     envelope=received(sqs,bridge)

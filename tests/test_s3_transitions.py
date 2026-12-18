@@ -214,7 +214,7 @@ def test_transition_write_and_notification_failures_roll_back_atomically(emulato
     with sqlite3.connect(database) as db:events=[json.loads(r[0]) for r in db.execute('SELECT document FROM committed_events')]
     assert len(events)==2
     event=next(e for e in events if 'Records' in e)['Records'][0]
-    assert event['eventName']=='LifecycleTransition' and event['eventVersion']=='2.3'
+    assert event['eventName']=='LifecycleTransition' and event['eventVersion']=='2.7'
     assert event['lifecycleEventData']['transitionEventData']['destinationStorageClass']=='GLACIER'
     assert event['userIdentity']['principalId']=='s3.amazonaws.com'
     bridge=next(e for e in events if 'detail-type' in e)

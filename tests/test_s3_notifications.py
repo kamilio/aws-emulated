@@ -61,6 +61,7 @@ def test_delete_notifications_and_per_key_sequence_survive_restart(emulator, nam
     s3.put_object(Bucket=name, Key='object', Body=b'value'); first = records(sqs, url)[0]
     s3.delete_objects(Bucket=name, Delete={'Objects': [{'Key': 'object'}, {'Key': 'absent'}], 'Quiet': True})
     event = records(sqs, url)[0]; assert event['eventName'] == 'ObjectRemoved:Delete'
+    assert first['eventVersion'] == event['eventVersion'] == '2.7'
     assert int(event['s3']['object']['sequencer'], 16) > int(first['s3']['object']['sequencer'], 16)
     assert messages(sqs, url, wait=1) == []
     process.kill(); process.wait(timeout=10); emulator()
@@ -183,3 +184,81 @@ def test_lambda_notification_invokes_published_alias_without_test_invocation(emu
     assert output['event']['Records'][0]['s3']['object']['key'] == 'invoke'
     assert s3.get_bucket_notification_configuration(Bucket=name)['LambdaFunctionConfigurations'] == [entry]
     fn.delete_function(FunctionName=name)
+
+
+@pytest.mark.parametrize('events', [['s3:ObjectTagging:*'], ['s3:ObjectTagging:Put', 's3:ObjectTagging:Delete']])
+def test_tag_events_use_selected_version_and_commit_with_tags(emulator, name, events):
+    from test_s3_eventbridge import listen, received
+
+    process, endpoint, database = emulator()
+    s3, sqs, bus = [client(endpoint, kind) for kind in ('s3', 'sqs', 'events')]
+    s3.create_bucket(Bucket=name)
+    s3.put_bucket_versioning(Bucket=name, VersioningConfiguration={'Status': 'Enabled'})
+    key = 'tagged/space + ü'
+    old = s3.put_object(Bucket=name, Key=key, Body=b'old')
+    s3.put_object(Bucket=name, Key=key, Body=b'current')
+    target = dict(Bucket=name, Key=key, VersionId=old['VersionId'])
+    url, arn = queue(sqs, 'tag-events')
+    bridge = listen(bus, sqs, 'tag-bus', {'source': ['aws.s3'], 'detail': {'bucket': {'name': [name]}}})
+    entry = configuration(arn, events=events, prefix='tagged/')
+    s3.put_bucket_notification_configuration(Bucket=name, NotificationConfiguration={
+        'QueueConfigurations': [entry], 'EventBridgeConfiguration': {}}, SkipDestinationValidation=True)
+    assert s3.get_bucket_notification_configuration(Bucket=name)['QueueConfigurations'] == [entry]
+    tags = {'TagSet': [{'Key': 'state', 'Value': 'pending'}]}
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER fail_tags BEFORE INSERT ON s3_notifications "
+                   "WHEN json_extract(NEW.document,'$.Records[0].eventName')='ObjectTagging:Put' "
+                   "BEGIN SELECT RAISE(ABORT,'tag notification failed'); END")
+    with pytest.raises(ClientError, match='InternalError'):
+        s3.put_object_tagging(**target, Tagging=tags)
+    assert s3.get_object_tagging(**target)['TagSet'] == []
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM s3_notifications').fetchone()[0] == 0
+        db.execute('DROP TRIGGER fail_tags')
+
+    def check(action, detail_type):
+        direct = records(sqs, url)[0]
+        assert direct['eventVersion'] == '2.7'
+        assert direct['eventName'] == 'ObjectTagging:' + action
+        obj = direct['s3']['object']
+        assert unquote_plus(obj['key']) == key and obj['versionId'] == old['VersionId']
+        assert obj['size'] == 3 and obj['eTag'] == old['ETag'].strip('"')
+        event = received(sqs, bridge)
+        assert event['detail-type'] == detail_type
+        assert event['detail']['object']['version-id'] == old['VersionId']
+        assert event['detail']['object']['key'] == key
+        assert 'reason' not in event['detail'] and 'deletion-type' not in event['detail']
+        return int(obj['sequencer'], 16)
+
+    s3.put_object_tagging(**target, Tagging=tags)
+    first = check('Put', 'Object Tags Added')
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    assert s3.get_object_tagging(**target)['TagSet'] == tags['TagSet']
+    s3.delete_object_tagging(**target)
+    assert check('Delete', 'Object Tags Deleted') > first
+    assert s3.get_object(**target)['Body'].read() == b'old'
+    assert s3.get_object(Bucket=name, Key=key)['Body'].read() == b'current'
+    assert not messages(sqs, url, wait=1)
+    assert not messages(sqs, bridge, wait=1)
+
+
+def test_legacy_tag_notification_configuration_round_trips_and_filters(emulator, name):
+    _, endpoint, _ = emulator()
+    s3, sqs = client(endpoint, 's3'), client(endpoint, 'sqs')
+    s3.create_bucket(Bucket=name)
+    url, arn = queue(sqs, 'legacy-tags')
+    entry = {'Id': 'added', 'Queue': arn, 'Events': ['s3:ObjectTagging:Put']}
+    s3.put_bucket_notification(Bucket=name, NotificationConfiguration={'QueueConfiguration': entry})
+    assert json.loads(messages(sqs, url)[0]['Body'])['Bucket'] == name
+    saved = s3.get_bucket_notification(Bucket=name)['QueueConfiguration']
+    assert {key: saved[key] for key in entry} == entry
+    assert s3.get_bucket_notification_configuration(Bucket=name)['QueueConfigurations'] == [
+        configuration(arn, events=entry['Events'], id='added')]
+    target = dict(Bucket=name, Key='legacy')
+    s3.put_object(**target, Body=b'data')
+    s3.put_object_tagging(**target, Tagging={'TagSet': [{'Key': 'role', 'Value': 'batch'}]})
+    assert records(sqs, url)[0]['eventName'] == 'ObjectTagging:Put'
+    s3.delete_object_tagging(**target)
+    assert not messages(sqs, url, wait=1)
