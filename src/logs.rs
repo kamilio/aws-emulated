@@ -468,7 +468,7 @@ fn dispatch_prepared(
         "PutQueryDefinition" | "DescribeQueryDefinitions" | "DeleteQueryDefinition" => {
             definitions::handle(db, ctx, action, input)?
         }
-        "PutDeliverySource" | "GetDeliverySource" | "DeleteDeliverySource" | "DescribeDeliverySources"
+        "DescribeConfigurationTemplates" | "PutDeliverySource" | "GetDeliverySource" | "DeleteDeliverySource" | "DescribeDeliverySources"
         | "PutDeliveryDestination" | "GetDeliveryDestination" | "DeleteDeliveryDestination"
         | "DescribeDeliveryDestinations" | "CreateDelivery" | "GetDelivery"
         | "UpdateDeliveryConfiguration" | "DeleteDelivery" | "DescribeDeliveries" => {

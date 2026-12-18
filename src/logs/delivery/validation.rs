@@ -180,6 +180,14 @@ pub(super) fn check(action: &str, input: &Value) -> Result<(), Error> {
             "fieldDelimiter",
             "s3DeliveryConfiguration",
         ],
+        "DescribeConfigurationTemplates" => &[
+            "service",
+            "logTypes",
+            "resourceTypes",
+            "deliveryDestinationTypes",
+            "nextToken",
+            "limit",
+        ],
         "DescribeDeliverySources" => &["nextToken", "limit", "resourceArns"],
         "DescribeDeliveryDestinations" => &["nextToken", "limit", "names"],
         "DescribeDeliveries" => &["nextToken", "limit", "deliverySourceNames"],
@@ -194,6 +202,14 @@ pub(super) fn check(action: &str, input: &Value) -> Result<(), Error> {
             "id" => text(value, key, 1, 64, Some(ID))?,
             "resourceArn" | "roleArn" | "deliveryDestinationArn" => {
                 text(value, key, 0, usize::MAX, None)?
+            }
+            "service" => text(value, key, 1, 255, Some(r"[\w_-]*"))?,
+            "logTypes" => strings(value, key, 1, 10, 1, 255, Some(r"[\w]*"))?,
+            "resourceTypes" => strings(value, key, 1, 10, 1, 255, Some(r"[\w_-]*"))?,
+            "deliveryDestinationTypes" => {
+                for kind in list(value, key, 1, 4)? {
+                    choice(kind, key, &["S3", "CWL", "FH", "XRAY"])?;
+                }
             }
             "logType" => text(value, key, 1, 255, Some(r"[\w]*"))?,
             "outputFormat" => choice(value, key, &["json", "plain", "w3c", "raw", "parquet"])?,

@@ -1,5 +1,6 @@
 //! Vended-log delivery configuration. This registry does not forward source events.
 use super::*;
+mod templates;
 mod validation;
 
 const SOURCE: &str = "delivery-source";
@@ -157,6 +158,7 @@ pub(super) fn handle(
             put(db, ctx, DESTINATION, name, &doc, input)?;
             Ok(json!({"deliveryDestination":doc}))
         }
+        "DescribeConfigurationTemplates" => templates::describe(ctx,input),
         "CreateDelivery" => create(db, ctx, input),
         "UpdateDeliveryConfiguration" => {
             let id = input["id"].as_str().expect("validated id");
@@ -231,33 +233,7 @@ fn create(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
         }
     };
     let mut doc = json!({"id":id,"arn":arn(ctx,DELIVERY,&id),"deliverySourceName":name,"deliveryDestinationArn":destination_arn,"deliveryDestinationType":destination["deliveryDestinationType"]});
-    if source["service"] == "events"
-        && matches!(
-            source["logType"].as_str(),
-            Some("ERROR_LOGS" | "INFO_LOGS" | "TRACE_LOGS")
-        )
-        && source["resourceArns"].as_array().is_some_and(|v| {
-            v.iter().any(|v| {
-                v.as_str()
-                    .and_then(arn_parts)
-                    .is_some_and(|p| p[5].starts_with("event-bus/"))
-            })
-        })
-    {
-        doc["recordFields"] = json!([
-            "resource_arn",
-            "message_timestamp_ms",
-            "event_bus_name",
-            "request_id",
-            "event_id",
-            "invocation_id",
-            "message_type",
-            "log_level",
-            "details",
-            "error"
-        ]);
-        doc["s3DeliveryConfiguration"] = json!({"enableHiveCompatiblePath":false,"suffixPath":"{region}/{yyyy}/{MM}/{dd}/{HH}/"});
-    }
+    templates::apply(ctx, &source, &destination, &mut doc)?;
     configure(&mut doc, input);
     put(db, ctx, DELIVERY, &id, &doc, input)?;
     Ok(json!({"delivery":doc}))
