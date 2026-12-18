@@ -170,3 +170,24 @@ def test_scheduled_cleanup_latency_report_to_s3(emulator, name):
         {'job': 'job2', 'p95': '19', 'failures': '10', 'runs': '20'},
         {'job': 'job10', 'p95': '11', 'failures': '1', 'runs': '2'},
     ]
+
+
+def test_scheduled_cleanup_retries_roll_up_once_per_job(emulator, name):
+    _, endpoint, database = emulator()
+    api = client(endpoint)
+    s3 = service(endpoint, 's3')
+    setup(api, name)
+    s3.create_bucket(Bucket=name)
+    put(api, name, [{'job': job, 'attempt': attempt, 'elapsed': elapsed}
+                    for job, durations in [('expired', [3, 4, 5]), ('orphan', [6, 7]), ('idle', [99])]
+                    for attempt, elapsed in enumerate(durations, 1)])
+    query = ('filter attempt >= 1 | stats count(*) as attempts, sum(elapsed) as duration by job '
+             '| filter attempts >= 2 | stats count(*) as retried, sum(attempts) as runs, '
+             'max(duration) as slowest | filter slowest < 15')
+    arn = create(api, name, destination(name), query)
+    trigger(database)
+    run = history(api, arn)
+    assert run['executionStatus'] == 'Complete', run
+    key = run['destinations'][0]['processedIdentifier'].removeprefix(f's3://{name}/')
+    body = s3.get_object(Bucket=name, Key=key)['Body'].read()
+    assert json.loads(body) == [{'retried': '2', 'runs': '5', 'slowest': '13'}]

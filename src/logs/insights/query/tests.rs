@@ -265,7 +265,7 @@ fn stats_rejects_unsupported_aggregates_collisions_and_stage_orders() {
         "stats count(*) as kind by kind",
         "stats count() as n, latest(value) as n",
         "stats count(*) by kind, kind",
-        "stats count(*) | stats count(*)",
+        "stats count(*) | stats sum(dropped)",
         "stats count(*) | fields kind",
         "stats count(*) | filter n=1",
         "stats count(*) | dedup kind",

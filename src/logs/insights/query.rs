@@ -18,7 +18,7 @@ pub(super) struct Query {
     sort: Option<(String, bool)>,
     dedup: Vec<String>,
     limit: usize,
-    stats: Option<Stats>,
+    stats: Vec<Stats>,
 }
 enum Stage {
     Filter(Vec<Comparison>),
@@ -29,6 +29,7 @@ struct Comparison {
     predicate: Predicate,
 }
 enum Predicate {
+    Ordered { direction: Ordering, inclusive: bool, number: BigDecimal },
     Equal {
         negate: bool,
         literal: String,
@@ -45,6 +46,9 @@ impl Comparison {
     fn matches(&self, value: Option<String>) -> bool {
         match &self.predicate {
             Predicate::Present => value.is_some(),
+            Predicate::Ordered { direction, inclusive, number } => value
+                .and_then(|s| BigDecimal::from_str(&s).ok())
+                .is_some_and(|n| n.cmp(number) == *direction || (*inclusive && n == *number)),
             Predicate::Equal {
                 negate,
                 literal,
@@ -81,7 +85,7 @@ impl Query {
             sort: None,
             dedup: Vec::new(),
             limit,
-            stats: None,
+            stats: Vec::new(),
         };
         let mut stages = Vec::new();
         let mut start = 0;
@@ -106,13 +110,11 @@ impl Query {
             let (command, arguments) = stage.split_once(char::is_whitespace).unwrap_or((stage, ""));
             let arguments = arguments.trim();
             let command = command.to_ascii_lowercase();
-            if query.stats.is_some()
+            if !query.stats.is_empty()
                 && matches!(
                     command.as_str(),
                     "fields"
                         | "display"
-                        | "filter"
-                        | "where"
                         | "filterindex"
                         | "dedup"
                         | "lookup"
@@ -129,7 +131,17 @@ impl Query {
                         }
                     }
                 }
-                "filter" | "where" => query.stages.push(Stage::Filter(disjunction(arguments)?)),
+                "filter" | "where" => {
+                    let comparisons = disjunction(arguments)?;
+                    if let Some(stats) = query.stats.last_mut() {
+                        if limited || comparisons.iter().any(|c| !stats.output_name(&c.field)) {
+                            return Err("Invalid filter after stats".into());
+                        }
+                        stats.filters.push(comparisons);
+                    } else {
+                        query.stages.push(Stage::Filter(comparisons));
+                    }
+                }
                 "filterindex" => {
                     let end = arguments
                         .find(|c: char| c.is_whitespace() || c == '=')
@@ -214,25 +226,24 @@ impl Query {
                         }
                         _ => (arguments, false),
                     };
-                    if !valid_field(field)
-                        && !query
-                            .stats
-                            .as_ref()
-                            .is_some_and(|stats| stats.output_name(field))
-                    {
+                    if !query.stats.last().map_or_else(|| valid_field(field), |stats| stats.output_name(field)) {
                         return Err("Unsupported sort expression".into());
                     }
                     query.sort = Some((field.into(), descending));
                 }
                 "stats" => {
-                    if query.stats.is_some()
+                    if query.stats.len() >= 10
                         || query.sort.is_some()
                         || limited
                         || !query.dedup.is_empty()
                     {
                         return Err("Unsupported stats stage order".into());
                     }
-                    query.stats = Some(Stats::parse(arguments)?);
+                    let stats = Stats::parse(arguments)?;
+                    if let Some(previous) = query.stats.last() {
+                        stats.validate_inputs(previous)?;
+                    }
+                    query.stats.push(stats);
                 }
                 "dedup" => query.dedup = fields(arguments)?,
                 "limit" => {
@@ -321,8 +332,8 @@ impl Query {
                 _ => {}
             }
         }
-        if let Some(stats) = &self.stats {
-            stats.consider(&row, &parsed, &mut results.groups);
+        if let Some(stats) = self.stats.first() {
+            stats.consider(Some(row.timestamp), |name| row.resolve(&parsed, name), &mut results.groups);
             return;
         }
         results.matched += 1;
@@ -394,8 +405,8 @@ pub(super) struct Results {
 }
 impl Results {
     pub(super) fn rows(self, query: &Query) -> (Vec<Vec<Value>>, usize) {
-        if let Some(stats) = &query.stats {
-            stats.finish(self.groups, query.sort.as_ref(), query.limit)
+        if let Some((stats, remaining)) = query.stats.split_first() {
+            stats.finish(self.groups, remaining, query.sort.as_ref(), query.limit)
         } else {
             let matched = self.matched;
             (
@@ -578,7 +589,14 @@ fn disjunction(source: &str) -> Result<Vec<Comparison>, String> {
                 continue;
             }
             let negate = rest.starts_with("!=");
-            let operator = if negate || rest.starts_with("==") {
+            let direction = match rest.as_bytes().first() {
+                Some(b'<') => Some(Ordering::Less),
+                Some(b'>') => Some(Ordering::Greater),
+                _ => None,
+            };
+            let operator = if direction.is_some() {
+                if rest.as_bytes().get(1) == Some(&b'=') { 2 } else { 1 }
+            } else if negate || rest.starts_with("==") {
                 2
             } else if rest.starts_with('=') {
                 1
@@ -625,10 +643,14 @@ fn disjunction(source: &str) -> Result<Vec<Comparison>, String> {
             };
             comparisons.push(Comparison {
                 field: field.into(),
-                predicate: Predicate::Equal {
-                    negate,
-                    literal,
-                    number,
+                predicate: if let Some(direction) = direction {
+                    Predicate::Ordered {
+                        direction,
+                        inclusive: operator == 2,
+                        number: number.ok_or("Expected numeric comparison")?,
+                    }
+                } else {
+                    Predicate::Equal { negate, literal, number }
                 },
             });
             expecting_term = false;

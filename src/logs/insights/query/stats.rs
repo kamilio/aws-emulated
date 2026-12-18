@@ -4,6 +4,7 @@ use std::{collections::HashSet, sync::LazyLock};
 pub(super) struct Stats {
     aggregates: Vec<Aggregate>,
     groups: Vec<Group>,
+    pub(super) filters: Vec<Vec<Comparison>>,
 }
 struct Aggregate {
     name: String,
@@ -29,8 +30,30 @@ enum Operation {
 }
 struct Group {
     name: String,
+    field: String,
     bin_millis: Option<i64>,
+    ceil: bool,
 }
+fn terms(source: &str) -> impl Iterator<Item = &str> {
+    let mut arguments = false;
+    source
+        .split(move |c| {
+            match c {
+                '(' => arguments = true,
+                ')' => arguments = false,
+                _ => {}
+            }
+            c == ',' && !arguments
+        })
+        .map(str::trim)
+}
+
+fn millis(value: &str) -> Option<i64> {
+    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.3f")
+        .ok()
+        .map(|t| t.and_utc().timestamp_millis())
+}
+
 impl Stats {
     pub(super) fn parse(source: &str) -> Result<Self, String> {
         static BY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+by\s+").unwrap());
@@ -39,26 +62,19 @@ impl Stats {
             r"(?i)^([a-z_]+)\(\s*(?:([0-9]+)\s*,\s*)?(\*|[@A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)?\s*(?:,\s*([0-9]+(?:\.[0-9]+)?)\s*)?\)(?:\s+as\s+([@A-Za-z_][A-Za-z0-9_]*))?$"
         ).unwrap()
         });
-        static BIN: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)^bin\(\s*([0-9]+)\s*(ms|s|m|h)\s*\)$").unwrap());
+        static BIN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"(?i)^(?:bin\(|(dateceil|datefloor)\(\s*([@a-z_][a-z0-9_.]*)\s*,)\s*([0-9]+)\s*(ms|s|m|h)\s*\)$"
+        ).unwrap()
+        });
+        static ALIAS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+as\s+").unwrap());
         let (aggregate_text, group_text) = match BY.find(source) {
             Some(by) => (&source[..by.start()], Some(&source[by.end()..])),
             None => (source, None),
         };
         let mut names = HashSet::new();
         let mut aggregates = Vec::new();
-        let mut arguments = false;
-        for token in aggregate_text
-            .split(|c| {
-                match c {
-                    '(' => arguments = true,
-                    ')' => arguments = false,
-                    _ => {}
-                }
-                c == ',' && !arguments
-            })
-            .map(str::trim)
-        {
+        for token in terms(aggregate_text) {
             let matched = AGGREGATE
                 .captures(token)
                 .ok_or("Unsupported stats aggregate")?;
@@ -123,16 +139,34 @@ impl Stats {
         }
         let mut groups = Vec::new();
         if let Some(group_text) = group_text {
-            for token in group_text.split(',').map(str::trim) {
-                if !names.insert(token.to_owned()) {
+            for term in terms(group_text) {
+                let (token, name) = if let Some(alias) = ALIAS.find(term) {
+                    let name = &term[alias.end()..];
+                    if !valid_field(name) {
+                        return Err("Invalid group alias".into());
+                    }
+                    (&term[..alias.start()], name)
+                } else {
+                    (term, term)
+                };
+                if !names.insert(name.to_owned()) {
                     return Err("Duplicate stats output name".into());
                 }
+                let mut field = token;
+                let mut ceil = false;
                 let bin_millis = if let Some(matched) = BIN.captures(token) {
-                    let amount = matched[1].parse::<i64>().map_err(|_| "Invalid bin size")?;
+                    field = matched.get(2).map_or("@timestamp", |m| m.as_str());
+                    if !valid_field(field) {
+                        return Err("Invalid time field".into());
+                    }
+                    ceil = matched
+                        .get(1)
+                        .is_some_and(|m| m.as_str().eq_ignore_ascii_case("dateceil"));
+                    let amount = matched[3].parse::<i64>().map_err(|_| "Invalid bin size")?;
                     if amount == 0 {
                         return Err("Bin size must be positive".into());
                     }
-                    let (unit, cap) = match matched[2].to_ascii_lowercase().as_str() {
+                    let (unit, cap) = match matched[4].to_ascii_lowercase().as_str() {
                         "ms" => (1, 1000),
                         "s" => (1000, 60),
                         "m" => (60_000, 60),
@@ -145,15 +179,36 @@ impl Stats {
                     return Err("Unsupported stats grouping".into());
                 };
                 groups.push(Group {
-                    name: token.into(),
+                    name: name.into(),
+                    field: field.into(),
+                    ceil,
                     bin_millis,
                 });
             }
         }
-        Ok(Self { aggregates, groups })
+        Ok(Self {
+            aggregates,
+            groups,
+            filters: Vec::new(),
+        })
     }
     pub(super) fn output_name(&self, name: &str) -> bool {
         self.aggregates.iter().any(|v| v.name == name) || self.groups.iter().any(|v| v.name == name)
+    }
+    pub(super) fn validate_inputs(&self, previous: &Stats) -> Result<(), String> {
+        let fields = self
+            .aggregates
+            .iter()
+            .filter_map(|a| a.field.as_deref())
+            .chain(self.groups.iter().map(|g| g.field.as_str()));
+        for field in fields {
+            if !previous.output_name(field) {
+                return Err(format!(
+                    "Invalid stats stage order: {field} unavailable after stats"
+                ));
+            }
+        }
+        Ok(())
     }
     fn accumulators(&self) -> Vec<Accumulator> {
         self.aggregates
@@ -183,28 +238,42 @@ impl Stats {
             })
             .collect()
     }
-    pub(super) fn consider(&self, row: &Row, parsed: &Value, results: &mut Groups) {
+    pub(super) fn consider(
+        &self,
+        timestamp: Option<i64>,
+        resolve: impl Fn(&str) -> Option<String>,
+        results: &mut Groups,
+    ) {
         results.matched += 1;
         let key: Vec<Option<String>> = self
             .groups
             .iter()
             .map(|group| match group.bin_millis {
                 Some(size) => {
-                    chrono::DateTime::from_timestamp_millis(row.timestamp.div_euclid(size) * size)
+                    let time = if group.field == "@timestamp" {
+                        timestamp?
+                    } else {
+                        millis(&resolve(&group.field)?)?
+                    };
+                    let floor = time.div_euclid(size) * size;
+                    let rounded = if group.ceil && time != floor {
+                        floor + size
+                    } else {
+                        floor
+                    };
+                    chrono::DateTime::from_timestamp_millis(rounded)
                         .map(|v| v.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
                 }
-                None => row.resolve(parsed, &group.name),
+                None => resolve(&group.field),
             })
             .collect();
+        let timestamp = timestamp.unwrap_or_default();
         let index = *results.index.entry(key.clone()).or_insert_with(|| {
             results.rows.push((key, self.accumulators()));
             results.rows.len() - 1
         });
         for (aggregate, accumulator) in self.aggregates.iter().zip(&mut results.rows[index].1) {
-            let value = aggregate
-                .field
-                .as_ref()
-                .and_then(|field| row.resolve(parsed, field));
+            let value = aggregate.field.as_ref().and_then(|field| resolve(field));
             match accumulator {
                 Accumulator::Count(count) => {
                     if aggregate.field.is_none() || value.is_some() {
@@ -238,13 +307,13 @@ impl Stats {
                     if let Some(value) = value {
                         if selected.as_ref().is_none_or(|(time, previous)| {
                             match aggregate.operation {
-                                Operation::Earliest => row.timestamp < *time,
+                                Operation::Earliest => timestamp < *time,
                                 Operation::First => natural_order(&value, previous).is_lt(),
                                 Operation::Last => natural_order(&value, previous).is_gt(),
-                                _ => row.timestamp >= *time,
+                                _ => timestamp >= *time,
                             }
                         }) {
-                            *selected = Some((row.timestamp, value));
+                            *selected = Some((timestamp, value));
                         }
                     }
                 }
@@ -281,39 +350,36 @@ impl Stats {
     pub(super) fn finish(
         &self,
         mut results: Groups,
+        remaining: &[Stats],
         sort: Option<&(String, bool)>,
         limit: usize,
     ) -> (Vec<Vec<Value>>, usize) {
         if results.rows.is_empty() && self.groups.is_empty() {
             results.rows.push((Vec::new(), self.accumulators()));
         }
-        let mut rows: Vec<Vec<String>> = results
-            .rows
-            .into_iter()
-            .map(|(key, accumulators)| {
-                accumulators
-                    .into_iter()
-                    .map(|value| match value {
+        let rows = results.rows.into_iter().map(|(key, accumulators)| {
+            accumulators
+                .into_iter()
+                .map(|value| {
+                    Some(match value {
                         Accumulator::Count(count) => count.to_string(),
                         Accumulator::Distinct(values) => values.len().to_string(),
                         Accumulator::Numeric {
                             value,
                             count,
                             average,
-                        } => value
-                            .map(|value| {
-                                (if average {
-                                    value / BigDecimal::from(count)
-                                } else {
-                                    value
-                                })
-                                .normalized()
-                                .to_string()
+                        } => value.map(|value| {
+                            (if average {
+                                value / BigDecimal::from(count)
+                            } else {
+                                value
                             })
-                            .unwrap_or_default(),
+                            .normalized()
+                            .to_string()
+                        })?,
                         Accumulator::Percentile(p, mut numbers) => {
                             if numbers.is_empty() {
-                                return String::new();
+                                return None;
                             }
                             // Nearest rank, with pct(0) selecting the minimum.
                             let rank = (p * numbers.len() as f64 / 100.0).ceil() as usize;
@@ -330,7 +396,7 @@ impl Stats {
                             root,
                         } => {
                             if count == 0 {
-                                return String::new();
+                                return None;
                             }
                             let n = BigDecimal::from(count);
                             let variance = (squares * &n - &sum * &sum) / (&n * &n);
@@ -360,19 +426,38 @@ impl Stats {
                             json!(ranked.into_iter().map(|(_, v)| v).collect::<Vec<_>>())
                                 .to_string()
                         }
-                        Accumulator::Selected(value) => {
-                            value.map(|(_, value)| value).unwrap_or_default()
-                        }
+                        Accumulator::Selected(value) => value?.1,
                     })
-                    .chain(key.into_iter().map(Option::unwrap_or_default))
-                    .collect()
-            })
-            .collect();
+                })
+                .chain(key)
+                .collect::<Vec<_>>()
+        });
         let names: Vec<_> = self
             .aggregates
             .iter()
             .map(|v| &v.name)
             .chain(self.groups.iter().map(|v| &v.name))
+            .collect();
+        let resolve = |row: &[Option<String>], field: &str| {
+            let index = names.iter().position(|name| *name == field)?;
+            row[index].clone()
+        };
+        let rows = rows.filter(|row| {
+            self.filters
+                .iter()
+                .all(|any| any.iter().any(|c| c.matches(resolve(row, &c.field))))
+        });
+        if let Some((next, rest)) = remaining.split_first() {
+            let mut groups = Groups::default();
+            for row in rows {
+                let time = resolve(&row, "@timestamp").as_deref().and_then(millis);
+                next.consider(time, |field| resolve(&row, field), &mut groups);
+            }
+            let (output, _) = next.finish(groups, rest, sort, limit);
+            return (output, results.matched);
+        }
+        let mut rows: Vec<Vec<String>> = rows
+            .map(|row| row.into_iter().map(Option::unwrap_or_default).collect())
             .collect();
         if let Some((field, descending)) = sort {
             if let Some(index) = names.iter().position(|name| *name == field) {
