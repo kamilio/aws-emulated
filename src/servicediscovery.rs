@@ -219,8 +219,23 @@ fn owner(ctx: &Context, input: &Value) -> Result<(), Error> {
     }
     Ok(())
 }
+#[cfg(any(feature = "ec2", feature = "discovery"))]
+fn ec2_error(error: Error) -> Error {
+    if error.code == "InvalidInstanceID.NotFound" {
+        invalid("EC2 instance not found or missing a private IPv4 address")
+    } else {
+        error
+    }
+}
+
 /// Handle a Cloud Map action in the selected local account and region.
 pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
+    handle_with_ec2(store, ctx, action, input, None)
+}
+
+fn handle_with_ec2(
+    store: &Store, ctx: &Context, action: &str, input: &Value, remote_ip: Option<&Value>,
+) -> Result<Value, Error> {
     if matches!(action, "DiscoverInstances" | "DiscoverInstancesRevision") {
         store
             .discovery_limits
@@ -256,7 +271,32 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             return Ok(serde_json::from_str(&output)?);
         }
     }
-    let output = dispatch(&tx, ctx, action, input)?;
+    // Resolve only after checking idempotency. Save the original request for retries.
+    let output = if action == "RegisterInstance" && input["Attributes"].get("AWS_EC2_INSTANCE_ID").is_some() {
+        let attrs = &input["Attributes"];
+        let id = required(attrs, "AWS_EC2_INSTANCE_ID")?;
+        if attrs.as_object().is_none_or(|values| values.keys().any(|key| {
+            !matches!(key.as_str(), "AWS_EC2_INSTANCE_ID" | "AWS_INIT_HEALTH_STATUS")
+        })) {
+            return Err(invalid("Only AWS_INIT_HEALTH_STATUS can accompany AWS_EC2_INSTANCE_ID"));
+        }
+        let svc = service(&tx, ctx, required(input, "ServiceId")?)?;
+        if namespace(&tx, ctx, required(&svc, "NamespaceId")?)?["Type"] != "HTTP" {
+            return Err(invalid("AWS_EC2_INSTANCE_ID requires an HTTP namespace"));
+        }
+        let mut resolved = input.clone();
+        let address = match remote_ip {
+            Some(value) => value.clone(),
+            #[cfg(feature = "ec2")]
+            None => crate::ec2_catalog::instance_private_ip(&tx, ctx, id).map_err(ec2_error)?,
+            #[cfg(not(feature = "ec2"))]
+            None => return Err(Error::new("ServiceDisabled", format!("EC2 is required to resolve {id}"))),
+        };
+        resolved["Attributes"]["AWS_INSTANCE_IPV4"] = json!(required(&address, "PrivateIpAddress")?);
+        dispatch(&tx, ctx, action, &resolved)?
+    } else {
+        dispatch(&tx, ctx, action, input)?
+    };
     if action == "RegisterInstance" {
         // An explicit API replacement takes ownership from the ECS scheduler.
         let sid = resource_id(ctx, "service", required(input, "ServiceId")?)?;

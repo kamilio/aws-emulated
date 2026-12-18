@@ -888,6 +888,14 @@ pub fn normalize_security_group_rule(rule: &mut Value) {
     }
 }
 
+pub fn instance_private_ip(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
+    let instance = load(db, ctx, "instance", id)?;
+    if instance["instanceState"]["name"] == "terminated" || !instance["privateIpAddress"].is_string() {
+        return Err(missing("instance", id));
+    }
+    Ok(json!({"PrivateIpAddress":instance["privateIpAddress"]}))
+}
+
 pub fn load(db: &Connection, ctx: &Context, kind: &str, id: &str) -> Result<Value, Error> {
     let value: String=db.query_row("SELECT document FROM ec2_resources WHERE account=?1 AND region=?2 AND kind=?3 AND id=?4",params![ctx.account,ctx.region,kind,id],|r| r.get(0)).optional()?.ok_or_else(|| missing(kind,id))?;
     let mut value = serde_json::from_str(&value)?;

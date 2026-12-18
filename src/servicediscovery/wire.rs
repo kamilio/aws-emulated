@@ -240,8 +240,20 @@ pub async fn http_discovered(
         // Dependency outages still produce a bounded response; accepted work
         // remains in the durable queue independently of the waiting request.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            match handle(store, &ctx, action, &input) {
+        let mut address = None;
+        let result = loop {
+            match handle_with_ec2(store, &ctx, action, &input, address.as_ref()) {
+                Err(error) if error.code == "ServiceDisabled" && address.is_none()
+                    && action == "RegisterInstance" && input["Attributes"].get("AWS_EC2_INSTANCE_ID").is_some() =>
+                {
+                    let Some(services) = services else { break Err(error) };
+                    let id = required(&input["Attributes"], "AWS_EC2_INSTANCE_ID")?;
+                    match services.json(&ctx, "ec2", "AwsEmulatedEc2.GetInstancePrivateIp",
+                        &json!({"InstanceId":id})).await {
+                        Ok(value) => address = Some(value),
+                        Err(error) => break Err(ec2_error(error)),
+                    }
+                }
                 Err(error)
                     if error.code == "ResourceInUse"
                         && error.message == remote::PENDING
@@ -249,16 +261,15 @@ pub async fn http_discovered(
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
-                result => {
-                    if let Err(error) = crate::cloudtrail_capture::management(
-                        store, &ctx, "servicediscovery", action, result.as_ref().err(),
-                    ) {
-                        tracing::error!(%error, "CloudTrail Cloud Map capture failed");
-                    }
-                    break result;
-                }
+                result => break result,
             }
+        };
+        if let Err(error) = crate::cloudtrail_capture::management(
+            store, &ctx, "servicediscovery", action, result.as_ref().err(),
+        ) {
+            tracing::error!(%error, "CloudTrail Cloud Map capture failed");
         }
+        result
     }
     .await;
     respond(result, uri.path().starts_with(PATH))
