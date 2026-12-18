@@ -74,3 +74,30 @@ def test_scheduler_batch_partial_success_across_processes(services):
     # SQS returns HTTP 200 with per-entry failures. Retrying the batch duplicates successes.
     wait(lambda: not records(database, 'SELECT id FROM scheduler_deliveries'))
     assert not sqs.receive_message(QueueUrl=url).get('Messages')
+
+
+def test_scheduler_publish_batch_across_processes(services):
+    from test_scheduler_universal_sns_batch import universal
+
+    _, iam, _ = services('iam')
+    services('sts')
+    execution_role(iam)
+    _, endpoint, _ = services('sqs')
+    sqs = client(endpoint, 'sqs')
+    _, endpoint, _ = services('sns')
+    sns = client(endpoint, 'sns')
+    _, endpoint, database = services('scheduler')
+    scheduler = client(endpoint, 'scheduler')
+    url, destination = queue(sqs, 'published')
+    topic = sns.create_topic(Name='batch')['TopicArn']
+    sns.subscribe(TopicArn=topic, Protocol='sqs', Endpoint=destination)
+    # A missing default fails just this entry at publish time.
+    entries = [{'Id': 'first', 'Message': 'first'},
+               {'Id': 'bad', 'MessageStructure': 'json', 'Message': '{"sqs":"missing default"}'},
+               {'Id': 'last', 'MessageStructure': 'json',
+                'Message': json.dumps({'default': 'fallback', 'sqs': 'last-<aws.scheduler.attempt-number>'})}]
+    scheduler.create_schedule(**universal('publish-batch', topic, entries))
+    received = messages(sqs, url, count=2, wait=5)
+    assert sorted(json.loads(row['Body'])['Message'] for row in received) == ['first', 'last-1']
+    wait(lambda: not records(database, 'SELECT id FROM scheduler_deliveries'))
+    assert not sqs.receive_message(QueueUrl=url).get('Messages')

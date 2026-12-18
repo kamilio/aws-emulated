@@ -16,7 +16,7 @@ fn universal(ctx: &Context, arn: &str) -> Option<&'static str> {
         "ecs:runTask" => Some("ecs"),
         "sfn:startExecution" => Some("states"),
         "sqs:sendMessage" | "sqs:sendMessageBatch" => Some("sqs"),
-        "sns:publish" => Some("sns"),
+        "sns:publish" | "sns:publishBatch" => Some("sns"),
         _ => None,
     }
 }
@@ -292,13 +292,16 @@ fn payload(
             if kind == "events" {
                 events::expand(&mut request, &context)?;
             }
-            if kind == "sqs" && let Some(entries) = request.get_mut("Entries").and_then(Value::as_array_mut) {
+            let (batch, field) = match kind {
+                "sqs" => (Some("Entries"), "MessageBody"),
+                "sns" => (Some("PublishBatchRequestEntries"), "Message"),
+                _ => (None, "Input"),
+            };
+            if let Some(entries) = batch.and_then(|key| request.get_mut(key)).and_then(Value::as_array_mut) {
                 for entry in entries {
-                    entry["MessageBody"] = json!(substitute(required(entry, "MessageBody")?, &context));
+                    entry[field] = json!(substitute(required(entry, field)?, &context));
                 }
-            }
-            let field = match kind { "sqs" => "MessageBody", "sns" => "Message", _ => "Input" };
-            if let Some(nested) = request[field].as_str() {
+            } else if let Some(nested) = request[field].as_str() {
                 request[field] = json!(substitute(nested, &context));
             }
             expanded=request.to_string();

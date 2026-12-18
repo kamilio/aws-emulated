@@ -82,6 +82,9 @@ pub(crate) fn publish_service(db: &Connection, ctx: &Context, input: &Value, dep
         let identity = caller.identity.as_ref().ok_or_else(authorization::denied)?;
         crate::service_role::validate(input, identity)?;
         authorization::check(db, &caller, "Publish", input)?;
+        if input.get("PublishBatchRequestEntries").is_some() {
+            return publish_batch(db, &caller, input, depth);
+        }
         return publish(db, &caller, input, depth);
     }
     authorization::service(db,ctx,input)?;
@@ -247,63 +250,7 @@ pub(crate) fn dispatch(tx: &Connection, ctx: &Context, action: &str, input: &Val
         }
         "ConfirmSubscription" => confirmation::confirm(tx, ctx, input)?,
         "Publish" => publish(tx, ctx, input, 0)?,
-        "PublishBatch" => {
-            let arn = required(input, "TopicArn")?;
-            load_topic(tx, ctx, arn)?;
-            let entries = members(input, "PublishBatchRequestEntries.member.")?;
-            if entries.is_empty() || entries.len() > 10 {
-                return Err(Error::new(
-                    "TooManyEntriesInBatchRequest",
-                    "A batch requires one to ten entries",
-                ));
-            }
-            let mut ids = BTreeSet::new();
-            let mut size = 0usize;
-            for entry in entries.values() {
-                let id = required(entry, "Id")?;
-                if id.len() > 80
-                    || !id
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-                {
-                    return Err(Error::new("InvalidBatchEntryId", "Invalid batch entry ID"));
-                }
-                if !ids.insert(id) {
-                    return Err(Error::new(
-                        "BatchEntryIdsNotDistinct",
-                        "Batch IDs must be distinct",
-                    ));
-                }
-                size += entry["Message"].as_str().map(str::len).unwrap_or(0);
-                if let Ok(attributes) = message_attributes(entry) {
-                    size += attribute_size(&attributes);
-                }
-            }
-            if size > 262144 {
-                return Err(Error::new(
-                    "BatchRequestTooLong",
-                    "Batch messages exceed 256 KiB",
-                ));
-            }
-            let mut successful = Vec::new();
-            let mut failed = Vec::new();
-            for mut entry in entries.into_values() {
-                entry["TopicArn"] = json!(arn);
-                tx.execute_batch("SAVEPOINT sns_batch")?;
-                match publish(tx, ctx, &entry, 0) {
-                    Ok(mut value) => {
-                        tx.execute_batch("RELEASE sns_batch")?;
-                        value["Id"] = entry["Id"].clone();
-                        successful.push(value);
-                    }
-                    Err(error) => {
-                        tx.execute_batch("ROLLBACK TO sns_batch; RELEASE sns_batch")?;
-                        failed.push(json!({"Id":entry["Id"],"Code":error.code,"Message":error.message,"SenderFault":error.status.is_client_error()}));
-                    }
-                }
-            }
-            json!({"Successful":successful,"Failed":failed})
-        }
+        "PublishBatch" => publish_batch(tx, ctx, input, 0)?,
         _ => {
             let arn = required(
                 input,
@@ -511,6 +458,72 @@ pub(crate) fn dispatch(tx: &Connection, ctx: &Context, action: &str, input: &Val
         }
     };
     Ok(result)
+}
+
+fn publish_batch(tx: &Connection, ctx: &Context, input: &Value, depth: u32) -> Result<Value, Error> {
+    let arn = required(input, "TopicArn")?;
+    load_topic(tx, ctx, arn)?;
+    // The Query protocol serializes an empty list as an empty scalar.
+    let entries = if input["PublishBatchRequestEntries"] == "" {
+        BTreeMap::new()
+    } else {
+        members(input, "PublishBatchRequestEntries.member.")?
+    };
+    if entries.is_empty() {
+        return Err(Error::new("EmptyBatchRequest", "A batch requires at least one entry"));
+    }
+    if entries.len() > 10 {
+        return Err(Error::new(
+            "TooManyEntriesInBatchRequest",
+            "A batch requires one to ten entries",
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    let mut size = 0usize;
+    for entry in entries.values() {
+        let id = entry["Id"].as_str().unwrap_or_default();
+        if id.is_empty() || id.len() > 80
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        {
+            return Err(Error::new("InvalidBatchEntryId", "Invalid batch entry ID"));
+        }
+        if !ids.insert(id) {
+            return Err(Error::new(
+                "BatchEntryIdsNotDistinct",
+                "Batch IDs must be distinct",
+            ));
+        }
+        size += entry["Message"].as_str().map(str::len).unwrap_or(0);
+        if let Ok(attributes) = message_attributes(entry) {
+            size += attribute_size(&attributes);
+        }
+    }
+    if size > 262144 {
+        return Err(Error::new(
+            "BatchRequestTooLong",
+            "Batch messages exceed 256 KiB",
+        ));
+    }
+    let mut successful = Vec::new();
+    let mut failed = Vec::new();
+    for mut entry in entries.into_values() {
+        entry["TopicArn"] = json!(arn);
+        tx.execute_batch("SAVEPOINT sns_batch")?;
+        match publish(tx, ctx, &entry, depth) {
+            Ok(mut value) => {
+                tx.execute_batch("RELEASE sns_batch")?;
+                value["Id"] = entry["Id"].clone();
+                successful.push(value);
+            }
+            Err(error) => {
+                tx.execute_batch("ROLLBACK TO sns_batch; RELEASE sns_batch")?;
+                failed.push(json!({"Id":entry["Id"],"Code":error.code,"Message":error.message,"SenderFault":error.status.is_client_error()}));
+            }
+        }
+    }
+    Ok(json!({"Successful":successful,"Failed":failed}))
 }
 
 pub(crate) fn publish(
