@@ -20,6 +20,22 @@ fn wire_record(owner: &Name, value: &Value) -> Result<Vec<Record>, Error> {
         })
         .collect()
 }
+
+fn add_addresses(target: &Name, records: &[Value], response: &mut Message) -> Result<(), Error> {
+    if response.additionals.iter().any(|record| record.name == *target) {
+        return Ok(());
+    }
+    let owner = target.to_lowercase().to_ascii();
+    for address in records.iter().filter(|r| {
+        r["Name"] == owner
+            && matches!(r["Type"].as_str(), Some("A" | "AAAA"))
+            && r.get("AliasTarget").is_none()
+    }) {
+        response.additionals.extend(wire_record(target, address)?);
+    }
+    Ok(())
+}
+
 pub(crate) fn visible_zones(
     db: &Connection,
     account: &str,
@@ -467,14 +483,7 @@ impl Resolver<'_> {
             )?;
             for server in &nameservers {
                 if let RData::NS(target) = &server.data {
-                    let target_name = target.0.to_lowercase().to_ascii();
-                    for glue in records.iter().filter(|r| {
-                        r["Name"] == target_name
-                            && ["A", "AAAA"].contains(&text(r, "Type"))
-                            && r.get("AliasTarget").is_none()
-                    }) {
-                        response.additionals.extend(wire_record(&target.0, glue)?);
-                    }
+                    add_addresses(&target.0, &records, response)?;
                 }
             }
             if let Some(ns) = nameservers.first() {
@@ -524,16 +533,12 @@ impl Resolver<'_> {
                 } else {
                     let answers = wire_record(name, value)?;
                     for answer in &answers {
-                        if let RData::SRV(srv) = &answer.data {
-                            let target = srv.target.to_lowercase().to_ascii();
-                            for glue in records.iter().filter(|r| {
-                                r["Name"] == target
-                                    && matches!(r["Type"].as_str(), Some("A" | "AAAA"))
-                                    && r.get("AliasTarget").is_none()
-                            }) {
-                                response.additionals.extend(wire_record(&srv.target, glue)?);
-                            }
-                        }
+                        let target_name = match &answer.data {
+                            RData::SRV(srv) => &srv.target,
+                            RData::MX(mx) => &mx.exchange,
+                            _ => continue,
+                        };
+                        add_addresses(target_name, &records, response)?;
                     }
                     response.answers.extend(answers)
                 }

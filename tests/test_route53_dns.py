@@ -51,6 +51,31 @@ def test_authoritative_dns_udp_tcp_records_negatives_wildcards_and_restart(emula
     assert values(query(host,port,'app.dns.example.test'))=={'192.0.2.77'}
 
 
+def test_mx_additional_addresses(emulator):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='mail.test', CallerReference='mx')['HostedZone']['Id']
+    change(api, zone,
+           ('CREATE', record('mail.test', 'MX', ('10 smtp.mail.test.', '20 external.test.'))),
+           ('CREATE', record('smtp.mail.test', values=('192.0.2.25',), ttl=123)),
+           ('CREATE', record('smtp.mail.test', 'AAAA', ('2001:db8::25',), ttl=456)),
+           ('CREATE', record('_smtp._tcp.mail.test', 'SRV',
+                             ('1 1 25 smtp.mail.test.', '2 1 587 smtp.mail.test.'))),
+           ('CREATE', record('unrelated.mail.test')))
+    for tcp in [False, True]:
+        answer = query(host, port, 'mail.test', 'MX', tcp=tcp)
+        assert answer.rcode() == dns.rcode.NOERROR
+        assert values(answer) == {'10 smtp.mail.test.', '20 external.test.'}
+        assert {(rrset.name.to_text(), rrset.rdtype, rrset.ttl, value.to_text())
+                for rrset in answer.additional for value in rrset} == {
+                    ('smtp.mail.test.', dns.rdatatype.A, 123, '192.0.2.25'),
+                    ('smtp.mail.test.', dns.rdatatype.AAAA, 456, '2001:db8::25')}
+        # Count wire records before dnspython merges repeated addresses into RRsets.
+        srv = query(host, port, '_smtp._tcp.mail.test', 'SRV', tcp=tcp)
+        assert len(srv.answer[0]) == 2
+        assert len(dns.message.from_wire(srv.wire, one_rr_per_rrset=True).additional) == 2
+
+
 def test_dns_tcp_fallback_loops_edns_and_account_scope(emulator):
     _,endpoint,_,host,port=start(emulator);api=client(endpoint)
     zone=api.create_hosted_zone(Name='large.test',CallerReference='large')['HostedZone']['Id']
