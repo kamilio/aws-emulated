@@ -767,6 +767,7 @@ pub(super) async fn dispatch(
     ctx: &Context,
     action: &str,
     input: &Value,
+    import: Option<&mysql::import::Import>,
     #[cfg(feature = "discovery")] services: Option<&crate::discovery::Discovery>,
 ) -> Result<Value, Error> {
     if action == "DescribeDBClusterBacktracks" { return backtrack::describe(store, ctx, input); }
@@ -848,6 +849,7 @@ pub(super) async fn dispatch(
                 }
             }
             let directory = runtime.directory(&doc)?;
+            if let Some(backup) = import { backup.install(&directory)?; }
             private_directory(&directory).map_err(runtime_error)?;
             let admission = (|| -> Result<(), Error> {
                 let mut db = store.lock()?;

@@ -1045,7 +1045,7 @@ pub fn put_msk_logs_prepared(
 
 // Service consumers reuse the native reader so versions, storage classes and
 // KMS decryption remain consistent with ordinary S3 reads.
-#[cfg(any(feature = "lambda", feature = "stepfunctions", feature = "dynamodb", feature = "ses"))]
+#[cfg(any(feature = "lambda", feature = "stepfunctions", feature = "dynamodb", feature = "ses", feature = "rds"))]
 pub(crate) fn source_object(
     db: &Connection,
     ctx: &Context,
@@ -1085,7 +1085,7 @@ pub(crate) fn source_object(
     source_bytes(db, bucket, key, version, maximum, None)
 }
 
-#[cfg(any(feature = "lambda", feature = "stepfunctions", feature = "dynamodb", feature = "ses"))]
+#[cfg(any(feature = "lambda", feature = "stepfunctions", feature = "dynamodb", feature = "ses", feature = "rds"))]
 fn source_bytes(db: &Connection, bucket: &str, key: &str, version: Option<&str>, maximum: usize,
     prepared: Option<&encryption::Prepared>) -> Result<Vec<u8>, Error> {
     let object = load_object(db, bucket, key, version, maximum == usize::MAX, prepared)?
@@ -2068,7 +2068,7 @@ fn listing_checksums(headers: &str) -> Result<String, Error> {
 const LATEST_OBJECTS: &str = "SELECT o.key,o.modified,o.etag,COALESCE(o.size,length(o.body)),o.headers,o.restored_until FROM (SELECT key,MAX(id) AS id FROM s3_objects WHERE bucket=?1 AND key>=?2 GROUP BY key ORDER BY key) latest CROSS JOIN s3_objects o ON o.id=latest.id WHERE o.deleted=0 ORDER BY latest.key";
 
 /// Native object listing shared by workflow readers and table imports.
-#[cfg(any(feature = "stepfunctions", feature = "dynamodb"))]
+#[cfg(any(feature = "stepfunctions", feature = "dynamodb", feature = "rds"))]
 pub(crate) fn source_objects(
     db: &Connection,
     ctx: &Context,

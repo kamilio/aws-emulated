@@ -951,6 +951,15 @@ pub async fn dispatch_discovered(
     if databases.encrypted.exists() || clusters::boolean(input,"StorageEncrypted",false)? {
         databases.encrypted.ensure().await?;
     }
+    let import = if matches!(action, "RestoreDBInstanceFromS3" | "RestoreDBClusterFromS3") {
+        Some(mysql::import::prepare(store, databases, ctx, action, input).await?)
+    } else { None };
+    let input = import.as_ref().map(|backup| &backup.fields).unwrap_or(input);
+    let action = match action {
+        "RestoreDBInstanceFromS3" => "CreateDBInstance",
+        "RestoreDBClusterFromS3" => "CreateDBCluster",
+        _ => action,
+    };
     if subscriptions::is_action(action) {
         #[cfg(feature = "discovery")]
         return subscriptions::dispatch(store, ctx, action, input, services).await;
@@ -1023,7 +1032,7 @@ pub async fn dispatch_discovered(
     }
     if global::is_action(action) {return global::dispatch(store,databases,ctx,action,input).await;}
     if clusters::is_action(action) {
-        return clusters::dispatch(store, databases, ctx, action, input, #[cfg(feature = "discovery")] services).await;
+        return clusters::dispatch(store, databases, ctx, action, input, import.as_ref(), #[cfg(feature = "discovery")] services).await;
     }
     if matches!(action, "DescribeDBLogFiles" | "DownloadDBLogFilePortion") {
         return logging::dispatch(store, databases, ctx, action, input);
@@ -1157,6 +1166,9 @@ pub async fn dispatch_discovered(
                 } else {
                     String::new()
                 };
+                if !remote && !remote_role && let Some(backup) = &import {
+                    backup.install(&databases.directory(&document)?)?;
+                }
                 tx.commit()?;
                 (document, sql)
             };
@@ -1204,6 +1216,7 @@ pub async fn dispatch_discovered(
                 if !remote_role {
                     crate::iam::ensure_service_linked_role(&tx, ctx, "rds.amazonaws.com", None)?;
                 }
+                if let Some(backup) = &import { backup.install(&databases.directory(&document)?)?; }
                 tx.commit()?;
             }
             if action != "CreateDBInstance" {

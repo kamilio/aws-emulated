@@ -1,6 +1,7 @@
 //! Native MySQL processes and administrative SQL. Application sessions use MySQL itself.
 use super::*;
 pub(super) mod backups;
+pub(super) mod import;
 pub(super) mod history;
 pub(super) mod replicas;
 pub(super) mod options;
@@ -136,6 +137,19 @@ pub(super) async fn sql(
     .map_err(|_| runtime_error("MySQL admin command timed out"))?
 }
 
+fn initialize_admin(directory: &Path) -> Result<(), Error> {
+    let secret = uuid::Uuid::new_v4().simple().to_string();
+    private_write(
+        &directory.join("mysql-client.cnf"),
+        format!("[client]\nuser=root\npassword={secret}\n").as_bytes(),
+    )?;
+    private_write(
+        &directory.join("mysql-init.sql"),
+        format!("ALTER USER 'root'@'localhost' IDENTIFIED BY '{secret}';\n").as_bytes(),
+    )?;
+    Ok(())
+}
+
 pub(super) async fn start(
     runtime: &Databases,
     live: &mut HashMap<String, Child>,
@@ -167,15 +181,7 @@ pub(super) async fn start(
                 .arg(format!("--datadir={}", data.display())),
         )
         .await?;
-        let secret = uuid::Uuid::new_v4().simple().to_string();
-        private_write(
-            &directory.join("mysql-client.cnf"),
-            format!("[client]\nuser=root\npassword={secret}\n").as_bytes(),
-        )?;
-        private_write(
-            &directory.join("mysql-init.sql"),
-            format!("ALTER USER 'root'@'localhost' IDENTIFIED BY '{secret}';\n").as_bytes(),
-        )?;
+        initialize_admin(&directory)?;
     }
     if !directory.join("mysql-client.cnf").is_file() {
         return Err(runtime_error(
