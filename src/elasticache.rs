@@ -28,6 +28,8 @@ mod resharding;
 mod serverless;
 mod serverless_migration;
 mod snapshots;
+#[cfg(feature = "s3")]
+mod redistribute;
 mod transport;
 mod updates;
 pub use runtime::{Caches, dispatch, dispatch_discovered};

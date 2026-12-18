@@ -1045,6 +1045,17 @@ pub fn put_msk_logs_prepared(
     )
 }
 
+#[cfg(feature = "elasticache")]
+pub(crate) fn source_headers(
+    db: &Connection,
+    bucket: &str,
+    key: &str,
+) -> Result<BTreeMap<String, String>, Error> {
+    load_object(db, bucket, key, None, false, None)?
+        .map(|object| object.headers)
+        .ok_or_else(|| Error::internal("Source object disappeared during read"))
+}
+
 // Service consumers reuse the native reader so versions, storage classes and
 // KMS decryption remain consistent with ordinary S3 reads.
 #[cfg(any(feature = "lambda", feature = "stepfunctions", feature = "dynamodb", feature = "ses", feature = "rds", feature = "elasticache"))]

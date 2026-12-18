@@ -56,6 +56,11 @@ pub(super) fn create(
             "Supply 1 to 90 node groups and matching configuration",
         ));
     }
+    if !members(input, "SnapshotArns")?.is_empty()
+        && (configs.len() != count || configs.values().any(|c| text(c, "Slots").is_none()))
+    {
+        return Err(invalid("S3 restore requires explicit Slots for each node group"));
+    }
     if text(input, "ClusterMode") == Some("compatible") && count != 1 {
         return Err(invalid("Compatible mode requires one shard"));
     }

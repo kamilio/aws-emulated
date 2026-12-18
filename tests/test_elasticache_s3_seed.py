@@ -119,8 +119,8 @@ def test_s3_seed_rejects_unusable_sources_before_publishing_cache(emulator):
     failure('InvalidParameterValue', replication_group, api=api, SnapshotArns=[arn])
     s3.delete_object(Bucket=bucket, Key='nested/data.rdb')
     failure('InvalidParameterValue', cluster, api=api, SnapshotArns=[arn])
-    failure('NotImplemented', replication_group, api=api, SnapshotArns=[arn, arn])
-    failure('NotImplemented', api.create_replication_group, ReplicationGroupId='shards',
+    failure('InvalidParameterValue', replication_group, api=api, SnapshotArns=[arn, arn])
+    failure('InvalidParameterValue', api.create_replication_group, ReplicationGroupId='shards',
             ReplicationGroupDescription='Two shards', Engine='redis', EngineVersion='7.0',
             CacheNodeType='cache.t3.micro', NumNodeGroups=2, ReplicasPerNodeGroup=1,
             AutomaticFailoverEnabled=True, SnapshotArns=[arn])
@@ -148,6 +148,7 @@ def test_cluster_mode_seeds_latest_version_of_nested_object(emulator):
     api.create_replication_group(ReplicationGroupId='restored', ReplicationGroupDescription='Cluster mode',
                                  Engine='redis', EngineVersion='7.0', CacheNodeType='cache.t3.micro',
                                  NumNodeGroups=1, ReplicasPerNodeGroup=1, AutomaticFailoverEnabled=True,
+                                 NodeGroupConfiguration=[{'Slots': '0-16383', 'ReplicaCount': 1}],
                                  SnapshotArns=[f'arn:aws:s3:::{bucket}/{key}'])
     group = ready(api, 'restored')
     assert group['ClusterEnabled']

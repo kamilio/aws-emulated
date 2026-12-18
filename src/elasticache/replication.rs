@@ -468,7 +468,8 @@ pub(super) async fn dispatch(
             let remote_role = role::selected(&*store.lock()?, services)?;
             #[cfg(not(feature = "discovery"))]
             let remote_role = false;
-            let (mut group, clusters) = {
+            let arns = members(input, "SnapshotArns")?;
+            let (mut group, clusters, redistribute) = {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 let inherited=super::global::parameters::inherit(&tx,ctx,input)?;
@@ -476,9 +477,9 @@ pub(super) async fn dispatch(
                 let (mut group, mut clusters) = create(&tx, ctx, input, prepared)?;
                 super::rbac::create(&tx, ctx, &mut group, &mut clusters, input)?;
                 super::global::attach(&tx, ctx, input, &mut group)?;
-                if !members(input, "SnapshotArns")?.is_empty() && group["NodeGroups"].as_array().is_some_and(|g| g.len() > 1) {
-                    return Err(Error::unsupported("ElastiCache S3 restore with shard redistribution"));
-                }
+                let redistribute = cfg!(feature = "s3")
+                    && !arns.is_empty()
+                    && (arns.len() > 1 || group["NodeGroups"].as_array().is_some_and(|g| g.len() > 1));
                 if remote_role {
                     #[cfg(feature = "discovery")]
                     role::prepare(&tx, ctx, &mut group)?;
@@ -490,6 +491,8 @@ pub(super) async fn dispatch(
                         "elasticache.amazonaws.com",
                         None,
                     )?;
+                }
+                if !remote_role && !redistribute {
                     for doc in &clusters {
                         save(&tx, ctx, "cluster", required(doc, "CacheClusterId")?, doc)?;
                     }
@@ -503,11 +506,19 @@ pub(super) async fn dispatch(
                     super::snapshots::seed_s3(&tx, caches, ctx, input, &clusters[0])?;
                 }
                 tx.commit()?;
-                (group, clusters)
+                (group, clusters, redistribute)
             };
             #[cfg(feature = "discovery")]
             if remote_role {
                 role::acquire(ctx, &mut group, services).await?;
+            }
+            if remote_role || redistribute {
+                #[cfg(feature = "s3")]
+                let mut staged = if redistribute {
+                    Some(super::redistribute::stage(store, caches, ctx, &group, &clusters, &arns).await?)
+                } else {
+                    None
+                };
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
                 network::recheck(&tx, ctx, prepared)?;
@@ -517,11 +528,15 @@ pub(super) async fn dispatch(
                     "replicationgroup",
                     required(&group, "ReplicationGroupId")?,
                 )?;
-                super::snapshots::seed_s3(&tx, caches, ctx, input, &clusters[0])?;
+                if !redistribute {
+                    super::snapshots::seed_s3(&tx, caches, ctx, input, &clusters[0])?;
+                }
                 for mut doc in clusters {
                     let name = required(&doc, "CacheClusterId")?.to_owned();
                     absent(&tx, ctx, "cluster", &name)?;
-                    doc["Local"]["ServiceRoleToken"] = group["Local"]["ServiceRoleToken"].clone();
+                    if remote_role {
+                        doc["Local"]["ServiceRoleToken"] = group["Local"]["ServiceRoleToken"].clone();
+                    }
                     save(&tx, ctx, "cluster", &name, &doc)?;
                 }
                 save(
@@ -532,9 +547,11 @@ pub(super) async fn dispatch(
                     &group,
                 )?;
                 tx.commit()?;
+                #[cfg(feature = "s3")]
+                if let Some(seed) = &mut staged {
+                    seed.commit();
+                }
             }
-            #[cfg(not(feature = "discovery"))]
-            let _ = clusters;
             let result = async {
                 bind_endpoints(caches, &group).await?;
                 for name in cluster_names(&group)? {

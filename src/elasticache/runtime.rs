@@ -833,16 +833,18 @@ impl Native {
         .await
         .map_err(|_| runtime_error("Redis topology batch timed out"))?
     }
-    pub(super) async fn keys(&mut self, slot: usize) -> Result<Vec<Vec<u8>>, Error> {
+    pub(super) async fn array(
+        &mut self,
+        args: &[impl AsRef<[u8]>],
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, Error> {
         tokio::time::timeout(Duration::from_secs(2), async {
-            let line = self
-                .send(&["CLUSTER", "GETKEYSINSLOT", &slot.to_string(), "128"])
-                .await?;
+            let line = self.send(args).await?;
             let count = line
                 .strip_prefix('*')
                 .and_then(|value| value.trim().parse::<usize>().ok())
-                .filter(|count| *count <= 128)
-                .ok_or_else(|| runtime_error("Invalid Redis slot key list"))?;
+                .filter(|count| *count <= limit)
+                .ok_or_else(|| runtime_error("Invalid Redis bulk array"))?;
             let mut keys = Vec::with_capacity(count);
             for _ in 0..count {
                 let mut line = String::new();
@@ -852,7 +854,10 @@ impl Native {
             Ok(keys)
         })
         .await
-        .map_err(|_| runtime_error("Redis slot key lookup timed out"))?
+        .map_err(|_| runtime_error("Redis array response timed out"))?
+    }
+    pub(super) async fn keys(&mut self, slot: usize) -> Result<Vec<Vec<u8>>, Error> {
+        self.array(&["CLUSTER", "GETKEYSINSLOT", &slot.to_string(), "128"], 128).await
     }
 }
 pub(super) async fn command(

@@ -480,6 +480,10 @@ fn describe_serverless(db: &Connection, ctx: &Context, input: &Value) -> Result<
     Ok(result)
 }
 
+// Native RDB files do not reliably identify their source topology.
+#[cfg(feature = "s3")]
+const CLUSTER_MODE: &str = "x-amz-meta-elasticache-cluster-mode";
+
 pub(super) async fn export(
     store: &Store,
     caches: &Caches,
@@ -590,6 +594,9 @@ pub(super) async fn export(
         let mut headers = crate::s3::delivery_headers(None, None)?;
         if !serverless {
             headers.insert("if-none-match", "*".parse().unwrap());
+            if snapshot["Local"].get("Sources").is_some() {
+                headers.insert(CLUSTER_MODE, "enabled".parse().unwrap());
+            }
         }
         let mut db = store.lock()?;
         let tx = db.transaction()?;
@@ -926,27 +933,14 @@ pub(super) fn seed_s3(
     #[cfg(feature = "s3")]
     {
         if arns.len() != 1 {
-            return Err(if input.get("ReplicationGroupId").is_some() {
-                Error::unsupported("ElastiCache S3 restore from multiple RDB files")
-            } else {
-                invalid("SnapshotArns must contain one S3 object ARN")
-            });
+            return Err(invalid("SnapshotArns must contain one S3 object ARN"));
         }
         let arn = required(
             arns.get(&1)
                 .ok_or_else(|| invalid("Missing first snapshot ARN"))?,
             "Value",
         )?;
-        let (bucket, key) = arn
-            .strip_prefix(&format!("arn:{}:s3:::", ctx.partition()))
-            .and_then(|path| path.split_once('/'))
-            .filter(|(bucket, key)| !bucket.is_empty() && !key.is_empty() && !key.contains(','))
-            .ok_or_else(|| invalid("Expected an S3 snapshot object ARN without commas"))?;
-        let bytes = crate::s3::source_object(db, ctx, bucket, key, None, usize::MAX)
-            .map_err(|e| invalid(e.message))?;
-        if !bytes.starts_with(b"REDIS") && !bytes.starts_with(b"VALKEY") {
-            return Err(invalid("Expected a Valkey or Redis RDB snapshot"));
-        }
+        let bytes = read_s3(db, ctx, arn, primary["Local"].get("Shard").is_some())?;
         // Publish before committing the cache so recovery never re-reads a mutable S3 key.
         let directory = caches.directory(primary)?.join("appendonlydir");
         private_directory(&directory).map_err(runtime_error)?;
@@ -971,4 +965,29 @@ fn publish_manifest(directory: &Path) -> Result<(), Error> {
         .and_then(|f| f.sync_all())
         .map_err(runtime_error)?;
     Ok(())
+}
+
+#[cfg(feature = "s3")]
+pub(super) fn read_s3(
+    db: &Connection,
+    ctx: &Context,
+    arn: &str,
+    clustered: bool,
+) -> Result<Vec<u8>, Error> {
+    let (bucket, key) = arn
+        .strip_prefix(&format!("arn:{}:s3:::", ctx.partition()))
+        .and_then(|path| path.split_once('/'))
+        .filter(|(bucket, key)| !bucket.is_empty() && !key.is_empty() && !key.contains(','))
+        .ok_or_else(|| invalid("Expected an S3 snapshot object ARN without commas"))?;
+    let bytes = crate::s3::source_object(db, ctx, bucket, key, None, usize::MAX)
+        .map_err(|e| invalid(e.message))?;
+    if !clustered && crate::s3::source_headers(db, bucket, key)?
+        .get(CLUSTER_MODE).is_some_and(|mode| mode == "enabled")
+    {
+        return Err(invalid("Cluster-mode backups require a cluster-mode destination"));
+    }
+    if !bytes.starts_with(b"REDIS") && !bytes.starts_with(b"VALKEY") {
+        return Err(invalid("Expected a Valkey or Redis RDB snapshot"));
+    }
+    Ok(bytes)
 }
