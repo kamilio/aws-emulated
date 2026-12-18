@@ -131,6 +131,30 @@ def test_blocked_stream_consumers_do_not_serialize_other_connections(streams):
     assert connection.xread({key: ids[-1]}, block=20) == []
 
 
+@pytest.mark.parametrize('protocol', [2, 3])
+def test_blocked_stream_readers_receive_same_new_entry_without_backlog(streams, protocol):
+    connection = streams['connect'](protocol)
+    key = '{jobs}:broadcast'
+    connection.xadd(key, {'payload': 'old backlog'})
+    native = (connection.get_redis_connection(connection.get_node_from_key(key))
+              if streams['kind'] == 'cluster' else connection)
+    readers = [streams['connect'](protocol) for _ in range(2)]
+    with ThreadPoolExecutor(max_workers=len(readers)) as pool:
+        futures = [pool.submit(reader.xread, {key: '$'}, block=10_000)
+                   for reader in readers]
+        # Wait on the owning primary so every $ cursor is fixed before appending.
+        deadline = time.monotonic() + 5
+        while native.info('clients')['blocked_clients'] != len(readers):
+            assert time.monotonic() < deadline
+            time.sleep(.02)
+        payload = b'new event\x00\xff'
+        message = connection.xadd(key, {'payload': payload})
+        entries = [(message, {b'payload': payload})]
+        expected = {key.encode(): [entries]} if protocol == 3 else [[key.encode(), entries]]
+        for future in futures:
+            assert future.result(timeout=15) == expected
+
+
 def test_pending_stream_work_survives_primary_failover(streams):
     if streams['kind'] not in ('replicated', 'cluster'):
         pytest.skip('TestFailover requires a provisioned replica')
