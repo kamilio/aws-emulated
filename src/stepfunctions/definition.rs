@@ -630,17 +630,18 @@ fn graph(definition: &Value, depth: usize, express: bool, root_jsonata: bool, ou
                     .and_then(Value::as_object)
                     .ok_or_else(|| bad("Map processor must be a workflow object"))?
                     .clone();
+                let mut child_express = express;
                 if let Some(config) = processor.remove("ProcessorConfig") {
                     if !state.contains_key("ItemProcessor") {
                         return Err(bad("Iterator cannot contain ProcessorConfig"));
                     }
                     if distributed {
+                        child_express = config["ExecutionType"] == "EXPRESS";
                         if !matches!(config["ExecutionType"].as_str(), Some("STANDARD" | "EXPRESS")) || config.as_object().is_none_or(|fields|fields.keys().any(|key|!matches!(key.as_str(),"Mode"|"ExecutionType"))) {return Err(bad("Distributed Map requires STANDARD or EXPRESS child executions"));}
                     } else if config.as_object().is_none_or(|fields| fields.keys().any(|key| key != "Mode")) || config.get("Mode").is_some_and(|mode| mode != "INLINE") {
                         return Err(Error::unsupported("Map processor configuration"));
                     }
                 }
-                let child_express = express || state["ItemProcessor"]["ProcessorConfig"]["ExecutionType"] == "EXPRESS";
                 graph(&Value::Object(processor), depth + 1, child_express, root_jsonata, &scope)?;
             }
             "Choice" => {

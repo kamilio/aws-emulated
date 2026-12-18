@@ -290,3 +290,21 @@ def test_redrive_stopped_parallel_keeps_null_result_and_restarts_wait(emulator):
     assert json.loads(finished(api, execution)['output']) == [None, 'later']
     assert [m['Body'] for m in messages(sqs, audit, count=10, wait=1)] == ['done']
     assert sum(e['type'] == 'WaitStateEntered' for e in history(api, execution)) == 2
+
+
+def test_nested_legacy_iterator_validation_and_execution(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    inner = {'StartAt': 'Copy', 'States': {'Copy': {'Type': 'Pass', 'End': True}}}
+    outer = {'StartAt': 'Row', 'States': {'Row': {'Type': 'Map', 'Iterator': inner, 'End': True}}}
+    states = {'Rows': {'Type': 'Map', 'ItemProcessor': outer, 'End': True}}
+    def validate():
+        definition = json.dumps({'StartAt': 'Rows', 'States': states})
+        return api.validate_state_machine_definition(definition=definition, type='STANDARD')['result']
+
+    assert validate() == 'OK'
+    arn = machine(api, states)['stateMachineArn']
+    inner['ProcessorConfig'] = {'Mode': 'INLINE'}
+    assert validate() == 'FAIL'
+    values = [[1, 2], [], [3]]
+    assert json.loads(finished(api, start(api, arn, values))['output']) == values
