@@ -535,6 +535,11 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS cloudfront_domain_lookup ON cloudfront_tenant_domains(domain);
             CREATE INDEX IF NOT EXISTS cloudfront_domain_tenant ON cloudfront_tenant_domains(partition,account,tenant);
+            CREATE TABLE IF NOT EXISTS cloudfront_vpc_origins(
+                partition TEXT NOT NULL, account TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,
+                document TEXT NOT NULL, etag TEXT NOT NULL, tags TEXT NOT NULL,
+                PRIMARY KEY(partition,account,id), UNIQUE(partition,account,name)
+            );
             CREATE TABLE IF NOT EXISTS cloudfront_connection_groups(
                 partition TEXT NOT NULL, account TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,
                 endpoint TEXT NOT NULL, document TEXT NOT NULL, etag TEXT NOT NULL, tags TEXT NOT NULL,

@@ -111,7 +111,9 @@ fn normalize(
         if !text(origin, "OriginPath").is_empty() && !text(origin, "OriginPath").starts_with('/') {
             return Err(invalid("OriginPath must begin with /"));
         }
-        if origin.get("CustomOriginConfig").is_some() == origin.get("S3OriginConfig").is_some() {
+        if ["CustomOriginConfig", "S3OriginConfig", "VpcOriginConfig"]
+            .iter().filter(|key| origin.get(**key).is_some()).count() != 1
+        {
             return Err(invalid(
                 "Each origin requires exactly one origin configuration",
             ));
@@ -150,7 +152,15 @@ fn normalize(
                 return Err(invalid(format!("Invalid {field}")));
             }
         }
-        if let Some(custom) = origin.get("CustomOriginConfig") {
+        if let Some(vpc) = origin.get("VpcOriginConfig") {
+            if let Some(owner) = vpc.get("OwnerAccountId")
+                && owner != &ctx.account
+            {
+                return Err(Error::unsupported("Cross-account VPC origins"));
+            }
+            vpc_origins::check(db, ctx, required(vpc, "VpcOriginId")?)?;
+        }
+        if let Some(custom) = origin.get("CustomOriginConfig").or_else(|| origin.get("VpcOriginConfig")) {
             for (field, maximum) in [("OriginReadTimeout", 120), ("OriginKeepaliveTimeout", 300)] {
                 if let Some(value) = custom.get(field)
                     && !number(value).is_some_and(|n| (1..=maximum).contains(&n))
@@ -167,6 +177,8 @@ fn normalize(
                     "ResponseCompletionTimeout must be zero or at least OriginReadTimeout",
                 ));
             }
+        }
+        if let Some(custom) = origin.get("CustomOriginConfig") {
             if !matches!(
                 text(custom, "OriginProtocolPolicy"),
                 "http-only" | "https-only" | "match-viewer"
@@ -621,6 +633,9 @@ pub(super) fn dispatch(
     if matches!(segments[0], "connection-group" | "connection-groups") {
         return connection_groups::dispatch(db, ctx, method, &segments, query, headers, &input);
     }
+    if segments[0] == "vpc-origin" {
+        return vpc_origins::dispatch(db, ctx, method, &segments, query, headers, &input);
+    }
     if segments[0] == "anycast-ip-list" {
         return anycast::dispatch(db, ctx, method, &segments, query, headers, &input);
     }
@@ -712,6 +727,11 @@ pub(super) fn dispatch(
                 result,
             ))
         }
+        ("GET", ["distributionsByVpcOriginId", id]) => {
+            vpc_origins::check(db, ctx, id)?;
+            let ids = vpc_origins::distributions(db, ctx, id, text(query, "Marker"), page_size(query)? + 2)?;
+            Ok(Output::new("DistributionIdList", page(ids, query)?))
+        }
         ("GET", ["distribution"] | ["distributionsByConnectionMode", _]) => {
             let mode = segments.get(1).copied();
             if !matches!(mode, None | Some("direct" | "tenant-only")) {
@@ -766,6 +786,7 @@ pub(super) fn dispatch(
             let table = match kind {
                 "distribution" => "cloudfront_distributions",
                 "anycast-ip-list" => "cloudfront_anycast",
+                "vpcorigin" => "cloudfront_vpc_origins",
                 "connection-group" => "cloudfront_connection_groups",
                 "distribution-tenant" => "cloudfront_tenants",
                 _ => return Err(missing()),

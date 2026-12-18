@@ -967,7 +967,16 @@ async fn fetch_origin(
             )
             .await?
         } else {
-            let custom = &origin["CustomOriginConfig"];
+            let endpoint;
+            let custom = if let Some(vpc) = origin.get("VpcOriginConfig") {
+                if !text(origin, "DomainName").parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+                    return Err(Error::unsupported("VPC origin delivery requires a loopback IP"));
+                }
+                endpoint = vpc_origins::load(&*store.lock()?, ctx, required(vpc, "VpcOriginId")?)?.0;
+                &endpoint["VpcOriginEndpointConfig"]
+            } else {
+                &origin["CustomOriginConfig"]
+            };
             let tls = text(custom, "OriginProtocolPolicy") == "https-only"
                 || https && text(custom, "OriginProtocolPolicy") == "match-viewer";
             let port = number(&custom[if tls { "HTTPSPort" } else { "HTTPPort" }])

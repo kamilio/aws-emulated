@@ -57,6 +57,7 @@ fn member(parent: &str, key: &str) -> Option<&'static str> {
         "KeyGroupConfig" => "PublicKey",
         "KeyValueStoreAssociations" => "KeyValueStoreAssociation",
         "DistributionList" => "DistributionSummary",
+        "VpcOriginList" => "VpcOriginSummary",
         "DistributionIdList" => "DistributionId",
         "AnycastIpListCollection" => "AnycastIpListSummary",
         "RealtimeLogConfigs" => "RealtimeLogConfig",

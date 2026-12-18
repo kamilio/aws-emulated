@@ -47,7 +47,7 @@ pub(super) async fn request(
 ) -> Result<Response, Error> {
     let connect = Duration::from_secs(number(&origin["ConnectionTimeout"]).unwrap_or(10));
     let read = Duration::from_secs(
-        number(&origin["CustomOriginConfig"]["OriginReadTimeout"]).unwrap_or(30),
+        number(&origin.get("VpcOriginConfig").unwrap_or(&origin["CustomOriginConfig"])["OriginReadTimeout"]).unwrap_or(30),
     );
     let completion = number(&origin["ResponseCompletionTimeout"])
         .filter(|n| *n > 0)

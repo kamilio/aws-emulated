@@ -315,3 +315,25 @@ def test_invalid_timeouts_preserve_saved_configuration(emulator, backends):
     cfg['Origins']['Items'][0]['ResponseCompletionTimeout'] = 0
     api.update_distribution(Id=dist,IfMatch=created['ETag'],DistributionConfig=cfg)
     assert request(endpoint,dist)[0] == 200
+
+
+def test_vpc_origin_follows_endpoint_port_and_fails_over(emulator, backends):
+    _, endpoint, _ = emulator()
+    api = client(endpoint, key='111111111111')
+    primary, secondary = backends
+    target = dict(Name='local-app', Arn='arn:aws:ec2:us-east-1:111111111111:instance/i-0123456789abcdef0',
+                  HTTPPort=primary[0], HTTPSPort=443, OriginProtocolPolicy='http-only')
+    created = api.create_vpc_origin(VpcOriginEndpointConfig=target)
+    origin_id = created['VpcOrigin']['Id']
+    cfg = configuration(primary[0], secondary[0])
+    origin = cfg['Origins']['Items'][0]
+    del origin['CustomOriginConfig']
+    origin['VpcOriginConfig'] = dict(VpcOriginId=origin_id, OriginReadTimeout=5)
+    dist = api.create_distribution(DistributionConfig=cfg)['Distribution']['Id']
+    assert request(endpoint, dist, '/before')[2] == b'primary/before'
+    primary[1]['/failover'] = {'status': 503}
+    assert request(endpoint, dist, '/failover')[2] == b'secondary/failover'
+    target['HTTPPort'] = secondary[0]
+    api.update_vpc_origin(Id=origin_id, IfMatch=created['ETag'], VpcOriginEndpointConfig=target)
+    assert request(endpoint, dist, '/after')[2] == b'secondary/after'
+    assert [row[1] for row in primary[2]] == ['/before', '/failover']

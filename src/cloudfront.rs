@@ -27,6 +27,7 @@ mod signed;
 mod tenants;
 mod tls;
 mod transport;
+mod vpc_origins;
 mod websocket;
 pub use serving::{middleware, middleware_discovered, request as serve};
 pub use tls::{Viewer, bind as bind_viewer};
