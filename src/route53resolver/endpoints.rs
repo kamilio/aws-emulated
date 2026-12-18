@@ -6,7 +6,7 @@ fn local(store: &Store) -> Result<bool, Error> {
         |r| r.get(0),
     )?)
 }
-fn source(store: &Store, services: Option<&Discovery>) -> Result<String, Error> {
+pub(super) fn source(store: &Store, services: Option<&Discovery>) -> Result<String, Error> {
     if local(store)? {
         return Ok("local".into());
     }
@@ -27,7 +27,7 @@ fn source(store: &Store, services: Option<&Discovery>) -> Result<String, Error> 
     }
     Ok("remote".into())
 }
-async fn call(
+pub(super) async fn call(
     _store: &Store,
     ctx: &Context,
     services: Option<&Discovery>,

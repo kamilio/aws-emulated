@@ -112,6 +112,7 @@ pub async fn resolve(
     ctx: &Context,
     vpc: &str,
     request: &Message,
+    services: Option<&Discovery>,
 ) -> Result<Option<Message>, Error> {
     if !valid(request) {
         return Err(invalid("DNS packet must contain one ordinary IN query"));
@@ -135,6 +136,55 @@ pub async fn resolve(
         {
             specificity = suffix.len();
             selected = Some(rule);
+        }
+    }
+    let question = &request.queries[0];
+    if question.query_type == RecordType::PTR
+        && let Ok(net) = question.name.parse_arpa_name()
+        && net.addr().is_ipv4()
+        && net.prefix_len() == 32
+        && {
+            let db = store.lock()?;
+            config::autodefined_reverse_enabled(&db, ctx, vpc)?
+        }
+    {
+        let data = endpoints::call(
+            store,
+            ctx,
+            services,
+            &endpoints::source(store, services)?,
+            "ReadResolverVpc",
+            &json!({"VpcId":vpc,"ReverseAddress":net.addr()}),
+        )
+        .await?;
+        // A /20 network has one reverse zone per /24. Explicit rules
+        // at the same zone or a more specific name take precedence.
+        if let Some(prefix) = data["PrefixLength"].as_u64()
+            && selected.as_ref().is_none_or(|rule| {
+                text(rule, "DomainName")
+                    .trim_end_matches('.')
+                    .split('.')
+                    .count()
+                    < 2 + prefix.div_ceil(8) as usize
+            })
+        {
+            use hickory_proto::rr::{Name, RData, Record, rdata::PTR};
+            let mut reply = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            reply.queries = request.queries.clone();
+            reply.metadata.recursion_desired = request.metadata.recursion_desired;
+            reply.metadata.recursion_available = true;
+            if let Some(host) = data["Hostname"].as_str() {
+                let target = Name::from_ascii(format!("{host}."))
+                    .map_err(|e| Error::internal(e.to_string()))?;
+                reply.answers.push(Record::from_rdata(
+                    question.name.clone(),
+                    60,
+                    RData::PTR(PTR(target)),
+                ));
+            } else {
+                reply.metadata.response_code = ResponseCode::NXDomain;
+            }
+            return Ok(Some(reply));
         }
     }
     let Some(rule) = selected.filter(|r| r["RuleType"] == "FORWARD") else {
@@ -173,8 +223,9 @@ pub async fn handle(
     ctx: &Context,
     action: &str,
     input: &Value,
+    services: Option<&Discovery>,
 ) -> Result<Value, Error> {
-    dispatch(store, ctx, action, input, true).await
+    dispatch(store, ctx, action, input, true, services).await
 }
 
 pub(crate) async fn dispatch(
@@ -183,6 +234,7 @@ pub(crate) async fn dispatch(
     action: &str,
     input: &Value,
     forwarded: bool,
+    services: Option<&Discovery>,
 ) -> Result<Value, Error> {
     let vpc = required(input, "VpcId")?;
     match action {
@@ -227,7 +279,7 @@ pub(crate) async fn dispatch(
             } else {
                 None
             };
-            let reply = match resolve(store, ctx, vpc, &request).await {
+            let reply = match resolve(store, ctx, vpc, &request, services).await {
                 Ok(reply) => reply,
                 Err(_) if association.is_some() && valid(&request) => {
                     let mut failed = Message::error_msg(

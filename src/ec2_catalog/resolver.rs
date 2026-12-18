@@ -26,9 +26,51 @@ pub async fn handle(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if action == "ListResolverVpcs" {
+        let db = store.lock()?;
+        let mut stmt = db.prepare_cached("SELECT id FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='vpc' AND (?3 IS NULL OR id=?3) ORDER BY id")?;
+        let ids = stmt
+            .query_map(
+                params![ctx.account, ctx.region, input["VpcId"].as_str()],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(json!({"VpcIds":ids}));
+    }
     if action == "ReadResolverVpc" {
         let db = store.lock()?;
         let vpc = load(&db, ctx, "vpc", required(input, "VpcId")?).map_err(owner_error)?;
+        if let Some(address) = input["ReverseAddress"].as_str() {
+            let ip = address
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| invalid("Invalid reverse address"))?;
+            let id = required(input, "VpcId")?;
+            if !dns_enabled(&db, &ctx.account, &ctx.region, id)? {
+                return Ok(json!({}));
+            }
+            let prefix = vpc["cidrBlockAssociationSet"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["cidrBlockState"]["state"] == "associated")
+                .filter_map(|item| item["cidrBlock"].as_str())
+                .chain(vpc["cidrBlock"].as_str())
+                .filter_map(|cidr| cidr.parse::<Ipv4Net>().ok())
+                .filter(|net| net.contains(&ip))
+                .map(|net| net.prefix_len())
+                .max();
+            let Some(prefix) = prefix else {
+                return Ok(json!({}));
+            };
+            let assigned:bool = db.prepare_cached("SELECT EXISTS(
+                SELECT 1 FROM ec2_resources e,json_each(e.document,'$.privateIpAddressesSet') a
+                WHERE e.account=?1 AND e.region=?2 AND e.kind='network-interface'
+                AND json_extract(e.document,'$.vpcId')=?3 AND json_extract(a.value,'$.privateIpAddress')=?4
+            )")?.query_row(params![ctx.account,ctx.region,id,address],|r|r.get(0))?;
+            return Ok(
+                json!({"PrefixLength":prefix,"Hostname":assigned.then(|| private_dns(address,&ctx.region))}),
+            );
+        }
         return Ok(json!({"VpcId":vpc["vpcId"],"OwnerId":ctx.account}));
     }
     if !matches!(

@@ -1,5 +1,6 @@
 //! Regional Route 53 Resolver resources, DNS rules and independently owned endpoints.
 mod endpoints;
+mod config;
 mod query_logs;
 mod query_s3;
 mod query_firehose;
@@ -370,6 +371,9 @@ pub async fn handle(
     input: &Value,
     services: Option<&Discovery>,
 ) -> Result<Value, Error> {
+    if matches!(action, "GetResolverConfig" | "ListResolverConfigs" | "UpdateResolverConfig") {
+        return config::handle(store, ctx, action, input, services).await;
+    }
     if action == "CreateResolverQueryLogConfig" {
         return query_logs::create(store, ctx, input, services).await;
     }

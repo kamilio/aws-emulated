@@ -9,6 +9,7 @@ fn owner(
     services: Option<&Discovery>,
     ctx: &Context,
     vpc: &str,
+    reverse: bool,
 ) -> Result<Option<String>, Error> {
     let db = store.lock()?;
     let old: Option<String> = db
@@ -26,7 +27,7 @@ fn owner(
         [],
         |r| r.get(0),
     )?;
-    if local {
+    if local && !reverse {
         let associated:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM resolver_resources WHERE account=?1 AND region=?2 AND kind='association' AND json_extract(document,'$.VPCId')=?3)",params![ctx.account,ctx.region,vpc],|r|r.get(0))?;
         if !associated {
             return Ok(None);
@@ -71,14 +72,15 @@ async fn call(
     vpc: &(String, String),
     action: &str,
     input: &Value,
+    reverse: bool,
 ) -> Result<Option<Value>, Error> {
     let ctx = context(account, vpc);
-    let Some(owner) = owner(store, services, &ctx, &vpc.1)? else {
+    let Some(owner) = owner(store, services, &ctx, &vpc.1, reverse)? else {
         return Ok(None);
     };
     if owner == "local" {
         #[cfg(feature = "route53resolver")]
-        return crate::route53resolver::dns::dispatch(store, &ctx, action, input, false)
+        return crate::route53resolver::dns::dispatch(store, &ctx, action, input, false, services)
             .await
             .map(Some);
         #[cfg(not(feature = "route53resolver"))]
@@ -131,6 +133,7 @@ pub(super) async fn reply(
         vpc,
         "ResolveVpcQuery",
         &json!({"VpcId":vpc.1,"Packet":packet,"DeferLog":true}),
+        request.queries[0].query_type == RecordType::PTR,
     )
     .await?
     else {
@@ -175,7 +178,15 @@ pub(super) async fn record(
         if !matches!(
             tokio::time::timeout(
                 Duration::from_millis(250),
-                call(store, services, account, vpc, "RecordVpcAnswer", &input)
+                call(
+                    store,
+                    services,
+                    account,
+                    vpc,
+                    "RecordVpcAnswer",
+                    &input,
+                    false
+                )
             )
             .await,
             Ok(Ok(Some(_)))
@@ -212,6 +223,7 @@ pub(super) async fn domains(
         vpc,
         "GetVpcResolverDomains",
         &json!({"VpcId":vpc.1}),
+        false,
     )
     .await?
     else {
@@ -607,6 +619,29 @@ mod tests {
             .unwrap()
             .is_none()
         );
+        // Even without a rule association, the VPC's own reverse zone
+        // must reach Resolver through the listener's local owner path.
+        {
+            let db = store.lock().unwrap();
+            db.execute("UPDATE ec2_resources SET document=json_set(document,'$.cidrBlock','10.87.0.0/16'), attributes=?1 WHERE kind='vpc' AND id='vpc-one'",
+                [json!({"enableDnsSupport":true,"enableDnsHostnames":true}).to_string()]).unwrap();
+            crate::ec2_catalog::save(&db, &ctx, "network-interface", "eni-one",
+                &json!({"vpcId":"vpc-one","privateIpAddressesSet":[{"privateIpAddress":"10.87.1.12"}]})).unwrap();
+        }
+        let mut reverse = Message::new(43, MessageType::Query, OpCode::Query);
+        reverse.metadata.recursion_desired = true;
+        reverse.queries.push(Query::query(
+            Name::from_ascii("12.1.87.10.in-addr.arpa.").unwrap(),
+            RecordType::PTR,
+        ));
+        udp.send(&reverse.to_vec().unwrap()).await.unwrap();
+        let length = tokio::time::timeout(Duration::from_secs(3), udp.recv(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let ptr = Message::from_vec(&buffer[..length]).unwrap();
+        assert_eq!(ptr.queries, reverse.queries);
+        assert_eq!(ptr.answers[0].data.to_string(), "ip-10-87-1-12.ec2.internal.");
         let root = crate::route53resolver::handle(
             &store,
             &ctx,

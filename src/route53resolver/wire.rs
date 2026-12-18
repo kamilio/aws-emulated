@@ -45,7 +45,7 @@ pub async fn http(
             .get("x-amz-target")
             .is_some_and(|v| v.as_bytes().starts_with(b"AwsEmulatedResolver."))
         {
-            return dns::handle(store, &ctx, action, &input).await;
+            return dns::handle(store, &ctx, action, &input, services).await;
         }
         handle(store, &ctx, action, &input, services).await
     }
