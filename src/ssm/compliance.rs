@@ -270,6 +270,178 @@ fn filter(input: &Value, values: &mut Vec<Value>, items: bool) -> Result<(), Err
     Ok(())
 }
 
+fn reports(db: &Connection, scoped: bool) -> Result<rusqlite::CachedStatement<'_>, Error> {
+    Ok(db.prepare_cached(if scoped {
+        "SELECT resource,kind,document FROM ssm_compliance WHERE account=?1 AND region=?2 AND resource=?3 ORDER BY kind,association"
+    }else{
+        "SELECT resource,kind,document FROM ssm_compliance WHERE account=?1 AND region=?2 AND ?3 IS NULL ORDER BY resource,kind,association"
+    })?)
+}
+
+fn report_row(row: &rusqlite::Row<'_>) -> Result<(String, String, Value), Error> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        serde_json::from_str(&row.get::<_, String>(2)?)?,
+    ))
+}
+
+const ITEM_DETAILS: [&str; 12] = [
+    "DocumentName",
+    "DocumentVersion",
+    "Classification",
+    "PatchBaselineId",
+    "PatchSeverity",
+    "PatchState",
+    "PatchGroup",
+    "InstalledTime",
+    "InstallOverrideList",
+    "DetailedText",
+    "DetailedLink",
+    "CVEIds",
+];
+const COUNT_SEVERITIES: [&str; 6] = [
+    "Critical",
+    "High",
+    "Medium",
+    "Low",
+    "Informational",
+    "Unspecified",
+];
+
+pub(super) fn schema(name: &str) -> Value {
+    let mut attributes: Vec<Value> = [
+        "ComplianceType",
+        "ExecutionId",
+        "ExecutionType",
+        "ExecutionTime",
+    ]
+    .into_iter()
+    .map(|key| json!({"Name":key,"DataType":"string"}))
+    .collect();
+    let fields: &[&str] = if name == "AWS:ComplianceItem" {
+        &["Id", "Title", "Status", "Severity"]
+    } else {
+        &["PatchGroup", "PatchBaselineId", "Status", "OverallSeverity"]
+    };
+    attributes.extend(
+        fields
+            .iter()
+            .map(|key| json!({"Name":key,"DataType":"string"})),
+    );
+    if name == "AWS:ComplianceItem" {
+        attributes.extend(
+            ITEM_DETAILS
+                .iter()
+                .map(|key| json!({"Name":key,"DataType":"string"})),
+        );
+    } else {
+        for prefix in ["Compliant", "NonCompliant"] {
+            for severity in COUNT_SEVERITIES {
+                attributes
+                    .push(json!({"Name":format!("{prefix}{severity}Count"),"DataType":"number"}));
+            }
+        }
+    }
+    json!({"TypeName":name,"Version":"1.0","Attributes":attributes})
+}
+
+fn execution_time(value: &Value) -> Result<String, Error> {
+    let time = value
+        .as_f64()
+        .ok_or_else(|| bad("Invalid execution time"))?;
+    chrono::DateTime::from_timestamp_millis((time * 1000.0) as i64)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        .ok_or_else(|| bad("Invalid execution time"))
+}
+
+pub(super) fn inventory(
+    db: &Connection,
+    ctx: &Context,
+    id: &str,
+    name: &str,
+) -> Result<Option<Value>, Error> {
+    let mut stmt = reports(db, true)?;
+    let mut latest: Option<f64> = None;
+    let mut content = Vec::new();
+    let mut summaries = BTreeMap::<String, (summary::Counts, Value)>::new();
+    for row in stmt.query_and_then(params![ctx.account, ctx.region, id], report_row)? {
+        let (_, kind, report) = row?;
+        let time = report["ExecutionSummary"]["ExecutionTime"].as_f64();
+        if time > latest {
+            latest = time;
+        }
+        if name == "AWS:ComplianceSummary" {
+            let (counts, latest) = summaries.entry(kind).or_default();
+            counts.report(&report);
+            if report["ExecutionSummary"]["ExecutionTime"].as_f64()
+                > latest["ExecutionSummary"]["ExecutionTime"].as_f64()
+            {
+                *latest = report;
+            }
+            continue;
+        }
+        let executed = execution_time(&report["ExecutionSummary"]["ExecutionTime"])?;
+        for item in report["Items"].as_array().unwrap() {
+            let mut row = json!({"ComplianceType":kind});
+            for key in ["Id", "Title", "Status", "Severity"] {
+                if let Some(value) = item.get(key).filter(|v| v.is_string()) {
+                    row[key] = value.clone();
+                }
+            }
+            for key in ITEM_DETAILS {
+                if let Some(value) = item["Details"].get(key).filter(|v| v.is_string()) {
+                    row[key] = value.clone();
+                }
+            }
+            row["ExecutionTime"] = json!(executed);
+            for key in ["ExecutionId", "ExecutionType"] {
+                if let Some(value) = report["ExecutionSummary"]
+                    .get(key)
+                    .filter(|v| v.is_string())
+                {
+                    row[key] = value.clone();
+                }
+            }
+            content.push(row);
+        }
+    }
+    let Some(time) = latest else { return Ok(None) };
+    let capture = execution_time(&json!(time))?;
+    for (kind, (counts, report)) in summaries {
+        let summary = counts.resource(&kind, id);
+        let mut row = json!({"ComplianceType":kind,"Status":summary["Status"],"OverallSeverity":summary["OverallSeverity"],
+            "ExecutionTime":execution_time(&summary["ExecutionSummary"]["ExecutionTime"])?});
+        for key in ["ExecutionId", "ExecutionType"] {
+            if let Some(value) = summary["ExecutionSummary"]
+                .get(key)
+                .filter(|v| v.is_string())
+            {
+                row[key] = value.clone();
+            }
+        }
+        for key in ["PatchGroup", "PatchBaselineId"] {
+            if let Some(value) = report["Items"][0]["Details"]
+                .get(key)
+                .filter(|v| v.is_string())
+            {
+                row[key] = value.clone();
+            }
+        }
+        for prefix in ["Compliant", "NonCompliant"] {
+            for severity in COUNT_SEVERITIES {
+                row[format!("{prefix}{severity}Count")] = json!(summary
+                    [format!("{prefix}Summary")]["SeveritySummary"][format!("{severity}Count")]
+                .to_string());
+            }
+        }
+        content.push(row);
+    }
+    Ok(Some(
+        json!({"TypeName":name,"SchemaVersion":"1.0","CaptureTime":capture,"Content":content}),
+    ))
+}
+
 pub(super) fn handle(
     db: &Connection,
     ctx: &Context,
@@ -296,15 +468,12 @@ pub(super) fn handle(
     } else {
         None
     };
-    let mut stmt=db.prepare("SELECT resource,kind,document FROM ssm_compliance WHERE account=?1 AND region=?2 AND (?3 IS NULL OR resource=?3) ORDER BY resource,kind,association")?;
-    let mut rows = stmt.query(params![ctx.account, ctx.region, id])?;
     let items = action == "ListComplianceItems";
     let mut summaries = BTreeMap::<(String, String), summary::Counts>::new();
     let mut values = Vec::new();
-    while let Some(row) = rows.next()? {
-        let resource: String = row.get(0)?;
-        let kind: String = row.get(1)?;
-        let mut report: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+    let mut stmt = reports(db, id.is_some())?;
+    for row in stmt.query_and_then(params![ctx.account, ctx.region, id], report_row)? {
+        let (resource, kind, mut report) = row?;
         if !items {
             summaries
                 .entry((kind, resource))

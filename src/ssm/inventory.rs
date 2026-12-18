@@ -1,5 +1,6 @@
 //! Local managed-node inventory. Each upload replaces a node's item of that type.
 use super::*;
+mod aggregate;
 
 fn kind(value: &Value) -> Result<&str, Error> {
     value["TypeName"]
@@ -170,12 +171,22 @@ fn filters<'a>(
         })
         .collect()
 }
-fn matches(row: &Value, field: &str, op: &str, values: &[Value]) -> bool {
+fn matches(ty: &str, row: &Value, field: &str, op: &str, values: &[Value]) -> bool {
     let Some(actual) = row[field].as_str() else {
         return false;
     };
     let found = values.iter().any(|v| {
         let expected = v.as_str().unwrap();
+        if ty == "AWS:ComplianceSummary"
+            && field.ends_with("Count")
+            && matches!(op, "GreaterThan" | "LessThan")
+        {
+            return actual
+                .parse::<i64>()
+                .ok()
+                .zip(expected.parse::<i64>().ok())
+                .is_some_and(|(a, b)| if op == "GreaterThan" { a > b } else { a < b });
+        }
         match op {
             "Exists" => true,
             "BeginWith" => actual.starts_with(expected),
@@ -212,16 +223,12 @@ fn entries(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error
     let id = node(input)?;
     let name = kind(input)?;
     let filters = filters(input, name)?;
-    let raw:Option<String>=db.query_row("SELECT document FROM ssm_inventory WHERE account=?1 AND region=?2 AND instance=?3 AND kind=?4",params![ctx.account,ctx.region,id,name],|r|r.get(0)).optional()?;
-    let mut doc = match raw {
-        Some(raw) => serde_json::from_str(&raw)?,
-        None => json!({"TypeName":name,"Content":[]}),
-    };
+    let mut doc = load(db, ctx, id, name)?.unwrap_or_else(|| json!({"TypeName":name,"Content":[]}));
     let mut rows = std::mem::take(doc["Content"].as_array_mut().unwrap());
     rows.retain(|row| {
         filters
             .iter()
-            .all(|&(ty, k, op, values)| ty == name && matches(row, k, op, values))
+            .all(|&(ty, k, op, values)| ty == name && matches(ty, row, k, op, values))
     });
     let mut result = page(ctx, "ListInventoryEntries", input, rows, "Entries")?;
     result["InstanceId"] = json!(id);
@@ -232,9 +239,70 @@ fn entries(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error
     }
     Ok(result)
 }
+const COMPLIANCE: [&str; 2] = ["AWS:ComplianceItem", "AWS:ComplianceSummary"];
+
+fn ids(db: &Connection, ctx: &Context, name: &str) -> Result<Vec<String>, Error> {
+    let sql = if COMPLIANCE.contains(&name) {
+        "SELECT instance FROM ssm_inventory WHERE account=?1 AND region=?2 AND kind=?3
+         UNION SELECT resource FROM ssm_compliance WHERE account=?1 AND region=?2 ORDER BY 1"
+    } else {
+        "SELECT instance FROM ssm_inventory WHERE account=?1 AND region=?2 AND kind=?3 ORDER BY instance"
+    };
+    let mut stmt = db.prepare_cached(sql)?;
+    Ok(stmt
+        .query_map(params![ctx.account, ctx.region, name], |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+fn load(db: &Connection, ctx: &Context, id: &str, name: &str) -> Result<Option<Value>, Error> {
+    if COMPLIANCE.contains(&name) {
+        if let Some(doc) = compliance::inventory(db, ctx, id, name)? {
+            return Ok(Some(doc));
+        }
+    }
+    let mut lookup=db.prepare_cached("SELECT document FROM ssm_inventory WHERE account=?1 AND region=?2 AND instance=?3 AND kind=?4")?;
+    let raw = lookup
+        .query_row(params![ctx.account, ctx.region, id, name], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?;
+    raw.map(|r| serde_json::from_str(&r).map_err(Error::from))
+        .transpose()
+}
+
+fn filtered_ids(
+    db: &Connection,
+    ctx: &Context,
+    input: &Value,
+    name: &str,
+) -> Result<Vec<String>, Error> {
+    let filters = filters(input, name)?;
+    if filters.is_empty() {
+        return ids(db, ctx, name);
+    }
+    let types = filters.iter().map(|f| f.0).collect::<BTreeSet<_>>();
+    let mut selected = Vec::new();
+    'nodes: for id in ids(db, ctx, name)? {
+        for &ty in &types {
+            let Some(doc) = load(db, ctx, &id, ty)? else {
+                continue 'nodes;
+            };
+            if !doc["Content"].as_array().unwrap().iter().any(|row| {
+                filters
+                    .iter()
+                    .all(|&(t, k, op, v)| t != ty || matches(t, row, k, op, v))
+            }) {
+                continue 'nodes;
+            }
+        }
+        selected.push(id);
+    }
+    Ok(selected)
+}
+
 fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
     if input.get("Aggregators").is_some() {
-        return Err(Error::unsupported("Inventory aggregators"));
+        return aggregate::get(db, ctx, input);
     }
     let name = match input.get("ResultAttributes") {
         None => "AWS:InstanceInformation",
@@ -247,42 +315,16 @@ fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
             })?[0],
         )?,
     };
-    let filters = filters(input, name)?;
-    // Page node IDs before loading result documents. An item can contain 10,000 entries.
-    let mut stmt=db.prepare("SELECT instance FROM ssm_inventory WHERE account=?1 AND region=?2 AND kind=?3 ORDER BY instance")?;
-    let mut rows = stmt.query(params![ctx.account, ctx.region, name])?;
-    let mut lookup=db.prepare_cached("SELECT document FROM ssm_inventory WHERE account=?1 AND region=?2 AND instance=?3 AND kind=?4")?;
-    let mut load = |id: &str, ty: &str| -> Result<Option<Value>, Error> {
-        let raw = lookup
-            .query_row(params![ctx.account, ctx.region, id, ty], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?;
-        raw.map(|r| serde_json::from_str(&r).map_err(Error::from))
-            .transpose()
-    };
-    let mut ids = Vec::new();
-    'nodes: while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        for &(ty, field, op, values) in &filters {
-            let Some(data) = load(&id, ty)? else {
-                continue 'nodes;
-            };
-            if !data["Content"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| matches(entry, field, op, values))
-            {
-                continue 'nodes;
-            }
-        }
-        ids.push(Value::String(id));
-    }
+    // Page node IDs before loading result documents.
+    let ids = filtered_ids(db, ctx, input, name)?
+        .into_iter()
+        .map(Value::String)
+        .collect();
     let mut result = page(ctx, "GetInventory", input, ids, "Entities")?;
     for entity in result["Entities"].as_array_mut().unwrap() {
         let id = entity.as_str().unwrap();
-        let doc = load(id, name)?.ok_or_else(|| Error::internal("Missing inventory item"))?;
+        let doc =
+            load(db, ctx, id, name)?.ok_or_else(|| Error::internal("Missing inventory item"))?;
         *entity = json!({"Id":id,"Data":{(name):doc}});
     }
     Ok(result)
@@ -389,13 +431,15 @@ pub(super) fn handle(
             page(ctx, action, input, rows, "InventoryDeletions")
         }
         "GetInventorySchema" => {
-            if input["Aggregator"] == true || input["SubType"] == true {
-                return Err(Error::unsupported(
-                    "Inventory schema aggregators and subtypes",
-                ));
+            if input["SubType"] == true {
+                return Err(Error::unsupported("Inventory schema subtypes"));
             }
             if input["MaxResults"].as_u64().is_some_and(|n| n < 50) {
                 return Err(invalid("MaxResults must be at least 50"));
+            }
+            let requested = input["TypeName"].as_str();
+            if input["Aggregator"] == true {
+                return page(ctx, action, input, aggregate::schemas(requested), "Schemas");
             }
             let mut stmt=db.prepare("SELECT kind,version,attributes FROM ssm_inventory_schemas WHERE account=?1 AND region=?2 AND (?3 IS NULL OR kind=?3) ORDER BY kind,version")?;
             let mut rows =
@@ -409,6 +453,21 @@ pub(super) fn handle(
                     .map(|name| json!({"Name":name,"DataType":"string"}))
                     .collect::<Vec<_>>();
                 schemas.push(json!({"TypeName":row.get::<_,String>(0)?,"Version":row.get::<_,String>(1)?,"Attributes":attributes}));
+            }
+            if requested.is_some()
+                || db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ssm_compliance WHERE account=?1 AND region=?2)",
+                    params![ctx.account, ctx.region],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                for name in COMPLIANCE {
+                    if requested.is_none_or(|q| q == name) {
+                        schemas.retain(|s| s["TypeName"] != name || s["Version"] != "1.0");
+                        schemas.push(compliance::schema(name));
+                    }
+                }
+                schemas.sort_by_key(|s| s["TypeName"].to_string());
             }
             page(ctx, action, input, schemas, "Schemas")
         }
