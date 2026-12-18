@@ -1904,7 +1904,7 @@ fn selected(
             "instance-match-criteria" if kind == "capacity-reservation" => "instanceMatchCriteria",
             "tenancy" if kind == "capacity-reservation" => "tenancy",
             "end-date-type" if kind == "capacity-reservation" => "endDateType",
-            "outpost-arn" if kind == "capacity-reservation" => "outpostArn",
+            "outpost-arn" if matches!(kind, "capacity-reservation" | "subnet" | "network-interface") => "outpostArn",
             "launch-template-id" => "launchTemplateId",
             "launch-template-name" => "launchTemplateName",
             "image-id" => "imageId",
@@ -2455,6 +2455,12 @@ fn create_subnet(
     }
     let id = new_id("subnet");
     let mut subnet = json!({"subnetId":id,"subnetArn":format!("arn:{}:ec2:{}:{}:subnet/{}",ctx.partition(),ctx.region,ctx.account,id),"vpcId":vpc_id,"state":"available","cidrBlock":range.to_string(),"availableIpAddressCount":(1u64<<(32-range.prefix_len()))-5,"availabilityZone":zone,"availabilityZoneId":zone_id(&zone),"ownerId":ctx.account,"defaultForAz":is_default,"mapPublicIpOnLaunch":is_default,"assignIpv6AddressOnCreation":false,"ipv6Native":false,"enableDns64":false,"tagSet":tags(input,"subnet")?,"privateDnsNameOptionsOnLaunch":{"hostnameType":"ip-name","enableResourceNameDnsARecord":false,"enableResourceNameDnsAAAARecord":false}});
+    if let Some(arn) = input.get("OutpostArn") {
+        if !arn.as_str().is_some_and(|arn| ctx.owns_outpost_arn(arn)) {
+            return Err(invalid("Invalid subnet OutpostArn for this account and region"));
+        }
+        subnet["outpostArn"] = arn.clone();
+    }
     if input["Ipv6Native"]
         .as_str()
         .map(boolean)

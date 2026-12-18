@@ -118,7 +118,7 @@ pub async fn handle(
         return Ok(json!({}));
     }
     if action == "UpdateResolverNetwork" {
-        let (_, response, released) = old.ok_or_else(|| {
+        let (original, response, released) = old.ok_or_else(|| {
             Error::new(
                 "ResourceNotFoundException",
                 "Resolver network does not exist",
@@ -130,6 +130,7 @@ pub async fn handle(
                 "Resolver network ownership has been released",
             ));
         }
+        let original: Value = serde_json::from_str(&original)?;
         let mut response: Value = serde_json::from_str(&response)?;
         let change = required(input, "ChangeId")?;
         if response["ChangeId"] == change {
@@ -164,6 +165,9 @@ pub async fn handle(
             }
             let subnet =
                 load(&tx, ctx, "subnet", required(address, "SubnetId")?).map_err(owner_error)?;
+            if subnet["outpostArn"] != original["OutpostArn"] {
+                return Err(invalid("Subnet and endpoint Outpost must match"));
+            }
             if subnet["vpcId"] != response["HostVPCId"] {
                 return Err(invalid("Endpoint subnets must belong to one VPC"));
             }
@@ -233,6 +237,9 @@ pub async fn handle(
     for address in addresses {
         let subnet =
             load(&tx, ctx, "subnet", required(address, "SubnetId")?).map_err(owner_error)?;
+        if subnet["outpostArn"] != network["OutpostArn"] {
+            return Err(invalid("Subnet and endpoint Outpost must match"));
+        }
         if !vpc.is_empty() && subnet["vpcId"] != vpc {
             return Err(invalid("Endpoint subnets must belong to one VPC"));
         }

@@ -276,6 +276,14 @@ impl Context {
         (names, suffix)
     }
 
+    #[cfg(any(feature = "ec2", feature = "route53resolver"))]
+    pub fn owns_outpost_arn(&self, arn: &str) -> bool {
+        let prefix = format!("arn:{}:outposts:{}:{}:outpost/op-", self.partition(), self.region, self.account);
+        arn.strip_prefix(&prefix).is_some_and(|id| {
+            id.len() == 17 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+    }
+
     pub fn partition(&self) -> &str {
         if self.region.starts_with("cn-") {
             "aws-cn"

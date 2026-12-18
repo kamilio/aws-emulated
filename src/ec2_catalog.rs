@@ -101,7 +101,10 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
     ));
     let ipv6 = ipv6::allocate(db, ctx, &subnet, &requested_ipv6, count)?;
     let id = new_id("eni");
-    let interface = json!({"networkInterfaceId":id,"connectionTrackingConfiguration":tracking,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(&primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==&primary})).collect::<Vec<_>>(),"ipv6AddressesSet":ipv6.iter().map(|ip|json!({"ipv6Address":ip})).collect::<Vec<_>>(),"tagSet":tags(input,"network-interface")?});
+    let mut interface = json!({"networkInterfaceId":id,"connectionTrackingConfiguration":tracking,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(&primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==&primary})).collect::<Vec<_>>(),"ipv6AddressesSet":ipv6.iter().map(|ip|json!({"ipv6Address":ip})).collect::<Vec<_>>(),"tagSet":tags(input,"network-interface")?});
+    if let Some(arn) = subnet.get("outpostArn") {
+        interface["outpostArn"] = arn.clone();
+    }
     save(db, ctx, "network-interface", &id, &interface)?;
     update_subnet_capacity(db, ctx, subnet_id)?;
     Ok(interface)

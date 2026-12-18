@@ -65,7 +65,7 @@ pub(super) async fn vpc(
     )
     .await
 }
-fn request(input: &Value) -> Result<Value, Error> {
+fn request(ctx: &Context, input: &Value) -> Result<Value, Error> {
     required(input, "Name")?;
     if !["INBOUND", "OUTBOUND", "INBOUND_DELEGATION"].contains(&required(input, "Direction")?) {
         return Err(invalid("Invalid endpoint Direction"));
@@ -82,9 +82,11 @@ fn request(input: &Value) -> Result<Value, Error> {
     {
         return Err(Error::unsupported("Resolver endpoint DNS over HTTPS"));
     }
-    for field in ["OutpostArn", "PreferredInstanceType"] {
-        if input.get(field).is_some() {
-            return Err(Error::unsupported(field));
+    if input.get("OutpostArn").is_some() || input.get("PreferredInstanceType").is_some() {
+        if !ctx.owns_outpost_arn(required(input, "OutpostArn")?)
+            || !outpost::supported_instance_type(required(input, "PreferredInstanceType")?)
+        {
+            return Err(invalid("Invalid OutpostArn or PreferredInstanceType"));
         }
     }
     let mut addresses = input
@@ -120,9 +122,12 @@ fn request(input: &Value) -> Result<Value, Error> {
     if groups.windows(2).any(|v| v[0] == v[1]) {
         return Err(invalid("Duplicate security group"));
     }
-    Ok(
-        json!({"Name":input["Name"],"Direction":input["Direction"],"SecurityGroupIds":groups,"IpAddresses":addresses,"ResolverEndpointType":"IPV4","Protocols":["Do53"]}),
-    )
+    let mut request = selected(input, &["Name", "Direction", "OutpostArn", "PreferredInstanceType"]);
+    request["IpAddresses"] = json!(addresses);
+    request["SecurityGroupIds"] = json!(groups);
+    request["ResolverEndpointType"] = json!("IPV4");
+    request["Protocols"] = json!(["Do53"]);
+    Ok(request)
 }
 async fn finish(
     store: &Store,
@@ -216,7 +221,7 @@ pub(super) async fn handle(
     };
     match action {
         "CreateResolverEndpoint" => {
-            let request = request(input)?;
+            let request = request(ctx, input)?;
             let tags = tags(input.get("Tags"), "InvalidParameterException")?;
             token(input)?;
             let existing = {
@@ -248,6 +253,8 @@ pub(super) async fn handle(
                     "SecurityGroupIds",
                     "ResolverEndpointType",
                     "Protocols",
+                    "OutpostArn",
+                    "PreferredInstanceType",
                 ],
             );
             doc["Id"] = json!(id);
@@ -259,10 +266,15 @@ pub(super) async fn handle(
             if let Some(token) = token(input)? {
                 doc["CreatorRequestId"] = json!(token);
             }
-            let acquisition = json!({"Owner":owner,"Network":selected(&request,&["IpAddresses","SecurityGroupIds"])});
+            let acquisition = json!({"Owner":owner,"Network":selected(&request,&["IpAddresses","SecurityGroupIds","OutpostArn"])});
             {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
+                if let Some(arn) = request["OutpostArn"].as_str()
+                    && !outpost::has_resource(&tx, ctx, "outpost-resolver", arn)?
+                {
+                    return Err(missing());
+                }
                 insert(
                     &tx,
                     ctx,

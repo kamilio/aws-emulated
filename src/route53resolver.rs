@@ -1,6 +1,7 @@
 //! Regional Route 53 Resolver resources, DNS rules and independently owned endpoints.
 mod endpoints;
 mod config;
+mod outpost;
 mod query_logs;
 mod query_s3;
 mod query_firehose;
@@ -408,6 +409,8 @@ pub async fn handle(
 }
 fn control(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     match action {
+        "CreateOutpostResolver" | "GetOutpostResolver" | "ListOutpostResolvers"
+        | "UpdateOutpostResolver" | "DeleteOutpostResolver" => outpost::handle(db, ctx, action, input),
         "GetResolverQueryLogConfig"
         | "DeleteResolverQueryLogConfig" | "ListResolverQueryLogConfigs"
         | "AssociateResolverQueryLogConfig" | "DisassociateResolverQueryLogConfig"
@@ -736,7 +739,7 @@ fn control(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Resul
                 .strip_prefix(&prefix)
                 .and_then(|s| s.split_once('/'))
                 .filter(|(kind, _)| {
-                    ["resolver-rule", "resolver-endpoint", "firewall-domain-list", "resolver-query-log-config"].contains(kind)
+                    ["resolver-rule", "resolver-endpoint", "firewall-domain-list", "resolver-query-log-config", "outpost-resolver"].contains(kind)
                 })
                 .ok_or_else(missing)?;
             if load(db, ctx, kind, id)?["Arn"] != resource {
