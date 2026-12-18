@@ -96,3 +96,17 @@ def test_health_missing_data_options_and_rejected_alarm_types(emulator):
     error('NotImplemented', create, api=api, reference='high-resolution', name='high-resolution')
     alarm(cw, name='m-of-n', EvaluationPeriods=3, DatapointsToAlarm=2)
     error('NotImplemented', create, api=api, reference='m-of-n', name='m-of-n')
+
+
+def test_health_marker_identifies_first_result_on_next_page(emulator):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    alarm(cloudwatch(endpoint))
+    ids = sorted(create(api, reference=str(i))['Id'] for i in range(3))
+    first = api.list_health_checks(MaxItems='1')
+    assert first['NextMarker'] == ids[1]
+    second = api.list_health_checks(Marker=first['NextMarker'], MaxItems='1001')
+    assert second['Marker'] == ids[1]
+    assert [row['Id'] for row in second['HealthChecks']] == ids[1:]
+    assert not second['IsTruncated'] and 'NextMarker' not in second
+    assert len(api.list_health_checks(MaxItems='1000')['HealthChecks']) == 3

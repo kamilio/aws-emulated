@@ -215,6 +215,7 @@ fn member(key: &str) -> Option<&'static str> {
         "DelegationSets" => Some("DelegationSet"),
         "RecordData" => Some("RecordDataEntry"),
         "HealthChecks" => Some("HealthCheck"),
+        "ChildHealthChecks" => Some("ChildHealthCheck"),
         "HealthCheckObservations" => Some("HealthCheckObservation"),
         "Dimensions" => Some("Dimension"),
         "ResetElements" => Some("ResettableElementName"),

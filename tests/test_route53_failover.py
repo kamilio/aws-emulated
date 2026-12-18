@@ -161,3 +161,39 @@ def test_failover_wildcard_ipv6_and_cname_follow_health(emulator):
                 f'2001:db8::{number}', f'2001:db8::{number}0'}
             assert values(query(host, port, 'app.dual.test', tcp=tcp)) == {
                 f'node{number}.dual.test.', f'192.0.2.{number}'}
+
+
+def test_nested_calculated_health_routes_live_dns_and_survives_restart(emulator):
+    process, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    alarm(cloudwatch(endpoint))
+    zone = api.create_hosted_zone(Name='quorum.test', CallerReference='quorum')['HostedZone']['Id']
+    name = 'api.quorum.test'
+    children = [create(api, reference=f'worker-{i}', InsufficientDataHealthStatus='Healthy')['Id']
+                for i in range(3)]
+    quorum = api.create_health_check(CallerReference='quorum', HealthCheckConfig=dict(
+        Type='CALCULATED', ChildHealthChecks=children, HealthThreshold=2))['HealthCheck']['Id']
+    parent = api.create_health_check(CallerReference='parent', HealthCheckConfig=dict(
+        Type='CALCULATED', ChildHealthChecks=[quorum], HealthThreshold=1))['HealthCheck']['Id']
+    primary = dict(failover(name, 'primary', 'PRIMARY', '192.0.2.1'), HealthCheckId=parent)
+    secondary = failover(name, 'secondary', 'SECONDARY', '192.0.2.2')
+    change(api, zone, ('CREATE', primary), ('CREATE', secondary))
+
+    def answers(address):
+        for tcp in (False, True):
+            assert values(query(host, port, name, tcp=tcp)) == {address}
+        assert api.test_dns_answer(HostedZoneId=zone, RecordName=name, RecordType='A')['RecordData'] == [address]
+
+    answers('192.0.2.1')
+    api.update_health_check(HealthCheckId=children[0], InsufficientDataHealthStatus='Unhealthy')
+    answers('192.0.2.1')
+    api.update_health_check(HealthCheckId=children[1], InsufficientDataHealthStatus='Unhealthy')
+    answers('192.0.2.2')
+    process.terminate()
+    process.wait(timeout=10)
+    _, _, _, host, port = start(emulator)
+    answers('192.0.2.2')
+    api.update_health_check(HealthCheckId=quorum, HealthThreshold=1)
+    answers('192.0.2.1')
+    api.update_health_check(HealthCheckId=parent, Inverted=True)
+    answers('192.0.2.2')

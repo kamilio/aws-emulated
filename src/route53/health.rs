@@ -1,4 +1,4 @@
-//! Local CloudWatch metric health checks; no network health probes.
+//! Local CloudWatch metric and calculated health checks; no network health probes.
 use super::*;
 
 fn missing() -> Error {
@@ -41,9 +41,10 @@ fn save(db: &Connection, ctx: &Context, doc: &Value, internal: &Value) -> Result
     Ok(())
 }
 fn config(input: &Value) -> Result<Value, Error> {
-    if required(input, "Type")? != "CLOUDWATCH_METRIC" {
+    let kind = required(input, "Type")?;
+    if !matches!(kind, "CLOUDWATCH_METRIC" | "CALCULATED") {
         return Err(Error::unsupported(
-            "Route53 supports local CLOUDWATCH_METRIC health checks; network probes and calculated checks are not implemented",
+            "Route53 supports local CLOUDWATCH_METRIC and CALCULATED health checks; network probes are not implemented",
         ));
     }
     for key in input
@@ -51,14 +52,43 @@ fn config(input: &Value) -> Result<Value, Error> {
         .ok_or_else(|| invalid("HealthCheckConfig must be an object"))?
         .keys()
     {
-        if !matches!(
-            key.as_str(),
-            "Type" | "AlarmIdentifier" | "InsufficientDataHealthStatus" | "Inverted" | "Disabled"
-        ) {
+        if !matches!(key.as_str(), "Type" | "Inverted" | "Disabled")
+            && !(kind == "CALCULATED"
+                && matches!(key.as_str(), "HealthThreshold" | "ChildHealthChecks"))
+            && !(kind == "CLOUDWATCH_METRIC"
+                && matches!(
+                    key.as_str(),
+                    "AlarmIdentifier" | "InsufficientDataHealthStatus"
+                ))
+        {
             return Err(Error::unsupported(&format!(
-                "CloudWatch health-check field {key}"
+                "{kind} health-check field {key}"
             )));
         }
+    }
+    if kind == "CALCULATED" {
+        let children = match input.get("ChildHealthChecks") {
+            None => Vec::new(),
+            Some(Value::Array(children)) if children.len() <= 256 => children.clone(),
+            _ => {
+                return Err(invalid(
+                    "ChildHealthChecks must contain at most 256 health check IDs",
+                ));
+            }
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for child in &children {
+            let child = child
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+                .ok_or_else(|| invalid("Invalid child health check ID"))?;
+            if !seen.insert(child) {
+                return Err(invalid("ChildHealthChecks must contain distinct IDs"));
+            }
+        }
+        return Ok(
+            json!({"Type":kind,"HealthThreshold":integer(input,"HealthThreshold",1,256)?,"ChildHealthChecks":children,"Inverted":boolean(input,"Inverted",false)?,"Disabled":boolean(input,"Disabled",false)?}),
+        );
     }
     let alarm = &input["AlarmIdentifier"];
     let name = required(alarm, "Name")?;
@@ -75,6 +105,37 @@ fn config(input: &Value) -> Result<Value, Error> {
     Ok(
         json!({"Type":"CLOUDWATCH_METRIC","AlarmIdentifier":{"Name":name,"Region":region},"InsufficientDataHealthStatus":insufficient,"Inverted":boolean(input,"Inverted",false)?,"Disabled":boolean(input,"Disabled",false)?}),
     )
+}
+fn validate_children(
+    db: &Connection,
+    ctx: &Context,
+    config: &Value,
+    parent: &str,
+) -> Result<(), Error> {
+    let mut pending = Vec::new();
+    for child in list(config, "ChildHealthChecks") {
+        let child = child.as_str().unwrap();
+        if !exists(db, &ctx.account, child)? {
+            return Err(invalid("Child health check does not exist in this account"));
+        }
+        pending.push(child.to_owned());
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(child) = pending.pop() {
+        if child == parent {
+            return Err(invalid("Calculated health checks cannot contain cycles"));
+        }
+        if !visited.insert(child.clone()) || !exists(db, &ctx.account, &child)? {
+            continue;
+        }
+        let (doc, _) = load(db, ctx, &child)?;
+        pending.extend(
+            list(&doc["HealthCheckConfig"], "ChildHealthChecks")
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned)),
+        );
+    }
+    Ok(())
 }
 #[cfg(feature = "cloudwatch")]
 fn alarm(db: &Connection, ctx: &Context, config: &Value) -> Result<Value, Error> {
@@ -138,15 +199,66 @@ fn alarm(_db: &Connection, _ctx: &Context, _config: &Value) -> Result<Value, Err
 
 /// Evaluate stored metric data at most once per second per health check. No alarm mutation.
 pub(crate) fn healthy(db: &Connection, ctx: &Context, identifier: &str) -> Result<bool, Error> {
-    let (doc, mut internal) = load(db, ctx, identifier)?;
+    let mut evaluated = BTreeMap::new();
+    let root = id(identifier);
+    let mut pending = vec![(root.to_owned(), None)];
+    while let Some((current, saved)) = pending.pop() {
+        if evaluated.contains_key(&current) {
+            continue;
+        }
+        let ready = saved.is_some();
+        let (doc, internal) = match saved {
+            Some(row) => row,
+            None => match load(db, ctx, &current) {
+                Ok(row) => row,
+                Err(err) if err.code == "NoSuchHealthCheck" && current != root => {
+                    // Locally, a deleted child no longer contributes to the threshold.
+                    evaluated.insert(current, false);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            },
+        };
+        let config = &doc["HealthCheckConfig"];
+        if !ready && config["Type"] == "CALCULATED" && config["Disabled"] != true {
+            let children = list(config, "ChildHealthChecks");
+            let threshold = config["HealthThreshold"].as_u64().unwrap();
+            if threshold > 0 && threshold <= children.len() as u64 {
+                pending.push((current, Some((doc, internal))));
+                for child in children {
+                    pending.push((child.as_str().unwrap().to_owned(), None));
+                }
+                continue;
+            }
+        }
+        let result = evaluate(db, ctx, &doc, internal, &evaluated)?;
+        evaluated.insert(current, result);
+    }
+    Ok(evaluated[root])
+}
+fn evaluate(
+    db: &Connection,
+    ctx: &Context,
+    doc: &Value,
+    mut internal: Value,
+    evaluated: &BTreeMap<String, bool>,
+) -> Result<bool, Error> {
     let config = &doc["HealthCheckConfig"];
+    let calculated = config["Type"] == "CALCULATED";
     let now = chrono::Utc::now();
-    if internal["CheckedSecond"] == now.timestamp() {
+    if !calculated && internal["CheckedSecond"] == now.timestamp() {
         return Ok(internal["Healthy"] == true);
     }
     let disabled = config["Disabled"] == true;
     let mut base = true;
-    if !disabled {
+    if !disabled && calculated {
+        let threshold = config["HealthThreshold"].as_u64().unwrap();
+        let count = list(config, "ChildHealthChecks")
+            .iter()
+            .filter(|child| evaluated.get(child.as_str().unwrap()) == Some(&true))
+            .count();
+        base = count as u64 >= threshold;
+    } else if !disabled {
         #[cfg(feature = "cloudwatch")]
         {
             let mut alarm = doc["CloudWatchAlarmConfiguration"].clone();
@@ -179,7 +291,7 @@ pub(crate) fn healthy(db: &Connection, ctx: &Context, identifier: &str) -> Resul
     if !result {
         internal["LastFailureTime"] = internal["CheckedTime"].clone();
     }
-    save(db, ctx, &doc, &internal)?;
+    save(db, ctx, doc, &internal)?;
     Ok(result)
 }
 fn tagset(doc: &Value, internal: &Value) -> Value {
@@ -222,8 +334,12 @@ pub(super) fn dispatch(
                     json!({"HealthCheck":doc}),
                 ));
             }
-            let snapshot = alarm(db, ctx, &config)?;
-            let doc = json!({"Id":uuid::Uuid::new_v4().to_string(),"CallerReference":reference,"HealthCheckConfig":config,"HealthCheckVersion":1,"CloudWatchAlarmConfiguration":snapshot});
+            let identifier = uuid::Uuid::new_v4().to_string();
+            validate_children(db, ctx, &config, &identifier)?;
+            let mut doc = json!({"Id":identifier,"CallerReference":reference,"HealthCheckConfig":config,"HealthCheckVersion":1});
+            if config["Type"] == "CLOUDWATCH_METRIC" {
+                doc["CloudWatchAlarmConfiguration"] = alarm(db, ctx, &config)?;
+            }
             db.execute("INSERT INTO route53_health_checks(account,id,reference,document,internal) VALUES(?1,?2,?3,?4,?5)",params![ctx.account,required(&doc,"Id")?,reference,doc.to_string(),json!({"Tags":[]}).to_string()])?;
             status = StatusCode::CREATED;
             ("CreateHealthCheck", json!({"HealthCheck":doc}))
@@ -237,24 +353,22 @@ pub(super) fn dispatch(
             ("GetHealthCheckCount", json!({"HealthCheckCount":count}))
         }
         ("GET", ["healthcheck"]) => {
-            let max = integer(query, "maxitems", 100, 100)?;
+            let max = integer(query, "maxitems", 1000, u64::MAX)?.min(1000);
             if max == 0 {
                 return Err(invalid("MaxItems must be positive"));
             }
             let marker = text(query, "marker");
-            let mut statement=db.prepare("SELECT document FROM route53_health_checks WHERE account=?1 AND id>?2 ORDER BY id LIMIT ?3")?;
+            let mut statement=db.prepare("SELECT document FROM route53_health_checks WHERE account=?1 AND id>=?2 ORDER BY id LIMIT ?3")?;
             let mut rows = statement
                 .query_map(params![ctx.account, marker, (max + 1) as i64], |r| {
                     r.get::<_, String>(0)
                 })?
                 .map(|r| Ok(serde_json::from_str::<Value>(&r?)?))
                 .collect::<Result<Vec<_>, Error>>()?;
-            let truncated = rows.len() > max as usize;
-            rows.truncate(max as usize);
-            let mut out = json!({"HealthChecks":rows,"Marker":marker,"IsTruncated":truncated,"MaxItems":max.to_string()});
-            if truncated {
-                out["NextMarker"] =
-                    out["HealthChecks"].as_array().unwrap().last().unwrap()["Id"].clone();
+            let next = (rows.len() > max as usize).then(|| rows.pop().unwrap()["Id"].take());
+            let mut out = json!({"HealthChecks":rows,"Marker":marker,"IsTruncated":next.is_some(),"MaxItems":max.to_string()});
+            if let Some(marker) = next {
+                out["NextMarker"] = marker;
             }
             ("ListHealthChecks", out)
         }
@@ -286,20 +400,45 @@ pub(super) fn dispatch(
                 .as_object()
                 .ok_or_else(|| invalid("Expected health-check update"))?
             {
-                if key == "HealthCheckVersion" {
+                if key == "HealthCheckVersion" || key == "ResetElements" {
                     continue;
                 }
                 if !matches!(
                     key.as_str(),
-                    "AlarmIdentifier" | "InsufficientDataHealthStatus" | "Inverted" | "Disabled"
+                    "AlarmIdentifier"
+                        | "InsufficientDataHealthStatus"
+                        | "Inverted"
+                        | "Disabled"
+                        | "HealthThreshold"
+                        | "ChildHealthChecks"
                 ) {
                     return Err(Error::unsupported(&format!(
-                        "CloudWatch health-check update field {key}"
+                        "Health-check update field {key}"
                     )));
                 }
                 next[key] = value.clone();
             }
+            if let Some(reset) = input.get("ResetElements") {
+                let reset = reset
+                    .as_array()
+                    .filter(|r| r.len() <= 64)
+                    .ok_or_else(|| invalid("Invalid ResetElements"))?;
+                for element in reset {
+                    if element != "ChildHealthChecks" || next["Type"] != "CALCULATED" {
+                        return Err(invalid(
+                            "Unsupported ResetElements value for this health check",
+                        ));
+                    }
+                    if input.get("ChildHealthChecks").is_some() {
+                        return Err(invalid("Cannot set and reset ChildHealthChecks together"));
+                    }
+                    next["ChildHealthChecks"] = json!([]);
+                }
+            }
             next = config(&next)?;
+            if input.get("ChildHealthChecks").is_some() {
+                validate_children(db, ctx, &next, required(&doc, "Id")?)?;
+            }
             if input.get("AlarmIdentifier").is_some() {
                 doc["CloudWatchAlarmConfiguration"] = alarm(db, ctx, &next)?;
                 internal.as_object_mut().unwrap().remove("LastKnownHealthy");
@@ -325,7 +464,7 @@ pub(super) fn dispatch(
                 vec![]
             } else {
                 vec![
-                    json!({"Region":doc["HealthCheckConfig"]["AlarmIdentifier"]["Region"],"StatusReport":{"Status":if !failure && ok {"Success: local CloudWatch metric is healthy"}else{"Failure: local CloudWatch metric health check is unhealthy"},"CheckedTime":internal[if failure{"LastFailureTime"}else{"CheckedTime"}]}}),
+                    json!({"Region":doc["HealthCheckConfig"]["AlarmIdentifier"]["Region"],"StatusReport":{"Status":if !failure && ok {"Success: local health check is healthy"}else{"Failure: local health check is unhealthy"},"CheckedTime":internal[if failure{"LastFailureTime"}else{"CheckedTime"}]}}),
                 ]
             };
             (
