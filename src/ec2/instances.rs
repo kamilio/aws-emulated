@@ -1091,6 +1091,7 @@ async fn launch(
                     aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "instance", &mut instance)?;
                 }
                 let mut attrs = json!({"cpuOptionsSpecified":input.get("CpuOptions.CoreCount").is_some(),"createdInterfaceId":if created {interface["networkInterfaceId"].clone()} else {Value::Null},"clientToken":input["ClientToken"],"request":request,"userData":user_data,"sshPublicKey":key_pair.as_ref().map(|key| key["publicKey"].clone()),"seedToken":uuid::Uuid::new_v4().simple().to_string(),"network":subnet["cidrBlock"],"gateway":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+1).to_string(),"dns":std::net::Ipv4Addr::from(u32::from(cidr(text(&subnet,"cidrBlock"))?.network())+2).to_string(),"qmpPort":qmp_port,"localAddress":local_address,"ports":ports,"disableApiTermination":input["DisableApiTermination"].as_str().map(boolean).transpose()?.unwrap_or(false),"disableApiStop":input["DisableApiStop"].as_str().map(boolean).transpose()?.unwrap_or(false),"instanceInitiatedShutdownBehavior":"stop"});
+                attrs["bootDevices"] = super::metadata::boot_devices(&instance);
                 if let Some((fleet, index, _)) = fleet {
                     attrs["fleetId"] = json!(fleet);
                     attrs["fleetIndex"] = json!(index);
@@ -1574,6 +1575,7 @@ pub(super) async fn transition_locked(app: &Arc<App>, ctx: &Context, action: &st
             super::reservations::acquire(&tx, ctx, &mut pending, capacity_groups.get(text(instance, "instanceId")))?;
             save(&tx, ctx, "instance", text(instance, "instanceId"), &pending)?;
             let mut attrs = attrs.clone();
+            attrs["bootDevices"] = super::metadata::boot_devices(instance);
             attrs["pendingStart"] = json!(true);
             save_attributes(&tx, ctx, text(instance, "instanceId"), &attrs)?;
         }

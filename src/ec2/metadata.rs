@@ -517,6 +517,20 @@ fn authorize(
     Ok(())
 }
 
+// EBS devices attached after boot appear in metadata on the next start.
+pub(super) fn boot_devices(instance: &Value) -> Value {
+    json!(
+        instance["blockDeviceMapping"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|mapping| mapping["ebs"].is_object()
+                && mapping["deviceName"] != instance["rootDeviceName"])
+            .filter_map(|mapping| mapping["deviceName"].as_str())
+            .collect::<Vec<_>>()
+    )
+}
+
 fn content(
     db: &Connection,
     ctx: &Context,
@@ -540,7 +554,6 @@ fn content(
             "placement/availability-zone",
             &instance["placement"]["availabilityZone"],
         ),
-        ("mac", &instance["networkInterfaceSet"][0]["macAddress"]),
     ] {
         if let Some(value) = value.as_str().filter(|v| !v.is_empty()) {
             entries.insert(path.into(), value.into());
@@ -550,6 +563,7 @@ fn content(
         "ami-launch-index".into(),
         instance["amiLaunchIndex"].as_u64().unwrap_or(0).to_string(),
     );
+    let mut security_groups = std::collections::BTreeSet::new();
     for interface in instance["networkInterfaceSet"]
         .as_array()
         .into_iter()
@@ -561,35 +575,86 @@ fn content(
             "network-interface",
             required(interface, "networkInterfaceId")?,
         )?;
+        let primary = interface["attachment"]["deviceIndex"] == 0
+            && interface["attachment"]["networkCardIndex"]
+                .as_u64()
+                .unwrap_or(0)
+                == 0;
+        if primary {
+            entries.insert("mac".into(), required(&interface, "macAddress")?.into());
+        }
         let prefix = format!(
             "network/interfaces/macs/{}/",
             required(&interface, "macAddress")?
         );
-        let ips = interface["privateIpAddressesSet"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|ip| ip["privateIpAddress"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        entries.insert(format!("{prefix}local-ipv4s"), ips);
-        let ipv6 = interface["ipv6AddressesSet"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|ip| ip["ipv6Address"].as_str())
-            .collect::<Vec<_>>();
-        if let Some(address) = ipv6.first() {
-            entries
-                .entry("ipv6".into())
-                .or_insert_with(|| (*address).into());
-            entries.insert(format!("{prefix}ipv6s"), ipv6.join("\n"));
+        for (key, value) in [
+            ("mac", &interface["macAddress"]),
+            ("owner-id", &interface["ownerId"]),
+            ("subnet-id", &interface["subnetId"]),
+            ("vpc-id", &interface["vpcId"]),
+            ("local-hostname", &interface["privateDnsName"]),
+            (
+                "public-hostname",
+                &interface["association"]["publicDnsName"],
+            ),
+        ] {
+            if let Some(value) = value.as_str().filter(|value| !value.is_empty()) {
+                entries.insert(format!("{prefix}{key}"), value.into());
+            }
+        }
+        for (key, field) in [
+            ("device-number", "deviceIndex"),
+            ("network-card", "networkCardIndex"),
+        ] {
+            if let Some(value) = interface["attachment"][field].as_u64() {
+                entries.insert(format!("{prefix}{key}"), value.to_string());
+            }
+        }
+        for (key, set, field) in [
+            ("security-groups", "groupSet", "groupName"),
+            ("security-group-ids", "groupSet", "groupId"),
+            ("ipv6-prefix", "ipv6PrefixSet", "ipv6Prefix"),
+            ("local-ipv4s", "privateIpAddressesSet", "privateIpAddress"),
+            ("ipv6s", "ipv6AddressesSet", "ipv6Address"),
+        ] {
+            let values = interface[set]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row[field].as_str())
+                .collect::<Vec<_>>();
+            if let Some(first) = values.first() {
+                if key == "security-groups" {
+                    security_groups.extend(values.iter().map(|name| (*name).to_owned()));
+                }
+                if primary && key == "ipv6s" {
+                    entries.insert("ipv6".into(), (*first).into());
+                }
+                entries.insert(format!("{prefix}{key}"), values.join("\n"));
+            }
         }
         for (kind, key, field) in [
             ("vpc", "vpcId", "vpc-ipv6-cidr-blocks"),
             ("subnet", "subnetId", "subnet-ipv6-cidr-blocks"),
         ] {
             let resource = load(db, ctx, kind, required(&interface, key)?)?;
+            if let Some(cidr) = resource["cidrBlock"]
+                .as_str()
+                .filter(|cidr| !cidr.is_empty())
+            {
+                entries.insert(format!("{prefix}{kind}-ipv4-cidr-block"), cidr.into());
+            }
+            if kind == "vpc" {
+                let cidrs = resource["cidrBlockAssociationSet"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|association| association["cidrBlock"].as_str())
+                    .collect::<Vec<_>>();
+                if !cidrs.is_empty() {
+                    entries.insert(format!("{prefix}vpc-ipv4-cidr-blocks"), cidrs.join("\n"));
+                }
+            }
             let cidrs = resource["ipv6CidrBlockAssociationSet"]
                 .as_array()
                 .into_iter()
@@ -630,7 +695,51 @@ fn content(
             required(&interface, "networkInterfaceId")?.to_owned(),
         );
     }
+    if !security_groups.is_empty() {
+        entries.insert(
+            "security-groups".into(),
+            security_groups.into_iter().collect::<Vec<_>>().join("\n"),
+        );
+    }
     entries.insert("placement/region".into(), ctx.region.clone());
+    if let Some(zone) = instance["placement"]["availabilityZone"].as_str() {
+        entries.insert("placement/availability-zone-id".into(), zone_id(zone));
+    }
+    for (field, key) in [("groupName", "group-name"), ("hostId", "host-id")] {
+        if let Some(value) = instance["placement"][field]
+            .as_str()
+            .filter(|v| !v.is_empty())
+        {
+            entries.insert(format!("placement/{key}"), value.into());
+        }
+    }
+    if let Some(partition) = instance["placement"]["partitionNumber"].as_u64() {
+        entries.insert("placement/partition-number".into(), partition.to_string());
+    }
+    entries.insert(
+        "instance-life-cycle".into(),
+        instance["instanceLifecycle"]
+            .as_str()
+            .unwrap_or("on-demand")
+            .into(),
+    );
+    if let Some(root) = instance["rootDeviceName"].as_str() {
+        entries.insert("block-device-mapping/root".into(), root.into());
+        entries.insert("block-device-mapping/ami".into(), root.into());
+    }
+    for (index, device) in attrs["bootDevices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(name) = device.as_str() {
+            entries.insert(
+                format!("block-device-mapping/ebs{}", index + 1),
+                name.into(),
+            );
+        }
+    }
     entries.insert("profile".into(), "default-hvm".into());
     if path == "user-data" {
         let data = text(attrs, "userData");
@@ -750,3 +859,6 @@ fn credentials(
     };
     Ok(axum::Json(json!({"Code":"Success","LastUpdated":attrs["metadataCredentials"]["updated"],"Type":"AWS-HMAC","AccessKeyId":credentials["AccessKeyId"],"SecretAccessKey":credentials["SecretAccessKey"],"Token":credentials["SessionToken"],"Expiration":credentials["Expiration"]})).into_response())
 }
+
+#[cfg(test)]
+mod tests;
