@@ -2898,6 +2898,9 @@ async fn dispatch(
         #[cfg(feature = "elbv2")]
         "AwsEmulatedElbv2" if request.action == "GetGatewayListener" => aws_mock::elbv2_catalog::gateway_listener_discovered(&app.store, &context, &request.input, app.services.as_ref()).await,
         #[cfg(feature = "ec2")]
+        "AwsEmulatedEc2" if request.action == "ValidateHealthCheckSource" =>
+            app.store.lock().and_then(|db| aws_mock::health_source_network::validate(&db, &context, &request.input)),
+        #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if request.action == "RegisterMockVpcEndpointService" => ec2::privatelink::register_mock(&app, &context, &request.input),
         #[cfg(feature = "ec2")]
         "AwsEmulatedEc2" if matches!(request.action.as_str(), "AcquireEksCompute" | "ReleaseEksCompute" | "ReadEksCompute" | "AllocateEksWorker" | "ReleaseEksWorker" | "ReadEksWorker" | "CheckpointEksWorker") => {

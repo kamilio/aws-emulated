@@ -231,6 +231,8 @@ pub mod ecs;
 
 #[cfg(any(feature = "ec2", feature = "eks"))]
 pub mod ec2_catalog;
+#[cfg(any(feature = "ec2", feature = "route53"))]
+pub mod health_source_network;
 #[cfg(feature = "ec2")]
 mod ec2_dns;
 

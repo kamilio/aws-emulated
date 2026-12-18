@@ -16,13 +16,13 @@ def sources(emulator):
     return client(endpoint), network(endpoint, 71)
 
 
-def network(endpoint, prefix):
-    ec2 = aws_client(endpoint, 'ec2')
+def network(endpoint, prefix, region='us-east-1'):
+    ec2 = aws_client(endpoint, 'ec2', region=region)
     vpc = ec2.create_vpc(CidrBlock=f'10.{prefix}.0.0/16')['Vpc']['VpcId']
     group = ec2.create_security_group(VpcId=vpc, GroupName='health-source',
                                       Description='Private health probes')['GroupId']
     subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f'10.{prefix}.{i}.0/24',
-                                AvailabilityZone='us-east-1' + zone)['Subnet']
+                                AvailabilityZone=region + zone)['Subnet']
                for i, zone in enumerate(['a', 'b'])]
     assert len({subnet['AvailabilityZoneId'] for subnet in subnets}) == 2
     config = dict(VpcId=vpc, SubnetConfigurationList=[dict(

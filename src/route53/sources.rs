@@ -183,6 +183,7 @@ pub(super) fn dispatch(
     parts: &[&str],
     query: &Value,
     input: &Value,
+    validated: Option<&Value>,
 ) -> Result<(StatusCode, &'static str, Value), Error> {
     let (action, result) = match (method.as_str(), parts) {
         ("POST", ["healthchecksource"]) => {
@@ -197,6 +198,22 @@ pub(super) fn dispatch(
             }
             let config = config(&input["HealthCheckSourceConfig"])?;
             let tags = tags(input)?;
+            let provision = |tags: &Value| -> Result<Value, Error> {
+                let mut state =
+                    json!({"Tags":tags,"Started":chrono::Utc::now().timestamp_millis()});
+                let local;
+                let network = if let Some(remote) = validated {
+                    state["RemoteRegion"] = json!(required(remote, "Region")?);
+                    remote
+                } else {
+                    local = crate::health_source_network::validate(db, ctx, &config)?;
+                    &local
+                };
+                if let Some(failure) = network.get("Failure") {
+                    state["Failure"] = failure.clone();
+                }
+                Ok(state)
+            };
             let existing: Option<String> = db
                 .query_row(
                     "SELECT id FROM route53_health_sources WHERE account=?1 AND reference=?2",
@@ -214,12 +231,7 @@ pub(super) fn dispatch(
                             ));
                         }
                         if doc["HealthCheckSourceStatus"] == "CREATE_FAILED" {
-                            let failure = super::source_network::validate(db, ctx, &config)?;
-                            internal["Started"] = json!(chrono::Utc::now().timestamp_millis());
-                            internal.as_object_mut().unwrap().remove("Failure");
-                            if let Some(failure) = failure {
-                                internal["Failure"] = json!(failure);
-                            }
+                            internal = provision(&internal["Tags"])?;
                             doc["HealthCheckSourceStatus"] = json!("CREATE_PENDING");
                             doc.as_object_mut().unwrap().remove("StatusReasonCode");
                             doc.as_object_mut().unwrap().remove("StatusReason");
@@ -235,13 +247,9 @@ pub(super) fn dispatch(
                     Err(e) => return Err(e),
                 }
             }
-            let failure = super::source_network::validate(db, ctx, &config)?;
+            let internal = provision(&tags)?;
             let identifier = uuid::Uuid::new_v4().to_string();
             let doc = json!({"HealthCheckSourceId":identifier,"HealthCheckSourceStatus":"CREATE_PENDING","HealthCheckSourceConfig":config});
-            let mut internal = json!({"Tags":tags,"Started":chrono::Utc::now().timestamp_millis()});
-            if let Some(failure) = failure {
-                internal["Failure"] = json!(failure);
-            }
             db.execute("INSERT INTO route53_health_sources(account,id,reference,document,internal) VALUES(?1,?2,?3,?4,?5)", params![ctx.account,identifier,reference,doc.to_string(),internal.to_string()])?;
             return Ok((
                 StatusCode::CREATED,

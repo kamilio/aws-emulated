@@ -12,6 +12,8 @@ from test_eks import client as aws_client
 from test_launch_templates import error
 from test_route53 import client, change, record
 from test_route53_dns import query, values
+from test_route53_local_health import local_http, wait_health
+from test_route53_sources import create_source, network, wait_source
 from test_service_discovery import publish
 
 
@@ -306,3 +308,91 @@ def test_private_fallback_applies_to_later_vpc_associations(independent, service
     assert values(lookup(home)) == values(lookup(other)) == {'192.0.2.10'}
     client(address).update_hosted_zone_features(HostedZoneId=zone['Id'], EnablePublicDNSFallback=False)
     assert lookup(home).rcode() == lookup(other).rcode() == dns.rcode.NXDOMAIN
+
+
+def test_private_health_source_uses_independent_ec2_and_survives_outage(independent, services, local_http):
+    api, _, source, target, database, host, port = independent
+    config = network(services.endpoints['ec2'], 73, region='eu-west-1')
+    identifier = create_source(api, config, 'independent-source')
+    zone = create(api, 'independent-health', dict(VPCId=config['VpcId'], VPCRegion='eu-west-1'))
+    change(api, zone, ('CREATE', record('api.independent-health.test', values=('127.0.0.1',))))
+    health_config = dict(Type='HTTP', EndpointType='PRIVATE',
+        FullyQualifiedDomainName='api.independent-health.test', HealthCheckSourceId=identifier,
+        Port=local_http.server_port, ResourcePath='/private-health', FailureThreshold=1)
+    check = api.create_health_check(CallerReference='independent-health',
+        HealthCheckConfig=health_config)['HealthCheck']['Id']
+    saved = api.get_health_check(HealthCheckId=check)['HealthCheck']['HealthCheckConfig']
+    wait_health(api, check, True)
+    assert local_http.host == f'api.independent-health.test:{local_http.server_port}'
+    assert '/private-health' in local_http.paths
+    with sqlite3.connect(database) as db:
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name='ec2_resources'").fetchall()
+    target.terminate()
+    target.wait(timeout=10)
+    source.terminate()
+    source.wait(timeout=10)
+    services('route53', '--dns-bind', f'{host}:{port}')
+    assert create_source(api, config, 'independent-source') == identifier
+    assert api.get_health_check(HealthCheckId=check)['HealthCheck']['HealthCheckConfig'] == saved
+    error('InternalError', api.create_health_check_source, CallerReference='unavailable-source',
+        HealthCheckSourceConfig=config)
+    assert [row['HealthCheckSourceId'] for row in api.list_health_check_sources()['HealthCheckSources']] == [identifier]
+    # Force new probes so a persisted successful observation cannot mask DNS failure.
+    for status, expected in [(503, False), (200, True)]:
+        local_http.status = status
+        local_http.paths.clear()
+        api.update_health_check(HealthCheckId=check, Inverted=False)
+        wait_health(api, check, expected)
+        assert '/private-health' in local_http.paths
+        assert local_http.host == f'api.independent-health.test:{local_http.server_port}'
+    api.delete_health_check(HealthCheckId=check)
+    api.delete_health_check_source(HealthCheckSourceId=identifier)
+    wait_source(api, identifier, 'DELETE_COMPLETED')
+
+
+@pytest.mark.parametrize('field,value,reason', [
+    ('SubnetId', 'subnet-00000000000000000', 'INVALID_SUBNET'),
+    ('AvailabilityZoneId', 'use1-az999', 'INVALID_SUBNET'),
+    ('SecurityGroupIdList', ['sg-00000000000000000'], 'INVALID_SECURITY_GROUP'),
+])
+def test_independent_health_source_rejects_invalid_network(independent, services, field, value, reason):
+    api, _, _, _, _, _, _ = independent
+    config = network(services.endpoints['ec2'], 74)
+    config['SubnetConfigurationList'][0][field] = value
+    identifier = api.create_health_check_source(CallerReference='invalid-network',
+        HealthCheckSourceConfig=config)['HealthCheckSourceId']
+    failed = wait_source(api, identifier, 'CREATE_FAILED')
+    assert failed['StatusReasonCode'] == reason
+    assert failed['StatusReason']
+    api.delete_health_check_source(HealthCheckSourceId=identifier)
+    wait_source(api, identifier, 'DELETE_COMPLETED')
+
+
+def test_independent_health_source_rejects_foreign_vpc(independent, services):
+    api, _, _, _, _, _, _ = independent
+    config = network(services.endpoints['ec2'], 75)
+    foreign = client(services.endpoints['route53'], key='111111111111')
+    error('InvalidVPCId', foreign.create_health_check_source, CallerReference='foreign-vpc',
+        HealthCheckSourceConfig=config)
+    assert foreign.list_health_check_sources()['HealthCheckSources'] == []
+    assert api.list_health_check_sources()['HealthCheckSources'] == []
+
+
+def test_source_concurrent_creation_rechecks_reference_after_ec2(independent, services, tmp_path):
+    api = independent[0]
+    config = network(services.endpoints['ec2'], 76)
+    args = dict(CallerReference='concurrent', HealthCheckSourceConfig=config)
+    with delayed_vpcs(services, tmp_path) as (accepted, release), ThreadPoolExecutor() as pool:
+        delayed = pool.submit(api.create_health_check_source, **args)
+        try:
+            assert accepted.wait(5)
+            first = api.create_health_check_source(**args)['HealthCheckSourceId']
+            api.change_tags_for_resource(ResourceType='healthchecksource', ResourceId=first,
+                AddTags=[dict(Key='owner', Value='preserved')])
+            assert not delayed.done()
+        finally:
+            release.set()
+        assert delayed.result(timeout=10)['HealthCheckSourceId'] == first
+    assert [s['HealthCheckSourceId'] for s in api.list_health_check_sources()['HealthCheckSources']] == [first]
+    assert api.list_tags_for_resource(ResourceType='healthchecksource', ResourceId=first)[
+        'ResourceTagSet']['Tags'] == [dict(Key='owner', Value='preserved')]

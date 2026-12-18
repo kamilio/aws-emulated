@@ -48,21 +48,34 @@ pub async fn handle(
         let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
             .map(|(k, v)| (k.into_owned(), json!(v)))
             .collect::<serde_json::Map<_, _>>();
-        let mut db = store.lock()?;
-        let tx = db.transaction()?;
-        // Re-read the current zone, its associations and name conflicts after
-        // the dependency request, preserving concurrent tags and deletion.
-        let response = control::dispatch(
-            &tx,
-            &ctx,
-            method,
-            uri.path(),
-            &Value::Object(query),
-            &input,
-            validated.as_ref(),
-        )?;
-        tx.commit()?;
-        Ok(response)
+        let query = Value::Object(query);
+        let dispatch = |network: Option<&Value>| {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            let result = control::dispatch(&tx, &ctx, method, uri.path(), &query, &input, network)?;
+            tx.commit()?;
+            Ok::<_, Error>(result)
+        };
+        // Resolve idempotent replays and persisted local VPCs without a dependency call.
+        // Retry in a fresh transaction so concurrent creates still use the caller reference.
+        match dispatch(validated.as_ref()) {
+            Err(error)
+                if error.code == "InvalidVPCId"
+                    && method == Method::POST
+                    && parts == ["healthchecksource"] =>
+            {
+                let network = services
+                    .json(
+                        &ctx,
+                        "ec2",
+                        "AwsEmulatedEc2.ValidateHealthCheckSource",
+                        &input["HealthCheckSourceConfig"],
+                    )
+                    .await?;
+                dispatch(Some(&network))
+            }
+            result => result,
+        }
     }
     .await;
     respond(result)

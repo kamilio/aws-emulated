@@ -715,7 +715,7 @@ pub(crate) fn dispatch(
         return traffic::dispatch(db, ctx, method, &parts, query, input);
     }
     if parts.first() == Some(&"healthchecksource") {
-        return sources::dispatch(db, ctx, method, &parts, query, input);
+        return sources::dispatch(db, ctx, method, &parts, query, input, validated_vpc);
     }
     if matches!(parts.first(), Some(&"healthcheck" | &"healthchecks" | &"healthcheckcount" | &"checkeripranges"))
         || parts.first() == Some(&"tags") && matches!(parts.get(1), Some(&"healthcheck" | &"healthchecksource"))
