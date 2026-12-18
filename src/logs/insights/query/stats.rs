@@ -4,9 +4,12 @@ use std::{collections::HashSet, sync::LazyLock};
 pub(super) struct Stats {
     aggregates: Vec<Aggregate>,
     groups: Vec<Group>,
+    computed: Vec<(String, Expression)>,
+    pub(super) display: Option<Vec<String>>,
     pub(super) filters: Vec<Vec<Comparison>>,
 }
-struct Aggregate {
+pub(super) struct Aggregate {
+    hidden: bool,
     name: String,
     field: Option<String>,
     operation: Operation,
@@ -35,15 +38,15 @@ struct Group {
     ceil: bool,
 }
 fn terms(source: &str) -> impl Iterator<Item = &str> {
-    let mut arguments = false;
+    let mut depth = 0i32;
     source
         .split(move |c| {
             match c {
-                '(' => arguments = true,
-                ')' => arguments = false,
+                '(' => depth += 1,
+                ')' => depth -= 1,
                 _ => {}
             }
-            c == ',' && !arguments
+            c == ',' && depth == 0
         })
         .map(str::trim)
 }
@@ -54,14 +57,79 @@ fn millis(value: &str) -> Option<i64> {
         .map(|t| t.and_utc().timestamp_millis())
 }
 
+impl Aggregate {
+    pub(super) fn operand(token: &str) -> Result<Self, String> {
+        let mut aggregate = Self::parse(token, "")?;
+        if matches!(aggregate.operation, Operation::Top(_) | Operation::Values) {
+            return Err("Expected scalar aggregate".into());
+        }
+        aggregate.hidden = true;
+        Ok(aggregate)
+    }
+
+    fn parse(token: &str, name: &str) -> Result<Self, String> {
+        static AGGREGATE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"(?i)^([a-z_]+)\(\s*(?:([0-9]+)\s*,\s*)?(\*|[@A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)?\s*(?:,\s*([0-9]+(?:\.[0-9]+)?)\s*)?\)$"
+        ).unwrap()
+        });
+        let matched = AGGREGATE
+            .captures(token)
+            .ok_or("Unsupported stats aggregate")?;
+        let function = matched[1].to_ascii_lowercase();
+        if (function == "topk") != matched.get(2).is_some()
+            || (function == "pct") != matched.get(4).is_some()
+        {
+            return Err("Invalid stats arguments".into());
+        }
+        let operation = match function.as_str() {
+            "count_distinct" | "countdistinct" => Operation::Distinct,
+            "earliest" => Operation::Earliest,
+            "sortsfirst" => Operation::First,
+            "sortslast" => Operation::Last,
+            "variance" => Operation::Variance,
+            "stddev" => Operation::Stddev,
+            "values" | "collect_values" => Operation::Values,
+            "topk" => Operation::Top(
+                matched[2]
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|k| (1..=10000).contains(k))
+                    .ok_or("Invalid topk size")?,
+            ),
+            "pct" => Operation::Percentile(
+                matched[4]
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|p| (0.0..=100.0).contains(p))
+                    .ok_or("Invalid percentile")?,
+            ),
+            "count" => Operation::Count,
+            "latest" => Operation::Latest,
+            "avg" => Operation::Average,
+            "sum" => Operation::Sum,
+            "min" => Operation::Minimum,
+            "max" => Operation::Maximum,
+            _ => return Err("Unsupported stats aggregate".into()),
+        };
+        let field = matched.get(3).map(|v| v.as_str()).filter(|v| *v != "*");
+        if field.is_some_and(|v| !valid_field(v))
+            || (field.is_none() && !matches!(operation, Operation::Count))
+        {
+            return Err("Invalid stats field".into());
+        }
+        Ok(Self {
+            name: name.into(),
+            field: field.map(str::to_owned),
+            operation,
+            hidden: false,
+        })
+    }
+}
+
 impl Stats {
     pub(super) fn parse(source: &str) -> Result<Self, String> {
         static BY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+by\s+").unwrap());
-        static AGGREGATE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-            r"(?i)^([a-z_]+)\(\s*(?:([0-9]+)\s*,\s*)?(\*|[@A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)?\s*(?:,\s*([0-9]+(?:\.[0-9]+)?)\s*)?\)(?:\s+as\s+([@A-Za-z_][A-Za-z0-9_]*))?$"
-        ).unwrap()
-        });
         static BIN: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
             r"(?i)^(?:bin\(|(dateceil|datefloor)\(\s*([@a-z_][a-z0-9_.]*)\s*,)\s*([0-9]+)\s*(ms|s|m|h)\s*\)$"
@@ -74,61 +142,22 @@ impl Stats {
         };
         let mut names = HashSet::new();
         let mut aggregates = Vec::new();
+        let mut computed = Vec::new();
         for token in terms(aggregate_text) {
-            let matched = AGGREGATE
-                .captures(token)
-                .ok_or("Unsupported stats aggregate")?;
-            let function = matched[1].to_ascii_lowercase();
-            if (function == "topk") != matched.get(2).is_some()
-                || (function == "pct") != matched.get(4).is_some()
-            {
-                return Err("Invalid stats arguments".into());
-            }
-            let operation = match function.as_str() {
-                "count_distinct" | "countdistinct" => Operation::Distinct,
-                "earliest" => Operation::Earliest,
-                "sortsfirst" => Operation::First,
-                "sortslast" => Operation::Last,
-                "variance" => Operation::Variance,
-                "stddev" => Operation::Stddev,
-                "values" | "collect_values" => Operation::Values,
-                "topk" => Operation::Top(
-                    matched[2]
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|k| (1..=10000).contains(k))
-                        .ok_or("Invalid topk size")?,
-                ),
-                "pct" => Operation::Percentile(
-                    matched[4]
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|p| (0.0..=100.0).contains(p))
-                        .ok_or("Invalid percentile")?,
-                ),
-                "count" => Operation::Count,
-                "latest" => Operation::Latest,
-                "avg" => Operation::Average,
-                "sum" => Operation::Sum,
-                "min" => Operation::Minimum,
-                "max" => Operation::Maximum,
-                _ => return Err("Unsupported stats aggregate".into()),
-            };
-            let field = matched.get(3).map(|v| v.as_str()).filter(|v| *v != "*");
-            if field.is_some_and(|v| !valid_field(v))
-                || (field.is_none() && !matches!(operation, Operation::Count))
-            {
-                return Err("Invalid stats field".into());
-            }
-            let name = matched.get(5).map_or(token, |v| v.as_str());
+            let (formula, name) = alias(token)?;
             if !names.insert(name.to_owned()) {
                 return Err("Duplicate stats output name".into());
             }
-            aggregates.push(Aggregate {
-                name: name.into(),
-                field: field.map(str::to_owned),
-                operation,
-            });
+            if let Ok(aggregate) = Aggregate::parse(formula, name) {
+                aggregates.push(aggregate);
+                continue;
+            }
+            let first = aggregates.len();
+            let expression = Expression::parse(formula, Some(&mut aggregates))?;
+            if first == aggregates.len() {
+                return Err("Expected aggregate function".into());
+            }
+            computed.push((name.to_owned(), expression));
         }
         if (aggregates.len() != 1 || group_text.is_some())
             && aggregates
@@ -189,11 +218,23 @@ impl Stats {
         Ok(Self {
             aggregates,
             groups,
+            computed,
+            display: None,
             filters: Vec::new(),
         })
     }
     pub(super) fn output_name(&self, name: &str) -> bool {
-        self.aggregates.iter().any(|v| v.name == name) || self.groups.iter().any(|v| v.name == name)
+        self.aggregates.iter().any(|v| !v.hidden && v.name == name)
+            || self.groups.iter().any(|v| v.name == name)
+            || self.computed.iter().any(|(field, _)| field == name)
+    }
+    pub(super) fn compute(&mut self, name: &str, expression: Expression) -> Result<(), String> {
+        expression.validate(&|field| self.output_name(field))?;
+        if self.output_name(name) {
+            return Err("Duplicate stats field".into());
+        }
+        self.computed.push((name.into(), expression));
+        Ok(())
     }
     pub(super) fn validate_inputs(&self, previous: &Stats) -> Result<(), String> {
         let fields = self
@@ -437,16 +478,24 @@ impl Stats {
             .iter()
             .map(|v| &v.name)
             .chain(self.groups.iter().map(|v| &v.name))
+            .chain(self.computed.iter().map(|(name, _)| name))
             .collect();
         let resolve = |row: &[Option<String>], field: &str| {
             let index = names.iter().position(|name| *name == field)?;
             row[index].clone()
         };
-        let rows = rows.filter(|row| {
-            self.filters
-                .iter()
-                .all(|any| any.iter().any(|c| c.matches(resolve(row, &c.field))))
-        });
+        let rows = rows
+            .map(|mut row| {
+                for (_, expr) in &self.computed {
+                    row.push(expr.evaluate(&row, &|field| resolve(&row, field)));
+                }
+                row
+            })
+            .filter(|row| {
+                self.filters
+                    .iter()
+                    .all(|any| any.iter().any(|c| c.matches(resolve(row, &c.field))))
+            });
         if let Some((next, rest)) = remaining.split_first() {
             let mut groups = Groups::default();
             for row in rows {
@@ -461,17 +510,18 @@ impl Stats {
             .collect();
         if let Some((field, descending)) = sort {
             if let Some(index) = names.iter().position(|name| *name == field) {
-                let numeric = self.aggregates.get(index).is_some_and(|v| {
-                    !matches!(
-                        v.operation,
-                        Operation::Latest
-                            | Operation::Earliest
-                            | Operation::First
-                            | Operation::Last
-                            | Operation::Values
-                            | Operation::Top(_)
-                    )
-                });
+                let numeric = index >= self.aggregates.len() + self.groups.len()
+                    || self.aggregates.get(index).is_some_and(|v| {
+                        !matches!(
+                            v.operation,
+                            Operation::Latest
+                                | Operation::Earliest
+                                | Operation::First
+                                | Operation::Last
+                                | Operation::Values
+                                | Operation::Top(_)
+                        )
+                    });
                 rows.sort_by(|a, b| {
                     let order = if numeric {
                         BigDecimal::from_str(&a[index])
@@ -485,13 +535,21 @@ impl Stats {
             }
         }
         rows.truncate(limit);
+        let columns: Vec<usize> = match &self.display {
+            Some(display) => display
+                .iter()
+                .filter_map(|field| names.iter().position(|v| *v == field))
+                .collect(),
+            None => (0..names.len())
+                .filter(|&i| !self.aggregates.get(i).is_some_and(|a| a.hidden))
+                .collect(),
+        };
         (
             rows.into_iter()
                 .map(|row| {
-                    names
+                    columns
                         .iter()
-                        .zip(row)
-                        .map(|(name, value)| json!({"field":name,"value":value}))
+                        .map(|&i| json!({"field":names[i],"value":row[i]}))
                         .collect()
                 })
                 .collect(),

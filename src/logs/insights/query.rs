@@ -1,4 +1,6 @@
 use super::*;
+mod expression;
+use expression::Expression;
 mod lookup;
 mod stats;
 use bigdecimal::BigDecimal;
@@ -21,6 +23,7 @@ pub(super) struct Query {
     stats: Vec<Stats>,
 }
 enum Stage {
+    Compute(String, Expression),
     Filter(Vec<Comparison>),
     Lookup(Lookup),
 }
@@ -92,7 +95,9 @@ impl Query {
         let mut position = 0;
         while position < source.len() {
             let ch = source.as_bytes()[position];
-            if matches!(ch, b'\'' | b'"' | b'/') {
+            let regex = ch == b'/' && source[start..position]
+                .split_whitespace().next().is_some_and(|c| c.eq_ignore_ascii_case("filter") || c.eq_ignore_ascii_case("where"));
+            if matches!(ch, b'\'' | b'"') || regex {
                 let (_, tail) = delimited(&source[position..])?;
                 position = source.len() - tail.len();
             } else {
@@ -105,6 +110,7 @@ impl Query {
         }
         stages.push(&source[start..]);
         let mut limited = false;
+        let mut display = None;
         for stage in stages {
             let stage = stage.trim();
             let (command, arguments) = stage.split_once(char::is_whitespace).unwrap_or((stage, ""));
@@ -113,9 +119,7 @@ impl Query {
             if !query.stats.is_empty()
                 && matches!(
                     command.as_str(),
-                    "fields"
-                        | "display"
-                        | "filterindex"
+                    "filterindex"
                         | "dedup"
                         | "lookup"
                         | "cidrlookup"
@@ -124,10 +128,35 @@ impl Query {
                 return Err(format!("Unsupported command after stats: {command}"));
             }
             match command.as_str() {
-                "fields" | "display" => {
-                    for field in fields(arguments)? {
-                        if !query.fields.contains(&field) {
-                            query.fields.push(field);
+                "display" => {
+                    let names = fields(arguments)?;
+                    if let Some(stats) = query.stats.last_mut() {
+                        if names.iter().any(|name| !stats.output_name(name)) {
+                            return Err("Unknown display field after stats".into());
+                        }
+                        stats.display = Some(names);
+                    } else {
+                        display = Some(names);
+                    }
+                }
+                "fields" => {
+                    for term in arguments.split(',').map(str::trim) {
+                        let (source, name) = alias(term)?;
+                        let computed = (source != name || !valid_field(source))
+                            .then(|| Expression::parse(source, None)).transpose()?;
+                        if let Some(stats) = query.stats.last_mut() {
+                            if let Some(expression) = computed {
+                                stats.compute(name, expression)?;
+                            } else if !stats.output_name(name) {
+                                return Err("Unknown field after stats".into());
+                            }
+                        } else {
+                            if let Some(expression) = computed {
+                                query.stages.push(Stage::Compute(name.into(), expression));
+                            }
+                            if !query.fields.iter().any(|v| v == name) {
+                                query.fields.push(name.into());
+                            }
                         }
                     }
                 }
@@ -254,6 +283,7 @@ impl Query {
                 _ => return Err(format!("Unsupported query command: {command}")),
             }
         }
+        if let Some(names) = display { query.fields = names; }
         if query.fields.is_empty() {
             query.fields = vec!["@timestamp".into(), "@message".into()];
         }
@@ -327,6 +357,13 @@ impl Query {
                         .any(|filter| filter.matches(row.resolve(&parsed, &filter.field))) =>
                 {
                     return;
+                }
+                Stage::Compute(name, expression) => {
+                    let value = expression.evaluate(&[], &|field| row.resolve(&parsed, field));
+                    if !parsed.is_object() {
+                        parsed = json!({});
+                    }
+                    parsed[name] = value.map_or(Value::Null, Value::String);
                 }
                 Stage::Lookup(lookup) => lookup.apply(&row, &mut parsed),
                 _ => {}
@@ -491,6 +528,16 @@ fn valid_field(field: &str) -> bool {
         && bytes.all(|v| v.is_ascii_alphanumeric() || v == b'_')
         && parts.all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
+fn alias(term: &str) -> Result<(&str, &str), String> {
+    static AS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(?i)\s+as\s+").unwrap());
+    let Some(alias) = AS.find(term) else { return Ok((term, term)); };
+    let name = &term[alias.end()..];
+    if !valid_field(name) || name.contains('.') {
+        return Err("Invalid field alias".into());
+    }
+    Ok((&term[..alias.start()], name))
+}
+
 fn fields(arguments: &str) -> Result<Vec<String>, String> {
     let fields: Vec<_> = arguments.split(',').map(str::trim).collect();
     if fields.iter().any(|v| !valid_field(v)) {
@@ -710,6 +757,9 @@ impl Row {
             "@logStream" => Some(self.stream.clone()),
             _ if field.starts_with("@entity.") => self.entity.get(field)?.as_str().map(str::to_owned),
             _ => {
+                if !valid_field(field) {
+                    return parsed.get(field)?.as_str().map(str::to_owned);
+                }
                 let mut value = parsed;
                 for part in field.split('.') {
                     value = value.get(part)?;
