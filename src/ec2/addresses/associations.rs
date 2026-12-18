@@ -338,6 +338,7 @@ fn update_instance(
         }
         aws_mock::ec2_catalog::refresh_dns(db, ctx, "network-interface", interface)?;
         instance["networkInterfaceSet"] = json!([interface]);
+        aws_mock::ec2_catalog::ipv6::refresh_primary_ipv6(&mut instance);
         aws_mock::ec2_catalog::refresh_dns(db, ctx, "instance", &mut instance)?;
         save(db, ctx, "instance", &id, &instance)?;
         save_instance_attributes(db, ctx, &id, &attrs)?;
@@ -599,6 +600,7 @@ pub(crate) fn sync_interface(
     if let Some((mut instance, mut attrs)) = instance(db, ctx, interface)? {
         attrs["secondaryForwards"] = json!(secondary_forwards(db, ctx, interface)?);
         instance["networkInterfaceSet"] = json!([interface]);
+        aws_mock::ec2_catalog::ipv6::refresh_primary_ipv6(&mut instance);
         aws_mock::ec2_catalog::refresh_dns(db, ctx, "instance", &mut instance)?;
         let id = text(&instance, "instanceId");
         save(db, ctx, "instance", id, &instance)?;

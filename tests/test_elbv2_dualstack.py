@@ -1,4 +1,6 @@
 import ipaddress
+import json
+import sqlite3
 import socket
 import ssl
 
@@ -11,6 +13,7 @@ from botocore.exceptions import ClientError
 from test_acm import certificate, client as acm_client, material
 from test_autoscaling import wait_for
 from test_discovered_logs import services, until
+from test_ec2_instance_reservations import seed, instance
 from test_elbv2 import backend, client, free_port
 from test_elbv2_network import echo, exact
 from test_elbv2_tls import connect, POLICY
@@ -342,3 +345,50 @@ def test_ipv6_tls_listener_and_tls_backend(emulator, tmp_path):
         api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn'])
         api.delete_target_group(TargetGroupArn=group)
         acm_client(endpoint).delete_certificate(CertificateArn=cert)
+
+
+@pytest.mark.parametrize('independent', [False, True], ids=['combined', 'independent'])
+def test_ipv6_ec2_registration_and_native_forwarding(emulator, services, independent):
+    if independent:
+        _, endpoint, database = services('ec2')
+        _, elb_endpoint, _ = services('elasticloadbalancing')
+    else:
+        _, endpoint, database = emulator()
+        elb_endpoint = endpoint
+    ec2, iid, _, _ = seed(endpoint, database)
+    api = client(elb_endpoint, key='123456789012')
+    vpc, subnets = network(ec2)
+    eni = ec2.create_network_interface(SubnetId=subnets[0], Ipv6AddressCount=2)['NetworkInterface']
+    addresses = [a['Ipv6Address'] for a in eni['Ipv6Addresses']]
+    with backend('dualstack') as (port, _):
+        # Use the native HTTP server as an already forwarded instance port, without booting a guest.
+        with sqlite3.connect(database) as db:
+            attachment = {'instanceId': iid, 'deviceIndex': 0, 'status': 'attached'}
+            interface, = db.execute("UPDATE ec2_resources SET document=json_set(document,"
+                "'$.attachment',json(?),'$.status','in-use') WHERE kind='network-interface' AND id=? "
+                "RETURNING document", (json.dumps(attachment), eni['NetworkInterfaceId'])).fetchone()
+            fields = dict(vpcId=vpc, subnetId=subnets[0], networkInterfaceSet=[json.loads(interface)],
+                          instanceState={'code': 16, 'name': 'running'})
+            db.execute("UPDATE ec2_resources SET document=json_patch(document,?), attributes=? "
+                       "WHERE kind='instance' AND id=?", (json.dumps(fields),
+                       json.dumps({'localAddress': '127.0.0.1', 'ports': [port]}), iid))
+        lb = api.create_load_balancer(Name='ec2-v6', Subnets=subnets, IpAddressType='dualstack')['LoadBalancers'][0]
+        for kind, target in [('instance', iid), ('ip', addresses[1])]:
+            group = api.create_target_group(Name=kind, Protocol='HTTP', Port=port, VpcId=vpc,
+                TargetType=kind, IpAddressType='ipv6', HealthCheckPath='/health', HealthCheckIntervalSeconds=5,
+                HealthyThresholdCount=2)['TargetGroups'][0]['TargetGroupArn']
+            if kind == 'instance':
+                with pytest.raises(ClientError) as error:
+                    api.register_targets(TargetGroupArn=group, Targets=[{'Id': iid}])
+                assert error.value.response['Error']['Code'] == 'InvalidTarget'
+                ec2.modify_network_interface_attribute(NetworkInterfaceId=eni['NetworkInterfaceId'], EnablePrimaryIpv6=True)
+                assert instance(ec2, iid)['Ipv6Address'] == addresses[0]
+            api.register_targets(TargetGroupArn=group, Targets=[{'Id': target}])
+            listener = api.create_listener(LoadBalancerArn=lb['LoadBalancerArn'], Protocol='HTTP', Port=free_port(),
+                DefaultActions=[{'Type': 'forward', 'TargetGroupArn': group}])['Listeners'][0]
+            wait_for(lambda: api.describe_target_health(TargetGroupArn=group)['TargetHealthDescriptions'],
+                     lambda rows: rows[0]['TargetHealth']['State'] == 'healthy')
+            traffic('application', '::1', listener['Port'])
+            api.delete_listener(ListenerArn=listener['ListenerArn'])
+            api.delete_target_group(TargetGroupArn=group)
+        api.delete_load_balancer(LoadBalancerArn=lb['LoadBalancerArn'])

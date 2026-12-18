@@ -980,6 +980,14 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 interface["sourceDestCheck"] = json!(boolean(check)?);
                 changes += 1;
             }
+            if let Some(enable) = input["EnablePrimaryIpv6"].as_str() {
+                aws_mock::ec2_catalog::ipv6::apply_primary_ipv6(
+                    &mut interface,
+                    Some(boolean(enable)?),
+                    None,
+                )?;
+                changes += 1;
+            }
             let groups = values(input, "SecurityGroupId");
             if !groups.is_empty() {
                 interface["groupSet"] =
@@ -996,6 +1004,9 @@ fn control(app: &App, ctx: &Context, action: &str, input: &Value) -> Result<Valu
                 ));
             }
             save(&tx, ctx, "network-interface", id, &interface)?;
+            if input.get("EnablePrimaryIpv6").is_some() {
+                addresses::sync_interface(&tx, ctx, &interface)?;
+            }
             Ok(json!({"return":true}))
         }
         "DeleteNetworkInterface" => {

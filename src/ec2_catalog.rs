@@ -68,21 +68,29 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
         .map(|a| text(a, "PrivateIpAddress").to_owned())
         .unwrap_or_else(|| ips[requested.len()].clone());
     ips.sort_by_key(|ip| ip != &primary);
+    let mut primary_ipv6 = None;
     let requested_ipv6 = indexed(input, "Ipv6Addresses")
         .into_iter()
         .chain(indexed(input, "Ipv6Address"))
         .map(|v| {
+            let address = ipv6::address(required(&v, "Ipv6Address")?)?;
             if v["IsPrimaryIpv6"]
                 .as_str()
                 .map(boolean)
                 .transpose()?
                 .unwrap_or(false)
             {
-                return Err(Error::unsupported("Primary IPv6 selection"));
+                if primary_ipv6.replace(address.clone()).is_some() {
+                    return Err(invalid("Only one IPv6 address can be primary"));
+                }
             }
-            ipv6::address(required(&v, "Ipv6Address")?)
+            Ok(address)
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    let enable_primary_ipv6 = input["EnablePrimaryIpv6"]
+        .as_str()
+        .map(boolean)
+        .transpose()?;
     let count = input["Ipv6AddressCount"]
         .as_str()
         .map(|v| {
@@ -102,6 +110,7 @@ pub fn create_interface(db: &Connection, ctx: &Context, input: &Value) -> Result
     let ipv6 = ipv6::allocate(db, ctx, &subnet, &requested_ipv6, count)?;
     let id = new_id("eni");
     let mut interface = json!({"networkInterfaceId":id,"connectionTrackingConfiguration":tracking,"subnetId":subnet_id,"vpcId":subnet["vpcId"],"availabilityZone":subnet["availabilityZone"],"ownerId":ctx.account,"requesterManaged":false,"status":"available","description":input["Description"].as_str().unwrap_or_default(),"interfaceType":"interface","macAddress":format!("02:00:{}:{}:{}:{}",&id[4..6],&id[6..8],&id[8..10],&id[10..12]),"privateIpAddress":primary,"privateDnsName":private_dns(&primary,&ctx.region),"sourceDestCheck":true,"groupSet":groups,"privateIpAddressesSet":ips.iter().map(|ip| json!({"privateIpAddress":ip,"privateDnsName":private_dns(ip,&ctx.region),"primary":ip==&primary})).collect::<Vec<_>>(),"ipv6AddressesSet":ipv6.iter().map(|ip|json!({"ipv6Address":ip})).collect::<Vec<_>>(),"tagSet":tags(input,"network-interface")?});
+    ipv6::apply_primary_ipv6(&mut interface, enable_primary_ipv6, primary_ipv6.as_deref())?;
     if let Some(arn) = subnet.get("outpostArn") {
         interface["outpostArn"] = arn.clone();
     }
@@ -163,7 +172,6 @@ pub fn reject_unsupported_interface_fields(input: &Value) -> Result<(), Error> {
             "AssociatedSubnetId",
             "EnaSrd",
             "Operator.",
-            "EnablePrimaryIpv6",
             "PrimaryIpv6",
         ]
         .iter()
@@ -1185,4 +1193,33 @@ pub fn validate_metadata_tags(instance: &Value) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "ec2")]
+pub fn target_instance(
+    db: &Connection,
+    ctx: &Context,
+    vpc: &str,
+    id: &str,
+) -> Result<Option<String>, Error> {
+    let address = id.parse::<std::net::IpAddr>()
+        .map_err(|_| Error::new("InvalidTarget", "Invalid target IP address"))?;
+    if address.is_loopback() {
+        return Ok(None);
+    }
+    let instance = db.query_row(
+        "SELECT id FROM ec2_resources WHERE account=?1 AND region=?2 AND kind='instance'
+         AND json_extract(document,'$.vpcId')=?3
+         AND json_extract(document,'$.instanceState.name') NOT IN ('terminated','shutting-down')
+         AND (json_extract(document,'$.privateIpAddress')=?4 OR (?5 AND EXISTS (
+            SELECT 1 FROM json_each(document,'$.networkInterfaceSet') eni,
+                          json_each(eni.value,'$.ipv6AddressesSet') ip
+            WHERE json_extract(ip.value,'$.ipv6Address')=?4)))",
+        params![ctx.account, ctx.region, vpc, id, address.is_ipv6()],
+        |row| row.get(0),
+    ).optional()?;
+    if address.is_ipv6() && instance.is_none() {
+        return Err(Error::unsupported("IPv6 targets require an attached EC2 address or loopback"));
+    }
+    Ok(instance)
 }

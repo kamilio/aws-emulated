@@ -683,6 +683,7 @@ async fn run(app: &Arc<App>, ctx: &Context, input: &Value) -> Result<Value, Erro
                 instance["enclaveOptions"] = json!({"enabled":false});
                 maintenance::defaults(&mut instance);
                 aws_mock::ec2_catalog::refresh_dns(&db, ctx, "instance", &mut instance)?;
+                aws_mock::ec2_catalog::ipv6::refresh_primary_ipv6(&mut instance);
                 instances.push(instance);
             }
             if !instances.is_empty() {
@@ -787,7 +788,11 @@ async fn launch(
     let capacity = super::reservations::specification(input)?;
     let capacity_group =
         super::reservations::group_members(app, ctx, &capacity, None, true).await?;
-    for field in ["Ipv6Prefix", "EnablePrimaryIpv6", "InstanceMarketOptions."] {
+    let primary_ipv6 = input["EnablePrimaryIpv6"]
+        .as_str()
+        .map(boolean)
+        .transpose()?;
+    for field in ["Ipv6Prefix", "InstanceMarketOptions."] {
         if input
             .as_object()
             .into_iter()
@@ -897,16 +902,31 @@ async fn launch(
                             "Assign IPv6 addresses on the existing interface before launch",
                         ));
                     }
-                    let interface = load(&tx, ctx, "network-interface", id)?;
+                    let mut interface = load(&tx, ctx, "network-interface", id)?;
                     if interface["status"] != "available" {
                         return Err(Error::new(
                             "InvalidNetworkInterface.InUse",
                             "Network interface is already attached",
                         ));
                     }
+                    let enable = spec
+                        .and_then(|s| s["PrimaryIpv6"].as_str())
+                        .map(boolean)
+                        .transpose()?;
+                    aws_mock::ec2_catalog::ipv6::apply_primary_ipv6(
+                        &mut interface,
+                        primary_ipv6.or(enable),
+                        None,
+                    )?;
                     (interface, false)
                 } else {
                     let mut interface_input = spec.cloned().unwrap_or_else(|| input.clone());
+                    if let Some(value) = interface_input.as_object_mut().expect("interface").remove("PrimaryIpv6") {
+                        interface_input["EnablePrimaryIpv6"] = value;
+                    }
+                    if let Some(value) = input.get("EnablePrimaryIpv6") {
+                        interface_input["EnablePrimaryIpv6"] = value.clone();
+                    }
                     for (key, value) in input.as_object().into_iter().flatten() {
                         if key.starts_with("TagSpecification.") {
                             interface_input[key] = value.clone();
@@ -1040,6 +1060,7 @@ async fn launch(
                     &interface,
                 )?;
                 let mut instance = json!({"instanceId":id,"reservationId":reservation,"amiLaunchIndex":index,"imageId":image,"instanceType":instance_type,"instanceState":state(0,"pending"),"launchTime":now,"architecture":"x86_64","virtualizationType":"hvm","hypervisor":"xen","rootDeviceType":"ebs","rootDeviceName":mappings[0]["deviceName"],"subnetId":interface["subnetId"],"vpcId":interface["vpcId"],"privateIpAddress":interface["privateIpAddress"],"privateDnsName":interface["privateDnsName"],"dnsName":"","sourceDestCheck":interface["sourceDestCheck"],"ebsOptimized":false,"enaSupport":true,"placement":{"availabilityZone":subnet["availabilityZone"],"tenancy":"default"},"monitoring":{"state":if monitoring {"enabled"}else{"disabled"}},"groupSet":interface["groupSet"],"networkInterfaceSet":[interface],"blockDeviceMapping":mappings,"maintenanceOptions":maintenance,"cpuOptions":cpu,"tagSet":tags(input,"instance")?});
+                aws_mock::ec2_catalog::ipv6::refresh_primary_ipv6(&mut instance);
                 let dns = hostnames::launch(&subnet["privateDnsNameOptionsOnLaunch"], input)?;
                 hostnames::apply(&mut instance, &ctx.region, dns);
                 if fleet.is_some_and(|(_, _, lifecycle)| lifecycle == "spot") {
@@ -1737,6 +1758,7 @@ fn read_or_modify(app: &App, ctx: &Context, action: &str, input: &Value) -> Resu
                     )?;
                     aws_mock::ec2_catalog::refresh_dns(&tx, ctx, "network-interface", interface)?;
                 }
+                aws_mock::ec2_catalog::ipv6::refresh_primary_ipv6(&mut instance);
                 if let Some(check) = instance["networkInterfaceSet"]
                     .as_array()
                     .and_then(|interfaces| interfaces.first())

@@ -253,13 +253,6 @@ async fn target_host(
     target: &Value,
     port: u16,
 ) -> Result<String, Error> {
-    if group["TargetType"] == "ip"
-        && required(target, "Id")?
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|address| !address.is_loopback())
-    {
-        return Err(Error::unsupported("IPv6 target routing beyond loopback"));
-    }
     if let Some(address) = super::ecs::address(app, ctx, group, target, port).await? {
         return Ok(address);
     }
@@ -276,22 +269,11 @@ async fn target_host(
         if group["TargetType"] == "instance" {
             return aws_mock::ec2_catalog::forward_port(&app.store, ctx, id, port).await;
         }
-        let instance = {
-            let db = app.store.lock()?;
-            ec2::list(&db, ctx, "instance")?.into_iter().find(|i| {
-                i["vpcId"] == group["VpcId"]
-                    && i["privateIpAddress"] == id
-                    && i["instanceState"]["name"] != "terminated"
-            })
-        };
+        let instance = aws_mock::ec2_catalog::target_instance(
+            &*app.store.lock()?, ctx, required(group, "VpcId")?, id,
+        )?;
         if let Some(instance) = instance {
-            return aws_mock::ec2_catalog::forward_port(
-                &app.store,
-                ctx,
-                required(&instance, "instanceId")?,
-                port,
-            )
-            .await;
+            return aws_mock::ec2_catalog::forward_port(&app.store, ctx, &instance, port).await;
         }
         #[cfg(feature = "ecs")]
         if let Some(address) = app

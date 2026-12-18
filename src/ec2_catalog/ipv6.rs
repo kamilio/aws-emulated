@@ -9,6 +9,66 @@ pub fn address(value: &str) -> Result<String, Error> {
         .map_err(|_| invalid("Invalid IPv6 address"))
 }
 
+/// Select a permanent primary IPv6 address from the interface's GUA addresses.
+pub fn apply_primary_ipv6(
+    interface: &mut Value,
+    enable: Option<bool>,
+    explicit_primary: Option<&str>,
+) -> Result<(), Error> {
+    let addresses = interface["ipv6AddressesSet"]
+        .as_array_mut()
+        .ok_or_else(|| Error::internal("Missing IPv6 address list"))?;
+    let current = addresses.iter().position(|a| a["isPrimaryIpv6"] == true);
+    if enable == Some(false) {
+        if current.is_some() || explicit_primary.is_some() {
+            return Err(invalid("Primary IPv6 cannot be disabled"));
+        }
+        return Ok(());
+    }
+    if enable != Some(true) && explicit_primary.is_none() {
+        return Ok(());
+    }
+    let selected = if let Some(primary) = explicit_primary {
+        addresses.iter().position(|a| a["ipv6Address"] == primary)
+    } else {
+        current.or_else(|| addresses.iter().position(|a| is_gua(text(a, "ipv6Address"))))
+    }
+    .ok_or_else(|| invalid("A global unicast IPv6 address is required for primary IPv6"))?;
+    if !is_gua(text(&addresses[selected], "ipv6Address")) {
+        return Err(invalid("Primary IPv6 must be a global unicast address"));
+    }
+    if current.is_some_and(|current| current != selected) {
+        return Err(invalid("The primary IPv6 address cannot be changed"));
+    }
+    for (index, address) in addresses.iter_mut().enumerate() {
+        address["isPrimaryIpv6"] = json!(index == selected);
+    }
+    Ok(())
+}
+
+pub fn refresh_primary_ipv6(instance: &mut Value) {
+    let primary = instance["networkInterfaceSet"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|interface| interface["attachment"]["deviceIndex"] == 0)
+        .and_then(|interface| interface["ipv6AddressesSet"].as_array())
+        .and_then(|addresses| addresses.iter().find(|address| address["isPrimaryIpv6"] == true))
+        .and_then(|address| address.get("ipv6Address"))
+        .cloned();
+    if let Some(primary) = primary {
+        instance["ipv6Address"] = primary;
+    } else if let Some(instance) = instance.as_object_mut() {
+        instance.remove("ipv6Address");
+    }
+}
+
+fn is_gua(address: &str) -> bool {
+    address
+        .parse::<Ipv6Addr>()
+        .is_ok_and(|address| address.segments()[0] & 0xe000 == 0x2000)
+}
+
 /// Allocate from an associated IPv6 CIDR without enumerating its address space.
 /// The enclosing EC2 transaction serializes uniqueness checks and interface writes.
 pub fn allocate(

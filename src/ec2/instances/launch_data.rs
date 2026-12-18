@@ -156,6 +156,13 @@ pub(super) fn get(db: &Connection, ctx: &Context, input: &Value) -> Result<Value
         {
             data[format!("{prefix}.Ipv6Addresses.{}.Ipv6Address", ip_index + 1)] =
                 ip["ipv6Address"].clone();
+            if ip["isPrimaryIpv6"] == true {
+                data[format!("{prefix}.PrimaryIpv6")] = json!(true);
+            }
+            if let Some(primary) = ip.get("isPrimaryIpv6") {
+                data[format!("{prefix}.Ipv6Addresses.{}.IsPrimaryIpv6", ip_index + 1)] =
+                    primary.clone();
+            }
         }
         if interface["privateIpAddressesSet"]
             .as_array()

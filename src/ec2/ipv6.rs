@@ -412,6 +412,12 @@ fn interface_addresses(
         if requested.is_empty() {
             return Err(Error::new("MissingParameter", "Ipv6Addresses is required"));
         }
+        if held.iter().any(|address| {
+            address["isPrimaryIpv6"] == true
+                && requested.iter().any(|ip| address["ipv6Address"] == *ip)
+        }) {
+            return Err(invalid("The primary IPv6 address cannot be unassigned"));
+        }
         let changed: Vec<_> = requested
             .into_iter()
             .filter(|ip| held.iter().any(|a| a["ipv6Address"] == *ip))

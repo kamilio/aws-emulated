@@ -364,7 +364,7 @@ pub fn targets_checked(
                         "Instance is unavailable or belongs to another VPC",
                     ));
                 }
-                if group["IpAddressType"] == "ipv6" {
+                if group["IpAddressType"] == "ipv6" && !instance["ipv6Address"].is_string() {
                     return Err(Error::new("InvalidTarget", "Instance requires a primary IPv6 address"));
                 }
             } else if group["IpAddressType"] != "ipv6" && id.parse::<std::net::Ipv4Addr>().is_err() {

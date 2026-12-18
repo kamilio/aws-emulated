@@ -201,6 +201,21 @@ fn validate_data(
     super::instances::hostnames::launch(&Value::Null, data)?;
     for interface in indexed(data, "NetworkInterface") {
         connection_tracking(&Value::Null, &interface)?;
+        if let Some(enable) = interface["PrimaryIpv6"].as_str() {
+            boolean(enable)?;
+        }
+        let mut primary = false;
+        for address in indexed(&interface, "Ipv6Addresses") {
+            if let Some(value) = address["IsPrimaryIpv6"].as_str() {
+                if boolean(value)? {
+                    required(&address, "Ipv6Address")?;
+                    if primary {
+                        return Err(invalid("Only one IPv6 address can be primary"));
+                    }
+                    primary = true;
+                }
+            }
+        }
     }
     for key in data.as_object().expect("launch data").keys() {
         if key.starts_with("BlockDeviceMapping.") && key.ends_with(".VirtualName") {
