@@ -1471,6 +1471,10 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS lambda_kafka_sources(mapping TEXT PRIMARY KEY REFERENCES lambda_mappings(id) ON DELETE CASCADE,topic_id TEXT,window REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS lambda_kafka_partitions(mapping TEXT NOT NULL REFERENCES lambda_kafka_sources(mapping) ON DELETE CASCADE,partition INTEGER NOT NULL,checkpoint INTEGER,next_poll REAL NOT NULL DEFAULT 0,pending TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(mapping,partition));")?;
         #[cfg(feature = "lambda")]
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_kafka_partitions') WHERE name='high_watermark')", [], |r| r.get::<_, bool>(0))? {
+            connection.execute("ALTER TABLE lambda_kafka_partitions ADD COLUMN high_watermark INTEGER", [])?;
+        }
+        #[cfg(feature = "lambda")]
         for column in ["remote_source", "remote_secret"] {
             if !connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_kafka_sources') WHERE name='{column}')"), [], |r| r.get::<_,bool>(0))? {
                 connection.execute(&format!("ALTER TABLE lambda_kafka_sources ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"), [])?;

@@ -357,7 +357,11 @@ fn configuration(
 }
 
 fn event_counts(document: &Value) -> bool {
-    document["MetricsConfig"]["Metrics"][0] == "EventCount"
+    metric_enabled(document, "EventCount")
+}
+
+fn metric_enabled(document: &Value, group: &str) -> bool {
+    document["MetricsConfig"]["Metrics"].as_array().is_some_and(|v| v.iter().any(|m| m == group))
 }
 
 fn metric(db: &Connection, ctx: &Context, id: &str, name: &str, count: usize) -> Result<(), Error> {

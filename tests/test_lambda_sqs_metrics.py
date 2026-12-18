@@ -17,7 +17,7 @@ def points(cloudwatch, uuid, metric):
         Namespace='AWS/Lambda', MetricName=metric,
         Dimensions=[{'Name': 'EventSourceMappingUUID', 'Value': uuid}],
         StartTime=now - dt.timedelta(minutes=5), EndTime=now + dt.timedelta(minutes=1),
-        Period=60, Statistics=['Sum', 'Minimum', 'SampleCount'], Unit='Count')['Datapoints']
+        Period=60, Statistics=['Sum', 'Minimum', 'Maximum', 'SampleCount'], Unit='Count')['Datapoints']
 
 
 def test_native_sqs_metrics_config_crud(native, name):

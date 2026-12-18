@@ -266,3 +266,76 @@ def test_remote_transactions_partition_expansion_and_topic_replacement(source):
     assert not s.sqs.receive_message(QueueUrl=s.audit,WaitTimeSeconds=1).get('Messages')
     with sqlite3.connect(s.database) as db:
         assert dict(db.execute('SELECT partition,checkpoint FROM lambda_kafka_partitions'))==saved
+
+
+def test_kafka_metrics_lag_and_poll_recovery(source, services):
+    from test_lambda_sqs_metrics import points
+    s = source
+    cw = client(services('cloudwatch')[1], 'cloudwatch')
+    s.api.update_function_configuration(FunctionName=s.name, Environment={'Variables': dict(s.env, MODE='fail')})
+    producer = Producer(s.config)
+    for partition in [0, 0, 1, 1, 1]:
+        producer.produce(s.topic, partition=partition, value=b'pending')
+    assert producer.flush(15) == 0
+    item = attach(s, MetricsConfig={'Metrics': ['KafkaMetrics', 'ErrorCount']})
+    uuid = item['UUID']
+
+    def maximum(metric):
+        samples = points(cw, uuid, metric)
+        return max((p['Maximum'] for p in samples), default=0)
+
+    until(lambda: maximum('SumOffsetLag') == 5)
+    assert maximum('MaxOffsetLag') == 3
+    until(lambda: maximum('InvokeErrorCount') == 1)
+    assert not points(cw, uuid, 'InvokedEventCount')
+    # The broker can also report a transient coordinator error during startup.
+    def poll_errors():
+        return sum(p['Sum'] for p in points(cw, uuid, 'PollingErrorCount'))
+
+    before = poll_errors()
+    publish(s.root, {k: v for k, v in services.endpoints.items() if k != 'kafka'})
+    try:
+        until(lambda: poll_errors() > before)
+        s.api.update_function_configuration(FunctionName=s.name, Environment={'Variables': s.env})
+    finally:
+        publish(s.root, services.endpoints)
+    settled(s.database, uuid, {0: 2, 1: 3})
+    until(lambda: any(p['Minimum'] == 0 for p in points(cw, uuid, 'SumOffsetLag')))
+    assert not points(cw, uuid, 'CommittedEventCount')
+
+
+def test_kafka_commit_error_retries_offset_without_reinvoking(source, services):
+    from test_lambda_runtime import deployment
+    from test_lambda_sqs_metrics import points
+    s = source
+    cw = client(services('cloudwatch')[1], 'cloudwatch')
+    entered, release = s.root / 'entered', s.root / 'release'
+    code = deployment(f'''import time
+from pathlib import Path
+def handler(event, context):
+ Path({str(entered)!r}).touch()
+ while not Path({str(release)!r}).exists():
+  time.sleep(.02)
+ return {{}}
+''')
+    s.api.update_function_code(FunctionName=s.name, ZipFile=code)
+    s.api.update_function_configuration(FunctionName=s.name, Timeout=45)
+    send(s, b'commit after restart')
+    item = attach(s, MetricsConfig={'Metrics': ['EventCount', 'ErrorCount']})
+    uuid = item['UUID']
+
+    def total(key):
+        return sum(p['Sum'] for p in points(cw, uuid, key))
+
+    until(entered.exists)
+    s.kp.terminate()
+    s.kp.wait(timeout=15)
+    release.touch()
+    until(lambda: total('CommitErrorCount') >= 1)
+    assert total('CommittedEventCount') == 0
+    s.kp, _, _ = start(services)
+    active(s.kafka, s.arn)
+    settled(s.database, uuid, {0: 1, 1: 0})
+    until(lambda: total('CommittedEventCount') == 1)
+    assert total('InvokedEventCount') == 1
+    assert total('FailedInvokeEventCount') == 0

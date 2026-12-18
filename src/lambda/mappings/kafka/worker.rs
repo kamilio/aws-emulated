@@ -35,6 +35,47 @@ fn payload(job: &Mapping, bootstrap: &str, topic: &str, partition: i32, records:
     json!({"eventSource":"aws:kafka","eventSourceArn":job.document["EventSourceArn"],"bootstrapServers":bootstrap,"records":{format!("{topic}-{partition}"):records}})
 }
 
+fn polled(
+    db: &Connection,
+    job: &Mapping,
+    partition: i32,
+    watermark: i64,
+    count: usize,
+    rejected: usize,
+) -> Result<(), Error> {
+    if event_counts(&job.document) {
+        metric(db, &job.ctx, &job.id, "PolledEventCount", count)?;
+        if count > 0 && job.document.get("FilterCriteria").is_some() {
+            metric(db, &job.ctx, &job.id, "FilteredOutEventCount", rejected)?;
+        }
+    }
+    if metric_enabled(&job.document, "KafkaMetrics") {
+        // Use the latest fetch for each partition, without extra broker requests.
+        db.execute(
+            "UPDATE lambda_kafka_partitions SET high_watermark=?3 WHERE mapping=?1 AND partition=?2",
+            params![job.id, partition, watermark],
+        )?;
+        let (max, sum): (i64, i64) = db.query_row(
+            "SELECT MAX(lag),SUM(lag) FROM (SELECT MAX(high_watermark-checkpoint,0) AS lag
+             FROM lambda_kafka_partitions WHERE mapping=?1)",
+            [&job.id], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        metric(db, &job.ctx, &job.id, "MaxOffsetLag", max as usize)?;
+        metric(db, &job.ctx, &job.id, "SumOffsetLag", sum as usize)?;
+    }
+    Ok(())
+}
+
+fn invoke_failure(db: &Connection, job: &Mapping, count: usize) -> Result<(), Error> {
+    if event_counts(&job.document) {
+        metric(db, &job.ctx, &job.id, "FailedInvokeEventCount", count)?;
+    }
+    if metric_enabled(&job.document, "ErrorCount") {
+        metric(db, &job.ctx, &job.id, "InvokeErrorCount", 1)?;
+    }
+    Ok(())
+}
+
 pub(in crate::lambda::mappings) async fn run(
     job: &Mapping,
     store: &Store,
@@ -51,12 +92,20 @@ pub(in crate::lambda::mappings) async fn run(
             return Ok(());
         }
     }
-    let source = super::source(store, &job.ctx, &job.id, &job.document, runtimes).await?;
+    let report = |name| {
+        if metric_enabled(&job.document, "ErrorCount")
+            && let Err(error) = store.lock().and_then(|db| metric(&db, &job.ctx, &job.id, name, 1))
+        {
+            tracing::warn!(%error, "Kafka mapping metric unavailable");
+        }
+    };
+    let polling = |_: &Error| report("PollingErrorCount");
+    let source = super::source(store, &job.ctx, &job.id, &job.document, runtimes).await.inspect_err(polling)?;
     let info = &source["Info"];
     let brokers = source["Brokers"]
         .as_array()
         .ok_or_else(|| Error::internal("Invalid MSK brokers"))?;
-    let credentials = auth::credentials(store, &job.ctx, &job.id, &job.document, runtimes).await?;
+    let credentials = auth::credentials(store, &job.ctx, &job.id, &job.document, runtimes).await.inspect_err(polling)?;
     let fields: &[&str] = if credentials.is_some() {
         &["backend_scram"]
     } else {
@@ -75,7 +124,7 @@ pub(in crate::lambda::mappings) async fn run(
         ports: &ports,
         credentials,
     };
-    let metadata = client.metadata(topic).await?;
+    let metadata = client.metadata(topic).await.inspect_err(polling)?;
     let (partition, mut checkpoint, mut pending, window) = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
@@ -137,7 +186,7 @@ pub(in crate::lambda::mappings) async fn run(
     if checkpoint.is_none() {
         let committed = client
             .committed(group, topic, partition.partition_index)
-            .await?;
+            .await.inspect_err(polling)?;
         let offset = if committed >= 0 {
             committed
         } else {
@@ -151,9 +200,9 @@ pub(in crate::lambda::mappings) async fn run(
                 }
                 _ => -1,
             };
-            let offset = client.offset(topic, partition, stamp).await?;
+            let offset = client.offset(topic, partition, stamp).await.inspect_err(polling)?;
             if offset < 0 {
-                client.offset(topic, partition, -1).await?
+                client.offset(topic, partition, -1).await.inspect_err(polling)?
             } else {
                 offset
             }
@@ -169,7 +218,7 @@ pub(in crate::lambda::mappings) async fn run(
         checkpoint = Some(offset);
     }
     let checkpoint = checkpoint.expect("checkpoint");
-    let earliest = client.offset(topic, partition, -2).await?;
+    let earliest = client.offset(topic, partition, -2).await.inspect_err(polling)?;
     let url = url::Url::parse(required(&source, "Endpoint")?)
         .map_err(|e| Error::internal(e.to_string()))?;
     let host = url.host_str().unwrap_or("127.0.0.1");
@@ -213,13 +262,13 @@ pub(in crate::lambda::mappings) async fn run(
         .retain(|v| v["offset"].as_i64().is_some_and(|v| v >= earliest));
     let batch = job.document["BatchSize"].as_u64().expect("batch") as usize;
     if pending["completed"] != true && pending["ready"] != true {
-        let response = client.fetch(topic, partition, next).await?;
+        let response = client.fetch(topic, partition, next).await.inspect_err(polling)?;
         let (records, end) = records::decode(
             &response,
             topic,
             next,
             batch.saturating_sub(pending["records"].as_array().expect("records").len()),
-        )?;
+        ).inspect_err(polling)?;
         let patterns = filters::parse(&job.document)?;
         let mut accepted = pending["records"].as_array().expect("records").clone();
         let mut size = serde_json::to_vec(&payload(
@@ -231,8 +280,12 @@ pub(in crate::lambda::mappings) async fn run(
         ))?
         .len();
         let mut end = end;
+        let mut count = 0;
+        let mut rejected = 0;
         for record in records {
             if !filters::kafka(&patterns, &record) {
+                count += 1;
+                rejected += 1;
                 continue;
             }
             let length = serde_json::to_vec(&record)?.len() + usize::from(!accepted.is_empty());
@@ -247,6 +300,7 @@ pub(in crate::lambda::mappings) async fn run(
                 break;
             }
             size += length;
+            count += 1;
             accepted.push(record);
         }
         pending["records"] = json!(accepted);
@@ -255,7 +309,10 @@ pub(in crate::lambda::mappings) async fn run(
             if end == checkpoint {
                 let mut db = store.lock()?;
                 let tx = db.transaction()?;
-                finish(&tx, job, partition.partition_index, now() + 0.2, "OK")?;
+                if current(&tx, job)? {
+                    polled(&tx, job, partition.partition_index, response.high_watermark, 0, 0)?;
+                    finish(&tx, job, partition.partition_index, now() + 0.2, "OK")?;
+                }
                 tx.commit()?;
                 return Ok(());
             }
@@ -272,6 +329,7 @@ pub(in crate::lambda::mappings) async fn run(
             tx.commit()?;
             return Ok(());
         }
+        polled(&tx, job, partition.partition_index, response.high_watermark, count, rejected)?;
         tx.execute(
             "UPDATE lambda_kafka_partitions SET pending=?3 WHERE mapping=?1 AND partition=?2",
             params![job.id, partition.partition_index, pending.to_string()],
@@ -293,6 +351,7 @@ pub(in crate::lambda::mappings) async fn run(
             load(&db, &job.ctx, &job.name, &version, false)?
         };
         function["FunctionArn"] = json!(function_arn(&job.ctx, &job.name, &job.version));
+        let count = pending["records"].as_array().expect("records").len();
         let result = runtimes
             .invoke(
                 &job.ctx,
@@ -310,12 +369,25 @@ pub(in crate::lambda::mappings) async fn run(
                 false,
                 &uuid::Uuid::new_v4().to_string(),
                 None,
-                || Ok(()),
+                || {
+                    if event_counts(&job.document) {
+                        metric(&*store.lock()?, &job.ctx, &job.id, "InvokedEventCount", count)?;
+                    }
+                    Ok(())
+                },
             )
-            .await?;
+            .await;
+        let result = match result {
+            Ok(output) => output,
+            Err(error) => {
+                invoke_failure(&*store.lock()?, job, count)?;
+                return Err(error);
+            }
+        };
         if result.failed {
             let mut db = store.lock()?;
             let tx = db.transaction()?;
+            invoke_failure(&tx, job, count)?;
             finish(
                 &tx,
                 job,
@@ -340,17 +412,21 @@ pub(in crate::lambda::mappings) async fn run(
     }
     let next = pending["next"].as_i64().expect("offset");
     // A durable completed batch retries only the native offset commit after a crash.
+    let commit_error = |_: &Error| report("CommitErrorCount");
     let committed = client
         .committed(group, topic, partition.partition_index)
-        .await?;
+        .await.inspect_err(commit_error)?;
     if committed < next {
         client
             .commit(group, topic, partition.partition_index, next)
-            .await?;
+            .await.inspect_err(commit_error)?;
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    tx.execute("UPDATE lambda_kafka_partitions SET checkpoint=?3,pending='{}' WHERE mapping=?1 AND partition=?2",params![job.id,partition.partition_index,next.max(committed)])?;
+    let changed = tx.execute("UPDATE lambda_kafka_partitions SET checkpoint=?3,pending='{}' WHERE mapping=?1 AND partition=?2",params![job.id,partition.partition_index,next.max(committed)])?;
+    if changed > 0 && event_counts(&job.document) && next > checkpoint {
+        metric(&tx, &job.ctx, &job.id, "CommittedEventCount", (next - checkpoint) as usize)?;
+    }
     finish(&tx, job, partition.partition_index, now() + 0.1, "OK")?;
     tx.commit()?;
     Ok(())

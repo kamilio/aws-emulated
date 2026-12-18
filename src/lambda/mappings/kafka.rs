@@ -55,12 +55,22 @@ pub(super) fn configuration(
         ("BisectBatchOnFunctionError", json!(false)),
         ("FunctionResponseTypes", json!([])),
         ("KMSKeyArn", json!("")),
-        ("MetricsConfig", json!({})),
     ] {
         if input.get(key).is_some_and(|v| *v != default) {
             return Err(Error::unsupported(&format!(
                 "MSK event-source mapping {key}"
             )));
+        }
+    }
+    if let Some(config) = input.get("MetricsConfig") {
+        let groups = config["Metrics"].as_array()
+            .ok_or_else(|| invalid("MetricsConfig.Metrics must be an array"))?;
+        for (i, group) in groups.iter().enumerate() {
+            if !matches!(group.as_str(), Some("EventCount" | "ErrorCount" | "KafkaMetrics"))
+                || groups[..i].contains(group)
+            {
+                return Err(invalid("Invalid or duplicate MSK metric group"));
+            }
         }
     }
     let mut doc=previous.cloned().unwrap_or_else(||json!({"UUID":id,"EventSourceMappingArn":format!("arn:{}:lambda:{}:{}:event-source-mapping:{id}",ctx.partition(),ctx.region,ctx.account),"BatchSize":100,"MaximumBatchingWindowInSeconds":0,"State":"Enabled","StateTransitionReason":"USER_INITIATED","LastProcessingResult":"OK","FunctionResponseTypes":[],"AmazonManagedKafkaEventSourceConfig":{"ConsumerGroupId":id}}));
@@ -73,6 +83,7 @@ pub(super) fn configuration(
     }
     for key in [
         "EventSourceArn",
+        "MetricsConfig",
         "Topics",
         "BatchSize",
         "MaximumBatchingWindowInSeconds",
