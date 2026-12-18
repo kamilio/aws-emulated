@@ -94,6 +94,7 @@ fn query(body: &[u8]) -> Result<Value, Error> {
                 let v = if matches!(
                     *part,
                     "Enabled"
+                        | "ScanEnabled"
                         | "ForwardingEnabled"
                         | "DkimEnabled"
                         | "ReputationMetricsEnabled"
@@ -104,6 +105,8 @@ fn query(body: &[u8]) -> Result<Value, Error> {
                             .parse::<bool>()
                             .map_err(|_| invalid("Invalid boolean"))?
                     )
+                } else if value.is_empty() && matches!(name.as_ref(), "Rule.Actions" | "Rule.Recipients" | "RuleNames") {
+                    json!([])
                 } else if matches!(*part, "MaxItems" | "MaxResults" | "PageSize") {
                     json!(
                         value

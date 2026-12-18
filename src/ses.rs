@@ -1,5 +1,6 @@
 //! Persistent SES identities, templates and captured local mail.
 mod wire;
+mod receipts;
 mod bulk;
 mod cognito;
 mod tenants;
@@ -254,6 +255,12 @@ pub fn dispatch(
     input: &Value,
 ) -> Result<Value, Error> {
     match action {
+        "CloneReceiptRuleSet" | "CreateReceiptRule" | "CreateReceiptRuleSet"
+        | "DeleteReceiptRule" | "DeleteReceiptRuleSet" | "DescribeActiveReceiptRuleSet"
+        | "DescribeReceiptRule" | "DescribeReceiptRuleSet" | "ListReceiptRuleSets"
+        | "ReorderReceiptRuleSet" | "SetActiveReceiptRuleSet" | "SetReceiptRulePosition"
+        | "UpdateReceiptRule" | "CreateReceiptFilter" | "DeleteReceiptFilter"
+        | "ListReceiptFilters" => receipts::handle(db, ctx, action, input),
         "GetMessageInsights" => {
             let id = required(input, "MessageId")?;
             let row: String = db.query_row(
