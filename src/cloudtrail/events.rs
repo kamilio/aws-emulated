@@ -28,6 +28,29 @@ pub(crate) fn record(db: &Connection, ctx: &Context, event: &Value) -> Result<()
     {
         return Ok(());
     }
+    // Lake retains its own selection, independently of 90-day management history.
+    let mut stores = db.prepare_cached(
+        "SELECT arn,region,document FROM cloudtrail_stores WHERE account=?1 AND deleted IS NULL"
+    )?;
+    let mut rows = stores.query([&ctx.account])?;
+    while let Some(row) = rows.next()? {
+        let arn: String = row.get(0)?;
+        let home: String = row.get(1)?;
+        if context(&ctx.account, &home).partition() != ctx.partition() {
+            continue;
+        }
+        let store: Value = serde_json::from_str(&row.get::<_,String>(2)?)?;
+        let cutoff = now() - store["RetentionPeriod"].as_f64().ok_or_else(|| invalid("Missing retention"))? * 86400.;
+        db.execute("DELETE FROM cloudtrail_store_events WHERE arn=?1 AND time<?2",params![arn,cutoff])?;
+        if time < cutoff || store["Status"] != "ENABLED"
+            || (home != ctx.region && store["MultiRegionEnabled"] != true)
+            || !selectors::matches(&store, &store, event)
+        {
+            continue;
+        }
+        db.execute("INSERT OR IGNORE INTO cloudtrail_store_events(arn,id,region,time,document) VALUES(?1,?2,?3,?4,?5)",
+            params![arn,id,ctx.region,time,event.to_string()])?;
+    }
     let cutoff = now() - 90. * 86400.;
     db.execute("DELETE FROM cloudtrail_events WHERE time<?1", [cutoff])?;
     db.execute("DELETE FROM cloudtrail_receipts WHERE created<?1", [cutoff])?;

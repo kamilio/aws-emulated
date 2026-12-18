@@ -105,12 +105,7 @@ pub(super) fn handle(
         }
         "AddTags" | "RemoveTags" => {
             let arn = input["ResourceId"].as_str().unwrap_or_default();
-            let (id, _) = tag_resource(db, ctx, arn)?;
-            let raw: String = db.query_row(
-                "SELECT tags FROM cloudtrail_trails WHERE id=?1",
-                [&id],
-                |r| r.get(0),
-            )?;
+            let (id,raw) = tag_resource(db, ctx, arn)?;
             let mut tags: BTreeMap<String, Option<String>> = serde_json::from_str(&raw)?;
             let changes = parse_tags(
                 input.get("TagsList").unwrap_or(&json!([])),
@@ -130,7 +125,11 @@ pub(super) fn handle(
                 ));
             }
             db.execute(
-                "UPDATE cloudtrail_trails SET tags=?2 WHERE id=?1",
+                if arn.contains(":eventdatastore/") {
+                    "UPDATE cloudtrail_stores SET tags=?2 WHERE arn=?1"
+                } else {
+                    "UPDATE cloudtrail_trails SET tags=?2 WHERE id=?1"
+                },
                 params![id, serde_json::to_string(&tags)?],
             )?;
             Ok(json!({}))
@@ -138,12 +137,7 @@ pub(super) fn handle(
         "ListTags" => {
             let mut result = Vec::new();
             for arn in string_list(&input["ResourceIdList"], 20)? {
-                let (id, _) = tag_resource(db, ctx, &arn)?;
-                let raw: String = db.query_row(
-                    "SELECT tags FROM cloudtrail_trails WHERE id=?1",
-                    [id],
-                    |r| r.get(0),
-                )?;
+                let (_,raw) = tag_resource(db, ctx, &arn)?;
                 let tags: BTreeMap<String, Option<String>> = serde_json::from_str(&raw)?;
                 result.push(json!({"ResourceId":arn,"TagsList":tags.into_iter().map(|(k,v)|{ let mut tag=json!({"Key":k}); if let Some(v)=v {tag["Value"]=json!(v);} tag }).collect::<Vec<_>>()}));
             }
@@ -292,7 +286,7 @@ pub(super) fn string_list(value: &Value, max: usize) -> Result<Vec<String>, Erro
         })
         .collect()
 }
-fn parse_tags(value: &Value, remove: bool) -> Result<BTreeMap<String, Option<String>>, Error> {
+pub(super) fn parse_tags(value: &Value, remove: bool) -> Result<BTreeMap<String, Option<String>>, Error> {
     let invalid_tag = || Error::new("InvalidTagParameterException", "Invalid or duplicate tag");
     let values = value.as_array().ok_or_else(invalid_tag)?;
     if values.len() > 50 {
@@ -328,7 +322,13 @@ fn parse_tags(value: &Value, remove: bool) -> Result<BTreeMap<String, Option<Str
     Ok(tags)
 }
 
-fn tag_resource(db: &Connection, ctx: &Context, arn: &str) -> Result<(String, Value), Error> {
+fn tag_resource(db: &Connection, ctx: &Context, arn: &str) -> Result<(String, String), Error> {
+    if arn.contains(":eventdatastore/") {
+        return db.query_row(
+            "SELECT arn,tags FROM cloudtrail_stores WHERE arn=?1 AND account=?2 AND region=?3 AND deleted IS NULL",
+            params![arn,ctx.account,ctx.region],|r|Ok((r.get(0)?,r.get(1)?))
+        ).optional()?.ok_or_else(|| Error::new("ResourceNotFoundException", "Event data store not found"));
+    }
     let parts: Vec<_> = arn.splitn(6, ':').collect();
     if parts.len() != 6
         || parts[0] != "arn"
@@ -346,7 +346,7 @@ fn tag_resource(db: &Connection, ctx: &Context, arn: &str) -> Result<(String, Va
             "ResourceId must be a valid trail ARN",
         ));
     }
-    get(db, ctx, arn).map_err(|error| {
+    let (id,_) = get(db, ctx, arn).map_err(|error| {
         if error.code == "TrailNotFoundException" {
             Error::new(
                 "ResourceNotFoundException",
@@ -355,7 +355,9 @@ fn tag_resource(db: &Connection, ctx: &Context, arn: &str) -> Result<(String, Va
         } else {
             error
         }
-    })
+    })?;
+    let tags = db.query_row("SELECT tags FROM cloudtrail_trails WHERE id=?1", [&id], |r| r.get(0))?;
+    Ok((id,tags))
 }
 
 fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {

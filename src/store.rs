@@ -115,6 +115,14 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS stream_source_pins(reader TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,request TEXT NOT NULL,snapshot TEXT);")?;
         #[cfg(feature = "cloudtrail")]
         connection.execute_batch("CREATE TABLE IF NOT EXISTS cloudtrail_trails(id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,arn TEXT NOT NULL UNIQUE,document TEXT NOT NULL,tags TEXT NOT NULL,selectors TEXT NOT NULL,status TEXT NOT NULL,s3_owner TEXT NOT NULL,UNIQUE(account,region,name));
+            CREATE TABLE IF NOT EXISTS cloudtrail_stores(
+                arn TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,name TEXT NOT NULL,
+                document TEXT NOT NULL,tags TEXT NOT NULL,deleted REAL,UNIQUE(account,region,name));
+            CREATE TABLE IF NOT EXISTS cloudtrail_store_events(
+                arn TEXT NOT NULL REFERENCES cloudtrail_stores(arn) ON DELETE CASCADE,
+                id TEXT NOT NULL,region TEXT NOT NULL,time REAL NOT NULL,document TEXT NOT NULL,
+                PRIMARY KEY(arn,region,id));
+            CREATE INDEX IF NOT EXISTS cloudtrail_store_times ON cloudtrail_store_events(arn,time);
             CREATE TABLE IF NOT EXISTS cloudtrail_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL,account TEXT NOT NULL,region TEXT NOT NULL,time REAL NOT NULL,document TEXT NOT NULL,UNIQUE(account,region,id));
             CREATE INDEX IF NOT EXISTS cloudtrail_history ON cloudtrail_events(account,region,sequence DESC);
             CREATE INDEX IF NOT EXISTS cloudtrail_history_expiry ON cloudtrail_events(time);

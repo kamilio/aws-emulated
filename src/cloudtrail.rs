@@ -3,6 +3,7 @@ mod control;
 mod delivery;
 mod events;
 mod logging;
+mod lake;
 mod selectors;
 use crate::{Context, Error, Store, discovery::Discovery};
 pub use delivery::deliver;
@@ -62,7 +63,14 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let result = if action == "LookupEvents" {
+    let result = if matches!(action,
+        "CreateEventDataStore" | "UpdateEventDataStore" | "DeleteEventDataStore"
+        | "RestoreEventDataStore" | "ListEventDataStores" | "GetEventDataStore"
+        | "StartEventDataStoreIngestion" | "StopEventDataStoreIngestion"
+    ) {
+        tx.execute("DELETE FROM cloudtrail_stores WHERE deleted<=?1", [now()-7.*86400.])?;
+        lake::handle(&tx, ctx, action, input)?
+    } else if action == "LookupEvents" {
         events::lookup(&tx, ctx, input)?
     } else {
         control::handle(&tx, ctx, action, input)?
