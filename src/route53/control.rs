@@ -28,6 +28,9 @@ fn zone_view(db: &Connection, zone: &Value) -> Result<Value, Error> {
     if zone["Config"].get("HostedZoneTier").is_none() {
         set_tier(&mut zone,"STANDARD")?;
     }
+    if zone["Features"].get("ChangeGuardrails").is_none() {
+        guardrails::configure(&mut zone, &Value::Null)?;
+    }
     if zone["Config"]["PrivateZone"] == true
         && zone["Features"].get("PublicDNSFallbackStatus").is_none()
     {
@@ -113,7 +116,7 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
     let kind = required(input, "Type")?;
     if ![
         "A", "AAAA", "CNAME", "NS", "SOA", "MX", "TXT", "PTR", "SRV", "CAA", "NAPTR", "TLSA",
-        "SSHFP", "SVCB", "HTTPS",
+        "SSHFP", "SVCB", "HTTPS", "DS",
     ]
     .contains(&kind)
     {
@@ -349,7 +352,13 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
                 RecordType::from_str(kind).map_err(|_| fail("Invalid record type"))?,
                 value,
             )
-            .map_err(|_| fail("Invalid resource record value"))?;
+            .map_err(|_| {
+                if kind == "NS" && guardrails::route53_server(&value.to_ascii_lowercase()) {
+                    fail(&format!("NS_FORMAT_CHECK: {name} requires one valid name server per value"))
+                } else {
+                    fail("Invalid resource record value")
+                }
+            })?;
             let canonical = match kind {
                 "CNAME" | "NS" | "PTR" | "MX" | "SRV" | "SOA" => {
                     data.to_string().to_ascii_lowercase()
@@ -429,8 +438,9 @@ pub(super) fn batch(
                 "Changes must contain 1 to 1000 entries",
             )
         })?;
-    let mut history = (instance.is_none() && zone["Config"]["HostedZoneTier"] == "ADVANCED")
-        .then(|| Vec::with_capacity(changes.len()));
+    let advanced = zone["Config"]["HostedZoneTier"] == "ADVANCED";
+    let inspect = advanced || guardrails::enabled(&zone, "NS_OCCLUSION_CHECK");
+    let mut submitted = Vec::new();
     let discovery = discovery_records(db, identifier)?;
     let mut by_name = db.prepare_cached(
         "SELECT document FROM route53_records WHERE zone=?1 AND name=?2",
@@ -473,8 +483,8 @@ pub(super) fn batch(
                 && v["SetIdentifier"] == record["SetIdentifier"]
         });
         let action = required(change, "Action")?;
-        if let Some(rows) = &mut history {
-            rows.push(json!({"Action":action,"ResourceRecordSet":record}));
+        if instance.is_none() && (inspect || record["Type"] == "NS") {
+            submitted.push(json!({"Action":action,"ResourceRecordSet":record}));
         }
         let owner = text(&record, "Name");
         let kind = text(&record, "Type");
@@ -657,9 +667,15 @@ pub(super) fn batch(
             _ => return Err(Error::new("InvalidChangeBatch", "Invalid change action")),
         }
     }
+    if !submitted.is_empty() {
+        guardrails::validate(db, &zone, &submitted)?;
+        if advanced {
+            activity::validate(db, &zone, &submitted)?;
+        }
+    }
     let info = change(db,ctx,text(batch,"Comment"))?;
-    if let Some(rows) = history {
-        history::record(db, ctx, &zone, &info, "ChangeResourceRecordSets", rows)?;
+    if advanced && instance.is_none() {
+        history::record(db, ctx, &zone, &info, "ChangeResourceRecordSets", submitted)?;
     }
     Ok(json!({"ChangeInfo":info}))
 }
@@ -773,6 +789,7 @@ pub(crate) fn dispatch(
             let mut zone = json!({"Id":format!("/hostedzone/{identifier}"),"Name":name,"CallerReference":reference,"Config":{"PrivateZone":vpc.is_some(),"Comment":text(&input["HostedZoneConfig"],"Comment")},"ResourceRecordSetCount":2});
             let tier = input["HostedZoneConfig"]["HostedZoneTier"].as_str().unwrap_or("STANDARD");
             set_tier(&mut zone,tier)?;
+            guardrails::configure(&mut zone, input)?;
             let fallback = boolean(input, "EnablePublicDNSFallback", false)?;
             if fallback && (vpc.is_none() || tier != "ADVANCED") {
                 return Err(invalid("Public DNS fallback requires an ADVANCED private hosted zone"));
@@ -832,6 +849,7 @@ pub(crate) fn dispatch(
             }
             if zone["Config"]["HostedZoneTier"] != tier {
                 set_tier(&mut zone,tier)?;
+                guardrails::configure(&mut zone, input)?;
                 if tier == "STANDARD" {
                     db.execute("DELETE FROM route53_history WHERE zone=?1",[identifier])?;
                 }
@@ -848,13 +866,14 @@ pub(crate) fn dispatch(
         ("POST", ["hostedzone", identifier, "features"]) => {
             let (mut zone, private) = load(db, ctx, identifier)?;
             if input.get("ChangeGuardrails").is_some() {
-                return Err(Error::unsupported("Route 53 change guardrails"));
+                guardrails::configure(&mut zone, input)?;
             }
             if boolean(input, "DryRun", false)? {
                 return Err(Error::unsupported("UpdateHostedZoneFeatures DryRun"));
             }
             if input.get("EnableAcceleratedRecovery").is_none()
                 && input.get("EnablePublicDNSFallback").is_none()
+                && input.get("ChangeGuardrails").is_none()
             {
                 return Err(invalid("Specify a hosted zone feature to update"));
             }

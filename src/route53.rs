@@ -10,6 +10,8 @@ pub use discovered::handle as handle_discovered;
 pub use cloudmap::{apply as apply_cloudmap, get_zone as get_cloudmap_zone};
 mod traffic;
 mod health;
+mod guardrails;
+mod activity;
 mod history;
 mod delegation;
 mod cidr;
@@ -200,6 +202,7 @@ fn member(key: &str) -> Option<&'static str> {
         "TrafficPolicySummaries" => Some("TrafficPolicySummary"),
         "TrafficPolicyInstances" => Some("TrafficPolicyInstance"),
         "Changes" => Some("Change"),
+        "ChangeGuardrails" => Some("ChangeGuardrail"),
         "ChangeBatchSummaries" => Some("ChangeBatchSummary"),
         "ResourceRecordSetChanges" => Some("ResourceRecordSetChange"),
         "CidrList" => Some("Cidr"),

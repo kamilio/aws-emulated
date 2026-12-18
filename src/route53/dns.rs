@@ -135,14 +135,16 @@ impl Resolver<'_> {
     fn zone(
         &self,
         name: &str,
+        kind: RecordType,
         scope: Scope<'_>,
-    ) -> Result<Option<(String, Vec<Value>, bool)>, Error> {
+    ) -> Result<Option<(String, String, Vec<Value>, bool)>, Error> {
         let Some((id, zone_name, doc)) = selected_zone(
             self.db,
             self.account,
             self.vpc,
             self.private_zones && !matches!(scope, Scope::Public),
             name,
+            kind,
             match scope { Scope::Zone(id) => Some(id), _ => None },
         )?
         else {
@@ -303,13 +305,13 @@ impl Resolver<'_> {
         #[cfg(feature = "logs")]
         if doc["Config"]["PrivateZone"] != true && self.first_public_zone.get().is_none() {
             let owner = Name::from_ascii(name).map_err(|_| invalid("Invalid DNS name"))?;
-            let _ = self.first_public_zone.set((id, owner));
+            let _ = self.first_public_zone.set((id.clone(), owner));
         }
         let fallback = self.vpc.is_some()
             && matches!(scope, Scope::Normal)
             && doc["Config"]["PrivateZone"] == true
             && doc["Features"]["PublicDNSFallbackStatus"] == "ENABLED";
-        Ok(Some((zone_name, records, fallback)))
+        Ok(Some((id, zone_name, records, fallback)))
     }
     fn negative(&self, zone: &str, records: &[Value], response: &mut Message) -> Result<(), Error> {
         if let Some(soa) = records
@@ -428,7 +430,7 @@ impl Resolver<'_> {
             return Err(Error::internal("DNS alias or CNAME chain exceeds 16 links"));
         }
         let query = format!("{}.", name.to_lowercase().to_ascii().trim_end_matches('.'));
-        let Some((zone, records, fallback)) = self.zone(&query, scope)? else {
+        let Some((zone_id, zone, records, fallback)) = self.zone(&query, kind, scope)? else {
             if matches!(scope, Scope::Zone(_)) {
                 return Err(Error::internal("Missing alias target zone"));
             }
@@ -438,11 +440,20 @@ impl Resolver<'_> {
             }
             return Ok(());
         };
+        // Count the queried record, not CNAME/alias targets, glue, or TestDNSAnswer.
+        let observe = |record: &Value, ttl: u32| {
+            if depth == 0 && !matches!(scope, Scope::Zone(_))
+                && let Err(error) = activity::observe(self.db, &zone_id, record, ttl)
+            {
+                tracing::debug!(%error, "Unable to record Route 53 query activity");
+            }
+        };
         response.metadata.authoritative = true;
         // An NS set below the apex delegates its subtree when no more-specific local zone exists.
         if let Some(delegation) = records
             .iter()
             .filter(|r| r["Type"] == "NS" && r["Name"] != zone)
+            .filter(|r| kind != RecordType::DS || r["Name"] != query)
             .filter(|r| {
                 query == text(r, "Name") || query.ends_with(&format!(".{}", text(r, "Name")))
             })
@@ -465,6 +476,9 @@ impl Resolver<'_> {
                         response.additionals.extend(wire_record(&target.0, glue)?);
                     }
                 }
+            }
+            if let Some(ns) = nameservers.first() {
+                observe(delegation, ns.ttl);
             }
             response.authorities.extend(nameservers);
             return Ok(());
@@ -502,6 +516,7 @@ impl Resolver<'_> {
             .collect::<Vec<_>>();
         if !selected.is_empty() {
             for value in selected {
+                let start = response.answers.len();
                 if let Some(target) = value.get("AliasTarget") {
                     let kind = RecordType::from_str(required(value, "Type")?)
                         .map_err(|_| Error::internal("Invalid alias type"))?;
@@ -521,6 +536,9 @@ impl Resolver<'_> {
                         }
                     }
                     response.answers.extend(answers)
+                }
+                if let Some(answer) = response.answers.get(start) {
+                    observe(value, answer.ttl);
                 }
             }
             if response.answers.is_empty() {
@@ -544,6 +562,9 @@ impl Resolver<'_> {
                 self.alias(name, RecordType::CNAME, alias, response, depth)?;
             } else {
                 response.answers.extend(wire_record(name, cname)?);
+            }
+            if let Some(answer) = response.answers.last() {
+                observe(cname, answer.ttl);
             }
             let target = match response.answers.last().map(|record| &record.data) {
                 Some(RData::CNAME(c)) => c.0.clone(),
@@ -686,11 +707,14 @@ pub(crate) fn selected_zone(
     vpc: Option<&(String, String)>,
     private_zones: bool,
     name: &str,
+    kind: RecordType,
     forced: Option<&str>,
 ) -> Result<Option<(String, String, Value)>, Error> {
     let mut zones = vec![];
     for (id, zone, doc) in visible_zones(db, account, vpc)? {
         if (private_zones || doc["Config"]["PrivateZone"] != true)
+            // A DS RRset belongs to the parent, even if this process hosts the child.
+            && (kind != RecordType::DS || name != zone || forced.is_some())
             && (name == zone || name.ends_with(&format!(".{zone}")))
             && forced.is_none_or(|f| f == id)
         {
@@ -754,6 +778,7 @@ pub fn service(store: &Store, ctx: &Context, action: &str, input: &Value) -> Res
                     Some(&scope),
                     private_zones,
                     &request.queries[0].name.to_ascii().to_ascii_lowercase(),
+                    request.queries[0].query_type,
                     None,
                 )?
             } else {

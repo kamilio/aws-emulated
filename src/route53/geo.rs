@@ -447,7 +447,7 @@ pub(super) struct Origin {
 }
 
 impl Origin {
-    fn new(country: &str, state: &str) -> Self {
+    pub(super) fn new(country: &str, state: &str) -> Self {
         let continent = match country {
             "AO" | "BF" | "BI" | "BJ" | "BW" | "CD" | "CF" | "CG" | "CI" | "CM" | "CV" | "DJ"
             | "DZ" | "EG" | "EH" | "ER" | "ET" | "GA" | "GH" | "GM" | "GN" | "GQ" | "GW" | "KE"

@@ -614,6 +614,12 @@ impl Store {
                 FOREIGN KEY(account,policy,version) REFERENCES route53_traffic_versions(account,policy,version));
             CREATE INDEX IF NOT EXISTS route53_traffic_zone ON route53_traffic_instances(zone);
             CREATE INDEX IF NOT EXISTS route53_traffic_version ON route53_traffic_instances(account,policy,version);
+            CREATE INDEX IF NOT EXISTS route53_zone_name ON route53_zones(name);
+            CREATE TABLE IF NOT EXISTS route53_activity (
+                zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,name TEXT NOT NULL,
+                kind TEXT NOT NULL,identifier TEXT NOT NULL DEFAULT '',expires INTEGER NOT NULL,
+                PRIMARY KEY(zone,name,kind,identifier));
+            CREATE INDEX IF NOT EXISTS route53_activity_expiry ON route53_activity(zone,expires);
             CREATE TABLE IF NOT EXISTS route53_history (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,
                 change_id TEXT NOT NULL,submitted INTEGER NOT NULL,summary TEXT NOT NULL,batch TEXT NOT NULL,
