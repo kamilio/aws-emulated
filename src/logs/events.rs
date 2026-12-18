@@ -18,6 +18,7 @@ pub(super) fn prepare_put<'a>(
     db: &Connection,
     ctx: &Context,
     input: &'a Value,
+    historical: bool,
 ) -> Result<Put<'a>, Error> {
     let (group_id, group) = group(db, ctx, required(input, "logGroupName")?)?;
     let (id, _) = stream(db, &group_id, required(input, "logStreamName")?)?;
@@ -33,6 +34,7 @@ pub(super) fn prepare_put<'a>(
     let mut accepted = Vec::new();
     let mut size = 0;
     let mut previous = None;
+    let oldest = if historical { 0 } else { now - 14 * 86400000 };
     let mut window_first = None;
     let mut window_last = None;
     for (index, event) in events.iter().enumerate() {
@@ -49,7 +51,7 @@ pub(super) fn prepare_put<'a>(
             return Err(invalid("Log events must be in chronological order"));
         }
         previous = Some(time);
-        if (now - 14 * 86400000..=now + 7200000).contains(&time) {
+        if (oldest..=now + 7200000).contains(&time) {
             window_first.get_or_insert(time);
             window_last = Some(time);
         }
@@ -57,7 +59,7 @@ pub(super) fn prepare_put<'a>(
             if rejected.get("tooNewLogEventStartIndex").is_none() {
                 rejected["tooNewLogEventStartIndex"] = json!(index);
             }
-        } else if time < now - 14 * 86400000 {
+        } else if time < oldest {
             rejected["tooOldLogEventEndIndex"] = json!(index + 1);
         } else if retained.is_some_and(|threshold| time < threshold) {
             rejected["expiredLogEventEndIndex"] = json!(index + 1);
@@ -91,8 +93,8 @@ pub(super) fn prepare_put<'a>(
     })
 }
 
-pub(super) fn put(db: &Connection, ctx: &Context, input: &Value, objects: Vec<(String,String)>) -> Result<Value, Error> {
-    let mut pending = prepare_put(db, ctx, input)?;
+pub(super) fn put(db: &Connection, ctx: &Context, input: &Value, objects: Vec<(String,String)>, historical: bool) -> Result<Value, Error> {
+    let mut pending = prepare_put(db, ctx, input, historical)?;
     if !objects.is_empty() && pending.group["kmsKeyId"].is_string() {
         return Err(Error::unsupported("Encrypted large log objects"));
     }

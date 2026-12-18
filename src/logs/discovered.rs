@@ -139,7 +139,7 @@ async fn put(
     for _ in 0..3 {
         let pending = {
             let db = store.lock()?;
-            let pending = events::prepare_put(&db, ctx, input)?;
+            let pending = events::prepare_put(&db, ctx, input, false)?;
             let identity = (pending.group_id.clone(), pending.stream.clone());
             if original.as_ref().is_some_and(|saved| saved != &identity) {
                 return Err(changed());

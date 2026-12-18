@@ -1282,6 +1282,20 @@ impl Store {
                 request TEXT NOT NULL,definition_id TEXT NOT NULL,
                 PRIMARY KEY(account,region,token)
             );
+            CREATE TABLE IF NOT EXISTS logs_imports (
+                id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,source TEXT NOT NULL,
+                group_id TEXT NOT NULL,created INTEGER NOT NULL,status TEXT NOT NULL,document TEXT NOT NULL,
+                start INTEGER NOT NULL,end INTEGER NOT NULL,high_water INTEGER NOT NULL,
+                cursor_time REAL NOT NULL DEFAULT -1,cursor_id INTEGER NOT NULL DEFAULT 0,
+                batch INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS logs_import_scope ON logs_imports(account,region,created,id);
+            CREATE INDEX IF NOT EXISTS logs_import_active ON logs_imports(status,created);
+            CREATE TABLE IF NOT EXISTS logs_import_batches (
+                task TEXT NOT NULL REFERENCES logs_imports(id) ON DELETE CASCADE,
+                number INTEGER NOT NULL,status TEXT NOT NULL,document TEXT NOT NULL,
+                PRIMARY KEY(task,number)
+            );
             CREATE TABLE IF NOT EXISTS logs_export_tasks (
                 id TEXT PRIMARY KEY,account TEXT NOT NULL,region TEXT NOT NULL,
                 group_id TEXT NOT NULL,stream_prefix TEXT NOT NULL,document TEXT NOT NULL,

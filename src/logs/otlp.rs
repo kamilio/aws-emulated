@@ -200,7 +200,7 @@ pub async fn ingest(
         }
         let len = batch.len() as i64;
         input["logEvents"] = Value::Array(batch);
-        let result = events::put(&tx, ctx, &input, objects)?;
+        let result = events::put(&tx, ctx, &input, objects, false)?;
         let info = &result["rejectedLogEventsInfo"];
         let old = info["tooOldLogEventEndIndex"].as_i64().unwrap_or(0);
         let expired = info["expiredLogEventEndIndex"].as_i64().unwrap_or(old) - old;

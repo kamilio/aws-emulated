@@ -212,6 +212,10 @@ pub fn start_worker(store: &Arc<Store>) -> tokio::task::JoinHandle<()> {
     })
 }
 fn tick(store: &Store) {
+    #[cfg(feature = "cloudtrail")]
+    if let Err(error) = super::imports::tick(store) {
+        tracing::warn!(%error,"Logs import progress will retry");
+    }
     let result = (|| -> Result<(), Error> {
         let ids = {
             let db = store.lock()?;

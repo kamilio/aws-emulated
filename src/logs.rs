@@ -18,6 +18,7 @@ mod events;
 mod transformers;
 mod indexes;
 mod exports;
+mod imports;
 pub use exports::start_worker as start_export_worker;
 mod emf;
 mod filter;
@@ -275,6 +276,7 @@ fn dispatch_prepared(
         "CreateScheduledQuery" | "UpdateScheduledQuery" | "DeleteScheduledQuery" | "GetScheduledQuery" | "ListScheduledQueries" | "GetScheduledQueryHistory" => scheduled::handle(db,ctx,action,input)?,
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":scheduled-query:")) => scheduled::handle(db,ctx,action,input)?,
+        "CreateImportTask" | "DescribeImportTasks" | "DescribeImportTaskBatches" | "CancelImportTask" => imports::handle(db,ctx,action,input)?,
         "CreateExportTask" | "DescribeExportTasks" | "CancelExportTask" => exports::handle(db,ctx,action,input)?,
         "CreateLogGroup" => {
             let name = required(input, "logGroupName")?;
@@ -463,7 +465,7 @@ fn dispatch_prepared(
             json!({})
         }
         "DescribeLogStreams" => describe_streams(db, ctx, input)?,
-        "PutLogEvents" => events::put(db, ctx, input, Vec::new())?,
+        "PutLogEvents" => events::put(db, ctx, input, Vec::new(), false)?,
         "PutIndexPolicy" | "DeleteIndexPolicy" | "DescribeIndexPolicies" | "DescribeFieldIndexes" => indexes::handle(db,ctx,action,input)?,
         "PutTransformer" | "GetTransformer" | "DeleteTransformer" | "TestTransformer" => transformers::handle(db,ctx,action,input)?,
         "TestMetricFilter" => filter::test(input)?,
