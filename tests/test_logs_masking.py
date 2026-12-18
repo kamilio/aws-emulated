@@ -75,6 +75,45 @@ def test_masking_insights_and_record_pointer_unmask(emulator, name):
         api.get_log_record(logRecordPointer=pointer, unmask=True)
 
 
+def test_masking_insights_unmask_and_restart(emulator, name):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    setup(api, name)
+    api.put_data_protection_policy(logGroupIdentifier=name, policyDocument=policy())
+    original = ['first ORD-123456', 'plain', 'last ORD-654321']
+    masked = ['first **********', 'plain', 'last **********']
+    put(api, name, original)
+    query = 'fields @message | sort @timestamp asc'
+    identifier = start(api, name, query + ' | unmask')
+    result = rows(wait(api, identifier))
+    assert [row['@message'] for row in result] == original
+    assert [row['@message'] for row in rows(wait(api, start(api, name, query)))] == masked
+    assert messages(api.get_log_events(logGroupName=name, logStreamName='app', startFromHead=True)) == masked
+    assert messages(api.filter_log_events(logGroupName=name)) == masked
+    assert api.get_log_record(logRecordPointer=result[0]['@ptr'])['logRecord']['@message'] == masked[0]
+    process.kill()
+    process.wait(timeout=10)
+    emulator()
+    assert rows(api.get_query_results(queryId=identifier)) == result
+    for suffix, expected in [('', masked), (' | unmask', original)]:
+        assert [row['@message'] for row in rows(wait(api, start(api, name, query + suffix)))] == expected
+
+
+def test_masking_insights_unmask_requires_a_valid_command(emulator, name):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    setup(api, name)
+    api.put_data_protection_policy(logGroupIdentifier=name, policyDocument=policy())
+    put(api, name, ['order ORD-123456'])
+    for literal in ['unmask', 'text | unmask']:
+        query = "fields @message | filter @message != '" + literal + "'"
+        assert [row['@message'] for row in rows(wait(api, start(api, name, query)))] == ['order **********']
+    for command in ['unmask @message', 'unmask true', 'unmask()']:
+        response = wait(api, start(api, name, 'fields @message | ' + command), 'Failed')
+        assert response['results'] == []
+        assert response['statistics']['recordsMatched'] == 0
+
+
 def test_masking_policy_replacement_deletion_and_group_recreation(emulator, name):
     process, endpoint, _ = emulator()
     api = client(endpoint)
@@ -185,6 +224,8 @@ def test_standalone_masking_with_independent_kms_and_restart(services, name):
     api = client(endpoint)
     assert messages(api.filter_log_events(logGroupName=name)) == ['first **********', 'plain', 'last **********']
     assert messages(api.filter_log_events(logGroupName=name, unmask=True)) == original
+    query = 'fields @message | sort @timestamp asc | unmask'
+    assert [row['@message'] for row in rows(wait(api, start(api, name, query)))] == original
 
 
 def test_subscription_and_metric_filters_receive_masked_data(emulator, name):
@@ -212,3 +253,34 @@ def test_subscription_and_metric_filters_receive_masked_data(emulator, name):
     metrics = service(endpoint, 'cloudwatch')
     assert sum(v['Sum'] for v in points(metrics, name='Visible')) == 1
     assert points(metrics, name='Original') == []
+
+
+def test_insights_unmask_rejects_infrequent_access_group(emulator, name):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    api.create_log_group(logGroupName=name, logGroupClass='INFREQUENT_ACCESS')
+    with pytest.raises(ClientError, match='InvalidParameterException'):
+        start(api, name, 'fields @message | unmask')
+
+
+def test_pending_unmask_query_requires_saved_approval_after_restart(emulator, name):
+    import sqlite3
+
+    process, endpoint, database = emulator()
+    api = client(endpoint)
+    setup(api, name)
+    api.put_data_protection_policy(logGroupIdentifier=name, policyDocument=policy())
+    put(api, name, ['ORD-123456'])
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER pause_queries BEFORE UPDATE OF status ON logs_queries "
+                   "WHEN NEW.status='Running' BEGIN SELECT RAISE(ABORT,'pause'); END")
+    current, legacy = [start(api, name, 'fields @message | unmask') for _ in range(2)]
+    process.kill()
+    process.wait(timeout=10)
+    with sqlite3.connect(database) as db:
+        db.execute('DROP TRIGGER pause_queries')
+        # Before unmask was implemented, the queue accepted unsupported syntax for async failure.
+        db.execute("UPDATE logs_queries SET request=json_remove(request,'$.unmask') WHERE id=?", (legacy,))
+    emulator()
+    assert rows(wait(api, current))[0]['@message'] == 'ORD-123456'
+    assert wait(api, legacy, 'Failed')['results'] == []

@@ -132,7 +132,7 @@ pub(crate) fn tick(store: &Store) -> Result<(), Error> {
         if let Some(groups) = config.get("logGroupIdentifiers") {
             input["logGroupIdentifiers"] = groups.clone();
         }
-        let (query, mut history, phase) = match insights::start(&tx, &ctx, &input) {
+        let (query, mut history, phase) = match insights::start(&tx, &ctx, &input, true) {
             Ok(result) => {
                 let query = required(&result, "queryId")?.to_owned();
                 (query, json!({"executionStatus":"Running"}), "query")

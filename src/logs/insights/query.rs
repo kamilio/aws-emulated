@@ -14,6 +14,7 @@ use std::{
 };
 
 pub(super) struct Query {
+    pub(super) unmask: bool,
     pub(super) indexes: Vec<(String, Vec<String>)>,
     fields: Vec<String>,
     stages: Vec<Stage>,
@@ -82,6 +83,7 @@ impl Comparison {
 impl Query {
     pub(super) fn parse(source: &str, limit: usize) -> Result<Self, String> {
         let mut query = Self {
+            unmask: false,
             indexes: Vec::new(),
             fields: Vec::new(),
             stages: Vec::new(),
@@ -128,6 +130,7 @@ impl Query {
                 return Err(format!("Unsupported command after stats: {command}"));
             }
             match command.as_str() {
+                "unmask" if arguments.is_empty() => query.unmask = true,
                 "display" => {
                     let names = fields(arguments)?;
                     if let Some(stats) = query.stats.last_mut() {

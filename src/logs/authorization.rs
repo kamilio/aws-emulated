@@ -178,7 +178,8 @@ pub(super) fn check(
     if let Some(document) = &account_subscription {
         context.insert("logs:destinationarn".into(), document["DestinationArn"].clone());
     }
-    for (resource, group_name) in targets(db, ctx, action, input)? {
+    let mut unmask = input["unmask"] == true;
+    for (resource, group_name) in targets(db, ctx, action, input, &mut unmask)? {
         let mut context = context.clone();
         context.insert("aws:resourceaccount".into(), json!(ctx.account));
         if let Some(name) = &group_name {
@@ -260,7 +261,7 @@ pub(super) fn check(
         {
             return Err(denied(ctx, "logs:TagResource", &resource));
         }
-        if input["unmask"] == true {
+        if unmask {
             let group_resource = group_name
                 .as_ref()
                 .map(|name| format!("{}:*", arn(ctx, name)))
@@ -298,6 +299,7 @@ fn targets(
     ctx: &Context,
     action: &str,
     input: &Value,
+    unmask: &mut bool,
 ) -> Result<Vec<(String, Option<String>)>, Error> {
     if let Some(resources) = destinations::targets(ctx, action, input) {
         return Ok(resources.into_iter().map(|resource| (resource, None)).collect());
@@ -355,6 +357,7 @@ fn targets(
                 )
                 .optional()?;
             let value: Value = serde_json::from_str(&raw.ok_or_else(not_found)?)?;
+            *unmask |= value["unmask"] == true;
             value["logGroupNames"]
                 .as_array()
                 .ok_or_else(|| Error::internal("Invalid query groups"))?

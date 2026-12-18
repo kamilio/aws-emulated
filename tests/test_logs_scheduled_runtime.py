@@ -70,7 +70,7 @@ def test_accepted_scheduled_query_survives_restart_and_update(emulator, name):
         assert db.execute('SELECT count(*) FROM logs_queries').fetchone()[0]==1
 
 
-@pytest.mark.parametrize('query,group_exists', [('not_a_real_operator x',True), ('fields text',False)])
+@pytest.mark.parametrize('query,group_exists', [('not_a_real_operator x',True), ('fields text',False), ('fields @message | unmask',True)])
 def test_failed_scheduled_query_is_visible_and_does_not_block_others(emulator,name,query,group_exists):
     _,endpoint,database=emulator(); api=client(endpoint)
     if group_exists: setup(api,name)

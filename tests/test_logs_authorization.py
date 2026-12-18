@@ -358,3 +358,32 @@ def test_delivery_requires_both_source_and_destination_grants(owners):
     denied(logs.create_delivery, **request)
     permission(owners, grant('logs:CreateDelivery'))
     assert logs.create_delivery(**request)['delivery']['deliveryDestinationArn'] == destination
+
+
+def test_insights_unmask_checks_all_sources_and_saved_pages(owners):
+    from test_logs_masking import policy as masking_policy
+
+    logs, _ = caller(owners)
+    root = owners['logs']
+    groups = ['orders-east', 'orders-west']
+    for name in groups:
+        setup(root, name)
+        root.put_data_protection_policy(logGroupIdentifier=name, policyDocument=masking_policy())
+        put(root, name, [name + ' ORD-123456'])
+    resources = [arn(name) + ':*' for name in groups]
+    read = grant(['logs:StartQuery', 'logs:GetQueryResults'], resources)
+    permission(owners, read, grant('logs:Unmask', resources[0]))
+    request = dict(startTime=0, endTime=int(time.time()) + 3600,
+                   queryString="SOURCE logGroups(namePrefix: ['orders-']) | fields @message | UnMaSk")
+    denied(logs.start_query, **request)
+    denied(logs.start_query, logGroupNames=groups, **dict(request, queryString='fields @message | unmask'))
+    masked = start(logs, groups[1], "fields @message | filter @message != 'text | unmask'")
+    assert rows(wait(logs, masked))[0]['@message'] == 'orders-west **********'
+    permission(owners, read, grant('logs:Unmask', resources))
+    identifier = logs.start_query(**request)['queryId']
+    assert {r['@message'] for r in rows(wait(logs, identifier))} == {g + ' ORD-123456' for g in groups}
+    page = logs.get_query_results(queryId=identifier, maxItems=1)
+    permission(owners, read)
+    denied(logs.get_query_results, queryId=identifier)
+    denied(logs.get_query_results, queryId=identifier, maxItems=1, nextToken=page['nextToken'])
+    assert rows(logs.get_query_results(queryId=masked))[0]['@message'] == 'orders-west **********'

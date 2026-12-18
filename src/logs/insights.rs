@@ -13,7 +13,7 @@ pub(super) fn handle(
 ) -> Result<Value, Error> {
     expire(db)?;
     match action {
-        "StartQuery" => start(db, ctx, input),
+        "StartQuery" => start(db, ctx, input, false),
         "GetQueryResults" => results(db, ctx, input),
         "StopQuery" => {
             let id = query_id(input)?;
@@ -106,7 +106,7 @@ pub(super) fn validate_managed_query(db: &Connection, ctx: &Context, source: &st
     let query = selected.as_ref().map_or(source, |(_, body)| *body);
     Query::parse(query, 10000).map(|_| ()).map_err(|message| Error::new("ValidationException", message))
 }
-pub(super) fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error> {
+pub(super) fn start(db: &Connection, ctx: &Context, input: &Value, scheduled: bool) -> Result<Value, Error> {
     if language(input)?.is_some_and(|v| v != "CWLI") {
         return Err(Error::unsupported("SQL/PPL Logs Insights execution"));
     }
@@ -206,9 +206,23 @@ pub(super) fn start(db: &Connection, ctx: &Context, input: &Value) -> Result<Val
         .expect("query string");
     if execution
         .split(|ch: char| ch.is_whitespace() || ch == '|')
-        .any(|word| word.eq_ignore_ascii_case("lookup") || word.eq_ignore_ascii_case("cidrlookup"))
+        .any(|word| word.eq_ignore_ascii_case("lookup") || word.eq_ignore_ascii_case("cidrlookup") || word.eq_ignore_ascii_case("unmask"))
         && let Ok(query) = Query::parse(execution, limit)
     {
+        if query.unmask {
+            if scheduled {
+                return Err(Error::unsupported("Scheduled Insights unmask requires execution-role support"));
+            }
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM logs_groups WHERE id IN (SELECT value FROM json_each(?1))
+                AND coalesce(json_extract(document,'$.logGroupClass'),'STANDARD')!='STANDARD')",
+                [request["groups"].to_string()], |r| r.get::<_,bool>(0))? {
+                return Err(invalid("unmask requires Standard log groups"));
+            }
+            let mut checked = input.clone();
+            checked["unmask"] = json!(true);
+            authorization::check(db, ctx, "StartQuery", &checked)?;
+            request["unmask"] = json!(true);
+        }
         for table in query.tables() {
             let body = super::lookup::snapshot(db, ctx, table)?;
             snapshot_bytes = snapshot_bytes.saturating_add(body.len());
@@ -527,6 +541,11 @@ async fn tick(
         return finish(store, &id, "Failed", Default::default(), 0, 0, Some(reason));
     }
     let mut query = query.expect("checked parser result");
+    // A query queued by an older binary never passed the unmask permission check.
+    if query.unmask && request["unmask"] != true {
+        return finish(store, &id, "Failed", Default::default(), 0, 0, Some("Unmask was not authorized at submission"));
+    }
+    let records = if query.unmask { "logs_original_events" } else { "logs_transformed_events" };
     let snapshots = {
         let Some(owner) = store.upgrade() else {
             return Ok(());
@@ -588,7 +607,7 @@ async fn tick(
                 "WITH candidates AS (SELECT DISTINCT i.event_id FROM logs_index_entries i WHERE i.group_id IN (SELECT value FROM json_each(?1)) AND i.field=json_extract(?7,'$[0][0]') AND i.value IN (SELECT value FROM json_each(json_extract(?7,'$[0][1]'))) AND i.expires>?6 AND i.event_id>?2 AND i.event_id<=?3 AND NOT EXISTS (SELECT 1 FROM json_each(?7) clause WHERE NOT EXISTS (SELECT 1 FROM logs_index_entries other WHERE other.event_id=i.event_id AND other.field=json_extract(clause.value,'$[0]') AND other.value IN (SELECT value FROM json_each(json_extract(clause.value,'$[1]'))) AND other.expires>?6)) ORDER BY i.event_id LIMIT 256) "
             } else { "" };
             let selection = if indexed {"AND e.id IN (SELECT event_id FROM candidates)"} else {"AND ?7 IS NOT NULL"};
-            let sql = format!("{source}SELECT e.id,e.stream_id,e.timestamp,e.ingested,CASE WHEN s.group_id IN (SELECT value FROM json_each(?1)) AND e.timestamp>=?4 AND e.timestamp<=?5 AND (json_extract(g.document,'$.retentionInDays') IS NULL OR e.timestamp>=?6-json_extract(g.document,'$.retentionInDays')*86400000) THEN coalesce(t.message,e.message) END,g.name,s.name,g.account,coalesce(t.kms_key,e.kms_key),coalesce(t.ciphertext,e.ciphertext),coalesce(t.encryption_id,e.encryption_id),coalesce(t.message_bytes,e.message_bytes),coalesce(t.kms_remote,e.kms_remote),e.entity,g.region FROM logs_events e LEFT JOIN logs_transformed_events t ON t.event_id=e.id CROSS JOIN logs_streams s ON s.id=e.stream_id CROSS JOIN logs_groups g ON g.id=s.group_id WHERE e.id>?2 AND e.id<=?3 {selection} ORDER BY e.id LIMIT 256");
+            let sql = format!("{source}SELECT e.id,e.stream_id,e.timestamp,e.ingested,CASE WHEN s.group_id IN (SELECT value FROM json_each(?1)) AND e.timestamp>=?4 AND e.timestamp<=?5 AND (json_extract(g.document,'$.retentionInDays') IS NULL OR e.timestamp>=?6-json_extract(g.document,'$.retentionInDays')*86400000) THEN coalesce(t.message,e.message) END,g.name,s.name,g.account,coalesce(t.kms_key,e.kms_key),coalesce(t.ciphertext,e.ciphertext),coalesce(t.encryption_id,e.encryption_id),coalesce(t.message_bytes,e.message_bytes),coalesce(t.kms_remote,e.kms_remote),e.entity,g.region FROM logs_events e LEFT JOIN {records} t ON t.event_id=e.id CROSS JOIN logs_streams s ON s.id=e.stream_id CROSS JOIN logs_groups g ON g.id=s.group_id WHERE e.id>?2 AND e.id<=?3 {selection} ORDER BY e.id LIMIT 256");
             let mut statement = db.prepare(&sql)?;
             let rows = statement.query_map(
                 params![
