@@ -68,7 +68,7 @@ pub(super) async fn maintain(
     document: &mut Value,
 ) -> Result<(), Error> {
     if mysql::engine(document) { return mysql::history::maintain(runtime,store,ctx,document).await; }
-    if runtime.pglite.is_some() {
+    if runtime.pglite.is_some() || read_replicas::terminated(document) {
         return Ok(());
     }
     let root = runtime.directory(document)?;
@@ -199,6 +199,7 @@ pub(super) async fn checkpoint(
     document: &mut Value,
 ) -> Result<(), Error> {
     if runtime.pglite.is_some()
+        || read_replicas::terminated(document)
         || (document["BackupRetentionPeriod"].as_u64().unwrap_or(0) == 0 && document["BacktrackWindow"].as_u64().unwrap_or(0) == 0)
         || entries(document).is_empty()
     {
@@ -216,7 +217,11 @@ pub(super) async fn checkpoint(
     // Standbys cannot switch WAL. Emit the marker on the current primary,
     // then wait for this instance's own archiver before publishing its time.
     let (_, primary) = read_replicas::ancestry(&*store.lock()?, ctx, document)?;
-    flush(runtime, primary.as_ref().unwrap_or(document), document).await?;
+    let primary = primary.as_ref().unwrap_or(document);
+    if read_replicas::terminated(primary) {
+        return Ok(());
+    }
+    flush(runtime, primary, document).await?;
     document["Local"]["HistoryLatestTime"] = json!(latest.to_rfc3339());
     save_database(store, ctx, document)
 }

@@ -1,6 +1,18 @@
 //! Independent native database replicas and recoverable promotion.
 use super::*;
 
+// RDS returns plain identifiers locally and full ARNs across regions.
+pub(super) fn link(ctx: &Context, value: &str) -> Result<(Context, String), Error> {
+    if value.starts_with("arn:") && value.split(':').nth(3) != Some(ctx.region.as_str()) {
+        return backup_replication::source_context(ctx, value);
+    }
+    Ok((ctx.clone(), instance_name(ctx, value)?))
+}
+
+pub(super) fn terminated(doc: &Value) -> bool {
+    doc["StatusInfos"][0]["Status"] == "terminated"
+}
+
 pub(super) fn is_replica(doc: &Value) -> bool {
     doc.get("ReadReplicaSourceDBInstanceIdentifier").is_some()
 }
@@ -24,6 +36,7 @@ pub(super) fn ancestry(
     ctx: &Context,
     doc: &Value,
 ) -> Result<(usize, Option<Value>), Error> {
+    let mut region = ctx.clone();
     let mut root = None;
     let mut depth = 0;
     loop {
@@ -31,7 +44,12 @@ pub(super) fn ancestry(
         let Some(name) = text(current, "ReadReplicaSourceDBInstanceIdentifier") else {
             return Ok((depth, root));
         };
-        let source = load(db, ctx, "db", name)?;
+        if terminated(current) {
+            return Ok((depth, root));
+        }
+        let (owner, id) = link(&region, name)?;
+        let source = load(db, &owner, "db", &id)?;
+        region = owner;
         if depth == 3 || source["Local"]["Id"] != current["Local"]["StandbySource"] {
             return Err(Error::new("InvalidDBInstanceState", "Invalid read replica chain"));
         }
@@ -49,8 +67,9 @@ pub(super) async fn create_replica(
 ) -> Result<Value, Error> {
     let mut live = runtime.children.lock().await;
     blue_green::guarded(store,ctx,"CreateDBInstanceReadReplica",input)?;
-    let source_name = instance_name(ctx, required(input, "SourceDBInstanceIdentifier")?)?;
-    let mut source = load(&*store.lock()?, ctx, "db", &source_name)?;
+    let (source_ctx, source_name) = link(ctx, required(input, "SourceDBInstanceIdentifier")?)?;
+    let remote = source_ctx.region != ctx.region;
+    let mut source = load(&*store.lock()?, &source_ctx, "db", &source_name)?;
     if !matches!(text(&source, "Engine"), Some("postgres" | "mysql"))
         || source["Engine"] == "postgres" && runtime.pglite.is_some()
     {
@@ -64,7 +83,8 @@ pub(super) async fn create_replica(
             "Multi-AZ sources and encrypted instance read replicas",
         ));
     }
-    if source["DBInstanceStatus"] != "available"
+    if terminated(&source)
+        || source["DBInstanceStatus"] != "available"
         || source["BackupRetentionPeriod"].as_u64().unwrap_or(0) == 0
     {
         return Err(Error::new(
@@ -119,7 +139,7 @@ pub(super) async fn create_replica(
         ));
     }
     let group = required(&source["DBParameterGroups"][0], "DBParameterGroupName")?;
-    if text(input, "DBParameterGroupName").is_some_and(|name| !name.eq_ignore_ascii_case(group)) {
+    if !remote && text(input, "DBParameterGroupName").is_some_and(|name| !name.eq_ignore_ascii_case(group)) {
         return Err(Error::unsupported(
             "Read replica parameter groups differing from the source",
         ));
@@ -132,7 +152,10 @@ pub(super) async fn create_replica(
     fields["Engine"] = source["Engine"].clone();
     fields["DBInstanceClass"] =
         json!(text(input, "DBInstanceClass").unwrap_or(required(&source, "DBInstanceClass")?));
-    fields["DBParameterGroupName"] = json!(group);
+    // Parameter groups and network resources belong to the destination region.
+    if !remote {
+        fields["DBParameterGroupName"] = json!(group);
+    }
     fields["BackupRetentionPeriod"] = json!("0");
     fields["StorageType"] =
         json!(text(input, "StorageType").unwrap_or(required(&source, "StorageType")?));
@@ -141,16 +164,18 @@ pub(super) async fn create_replica(
             .map(str::to_owned)
             .unwrap_or_else(|| source["AllocatedStorage"].to_string())
     );
-    if !fields["DBSubnetGroupName"].is_string()
+    if !remote
+        && !fields["DBSubnetGroupName"].is_string()
         && let Some(name) = source["DBSubnetGroup"]["DBSubnetGroupName"].as_str()
     {
         fields["DBSubnetGroupName"] = json!(name);
     }
-    if !input
-        .as_object()
-        .unwrap()
-        .keys()
-        .any(|k| k.starts_with("VpcSecurityGroupIds."))
+    if !remote
+        && !input
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with("VpcSecurityGroupIds."))
     {
         for (i, group) in source["VpcSecurityGroups"]
             .as_array()
@@ -169,14 +194,14 @@ pub(super) async fn create_replica(
     let mut doc = {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
-        let current = load(&tx, ctx, "db", &source_name)?;
+        let current = load(&tx, &source_ctx, "db", &source_name)?;
         if current["Local"]["Id"] != source["Local"]["Id"] {
             return Err(Error::new(
                 "InvalidDBInstanceState",
                 "Source changed while validating the replica",
             ));
         }
-        if ancestry(&tx, ctx, &current)?.0 >= 3 {
+        if ancestry(&tx, &source_ctx, &current)?.0 >= 3 {
             return Err(Error::new(
                 "InvalidDBInstanceState",
                 "RDS supports up to three cascading read replicas",
@@ -199,14 +224,21 @@ pub(super) async fn create_replica(
                 "Read replica storage cannot be smaller than its source",
             ));
         }
-        doc["ReadReplicaSourceDBInstanceIdentifier"] = json!(source_name);
+        doc["ReadReplicaSourceDBInstanceIdentifier"] = if remote {
+            source["DBInstanceArn"].clone()
+        } else {
+            json!(source_name)
+        };
+        doc["StatusInfos"] = json!([{"StatusType":"read replication","Status":"replicating","Normal":true}]);
         doc["Local"]["StandbySource"] = source["Local"]["Id"].clone();
-        doc["Local"]["Parameters"] = source["Local"]["Parameters"].clone();
+        if !remote {
+            doc["Local"]["Parameters"] = source["Local"]["Parameters"].clone();
+        }
         source["ReadReplicaDBInstanceIdentifiers"]
             .as_array_mut()
             .unwrap()
-            .push(doc["DBInstanceIdentifier"].clone());
-        save(&tx, ctx, "db", &source_name, &source)?;
+            .push(doc[if remote { "DBInstanceArn" } else { "DBInstanceIdentifier" }].clone());
+        save(&tx, &source_ctx, "db", &source_name, &source)?;
         save(
             &tx,
             ctx,
@@ -226,7 +258,7 @@ pub(super) async fn create_replica(
         .await;
         runtime.remove(&doc).await?;
         delete_instance(store, ctx, &doc)?;
-        cleanup_source(runtime, store, ctx, &source_name).await?;
+        cleanup_source(runtime, store, &source_ctx, &source_name).await?;
         return Err(error);
     }
     Ok(json!({"DBInstance":public(doc)}))
@@ -239,12 +271,11 @@ async fn start(
     live: &mut HashMap<String, Child>,
     doc: &mut Value,
 ) -> Result<(), Error> {
-    let source = load(
-        &*store.lock()?,
-        ctx,
-        "db",
-        required(doc, "ReadReplicaSourceDBInstanceIdentifier")?,
-    )?;
+    if terminated(doc) {
+        return runtime.start(live, doc).await;
+    }
+    let (owner, name) = link(ctx, required(doc, "ReadReplicaSourceDBInstanceIdentifier")?)?;
+    let source = load(&*store.lock()?, &owner, "db", &name)?;
     if source["Local"]["Id"] != doc["Local"]["StandbySource"] {
         return Err(Error::new(
             "InvalidDBInstanceState",
@@ -267,6 +298,9 @@ pub(super) fn detach(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), 
     let Some(name) = text(doc, "ReadReplicaSourceDBInstanceIdentifier") else {
         return Ok(());
     };
+    let (owner, id) = link(ctx, name)?;
+    let key = if owner.region == ctx.region { "DBInstanceIdentifier" } else { "DBInstanceArn" };
+    let (ctx, name) = (&owner, id.as_str());
     let mut source = match load(db, ctx, "db", name) {
         Ok(source) => source,
         Err(error) if error.status == StatusCode::NOT_FOUND => return Ok(()),
@@ -278,7 +312,7 @@ pub(super) fn detach(db: &Connection, ctx: &Context, doc: &Value) -> Result<(), 
     source["ReadReplicaDBInstanceIdentifiers"]
         .as_array_mut()
         .unwrap()
-        .retain(|name| *name != doc["DBInstanceIdentifier"]);
+        .retain(|name| *name != doc[key]);
     if mysql::engine(doc) {
         return save(db, ctx, "db", name, &source);
     }
@@ -300,6 +334,8 @@ pub(super) async fn cleanup_source(
     ctx: &Context,
     name: &str,
 ) -> Result<(), Error> {
+    let (owner, id) = link(ctx, name)?;
+    let (ctx, name) = (&owner, id.as_str());
     let mut source = match load(&*store.lock()?, ctx, "db", name) {
         Ok(source) => source,
         Err(error) if error.status == StatusCode::NOT_FOUND => return Ok(()),
@@ -426,7 +462,8 @@ async fn finish_promotion(
         {
             let source = {
                 let db = store.lock()?;
-                load(&db, ctx, "db", &source_name)
+                let (owner, name) = link(ctx, &source_name)?;
+                load(&db, &owner, "db", &name)
             };
             if let Ok(source) = source {
                 if matches!(
@@ -505,6 +542,10 @@ async fn finish_promotion(
         .as_object_mut()
         .unwrap()
         .remove("StandbySource");
+    if terminated(doc) {
+        history::resume(doc);
+    }
+    doc.as_object_mut().unwrap().remove("StatusInfos");
     doc["Local"].as_object_mut().unwrap().remove("Promotion");
     runtime.reload(doc).await?;
     doc["DBInstanceStatus"] = json!("available");
@@ -531,11 +572,28 @@ pub(super) async fn promote_all(
         .cloned()
         .unwrap_or_default()
     {
-        let mut replica = load(&*store.lock()?, ctx, "db", name.as_str().unwrap())?;
+        let (owner, id) = link(ctx, name.as_str().unwrap())?;
+        let mut replica = load(&*store.lock()?, &owner, "db", &id)?;
+        if replica["Local"]["StandbySource"] != source["Local"]["Id"] {
+            return Err(Error::new("InvalidDBInstanceState", "Replica source changed"));
+        }
         if replica["Local"].get("Promotion").is_some() {
-            finish_promotion(runtime, store, ctx, live, &mut replica, true).await?;
+            finish_promotion(runtime, store, &owner, live, &mut replica, true).await?;
+        } else if owner.region != ctx.region && !mysql::engine(&replica) {
+            // PostgreSQL keeps remote readers in recovery until explicit promotion.
+            if terminated(&replica) {
+                continue;
+            }
+            runtime.start(live, &replica).await?;
+            history::checkpoint(runtime, store, &owner, &mut replica).await?;
+            history::pause(&mut replica);
+            readers::catch_up_reader(runtime, source, &replica).await?;
+            readers::clear_recovery_configuration(&runtime.directory(&replica)?.join("pgdata"))?;
+            runtime.reload(&replica).await?;
+            replica["StatusInfos"] = json!([{"StatusType":"read replication","Status":"terminated","Normal":false}]);
+            save_database(store, &owner, &replica)?;
         } else {
-            promote(runtime, store, ctx, live, &mut replica, &json!({})).await?;
+            promote(runtime, store, &owner, live, &mut replica, &json!({})).await?;
         }
     }
     *source = load(

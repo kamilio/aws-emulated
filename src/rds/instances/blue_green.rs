@@ -111,12 +111,17 @@ pub(super) fn guarded(
         ("cluster", "SourceDBClusterIdentifier"),
     ] {
         if let Some(value) = text(input, field) {
+            if action == "CreateDBInstanceReadReplica" && field == "SourceDBInstanceIdentifier" {
+                let (owner, name) = read_replicas::link(ctx, value)?;
+                referenced.push((kind, name, Some(owner)));
+                continue;
+            }
             let n = if value.starts_with("arn:") {
                 resource(ctx, value)?.1
             } else {
                 value
             };
-            referenced.push((kind, n.to_owned()));
+            referenced.push((kind, n.to_owned(), None));
         }
     }
     for (kind, field) in [
@@ -124,10 +129,11 @@ pub(super) fn guarded(
         ("cluster", "DBClusterIdentifiers"),
     ] {
         for value in members(input, field)?.into_values() {
-            referenced.push((kind, required(&value, "Value")?.to_owned()));
+            referenced.push((kind, required(&value, "Value")?.to_owned(), None));
         }
     }
-    for (k, n) in referenced {
+    for (k, n, owner) in referenced {
+        let ctx = owner.as_ref().unwrap_or(ctx);
         let Ok(doc) = load(&*store.lock()?, ctx, k, &n) else {
             continue;
         };

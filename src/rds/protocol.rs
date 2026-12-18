@@ -109,6 +109,7 @@ fn write(out: &mut String, parent: &str, key: &str, value: &Value) {
                 "Volumes" => "ValidVolumeOptions",
                 "Certificates" => "Certificate",
                 "DBInstances" => "DBInstance",
+                "StatusInfos" => "DBInstanceStatusInfo",
                 "ReadReplicaDBInstanceIdentifiers" => "ReadReplicaDBInstanceIdentifier",
                 "ReadReplicaDBClusterIdentifiers" => "ReadReplicaDBClusterIdentifier",
                 "ReadReplicaIdentifiers" => "ReadReplicaIdentifier",

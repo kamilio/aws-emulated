@@ -109,12 +109,8 @@ pub(in crate::rds::instances) async fn promote(
         runtime.admin_sql(doc, "START REPLICA").await?;
         let source = {
             let db = store.lock()?;
-            load(
-                &db,
-                ctx,
-                "db",
-                required(doc, "ReadReplicaSourceDBInstanceIdentifier")?,
-            )
+            let (owner, name) = read_replicas::link(ctx, required(doc, "ReadReplicaSourceDBInstanceIdentifier")?)?;
+            load(&db, &owner, "db", &name)
         };
         if let Ok(source) = source {
             if source["Local"]["Id"] == doc["Local"]["StandbySource"]

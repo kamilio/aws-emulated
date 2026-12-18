@@ -3,7 +3,7 @@ use super::*;
 use crate::rds::backups as catalog;
 const KIND: &str = "backup-replication";
 
-fn source_context(ctx: &Context, value: &str) -> Result<(Context, String), Error> {
+pub(super) fn source_context(ctx: &Context, value: &str) -> Result<(Context, String), Error> {
     let pieces = value.splitn(7, ':').collect::<Vec<_>>();
     if pieces.len() != 7
         || pieces[0] != "arn"
