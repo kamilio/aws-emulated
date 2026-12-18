@@ -148,6 +148,7 @@ async fn select_primary(
     };
     group["Local"]["Primary"] = json!(selected);
     group["Local"]["PreviousPrimary"] = json!(current);
+    group["Local"]["FailoverPending"] = json!(true);
     group["Status"] = json!("modifying");
     group["NodeGroups"][0]["Status"] = json!("modifying");
     roles(group)?;
@@ -446,6 +447,9 @@ async fn reconcile_group(
     } else {
         "modifying"
     });
+    if group["Status"] == "available" {
+        group["Local"].as_object_mut().unwrap().remove("FailoverPending");
+    }
     group["NodeGroups"][0]["Status"] = group["Status"].clone();
     roles(&mut group)?;
     save_group(store, &group)?;
@@ -772,6 +776,7 @@ pub(super) fn create(
             | "EngineVersion"
             | "CacheNodeType"
             | "CacheParameterGroupName"
+            | "NotificationTopicArn"
             | "CacheSubnetGroupName"
             | "Port"
             | "PreferredMaintenanceWindow"
@@ -897,6 +902,7 @@ pub(super) fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         .collect::<Result<Vec<_>, _>>()?;
     super::runtime::update_classic_groups(db, ctx, input, &mut clusters)?;
     for doc in &mut clusters {
+        super::events::configure(db, ctx, input, doc)?;
         super::engine::modify(db, ctx, doc, input)?;
     }
     if clusters
@@ -915,6 +921,8 @@ pub(super) fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             | "Version"
             | "ReplicationGroupId"
             | "ApplyImmediately"
+            | "NotificationTopicArn"
+            | "NotificationTopicStatus"
             | "AuthToken"
             | "AuthTokenUpdateStrategy"
             | "RemoveUserGroups"

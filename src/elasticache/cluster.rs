@@ -505,6 +505,9 @@ pub(super) async fn reconcile(
     } else {
         "modifying"
     });
+    if group["Status"] == "available" {
+        group["Local"].as_object_mut().unwrap().remove("FailoverPending");
+    }
     let status = group["Status"].clone();
     for shard in group["NodeGroups"].as_array_mut().unwrap() {
         shard["Status"] = status.clone();
@@ -635,6 +638,7 @@ async fn promote(
         }
         let selected = required(&node, "CacheClusterId")?.to_owned();
         group["Local"]["Shards"][&shard]["Primary"] = json!(selected);
+        group["Local"]["FailoverPending"] = json!(true);
         group["Local"]
             .as_object_mut()
             .unwrap()

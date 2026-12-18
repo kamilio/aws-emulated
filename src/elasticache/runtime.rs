@@ -1386,6 +1386,7 @@ async fn dispatch_checked(
                     "Cache must be available",
                 ));
             }
+            super::events::configure(&*store.lock()?, ctx, input, &mut doc)?;
             update_classic_groups(&*store.lock()?, ctx, input, std::slice::from_mut(&mut doc))?;
             super::engine::modify(&*store.lock()?, ctx, &mut doc, input)?;
             boolean(input, "ApplyImmediately", false)?;
@@ -1421,6 +1422,7 @@ async fn dispatch_checked(
                     "SnapshotRetentionLimit" => {
                         doc[key] = json!(super::automatic::retention(input, &doc)?);
                     }
+                    "NotificationTopicArn" | "NotificationTopicStatus" => {}
                     "NumCacheNodes" if value == "1" => {}
                     "Engine" | "EngineVersion" | "CacheNodeType" => {}
                     "CacheSecurityGroupNames" if value == "" => {}
@@ -1508,6 +1510,7 @@ pub(super) fn create(
             "Action"
             | "Version"
             | "CacheClusterId"
+            | "NotificationTopicArn"
             | "CacheNodeType"
             | "Engine"
             | "CacheParameterGroupName"
@@ -1585,6 +1588,7 @@ pub(super) fn create(
     let snapshot = text(input, "SnapshotWindow").unwrap_or("00:00-01:00");
     window(snapshot, false)?;
     let mut doc = json!({"CacheClusterId":name,"ARN":arn(ctx,"cluster",&name),"CacheNodeType":class,"Engine":engine,"EngineVersion":version,"CacheClusterStatus":"creating","NumCacheNodes":1,"PreferredAvailabilityZone":text(input,"PreferredAvailabilityZone").map(str::to_owned).unwrap_or_else(||format!("{}a",ctx.region)),"CacheClusterCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredMaintenanceWindow":maintenance,"PendingModifiedValues":{},"CacheSecurityGroups":[],"CacheParameterGroup":{"CacheParameterGroupName":group,"ParameterApplyStatus":"in-sync","CacheNodeIdsToReboot":[]},"CacheNodes":[{"CacheNodeId":"0001","CacheNodeStatus":"creating","CacheNodeCreateTime":chrono::Utc::now().to_rfc3339(),"Endpoint":{"Address":address,"Port":port},"ParameterGroupStatus":"in-sync"}],"AutoMinorVersionUpgrade":boolean(input,"AutoMinorVersionUpgrade",true)?,"SecurityGroups":[],"SnapshotRetentionLimit":0,"SnapshotWindow":snapshot,"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":false,"ReplicationGroupLogDeliveryEnabled":false,"LogDeliveryConfigurations":[],"NetworkType":"ipv4","IpDiscovery":"ipv4","Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":false,"SubnetIds":[]}});
+    super::events::configure(db, ctx, input, &mut doc)?;
     update_classic_groups(db, ctx, input, std::slice::from_mut(&mut doc))?;
     doc["SnapshotRetentionLimit"] = json!(super::automatic::retention(input, &doc)?);
     doc["AtRestEncryptionEnabled"] = json!(boolean(input, "AtRestEncryptionEnabled", false)?);

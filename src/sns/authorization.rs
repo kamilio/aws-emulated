@@ -52,8 +52,8 @@ pub(super) fn service(db: &Connection, ctx: &Context, input: &Value) -> Result<(
         ("aws:currenttime".into(),json!(now.to_rfc3339())),
         ("aws:epochtime".into(),json!(now.timestamp())),
     ]);
-    // CloudWatch also supports SNS's legacy SourceOwner key; S3 and EventBridge do not.
-    if service=="cloudwatch" { conditions.insert("aws:sourceowner".into(),json!(ctx.account)); }
+    // CloudWatch and ElastiCache also support SNS's legacy SourceOwner key; S3 and EventBridge do not.
+    if matches!(service,"cloudwatch"|"elasticache") { conditions.insert("aws:sourceowner".into(),json!(ctx.account)); }
     for (key,value) in topic["Tags"].as_object().into_iter().flatten() {
         conditions.insert(format!("aws:resourcetag/{}",key.to_lowercase()),value.clone());
     }
@@ -71,6 +71,8 @@ pub(super) fn service_source(ctx: &Context, input: &Value) -> Result<(), Error> 
             "s3" => !parts[3].is_empty() || !parts[4].is_empty() || parts[5].is_empty() || parts[5].contains('/'),
             "cloudwatch" | "events" => parts[3]!=ctx.region || parts[4]!=ctx.account
                 || !parts[5].strip_prefix(if service=="events" {"rule/"} else {"alarm:"}).is_some_and(|v|!v.is_empty()),
+            "elasticache" => parts[3]!=ctx.region || parts[4]!=ctx.account
+                || !parts[5].strip_prefix("cluster:").is_some_and(|v| !v.is_empty() && !v.contains(':')),
             "rds" => parts[3]!=ctx.region || parts[4]!=ctx.account
                 || !parts[5].strip_prefix("es:").is_some_and(|v| !v.is_empty()),
             "scheduler" => parts[3]!=ctx.region || parts[4]!=ctx.account || !input["RoleArn"].is_string()

@@ -23,6 +23,8 @@ pub(super) fn record(
     current: Option<&Value>,
 ) -> Result<(), Error> {
     let doc = current.or(previous).expect("event resource");
+    #[cfg(feature = "sns")]
+    notify(db, ctx, kind, name, previous, current)?;
     // The private replication group's status drives the serverless lifecycle.
     let serverless = text(&doc["Local"], "Serverless");
     if serverless.is_some()
@@ -185,4 +187,141 @@ pub(super) fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<
         }))?));
     }
     Ok(result)
+}
+
+pub(super) fn configure(
+    _db: &Connection,
+    _ctx: &Context,
+    input: &Value,
+    _cluster: &mut Value,
+) -> Result<(), Error> {
+    if input.get("NotificationTopicArn").is_none() && input.get("NotificationTopicStatus").is_none()
+    {
+        return Ok(());
+    }
+    #[cfg(not(feature = "sns"))]
+    return Err(Error::unsupported("Cache notifications require local SNS"));
+    #[cfg(feature = "sns")]
+    {
+        let status = text(input, "NotificationTopicStatus").unwrap_or("active");
+        if !matches!(status, "active" | "inactive") {
+            return Err(invalid(
+                "NotificationTopicStatus must be active or inactive",
+            ));
+        }
+        let topic = text(input, "NotificationTopicArn")
+            .or_else(|| text(&_cluster["NotificationConfiguration"], "TopicArn"))
+            .ok_or_else(|| invalid("NotificationTopicStatus requires a topic"))?;
+        if status == "active" || input.get("NotificationTopicArn").is_some() {
+            let doc = crate::sns::load_topic(_db, _ctx, topic).map_err(|error| {
+                if error.code == "NotFound" {
+                    invalid("Unknown local SNS topic")
+                } else {
+                    error
+                }
+            })?;
+            if doc["Owner"] != _ctx.account || topic.ends_with(".fifo") {
+                return Err(invalid(
+                    "Expected a standard SNS topic owned by the cache account",
+                ));
+            }
+        }
+        _cluster["NotificationConfiguration"] = json!({"TopicArn":topic,"TopicStatus":status});
+        Ok(())
+    }
+}
+
+#[cfg(feature = "sns")]
+fn notify(
+    db: &Connection,
+    ctx: &Context,
+    kind: &str,
+    name: &str,
+    previous: Option<&Value>,
+    current: Option<&Value>,
+) -> Result<(), Error> {
+    let Some(before) = previous else {
+        return Ok(());
+    };
+    let after = current.unwrap_or(&Value::Null);
+    let member;
+    let (cluster, event) = match kind {
+        "cluster" => {
+            let event = match (
+                text(before, "CacheClusterStatus"),
+                text(after, "CacheClusterStatus"),
+            ) {
+                (_, None) if current.is_none() => "DeleteCacheClusterComplete",
+                (Some("creating"), Some("available")) => "CacheClusterProvisioningComplete",
+                (Some("creating"), Some("failed")) => "CacheClusterProvisioningFailed",
+                (Some("rebooting"), Some("available")) => "CacheNodesRebooted",
+                (Some("modifying"), Some("available"))
+                    if before["Local"]["MemoryUpdating"] == true =>
+                {
+                    "CacheClusterScalingComplete"
+                }
+                _ if before["CacheParameterGroup"] != after["CacheParameterGroup"]
+                    && after["CacheParameterGroup"]["ParameterApplyStatus"] == "in-sync" =>
+                {
+                    "CacheClusterParametersChanged"
+                }
+                _ => return Ok(()),
+            };
+            (current.unwrap_or(before), event)
+        }
+        "replicationgroup" if after["Status"] == "available" => {
+            let event = if before["Local"]["FailoverPending"] == true
+                && after["Local"].get("FailoverPending").is_none()
+            {
+                "FailoverComplete"
+            } else if before["Status"] == "creating" {
+                "CreateReplicationGroupComplete"
+            } else {
+                return Ok(());
+            };
+            let Some(primary) = text(&after["Local"], "Primary") else {
+                return Ok(());
+            };
+            member = match load(db, ctx, "cluster", primary) {
+                Ok(doc) => doc,
+                Err(e) if e.status == StatusCode::NOT_FOUND => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            (&member, event)
+        }
+        "snapshot"
+            if before["SnapshotStatus"] == "creating" && after["SnapshotStatus"] == "available" =>
+        {
+            let Some(source) = text(&after["Local"], "SourceCluster") else {
+                return Ok(());
+            };
+            member = match load(db, ctx, "cluster", source) {
+                Ok(doc) if doc["Local"]["Id"] == after["Local"]["SourceId"] => doc,
+                Ok(_) => return Ok(()),
+                Err(e) if e.status == StatusCode::NOT_FOUND => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            (&member, "SnapshotComplete")
+        }
+        _ => return Ok(()),
+    };
+    let config = &cluster["NotificationConfiguration"];
+    if config["TopicStatus"] != "active" {
+        return Ok(());
+    }
+    let id = if kind == "snapshot" {
+        required(cluster, "CacheClusterId")?
+    } else {
+        name
+    };
+    let input = json!({"Service":"elasticache","SourceArn":cluster["ARN"],"TopicArn":config["TopicArn"],
+        "Message":format!("ElastiCache:{event} : {id}")});
+    // A removed topic must not prevent a cache from starting or shutting down.
+    db.execute_batch("SAVEPOINT cache_notification")?;
+    if let Err(error) = crate::sns::publish_service(db, ctx, &input, 0) {
+        db.execute_batch("ROLLBACK TO cache_notification")?;
+        tracing::warn!(%error, cache=%id, "Cache notification failed");
+    }
+    db.execute_batch("RELEASE cache_notification")?;
+    Ok(())
 }

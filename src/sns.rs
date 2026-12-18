@@ -870,7 +870,7 @@ fn lambda_event(input: &Value, subscription: &Value) -> Result<String, Error> {
     Ok(json!({"Records":[{"EventSource":"aws:sns","EventVersion":"1.0","EventSubscriptionArn":subscription["SubscriptionArn"],"Sns":envelope}]}).to_string())
 }
 
-fn load_topic(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
+pub(crate) fn load_topic(db: &Connection, ctx: &Context, arn: &str) -> Result<Value, Error> {
     let account = authorization::account(ctx, arn)?;
     let value: Option<String> = db
         .query_row(

@@ -571,6 +571,7 @@ fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error>
     .collect()
 }
 fn save(db: &Connection, ctx: &Context, kind: &str, name: &str, doc: &Value) -> Result<(), Error> {
+    let tx = db.is_autocommit().then(|| db.unchecked_transaction()).transpose()?;
     let previous: Option<String> = db.query_row("SELECT document FROM elasticache_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4", params![ctx.account,ctx.region,kind,name], |r| r.get(0)).optional()?;
     let previous = previous.map(|doc| serde_json::from_str::<Value>(&doc)).transpose()?;
     let previous = previous.or_else(|| {
@@ -578,9 +579,13 @@ fn save(db: &Connection, ctx: &Context, kind: &str, name: &str, doc: &Value) -> 
     });
     events::record(db, ctx, kind, name, previous.as_ref(), Some(doc))?;
     db.execute("INSERT INTO elasticache_resources(account,region,kind,name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,kind,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,kind,name,doc.to_string()])?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
     Ok(())
 }
 fn remove(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), Error> {
+    let tx = db.is_autocommit().then(|| db.unchecked_transaction()).transpose()?;
     match load(db, ctx, kind, name) {
         Ok(previous) => events::record(db, ctx, kind, name, Some(&previous), None)?,
         Err(error) if error.status == StatusCode::NOT_FOUND => {},
@@ -590,6 +595,9 @@ fn remove(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
         "DELETE FROM elasticache_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",
         params![ctx.account, ctx.region, kind, name],
     )?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
     Ok(())
 }
 fn public(mut doc: Value) -> Value {
