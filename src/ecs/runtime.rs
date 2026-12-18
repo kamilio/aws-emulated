@@ -181,7 +181,7 @@ impl Tasks {
         }
         if !matches!(
             action,
-            "RunTask" | "StartTask" | "DescribeTasks" | "ListTasks" | "StopTask" | "SubmitTaskStateChange" | "SubmitContainerStateChange"
+            "RunTask" | "StartTask" | "DescribeTasks" | "ListTasks" | "StopTask" | "SubmitTaskStateChange" | "SubmitContainerStateChange" | "SubmitAttachmentStateChanges"
         ) {
             return super::handle(&self.store, ctx, action, input);
         }
@@ -638,7 +638,7 @@ impl Tasks {
                 }
                 page(ctx, action, input, "taskArns", values)?
             }
-            "SubmitTaskStateChange" | "SubmitContainerStateChange" => {
+            "SubmitTaskStateChange" | "SubmitContainerStateChange" | "SubmitAttachmentStateChanges" => {
                 state_changes::submit(tx, ctx, cluster_arn, action, input)?
             }
             "StopTask" => {
@@ -771,6 +771,7 @@ impl Tasks {
         Ok(Some(value))
     }
     pub async fn tick(&self) -> Result<(), Error> {
+        instances::advance(&self.store)?;
         self.check_engine(&*self.store.lock()?)?;
         if let Some(local) = &self.local { return local.tick(self).await; }
         // Docker owns the accepted grace period. Observe its completion without

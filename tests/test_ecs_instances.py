@@ -1,6 +1,7 @@
 """Synthetic ECS container instances; no host registration or runtime processes."""
 import concurrent.futures
 import json
+import time
 
 import pytest
 from botocore.exceptions import ClientError
@@ -139,3 +140,60 @@ def test_concurrent_registration_and_count_filters(emulator):
         list(pool.map(lambda v: api.deregister_container_instance(containerInstance=v['containerInstanceArn'], force=True), instances))
     assert api.describe_clusters(clusters=['default'])['clusters'][0]['registeredContainerInstancesCount'] == 0
     assert api.list_container_instances()['containerInstanceArns'] == []
+
+
+@pytest.mark.parametrize('restart', [False, True])
+def test_update_container_agent_lifecycle_and_restart(emulator, restart):
+    process, endpoint, _ = start(emulator); api = client(endpoint)
+    api.create_cluster(clusterName='default')
+    instance = register(api, versionInfo={'agentVersion':'1.80.0','agentHash':'old','dockerVersion':'synthetic'},
+        tags=[{'key':'owner','value':'local'}])
+    arn = instance['containerInstanceArn']; short = arn.rsplit('/', 1)[1]
+    pending = api.update_container_agent(containerInstance=short)['containerInstance']
+    assert pending['agentUpdateStatus'] == 'PENDING'
+    assert pending['versionInfo'] == instance['versionInfo']
+    error('UpdateInProgressException', api.update_container_agent, containerInstance=arn)
+    if restart:
+        process.kill(); process.wait(timeout=15); start(emulator)
+        api = client(endpoint)
+    deadline = time.monotonic() + 10
+    while True:
+        updated = api.describe_container_instances(containerInstances=[arn], include=['TAGS'])['containerInstances'][0]
+        if updated.get('agentUpdateStatus') == 'UPDATED' or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    assert updated['agentUpdateStatus'] == 'UPDATED'
+    assert updated['versionInfo'] == {'agentVersion':'1.108.3','dockerVersion':'synthetic'}
+    for field in ['registeredResources', 'remainingResources', 'tags', 'status', 'agentConnected']:
+        assert updated[field] == instance[field]
+    error('NoUpdateAvailableException', api.update_container_agent, containerInstance=arn)
+
+
+def test_update_container_agent_errors_and_cluster_scope(emulator):
+    _, endpoint, _ = start(emulator); api = client(endpoint)
+    api.create_cluster(clusterName='default'); api.create_cluster(clusterName='other')
+    for version in ['1.108.3', '1.109.0', '2.0.0']:
+        arn = register(api, versionInfo={'agentVersion':version})['containerInstanceArn']
+        error('NoUpdateAvailableException', api.update_container_agent, containerInstance=arn)
+    missing = register(api)['containerInstanceArn']
+    error('MissingVersionException', api.update_container_agent, containerInstance=missing)
+    windows = register(api, versionInfo={'agentVersion':'1.80.0'},
+        attributes=[{'name':'ecs.os-type','value':'windows'}])['containerInstanceArn']
+    error('ClientException', api.update_container_agent, containerInstance=windows)
+    arn = register(api, versionInfo={'agentVersion':'1.80.0'})['containerInstanceArn']
+    error('ClientException', api.update_container_agent, cluster='other', containerInstance=arn)
+    api.deregister_container_instance(containerInstance=arn)
+    error('ClientException', api.update_container_agent, containerInstance=arn)
+
+
+def test_deregister_cancels_pending_agent_update(emulator):
+    _, endpoint, _ = start(emulator)
+    api = client(endpoint)
+    api.create_cluster(clusterName='default')
+    instance = register(api, versionInfo={'agentVersion': '1.75.0'})
+    arn = instance['containerInstanceArn']
+    api.update_container_agent(containerInstance=arn)
+    removed = api.deregister_container_instance(containerInstance=arn)['containerInstance']
+    assert removed['agentUpdateStatus'] == 'FAILED'
+    assert removed['versionInfo'] == instance['versionInfo']
+    assert not removed['agentConnected']

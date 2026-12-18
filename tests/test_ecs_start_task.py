@@ -116,3 +116,26 @@ def test_start_task_failure_is_reported_by_existing_runtime(emulator,tmp_path):
     final=wait(api,[task['taskArn']])[0]
     assert final['containers'][0]['exitCode'] != 0
     assert final['containerInstanceArn']==target and output.exists()
+
+
+def test_agent_update_preserves_running_native_task(emulator, tmp_path):
+    _, _, _, api, definition, output, _ = setup(emulator, tmp_path, delay=30)
+    instance = register(api, versionInfo={'agentVersion': '1.75.0'})['containerInstanceArn']
+    task = api.start_task(taskDefinition=definition, containerInstances=[instance])['tasks'][0]['taskArn']
+    before = wait(api, [task], 'RUNNING')[0]
+    try:
+        api.update_container_agent(containerInstance=instance)
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            doc = api.describe_container_instances(containerInstances=[instance])['containerInstances'][0]
+            assert doc['runningTasksCount'] == 1
+            if doc['agentUpdateStatus'] == 'UPDATED':
+                break
+            time.sleep(0.2)
+        assert doc['agentUpdateStatus'] == 'UPDATED'
+        after = api.describe_tasks(tasks=[task])['tasks'][0]
+        assert after['lastStatus'] == 'RUNNING' and after['startedAt'] == before['startedAt']
+        assert output.read_text() == 'default'
+    finally:
+        api.stop_task(task=task)
+        wait(api, [task])

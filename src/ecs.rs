@@ -115,7 +115,7 @@ fn handle_checked(
         "AssociateGatewayWithCluster" | "DisassociateGatewayFromCluster" | "ListGatewayClusterAssociations"
         | "DescribeGatewayResources" | "DescribeGatewayRoute" | "ListGatewayRoutes" =>
             gateway_routes::handle(&tx, ctx, action, input)?,
-        "RegisterContainerInstance"|"DescribeContainerInstances"|"ListContainerInstances"|"UpdateContainerInstancesState"|"DeregisterContainerInstance"|"PutAttributes"|"ListAttributes"|"DeleteAttributes"=>instances::handle(&tx,ctx,action,input)?,
+        "UpdateContainerAgent"|"RegisterContainerInstance"|"DescribeContainerInstances"|"ListContainerInstances"|"UpdateContainerInstancesState"|"DeregisterContainerInstance"|"PutAttributes"|"ListAttributes"|"DeleteAttributes"=>instances::handle(&tx,ctx,action,input)?,
         "DescribeCapacityProviders" => capacity::describe(&tx,ctx,input)?,
         "CreateCapacityProvider" | "UpdateCapacityProvider" | "DeleteCapacityProvider" => capacity::change(&tx,ctx,action,input)?,
         "PutAccountSetting" | "PutAccountSettingDefault" | "DeleteAccountSetting" | "ListAccountSettings" => settings::handle(&tx,ctx,action,input)?,

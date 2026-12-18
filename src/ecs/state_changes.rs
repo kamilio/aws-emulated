@@ -7,6 +7,9 @@ pub(super) fn submit(
     action: &str,
     input: &Value,
 ) -> Result<Value, Error> {
+    if action == "SubmitAttachmentStateChanges" {
+        return submit_attachments(db, ctx, cluster, input);
+    }
     let mut task = runtime::load_task(db, ctx, cluster, required(input, "task")?)?;
     let saved: String = db.query_row(
         "SELECT internal FROM ecs_tasks WHERE arn=?1",
@@ -48,27 +51,13 @@ pub(super) fn submit(
             }
         }
         if let Some(reports) = input.get("attachments") {
-            let mut ids = BTreeSet::new();
-            for report in reports
-                .as_array()
-                .ok_or_else(|| invalid("Invalid attachments"))?
-            {
-                let id = required(report, "attachmentArn")?;
-                let status = required(report, "status")?;
-                if !ids.insert(id) || !matches!(status, "ATTACHED" | "DETACHED") {
-                    return Err(invalid("Invalid attachment state change"));
-                }
-                let attachment = task["attachments"]
-                    .as_array_mut()
-                    .and_then(|items| {
-                        items
-                            .iter_mut()
-                            .find(|item| item["id"] == id || item["attachmentArn"] == id)
-                    })
-                    .ok_or_else(|| invalid("Attachment not found"))?;
-                attachment["status"] = json!(status);
+            for (id, status) in attachment_reports(ctx, cluster, reports, false)? {
+                let index =
+                    attachment_index(&task, &id).ok_or_else(|| invalid("Attachment not found"))?;
+                update_attachment(&mut task, index, status);
             }
         }
+
         if let Some(status) = input["status"].as_str() {
             if task["lastStatus"] != "STOPPED"
                 && (task["desiredStatus"] != "STOPPED" || status == "STOPPED")
@@ -110,28 +99,7 @@ pub(super) fn submit(
                 params![internal.to_string(), required(&task, "taskArn")?],
             )?;
         }
-        for field in [
-            "createdAt",
-            "startedAt",
-            "stoppingAt",
-            "stoppedAt",
-            "pullStartedAt",
-            "pullStoppedAt",
-            "executionStoppedAt",
-        ] {
-            if let Some(seconds) = task[field].as_f64()
-                && let Some(time) =
-                    chrono::DateTime::from_timestamp_millis((seconds * 1000.0).round() as i64)
-            {
-                task[field] = json!(time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-            }
-        }
-        task.as_object_mut().unwrap().remove("tags");
-        let event = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),"source":"aws.ecs",
-            "detail-type":"ECS Task State Change","account":ctx.account,"region":ctx.region,
-            "time":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
-            "resources":[task["taskArn"]],"detail":task});
-        db.execute("INSERT INTO ecs_deployment_events(account,region,document,available) VALUES(?1,?2,?3,0)", params![ctx.account,ctx.region,event.to_string()])?;
+        state_event(db, ctx, task, true)?;
     }
     Ok(json!({"acknowledgment":"ACK"}))
 }
@@ -204,5 +172,169 @@ fn container(task: &mut Value, input: &Value) -> Result<(), Error> {
             container[field] = value.clone();
         }
     }
+    Ok(())
+}
+
+fn attachment_reports<'a>(
+    ctx: &Context,
+    cluster: &str,
+    reports: &'a Value,
+    required_batch: bool,
+) -> Result<Vec<(String, &'a str)>, Error> {
+    let reports = reports
+        .as_array()
+        .ok_or_else(|| invalid("Invalid attachments"))?;
+    if reports.len() > 10 || (required_batch && reports.is_empty()) {
+        return Err(invalid("Expected between 1 and 10 attachments"));
+    }
+    let mut ids = BTreeSet::new();
+    let mut result = Vec::new();
+    for report in reports {
+        optional_string(report, "reason", 1024)?;
+        let reference = required(report, "attachmentArn")?;
+        let name = if reference.starts_with("arn:") {
+            resource_name(ctx, "attachment", reference)
+                .ok_or_else(|| invalid("Invalid attachment ARN"))?
+        } else {
+            reference
+        };
+        let id = if let Some((owner, id)) = name.split_once('/') {
+            if Some(owner) != cluster.rsplit('/').next() {
+                return Err(invalid("Invalid attachment cluster"));
+            }
+            id
+        } else {
+            name
+        };
+        let status = required(report, "status")?;
+        if id.is_empty()
+            || id.contains('/')
+            || !ids.insert(id.to_owned())
+            || !matches!(status, "ATTACHED" | "DETACHED")
+        {
+            return Err(invalid("Invalid attachment state change"));
+        }
+        result.push((id.to_owned(), status));
+    }
+    Ok(result)
+}
+
+fn attachment_index(owner: &Value, id: &str) -> Option<usize> {
+    owner["attachments"].as_array()?.iter().position(|item| {
+        item["id"] == id
+            || item["attachmentArn"]
+                .as_str()
+                .is_some_and(|arn| arn.rsplit('/').next() == Some(id))
+    })
+}
+
+fn update_attachment(owner: &mut Value, index: usize, status: &str) {
+    if owner["lastStatus"] == "STOPPED" || owner["status"] == "INACTIVE" {
+        return;
+    }
+    let attachment = &mut owner["attachments"][index];
+    if !matches!(attachment["status"].as_str(), Some("DETACHED" | "DELETED")) {
+        attachment["status"] = json!(status);
+    }
+}
+
+fn submit_attachments(
+    db: &Connection,
+    ctx: &Context,
+    cluster: &str,
+    input: &Value,
+) -> Result<Value, Error> {
+    let reports = attachment_reports(ctx, cluster, &input["attachments"], true)?;
+    let ids = json!(reports.iter().map(|(id, _)| id).collect::<Vec<_>>());
+    let mut stmt = db.prepare("WITH owners AS (
+        SELECT document,1 AS task FROM ecs_tasks WHERE account=?1 AND region=?2 AND cluster=?3
+        UNION ALL
+        SELECT document,0 AS task FROM ecs_container_instances WHERE account=?1 AND region=?2 AND cluster=?3
+    ) SELECT document,task FROM owners WHERE EXISTS (
+        SELECT 1 FROM json_each(document,'$.attachments') AS attachment, json_each(?4) AS report
+        WHERE json_extract(attachment.value,'$.id')=report.value
+           OR json_extract(attachment.value,'$.attachmentArn')=report.value
+           OR substr(json_extract(attachment.value,'$.attachmentArn'),-length(report.value)-1)='/' || report.value
+    )")?;
+    let rows = stmt.query_map(
+        params![ctx.account, ctx.region, cluster, ids.to_string()],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+    )?;
+    let mut owners = Vec::new();
+    let mut matches = vec![0; reports.len()];
+    for row in rows {
+        let (document, task) = row?;
+        let mut document: Value = serde_json::from_str(&document)?;
+        let previous = document.clone();
+        for (report, (id, status)) in reports.iter().enumerate() {
+            if let Some(index) = attachment_index(&document, id) {
+                matches[report] += 1;
+                update_attachment(&mut document, index, status);
+            }
+        }
+        owners.push((previous, document, task));
+    }
+    if matches.iter().any(|count| *count != 1) {
+        return Err(invalid("Attachment not found or ambiguous"));
+    }
+    for (previous, mut owner, task) in owners {
+        if previous == owner {
+            continue;
+        }
+        owner["version"] = json!(previous["version"].as_u64().unwrap_or(0) + 1);
+        if task {
+            runtime::save_task(db, &owner)?;
+        } else {
+            instances::save(db, ctx, &owner)?;
+            owner["clusterArn"] = json!(cluster);
+        }
+        state_event(db, ctx, owner, task)?;
+    }
+    Ok(json!({"acknowledgment":"ACK"}))
+}
+
+pub(super) fn state_event(
+    db: &Connection,
+    ctx: &Context,
+    mut owner: Value,
+    task: bool,
+) -> Result<(), Error> {
+    for field in [
+        "createdAt",
+        "startedAt",
+        "stoppingAt",
+        "stoppedAt",
+        "pullStartedAt",
+        "pullStoppedAt",
+        "executionStoppedAt",
+        "registeredAt",
+    ] {
+        if let Some(seconds) = owner[field].as_f64()
+            && let Some(time) =
+                chrono::DateTime::from_timestamp_millis((seconds * 1000.0).round() as i64)
+        {
+            owner[field] = json!(time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        }
+    }
+    owner.as_object_mut().unwrap().remove("tags");
+    let kind = if task {
+        "ECS Task State Change"
+    } else {
+        "ECS Container Instance State Change"
+    };
+    let resource = owner[if task {
+        "taskArn"
+    } else {
+        "containerInstanceArn"
+    }]
+    .clone();
+    let event = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),"source":"aws.ecs",
+        "detail-type":kind,"account":ctx.account,"region":ctx.region,
+        "time":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
+        "resources":[resource],"detail":owner});
+    db.execute(
+        "INSERT INTO ecs_deployment_events(account,region,document,available) VALUES(?1,?2,?3,0)",
+        params![ctx.account, ctx.region, event.to_string()],
+    )?;
     Ok(())
 }

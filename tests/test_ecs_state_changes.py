@@ -43,7 +43,8 @@ def test_task_reports_lifecycle_describe_list_and_restart(reported_task, emulato
     assert api.describe_tasks(tasks=[arn])['tasks'][0] == running
     process.kill()
     process.wait(timeout=15)
-    start(emulator)
+    _, endpoint, _ = start(emulator)
+    api = client(endpoint)
     assert api.describe_tasks(tasks=[arn])['tasks'][0] == running
     stopped_report = dict(task=arn, status='STOPPED', reason='agent completed',
         executionStoppedAt=stamp,
@@ -172,24 +173,28 @@ def test_external_and_local_instances_share_cluster_without_double_execution(emu
         api.submit_task_state_change(task=arn, status='STOPPED')
 
 
-def test_discovered_event_receiver_routes_task_envelope(reported_task):
+@pytest.mark.parametrize('kind', ['ECS Task State Change', 'ECS Container Instance State Change'])
+def test_discovered_event_receiver_routes_state_envelope(reported_task, kind):
     import json
     import uuid
     import requests
     from test_sns import client as service, queue, messages
 
-    _, api, arn, _ = reported_task
+    _, api, arn, instance = reported_task
     endpoint = api.meta.endpoint_url
     events, sqs = service(endpoint, 'events'), service(endpoint, 'sqs')
     url, target = queue(sqs, 'forwarded')
     events.put_rule(Name='forwarded', EventPattern=json.dumps({'source': ['aws.ecs'],
-                    'detail-type': ['ECS Task State Change']}))
+                    'detail-type': [kind]}))
     events.put_targets(Rule='forwarded', Targets=[{'Id': 'queue', 'Arn': target}])
     task = api.describe_tasks(tasks=[arn])['tasks'][0]
     event = {'version': '0', 'id': str(uuid.uuid4()), 'source': 'aws.ecs',
-             'detail-type': 'ECS Task State Change', 'region': 'us-east-1',
+             'detail-type': kind, 'region': 'us-east-1',
              'account': '000000000000', 'resources': [arn], 'time': '2026-12-01T10:00:00Z',
              'detail': {'taskArn': arn, 'clusterArn': task['clusterArn'], 'lastStatus': 'RUNNING'}}
+    if kind == 'ECS Container Instance State Change':
+        event['resources'] = [instance]
+        event['detail'] = {'containerInstanceArn': instance, 'clusterArn': task['clusterArn'], 'status': 'ACTIVE'}
     response = requests.post(endpoint, headers={'x-amz-target': 'AwsEmulatedEvents.PutEcsHookEvent'},
                              json=event, timeout=5)
     assert response.ok, response.text

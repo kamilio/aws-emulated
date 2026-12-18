@@ -134,20 +134,25 @@ pub fn put_stepfunctions_event(store: &Store, ctx: &Context, event: &Value) -> R
     Ok(json!({}))
 }
 
-/// Receive a scoped ECS pause-hook notification from an independent scheduler.
+/// Receive a scoped ECS state change or pause-hook notification from another service.
 #[doc(hidden)]
 pub fn put_ecs_hook_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value, Error> {
     let detail = &event["detail"];
     let prefix = format!("arn:{}:ecs:{}:{}:",ctx.partition(),ctx.region,ctx.account);
-    if event["detail-type"] == "ECS Task State Change" {
+    if matches!(event["detail-type"].as_str(), Some("ECS Task State Change" | "ECS Container Instance State Change")) {
+        let (kind,field) = if event["detail-type"] == "ECS Task State Change" {
+            ("task","taskArn")
+        } else {
+            ("container-instance","containerInstanceArn")
+        };
         let cluster = required(detail,"clusterArn")?.strip_prefix(&format!("{prefix}cluster/"))
             .filter(|v| !v.is_empty() && !v.contains('/')).ok_or_else(|| invalid("Invalid ECS task cluster"))?;
         if event["source"] != "aws.ecs" || event["version"] != "0" || event["account"] != ctx.account || event["region"] != ctx.region
             || uuid::Uuid::parse_str(required(event,"id")?).is_err()
             || chrono::DateTime::parse_from_rfc3339(required(event,"time")?).is_err()
-            || required(detail,"taskArn")?.strip_prefix(&format!("{prefix}task/{cluster}/")).is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
-            || event["resources"] != json!([detail["taskArn"]]) {
-            return Err(invalid("Invalid ECS task event envelope"));
+            || required(detail,field)?.strip_prefix(&format!("{prefix}{kind}/{cluster}/")).is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+            || event["resources"] != json!([detail[field]]) {
+            return Err(invalid("Invalid ECS state change envelope"));
         }
     } else {
         let service = required(detail,"serviceArn")?.strip_prefix(&format!("{prefix}service/"))

@@ -340,6 +340,11 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS ecs_gateway_cluster ON ecs_gateway_clusters(cluster,status);
             CREATE TABLE IF NOT EXISTS ecs_container_instances (account TEXT NOT NULL,region TEXT NOT NULL,cluster TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn),FOREIGN KEY(account,region,cluster) REFERENCES ecs_clusters(account,region,arn));
+            CREATE TABLE IF NOT EXISTS ecs_agent_updates(
+                account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,due REAL NOT NULL,
+                PRIMARY KEY(account,region,arn),
+                FOREIGN KEY(account,region,arn) REFERENCES ecs_container_instances(account,region,arn) ON DELETE CASCADE
+            );
             CREATE INDEX IF NOT EXISTS ecs_container_instance_cluster ON ecs_container_instances(account,region,cluster);
             CREATE TABLE IF NOT EXISTS ecs_capacity_providers (account TEXT NOT NULL,region TEXT NOT NULL,arn TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,arn));
             CREATE TABLE IF NOT EXISTS ecs_account_settings (account TEXT NOT NULL,region TEXT NOT NULL,principal TEXT NOT NULL,name TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(account,region,principal,name));

@@ -1,6 +1,8 @@
 //! Synthetic container-instance control plane; does not register or provision hosts.
 use super::*;
 mod attributes;
+mod updates;
+pub(super) use updates::advance;
 fn missing() -> Error {
     Error::new("ClientException", "Container instance not found")
 }
@@ -187,6 +189,7 @@ pub(super) fn handle(
 ) -> Result<Value, Error> {
     let cluster = scoped(db, ctx, input)?;
     match action {
+        "UpdateContainerAgent" => updates::start(db,ctx,&cluster,required(input,"containerInstance")?),
         "RegisterContainerInstance" => {
             let previous = input
                 .get("containerInstanceArn")
@@ -388,6 +391,7 @@ pub(super) fn handle(
                     "Container instance still has running or pending tasks",
                 ));
             }
+            updates::cancel(db,ctx,&mut doc)?;
             doc["status"] = json!("INACTIVE");
             doc["agentConnected"] = json!(false);
             doc["runningTasksCount"] = json!(0);
