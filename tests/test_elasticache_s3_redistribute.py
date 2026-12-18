@@ -21,6 +21,9 @@ def test_exported_shards_redistribute_and_survive_restart(streams, topology):
     ranges = ['0-2047', '2048-12287', '12288-16383']
     expires = int(time.time() * 1000) + 600_000
     payload = bytes(range(256)) * 16
+    library = "#!lua name=example\nredis.register_function('example', function() return 42 end)"
+    for node in source.get_primaries():
+        assert source.execute_command('FUNCTION', 'LOAD', library, target_nodes=node) == b'example'
     keys = [f'other:{{{index}}}:binary'.encode() + b'\x00\xff' for index in range(64)]
     queues = [f'other:{{{index}}}:queue'.encode() + b'\x00\xff' for index in range(64)]
     assert len({source.get_node_from_key(key).name for key in keys}) == 2
@@ -79,6 +82,7 @@ def test_exported_shards_redistribute_and_survive_restart(streams, topology):
             expected_keys = {key for key in keys + queues if start <= key_slot(key) <= end}
             with redis.Redis(host=address['Address'], port=address['Port'],
                              socket_connect_timeout=3, socket_timeout=20) as target:
+                assert target.fcall('example', 0) == 42
                 assert set(target.scan_iter()) == expected_keys
                 for key, queue in zip(keys, queues):
                     if key not in expected_keys:
@@ -112,6 +116,8 @@ def test_redis_split_and_rollback_before_group_publication(emulator):
     keys = [b'a{}b', b'a{b', b'a{{b}}', b'{a}{b}', b'\xff\x00{}', b''] + [
         f'key:{i}'.encode() for i in range(2048)]
     with redis.Redis(host=addr['Address'], port=addr['Port']) as source:
+        source.function_load("#!lua name=readtest\nredis.register_function{function_name='probe', "
+                             "callback=function() return 42 end, flags={'no-writes'}}")
         source.mset({k: b'value:' + k for k in keys})
         source.hset('hash', mapping={b'field': b'binary\x00\xff'})
         source.rpush('list', 'a', 'b')
@@ -159,6 +165,7 @@ def test_redis_split_and_rollback_before_group_publication(emulator):
             with redis.Redis(host=addr['Address'], port=addr['Port'], socket_timeout=5) as node:
                 if member['CurrentRole'] == 'replica':
                     node.execute_command('READONLY')
+                assert node.fcall_ro('probe', 0) == 42
                 assert set(node.scan_iter()) == expected
                 with node.pipeline(transaction=False) as pipe:
                     for key in keys:
@@ -173,10 +180,10 @@ def test_redis_split_and_rollback_before_group_publication(emulator):
                     assert node.zscore('scores', 'a') == 1.25
 
 
-def test_redis_split_rejects_extra_databases_and_preserves_empty_shards(emulator):
+def test_redis_split_validates_databases_and_libraries_and_preserves_empty_shards(emulator):
     from test_elasticache import create, runtime
 
-    _, endpoint, _ = emulator('--redis-server', str(runtime()))
+    process, endpoint, _ = emulator('--redis-server', str(runtime()))
     api = client(endpoint, 'elasticache')
     s3 = client(endpoint, 's3')
     s3.create_bucket(Bucket='redis-archives')
@@ -199,15 +206,29 @@ def test_redis_split_rejects_extra_databases_and_preserves_empty_shards(emulator
     with redis.Redis(host=addr['Address'], port=addr['Port']) as source:
         source.set('only', 'value')
         source.function_load("#!lua name=example\nredis.register_function('example', function() return 1 end)")
-        failure('NotImplemented', api.create_replication_group, **request, SnapshotArns=export('functions'))
-        source.function_delete('example')
-    api.create_replication_group(**request, SnapshotArns=export('sparse'))
+        sparse = export('sparse')
+        source.delete('only')
+        identical = export('identical')
+        source.function_load("#!lua name=example\nredis.register_function('example', function() return 2 end)",
+                             replace=True)
+        conflicting = export('conflicting')
+    failure('NotImplemented', api.create_replication_group, **request,
+            SnapshotArns=sparse + conflicting)
+    assert api.describe_replication_groups()['ReplicationGroups'] == []
+    api.create_replication_group(**request, SnapshotArns=sparse + identical)
     group = ready(api, 'target')
-    for shard in group['NodeGroups']:
-        low, high = map(int, shard['Slots'].split('-'))
-        addr = shard['PrimaryEndpoint']
-        with redis.Redis(host=addr['Address'], port=addr['Port']) as node:
-            if low <= key_slot(b'only') <= high:
-                assert node.get('only') == b'value'
-            else:
-                assert node.dbsize() == 0
+    for restarted in [False, True]:
+        if restarted:
+            process.kill()
+            process.wait(timeout=15)
+            emulator('--redis-server', str(runtime()))
+            assert ready(api, 'target')['NodeGroups'] == group['NodeGroups']
+        for shard in group['NodeGroups']:
+            low, high = map(int, shard['Slots'].split('-'))
+            addr = shard['PrimaryEndpoint']
+            with redis.Redis(host=addr['Address'], port=addr['Port']) as node:
+                assert node.fcall('example', 0) == 1
+                if low <= key_slot(b'only') <= high:
+                    assert node.get('only') == b'value'
+                else:
+                    assert node.dbsize() == 0

@@ -77,6 +77,7 @@ pub(super) async fn stage(
     private_directory(&directory).map_err(runtime_error)?;
     let executable = &caches.engine(group).await?.executable;
     let mut seen = std::collections::HashMap::new();
+    let mut functions: Option<Vec<u8>> = None;
     for (index, entry) in arns {
         let arn = required(entry, "Value")?;
         let bytes = snapshots::read_s3(&*store.lock()?, ctx, arn, group["ClusterEnabled"] == true)?;
@@ -117,13 +118,28 @@ pub(super) async fn stage(
         .await
         .map_err(|_| runtime_error("RDB startup timed out"))??;
         let info = source.command(&["INFO", "keyspace", "memory"]).await?;
-        if String::from_utf8_lossy(&info).lines().any(|line| {
+        let libraries = if String::from_utf8_lossy(&info).lines().any(|line| {
             line.strip_prefix("number_of_libraries:")
                 .is_some_and(|n| n != "0")
         }) {
-            return Err(Error::unsupported(
-                "Redis function libraries during S3 redistribution",
-            ));
+            source.command(&["FUNCTION", "DUMP"]).await?
+        } else {
+            Vec::new()
+        };
+        if let Some(previous) = &functions {
+            if *previous != libraries {
+                return Err(Error::unsupported(
+                    "S3 redistribution requires identical function library dumps across snapshot files",
+                ));
+            }
+        } else {
+            if !libraries.is_empty() {
+                let wire = request_bytes(&[b"FUNCTION".as_slice(), b"RESTORE", &libraries]);
+                for output in &mut outputs {
+                    output.write_all(&wire).map_err(runtime_error)?;
+                }
+            }
+            functions = Some(libraries);
         }
         if String::from_utf8_lossy(&info)
             .lines()
