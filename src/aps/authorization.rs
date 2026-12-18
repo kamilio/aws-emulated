@@ -142,12 +142,16 @@ pub(super) fn check(
         context.insert("aws:tagkeys".into(), json!(keys));
     }
     let resource = match action {
-        "CreateWorkspace" | "ListWorkspaces" => "*".to_owned(),
+        "CreateWorkspace" | "ListWorkspaces" | "CreateScraper" | "ListScrapers"
+        | "GetDefaultScraperConfiguration" => "*".to_owned(),
         "TagResource" | "UntagResource" | "ListTagsForResource" => {
             let value = required(input, "resourceArn")?;
             resource_ids(ctx, value)?;
             value.to_owned()
         }
+        "DescribeScraper" | "UpdateScraper" | "DeleteScraper"
+        | "DescribeScraperLoggingConfiguration" | "UpdateScraperLoggingConfiguration"
+        | "DeleteScraperLoggingConfiguration" => arn(ctx, &format!("scraper/{}", required(input, "scraperId")?)),
         "DescribeAnomalyDetector" | "PutAnomalyDetector" | "DeleteAnomalyDetector" =>
             arn(ctx, &format!("anomalydetector/{}/{}", required(input, "workspaceId")?, required(input, "anomalyDetectorId")?)),
         "CreateRuleGroupsNamespace"
@@ -170,10 +174,12 @@ pub(super) fn check(
     let resource_tags = if resource == "*" {
         Value::Null
     } else {
-        let (id, name) = resource_ids(ctx, &resource)?;
-        let document: Option<String> = if let Some(Child::Detector(key)) = name {
+        let (id, resource_kind) = resource_ids(ctx, &resource)?;
+        let document: Option<String> = if let Resource::Scraper = resource_kind {
+            db.query_row("SELECT json_extract(document,'$.tags') FROM aps_scrapers WHERE account=?1 AND region=?2 AND id=?3",params![ctx.account,ctx.region,id],|r|r.get(0)).optional()?
+        } else if let Resource::Detector(key) = resource_kind {
             db.query_row("SELECT json_extract(document,'$.tags') FROM aps_detectors WHERE account=?1 AND region=?2 AND workspace=?3 AND id=?4",params![ctx.account,ctx.region,id,key],|r|r.get(0)).optional()?
-        } else if let Some(Child::Namespace(name)) = name {
+        } else if let Resource::Namespace(name) = resource_kind {
             db.query_row("SELECT json_extract(document,'$.tags') FROM aps_namespaces WHERE account=?1 AND region=?2 AND workspace=?3 AND name=?4",params![ctx.account,ctx.region,id,name],|r|r.get(0)).optional()?
         } else {
             db.query_row(
@@ -200,7 +206,7 @@ pub(super) fn check(
     if !iam_policy::grants(&snapshot, ctx, &operation, &resource, &context, &Value::Null, false)? {
         return Err(denied(ctx, &operation, &resource));
     }
-    if matches!(action, "CreateWorkspace" | "CreateRuleGroupsNamespace" | "CreateAnomalyDetector")
+    if matches!(action, "CreateWorkspace" | "CreateScraper" | "CreateRuleGroupsNamespace" | "CreateAnomalyDetector")
         && input["tags"].as_object().is_some_and(|v| !v.is_empty())
     {
         if !iam_policy::grants(&snapshot, ctx, "aps:TagResource", &resource, &context, &Value::Null, false)? {

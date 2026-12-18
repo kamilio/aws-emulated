@@ -15,6 +15,7 @@ mod alertmanager;
 mod authorization;
 mod configuration;
 mod detectors;
+mod scrapers;
 
 pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS aps_workspaces(account TEXT NOT NULL,region TEXT NOT NULL,id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,region,id));
@@ -25,6 +26,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), Error> {
         CREATE TABLE IF NOT EXISTS aps_receipts(account TEXT NOT NULL,region TEXT NOT NULL,token TEXT NOT NULL,parameters TEXT NOT NULL,response TEXT NOT NULL,PRIMARY KEY(account,region,token));
         CREATE TABLE IF NOT EXISTS aps_iam_sources(account TEXT NOT NULL,partition TEXT NOT NULL,identity_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account,partition,identity_id));")?;
     configuration::migrate(db)?;
+    scrapers::migrate(db)?;
     Ok(())
 }
 fn invalid(message: impl Into<String>) -> Error {
@@ -114,32 +116,37 @@ fn arn(ctx: &Context, resource: &str) -> String {
     )
 }
 #[derive(Clone, Copy)]
-enum Child<'a> {
+enum Resource<'a> {
+    Workspace,
+    Scraper,
     Namespace(&'a str),
     Detector(&'a str),
 }
-fn resource_ids<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, Option<Child<'a>>), Error> {
+fn resource_ids<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, Resource<'a>), Error> {
     let prefix = arn(ctx, "");
     let resource = value.strip_prefix(&prefix).ok_or_else(|| {
         invalid("The resource ARN does not belong to this AMP account and region")
     })?;
+    if let Some(id) = resource.strip_prefix("scraper/").filter(|v| !v.is_empty() && !v.contains('/')) {
+        return Ok((id, Resource::Scraper));
+    }
     if let Some(id) = resource
         .strip_prefix("workspace/")
         .filter(|v| !v.is_empty() && !v.contains('/'))
     {
-        return Ok((id, None));
+        return Ok((id, Resource::Workspace));
     }
     if let Some((kind, rest)) = resource.split_once('/')
         && let Some((id, name)) = rest.split_once('/')
         && !id.is_empty() && !name.is_empty() && !name.contains('/')
     {
         match kind {
-            "rulegroupsnamespace" => return Ok((id, Some(Child::Namespace(name)))),
-            "anomalydetector" => return Ok((id, Some(Child::Detector(name)))),
+            "rulegroupsnamespace" => return Ok((id, Resource::Namespace(name))),
+            "anomalydetector" => return Ok((id, Resource::Detector(name))),
             _ => {}
         }
     }
-    Err(invalid("Expected a workspace, rule groups namespace or anomaly detector ARN"))
+    Err(invalid("Expected a workspace, scraper, rule groups namespace or anomaly detector ARN"))
 }
 fn workspace(db: &Connection, ctx: &Context, id: &str) -> Result<Value, Error> {
     let raw: Option<String> = db
@@ -167,6 +174,35 @@ fn creation(doc: &Value, field: &str) -> Value {
     }
     output
 }
+fn page(input: &Value, scope: &Value) -> Result<(usize, String), Error> {
+    let limit = input
+        .get("maxResults")
+        .map(|v| {
+            v.as_u64()
+                .filter(|v| *v > 0 && *v <= 1000)
+                .ok_or_else(|| invalid("maxResults must be 1 to 1000"))
+        })
+        .transpose()?
+        .unwrap_or(100) as usize;
+    let after = if let Some(token) = optional(input, "nextToken")? {
+        if token.len() > 4096 {
+            return Err(invalid("Invalid nextToken"));
+        }
+        let decoded: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token)
+                .map_err(|_| invalid("Invalid nextToken"))?,
+        )
+        .map_err(|_| invalid("Invalid nextToken"))?;
+        if &decoded["scope"] != scope {
+            return Err(invalid("nextToken belongs to another request"));
+        }
+        required(&decoded, "after")?.to_owned()
+    } else {
+        String::new()
+    };
+    Ok((limit, after))
+}
 fn list(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     let is_workspace = action == "ListWorkspaces";
     let detector = action == "ListAnomalyDetectors";
@@ -180,33 +216,8 @@ fn list(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
     }
     let prefix = optional(input, if is_workspace || detector { "alias" } else { "name" })?.unwrap_or("");
     let prefix = if is_workspace { prefix.trim() } else { prefix };
-    let limit = input
-        .get("maxResults")
-        .map(|v| {
-            v.as_u64()
-                .filter(|v| *v > 0 && *v <= 1000)
-                .ok_or_else(|| invalid("maxResults must be 1 to 1000"))
-        })
-        .transpose()?
-        .unwrap_or(100) as usize;
     let scope = json!([ctx.account, ctx.region, action, id, prefix]);
-    let after = if let Some(token) = optional(input, "nextToken")? {
-        if token.len() > 4096 {
-            return Err(invalid("Invalid nextToken"));
-        }
-        let decoded: Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(token)
-                .map_err(|_| invalid("Invalid nextToken"))?,
-        )
-        .map_err(|_| invalid("Invalid nextToken"))?;
-        if decoded["scope"] != scope {
-            return Err(invalid("nextToken belongs to another request"));
-        }
-        required(&decoded, "after")?.to_owned()
-    } else {
-        String::new()
-    };
+    let (limit, after) = page(input, &scope)?;
     let rows = if is_workspace {
         db.prepare("SELECT document FROM aps_workspaces WHERE account=?1 AND region=?2 AND id>?3 AND (?4='' OR substr(json_extract(document,'$.alias'),1,length(?4))=?4) ORDER BY id LIMIT ?5")?.query_map(params![ctx.account,ctx.region,after,prefix,(limit+1) as i64],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
     } else if detector {
@@ -259,6 +270,10 @@ fn with_receipt(
     // Keep existing workspace receipt keys. Spaces cannot appear in a client token.
     let key = if action == "CreateWorkspace" {
         token.to_owned()
+    } else if action == "CreateScraper" {
+        format!("{action} {token}")
+    } else if action.contains("Scraper") {
+        format!("{action} {} {token}", required(input, "scraperId")?)
     } else {
         format!("{action} {} {token}", required(input, "workspaceId")?)
     };
@@ -289,6 +304,10 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
     let tx = db.transaction()?;
     authorization::check(&tx, ctx, action, input)?;
     let output = match action {
+        "CreateScraper" | "UpdateScraper" | "DeleteScraper" | "DescribeScraper"
+        | "ListScrapers" | "GetDefaultScraperConfiguration"
+        | "DescribeScraperLoggingConfiguration" | "UpdateScraperLoggingConfiguration"
+        | "DeleteScraperLoggingConfiguration" => scrapers::handle(&tx, ctx, action, input)?,
         "CreateWorkspace" => {
             let alias = alias(input)?;
             let tags = tags(input.get("tags"))?;
@@ -379,10 +398,12 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             json!({})
         }
         "ListTagsForResource" | "TagResource" | "UntagResource" => {
-            let (id, name) = resource_ids(ctx, required(input, "resourceArn")?)?;
-            let mut doc = if let Some(Child::Detector(key)) = name {
+            let (id, resource_kind) = resource_ids(ctx, required(input, "resourceArn")?)?;
+            let mut doc = if let Resource::Scraper = resource_kind {
+                scrapers::load(&tx, ctx, id)?.ok_or_else(missing)?
+            } else if let Resource::Detector(key) = resource_kind {
                 detectors::load(&tx, ctx, id, key)?.ok_or_else(missing)?
-            } else if let Some(Child::Namespace(name)) = name {
+            } else if let Resource::Namespace(name) = resource_kind {
                 namespace(&tx, ctx, id, name)?
             } else {
                 workspace(&tx, ctx, id)?
@@ -413,9 +434,11 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
                         doc["tags"].as_object_mut().expect("tags").remove(key);
                     }
                 }
-                if let Some(Child::Detector(key)) = name {
+                if let Resource::Scraper = resource_kind {
+                    scrapers::save(&tx, ctx, id, &doc)?;
+                } else if let Resource::Detector(key) = resource_kind {
                     detectors::save(&tx, ctx, id, key, &doc)?;
-                } else if let Some(Child::Namespace(name)) = name {
+                } else if let Resource::Namespace(name) = resource_kind {
                     tx.execute("UPDATE aps_namespaces SET document=?1 WHERE account=?2 AND region=?3 AND workspace=?4 AND name=?5",params![doc.to_string(),ctx.account,ctx.region,id,name])?;
                 } else {
                     tx.execute("UPDATE aps_workspaces SET document=?1 WHERE account=?2 AND region=?3 AND id=?4",params![doc.to_string(),ctx.account,ctx.region,id])?;
@@ -534,6 +557,8 @@ fn request(method: &Method, uri: &Uri, body: &Bytes) -> Result<(&'static str, Va
     if !input.is_object() {
         return Err(invalid("Request must be a JSON object"));
     }
+    let list_scrapers = method == Method::GET && uri.path() == "/scrapers";
+    let mut filters = std::collections::BTreeMap::<_, Vec<_>>::new();
     for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
         match key.as_ref() {
             "maxResults" => {
@@ -543,9 +568,15 @@ fn request(method: &Method, uri: &Uri, body: &Bytes) -> Result<(&'static str, Va
                         .map_err(|_| invalid("Invalid maxResults"))?
                 )
             }
+            _ if list_scrapers && key != "nextToken" && !key.starts_with("X-Amz-") => {
+                filters.entry(key).or_default().push(value);
+            }
             "nextToken" | "alias" | "name" | "clientToken" => input[key.as_ref()] = json!(value),
             _ => {}
         }
+    }
+    if !filters.is_empty() {
+        input["filters"] = json!(filters);
     }
     if let Some(encoded) = uri.path().strip_prefix("/tags/") {
         if encoded.contains('/') {
@@ -588,6 +619,21 @@ fn request(method: &Method, uri: &Uri, body: &Bytes) -> Result<(&'static str, Va
         .collect::<Result<Vec<_>, _>>()?;
     let parts: Vec<_> = parts.iter().map(String::as_str).collect();
     let action = match (method, parts.as_slice()) {
+        (&Method::GET, ["scraperconfiguration"]) => "GetDefaultScraperConfiguration",
+        (&Method::POST, ["scrapers"]) => "CreateScraper",
+        (&Method::GET, ["scrapers"]) => "ListScrapers",
+        (_, ["scrapers", id, rest @ ..]) => {
+            input["scraperId"] = json!(id);
+            match (method, rest) {
+                (&Method::GET, []) => "DescribeScraper",
+                (&Method::PUT, []) => "UpdateScraper",
+                (&Method::DELETE, []) => "DeleteScraper",
+                (&Method::GET, ["logging-configuration"]) => "DescribeScraperLoggingConfiguration",
+                (&Method::PUT, ["logging-configuration"]) => "UpdateScraperLoggingConfiguration",
+                (&Method::DELETE, ["logging-configuration"]) => "DeleteScraperLoggingConfiguration",
+                _ => return Err(Error::unsupported("AMP scraper operation")),
+            }
+        }
         (&Method::POST, ["workspaces"]) => "CreateWorkspace",
         (&Method::GET, ["workspaces"]) => "ListWorkspaces",
         (_, ["workspaces", id, rest @ ..]) => {
@@ -646,6 +692,11 @@ fn response(action: &str, result: Result<Value, Error>) -> Response {
             let status = match action {
                 "UpdateWorkspaceAlias" => StatusCode::NO_CONTENT,
                 "CreateWorkspace"
+                | "CreateScraper"
+                | "UpdateScraper"
+                | "DeleteScraper"
+                | "UpdateScraperLoggingConfiguration"
+                | "DeleteScraperLoggingConfiguration"
                 | "DeleteWorkspace"
                 | "CreateAnomalyDetector"
                 | "PutAnomalyDetector"
