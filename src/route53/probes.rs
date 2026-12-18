@@ -1,7 +1,10 @@
 //! Native health checks for services running alongside the emulator.
 use super::*;
 use http_body_util::BodyExt;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use tokio_rustls::{
     TlsConnector,
@@ -15,6 +18,7 @@ async fn probe(
     store: &Store,
     account: &str,
     config: &Value,
+    timings: &mut Vec<(&'static str, Duration)>,
 ) -> Result<(), ProbeError> {
     if (config.get("HealthCheckSourceId").is_some() || config.get("IPAddress").is_none())
         && let Some(reason) = source_network::failure(store, account, config)
@@ -25,6 +29,7 @@ async fn probe(
     let port = config["Port"].as_u64().unwrap() as u16;
     let address = (std::net::Ipv4Addr::LOCALHOST, port);
     let tcp = config["Type"] == "TCP";
+    let start = Instant::now();
     let socket = timeout(
         Duration::from_secs(if tcp { 10 } else { 4 }),
         TcpStream::connect(address),
@@ -32,6 +37,7 @@ async fn probe(
     .await
     .map_err(|_| "connection timed out")?
     .map_err(|_| "connection failed")?;
+    timings.push(("ConnectionTime", start.elapsed()));
     if tcp {
         return Ok(());
     }
@@ -56,7 +62,7 @@ async fn probe(
         .body(axum::body::Body::empty())?;
     let send = async {
         if !tls {
-            return send_request(socket, request).await;
+            return send_request(socket, request, timings).await;
         }
         let ip = ServerName::IpAddress(address.0.into());
         let sni = config["EnableSNI"] == true;
@@ -65,6 +71,7 @@ async fn probe(
         } else {
             ip.clone()
         };
+        let handshake = Instant::now();
         let mut stream = connector.connect(name.clone(), socket).await?;
         // Route 53 retries a name mismatch without SNI before issuing the HTTP request.
         if matches!(name, ServerName::DnsName(_)) {
@@ -82,7 +89,8 @@ async fn probe(
                     .await?;
             }
         }
-        send_request(stream, request).await
+        timings.push(("SSLHandshakeTime", handshake.elapsed()));
+        send_request(stream, request, timings).await
     };
     let response = timeout(Duration::from_secs(2), send)
         .await
@@ -114,11 +122,25 @@ async fn probe(
 async fn send_request(
     stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     request: hyper::Request<axum::body::Body>,
+    timings: &mut Vec<(&'static str, Duration)>,
 ) -> Result<hyper::Response<hyper::body::Incoming>, ProbeError> {
+    // Hyper returns after parsing the headers. Record the first decrypted byte instead.
+    let first = Arc::new(OnceLock::new());
+    let observed = first.clone();
+    let start = Instant::now();
+    let stream = tokio_util::io::InspectReader::new(stream, move |bytes: &[u8]| {
+        if !bytes.is_empty() {
+            observed.get_or_init(|| start.elapsed());
+        }
+    });
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
     tokio::spawn(connection);
-    Ok(sender.send_request(request).await?)
+    let response = sender.send_request(request).await;
+    if let Some(elapsed) = first.get() {
+        timings.push(("TimeToFirstByte", *elapsed));
+    }
+    Ok(response?)
 }
 
 async fn matches_body(
@@ -165,9 +187,11 @@ fn record(
     account: &str,
     doc: &Value,
     result: Result<(), ProbeError>,
+    timings: &[(&str, Duration)],
 ) -> Result<(), Error> {
     let ok = result.is_ok();
-    let db = store.lock()?;
+    let mut connection = store.lock()?;
+    let db = connection.transaction()?;
     let id = required(doc, "Id")?;
     // A concurrent update or deletion supersedes this sample. Preserve tag changes.
     let Some(raw) = db.query_row("SELECT internal FROM route53_health_checks WHERE account=?1 AND id=?2 AND json_extract(document,'$.HealthCheckVersion')=?3",
@@ -196,6 +220,43 @@ fn record(
         "UPDATE route53_health_checks SET internal=?3 WHERE account=?1 AND id=?2",
         params![account, id, state.to_string()],
     )?;
+    let healthy = (state["Healthy"] == true) ^ (config["Inverted"] == true);
+    let timestamp = now.timestamp_millis() as f64 / 1000.0;
+    let dimensions = json!([{"Name":"HealthCheckId","Value":id}]);
+    let mut metrics = vec![
+        json!({"MetricName":"HealthCheckStatus","Value":u8::from(healthy),"Unit":"None","Timestamp":timestamp,"Dimensions":dimensions}),
+        json!({"MetricName":"HealthCheckPercentageHealthy","Value":if healthy {100} else {0},"Unit":"Percent","Timestamp":timestamp,"Dimensions":dimensions}),
+    ];
+    if config["MeasureLatency"] == true {
+        for (name, elapsed) in timings {
+            let sample = json!({"MetricName":name,"Value":elapsed.as_secs_f64()*1000.0,"Unit":"Milliseconds","Timestamp":timestamp,"Dimensions":dimensions});
+            for region in health::CHECKER_REGIONS {
+                if config["Regions"]
+                    .as_array()
+                    .is_some_and(|rs| !rs.iter().any(|r| r == region))
+                {
+                    continue;
+                }
+                let mut regional = sample.clone();
+                regional["Dimensions"] = json!([dimensions[0], {"Name":"Region","Value":region}]);
+                metrics.push(regional);
+            }
+            metrics.push(sample);
+        }
+    }
+    let ctx = Context {
+        account: account.to_owned(),
+        region: "us-east-1".into(),
+        endpoint: String::new(),
+        identity: None,
+        access_key: String::new(),
+    };
+    crate::service_metrics::enqueue(
+        &db,
+        &ctx,
+        &json!({"Namespace":"AWS/Route53","MetricData":metrics}),
+    )?;
+    db.commit()?;
     Ok(())
 }
 
@@ -232,8 +293,9 @@ pub async fn monitor(store: Arc<Store>) {
                     let store = store.clone();
                     tasks.spawn(async move {
                         let config = &doc["HealthCheckConfig"];
-                        let result = probe(&client, &store, &account, config).await;
-                        if let Err(error) = record(&store, &account, &doc, result) {
+                        let mut timings = Vec::with_capacity(3);
+                        let result = probe(&client, &store, &account, config, &mut timings).await;
+                        if let Err(error) = record(&store, &account, &doc, result, &timings) {
                             tracing::warn!(%error,"Failed to store Route 53 health check");
                         }
                         key

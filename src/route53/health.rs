@@ -1,7 +1,7 @@
 //! CloudWatch, calculated and local endpoint health checks.
 use super::*;
 
-const CHECKER_REGIONS: [&str; 8] = [
+pub(super) const CHECKER_REGIONS: [&str; 8] = [
     "us-east-1", "us-west-1", "us-west-2", "eu-west-1",
     "ap-southeast-1", "ap-southeast-2", "ap-northeast-1", "sa-east-1",
 ];
@@ -74,6 +74,7 @@ fn config(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
                     "IPAddress"
                         | "Port"
                         | "Regions"
+                        | "MeasureLatency"
                         | "RequestInterval"
                         | "FailureThreshold"
                         | "FullyQualifiedDomainName"
@@ -105,6 +106,9 @@ fn config(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Error>
             ));
         }
         let mut out = json!({"Type":kind,"Port":port,"RequestInterval":interval,"FailureThreshold":threshold,"Inverted":boolean(input,"Inverted",false)?,"Disabled":boolean(input,"Disabled",false)?});
+        if input.get("MeasureLatency").is_some() {
+            out["MeasureLatency"] = json!(boolean(input, "MeasureLatency", false)?);
+        }
         if let Some(value) = input.get("Regions") {
             let regions = value
                 .as_array()

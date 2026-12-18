@@ -747,7 +747,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs", feature = "kinesis", feature = "s3", feature = "autoscaling", feature = "lambda"))]
+    #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs", feature = "kinesis", feature = "s3", feature = "autoscaling", feature = "lambda", feature = "route53"))]
     let service_metrics = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -1881,7 +1881,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         s3_notifications.abort();
         let _ = s3_notifications.await;
     }
-    #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs", feature = "kinesis", feature = "s3", feature = "autoscaling", feature = "lambda"))]
+    #[cfg(any(feature = "stepfunctions", feature = "scheduler", feature = "logs", feature = "sqs", feature = "kinesis", feature = "s3", feature = "autoscaling", feature = "lambda", feature = "route53"))]
     { service_metrics.abort(); let _ = service_metrics.await; }
     #[cfg(feature = "stepfunctions")]
     { workflow_ecs_tasks.abort(); let _ = workflow_ecs_tasks.await; }
