@@ -22,7 +22,7 @@ mod targets;
 mod connections;
 mod destinations;
 pub use destinations::tick as tick_api_destinations;
-#[cfg(any(feature = "logs", feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig", feature = "autoscaling", feature = "resourcegroups", feature = "ses", feature = "xray", feature = "ecr"))]
+#[cfg(any(feature = "acm", feature = "logs", feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig", feature = "autoscaling", feature = "resourcegroups", feature = "ses", feature = "xray", feature = "ecr"))]
 pub(crate) use targets::route;
 pub use targets::tick;
 

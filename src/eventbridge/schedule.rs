@@ -22,6 +22,8 @@ pub(super) fn update(
 }
 
 pub(super) fn tick(db: &Connection, clock: f64) -> Result<(), Error> {
+    #[cfg(feature = "acm")]
+    crate::acm::expiry::tick(db, clock as i64)?;
     let rows = {
         let mut stmt = db.prepare("SELECT s.account,s.region,s.bus,r.document,s.due FROM eventbridge_schedules s JOIN eventbridge_rules r ON r.account=s.account AND r.region=s.region AND r.bus=s.bus AND r.name=s.rule WHERE s.due<=?1 ORDER BY s.due,s.account,s.region,s.rule LIMIT 100")?;
         stmt.query_map([clock], |r| {

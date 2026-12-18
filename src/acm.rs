@@ -1,5 +1,8 @@
 //! Persistent imported certificates, independently selectable from other services.
 mod export;
+mod domains;
+pub(crate) mod expiry;
+mod search;
 mod issuance;
 mod elbv2;
 pub use elbv2::service as service_load_balancer;
@@ -437,6 +440,9 @@ pub fn handle(store: &Store, ctx: &Context, action: &str, input: &Value) -> Resu
             )?;
             json!({})
         }
+        "GetAccountConfiguration" | "PutAccountConfiguration" => expiry::configure(&tx,ctx,action,input)?,
+        "SearchCertificates" => search::search(&tx,ctx,input)?,
+        "ListCertificateDomainValidations" => domains::list(&tx,ctx,input)?,
         "ListCertificates" => list(&tx, ctx, input)?,
         _ => return Err(Error::unsupported(&format!("ACM {action}"))),
     };
