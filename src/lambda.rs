@@ -1,7 +1,7 @@
 //! Optional persistent Lambda deployment and version management.
 mod aliases;
 mod capacity;
-mod scaling;
+pub(crate) mod scaling;
 mod code;
 mod concurrency;
 mod destinations;
@@ -393,7 +393,8 @@ async fn dispatch(
     let mut db = store.lock()?;
     if parts[0] == "2025-11-30" {
         if parts.len() == 4 && parts[1] == "functions" && parts[3] == "function-scaling-config" {
-            return scaling::handle(&mut db, ctx, method, &parts[2], &query, &input);
+            let version = query.get("Qualifier").ok_or_else(|| invalid("Qualifier is required"))?;
+            return scaling::handle(&mut db, ctx, method, &parts[2], version, &input);
         }
         if parts.get(1).is_some_and(|s| s == "capacity-providers") {
             return capacity::handle(&db, ctx, method, &parts, uri, &query, &input);

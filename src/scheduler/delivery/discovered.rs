@@ -173,6 +173,10 @@ async fn send(
             services.json(ctx, "sns", "AwsEmulatedSns.PublishServiceEvent",
                 &service_input(ctx, document, request)?).await?;
         }
+        "lambda" if universal(ctx, required(target, "Arn")?).is_some() => {
+            services.lambda_scaling(ctx, required(request, "FunctionName")?,
+                required(request, "Qualifier")?, request).await?;
+        }
         "lambda" => {
             services.json(ctx, "lambda", "AwsEmulatedLambda.EnqueueServiceEvent",
                 &json!({"FunctionArn":target["Arn"],"Payload":request["Payload"],"ChainDepth":0})).await?;

@@ -50,71 +50,67 @@ pub(super) fn state(config: &Value) -> &'static str {
     }
 }
 
-pub(super) fn handle(
-    db: &mut Connection,
+fn target(
+    db: &Connection,
     ctx: &Context,
-    method: &Method,
     raw: &str,
-    query: &std::collections::BTreeMap<String, String>,
-    input: &Value,
-) -> Result<Response, Error> {
-    let version = query
-        .get("Qualifier")
-        .ok_or_else(|| invalid("Qualifier is required"))?;
-    if version != "$LATEST.PUBLISHED"
-        && (version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()))
-    {
+    version: &str,
+) -> Result<(String, String), Error> {
+    if !crate::lambda_scaling::qualifier(version) {
         return Err(invalid("Scaling requires a published version"));
     }
     let (name, version) = resolve(ctx, raw, Some(version))?;
     if !managed(db, ctx, &name, &version)? {
         return Err(invalid("Function does not use managed instances"));
     }
+    Ok((name, version))
+}
+
+pub(super) fn handle(
+    db: &mut Connection,
+    ctx: &Context,
+    method: &Method,
+    raw: &str,
+    version: &str,
+    input: &Value,
+) -> Result<Response, Error> {
     if method == Method::GET {
+        let (name, version) = target(db, ctx, raw, version)?;
         let config = get(db, ctx, &name, &version)?;
         return Ok(axum::Json(json!({"FunctionArn":function_arn(ctx,&name,&version),"AppliedFunctionScalingConfig":config,"RequestedFunctionScalingConfig":config})).into_response());
     }
     if method != Method::PUT {
         return Err(Error::unsupported("Lambda scaling method"));
     }
-    let mut config = input
-        .get("FunctionScalingConfig")
-        .cloned()
-        .unwrap_or(json!({}));
-    let obj = config
-        .as_object_mut()
-        .ok_or_else(|| invalid("Expected a scaling configuration"))?;
-    obj.entry("MinExecutionEnvironments").or_insert(json!(3));
-    for (key, value) in obj.iter() {
-        if !matches!(
-            key.as_str(),
-            "MinExecutionEnvironments" | "MaxExecutionEnvironments"
-        ) || value.as_u64().is_none_or(|n| n > 15000)
-        {
-            return Err(invalid("Invalid execution environment limit"));
-        }
-    }
-    if let Some(max) = config["MaxExecutionEnvironments"].as_u64()
-        && config["MinExecutionEnvironments"].as_u64().unwrap() > max
-    {
-        return Err(invalid("Minimum execution environments exceeds maximum"));
-    }
-    let state = state(&config);
     let tx = db.transaction()?;
-    tx.execute(
-        "INSERT INTO lambda_scaling(account,region,name,version,document) VALUES(?1,?2,?3,?4,?5)
-        ON CONFLICT(account,region,name,version) DO UPDATE SET document=excluded.document",
-        params![ctx.account, ctx.region, name, version, config.to_string()],
-    )?;
-    tx.execute(
-        "UPDATE lambda_functions SET configuration=json_set(configuration,'$.State',?5)
-        WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",
-        params![ctx.account, ctx.region, name, version, state],
-    )?;
+    let state = put(&tx, ctx, raw, version, input)?;
     tx.commit()?;
     Ok((
         StatusCode::ACCEPTED,
         axum::Json(json!({"FunctionState":state})),
     )
         .into_response())
+}
+
+pub(crate) fn put(
+    db: &Connection,
+    ctx: &Context,
+    raw: &str,
+    version: &str,
+    input: &Value,
+) -> Result<&'static str, Error> {
+    let (name, version) = target(db, ctx, raw, version)?;
+    let config = crate::lambda_scaling::settings(input).map_err(invalid)?;
+    let state = state(&config);
+    db.execute(
+        "INSERT INTO lambda_scaling(account,region,name,version,document) VALUES(?1,?2,?3,?4,?5)
+        ON CONFLICT(account,region,name,version) DO UPDATE SET document=excluded.document",
+        params![ctx.account, ctx.region, name, version, config.to_string()],
+    )?;
+    db.execute(
+        "UPDATE lambda_functions SET configuration=json_set(configuration,'$.State',?5)
+        WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",
+        params![ctx.account, ctx.region, name, version, state],
+    )?;
+    Ok(state)
 }

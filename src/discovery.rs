@@ -264,6 +264,29 @@ impl Discovery {
             .map_err(|_| Error::internal("Invalid Lambda endpoint"))?
             .clear()
             .extend(["2015-03-31", "functions", arn, operation]);
+        self.send_lambda(request, expected).await
+    }
+
+    #[cfg(feature = "scheduler")]
+    pub(crate) async fn lambda_scaling(
+        &self, ctx: &Context, function: &str, version: &str, input: &Value,
+    ) -> Result<(), Error> {
+        let mut body = serde_json::json!({});
+        if let Some(config) = input.get("FunctionScalingConfig") {
+            body["FunctionScalingConfig"] = config.clone();
+        }
+        let mut request = self.request(ctx, "lambda")?.json(&body)
+            .build().map_err(|error| Error::internal(error.to_string()))?;
+        *request.method_mut() = reqwest::Method::PUT;
+        request.url_mut().path_segments_mut()
+            .map_err(|_| Error::internal("Invalid Lambda endpoint"))?
+            .clear().extend(["2025-11-30", "functions", function, "function-scaling-config"]);
+        request.url_mut().query_pairs_mut().append_pair("Qualifier", version);
+        self.send_lambda(request, reqwest::StatusCode::ACCEPTED).await
+    }
+
+    #[cfg(any(feature = "scheduler", all(feature = "s3", not(feature = "lambda"))))]
+    async fn send_lambda(&self, request: reqwest::Request, expected: reqwest::StatusCode) -> Result<(), Error> {
         let response = self
             .client
             .execute(request)

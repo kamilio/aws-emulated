@@ -13,6 +13,7 @@ fn universal(ctx: &Context, arn: &str) -> Option<&'static str> {
     match arn.strip_prefix(&format!("arn:{}:scheduler:::aws-sdk:", ctx.partition()))? {
         "eventbridge:putEvents" => Some("events"),
         "kinesis:putRecord" | "kinesis:putRecords" => Some("kinesis"),
+        "lambda:putFunctionScalingConfig" => Some("lambda"),
         "ecs:runTask" => Some("ecs"),
         "sfn:startExecution" => Some("states"),
         "sqs:sendMessage" | "sqs:sendMessageBatch" => Some("sqs"),
@@ -72,6 +73,24 @@ pub(super) fn validate_target(ctx: &Context, target: &Value) -> Result<(), Error
     let service = service(ctx, arn)?;
     if matches!(universal(ctx, arn), Some("sqs" | "sns")) {
         messages::validate(ctx, service, target)?;
+    } else if universal(ctx, arn) == Some("lambda") {
+        let input: Value = serde_json::from_str(required(target, "Input")?)
+            .map_err(|_| invalid("Expected a PutFunctionScalingConfig request"))?;
+        let fields = input.as_object().ok_or_else(|| invalid("Expected a scaling request object"))?;
+        if fields.keys().any(|k| !matches!(k.as_str(), "FunctionName" | "Qualifier" | "FunctionScalingConfig")) {
+            return Err(invalid("Unsupported PutFunctionScalingConfig field"));
+        }
+        let function = required(&input, "FunctionName")?;
+        let prefix = format!("arn:{}:lambda:{}:{}:function:",ctx.partition(),ctx.region,ctx.account);
+        let name = function.strip_prefix(&prefix)
+            .or_else(||function.strip_prefix(&format!("{}:function:",ctx.account))).unwrap_or(function);
+        if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return Err(invalid("Expected a local unqualified Lambda function name or ARN"));
+        }
+        if !crate::lambda_scaling::qualifier(required(&input, "Qualifier")?) {
+            return Err(invalid("Scaling requires a published version"));
+        }
+        crate::lambda_scaling::settings(&input).map_err(invalid)?;
     } else if universal(ctx, arn) == Some("states") {
         let input: Value=serde_json::from_str(required(target,"Input")?).map_err(|_|invalid("Universal target Input must be a JSON request object"))?;
         let fields=input.as_object().ok_or_else(||invalid("Universal target Input must be a JSON request object"))?;
@@ -360,7 +379,7 @@ fn request(ctx: &Context, target: &Value, payload: &str) -> Result<Value, Error>
     let arn = required(target, "Arn")?;
     Ok(match service(ctx, arn)? {
         "ecs" if universal(ctx, arn).is_some() => super::ecs::universal_request(payload)?,
-        "sqs" | "sns" | "events" | "kinesis" if universal(ctx, arn).is_some() => serde_json::from_str(payload)?,
+        "sqs" | "sns" | "events" | "kinesis" | "lambda" if universal(ctx, arn).is_some() => serde_json::from_str(payload)?,
         "ecs" => super::ecs::request(target, payload)?,
         "sqs" => {
             let name = arn.rsplit(':').next().expect("ARN");
@@ -437,6 +456,12 @@ fn send(
         #[cfg(feature = "stepfunctions")]
         "states" => {
             crate::stepfunctions::service::start(_db, ctx, &service_input(ctx, document, _request)?)?;
+            Ok(())
+        }
+        #[cfg(feature = "lambda")]
+        "lambda" if universal(ctx, required(target, "Arn")?).is_some() => {
+            crate::lambda::scaling::put(_db, ctx, required(_request, "FunctionName")?,
+                required(_request, "Qualifier")?, _request)?;
             Ok(())
         }
         #[cfg(feature = "lambda")]

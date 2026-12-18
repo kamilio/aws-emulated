@@ -143,6 +143,8 @@ pub mod dynamodb;
 
 #[cfg(feature = "lambda")]
 pub mod lambda;
+#[cfg(any(feature = "lambda", feature = "scheduler"))]
+mod lambda_scaling;
 
 #[cfg(feature = "logs")]
 pub mod logs;
