@@ -10,7 +10,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 import pytest
-import requests
 
 from test_apigateway import deploy, start, setup as proxy
 from test_apigateway_mock import setup
@@ -72,8 +71,15 @@ def test_response_compression_negotiation_threshold_snapshots_and_restart(emulat
 
 def test_compression_settings_openapi_atomicity_scope_and_module_removal(emulator):
     process, endpoint, database = start(emulator); api = client(endpoint, 'apigateway')
-    explicit = requests.post(endpoint+'/restapis',json={'name':'null','minimumCompressionSize':None},timeout=10)
-    assert explicit.status_code == 201 and 'minimumCompressionSize' not in explicit.json()
+    # Send an explicit JSON null after SDK validation while retaining SDK routing.
+    def explicit_null(params, **kwargs):
+        params['body'] = b'{"name":"null","minimumCompressionSize":null}'
+
+    raw = client(endpoint, 'apigateway')
+    raw.meta.events.register('before-call.api-gateway.CreateRestApi', explicit_null)
+    explicit = raw.create_rest_api(name='before-hook')
+    assert explicit['name'] == 'null'
+    assert explicit['ResponseMetadata']['HTTPStatusCode'] == 201 and 'minimumCompressionSize' not in explicit
     aid, _ = setup(api); setting(api, aid, 0); deploy(api, aid)
     for kind in ['swagger','oas30']:
         doc = json.loads(api.get_export(restApiId=aid,stageName='prod',exportType=kind,parameters={'extensions':'integrations'})['body'].read())

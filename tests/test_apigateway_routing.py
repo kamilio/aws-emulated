@@ -32,6 +32,16 @@ def test_gateway_account_unimplemented_paths_and_s3_collisions(emulator):
         http_id=v2.create_api(Name='existing',ProtocolType='HTTP')['ApiId']
         assert v2.get_api(ApiId=http_id)['Name']=='existing'
     else:unsupported(v2.get_apis)
+    if 'apigatewayv2' in services:
+        assert v2.get_domain_names()['Items'] == []
+    else:
+        unsupported(v2.get_domain_names)
+    for call in [v2.get_domain_name, v2.update_domain_name, v2.delete_domain_name]:
+        if 'apigatewayv2' in services:
+            with pytest.raises(v2.exceptions.NotFoundException):
+                call(DomainName=http_id)
+        else:
+            unsupported(call, DomainName=http_id)
     for call,params in [
         (rest.get_base_path_mappings,dict(domainName='fixture')),
         (rest.get_base_path_mapping,dict(domainName='fixture',basePath='fixture')),
@@ -39,9 +49,6 @@ def test_gateway_account_unimplemented_paths_and_s3_collisions(emulator):
         (rest.delete_base_path_mapping,dict(domainName=rest_id,basePath='fixture')),
         (rest.delete_domain_name,dict(domainName=rest_id)),
         (rest.update_account,dict(patchOperations=[])),
-        (v2.get_domain_names,{}),(v2.get_domain_name,dict(DomainName='fixture')),
-        (v2.update_domain_name,dict(DomainName='fixture')),
-        (v2.delete_domain_name,dict(DomainName=http_id)),
         (v2.list_portals,{}),(v2.get_portal,dict(PortalId='fixture')),
         (v2.update_portal,dict(PortalId='fixture')),
         (v2.delete_portal,dict(PortalId=http_id)),
