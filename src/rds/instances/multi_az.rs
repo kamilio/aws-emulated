@@ -169,6 +169,9 @@ pub(super) async fn promote(
         }
         fence(runtime, live, document).await?;
         runtime.start_native(live, &reader).await?;
+        if !mysql && read_replicas::has_replicas(document) {
+            read_replicas::restore_slots(runtime, store, ctx, document, &reader).await?;
+        }
         if mysql {
             runtime.admin_sql(&reader,"STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF").await?;
         } else if runtime

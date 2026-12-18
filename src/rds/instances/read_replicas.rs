@@ -78,10 +78,8 @@ pub(super) async fn create_replica(
         ));
     }
     if source["Local"]["Options"].as_array().is_some_and(|v|!v.is_empty()) { return Err(Error::unsupported("Read replicas of an instance with native engine options")); }
-    if source["MultiAZ"] == true || source["StorageEncrypted"] == true {
-        return Err(Error::unsupported(
-            "Multi-AZ sources and encrypted instance read replicas",
-        ));
+    if source["StorageEncrypted"] == true {
+        return Err(Error::unsupported("Encrypted instance read replicas"));
     }
     if terminated(&source)
         || source["DBInstanceStatus"] != "available"
@@ -560,6 +558,35 @@ async fn finish_promotion(
     cleanup_source(runtime, store, ctx, &source_name).await?;
     history::maintain(runtime, store, ctx, doc).await
 }
+
+// Physical slots are local to the old primary. Reserve WAL on the standby
+// before promotion and the base backup that rebuilds the Multi-AZ pair.
+pub(super) async fn restore_slots(
+    runtime: &Databases,
+    store: &Store,
+    ctx: &Context,
+    source: &Value,
+    standby: &Value,
+) -> Result<(), Error> {
+    let mut slots = Vec::new();
+    for reference in source["ReadReplicaDBInstanceIdentifiers"].as_array().unwrap() {
+        let (owner, name) = link(ctx, reference.as_str().unwrap())?;
+        let reader = load(&*store.lock()?, &owner, "db", &name)?;
+        if reader["Local"]["StandbySource"] != source["Local"]["Id"] {
+            return Err(Error::new("InvalidDBInstanceState", "Replica source changed"));
+        }
+        slots.push(quote(&slot(&reader)?));
+    }
+    // A retry after an interrupted promotion can find slots already reserved.
+    runtime.admin_sql(standby, &format!(
+        "SELECT pg_create_physical_replication_slot(id, true)
+         FROM unnest(ARRAY[{}]::name[]) AS replicas(id)
+         WHERE NOT EXISTS (SELECT FROM pg_replication_slots WHERE slot_name = id)",
+        slots.join(",")
+    )).await?;
+    Ok(())
+}
+
 pub(super) async fn promote_all(
     runtime: &Databases,
     store: &Store,

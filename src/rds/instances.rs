@@ -1241,8 +1241,8 @@ pub async fn dispatch_discovered(
             }) {
                 return Err(Error::unsupported("Modify read replica settings after promotion"));
             }
-            if read_replicas::has_replicas(&document) && (text(input,"BackupRetentionPeriod")==Some("0") || text(input,"MultiAZ")==Some("true")) {
-                return Err(Error::new("InvalidDBInstanceState","Keep automated backups enabled and Single-AZ while native read replicas exist"));
+            if read_replicas::has_replicas(&document) && text(input,"BackupRetentionPeriod")==Some("0") {
+                return Err(Error::new("InvalidDBInstanceState","Keep automated backups enabled while native read replicas exist"));
             }
             if !matches!(
                 text(&document, "DBInstanceStatus"),
