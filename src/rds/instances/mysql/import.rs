@@ -1,7 +1,11 @@
-//! Restore plain Percona XtraBackup directories and incremental chains from local S3 objects.
+//! Restore Percona XtraBackup archives, directories and incremental chains from local S3 objects.
 use super::*;
 #[cfg(feature = "s3")]
+mod archive;
+#[cfg(feature = "s3")]
 mod chain;
+#[cfg(feature = "s3")]
+mod xbstream;
 
 pub(in crate::rds::instances) struct Import {
     pub(in crate::rds::instances) fields: Value,
@@ -105,8 +109,51 @@ async fn prepare_directory(
     let data = directory.join("mysql-data");
     let temporary = directory.join("prepare-tmp");
     private_directory(&temporary).map_err(runtime_error)?;
+    let layers = stage(store, ctx, input, &temporary)?;
+    for layer in &layers {
+        archive::normalize(layer)?;
+    }
+    let ordered = chain::order(layers, version)?;
+    for layer in &ordered {
+        configure(layer)?;
+    }
+    fs::rename(&ordered[0], &data).map_err(runtime_error)?;
+    for (index, layer) in ordered.iter().enumerate() {
+        let incremental = (index != 0).then_some(layer.as_path());
+        apply(&data, &temporary, incremental, index + 1 < ordered.len()).await?;
+    }
+    if !data.join("mysql").is_dir() {
+        return Err(invalid("Prepared backup lacks the mysql schema"));
+    }
+    fs::remove_dir_all(temporary).map_err(runtime_error)?;
+    Ok(())
+}
+
+#[cfg(feature = "s3")]
+fn safe_name(name: &str) -> Result<(), Error> {
+    if name.is_empty()
+        || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(char::is_control)
+        || name
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        || Path::new(name).is_absolute()
+    {
+        return Err(invalid("Invalid backup file path"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "s3")]
+fn stage(
+    store: &Store,
+    ctx: &Context,
+    input: &Value,
+    temporary: &Path,
+) -> Result<Vec<PathBuf>, Error> {
     let mut layers = BTreeMap::new();
-    let mut partners = Vec::new();
+
     {
         let db = store.lock()?;
         let bucket = required(input, "S3BucketName")?;
@@ -145,7 +192,13 @@ async fn prepare_directory(
             }
         }
         if layers.is_empty() {
-            return Err(invalid("The S3 prefix contains no XtraBackup checkpoints"));
+            let archive = archive::stage(&db, ctx, bucket, &files, temporary)?;
+            drop(db);
+            let layer = temporary.join("base");
+            private_directory(&layer).map_err(runtime_error)?;
+            archive::unpack(&archive, &layer)?;
+            fs::remove_file(archive).map_err(runtime_error)?;
+            return Ok(vec![layer]);
         }
         for (key, relative, empty) in files {
             // S3 folder markers carry no backup bytes.
@@ -153,17 +206,7 @@ async fn prepare_directory(
                 continue;
             }
             let name = relative.strip_suffix('/').unwrap_or(relative);
-            if name.is_empty()
-                || name.contains('\\')
-                || name.contains(':')
-                || name.chars().any(char::is_control)
-                || name
-                    .split('/')
-                    .any(|part| part.is_empty() || part == "." || part == "..")
-                || Path::new(name).is_absolute()
-            {
-                return Err(invalid(format!("Unsafe backup object path: {key}")));
-            }
+            safe_name(name)?;
             let path = Path::new(name);
             let Some((root, layer)) = path.ancestors().find_map(|dir| layers.get_key_value(dir))
             else {
@@ -179,18 +222,6 @@ async fn prepare_directory(
             if name.is_empty() || name.ends_with("/xtrabackup_info") {
                 return Err(invalid("Incomplete XtraBackup directory"));
             }
-            if matches!(name, "auto.cnf" | "mysqld-auto.cnf" | "binlog.index") {
-                continue;
-            }
-            if (name.ends_with(".cnf") && name != "backup-my.cnf")
-                || name.ends_with(".so")
-                || name.ends_with(".dll")
-                || name.ends_with(".dylib")
-            {
-                return Err(invalid(
-                    "Additional MySQL configuration and plugin files are not supported",
-                ));
-            }
             if relative.ends_with('/') {
                 if !empty {
                     return Err(invalid("Backup directory markers must be empty"));
@@ -198,65 +229,13 @@ async fn prepare_directory(
                 private_directory(&layer.join(name)).map_err(runtime_error)?;
                 continue;
             }
-            if [
-                ".gz",
-                ".bz2",
-                ".xz",
-                ".zst",
-                ".lz4",
-                ".qp",
-                ".xbcrypt",
-                ".xbstream",
-                ".tar",
-                ".zip",
-                ".isl",
-            ]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
-                || name == "xtrabackup_keys"
-            {
-                return Err(invalid(
-                    "Only plain, uncompressed, unencrypted XtraBackup directories without external tablespaces are supported",
-                ));
-            }
             let path = layer.join(name);
-            // XtraBackup can skip a missing delta during prepare. Require both
-            // the changed pages and their tablespace metadata before merging.
-            match path.extension().and_then(|e| e.to_str()) {
-                Some("meta") => partners.push(path.with_extension("delta")),
-                Some("delta") => partners.push(path.with_extension("meta")),
-                _ => {}
-            }
             private_directory(path.parent().unwrap()).map_err(runtime_error)?;
             let body = crate::s3::source_object(&db, ctx, bucket, key, None, usize::MAX)?;
-            if name == "xtrabackup_tablespaces" {
-                let manifest: Value = serde_json::from_slice(&body)
-                    .map_err(|_| invalid("Invalid XtraBackup tablespace manifest"))?;
-                if manifest["external_tablespaces"] != json!([]) {
-                    return Err(invalid("External tablespaces are not supported"));
-                }
-                continue;
-            }
             private_write(&path, &body)?;
         }
     }
-    if partners.iter().any(|path| !path.is_file()) {
-        return Err(invalid("Missing XtraBackup delta or metadata file"));
-    }
-    let ordered = chain::order(layers.into_values().collect(), version)?;
-    for layer in &ordered {
-        configure(layer)?;
-    }
-    fs::rename(&ordered[0], &data).map_err(runtime_error)?;
-    for (index, layer) in ordered.iter().enumerate() {
-        let incremental = (index != 0).then_some(layer.as_path());
-        apply(&data, &temporary, incremental, index + 1 < ordered.len()).await?;
-    }
-    if !data.join("mysql").is_dir() {
-        return Err(invalid("Prepared backup lacks the mysql schema"));
-    }
-    fs::remove_dir_all(temporary).map_err(runtime_error)?;
-    Ok(())
+    Ok(layers.into_values().collect())
 }
 
 #[cfg(feature = "s3")]

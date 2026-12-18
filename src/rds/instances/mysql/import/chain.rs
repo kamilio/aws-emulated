@@ -10,11 +10,14 @@ pub(super) fn order(layers: Vec<PathBuf>, version: &str) -> Result<Vec<PathBuf>,
         let checkpoints = metadata(&path.join("xtrabackup_checkpoints"))?;
         if info.get("tool_name").map(String::as_str) != Some("xtrabackup")
             || info.get("partial").map(String::as_str) != Some("N")
-            || info.get("compressed").map(String::as_str) != Some("N")
+            || !matches!(
+                info.get("compressed").map(String::as_str),
+                Some("N" | "compressed" | "Y")
+            )
             || info.get("encrypted").is_some_and(|value| value != "N")
         {
             return Err(invalid(
-                "Expected complete, uncompressed, unencrypted Percona XtraBackup backups",
+                "Expected complete, unencrypted Percona XtraBackup backups",
             ));
         }
         let server = info

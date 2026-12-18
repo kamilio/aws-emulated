@@ -31,6 +31,8 @@ def source_backup(emulator, mysql, tmp_path, request):
     assert len(configs) == 1
     directory = configs[0].parent.resolve()
     backup = (tmp_path / 'full-backup').resolve()
+    streaming = prefix in ('stream', 'lz4')
+    stream = (tmp_path / 'backup.xbstream').resolve()
     scratch = (tmp_path / 'xtrabackup-tmp').resolve()
     scratch.mkdir()
     # A short socket alias avoids sockaddr_un's limit under pytest's long paths.
@@ -51,16 +53,22 @@ def source_backup(emulator, mysql, tmp_path, request):
         ]
         if base is not None:
             arguments.append('--incremental-basedir=' + str(base))
-        result = subprocess.run(arguments, cwd=directory / 'mysql-data', env=environment,
-                                text=True, capture_output=True, timeout=180)
+        if streaming:
+            arguments.append('--stream=xbstream')
+            if prefix == 'lz4':
+                arguments.append('--compress=lz4')
+        with open(stream if streaming else os.devnull, 'wb') as output:
+            result = subprocess.run(arguments, cwd=directory / 'mysql-data', env=environment,
+                                    text=True, stdout=output, stderr=subprocess.PIPE, timeout=180)
         assert result.returncode == 0, result.stderr
-        assert (target / 'xtrabackup_checkpoints').is_file()
+        if not streaming:
+            assert (target / 'xtrabackup_checkpoints').is_file()
         assert not list(target.glob('.aws-emulated-*'))
 
     layers = [('full/', backup)]
     try:
         take_backup(backup)
-        if prefix != 'full':
+        if prefix in ('chain', 'nested'):
             first = (tmp_path / 'first-incremental').resolve()
             second = (tmp_path / 'second-incremental').resolve()
             sql(mysql, state, source['Endpoint'],
@@ -83,6 +91,17 @@ def source_backup(emulator, mysql, tmp_path, request):
         alias.unlink()
     s3 = aws_client(endpoint, 's3')
     s3.create_bucket(Bucket='mysql-import')
+    if streaming:
+        # Thirteen pieces distinguish numeric suffix order from lexical order.
+        size = (stream.stat().st_size + 12) // 13
+        with stream.open('rb') as backup_stream:
+            for number in range(13):
+                part = backup_stream.read(size)
+                assert part
+                s3.put_object(Bucket='mysql-import', Key=f'{prefix}/backup.xbstream.{number}',
+                              Body=part)
+            assert not backup_stream.read(1)
+        layers = []
     for folder, target in layers:
         for path in target.rglob('*'):
             if path.is_file():
@@ -125,23 +144,24 @@ def imported_sql(mysql, state, address, statement, password='Imported-local-pass
 
 
 @pytest.mark.parametrize('kind', ['instance', 'cluster'])
-@pytest.mark.parametrize('source_backup', ['full', 'chain'], indirect=True)
+@pytest.mark.parametrize('source_backup', ['full', 'chain', 'stream', 'lz4'], indirect=True)
 def test_plain_xtrabackup_s3_restore_credentials_data_and_restart(
         emulator, mysql, source_backup, kind):
     api, state, version, prefix = source_backup
-    if prefix == 'chain':
+    if prefix in ('chain', 'stream'):
         s3 = aws_client(api.meta.endpoint_url, 's3')
-        key = 'chain/m-first/xtrabackup_checkpoints'
-        checkpoint = s3.get_object(Bucket='mysql-import', Key=key)['Body'].read()
+        key = ('chain/m-first/xtrabackup_checkpoints' if prefix == 'chain' else
+               'stream/backup.xbstream.7')
+        missing = s3.get_object(Bucket='mysql-import', Key=key)['Body'].read()
         s3.delete_object(Bucket='mysql-import', Key=key)
         directories = set(state.with_suffix('.rds').iterdir())
-        error('InvalidParameterValue', restore, api=api, kind=kind, prefix='chain/', version=version)
+        error('InvalidParameterValue', restore, api=api, kind=kind, prefix=prefix + '/', version=version)
         assert not list(state.with_suffix('.rds').glob('s3-import-*'))
         assert set(state.with_suffix('.rds').iterdir()) == directories
         assert [instance['DBInstanceIdentifier'] for instance in
                 api.describe_db_instances()['DBInstances']] == ['source']
         assert not api.describe_db_clusters()['DBClusters']
-        s3.put_object(Bucket='mysql-import', Key=key, Body=checkpoint)
+        s3.put_object(Bucket='mysql-import', Key=key, Body=missing)
     restored = restore(api, kind, prefix=prefix if kind == 'cluster' else prefix + '/', version=version)
     duplicate = 'DBInstanceAlreadyExists' if kind == 'instance' else 'DBClusterAlreadyExistsFault'
     error(duplicate, restore, api=api, kind=kind, version=version)
@@ -159,7 +179,7 @@ def test_plain_xtrabackup_s3_restore_credentials_data_and_restart(
         address = dict(Address=restored['Endpoint'], Port=restored['Port'])
     assert restored['MasterUsername'] == 'imported'
     assert imported_sql(mysql, state, address, 'SELECT current_user()') == 'imported@%'
-    expected = ('1\tfrom plain xtrabackup\n2\tsecond row' if prefix == 'full' else
+    expected = ('1\tfrom plain xtrabackup\n2\tsecond row' if prefix != 'chain' else
                 '1\tfirst incremental update\n3\tsecond incremental update\n5\tsecond incremental insert')
     assert imported_sql(mysql, state, address, 'SELECT id,body FROM saved ORDER BY id') == expected
     assert 'Access denied' in imported_sql(mysql, state, address, 'SELECT 1',
