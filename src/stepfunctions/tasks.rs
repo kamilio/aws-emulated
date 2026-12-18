@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(feature = "rdsdata")]
+#[cfg(feature = "discovery")]
 mod rdsdata;
 
 pub(super) enum Poll {
@@ -102,7 +102,7 @@ pub(super) fn poll(db: &Connection, id: &str, clock: f64, runtime: &mut Value) -
     }
     Ok(Poll::Finished(result))
 }
-#[cfg(any(feature = "lambda", feature = "rdsdata"))]
+#[cfg(any(feature = "lambda", feature = "discovery"))]
 pub fn recover_tasks(store: &Store) -> Result<(), Error> {
     store.lock()?.execute(
         "UPDATE stepfunctions_tasks SET claimed=0 WHERE outcome IS NULL OR id IN (SELECT task FROM stepfunctions_callbacks WHERE submitted IS NULL)",
@@ -111,7 +111,7 @@ pub fn recover_tasks(store: &Store) -> Result<(), Error> {
     Ok(())
 }
 /// A claimed external task. Its result is saved before the workflow consumes it.
-#[cfg(any(feature = "lambda", feature = "rdsdata"))]
+#[cfg(any(feature = "lambda", feature = "discovery"))]
 pub struct Task {
     id: String,
     execution: String,
@@ -121,11 +121,11 @@ pub struct Task {
     #[cfg(feature = "lambda")]
     version: Option<String>,
 }
-#[cfg(any(feature = "lambda", feature = "rdsdata"))]
+#[cfg(any(feature = "lambda", feature = "discovery"))]
 pub fn claim_task(store: &Store, endpoint: &str) -> Result<Option<Task>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let row=tx.query_row("SELECT t.id,t.execution,e.account,e.region,t.resource,t.input,t.version FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution LEFT JOIN stepfunctions_callbacks c ON c.task=t.id WHERE t.child IS NULL AND ((?2 AND (t.resource LIKE 'arn:%:lambda:%:function:%' OR t.resource LIKE 'arn:%:states:::lambda:invoke%' OR t.resource LIKE 'arn:%:states:::aws-sdk:lambda:invoke')) OR (?3 AND t.resource LIKE 'arn:%:states:::aws-sdk:rdsdata:%')) AND (c.task IS NULL AND t.outcome IS NULL OR c.task IS NOT NULL AND c.submitted IS NULL) AND t.claimed=0 AND t.deadline>?1 AND e.status='RUNNING' ORDER BY t.rowid LIMIT 1",params![now(), cfg!(feature = "lambda"), cfg!(feature = "rdsdata")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional()?;
+    let row=tx.query_row("SELECT t.id,t.execution,e.account,e.region,t.resource,t.input,t.version FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution LEFT JOIN stepfunctions_callbacks c ON c.task=t.id WHERE t.child IS NULL AND ((?2 AND (t.resource LIKE 'arn:%:lambda:%:function:%' OR t.resource LIKE 'arn:%:states:::lambda:invoke%' OR t.resource LIKE 'arn:%:states:::aws-sdk:lambda:invoke')) OR (?3 AND t.resource LIKE 'arn:%:states:::aws-sdk:rdsdata:%')) AND (c.task IS NULL AND t.outcome IS NULL OR c.task IS NOT NULL AND c.submitted IS NULL) AND t.claimed=0 AND t.deadline>?1 AND e.status='RUNNING' ORDER BY t.rowid LIMIT 1",params![now(), cfg!(feature = "lambda"), cfg!(feature = "discovery")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional()?;
     let Some((id, execution, account, region, resource, input, _version)) = row else {
         return Ok(None);
     };
@@ -160,7 +160,7 @@ pub fn claim_task(store: &Store, endpoint: &str) -> Result<Option<Task>, Error> 
     tx.commit()?;
     Ok(Some(task))
 }
-#[cfg(any(feature = "lambda", feature = "rdsdata"))]
+#[cfg(any(feature = "lambda", feature = "discovery"))]
 impl Task {
     #[cfg(feature = "lambda")]
     pub async fn deliver(

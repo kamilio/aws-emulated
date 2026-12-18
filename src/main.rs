@@ -795,9 +795,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    #[cfg(all(feature = "stepfunctions", any(feature = "lambda", feature = "rdsdata")))]
+    #[cfg(feature = "stepfunctions")]
     aws_mock::stepfunctions::recover_tasks(&app.store)?;
-    #[cfg(all(feature = "stepfunctions", any(feature = "lambda", feature = "rdsdata")))]
+    #[cfg(feature = "stepfunctions")]
     let workflow_tasks = {
         let app = Arc::downgrade(&app);
         tokio::spawn(async move {
@@ -818,11 +818,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(Some(task)) => {
                             let app = app.clone();
                             tasks.spawn(async move {
-                                #[cfg(feature = "rdsdata")]
                                 if task.is_rdsdata() {
                                     if let Err(error) = task.deliver_rdsdata(
-                                        &app.store, &app.rds_data, app.services.as_ref(),
-                                        #[cfg(feature = "rds")]
+                                        &app.store,
+                                        #[cfg(feature = "rdsdata")]
+                                        &app.rds_data,
+                                        app.services.as_ref(),
+                                        #[cfg(all(feature = "rds", feature = "rdsdata"))]
                                         Some(&app.databases),
                                     ).await {
                                         tracing::error!(%error, "Workflow RDS Data task delivery failed");
@@ -1862,7 +1864,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "ec2")]
     let _ = instance_monitor.await;
-    #[cfg(all(feature = "stepfunctions", any(feature = "lambda", feature = "rdsdata")))]
+    #[cfg(feature = "stepfunctions")]
     {
         workflow_tasks.abort();
         let _ = workflow_tasks.await;

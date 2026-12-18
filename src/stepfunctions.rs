@@ -38,7 +38,7 @@ pub use events::deliver;
 #[cfg(feature = "discovery")]
 pub use events::deliver_discovered;
 pub use executions::{tick, tick_with_endpoint};
-#[cfg(any(feature = "lambda", feature = "rdsdata"))]
+#[cfg(any(feature = "lambda", feature = "discovery"))]
 pub use tasks::{claim_task, recover_tasks};
 fn invalid(message: impl Into<String>) -> Error {
     Error::new("ValidationException", message)

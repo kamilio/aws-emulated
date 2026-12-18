@@ -173,6 +173,35 @@ impl Discovery {
             .send()
             .await
             .map_err(|error| Error::internal(format!("Calling local {service}: {error}")))?;
+        Self::json_response(service, response).await
+    }
+
+    #[cfg(all(feature = "stepfunctions", not(feature = "rdsdata")))]
+    pub(crate) async fn rds_data(
+        &self, ctx: &Context, operation: &str, input: &Value,
+    ) -> Result<Value, Error> {
+        let path = match operation {
+            "ExecuteStatement" => "/Execute",
+            "BatchExecuteStatement" => "/BatchExecute",
+            "BeginTransaction" => "/BeginTransaction",
+            "CommitTransaction" => "/CommitTransaction",
+            "RollbackTransaction" => "/RollbackTransaction",
+            _ => return Err(Error::new("InvalidAction", format!("Unsupported RDS Data operation: {operation}"))),
+        };
+        let mut request = self.request(ctx, "rds-data")?
+            .header("content-type", "application/json")
+            // SQL execution can take 45 seconds; leave time for the local HTTP response.
+            .timeout(Duration::from_secs(60))
+            .json(input)
+            .build()
+            .map_err(|error| Error::internal(error.to_string()))?;
+        request.url_mut().set_path(path);
+        let response = self.client.execute(request).await
+            .map_err(|error| Error::new("ServiceUnavailableError", format!("Calling local rds-data: {error}")))?;
+        Self::json_response("rds-data", response).await
+    }
+
+    async fn json_response(service: &str, response: reqwest::Response) -> Result<Value, Error> {
         let status = response.status();
         let body: Value = response.json().await.map_err(|error| {
             Error::internal(format!("Reading local {service} response: {error}"))

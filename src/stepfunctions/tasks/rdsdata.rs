@@ -8,9 +8,10 @@ impl Task {
     pub async fn deliver_rdsdata(
         self,
         store: &Store,
+        #[cfg(feature = "rdsdata")]
         api: &std::sync::Arc<crate::rdsdata::DataApi>,
         services: Option<&crate::discovery::Discovery>,
-        #[cfg(feature = "rds")] databases: Option<&crate::rds::Databases>,
+        #[cfg(all(feature = "rdsdata", feature = "rds"))] databases: Option<&crate::rds::Databases>,
     ) -> Result<(), Error> {
         let live: bool = store.lock()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM stepfunctions_tasks t JOIN stepfunctions_executions e ON e.arn=t.execution WHERE t.id=?1 AND t.deadline>?2 AND e.status='RUNNING')",
@@ -30,7 +31,8 @@ impl Task {
         };
         let result = if let Some(operation) = operation {
             let input = members(&self.input, false);
-            api.dispatch(
+            #[cfg(feature = "rdsdata")]
+            let response = api.dispatch(
                 store,
                 &self.ctx,
                 operation,
@@ -39,8 +41,13 @@ impl Task {
                 #[cfg(feature = "rds")]
                 databases,
             )
-            .await
-            .map(|result| members(&result, true))
+            .await;
+            #[cfg(not(feature = "rdsdata"))]
+            let response = match services {
+                Some(owner) => owner.rds_data(&self.ctx, operation, &input).await,
+                None => Err(Error::new("ServiceUnavailableError", "RDS Data API is unavailable")),
+            };
+            response.map(|result| members(&result, true))
         } else {
             Err(Error::new(
                 "UnsupportedOperationException",

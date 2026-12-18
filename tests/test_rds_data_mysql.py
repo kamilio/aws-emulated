@@ -203,3 +203,22 @@ def test_batch_thousands_and_failover(database):
     rds.failover_db_cluster(DBClusterIdentifier='data-api', TargetDBInstanceIdentifier='reader')
     assert execute(database, 'SELECT COUNT(*), SUM(value) FROM items')['records'] == [[{'longValue': 2000}, {'stringValue': '1999000'}]]
     assert execute(database, 'INSERT INTO items(value) VALUES(42)')['generatedFields'] == [{'longValue': 2001}]
+
+
+def test_discovered_workflow_waits_for_slow_mysql_and_reports_generated_id(database, services):
+    from test_stepfunctions import finished, machine, start
+    from test_stepfunctions_rds_data import task
+
+    _, endpoint, _ = services('states')
+    api = client(endpoint, 'stepfunctions')
+    request = database['request']
+    execute(database, 'CREATE TABLE jobs(id BIGINT AUTO_INCREMENT PRIMARY KEY, expired INT)')
+    # Discovery's ordinary five-second timeout would lose the response after dispatch.
+    arn = machine(api, {'Write': task('executeStatement', {
+        'ResourceArn': request['resourceArn'], 'SecretArn': request['secretArn'], 'Database': 'app',
+        'Sql': 'INSERT INTO jobs(expired) SELECT SLEEP(6)'}, End=True)})['stateMachineArn']
+    output = json.loads(finished(api, start(api, arn), timeout=20)['output'])
+    assert output['NumberOfRecordsUpdated'] == 1
+    assert output['GeneratedFields'] == [{'LongValue': 1}]
+    assert execute(database, 'SELECT id, expired FROM jobs')['records'] == [
+        [{'longValue': 1}, {'longValue': 0}]]
