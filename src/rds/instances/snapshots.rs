@@ -134,7 +134,7 @@ pub(super) async fn dispatch(
 pub(super) fn snapshot(ctx: &Context, source: &Value, name: &str, tags: Value) -> Value {
     let now = chrono::Utc::now().to_rfc3339();
     if source.get("DBClusterArn").is_some() {
-        return json!({"DBClusterSnapshotIdentifier":name,"DBClusterSnapshotArn":arn(ctx,"cluster-snapshot",name),
+        let mut doc = json!({"DBClusterSnapshotIdentifier":name,"DBClusterSnapshotArn":arn(ctx,"cluster-snapshot",name),
             "DBClusterIdentifier":source["DBClusterIdentifier"],"DbClusterResourceId":source["DbClusterResourceId"],
             "Status":"creating","SnapshotType":"manual","PercentProgress":0,"StorageEncrypted":source["StorageEncrypted"],
             "SnapshotCreateTime":now,"ClusterCreateTime":source["ClusterCreateTime"],"Engine":source["Engine"],
@@ -142,6 +142,9 @@ pub(super) fn snapshot(ctx: &Context, source: &Value, name: &str, tags: Value) -
             "Port":source["Port"],"AllocatedStorage":source["AllocatedStorage"],"AvailabilityZones":source["AvailabilityZones"],
             "VpcId":source["Local"]["SubnetGroup"]["VpcId"],"Tags":tags,
             "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"],"DatabaseName":source["DatabaseName"]}});
+        if let Some(storage)=source.get("StorageType") {doc["StorageType"]=storage.clone();}
+        if let Some(groups)=source["Local"].get("DataGroups") {doc["Local"]["DataGroups"]=groups.clone();}
+        return doc;
     }
     let mut doc = json!({
         "DBSnapshotIdentifier":name,"DBSnapshotArn":arn(ctx,"snapshot",&name),
@@ -408,6 +411,9 @@ fn copy(store: &Store, ctx: &Context, input: &Value, cluster: bool) -> Result<Va
     absent(&tx, ctx, kind, &name)?;
     let (source_ctx,mut doc) = crate::rds::snapshots::readable(&tx,&source_ctx,requested,kind)?;
     reject_encrypted_shared(ctx,&source_ctx,&doc)?;
+    if doc["Local"]["DataGroups"].as_array().is_some_and(|rows|rows.iter().any(|row|row.get("End").is_none())){
+        return Err(Error::new("InvalidDBClusterSnapshotStateFault","Cannot copy a snapshot containing data groups"));
+    }
     let source_name = required(&doc,id_key)?.to_owned();
     if doc["Status"] != "available" {
         return Err(Error::new(
@@ -685,6 +691,13 @@ async fn capture(
             },
             "Original snapshot source is not available",
         ));
+    }
+    if source["CustomDataGroupPresent"] == true && source["BackupRetentionPeriod"] != 0 && source["Status"]=="available" {
+        // Give recovery a commit boundary after the snapshot timestamp. Otherwise
+        // a subsequent DROP DATABASE can mark the database invalid before its commit.
+        let mut source=source;
+        history::checkpoint(runtime,store,ctx,&mut source).await?;
+        return capture_native(runtime,&source,doc).await;
     }
     capture_native(runtime, &source, doc).await
 }

@@ -197,6 +197,9 @@ pub(super) fn modify_attributes(
     };
     let name = identifier(ctx, required(input, id_key)?, kind)?;
     let mut document = load(db, ctx, kind, &name)?;
+    if document["Local"]["DataGroups"].as_array().is_some_and(|rows|rows.iter().any(|row|row.get("End").is_none())){
+        return Err(Error::new("InvalidDBClusterSnapshotStateFault","Cannot share a snapshot containing data groups"));
+    }
     if required(input, "AttributeName")? != "restore" {
         return Err(invalid("Only the restore snapshot attribute is supported"));
     }

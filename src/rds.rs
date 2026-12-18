@@ -291,6 +291,14 @@ fn handle_checked(
             }
             if action != "ListTagsForResource" {
                 document["Tags"] = json!(current);
+                if kind == "data-group" {
+                    let owner=required(&document,"DBClusterIdentifier")?;
+                    let mut cluster=load(&tx,ctx,"cluster",owner)?;
+                    if let Some(entry)=cluster["Local"]["DataGroups"].as_array_mut().and_then(|groups|groups.iter_mut().rev().find(|g|g["DataGroupIdentifier"]==name && g.get("End").is_none())) {
+                        entry["Tags"]=document["Tags"].clone();
+                        save(&tx,ctx,"cluster",owner,&cluster)?;
+                    }
+                }
                 save(&tx, ctx, kind, name, &document)?;
                 json!({})
             } else {
@@ -415,6 +423,8 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
                 "DBClusterAutomatedBackupNotFoundFault"
             } else if kind == "auto-backup" || kind == "db-restore" {
                 "DBInstanceAutomatedBackupNotFound"
+            } else if kind == "data-group" {
+                "DataGroupNotFoundFault"
             } else if kind == "cluster-group" {
                 "DBClusterGroupNotFound"
             } else if kind == "cluster-group-snapshot" {
@@ -571,7 +581,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         .strip_prefix(&prefix)
         .and_then(|v| v.split_once(':'))
         .ok_or_else(|| invalid("Resource ARN does not belong to this account and region"))?;
-    if !matches!(kind, "branch" | "integration" | "shard-group" | "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "cluster-group" | "cluster-group-snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup" | "ri" | "blue-green-deployment") || name.is_empty() {
+    if !matches!(kind, "branch" | "integration" | "shard-group" | "og" | "es" | "pg" | "cluster-pg" | "subgrp" | "db" | "cluster" | "snapshot" | "data-group" | "cluster-group" | "cluster-group-snapshot" | "cluster-snapshot" | "db-proxy" | "db-proxy-endpoint" | "cluster-endpoint" | "auto-backup" | "cluster-auto-backup" | "ri" | "blue-green-deployment") || name.is_empty() {
         return Err(invalid("Unsupported RDS resource ARN"));
     }
     Ok((kind, name))

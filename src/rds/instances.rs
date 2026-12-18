@@ -35,6 +35,9 @@ pub(super) mod cluster_groups;
 mod group_snapshots;
 mod group_archives;
 mod group_backups;
+mod data_groups;
+mod data_moves;
+mod data_endpoints;
 mod branches;
 mod capacity;
 mod backtrack;
@@ -344,6 +347,7 @@ impl Databases {
         members::reconcile(self, store, &mut live, true).await?;
         proxies::reconcile(store, self).await?;
         custom_endpoints::reconcile(store, self).await?;
+        data_groups::reconcile(self, store).await?;
         read_replicas::recover(self, store, &mut live, true).await?;
         snapshots::recover(store, self).await?;
         backups::cleanup(store, self)?;
@@ -509,6 +513,7 @@ impl Databases {
         }
         proxies::reconcile(store, self).await?;
         custom_endpoints::reconcile(store, self).await?;
+        data_groups::reconcile(self, store).await?;
         Ok(())
     }
     async fn complete_deletion(
@@ -765,6 +770,9 @@ impl Databases {
         // Keep startup-only replication settings explicit across Multi-AZ changes.
         // Removing them on reload after promotion requires a PostgreSQL restart.
         config.push_str("wal_level = replica\nmax_wal_senders = 20\nmax_replication_slots = 20\nmax_slot_wal_keep_size = '256MB'\nhot_standby = on\n");
+        if document["StorageType"] == "aurora-iopt1" || document["Local"].get("StandbySource").is_some() && document["Engine"]=="aurora-postgresql" {
+            config.push_str("\nallow_in_place_tablespaces=on\n");
+        }
         config.push_str(&history::configuration(self, document)?);
         if document["MultiAZ"] == true || document["Local"].get("Failover").is_some() {
             let slot = multi_az::slot(document)?;
@@ -783,7 +791,7 @@ impl Databases {
         let mut hosts = vec![self.host.as_str()];
         if let Some(address) = document["Endpoint"].as_str().or_else(|| document["Endpoint"]["Address"].as_str()) { hosts.push(address); }
         if let Some(reader) = document["ReaderEndpoint"].as_str() { hosts.push(reader); }
-        for field in ["ProxyHosts", "CustomEndpointHosts", "MemberEndpointHosts"] {
+        for field in ["ProxyHosts", "CustomEndpointHosts", "DataGroupHosts", "MemberEndpointHosts"] {
             hosts.extend(document["Local"][field].as_array().into_iter().flatten().filter_map(Value::as_str));
         }
         crate::tls::ensure_certificate_for_hosts(&self.root, &self.directory(document)?, &hosts).await?;
@@ -1044,6 +1052,10 @@ pub async fn dispatch_discovered(
     if global::is_action(action) {return global::dispatch(store,databases,ctx,action,input).await;}
     if matches!(action, "CreateBranch" | "DeleteBranch" | "DescribeBranches") {
         return branches::dispatch(store, databases, ctx, action, input).await;
+    }
+    if matches!(action,"CreateDataGroup"|"ModifyDataGroup"|"DescribeDataGroups"|"DeleteDataGroup"|"MoveDataGroup"|"DescribeDBClusterSnapshotDataGroups"|"DescribeDataGroupRestoreWindows") {
+        let _live = databases.children.lock().await;
+        return data_groups::dispatch(store,databases,ctx,action,input).await;
     }
     if matches!(action, "CreateDBClusterGroupSnapshot" | "DescribeDBClusterGroupSnapshots" |
         "DeleteDBClusterGroupSnapshot" | "RestoreDBClusterGroupFromSnapshot" | "RestoreDBClusterGroupToPointInTime") {

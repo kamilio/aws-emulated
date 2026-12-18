@@ -20,7 +20,7 @@ pub(super) fn native(cluster: &Value, reader: &Value) -> Value {
     json!({"Engine":cluster["Engine"],"BackupRetentionPeriod":cluster["BackupRetentionPeriod"],"StorageEncrypted":cluster["StorageEncrypted"],"Port":reader["Port"], "ReaderEndpoint":cluster["ReaderEndpoint"],
         "Local":{"Id":reader["Id"],"SeparateStandby":reader["Separate"],
             "StandbySource":cluster["Local"]["Id"],
-            "Parameters":cluster["Local"]["Parameters"],"ProxyHosts":cluster["Local"]["ProxyHosts"],"CustomEndpointHosts":cluster["Local"]["CustomEndpointHosts"],"MemberEndpointHosts":cluster["Local"]["MemberEndpointHosts"]}})
+            "Parameters":cluster["Local"]["Parameters"],"ProxyHosts":cluster["Local"]["ProxyHosts"],"CustomEndpointHosts":cluster["Local"]["CustomEndpointHosts"],"DataGroupHosts":cluster["Local"]["DataGroupHosts"],"MemberEndpointHosts":cluster["Local"]["MemberEndpointHosts"]}})
 }
 
 pub(super) fn selected<'a>(cluster: &'a Value, member: &Value) -> Option<&'a Value> {

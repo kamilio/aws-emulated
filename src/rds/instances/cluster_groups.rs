@@ -39,7 +39,7 @@ pub(super) fn wave(input: &Value) -> Result<u64, Error> {
 }
 
 pub(super) fn validate_member(group: &Value, cluster: &Value) -> Result<(), Error> {
-    if cluster.get("GlobalClusterIdentifier").is_some()
+    if cluster["CustomDataGroupPresent"] == true || cluster.get("GlobalClusterIdentifier").is_some()
         || cluster["ClusterScalabilityType"] == "limitless"
         || cluster["EngineMode"] == "serverless"
         || cluster["ServerlessV2ScalingConfiguration"]["MinCapacity"].as_f64() == Some(0.0)

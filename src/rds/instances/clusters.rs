@@ -160,6 +160,7 @@ pub(super) fn create(
             | "EnableHttpEndpoint"
             | "PreferredBackupWindow"
             | "PreferredMaintenanceWindow" => {}
+            "StorageType" if value == "aurora-iopt1" || value == "aurora" => {}
             "ClusterScalabilityType" if value == "standard" || value == "limitless" => {}
             "EngineMode" if value == "provisioned" || value == "serverless" => {}
             "BackupRetentionPeriod" => { crate::rds::backups::retention(input, 1)?; }
@@ -251,6 +252,14 @@ pub(super) fn create(
         "PreferredBackupWindow":backup_window,"PreferredMaintenanceWindow":maintenance_window,
         "AssociatedRoles":[],"EnabledCloudwatchLogsExports":[],"PendingModifiedValues":{},"NetworkType":"IPV4","ClusterCreateTime":chrono::Utc::now().to_rfc3339(),"Tags":tags(input)?,
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"Parameters":settings}});
+    if let Some(storage) = text(input,"StorageType").or_else(||snapshot.and_then(|s|text(s,"StorageType"))) {
+        doc["StorageType"]=json!(storage);
+        if engine=="aurora-postgresql" {
+            // The AWS preview assigns one common domain to all supported clusters.
+            doc["DataGroupDomainIdentifier"]=json!("dg-domain-0000000000000001");
+            doc["CustomDataGroupPresent"]=json!(false);
+        }
+    }
     if let Some(value) = text(input,"ClusterScalabilityType") { doc["ClusterScalabilityType"] = json!(value); }
     if loopback {
         doc["Endpoint"] = json!(loopback_address(port)?);
@@ -526,6 +535,7 @@ pub(super) async fn finish(
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         regional::unlink(&tx, ctx, doc)?;
+        tx.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='data-group' AND json_extract(document,'$.DBClusterIdentifier')=?3",params![ctx.account,ctx.region,required(doc,"DBClusterIdentifier")?])?;
         delete_managed_secret(&tx, ctx, doc)?;
         tx.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='cluster-endpoint' AND json_extract(document,'$.Local.ClusterId')=?3",params![ctx.account,ctx.region,required(&doc["Local"],"Id")?])?;
         tx.execute("DELETE FROM rds_resources WHERE account=?1 AND region=?2 AND kind='cluster' AND name=?3",params![ctx.account,ctx.region,required(doc,"DBClusterIdentifier")?])?;
@@ -895,6 +905,7 @@ pub(super) async fn dispatch(
                 }
                 crate::rds::global::attach(&tx,ctx,input,&mut doc)?;
                 regional::attach(&tx,ctx,input,&mut doc)?;
+                if let Some(backup)=snapshot.as_ref(){ data_groups::restore(&tx,ctx,&mut doc,backup)?; }
                 let sql = if global::secondary(&doc) {String::new()} else if remote { sql.clone() } else { bootstrap(&tx, runtime, ctx, input, &mut doc)? };
                 if !sql.is_empty() { private_write(&directory.join("bootstrap.sql"), sql.as_bytes())?; }
                 save(

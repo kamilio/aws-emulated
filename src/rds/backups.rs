@@ -219,6 +219,7 @@ pub(super) fn document(ctx: &Context, source: &Value) -> Result<Value, Error> {
         "RestoreWindow":window(source)?,"Tags":source["Tags"],
         "VpcId":source["Local"]["SubnetGroup"]["VpcId"],
         "Local":{"Id":uuid::Uuid::new_v4().to_string(),"SourceId":source["Local"]["Id"]}});
+    if let Some(groups)=source["Local"].get("DataGroups"){doc["Local"]["DataGroups"]=groups.clone();}
     doc[if cluster {
         "DBClusterAutomatedBackupsArn"
     } else {
