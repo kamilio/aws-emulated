@@ -82,7 +82,7 @@ fn dimensions(input: &Value, export: bool) -> Result<BTreeMap<String, Vec<String
     Ok(result)
 }
 fn captures(db: &Connection, ctx: &Context) -> Result<Vec<Value>, Error> {
-    let mut stmt = db.prepare("SELECT json_remove(document,'$.RawData','$.Body') FROM ses_messages WHERE account=?1 AND region=?2 ORDER BY rowid")?;
+    let mut stmt = db.prepare("SELECT json_remove(document,'$.RawData','$.Body') FROM ses_messages WHERE account=?1 AND region=?2 AND json_extract(document,'$.VdmEnabled') IS NOT 0 ORDER BY rowid")?;
     stmt.query_map(params![ctx.account, ctx.region], |r| r.get::<_, String>(0))?
         .map(|r| Ok(serde_json::from_str(&r?)?))
         .collect()

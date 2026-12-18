@@ -325,6 +325,8 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
             match *setting {
                 "sending" => "PutConfigurationSetSendingOptions",
                 "reputation-options" => "PutConfigurationSetReputationOptions",
+                "vdm-options" => "PutConfigurationSetVdmOptions",
+                "archiving-options" => "PutConfigurationSetArchivingOptions",
                 "delivery-options" => "PutConfigurationSetDeliveryOptions",
                 "tracking-options" => "PutConfigurationSetTrackingOptions",
                 "suppression-options" => "PutConfigurationSetSuppressionOptions",
@@ -357,6 +359,12 @@ fn rest(method: &Method, uri: &Uri, body: &[u8]) -> Result<(String, Value), Erro
         ("POST", ["outbound-emails"]) => "SendEmail",
         ("POST", ["outbound-bulk-emails"]) => "SendBulkEmail",
         ("POST", ["templates", name, "render"]) => {input["TemplateName"]=json!(name); "TestRenderEmailTemplate"},
+        ("POST", ["account", "details"]) => "PutAccountDetails",
+        ("PUT", ["account", "pricing-attributes"]) => "PutAccountPricingAttributes",
+        ("PUT", ["account", "vdm"]) => "PutAccountVdmAttributes",
+        ("PUT", ["account", "dedicated-ips", "warmup"]) => "PutAccountDedicatedIpWarmupAttributes",
+        ("GET", ["deliverability-dashboard"]) => "GetDeliverabilityDashboardOptions",
+        ("PUT", ["deliverability-dashboard"]) => "PutDeliverabilityDashboardOption",
         ("GET", ["account"]) => "GetAccount",
         ("PUT", ["account", "sending"]) => "PutAccountSendingAttributes",
         (method, ["tags"]) => match method {

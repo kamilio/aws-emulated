@@ -8,6 +8,8 @@ mod tenants;
 mod suppression;
 mod endpoints;
 mod contacts;
+mod account;
+mod dashboard;
 mod metrics;
 mod insights;
 mod exports;
@@ -556,17 +558,17 @@ pub fn dispatch(
                 "ReputationOptions",
                 "DeliveryOptions",
                 "TrackingOptions",
+                "VdmOptions",
+                "ArchivingOptions",
             ] {
                 if let Some(value) = input.get(key) {
-                    configuration_option(key, value)?;
+                    configuration_option(ctx, key, value)?;
                     v[key] = value.clone();
                 }
             }
             if let Some(options)=input.get("SuppressionOptions"){v["SuppressionOptions"]=suppression::attributes(options,false)?;}
-            for key in ["VdmOptions", "ArchivingOptions", "MessageSecurityOptions"] {
-                if input.get(key).is_some() {
-                    return Err(Error::unsupported(&format!("SES {key}")));
-                }
+            if input.get("MessageSecurityOptions").is_some() {
+                return Err(Error::unsupported("SES MessageSecurityOptions"));
             }
             create(db, ctx, "configuration-set", n, &v)?;
             Ok(json!({}))
@@ -624,6 +626,8 @@ pub fn dispatch(
         | "UpdateConfigurationSetReputationMetricsEnabled"
         | "PutConfigurationSetReputationOptions"
         | "PutConfigurationSetDeliveryOptions"
+        | "PutConfigurationSetVdmOptions"
+        | "PutConfigurationSetArchivingOptions"
         | "PutConfigurationSetTrackingOptions"
         | "CreateConfigurationSetTrackingOptions"
         | "UpdateConfigurationSetTrackingOptions"
@@ -638,6 +642,8 @@ pub fn dispatch(
                 | "PutConfigurationSetReputationOptions" => {
                     ("ReputationOptions", "ReputationMetricsEnabled")
                 }
+                "PutConfigurationSetVdmOptions" => ("VdmOptions", "VdmOptions"),
+                "PutConfigurationSetArchivingOptions" => ("ArchivingOptions", "ArchiveArn"),
                 "PutConfigurationSetDeliveryOptions" => ("DeliveryOptions", "TlsPolicy"),
                 _ => ("TrackingOptions", "CustomRedirectDomain"),
             };
@@ -663,12 +669,12 @@ pub fn dispatch(
                     v.as_object_mut().unwrap().remove(field);
                 } else { v[field] = options; }
             } else if let Some(value) = value {
-                v[field] = json!({key:value});
+                v[field] = if field == key { value.clone() } else { json!({key:value}) };
             } else {
                 v.as_object_mut().unwrap().remove(field);
             }
             if let Some(value) = v.get(field) {
-                configuration_option(field, value)?;
+                configuration_option(ctx, field, value)?;
             }
             save(db, ctx, "configuration-set", n, &v)?;
             Ok(json!({}))
@@ -747,38 +753,18 @@ pub fn dispatch(
                 json!({"SendDataPoints":points.into_iter().map(|(period,count)|json!({"Timestamp":chrono::DateTime::from_timestamp(period,0).unwrap().to_rfc3339(),"DeliveryAttempts":count,"Bounces":0,"Complaints":0,"Rejects":0})).collect::<Vec<_>>()}),
             )
         }
-        "GetAccountSendingEnabled" => {
-            let settings = match load(db, ctx, "account", "settings") {
-                Ok(v) => v,
-                Err(e) if e.code == "NotFoundException" => json!({"SendingEnabled":true}),
-                Err(e) => return Err(e),
-            };
-            Ok(json!({"Enabled":settings["SendingEnabled"]}))
-        }
-        "UpdateAccountSendingEnabled" | "PutAccountSendingAttributes" => {
-            let key = if action.starts_with("Update") {
-                "Enabled"
-            } else {
-                "SendingEnabled"
-            };
-            let enabled = input[key]
-                .as_bool()
-                .ok_or_else(|| invalid("Expected boolean"))?;
-            save(
-                db,
-                ctx,
-                "account",
-                "settings",
-                &json!({"SendingEnabled":enabled}),
-            )?;
-            Ok(json!({}))
-        }
+        "GetAccountSendingEnabled" => Ok(json!({"Enabled":account::settings(db,ctx)?["SendingEnabled"]})),
+        "UpdateAccountSendingEnabled" | "PutAccountSendingAttributes" | "PutAccountDetails"
+        | "PutAccountPricingAttributes" | "PutAccountVdmAttributes" | "PutAccountDedicatedIpWarmupAttributes" =>
+            account::handle(db,ctx,action,input),
+        "GetDeliverabilityDashboardOptions" | "PutDeliverabilityDashboardOption" =>
+            dashboard::handle(db,ctx,action,input),
         "GetAccount" => {
-            let quota = dispatch(db, ctx, "GetSendQuota", &json!({}))?;
-            let enabled = dispatch(db, ctx, "GetAccountSendingEnabled", &json!({}))?;
-            Ok(
-                json!({"DedicatedIpAutoWarmupEnabled":true,"ProductionAccessEnabled":true,"SendingEnabled":enabled["Enabled"],"EnforcementStatus":"HEALTHY","SendQuota":quota,"SuppressionAttributes":suppression::account(db,ctx)?}),
-            )
+            let mut settings = account::settings(db,ctx)?;
+            settings["SendQuota"] = dispatch(db, ctx, "GetSendQuota", &json!({}))?;
+            settings["EnforcementStatus"] = json!("HEALTHY");
+            settings["SuppressionAttributes"] = suppression::account(db,ctx)?;
+            Ok(settings)
         }
         "ListTagsForResource" | "TagResource" | "UntagResource" => {
             let supplied = required(input, "ResourceArn")?;
@@ -823,12 +809,22 @@ pub fn dispatch(
         _ => Err(Error::unsupported(&format!("SES {action}"))),
     }
 }
-fn configuration_option(field: &str, value: &Value) -> Result<(), Error> {
+fn configuration_option(ctx:&Context, field: &str, value: &Value) -> Result<(), Error> {
+    if field == "VdmOptions" {
+        return account::vdm(value, false);
+    }
     let values = value
         .as_object()
         .ok_or_else(|| invalid("Configuration option must be an object"))?;
     for (key, v) in values {
         match (field, key.as_str()) {
+            ("ArchivingOptions", "ArchiveArn") => {
+                let prefix = tenants::arn(ctx, "mailmanager-archive", "a-");
+                if !v.as_str().and_then(|arn|arn.strip_prefix(&prefix)).is_some_and(|id|
+                    (24..=62).contains(&id.len()) && id.bytes().all(|b|b.is_ascii_lowercase() || b.is_ascii_digit())) {
+                    return Err(invalid("Invalid Mail Manager archive ARN"));
+                }
+            }
             ("SendingOptions", "SendingEnabled")
             | ("ReputationOptions", "ReputationMetricsEnabled")
                 if v.is_boolean() => {}
@@ -931,7 +927,8 @@ fn send(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<V
 }
 fn send_local(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Result<Value, Error> {
     use mailparse::MailHeaderMap;
-    if dispatch(db, ctx, "GetAccountSendingEnabled", &json!({}))?["Enabled"] == false {
+    let settings = account::settings(db,ctx)?;
+    if settings["SendingEnabled"] == false {
         return Err(Error::new(
             "AccountSendingPausedException",
             "Sending is disabled",
@@ -1095,7 +1092,12 @@ fn send_local(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Re
     for key in ["ToAddresses", "CcAddresses", "BccAddresses"] {
         if destination.get(key).is_some() {
             for address in strings(&destination, key)? {
-                mailbox(address)?;
+                let recipient = mailbox(address)?;
+                if settings["ProductionAccessEnabled"] == false
+                    && !recipient.rsplit_once('@').is_some_and(|(_,host)| host.eq_ignore_ascii_case("simulator.amazonses.com"))
+                    && verified(db,ctx,&recipient)?.is_none() {
+                    return Err(Error::new("MessageRejected", "Sandbox recipients must be verified"));
+                }
                 recipients += 1;
             }
         }
@@ -1144,6 +1146,10 @@ fn send_local(db: &Connection, ctx: &Context, action: &str, input: &Value) -> Re
     suppression::apply(db,ctx,tenant.as_ref(),config,&destination,&mut record)?;
     if let Some(id)=input.get("EndpointId"){record["EndpointId"]=id.clone();record["SendingRegion"]=json!(ctx.region);}
     record["Tags"]=bulk::email_tags(input.get("EmailTags").or_else(||input.get("Tags")).unwrap_or(&Value::Null))?;
+    // A later account change must not retroactively enroll captured messages.
+    if settings["VdmAttributes"]["VdmEnabled"] == "DISABLED" {
+        record["VdmEnabled"] = json!(false);
+    }
     record["Source"] = json!(source);
     if raw.is_none() {
         record["Destination"] = destination;

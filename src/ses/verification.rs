@@ -124,6 +124,16 @@ fn execute(
             Ok(json!({}))
         }
         "SendCustomVerificationEmail" => {
+            if account::settings(db, ctx)?["ProductionAccessEnabled"] == false {
+                return Err(Error::new(
+                    if v2 {
+                        "MessageRejected"
+                    } else {
+                        "ProductionAccessNotGranted"
+                    },
+                    "Custom verification email requires production access",
+                ));
+            }
             let value = load(db, ctx, KIND, n)?;
             let email = required(input, "EmailAddress")?;
             if mailbox(email)? != email {
