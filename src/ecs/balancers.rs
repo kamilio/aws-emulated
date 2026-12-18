@@ -174,10 +174,10 @@ pub(super) fn status(
     ctx: &Context,
     internal: &Value,
 ) -> Result<Option<&'static str>, Error> {
-    if !configured(internal) {
+    if internal["expressProbe"].is_null() && !configured(internal) {
         return Ok(None);
     }
-    if remote(internal) {
+    if internal["expressProbe"].is_string() || remote(internal) {
         return Ok(Some(match internal["balancerHealth"].as_str() {
             Some("HEALTHY") => "HEALTHY",
             Some("UNHEALTHY") => "UNHEALTHY",

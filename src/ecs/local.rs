@@ -103,6 +103,7 @@ struct Process {
     pid: u32,
     stopping: Option<Instant>,
     health: Option<checks::Check>,
+    express: Option<checks::Express>,
 }
 impl Drop for Process {
     fn drop(&mut self) {
@@ -389,7 +390,12 @@ impl Local {
                 }
             }
             if let Some(process) = running.get_mut(&arn) {
-                if task["desiredStatus"] == "STOPPED" { process.health=None; }
+                if task["desiredStatus"] == "STOPPED" { process.health=None; process.express=None; }
+                if let Some(probe) = &mut process.express {
+                    if let Some(status) = probe.tick() {
+                        internal["balancerHealth"] = json!(status);
+                    }
+                }
                 if let Some(check)=&mut process.health {
                     task["containers"][index]["healthStatus"]=json!(check.tick());
                     let pid=check.pid();
@@ -517,6 +523,9 @@ impl Local {
                     r.get(0)
                 })?;
             let mut saved: Value = serde_json::from_str(&saved)?;
+            if internal["expressProbe"].is_string() {
+                saved["balancerHealth"] = internal["balancerHealth"].clone();
+            }
             for key in [
                 "localTaskStarted",
                 "localContainer",
@@ -660,6 +669,9 @@ impl Local {
             }
         }
         let health = checks::Check::new(container, &command, &task_directory)?;
+        let express = internal["expressProbe"].as_str()
+            .filter(|_| container["name"] == "Main")
+            .map(checks::Express::new).transpose()?;
         session(&mut command);
         let child = command.spawn().map_err(io)?;
         let pid = child
@@ -670,6 +682,7 @@ impl Local {
             pid,
             stopping: None,
             health,
+            express,
         })
     }
     fn logs(

@@ -89,3 +89,53 @@ impl Check {
     pub(super) fn pid(&self) -> Option<u32> { self.probe.as_ref().map(|probe|probe.pid) }
     pub(super) fn start_time(&self) -> Option<&str> { self.probe.as_ref().and_then(|probe|probe.start_time.as_deref()) }
 }
+
+// Local Express services use a direct HTTP target instead of a managed ALB.
+// Dropping the process cancels any outstanding request.
+pub(super) struct Express {
+    client: reqwest::Client,
+    url: String,
+    pending: tokio::task::JoinSet<bool>,
+    next: Instant,
+    failures: u8,
+}
+
+impl Express {
+    pub(super) fn new(url: &str) -> Result<Self, Error> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .map_err(|e| Error::internal(e.to_string()))?;
+        Ok(Self {
+            client,
+            url: url.to_owned(),
+            pending: tokio::task::JoinSet::new(),
+            next: Instant::now() + Duration::from_secs(1),
+            failures: 0,
+        })
+    }
+
+    pub(super) fn tick(&mut self) -> Option<&'static str> {
+        if let Some(result) = self.pending.try_join_next() {
+            self.next = Instant::now() + Duration::from_secs(1);
+            if matches!(result, Ok(true)) {
+                self.failures = 0;
+                return Some("HEALTHY");
+            }
+            self.failures = self.failures.saturating_add(1);
+            return (self.failures >= 2).then_some("UNHEALTHY");
+        }
+        if self.pending.is_empty() && Instant::now() >= self.next {
+            let request = self.client.get(&self.url);
+            self.pending.spawn(async move {
+                request
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status() == reqwest::StatusCode::OK)
+            });
+        }
+        None
+    }
+}

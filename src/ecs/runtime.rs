@@ -358,6 +358,7 @@ impl Tasks {
                 }
                 if daemon.is_none(){secrets::validate_sources(tx, &definition, self.discovery_enabled())?;}
                 credentials::validate_source(tx, &definition, self.discovery_enabled())?;
+                let mut express_probe = None;
                 let mut service_balancers = json!([]);
                 let mut balancer_source = json!("local");
                 let mut balancer_token = Value::Null;
@@ -387,6 +388,13 @@ impl Tasks {
                     service_balancers = traffic::task_bindings(&doc, &private, &input["startedBy"]);
                     service_registries = doc["serviceRegistries"].clone();
                     registry_source=json!(private["registrySource"].as_str().unwrap_or("local"));
+                    if self.local.is_some() && private["express"].is_object()
+                        && doc["deployments"][0]["id"] == input["startedBy"] {
+                        let revision = deployments::revision_arn(&doc, &doc["deployments"][0])?;
+                        let config = &private["express"]["revisions"][revision];
+                        express_probe = Some(format!("http://127.0.0.1:{}{}",
+                            config["primaryContainer"]["containerPort"], required(config, "healthCheckPath")?));
+                    }
                     let admitted_deployment = if tasksets::external(&doc) {
                         doc["taskSets"].as_array().is_some_and(|sets| sets.iter().any(|set| {
                             set["id"] == input["startedBy"] && set["status"] != "DRAINING"
@@ -514,6 +522,10 @@ impl Tasks {
                     internal["agentToken"] = json!(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
                     if let Some(service) = &service_arn {
                         internal["serviceArn"] = json!(service);
+                        if let Some(url) = &express_probe {
+                            internal["expressProbe"] = json!(url);
+                            internal["balancerHealth"] = json!("UNKNOWN");
+                        }
                     }
                     if definition["networkMode"] == "awsvpc" {
                         internal["network"] =
