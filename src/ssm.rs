@@ -8,6 +8,7 @@ pub mod events;
 mod public;
 mod settings;
 mod documents;
+mod calendar;
 mod automation;
 mod inventory;
 mod instances;
@@ -97,6 +98,7 @@ fn handle_inner(
         "DescribeInstanceInformation" => instances::describe(&tx, ctx, input)?,
         "PutInventory" | "GetInventory" | "GetInventorySchema" | "ListInventoryEntries" | "DeleteInventory" | "DescribeInventoryDeletions" => inventory::handle(&tx, ctx, action, input)?,
         "AddTagsToResource" | "RemoveTagsFromResource" | "ListTagsForResource" if input["ResourceType"] == "Document" => documents::tags(&tx,ctx,action,input)?,
+        "GetCalendarState" => calendar::state(&tx, ctx, input)?,
         "ListDocumentMetadataHistory" | "UpdateDocumentMetadata" | "CreateDocument" | "UpdateDocument" | "DeleteDocument" | "DescribeDocument" | "GetDocument" | "ListDocuments" | "ListDocumentVersions" | "UpdateDocumentDefaultVersion" => documents::handle(&tx, ctx, action, input)?,
         "CreateOpsItem" | "GetOpsItem" | "UpdateOpsItem" | "DeleteOpsItem" | "DescribeOpsItems" | "AssociateOpsItemRelatedItem" | "DisassociateOpsItemRelatedItem" | "ListOpsItemRelatedItems" => {
             ops_items::handle(&tx, ctx, action, input)?

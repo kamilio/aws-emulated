@@ -64,7 +64,7 @@ sts = ["dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision", "dep:qui
 kms = ["dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision", "dep:aes-kw", "dep:sm2", "dep:ml-dsa", "dep:sha1", "dep:hmac", "dep:aes-gcm", "dep:base64", "dep:chrono", "dep:rsa", "dep:rand", "dep:sha2", "sha2/oid", "dep:p256", "dep:p384", "dep:p521", "dep:k256", "dep:ed25519-dalek"]
 secretsmanager = ["dep:aes-gcm", "dep:zeroize", "dep:ipnet", "dep:bigdecimal", "dep:chrono", "serde_json/arbitrary_precision", "dep:base64", "dep:rand", "dep:sha2"]
 iam = ["serde_json/arbitrary_precision", "dep:bigdecimal", "dep:ipnet", "dep:base64", "dep:hmac", "dep:tokio-rustls", "dep:x509-parser", "dep:chrono", "dep:percent-encoding", "dep:sha2"]
-ssm = ["dep:chrono-tz", "dep:croner", "dep:serde_yaml_ng", "dep:sha2", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision", "dep:base64", "dep:regex", "dep:chrono"]
+ssm = ["dep:icalendar", "dep:chrono-tz", "dep:croner", "dep:serde_yaml_ng", "dep:sha2", "dep:ipnet", "dep:bigdecimal", "serde_json/arbitrary_precision", "dep:base64", "dep:regex", "dep:chrono"]
 sns = ["serde_json/arbitrary_precision", "dep:bigdecimal", "dep:reqwest", "dep:futures-util", "dep:base64", "dep:chrono", "dep:sha2", "sha2/oid", "dep:sha1", "sha1/oid", "dep:rsa", "dep:rand", "dep:rcgen", "dep:ipnet"]
 kinesis = ["dep:flate2", "dep:zstd", "dep:chrono", "dep:base64", "dep:md-5", "dep:ciborium", "dep:crc", "dep:futures-util", "axum/http2"]
 dynamodb = ["dep:serde", "dep:flate2", "dep:zstd", "dep:md-5", "dep:ipnet", "serde_json/arbitrary_precision", "dep:chrono", "dep:base64", "dep:bigdecimal", "dep:crc", "dep:sha2"]
@@ -106,6 +106,7 @@ ed25519-dalek = { version = "2.2", features = ["rand_core", "digest", "pkcs8"], 
 lz4 = { version = "1", optional = true }
 snap = { version = "1", optional = true }
 zstd = { version = "0.13", optional = true }
+icalendar = { version = "0.17.17", features = ["recurrence"], optional = true }
 chrono-tz = { version = "0.10", optional = true }
 http-body-util = { version = "0.1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
