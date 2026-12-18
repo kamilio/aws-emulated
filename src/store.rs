@@ -2396,6 +2396,10 @@ impl Store {
             attempts INTEGER NOT NULL DEFAULT 0, terminal TEXT, last_error TEXT
         );
         CREATE INDEX IF NOT EXISTS scheduler_deliveries_due ON scheduler_deliveries(available);
+        CREATE TABLE IF NOT EXISTS scheduler_invocation_usage (
+            account TEXT NOT NULL, region TEXT NOT NULL, second INTEGER NOT NULL, used INTEGER NOT NULL,
+            PRIMARY KEY(account,region)
+        );
         CREATE TABLE IF NOT EXISTS scheduler_tokens (
             account TEXT NOT NULL, region TEXT NOT NULL, action TEXT NOT NULL, token TEXT NOT NULL,
             request TEXT NOT NULL, response TEXT NOT NULL, expires REAL NOT NULL,

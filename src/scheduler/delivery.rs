@@ -584,6 +584,16 @@ type PendingDelivery = (
     Option<String>,
 );
 
+// https://docs.aws.amazon.com/general/latest/gr/eventbridgescheduler.html
+fn invocation_limit(region: &str) -> i64 {
+    match region {
+        "us-east-1" | "us-east-2" | "us-west-2" | "ap-northeast-1" | "ap-south-1"
+        | "ap-southeast-1" | "ap-southeast-2" | "eu-central-1" | "eu-west-1" | "eu-west-2"
+        | "sa-east-1" => 1000,
+        _ => 500,
+    }
+}
+
 fn accept_due(store: &Store) -> Result<Vec<PendingDelivery>, Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
@@ -638,8 +648,38 @@ fn accept_due(store: &Store) -> Result<Vec<PendingDelivery>, Error> {
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
+    if rows.is_empty() {
+        tx.commit()?;
+        return Ok(rows);
+    }
+    // Reserve target invocations in the same transaction as the occurrence.
+    // A delayed delivery retains its original payload, age and attempt number.
+    let second = clock as i64;
+    let mut admitted = Vec::with_capacity(rows.len());
+    let mut reserve = tx.prepare_cached(
+        "INSERT INTO scheduler_invocation_usage(account,region,second,used) VALUES(?1,?2,?3,1)
+         ON CONFLICT(account,region) DO UPDATE SET second=excluded.second,
+           used=CASE WHEN second=excluded.second THEN used+1 ELSE 1 END
+         WHERE second<>excluded.second OR used<?4",
+    )?;
+    for row in rows {
+        let (id, account, region, raw, _, _, _, terminal) = &row;
+        if terminal.is_some()
+            || reserve.execute(params![account, region, second, invocation_limit(region)])? > 0
+        {
+            admitted.push(row);
+            continue;
+        }
+        tx.execute(
+            "UPDATE scheduler_deliveries SET available=?2 WHERE id=?1",
+            params![id, second + 1],
+        )?;
+        let ctx = context(account.clone(), region.clone());
+        metric(&tx, &ctx, &serde_json::from_str(raw)?, "InvocationThrottleCount")?;
+    }
+    drop(reserve);
     tx.commit()?;
-    Ok(rows)
+    Ok(admitted)
 }
 
 fn cleanup(store: &Store) -> Result<(), Error> {
