@@ -661,7 +661,7 @@ async fn capture(
         verify(runtime,&archive).await?;
         return Ok(());
     }
-    let source = load(
+    let mut source = load(
         &*store.lock()?,
         ctx,
         if cluster { "cluster" } else { "db" },
@@ -705,11 +705,22 @@ async fn capture(
     if source["CustomDataGroupPresent"] == true && source["BackupRetentionPeriod"] != 0 && source["Status"]=="available" {
         // Give recovery a commit boundary after the snapshot timestamp. Otherwise
         // a subsequent DROP DATABASE can mark the database invalid before its commit.
-        let mut source=source;
         history::checkpoint(runtime,store,ctx,&mut source).await?;
-        return capture_native(runtime,&source,doc).await;
     }
-    capture_native(runtime, &source, doc).await
+    capture_native(runtime, &source, doc).await?;
+    let previous: Option<String> = store.lock()?.query_row(
+        "SELECT document FROM rds_resources WHERE account=?1 AND region=?2 AND kind=?3
+         AND document->>'$.Local.SourceId'=?4 AND document->>'Status'='available'
+         ORDER BY document->>'SnapshotCreateTime' DESC LIMIT 1",
+        params![ctx.account, ctx.region, if cluster {"cluster-snapshot"} else {"snapshot"},
+            required(&source["Local"], "Id")?], |row| row.get(0)).optional()?;
+    if let Some(raw) = previous
+        && let Ok(prior) = serde_json::from_str(&raw)
+        && let Ok(path) = runtime.directory(&prior)
+    {
+        incremental::compact(path, directory).await;
+    }
+    Ok(())
 }
 
 pub(super) async fn capture_native(runtime: &Databases, source: &Value, doc: &Value) -> Result<(), Error> {

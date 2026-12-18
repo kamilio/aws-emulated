@@ -40,7 +40,7 @@ fn entries(document: &Value) -> Vec<Value> {
         .cloned()
         .unwrap_or_default()
 }
-fn base(root: &Path, entry: &Value) -> Result<PathBuf, Error> {
+pub(super) fn base(root: &Path, entry: &Value) -> Result<PathBuf, Error> {
     let id = required(entry, "Id")?;
     uuid::Uuid::parse_str(id).map_err(runtime_error)?;
     Ok(root.join("history").join(id))
@@ -130,6 +130,9 @@ pub(super) async fn maintain(
         }
         let pending = directory.join("pending");
         snapshots::capture_to(runtime, document, &pending).await?;
+        if let Some(last) = history.last() {
+            incremental::compact(base(&root, last)?, pending.clone()).await;
+        }
         let label =
             fs::read_to_string(pending.join("backup/backup_label")).map_err(runtime_error)?;
         let start = label

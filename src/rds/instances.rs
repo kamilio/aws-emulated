@@ -57,6 +57,7 @@ mod scheduled;
 mod backups;
 mod backup_replication;
 mod history;
+mod incremental;
 
 /// Native database runtime settings and owned child processes.
 pub struct Databases {

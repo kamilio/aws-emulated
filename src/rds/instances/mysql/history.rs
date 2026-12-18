@@ -125,6 +125,9 @@ pub(in crate::rds::instances) async fn maintain(
             .filter(|name| binlog(name))
             .ok_or_else(|| runtime_error("MySQL binlog is unavailable"))?;
         backups::capture(runtime, document, &pending).await?;
+        if let Some(last) = history.last() {
+            incremental::compact(super::super::history::base(&root, last)?, pending.clone()).await;
+        }
         let entry = json!({"Id":uuid::Uuid::new_v4().to_string(),"Window":window,"Time":chrono::Utc::now().to_rfc3339(),"StartBinlog":start});
         fs::rename(&pending, directory.join(required(&entry, "Id")?)).map_err(runtime_error)?;
         fs::File::open(&directory)
