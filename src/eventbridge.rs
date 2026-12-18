@@ -87,22 +87,28 @@ pub fn put_xray_event(store: &Store, ctx: &Context, event: &Value) -> Result<Val
     Ok(json!({}))
 }
 
-/// Receive Aurora data group notifications from the standalone RDS process.
+/// Receive lifecycle notifications from the standalone RDS process.
 #[doc(hidden)]
 pub fn put_rds_event(store: &Store, ctx: &Context, event: &Value) -> Result<Value, Error> {
     let detail = &event["detail"];
     let name = required(detail, "SourceIdentifier")?;
-    let arn = format!("arn:{}:rds:{}:{}:data-group:{name}", ctx.partition(), ctx.region, ctx.account);
+    let (resource, kind) = match required(detail, "SourceType")? {
+        "DATA_GROUP" if name.starts_with("dg-") => ("data-group", "RDS Data Group Event"),
+        "DB_INSTANCE" => ("db", "RDS DB Instance Event"),
+        "DB_CLUSTER" => ("cluster", "RDS DB Cluster Event"),
+        _ => return Err(invalid("Invalid RDS event source")),
+    };
+    let arn = format!("arn:{}:rds:{}:{}:{resource}:{name}", ctx.partition(), ctx.region, ctx.account);
     if event["source"] != "aws.rds" || event["version"] != "0"
         || event["account"] != ctx.account || event["region"] != ctx.region
-        || event["detail-type"] != "RDS Data Group Event"
+        || event["detail-type"] != kind
         || uuid::Uuid::parse_str(required(event, "id")?).is_err()
         || chrono::DateTime::parse_from_rfc3339(required(event, "time")?).is_err()
-        || detail["SourceType"] != "DATA_GROUP" || detail["SourceArn"] != arn
-        || event["resources"] != json!([arn]) || !name.starts_with("dg-")
+        || detail["SourceArn"] != arn
+        || event["resources"] != json!([arn])
         || !required(detail, "EventID")?.starts_with("RDS-EVENT-")
     {
-        return Err(invalid("Invalid RDS data group event"));
+        return Err(invalid("Invalid RDS lifecycle event"));
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;

@@ -83,7 +83,7 @@ def test_native_sns_sqs_filters_source_changes_and_durable_retry(emulator, postg
     error('SourceNotFound', api.remove_source_identifier_from_subscription, SubscriptionName='application', SourceIdentifier='missing')
     api.stop_db_instance(DBInstanceIdentifier='application')
     received = drain(sqs,url,2)
-    assert {item['Event Message'].split()[-1] for item in received} == {'stopping','stopped'}
+    assert {item['Event Message'] for item in received} == {'db-instance application stopping','DB instance stopped.'}
     assert all(item['Event Source']=='db-instance' and item['Source ID']=='application' and item['Event Categories']==['notification'] for item in received)
     for _ in range(3): api.describe_db_instances()
     assert messages(sqs,url,wait=1) == []
@@ -111,7 +111,7 @@ def test_native_sns_sqs_filters_source_changes_and_durable_retry(emulator, postg
     assert topic(sns)==target
     sns.subscribe(TopicArn=target, Protocol='sqs', Endpoint=arn)
     received=drain(sqs,url,2)
-    assert {item['Event Message'].split()[-1] for item in received}=={'starting','available'}
+    assert {item['Event Message'] for item in received}=={'db-instance application starting','DB instance started.'}
     assert messages(sqs,url,wait=1)==[]
     with sqlite3.connect(state) as db: assert db.execute('SELECT count(*) FROM rds_event_deliveries').fetchone()[0]==0
     api.delete_event_subscription(SubscriptionName='application')
@@ -194,7 +194,7 @@ def test_independent_sns_delivery_retries_without_blocking_native_lifecycle(serv
     api.start_db_instance(DBInstanceIdentifier='application')
     services('sns')
     received=drain(sqs,url,4)
-    assert {item['Event Message'].split()[-1] for item in received}=={'stopping','stopped','starting','available'}
+    assert {item['Event Message'] for item in received}=={'db-instance application stopping','DB instance stopped.','db-instance application starting','DB instance started.'}
     assert messages(sqs,url,wait=1)==[]
     api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
     # Deleted sources must not prevent subsequent subscription configuration changes.

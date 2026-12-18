@@ -35,7 +35,7 @@ pub(super) fn categories(input: &Value) -> Result<Value, Error> {
         ),
         (
             "db-cluster",
-            "configuration change,creation,failover,failure,maintenance,notification,read replica",
+            "configuration change,creation,deletion,failover,failure,maintenance,notification,read replica",
         ),
         ("data-group", "creation,deletion,failure,notification"),
         ("db-parameter-group", "configuration change"),
@@ -64,6 +64,15 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS rds_events(id INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,region TEXT NOT NULL,source TEXT NOT NULL,name TEXT NOT NULL,arn TEXT NOT NULL,time INTEGER NOT NULL,category TEXT NOT NULL,message TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS rds_events_scope ON rds_events(account,region,id);
         CREATE INDEX IF NOT EXISTS rds_events_time ON rds_events(time);")?;
+    // Existing history must never be replayed when upgrading a local database.
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('rds_events') WHERE name='pending_event')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.execute_batch("ALTER TABLE rds_events ADD COLUMN pending_event INTEGER")?;
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS rds_pending_events ON rds_events(id) WHERE pending_event IS NOT NULL")?;
     for (kind, source, status, arn) in [
         ("db", "db-instance", "DBInstanceStatus", "DBInstanceArn"),
         ("cluster", "db-cluster", "Status", "DBClusterArn"),
@@ -105,7 +114,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
             } else {
                 "creation"
             };
-            let deletion = if matches!(source, "db-cluster" | "db-cluster-snapshot") {
+            let deletion = if source == "db-cluster-snapshot" {
                 "notification"
             } else {
                 "deletion"
@@ -123,22 +132,60 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
                 WHEN {state}='failed' THEN 'failure'
                 WHEN {state}='available' THEN {available}
                 ELSE '{ordinary}' END");
+            // Emit one service event per completed operation. Intermediate states
+            // remain visible in history but have no AWS event ID.
+            let code = match (kind, operation) {
+                ("db", "DELETE") => "3",
+                ("cluster", "DELETE") => "171",
+                ("db", "UPDATE") => "CASE (OLD.document->>'DBInstanceStatus') || ':' || (NEW.document->>'DBInstanceStatus')
+                    WHEN 'creating:available' THEN 5
+                    WHEN 'stopping:stopped' THEN 87
+                    WHEN 'starting:available' THEN 88
+                    WHEN 'available:rebooting' THEN CASE WHEN NEW.document->>'$.Local.Failover' IS NOT NULL THEN 13 END
+                    WHEN 'rebooting:available' THEN CASE WHEN OLD.document->>'$.Local.Failover' IS NOT NULL THEN 49 ELSE 6 END END",
+                ("cluster", "UPDATE") => "CASE (OLD.document->>'Status') || ':' || (NEW.document->>'Status')
+                    WHEN 'creating:available' THEN 170
+                    WHEN 'stopping:stopped' THEN 150
+                    WHEN 'starting:available' THEN 151
+                    WHEN 'failing-over:available' THEN CASE WHEN OLD.document->>'$.Local.Failover.Target' IS NOT NULL THEN 71 END
+                    WHEN 'available:failing-over' THEN (
+                        SELECT CASE WHEN writer.document->>'AvailabilityZone' = reader.document->>'AvailabilityZone' THEN 72 ELSE 73 END
+                        FROM json_each(OLD.document,'$.DBClusterMembers') member
+                        JOIN rds_resources writer ON writer.account=NEW.account AND writer.region=NEW.region AND writer.kind='db' AND writer.name=member.value->>'DBInstanceIdentifier'
+                        JOIN rds_resources reader ON reader.account=NEW.account AND reader.region=NEW.region AND reader.kind='db' AND reader.name=NEW.document->>'$.Local.Failover.Target'
+                        WHERE member.value->>'IsClusterWriter'=1) END",
+                _ => "NULL",
+            };
+            let target = if operation == "UPDATE" {
+                "COALESCE(NEW.document->>'$.Local.Failover.Target',OLD.document->>'$.Local.Failover.Target')"
+            } else {
+                "NULL"
+            };
             db.execute_batch(&format!("DROP TRIGGER IF EXISTS rds_events_{trigger_kind}_{operation}; CREATE TRIGGER rds_events_{trigger_kind}_{operation} AFTER {operation} ON rds_resources
                 WHEN {row}.kind='{kind}'{changed} BEGIN
                 DELETE FROM rds_events WHERE time < CAST(unixepoch('subsec')*1000 AS INTEGER)-{RETENTION};
-                INSERT INTO rds_events(account,region,source,name,arn,time,category,message)
-                VALUES({row}.account,{row}.region,'{source}',{name},COALESCE(json_extract({row}.document,'$.{arn}'),''),CAST(unixepoch('subsec')*1000 AS INTEGER),{category},'{source} ' || {name} || ' ' || {state}); END;", trigger_kind=kind.replace('-',"_")))?;
+                INSERT INTO rds_events(account,region,source,name,arn,time,category,message,pending_event)
+                SELECT {row}.account,{row}.region,'{source}',{name},COALESCE(json_extract({row}.document,'$.{arn}'),''),CAST(unixepoch('subsec')*1000 AS INTEGER),
+                    CASE code WHEN 6 THEN 'availability' ELSE {category} END,
+                    CASE code
+                        WHEN 3 THEN 'DB instance deleted.'
+                        WHEN 5 THEN 'DB instance created.'
+                        WHEN 6 THEN 'DB instance restarted.'
+                        WHEN 13 THEN 'Multi-AZ instance failover started.'
+                        WHEN 49 THEN 'Multi-AZ instance failover completed.'
+                        WHEN 71 THEN printf('Completed failover to DB instance: %s.',{target})
+                        WHEN 72 THEN printf('Started same AZ failover to DB instance: %s.',{target})
+                        WHEN 73 THEN printf('Started cross AZ failover to DB instance: %s.',{target})
+                        WHEN 87 THEN 'DB instance stopped.'
+                        WHEN 88 THEN 'DB instance started.'
+                        WHEN 150 THEN 'DB cluster stopped.'
+                        WHEN 151 THEN 'DB cluster started.'
+                        WHEN 170 THEN 'DB cluster created.'
+                        WHEN 171 THEN 'DB cluster deleted.'
+                        ELSE '{source} ' || {name} || ' ' || {state} END,code
+                FROM (SELECT {code} AS code); END;", trigger_kind=kind.replace('-',"_")))?;
         }
     }
-    // Existing history must never be replayed when upgrading a local database.
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('rds_events') WHERE name='pending_event')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        db.execute_batch("ALTER TABLE rds_events ADD COLUMN pending_event INTEGER")?;
-    }
-    db.execute_batch("CREATE INDEX IF NOT EXISTS rds_pending_events ON rds_events(id) WHERE pending_event IS NOT NULL")?;
     // Aurora data group events follow the identifier across cluster moves.
     // https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-data-groups-reference.html
     db.execute_batch(&format!("
@@ -341,7 +388,7 @@ pub(super) async fn publish(
         let db = store.lock()?;
         let mut stmt = db.prepare_cached(
             "SELECT id,account,region,name,arn,category,message,pending_event,
-                strftime('%Y-%m-%dT%H:%M:%fZ',time/1000.0,'unixepoch')
+                strftime('%Y-%m-%dT%H:%M:%fZ',time/1000.0,'unixepoch'),source
                 FROM rds_events WHERE pending_event IS NOT NULL ORDER BY id LIMIT 100",
         )?;
         stmt.query_map([], |row| {
@@ -358,10 +405,16 @@ pub(super) async fn publish(
             let message: String = row.get(6)?;
             let code: u16 = row.get(7)?;
             let date: String = row.get(8)?;
+            let (kind, source_type) = match row.get::<_, String>(9)?.as_str() {
+                "db-instance" => ("RDS DB Instance Event", "DB_INSTANCE"),
+                "db-cluster" => ("RDS DB Cluster Event", "DB_CLUSTER"),
+                "data-group" => ("RDS Data Group Event", "DATA_GROUP"),
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            };
             let event = json!({"version":"0","id":uuid::Uuid::new_v4().to_string(),
-                    "source":"aws.rds","detail-type":"RDS Data Group Event",
+                    "source":"aws.rds","detail-type":kind,
                     "account":ctx.account,"region":ctx.region,"time":date,"resources":[arn],
-                    "detail":{"EventCategories":[category],"SourceType":"DATA_GROUP",
+                    "detail":{"EventCategories":[category],"SourceType":source_type,
                     "SourceArn":arn,"Date":date,"Message":message,"SourceIdentifier":name,
                     "EventID":format!("RDS-EVENT-{code:04}")}});
             Ok((row.get::<_, i64>(0)?, ctx, event))

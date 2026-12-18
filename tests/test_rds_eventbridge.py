@@ -1,4 +1,5 @@
-"""Native data group lifecycle events reach SQS through the default event bus."""
+"""Native RDS lifecycle events reach SQS through the default event bus."""
+import json
 import os
 
 import pytest
@@ -7,27 +8,84 @@ from test_discovered_logs import services, until
 from test_rds import error
 from test_rds_clusters import create as create_cluster, sql
 from test_rds_data_groups import ready
-from test_rds_instances import postgres
+from test_rds_instances import create as create_instance, postgres
 from test_rds_members import create as create_member
+from test_rds_mysql import create as create_mysql, mysql
 from test_s3_eventbridge import listen, received
 from test_sns import client, messages
 
 pytestmark = pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_RDS') != '1', reason='Requires native PostgreSQL')
 
 
-@pytest.mark.parametrize('standalone', [False, True], ids=['combined', 'standalone'])
-def test_data_group_lifecycle_reaches_default_bus(emulator, services, postgres, standalone):
-    if standalone:
+account, region = '111122223333', 'us-west-2'
+
+
+@pytest.fixture(params=['combined', 'standalone'])
+def stack(request, emulator, services, postgres):
+    if request.param == 'standalone':
         _, events_endpoint, _ = services('events')
         _, sqs_endpoint, _ = services('sqs')
         _, rds_endpoint, state = services('rds', '--postgres-bin', str(postgres))
     else:
         _, rds_endpoint, state = emulator('--postgres-bin', str(postgres))
         events_endpoint = sqs_endpoint = rds_endpoint
-    account, region = '111122223333', 'us-west-2'
     api = client(rds_endpoint, 'rds', account=account, region=region)
     events = client(events_endpoint, 'events', account=account, region=region)
     sqs = client(sqs_endpoint, 'sqs', account=account, region=region)
+    return api, events, sqs, state
+
+
+def test_instance_and_cluster_lifecycle_reaches_default_bus(stack):
+    api, events, sqs, _ = stack
+    instance_url = listen(events, sqs, 'instance-events', {
+        'source': ['aws.rds'], 'detail-type': ['RDS DB Instance Event'],
+        'detail': {'SourceType': ['DB_INSTANCE']},
+    })
+    cluster_url = listen(events, sqs, 'cluster-events', {
+        'source': ['aws.rds'], 'detail-type': ['RDS DB Cluster Event'],
+        'detail': {'SourceType': ['DB_CLUSTER']},
+    })
+    instance = create_instance(api)
+    cluster = create_cluster(api)
+    instance_events = [received(sqs, instance_url)]
+    cluster_events = [received(sqs, cluster_url)]
+    api.stop_db_instance(DBInstanceIdentifier='application')
+    api.stop_db_cluster(DBClusterIdentifier='application')
+    instance_events.append(received(sqs, instance_url))
+    cluster_events.append(received(sqs, cluster_url))
+    api.start_db_instance(DBInstanceIdentifier='application')
+    api.start_db_cluster(DBClusterIdentifier='application')
+    instance_events.append(received(sqs, instance_url))
+    cluster_events.append(received(sqs, cluster_url))
+    api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
+    api.delete_db_cluster(DBClusterIdentifier='application', SkipFinalSnapshot=True)
+    instance_events.append(received(sqs, instance_url))
+    cluster_events.append(received(sqs, cluster_url))
+    for delivered, kind, source_type, arn, event_ids in [
+        (instance_events, 'Instance', 'DB_INSTANCE', instance['DBInstanceArn'], ['0005', '0087', '0088', '0003']),
+        (cluster_events, 'Cluster', 'DB_CLUSTER', cluster['DBClusterArn'], ['0170', '0150', '0151', '0171']),
+    ]:
+        for event, event_id, category in zip(delivered, event_ids, ['creation', 'notification', 'notification', 'deletion']):
+            assert event['version'] == '0'
+            assert event['id'] and event['time']
+            assert event['source'] == 'aws.rds'
+            assert event['detail-type'] == f'RDS DB {kind} Event'
+            assert event['account'] == account and event['region'] == region
+            assert event['resources'] == [arn]
+            detail = event['detail']
+            assert detail['EventID'] == f'RDS-EVENT-{event_id}'
+            assert detail['SourceType'] == source_type
+            assert detail['SourceIdentifier'] == 'application'
+            assert detail['SourceArn'] == arn
+            assert detail['EventCategories'] == [category]
+            assert detail['Date'] and detail['Message']
+    assert len({event['id'] for event in instance_events + cluster_events}) == 8
+    assert messages(sqs, instance_url, wait=1) == []
+    assert messages(sqs, cluster_url, wait=1) == []
+
+
+def test_data_group_lifecycle_reaches_default_bus(stack, postgres):
+    api, events, sqs, state = stack
     url = listen(events, sqs, 'data-group-events', {
         'source': ['aws.rds'], 'detail-type': ['RDS Data Group Event'],
         'detail': {'SourceType': ['DATA_GROUP']},
@@ -122,4 +180,63 @@ def test_upgrading_history_does_not_republish_old_events(services, tmp_path):
     _, endpoint, _ = services('rds')
     history = client(endpoint, 'rds').describe_events(SourceType='data-group')['Events']
     assert [item['SourceIdentifier'] for item in history] == ['dg-old']
+    assert messages(sqs, url, wait=2) == []
+
+
+@pytest.mark.parametrize('zone,code', [(0, '0072'), (1, '0073')])
+def test_cluster_failover_identifies_target_and_zone(emulator, postgres, zone, code):
+    _, endpoint, _ = emulator('--postgres-bin', str(postgres))
+    api, events, sqs = [client(endpoint, service) for service in ('rds', 'events', 'sqs')]
+    url = listen(events, sqs, 'promotion', {
+        'source': ['aws.rds'], 'detail-type': ['RDS DB Cluster Event'],
+        'detail': {'EventCategories': ['failover']},
+    })
+    cluster = create_cluster(api)
+    create_member(api)
+    create_member(api, 'reader', AvailabilityZone=cluster['AvailabilityZones'][zone])
+    api.failover_db_cluster(DBClusterIdentifier='application', TargetDBInstanceIdentifier='reader')
+    delivered = [json.loads(m['Body'])['detail'] for m in messages(sqs, url, count=2, wait=4)]
+    assert sorted(d['EventID'] for d in delivered) == ['RDS-EVENT-0071', 'RDS-EVENT-' + code]
+    assert all(d['Message'].endswith('DB instance: reader.') for d in delivered)
+    assert all(d['SourceArn'] == cluster['DBClusterArn'] for d in delivered)
+    assert messages(sqs, url, wait=1) == []
+
+
+def test_multi_az_failover_and_normal_restart_are_distinct(emulator, postgres):
+    _, endpoint, _ = emulator('--postgres-bin', str(postgres))
+    api, events, sqs = [client(endpoint, service) for service in ('rds', 'events', 'sqs')]
+    url = listen(events, sqs, 'multi-az', {
+        'source': ['aws.rds'], 'detail-type': ['RDS DB Instance Event'],
+        'detail': {'EventCategories': ['failover', 'availability']},
+    })
+    create_instance(api, MultiAZ=True)
+    api.reboot_db_instance(DBInstanceIdentifier='application', ForceFailover=True)
+    delivered = [json.loads(m['Body'])['detail'] for m in messages(sqs, url, count=2, wait=4)]
+    assert sorted(d['EventID'] for d in delivered) == ['RDS-EVENT-0013', 'RDS-EVENT-0049']
+    api.reboot_db_instance(DBInstanceIdentifier='application')
+    restarted = received(sqs, url)['detail']
+    assert restarted['EventID'] == 'RDS-EVENT-0006'
+    assert restarted['EventCategories'] == ['availability']
+    assert messages(sqs, url, wait=1) == []
+
+
+@pytest.mark.skipif(os.environ.get('AWS_MOCK_TEST_MYSQL') != '1', reason='Requires native MySQL')
+def test_mysql_event_id_filter_and_source_history(services, mysql):
+    _, events_endpoint, _ = services('events')
+    _, sqs_endpoint, _ = services('sqs')
+    _, endpoint, _ = services('rds', '--mysql-server', mysql[0], '--mysql-client', mysql[1])
+    api = client(endpoint, 'rds')
+    events, sqs = client(events_endpoint, 'events'), client(sqs_endpoint, 'sqs')
+    url = listen(events, sqs, 'mysql-stop', {
+        'source': ['aws.rds'], 'detail': {'EventID': ['RDS-EVENT-0087']},
+    })
+    instance = create_mysql(api)
+    api.stop_db_instance(DBInstanceIdentifier='application')
+    detail = received(sqs, url)['detail']
+    assert detail['SourceArn'] == instance['DBInstanceArn']
+    assert detail['Message'] == 'DB instance stopped.'
+    history = api.describe_events(SourceType='db-instance', SourceIdentifier='application')['Events']
+    assert history[-1]['Message'] == detail['Message']
+    api.start_db_instance(DBInstanceIdentifier='application')
+    api.delete_db_instance(DBInstanceIdentifier='application', SkipFinalSnapshot=True)
     assert messages(sqs, url, wait=2) == []
