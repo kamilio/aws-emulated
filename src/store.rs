@@ -569,6 +569,14 @@ impl Store {
         connection.execute_batch("CREATE TABLE IF NOT EXISTS route53_cidr_collections(account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,blocks TEXT NOT NULL,PRIMARY KEY(account,id),UNIQUE(account,reference));
             CREATE TABLE IF NOT EXISTS route53_cidr_pages(token TEXT PRIMARY KEY,account TEXT NOT NULL,scope TEXT NOT NULL,position INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS route53_zones (id TEXT PRIMARY KEY,account TEXT NOT NULL,name TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,internal TEXT NOT NULL,UNIQUE(account,reference));
+            CREATE TABLE IF NOT EXISTS route53_vpc_authorizations(
+                zone TEXT NOT NULL REFERENCES route53_zones(id) ON DELETE CASCADE,
+                region TEXT NOT NULL,vpc TEXT NOT NULL,PRIMARY KEY(zone,region,vpc));
+            CREATE VIEW IF NOT EXISTS route53_vpc_zones AS
+                SELECT z.id AS zone,z.name,z.account AS owner,
+                    coalesce(json_extract(v.value,'$.Owner'),z.account) AS account,
+                    json_extract(v.value,'$.VPCRegion') AS region,json_extract(v.value,'$.VPCId') AS vpc
+                FROM route53_zones z,json_each(z.internal,'$.VPCs') v;
             CREATE TABLE IF NOT EXISTS route53_query_logs(zone TEXT PRIMARY KEY REFERENCES route53_zones(id) ON DELETE CASCADE,account TEXT NOT NULL,id TEXT NOT NULL,arn TEXT NOT NULL,UNIQUE(account,id));
             CREATE TABLE IF NOT EXISTS route53_delegation_sets(account TEXT NOT NULL,id TEXT NOT NULL,reference TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(account,id),UNIQUE(account,reference));
             CREATE INDEX IF NOT EXISTS route53_zone_delegation ON route53_zones(account,json_extract(internal,'$.DelegationSet.Id')) WHERE json_extract(internal,'$.DelegationSet.Id') IS NOT NULL;

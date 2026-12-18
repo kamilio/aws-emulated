@@ -25,7 +25,9 @@ pub(crate) fn visible_zones(
     account: &str,
     vpc: Option<&(String, String)>,
 ) -> Result<Vec<(String, String, Value)>, Error> {
-    let mut stmt = db.prepare("SELECT id,name,document FROM route53_zones WHERE account=?1 AND (?2 IS NULL OR json_extract(document,'$.Config.PrivateZone')=0 OR EXISTS(SELECT 1 FROM json_each(internal,'$.VPCs') WHERE json_extract(value,'$.VPCRegion')=?2 AND json_extract(value,'$.VPCId')=?3))")?;
+    let mut stmt = db.prepare("SELECT id,name,document FROM route53_zones
+        WHERE (account=?1 AND (?2 IS NULL OR json_extract(document,'$.Config.PrivateZone')=0))
+           OR id IN (SELECT zone FROM route53_vpc_zones WHERE account=?1 AND region=?2 AND vpc=?3)")?;
     stmt.query_map(
         params![
             account,
@@ -321,8 +323,9 @@ impl Resolver<'_> {
         let target_name = required(target, "DNSName")?;
         let zone = required(target, "HostedZoneId")?;
         let local: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM route53_zones WHERE account=?1 AND id=?2)",
-            params![self.account, zone],
+            "SELECT EXISTS(SELECT 1 FROM route53_zones WHERE account=?1 AND id=?2)
+                OR EXISTS(SELECT 1 FROM route53_vpc_zones WHERE zone=?2 AND account=?1 AND region=?3 AND vpc=?4)",
+            params![self.account, zone, self.vpc.map(|v| &v.0), self.vpc.map(|v| &v.1)],
             |r| r.get(0),
         )?;
         if local {

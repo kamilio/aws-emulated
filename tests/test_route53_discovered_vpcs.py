@@ -225,3 +225,55 @@ def test_list_zones_by_vpc_page_limits(independent):
         last=api.list_hosted_zones_by_vpc(**network,NextToken=page['NextToken'])
         assert len(last['HostedZoneSummaries'])==1 and 'NextToken' not in last
         assert last['HostedZoneSummaries'][0] not in page['HostedZoneSummaries']
+
+
+def test_shared_zone_answers_follow_the_vpc_owner_across_restarts(services, tmp_path):
+    import boto3
+    import dns.message
+    from test_ecs_discovered_dns import rpc
+
+    ec2, endpoint, _ = services('ec2')
+    dns_server, address, _ = services('route53')
+    accounts = ['111111111111', '222222222222']
+    owner, guest = [client(address, key=account) for account in accounts]
+    home, remote = [vpc(boto3.client('ec2', endpoint_url=endpoint, region_name='us-east-1',
+                        aws_access_key_id=account, aws_secret_access_key='test')) for account in accounts]
+    zone = owner.create_hosted_zone(Name='tasks.internal', CallerReference='tasks', VPC=home)['HostedZone']['Id']
+    target = record('api.tasks.internal', values=('192.0.2.99',))
+    alias = {'Name': 'worker.tasks.internal', 'Type': 'A', 'AliasTarget': {
+        'DNSName': target['Name'], 'HostedZoneId': zone.split('/')[-1], 'EvaluateTargetHealth': False}}
+    change(owner, zone, ('CREATE', target), ('CREATE', alias))
+
+    def resolve(account=accounts[1], network=remote, name=alias['Name']):
+        result = rpc(address, 'ResolveVpcDns', network['VPCId'], name, account=account).json()
+        return values(dns.message.from_wire(bytes(result['Packet'])))
+
+    owner.create_vpc_association_authorization(HostedZoneId=zone, VPC=remote)
+    assert not resolve()
+    # The zone owner withdraws the grant while EC2 is confirming the VPC.
+    with delayed_vpcs(services, tmp_path) as (accepted, release), ThreadPoolExecutor() as pool:
+        future = pool.submit(guest.associate_vpc_with_hosted_zone, HostedZoneId=zone, VPC=remote)
+        assert accepted.wait(5)
+        try:
+            owner.delete_vpc_association_authorization(HostedZoneId=zone, VPC=remote)
+        finally:
+            release.set()
+        error('NotAuthorizedException', lambda: future.result(timeout=10))
+    assert owner.get_hosted_zone(Id=zone)['VPCs'] == [home]
+    assert not resolve()
+    owner.create_vpc_association_authorization(HostedZoneId=zone, VPC=remote)
+    guest.associate_vpc_with_hosted_zone(HostedZoneId=zone, VPC=remote)
+    assert resolve() == resolve(name=target['Name']) == {'192.0.2.99'}
+    assert resolve(accounts[0], home) == {'192.0.2.99'}
+    assert not resolve(accounts[0], remote)
+    assert not resolve(accounts[1], home)
+    owner.delete_vpc_association_authorization(HostedZoneId=zone, VPC=remote)
+    for process in (ec2, dns_server):
+        process.terminate()
+        process.wait(timeout=10)
+    _, address, _ = services('route53')
+    guest = client(address, key=accounts[1])
+    assert resolve() == {'192.0.2.99'}
+    guest.disassociate_vpc_from_hosted_zone(HostedZoneId=zone, VPC=remote)
+    assert not resolve()
+    assert resolve(accounts[0], home) == {'192.0.2.99'}

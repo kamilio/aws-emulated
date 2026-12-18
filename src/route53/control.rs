@@ -57,6 +57,14 @@ fn vpc(
     }
     Ok(reference)
 }
+// Association requests can come from the VPC owner, unlike ordinary zone operations.
+pub(super) fn association_zone(db: &Connection, identifier: &str) -> Result<(Value, Value, String), Error> {
+    let (zone, private, owner) = db.query_row("SELECT document,internal,account FROM route53_zones WHERE id=?1",
+        [identifier], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))
+        .optional()?.ok_or_else(|| missing("NoSuchHostedZone","Hosted zone does not exist"))?;
+    Ok((serde_json::from_str(&zone)?, serde_json::from_str(&private)?, owner))
+}
+
 fn associate_conflict(
     db: &Connection,
     ctx: &Context,
@@ -64,13 +72,10 @@ fn associate_conflict(
     vpc: &Value,
     except: &str,
 ) -> Result<(), Error> {
-    for (zone, private) in zones(db, ctx)? {
-        if zone["Name"] == name && zone["Id"] != except && list(&private, "VPCs").contains(vpc) {
-            return Err(Error::new(
-                "ConflictingDomainExists",
-                "VPC is associated with another hosted zone of this name",
-            ));
-        }
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM route53_vpc_zones
+        WHERE account=?1 AND region=?2 AND vpc=?3 AND name=?4 AND zone!=?5)",
+        params![ctx.account,text(vpc,"VPCRegion"),text(vpc,"VPCId"),name,id(except)], |r| r.get::<_,bool>(0))? {
+        return Err(Error::new("ConflictingDomainExists","VPC is associated with another hosted zone of this name"));
     }
     Ok(())
 }
@@ -760,7 +765,7 @@ pub(crate) fn dispatch(
             let (zone, private) = load(db, ctx, identifier)?;
             let mut result = json!({"HostedZone":zone_view(db,&zone)?});
             if zone["Config"]["PrivateZone"] == true {
-                result["VPCs"] = private["VPCs"].clone()
+                result["VPCs"] = Value::Array(list(&private, "VPCs").iter().map(vpc_reference).collect::<Result<_,_>>()?)
             } else {
                 result["DelegationSet"] = private["DelegationSet"].clone()
             }
@@ -852,13 +857,12 @@ pub(crate) fn dispatch(
             };
             // Associations belong to Route 53. Reading them remains possible
             // while EC2 is unavailable, just like GetHostedZone.
-            let reference = json!({"VPCId":vpc,"VPCRegion":region});
-            let rows = zones(db, ctx)?.into_iter()
-                .filter(|(zone, private)| zone["Config"]["PrivateZone"] == true
-                    && id(text(zone, "Id")) > after.as_str()
-                    && list(private, "VPCs").contains(&reference))
-                .map(|(zone, _)| json!({"HostedZoneId":id(text(&zone,"Id")),"Name":zone["Name"],"Owner":{"OwningAccount":ctx.account}}))
-                .collect::<Vec<_>>();
+            let mut stmt = db.prepare("SELECT zone,name,owner FROM route53_vpc_zones
+                WHERE account=?1 AND region=?2 AND vpc=?3 AND zone>?4 ORDER BY zone LIMIT ?5")?;
+            let rows = stmt.query_map(params![ctx.account,region,vpc,after,max.min(100) as i64+1], |r| {
+                Ok(json!({"HostedZoneId":r.get::<_,String>(0)?,"Name":r.get::<_,String>(1)?,
+                    "Owner":{"OwningAccount":r.get::<_,String>(2)?}}))
+            })?.collect::<Result<Vec<_>,_>>()?;
             let end = rows.len().min(max.min(100) as usize);
             let mut result = json!({"HostedZoneSummaries":rows[..end],"MaxItems":max.to_string()});
             if end < rows.len() {
@@ -1069,9 +1073,61 @@ pub(crate) fn dispatch(
                 )
             }
         }
+        ("POST" | "GET", ["hostedzone", identifier, "authorizevpcassociation"])
+        | ("POST", ["hostedzone", identifier, "deauthorizevpcassociation"]) => {
+            let (zone, _) = load(db, ctx, identifier)?;
+            if zone["Config"]["PrivateZone"] != true {
+                return Err(invalid("VPC association authorizations require a private zone"));
+            }
+            if method == Method::GET {
+                let limit = integer(query, "maxresults", 50, 1000)? as usize;
+                if limit == 0 { return Err(invalid("MaxResults must be positive")); }
+                let (region, vpc) = if let Some(token) = query["nexttoken"].as_str() {
+                    let bad = || Error::new("InvalidPaginationToken", "Invalid VPC authorization token");
+                    let (scope, region, vpc): (String, String, String) = serde_json::from_str(token).map_err(|_| bad())?;
+                    if scope != *identifier || region.is_empty() || vpc.is_empty() { return Err(bad()); }
+                    (region, vpc)
+                } else {
+                    (String::new(), String::new())
+                };
+                let mut stmt = db.prepare_cached("SELECT region,vpc FROM route53_vpc_authorizations
+                    WHERE zone=?1 AND (region,vpc)>(?2,?3) ORDER BY region,vpc LIMIT ?4")?;
+                let mut rows = stmt.query_map(params![identifier, region, vpc, limit as i64 + 1], |r| {
+                    Ok(json!({"VPCRegion":r.get::<_,String>(0)?, "VPCId":r.get::<_,String>(1)?}))
+                })?.collect::<Result<Vec<_>, _>>()?;
+                let mut output = json!({"HostedZoneId":identifier});
+                if rows.len() > limit {
+                    rows.pop();
+                    let last = &rows[limit - 1];
+                    output["NextToken"] = json!(serde_json::to_string(&(identifier,&last["VPCRegion"],&last["VPCId"]))?);
+                }
+                output["VPCs"] = Value::Array(rows);
+                ("ListVPCAssociationAuthorizations", output)
+            } else {
+                let reference = vpc_reference(&input["VPC"])?;
+                let vpc = text(&reference, "VPCId");
+                if vpc.strip_prefix("vpc-").is_none_or(|s| !matches!(s.len(),8|17) || !s.bytes().all(|c|c.is_ascii_hexdigit())) {
+                    return Err(Error::new("InvalidVPCId", "Invalid VPC identifier"));
+                }
+                let key = [*identifier, text(&reference, "VPCRegion"), vpc];
+                if parts[2] == "authorizevpcassociation" {
+                    db.execute("INSERT OR IGNORE INTO route53_vpc_authorizations(zone,region,vpc) VALUES(?1,?2,?3)", key)?;
+                    let count: i64 = db.query_row("SELECT count(*) FROM route53_vpc_authorizations WHERE zone=?1", [identifier], |r| r.get(0))?;
+                    if count > 1000 {
+                        return Err(Error::new("TooManyVPCAssociationAuthorizations", "Too many pending VPC authorizations"));
+                    }
+                    ("CreateVPCAssociationAuthorization", json!({"HostedZoneId":identifier,"VPC":reference}))
+                } else {
+                    if db.execute("DELETE FROM route53_vpc_authorizations WHERE zone=?1 AND region=?2 AND vpc=?3", key)? == 0 {
+                        return Err(missing("VPCAssociationAuthorizationNotFound", "VPC authorization does not exist"));
+                    }
+                    ("DeleteVPCAssociationAuthorization", json!({}))
+                }
+            }
+        }
         ("POST", ["hostedzone", identifier, "associatevpc"])
         | ("POST", ["hostedzone", identifier, "disassociatevpc"]) => {
-            let (zone, mut private) = load(db, ctx, identifier)?;
+            let (zone, mut private, owner) = association_zone(db, identifier)?;
             if zone["Config"]["PrivateZone"] != true {
                 return Err(Error::new(
                     "PublicZoneVPCAssociation",
@@ -1087,25 +1143,34 @@ pub(crate) fn dispatch(
                 vpc_reference(&input["VPC"])?
             };
             let mut vpcs = list(&private, "VPCs");
+            let same = |v: &Value| v["VPCId"] == vpc["VPCId"] && v["VPCRegion"] == vpc["VPCRegion"];
+            let position = vpcs.iter().position(|v| same(v) && (owner == ctx.account || v["Owner"] == ctx.account));
             if adding {
+                if owner != ctx.account && position.is_none() && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM route53_vpc_authorizations WHERE zone=?1 AND region=?2 AND vpc=?3)",
+                    [*identifier, text(&vpc, "VPCRegion"), text(&vpc, "VPCId")], |r| r.get::<_,bool>(0))? {
+                    let mut e = Error::new("NotAuthorizedException","The zone owner has not authorized this VPC");
+                    e.status = StatusCode::UNAUTHORIZED;
+                    return Err(e);
+                }
                 associate_conflict(db, ctx, text(&zone, "Name"), &vpc, text(&zone, "Id"))?;
-                if !vpcs.contains(&vpc) {
-                    vpcs.push(vpc)
+                if position.is_none() {
+                    if vpcs.len() >= 300 {
+                        return Err(Error::new("LimitsExceeded","A private hosted zone supports up to 300 VPCs"));
+                    }
+                    let mut saved = vpc;
+                    if owner != ctx.account { saved["Owner"] = json!(ctx.account); }
+                    vpcs.push(saved);
                 }
             } else {
-                if !vpcs.contains(&vpc) {
-                    return Err(Error::new(
-                        "VPCAssociationNotFound",
-                        "VPC is not associated with this zone",
-                    ));
-                }
+                let index = position.ok_or_else(|| Error::new("VPCAssociationNotFound","VPC is not associated with this zone"))?;
                 if vpcs.len() == 1 {
                     return Err(Error::new(
                         "LastVPCAssociation",
                         "Cannot remove the last VPC association",
                     ));
                 }
-                vpcs.retain(|v| *v != vpc);
+                vpcs.remove(index);
             }
             private["VPCs"] = json!(vpcs);
             save(db, &zone, &private)?;

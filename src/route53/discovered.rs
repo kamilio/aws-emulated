@@ -27,7 +27,7 @@ pub async fn handle(
             match parts.as_slice() {
                 ["hostedzone"] => input.get("VPC"),
                 ["hostedzone", zone, "associatevpc"] => {
-                    let (zone, _) = load(&*store.lock()?, &ctx, zone)?;
+                    let (zone, _, _) = control::association_zone(&*store.lock()?, zone)?;
                     if zone["Config"]["PrivateZone"] == true {
                         Some(&input["VPC"])
                     } else {
