@@ -434,7 +434,7 @@ fn buffer_record(db: &Connection, stream: &Stream, body: &[u8]) -> Result<(), Er
 }
 
 /// Append service-originated bytes in the caller's delivery/acknowledgement transaction.
-#[cfg(any(feature = "sns", feature = "eventbridge", feature = "cloudwatch"))]
+#[cfg(any(feature = "sns", feature = "eventbridge", feature = "cloudwatch", feature = "route53resolver"))]
 pub(crate) fn put_to_arn(
     db: &Connection,
     ctx: &Context,

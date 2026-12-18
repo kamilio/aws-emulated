@@ -1,15 +1,107 @@
 """Resolver query log configuration and VPC association SDK lifecycles."""
+import pytest
+
 from test_rds import client, error
 
 
 GROUP = '/aws/route53resolver/queries'
 ARN = 'arn:aws:logs:us-east-1:000000000000:log-group:' + GROUP
+ROLE = 'arn:aws:iam::000000000000:role/firehose'
 
 
 def create(api, name='queries', **values):
     request = dict(Name=name, CreatorRequestId=name, DestinationArn=ARN)
     request.update(values)
     return api.create_resolver_query_log_config(**request)['ResolverQueryLogConfig']
+
+
+@pytest.mark.parametrize('destination_type', ['s3', 'firehose'])
+def test_query_log_s3_firehose_lifecycle_restart_and_delete(emulator, destination_type):
+    process, endpoint, _ = emulator()
+    api, s3 = client(endpoint, 'route53resolver'), client(endpoint, 's3')
+    bucket = 'resolver-query-logs'
+    s3.create_bucket(Bucket=bucket)
+    destination = 'arn:aws:s3:::' + bucket
+    if destination_type == 'firehose':
+        destination = client(endpoint, 'firehose').create_delivery_stream(
+            DeliveryStreamName='resolver-queries', DeliveryStreamType='DirectPut',
+            ExtendedS3DestinationConfiguration={'RoleARN': ROLE, 'BucketARN': destination})['DeliveryStreamARN']
+    config = create(api, DestinationArn=destination, Tags=[{'Key': 'Destination', 'Value': destination_type}])
+    identifier = config['Id']
+    assert config['DestinationArn'] == destination and config['Status'] == 'CREATED'
+    assert create(api, DestinationArn=destination, Tags=[{'Key': 'Destination', 'Value': destination_type}]) == config
+    assert api.list_resolver_query_log_configs()['ResolverQueryLogConfigs'] == [config]
+    vpc = client(endpoint, 'ec2').create_vpc(CidrBlock='10.96.0.0/16')['Vpc']['VpcId']
+    association = api.associate_resolver_query_log_config(
+        ResolverQueryLogConfigId=identifier, ResourceId=vpc)['ResolverQueryLogConfigAssociation']
+    assert association['Status'] == 'ACTIVE' and association['Error'] == 'NONE'
+    api.tag_resource(ResourceArn=config['Arn'], Tags=[{'Key': 'Destination', 'Value': 'retained'}])
+    error('InvalidRequestException', api.delete_resolver_query_log_config, ResolverQueryLogConfigId=identifier)
+
+    process.kill()
+    process.wait(timeout=10)
+    process, endpoint, _ = emulator()
+    api = client(endpoint, 'route53resolver')
+    assert api.get_resolver_query_log_config(ResolverQueryLogConfigId=identifier)['ResolverQueryLogConfig'] == dict(config, AssociationCount=1)
+    assert api.list_resolver_query_log_config_associations()['ResolverQueryLogConfigAssociations'] == [association]
+    assert api.list_tags_for_resource(ResourceArn=config['Arn'])['Tags'] == [{'Key': 'Destination', 'Value': 'retained'}]
+    api.disassociate_resolver_query_log_config(ResolverQueryLogConfigId=identifier, ResourceId=vpc)
+    assert api.delete_resolver_query_log_config(ResolverQueryLogConfigId=identifier)['ResolverQueryLogConfig']['Status'] == 'DELETING'
+    error('ResourceNotFoundException', api.get_resolver_query_log_config, ResolverQueryLogConfigId=identifier)
+    client(endpoint, 's3').head_bucket(Bucket=bucket)
+    if destination_type == 'firehose':
+        stream = client(endpoint, 'firehose').describe_delivery_stream(DeliveryStreamName='resolver-queries')['DeliveryStreamDescription']
+        assert stream['DeliveryStreamARN'] == destination and stream['DeliveryStreamType'] == 'DirectPut'
+    process.kill()
+    process.wait(timeout=10)
+    _, endpoint, _ = emulator()
+    api = client(endpoint, 'route53resolver')
+    assert api.list_resolver_query_log_configs()['ResolverQueryLogConfigs'] == []
+    assert api.list_resolver_query_log_config_associations()['ResolverQueryLogConfigAssociations'] == []
+
+
+def test_query_log_s3_firehose_destination_validation(emulator):
+    _, endpoint, _ = emulator()
+    api, s3, firehose = [client(endpoint, service) for service in ('route53resolver', 's3', 'firehose')]
+    bucket_arn = 'arn:aws:s3:::resolver-query-logs'
+    stream_arn = 'arn:aws:firehose:us-east-1:000000000000:deliverystream/resolver-queries'
+    for destination, code in [(bucket_arn, 'ResourceNotFoundException'), (stream_arn, 'ResourceNotFoundException')]:
+        error(code, api.create_resolver_query_log_config,
+            Name='queries', CreatorRequestId='queries', DestinationArn=destination)
+    s3.create_bucket(Bucket='resolver-query-logs')
+    firehose.create_delivery_stream(DeliveryStreamName='resolver-queries', DeliveryStreamType='DirectPut',
+        ExtendedS3DestinationConfiguration={'RoleARN': ROLE, 'BucketARN': bucket_arn})
+    for destination in [bucket_arn + '/prefix', bucket_arn.replace('s3:::', 's3:us-east-1::'),
+                        bucket_arn.replace('s3:::', 's3::000000000000:'), stream_arn + '/extra',
+                        stream_arn.replace('deliverystream/', 'stream/')]:
+        error('InvalidParameterException', api.create_resolver_query_log_config,
+            Name='queries', CreatorRequestId='queries', DestinationArn=destination)
+    for scope, values in [('account', {'account': '111122223333'}), ('region', {'region': 'eu-west-1'})]:
+        foreign_bucket = 'resolver-query-logs-' + scope
+        foreign_s3 = client(endpoint, 's3', **values)
+        bucket_config = {'CreateBucketConfiguration': {'LocationConstraint': 'eu-west-1'}} if scope == 'region' else {}
+        foreign_s3.create_bucket(Bucket=foreign_bucket, **bucket_config)
+        foreign_bucket_arn = 'arn:aws:s3:::' + foreign_bucket
+        foreign_role = ROLE.replace('000000000000', values.get('account', '000000000000'))
+        foreign_stream = client(endpoint, 'firehose', **values).create_delivery_stream(
+            DeliveryStreamName='resolver-queries', DeliveryStreamType='DirectPut',
+            ExtendedS3DestinationConfiguration={'RoleARN': foreign_role, 'BucketARN': foreign_bucket_arn})['DeliveryStreamARN']
+        for destination, code in [(foreign_bucket_arn, 'AccessDeniedException'), (foreign_stream, 'InvalidParameterException')]:
+            error(code, api.create_resolver_query_log_config,
+                Name='queries', CreatorRequestId='queries', DestinationArn=destination)
+
+    kinesis = client(endpoint, 'kinesis')
+    kinesis.create_stream(StreamName='resolver-source', ShardCount=1)
+    source = kinesis.describe_stream_summary(StreamName='resolver-source')['StreamDescriptionSummary']['StreamARN']
+    sourced = firehose.create_delivery_stream(
+        DeliveryStreamName='resolver-sourced', DeliveryStreamType='KinesisStreamAsSource',
+        KinesisStreamSourceConfiguration={'KinesisStreamARN': source, 'RoleARN': ROLE},
+        ExtendedS3DestinationConfiguration={'RoleARN': ROLE, 'BucketARN': bucket_arn})['DeliveryStreamARN']
+    error('InvalidParameterException', api.create_resolver_query_log_config,
+        Name='queries', CreatorRequestId='queries', DestinationArn=sourced)
+    assert api.list_resolver_query_log_configs()['ResolverQueryLogConfigs'] == []
+    assert create(api, DestinationArn=bucket_arn)['DestinationArn'] == bucket_arn
+    assert create(api, name='firehose', DestinationArn=stream_arn)['DestinationArn'] == stream_arn
 
 
 def test_query_log_lifecycle_tags_restart_and_delete(emulator):
@@ -170,3 +262,40 @@ def test_query_log_destination_and_vpc_validation(emulator):
     error('ResourceExistsException', api.associate_resolver_query_log_config,
         ResolverQueryLogConfigId=second['Id'], ResourceId=vpc)
     assert api.get_resolver_query_log_config(ResolverQueryLogConfigId=second['Id'])['ResolverQueryLogConfig']['AssociationCount'] == 0
+
+
+def test_query_log_s3_restart_drains_bounded_batches_and_isolates_missing_bucket(emulator):
+    import gzip
+    import json
+    import sqlite3
+    from test_firehose import objects
+
+    process, endpoint, database = emulator()
+    s3 = client(endpoint, 's3')
+    s3.create_bucket(Bucket='healthy-resolver-output')
+    process.kill()
+    process.wait(timeout=10)
+    # Seed a crash boundary after DNS acceptance and before the delivery tick.
+    prefix = 'AWSLogs/000000000000/vpcdnsquerylogs/vpc-one/2026/01/02/'
+    with sqlite3.connect(database) as db:
+        db.executemany("""INSERT INTO resolver_query_batches(account,region,bucket,prefix,message)
+                       VALUES ('000000000000','us-east-1',?,?,?)""",
+                       [('absent-resolver-output', prefix, '{"query_name":"retry.test."}')] +
+                       [('healthy-resolver-output', prefix, json.dumps({'query_name': f'{i}.test.'}))
+                        for i in range(257)])
+    emulator()
+    keys = objects(s3, 'healthy-resolver-output', count=2)
+    batches = []
+    for item in keys:
+        assert item['Key'].startswith(prefix)
+        response = s3.get_object(Bucket='healthy-resolver-output', Key=item['Key'])
+        batches.append([json.loads(line)['query_name']
+                        for line in gzip.decompress(response['Body'].read()).splitlines()])
+    assert sorted(map(len, batches)) == [1, 256]
+    assert {name for batch in batches for name in batch} == {f'{i}.test.' for i in range(257)}
+    s3.create_bucket(Bucket='absent-resolver-output')
+    retry, = objects(s3, 'absent-resolver-output')
+    data = s3.get_object(Bucket='absent-resolver-output', Key=retry['Key'])['Body'].read()
+    assert json.loads(gzip.decompress(data)) == {'query_name': 'retry.test.'}
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT count(*) FROM resolver_query_batches').fetchone() == (0,)

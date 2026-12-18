@@ -962,6 +962,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let app = app.clone();
         tokio::spawn(async move {
             loop {
+                #[cfg(feature = "s3")]
+                if let Err(error) = aws_mock::route53resolver::flush_query_logs(&app.store) {
+                    tracing::warn!(%error, "Resolver query log delivery will retry");
+                }
                 if let Err(error) = aws_mock::route53resolver::recover(&app.store, app.services.as_ref()).await {
                     tracing::warn!(%error, "Resolver network recovery failed");
                 }

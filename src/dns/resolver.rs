@@ -190,7 +190,10 @@ pub(super) async fn domains(
         .collect())
 }
 
-#[cfg(all(feature = "route53resolver", feature = "logs"))]
+#[cfg(all(
+    feature = "route53resolver",
+    any(feature = "logs", feature = "s3", feature = "firehose")
+))]
 pub(super) fn log_query(
     store: &Store,
     account: &str,
@@ -212,38 +215,7 @@ pub(super) fn log_query(
                AND json_extract(a.document,'$.ResourceId')=?3"
         )?.query_row(params![account,vpc.0,vpc.1], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,bool>(2)?))).optional()?
         else { return Ok(()) };
-        let group = arn.trim_end_matches(":*").rsplit(':').next().unwrap();
         let ctx = context(account, vpc);
-        let stream = format!("{}_{}", vpc.1, id);
-        let exists = db.prepare_cached(
-            "SELECT s.id IS NOT NULL FROM logs_groups g LEFT JOIN logs_streams s ON g.id=s.group_id AND s.name=?4
-             WHERE g.account=?1 AND g.region=?2 AND g.name=?3",
-        )?.query_row(params![account, vpc.0, group, stream], |row| row.get::<_,bool>(0)).optional()?;
-        if failed != exists.is_none() {
-            let (status, code, message) = if failed {
-                ("ACTIVE", "NONE", "")
-            } else {
-                (
-                    "FAILED",
-                    "DESTINATION_NOT_FOUND",
-                    "Destination log group was deleted",
-                )
-            };
-            db.execute(
-                "UPDATE resolver_resources SET document=json_set(document,'$.Status',?4,'$.Error',?5,'$.ErrorMessage',?6)
-                 WHERE account=?1 AND region=?2 AND kind='query-log-config-association' AND id=?3",
-                params![account,vpc.0,id,status,code,message],
-            )?;
-        }
-        let Some(exists) = exists else { return Ok(()) };
-        if !exists {
-            crate::logs::dispatch(
-                &db,
-                &ctx,
-                "CreateLogStream",
-                &json!({"logGroupName":group,"logStreamName":stream}),
-            )?;
-        }
         let now = chrono::Utc::now();
         let answers = reply.answers.iter().map(|r| json!({
             "Rdata":r.data.to_string(),"Type":r.record_type().to_string(),"Class":r.dns_class.to_string()
@@ -259,16 +231,79 @@ pub(super) fn log_query(
             event["srcaddr"] = json!(peer.ip().to_string());
             event["srcport"] = json!(peer.port().to_string());
         }
-        crate::logs::dispatch(
-            &db,
-            &ctx,
-            "PutLogEvents",
-            &json!({
-                "logGroupName":group,"logStreamName":stream,
-                "logEvents":[{"timestamp":now.timestamp_millis(),"message":event.to_string()}]
-            }),
-        )?;
-        Ok(())
+        let result = (|| -> Result<(), Error> {
+            match arn.split(':').nth(2) {
+                #[cfg(feature = "s3")]
+                Some("s3") => {
+                    let bucket = arn.rsplit(':').next().unwrap();
+                    crate::s3::destination_bucket(&db, &ctx, bucket)?;
+                    let prefix = format!(
+                        "AWSLogs/{account}/vpcdnsquerylogs/{}/{}/",
+                        vpc.1,
+                        now.format("%Y/%m/%d")
+                    );
+                    db.execute("INSERT INTO resolver_query_batches(account,region,bucket,prefix,message) VALUES(?1,?2,?3,?4,?5)",
+                        params![account,vpc.0,bucket,prefix,event.to_string()])?;
+                }
+                #[cfg(feature = "firehose")]
+                Some("firehose") => {
+                    crate::firehose::put_to_arn(&db, &ctx, &arn, format!("{event}\n").as_bytes())?;
+                }
+                #[cfg(feature = "logs")]
+                Some("logs") => {
+                    let group = arn.trim_end_matches(":*").rsplit(':').next().unwrap();
+                    let stream = format!("{}_{}", vpc.1, id);
+                    let exists = db.prepare_cached(
+                        "SELECT s.id IS NOT NULL FROM logs_groups g LEFT JOIN logs_streams s ON g.id=s.group_id AND s.name=?4
+                         WHERE g.account=?1 AND g.region=?2 AND g.name=?3",
+                    )?.query_row(params![account, vpc.0, group, stream], |row| row.get::<_,bool>(0)).optional()?
+                        .ok_or_else(|| Error::new("ResourceNotFoundException","Missing log group"))?;
+                    if !exists {
+                        crate::logs::dispatch(
+                            &db,
+                            &ctx,
+                            "CreateLogStream",
+                            &json!({"logGroupName":group,"logStreamName":stream}),
+                        )?;
+                    }
+                    crate::logs::dispatch(
+                        &db,
+                        &ctx,
+                        "PutLogEvents",
+                        &json!({
+                            "logGroupName":group,"logStreamName":stream,
+                            "logEvents":[{"timestamp":now.timestamp_millis(),"message":event.to_string()}]
+                        }),
+                    )?;
+                }
+                _ => {
+                    return Err(Error::unsupported(
+                        "Query logging destination module missing",
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if failed != result.is_err() {
+            let (status, code, message) = match &result {
+                Ok(()) => ("ACTIVE", "NONE", ""),
+                Err(e) => (
+                    "FAILED",
+                    match e.code.as_str() {
+                        "ResourceNotFoundException" | "NoSuchBucket" => "DESTINATION_NOT_FOUND",
+                        "AccessDenied" => "ACCESS_DENIED",
+                        _ => "INTERNAL_SERVICE_ERROR",
+                    },
+                    e.message.as_str(),
+                ),
+            };
+            db.execute(
+                "UPDATE resolver_resources SET document=json_set(document,'$.Status',?4,'$.Error',?5,'$.ErrorMessage',?6)
+                 WHERE account=?1 AND region=?2 AND kind='query-log-config-association' AND id=?3",
+                params![account,vpc.0,id,status,code,message],
+            )?;
+        }
+        result
     };
     if let Err(error) = deliver() {
         tracing::warn!(code=%error.code, "Resolver query log delivery failed");
@@ -477,6 +512,127 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(events().as_array().unwrap().len(), 1);
+        }
+        #[cfg(all(feature = "s3", feature = "firehose"))]
+        {
+            use axum::http::Method;
+            use std::io::Read;
+            let ctx = Context {
+                endpoint: "http://127.0.0.1".into(),
+                ..ctx.clone()
+            };
+            let s3 = |method: Method, path: &str| {
+                let response = crate::s3::handle(
+                    &store,
+                    &ctx,
+                    &method,
+                    &path.parse().unwrap(),
+                    &Default::default(),
+                    Default::default(),
+                );
+                assert!(
+                    response.status().is_success(),
+                    "{method} {path}: {}",
+                    response.status()
+                );
+                response.into_body()
+            };
+            let bucket = "arn:aws:s3:::resolver-output";
+            drop(s3(Method::PUT, "/resolver-output"));
+            let stream = crate::firehose::handle(&store,&ctx,"CreateDeliveryStream",&json!({
+                "DeliveryStreamName":"resolver-stream","ExtendedS3DestinationConfiguration":{
+                    "RoleARN":"arn:aws:iam::000000000000:role/firehose","BucketARN":bucket,"Prefix":"forwarded/",
+                    "BufferingHints":{"IntervalInSeconds":0,"SizeInMBs":1}
+                }
+            })).unwrap();
+            for (name, target) in [
+                ("direct", bucket),
+                ("stream", stream["DeliveryStreamARN"].as_str().unwrap()),
+            ] {
+                let config = crate::route53resolver::handle(
+                    &store,
+                    &ctx,
+                    "CreateResolverQueryLogConfig",
+                    &json!({"CreatorRequestId":name,"Name":name,"DestinationArn":target}),
+                    None,
+                )
+                .await
+                .unwrap();
+                let binding = json!({"ResolverQueryLogConfigId":config["ResolverQueryLogConfig"]["Id"],"ResourceId":"vpc-one"});
+                crate::route53resolver::handle(
+                    &store,
+                    &ctx,
+                    "AssociateResolverQueryLogConfig",
+                    &binding,
+                    None,
+                )
+                .await
+                .unwrap();
+                for _ in 0..2 {
+                    udp.send(&bytes).await.unwrap();
+                    let length =
+                        tokio::time::timeout(Duration::from_secs(3), udp.recv(&mut buffer))
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    assert_eq!(
+                        Message::from_vec(&buffer[..length]).unwrap().answers,
+                        reply.answers
+                    );
+                }
+                crate::route53resolver::handle(
+                    &store,
+                    &ctx,
+                    "DisassociateResolverQueryLogConfig",
+                    &binding,
+                    None,
+                )
+                .await
+                .unwrap();
+                let prefix = if name == "direct" {
+                    // A failed destination write must leave both records queued.
+                    drop(s3(Method::DELETE, "/resolver-output"));
+                    assert_eq!(crate::route53resolver::flush_query_logs(&store).unwrap(), 0);
+                    drop(s3(Method::PUT, "/resolver-output"));
+                    assert_eq!(crate::route53resolver::flush_query_logs(&store).unwrap(), 2);
+                    assert_eq!(crate::route53resolver::flush_query_logs(&store).unwrap(), 0);
+                    "AWSLogs/000000000000/vpcdnsquerylogs/vpc-one/"
+                } else {
+                    assert_eq!(crate::firehose::tick(&store).unwrap(), 2);
+                    "forwarded/"
+                };
+                let key: String = store
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT key FROM s3_objects WHERE bucket='resolver-output' AND key LIKE ?1",
+                        [format!("{prefix}%")],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let body = axum::body::to_bytes(
+                    s3(Method::GET, &format!("/resolver-output/{key}")),
+                    65536,
+                )
+                .await
+                .unwrap();
+                let mut data = String::new();
+                if name == "direct" {
+                    flate2::read::GzDecoder::new(&body[..])
+                        .read_to_string(&mut data)
+                        .unwrap();
+                } else {
+                    data = String::from_utf8(body.to_vec()).unwrap();
+                }
+                assert_eq!(data.lines().count(), 2);
+                for line in data.lines() {
+                    let entry: Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(entry["query_name"], "app.scoped.internal.");
+                    assert_eq!(entry["answers"][0]["Rdata"], "192.0.2.80");
+                    assert_eq!(entry["transport"], "UDP");
+                    assert_eq!(entry["vpc_id"], "vpc-one");
+                }
+            }
         }
         assert_eq!(
             domains(

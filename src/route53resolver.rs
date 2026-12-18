@@ -1,6 +1,10 @@
 //! Regional Route 53 Resolver resources, DNS rules and independently owned endpoints.
 mod endpoints;
 mod query_logs;
+#[cfg(feature = "s3")]
+mod query_s3;
+#[cfg(feature = "s3")]
+pub use query_s3::flush_query_logs;
 pub mod dns;
 pub mod wire;
 use crate::{Context, Error, Store, discovery::Discovery};
@@ -11,6 +15,10 @@ use sha2::{Digest, Sha256};
 pub use wire::router;
 
 pub(crate) fn schema(db: &Connection) -> Result<(), Error> {
+    #[cfg(feature = "s3")]
+    db.execute_batch("CREATE TABLE IF NOT EXISTS resolver_query_batches(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT, region TEXT, bucket TEXT, prefix TEXT, message TEXT);
+        CREATE INDEX IF NOT EXISTS resolver_batch_prefix ON resolver_query_batches(account,region,bucket,prefix,id);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS resolver_resources(
         account TEXT NOT NULL,region TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,
         document TEXT NOT NULL,tags TEXT NOT NULL DEFAULT '{}',request TEXT NOT NULL DEFAULT '{}',

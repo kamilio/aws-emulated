@@ -352,7 +352,7 @@ pub async fn resolve_discovered(
             reply
         }
     };
-    #[cfg(all(feature = "route53resolver", feature = "logs"))]
+    #[cfg(all(feature = "route53resolver", any(feature = "logs", feature = "s3", feature = "firehose")))]
     resolver::log_query(store, account, vpc, &request.queries[0], &reply, tcp, None);
     reply.metadata.authoritative = false;
     reply.metadata.recursion_available = true;

@@ -359,7 +359,7 @@ pub(super) async fn answer(
             reply
         }
     };
-    #[cfg(all(feature = "route53resolver", feature = "logs"))]
+    #[cfg(all(feature = "route53resolver", any(feature = "logs", feature = "s3", feature = "firehose")))]
     super::resolver::log_query(store, account, vpc, &request.queries[0], &reply, tcp, Some(_peer));
     reply.metadata.recursion_desired = request.metadata.recursion_desired;
     if request.edns.is_some() && reply.edns.is_none() {

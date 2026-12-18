@@ -23,45 +23,117 @@ pub(super) fn handle(
             if parts.len() != 6 || parts[0] != "arn" || destination.len() > 600 {
                 return Err(invalid("Invalid DestinationArn"));
             }
-            if matches!(parts[2], "s3" | "firehose" | "kinesis") {
-                return Err(Error::unsupported("S3 and Firehose query log destinations"));
+            if parts[1] != ctx.partition() {
+                return Err(invalid("Invalid DestinationArn partition"));
             }
-            if parts[1] != ctx.partition()
-                || parts[2] != "logs"
-                || parts[3] != ctx.region
-                || parts[4] != ctx.account
-            {
-                return Err(invalid(
-                    "DestinationArn must identify a CloudWatch Logs group in this account and region",
-                ));
-            }
-            let group = parts[5]
-                .strip_prefix("log-group:")
-                .ok_or_else(|| invalid("DestinationArn must identify a CloudWatch Logs group"))?;
-            let group = group.strip_suffix(":*").unwrap_or(group);
-            if group.is_empty()
-                || group.len() > 512
-                || !group
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-_/#".contains(&b))
-            {
-                return Err(invalid("Invalid destination log group name"));
-            }
+            let resource = match parts[2] {
+                "logs" => {
+                    if parts[3] != ctx.region || parts[4] != ctx.account {
+                        return Err(invalid(
+                            "DestinationArn must identify a CloudWatch Logs group in this account and region",
+                        ));
+                    }
+                    let group = parts[5].strip_prefix("log-group:").ok_or_else(|| {
+                        invalid("DestinationArn must identify a CloudWatch Logs group")
+                    })?;
+                    let group = group.strip_suffix(":*").unwrap_or(group);
+                    if group.is_empty()
+                        || group.len() > 512
+                        || !group
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-_/#".contains(&b))
+                    {
+                        return Err(invalid("Invalid destination log group name"));
+                    }
+                    group
+                }
+                "s3" => {
+                    if !parts[3].is_empty()
+                        || !parts[4].is_empty()
+                        || parts[5].is_empty()
+                        || parts[5].contains(['/', ':'])
+                    {
+                        return Err(invalid("DestinationArn must identify an S3 bucket"));
+                    }
+                    parts[5]
+                }
+                "firehose" => {
+                    if parts[3] != ctx.region || parts[4] != ctx.account {
+                        return Err(invalid(
+                            "DestinationArn must identify a Firehose stream in this account and region",
+                        ));
+                    }
+                    let stream = parts[5].strip_prefix("deliverystream/").ok_or_else(|| {
+                        invalid("DestinationArn must identify a Firehose delivery stream")
+                    })?;
+                    if stream.is_empty()
+                        || stream.len() > 64
+                        || !stream
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    {
+                        return Err(invalid("Invalid destination delivery stream name"));
+                    }
+                    stream
+                }
+                "kinesis" => return Err(Error::unsupported("Kinesis query log destinations")),
+                _ => return Err(invalid("Unsupported DestinationArn service")),
+            };
             let parsed_tags = tags(input.get("Tags"), "InvalidParameterException")?;
             let request = selected(input, &["Name", "DestinationArn"]);
             if let Some(doc) = replay(db, ctx, "resolver-query-log-config", input, &request)? {
                 return Ok(json!({"ResolverQueryLogConfig":doc}));
             }
-            if !cfg!(feature = "logs") {
-                return Err(Error::unsupported(
-                    "Resolver query logging requires local CloudWatch Logs",
-                ));
-            }
-            if !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM logs_groups WHERE account=?1 AND region=?2 AND name=?3)",
-                params![ctx.account, ctx.region, group], |row| row.get::<_,bool>(0),
-            )? {
-                return Err(missing());
+            match parts[2] {
+                "logs" => {
+                    if !cfg!(feature = "logs") {
+                        return Err(Error::unsupported(
+                            "Resolver query logging requires local CloudWatch Logs",
+                        ));
+                    }
+                    if !db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM logs_groups WHERE account=?1 AND region=?2 AND name=?3)",
+                        params![ctx.account, ctx.region, resource], |row| row.get::<_,bool>(0),
+                    )? {
+                        return Err(missing());
+                    }
+                }
+                "s3" => {
+                    #[cfg(feature = "s3")]
+                    crate::s3::destination_bucket(db, ctx, resource).map_err(|e| {
+                        match e.code.as_str() {
+                            "NoSuchBucket" => missing(),
+                            "AccessDenied" => Error::new("AccessDeniedException", e.message),
+                            _ => e,
+                        }
+                    })?;
+                    #[cfg(not(feature = "s3"))]
+                    return Err(Error::unsupported(
+                        "Resolver query logging requires local S3",
+                    ));
+                }
+                "firehose" => {
+                    #[cfg(feature = "firehose")]
+                    {
+                        let stream = crate::firehose::dispatch(
+                            db,
+                            ctx,
+                            "DescribeDeliveryStream",
+                            &json!({"DeliveryStreamName":resource}),
+                        )?;
+                        if stream["DeliveryStreamDescription"]["DeliveryStreamType"] != "DirectPut"
+                        {
+                            return Err(invalid(
+                                "Resolver query logging requires a DirectPut delivery stream",
+                            ));
+                        }
+                    }
+                    #[cfg(not(feature = "firehose"))]
+                    return Err(Error::unsupported(
+                        "Resolver query logging requires local Firehose",
+                    ));
+                }
+                _ => unreachable!(),
             }
             let id = id("rqlc");
             let doc = json!({"Id":id,"Arn":arn(ctx,"resolver-query-log-config",&id),
