@@ -156,3 +156,33 @@ def test_latency_health_prefers_nearest_available_region_on_udp_tcp_and_api(emul
         for tcp in (False, True):
             assert values(query(host, port, name, tcp=tcp)) == {expected}
         assert api.test_dns_answer(HostedZoneId=zone, RecordName=name, RecordType='A')['RecordData'] == [expected]
+
+
+def test_geoproximity_local_zone_groups_health_and_bias(emulator):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='groups')['HostedZone']['Id']
+    alarm(cloudwatch(endpoint))
+    check = create(api, Disabled=True)['Id']
+    # The two Atlanta groups share a city. Bias selects the second while healthy.
+    locations = [
+        dict(EndpointReference='first', Location=dict(Type='LocalZone',
+             LocationName='aws:route53:us-east-1-atl-1a')),
+        dict(EndpointReference='second', Location=dict(Type='LocalZone',
+             LocationName='aws:route53:us-east-1-atl-2b'), Bias=50, HealthCheck=check)]
+    doc = dict(AWSPolicyFormatVersion='2023-05-09', RecordType='A', StartRule='geo',
+               Endpoints={'first': {'Type': 'value', 'Value': '192.0.2.1'},
+                          'second': {'Type': 'value', 'Value': '192.0.2.2'}},
+               Rules={'geo': {'RuleType': 'geoproximity', 'GeoproximityLocations': locations}})
+    policy = api.create_traffic_policy(Name='groups', Document=json.dumps(doc))['TrafficPolicy']
+    instance(api, zone, policy)
+    rows = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    assert {row['GeoProximityLocation']['LocalZoneGroup'] for row in rows
+            if 'GeoProximityLocation' in row} == {'us-east-1-atl-1', 'us-east-1-atl-2'}
+    for inverted, expected in [(False, '192.0.2.2'), (True, '192.0.2.1'), (False, '192.0.2.2')]:
+        api.update_health_check(HealthCheckId=check, Inverted=inverted)
+        for tcp in (False, True):
+            assert values(query(host, port, 'app.traffic.test', tcp=tcp)) == {expected}
+    locations[1]['Location']['LocationName'] = 'aws:route53:us-east-1-atl-1a'
+    error('InvalidTrafficPolicyDocument', api.create_traffic_policy_version,
+          Id=policy['Id'], Document=json.dumps(doc))

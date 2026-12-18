@@ -64,6 +64,61 @@ def test_route53_latency_records_regions_updates_aliases_and_rollback(emulator):
     api.delete_hosted_zone(Id=zone)
 
 
+def test_route53_geoproximity_records_bias_validation_and_restart(emulator):
+    process, endpoint, _ = emulator()
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='proximity.test', CallerReference='proximity')['HostedZone']['Id']
+    near = {**record('app.proximity.test'), 'SetIdentifier': 'near',
+        'GeoProximityLocation': {'Coordinates': {'Latitude': '40', 'Longitude': '-77'}}}
+    far = {**record('app.proximity.test', values=('192.0.2.20',)), 'SetIdentifier': 'far',
+        'GeoProximityLocation': {'Coordinates': {'Latitude': '41', 'Longitude': '-77'}, 'Bias': 99}}
+    change(api, zone, ('CREATE', near), ('CREATE', far))
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=near['Name'], RecordType='A')['RecordData'] == ['192.0.2.20']
+    far['GeoProximityLocation']['Bias'] = -99
+    change(api, zone, ('UPSERT', far))
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=near['Name'], RecordType='A')['RecordData'] == ['192.0.2.10']
+    before = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    assert next(r for r in before if r.get('SetIdentifier') == 'far')['GeoProximityLocation'] == far['GeoProximityLocation']
+    marker = record('rollback.proximity.test')
+    invalid = [
+        {**near, 'SetIdentifier': 'duplicate'},
+        {**near, 'GeoProximityLocation': {'Coordinates': {'Latitude': '91', 'Longitude': '0'}}},
+        {**near, 'GeoProximityLocation': {'Coordinates': {'Latitude': '0', 'Longitude': '-181'}}},
+        {**near, 'GeoProximityLocation': {'Coordinates': {'Latitude': 'NaN', 'Longitude': '0'}}},
+        {**near, 'GeoProximityLocation': {'AWSRegion': 'invalid-region'}},
+        {**near, 'GeoProximityLocation': {'AWSRegion': 'us-east-1', 'Coordinates': {'Latitude': '0', 'Longitude': '0'}}},
+        {**near, 'GeoProximityLocation': {'AWSRegion': 'us-east-1', 'Bias': 100}},
+        {**near, 'GeoProximityLocation': {'LocalZoneGroup': 'us-east-1-unknown-1'}},
+        {key: value for key, value in near.items() if key != 'SetIdentifier'},
+        {**near, 'Weight': 1},
+        {**near, 'Failover': 'PRIMARY'},
+        {**near, 'Region': 'us-east-1'},
+        {**near, 'MultiValueAnswer': True},
+        {**near, 'GeoLocation': {'CountryCode': 'US'}},
+        {**near, 'CidrRoutingConfig': {'CollectionId': 'missing', 'LocationName': '*'}},
+        record(near['Name']),
+    ]
+    for entry in invalid:
+        error('InvalidChangeBatch', lambda: change(api, zone, ('CREATE', marker), ('UPSERT', entry)))
+        assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] == before
+    error('InvalidChangeBatch', lambda: change(api, zone, ('DELETE', {**far,
+        'GeoProximityLocation': {**far['GeoProximityLocation'], 'Bias': 0}})))
+    regional = {**record('region.proximity.test', values=('192.0.2.30',)), 'SetIdentifier': 'region',
+        'GeoProximityLocation': {'AWSRegion': 'us-east-1'}}
+    alias = {'Name': 'alias.proximity.test', 'Type': 'A', 'SetIdentifier': 'alias',
+        'GeoProximityLocation': {'AWSRegion': 'us-east-1'},
+        'AliasTarget': {'HostedZoneId': zone.split('/')[-1], 'DNSName': regional['Name'], 'EvaluateTargetHealth': False}}
+    change(api, zone, ('CREATE', regional), ('CREATE', alias))
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=alias['Name'], RecordType='A')['RecordData'] == ['192.0.2.30']
+    process.terminate(); process.wait(timeout=10)
+    emulator()
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=near['Name'], RecordType='A')['RecordData'] == ['192.0.2.10']
+    change(api, zone, ('DELETE', near))
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName=far['Name'], RecordType='A')['RecordData'] == ['192.0.2.20']
+    change(api, zone, ('DELETE', far), ('DELETE', alias), ('DELETE', regional))
+    api.delete_hosted_zone(Id=zone)
+
+
 def test_route53_zones_records_tags_global_scope_restart_and_delete(emulator):
     process,endpoint,_=emulator();api=client(endpoint)
     response=api.create_hosted_zone(Name='Example.TEST',CallerReference='first-zone',HostedZoneConfig={'Comment':'local & persistent'})

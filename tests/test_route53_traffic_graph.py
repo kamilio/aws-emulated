@@ -213,3 +213,124 @@ def test_nested_policy_at_record_batch_limit_and_oversized_update_rollback(emula
     assert values(query(host, port, 'app.traffic.test')) == {'192.0.2.1'}
     api.delete_traffic_policy_instance(Id=item['Id'])
     assert api.get_hosted_zone(Id=zone)['HostedZone']['ResourceRecordSetCount'] == 2
+
+
+@pytest.mark.parametrize('version', ['2015-10-01', '2023-05-09'])
+@pytest.mark.parametrize('nested', [False, True])
+def test_geoproximity_bias_selection_materialization_and_lifecycle(emulator, version, nested):
+    _, endpoint, _, host, port = start(emulator)
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='proximity')['HostedZone']['Id']
+    before = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    locations = [
+        {'EndpointReference': 'near', 'Latitude': '40', 'Longitude': '-77'},
+        {'EndpointReference': 'far', 'Latitude': '42', 'Longitude': '-77', 'Bias': '0'}]
+    if version == '2023-05-09':
+        for location in locations:
+            location['Location'] = {'Type': 'Coordinate', 'Latitude': location.pop('Latitude'),
+                                    'Longitude': location.pop('Longitude')}
+    doc = dict(AWSPolicyFormatVersion=version, RecordType='A', StartRule='proximity',
+               Endpoints={'near': {'Type': 'value', 'Value': '192.0.2.1'},
+                          'far': {'Type': 'value', 'Value': '192.0.2.2'}},
+               Rules={'proximity': {'RuleType': 'geoproximity', 'GeoproximityLocations': locations}})
+    if nested:
+        locations[1].pop('EndpointReference')
+        locations[1]['RuleReference'] = 'child'
+        doc['Rules']['child'] = {'RuleType': 'weighted', 'Items': [
+            {'EndpointReference': 'far', 'Weight': 1}]}
+    policy = api.create_traffic_policy(Name='proximity', Document=json.dumps(doc))['TrafficPolicy']
+    item = instance(api, zone, policy)['TrafficPolicyInstance']
+    rows = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    managed = [row for row in rows if row.get('TrafficPolicyInstanceId') == item['Id']]
+    assert len(managed) == (3 if nested else 2)
+    parents = [row for row in managed if row['Name'] == 'app.traffic.test.']
+    assert len(parents) == 2
+    assert len({row['SetIdentifier'] for row in parents}) == 2
+    assert {row['GeoProximityLocation']['Coordinates']['Latitude'] for row in parents} == {'40', '42'}
+    assert all(row['GeoProximityLocation']['Coordinates']['Longitude'] == '-77' for row in parents)
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName='app.traffic.test',
+                               RecordType='A')['RecordData'] == ['192.0.2.1']
+    # From the local origin (39, -77), a bias of 80 makes the farther endpoint win.
+    locations[1]['Bias'] = '80'
+    api.create_traffic_policy_version(Id=policy['Id'], Document=json.dumps(doc))
+    assert values(query(host, port, 'app.traffic.test')) == {'192.0.2.1'}
+    api.update_traffic_policy_instance(Id=item['Id'], TTL=91,
+                                      TrafficPolicyId=policy['Id'], TrafficPolicyVersion=2)
+    for tcp in [False, True]:
+        answer = query(host, port, 'app.traffic.test', tcp=tcp)
+        assert answer.rcode() == dns.rcode.NOERROR
+        assert values(answer) == {'192.0.2.2'}
+        assert all(rrset.ttl == 91 for rrset in answer.answer)
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName='app.traffic.test',
+                               RecordType='A')['RecordData'] == ['192.0.2.2']
+    rows = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    far = next(row for row in rows if row.get('GeoProximityLocation', {}).get('Bias') == 80)
+    if nested:
+        child = next(row for row in rows if row['Name'] == far['AliasTarget']['DNSName'])
+        assert child['ResourceRecords'] == [{'Value': '192.0.2.2'}]
+        assert child['Weight'] == 1
+    else:
+        assert far['ResourceRecords'] == [{'Value': '192.0.2.2'}]
+    api.delete_traffic_policy_instance(Id=item['Id'])
+    assert api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets'] == before
+    for policy_version in [1, 2]:
+        api.delete_traffic_policy(Id=policy['Id'], Version=policy_version)
+    assert api.list_traffic_policies()['TrafficPolicySummaries'] == []
+
+
+@pytest.mark.parametrize('version', ['2015-10-01', '2023-05-09'])
+def test_geoproximity_region_materialization(emulator, version):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='proximity-region')['HostedZone']['Id']
+    locations = [{'EndpointReference': 'west', 'Region': 'aws:route53:us-west-2', 'Bias': '-99'},
+                 {'EndpointReference': 'east', 'Region': 'aws:route53:us-east-1', 'Bias': '99'}]
+    if version == '2023-05-09':
+        for location in locations:
+            location['Location'] = {'Type': 'Region', 'LocationName': location.pop('Region')}
+    doc = dict(AWSPolicyFormatVersion=version, RecordType='A', StartRule='proximity',
+               Endpoints={'east': {'Type': 'value', 'Value': '192.0.2.1'},
+                          'west': {'Type': 'value', 'Value': '192.0.2.2'}},
+               Rules={'proximity': {'RuleType': 'geoproximity', 'GeoproximityLocations': locations}})
+    policy = api.create_traffic_policy(Name='regions', Document=json.dumps(doc))['TrafficPolicy']
+    item = instance(api, zone, policy)['TrafficPolicyInstance']
+    rows = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    managed = [row for row in rows if row.get('TrafficPolicyInstanceId') == item['Id']]
+    assert len(managed) == 2
+    assert {row['GeoProximityLocation']['AWSRegion'] for row in managed} == {'us-east-1', 'us-west-2'}
+    assert {row['GeoProximityLocation']['Bias'] for row in managed} == {-99, 99}
+    assert api.test_dns_answer(HostedZoneId=zone, RecordName='app.traffic.test',
+                               RecordType='A')['RecordData'] == ['192.0.2.1']
+
+
+@pytest.mark.parametrize('version', ['2015-10-01', '2023-05-09'])
+@pytest.mark.parametrize('location', [
+    {},
+    {'Region': 'aws:route53:invalid-region'},
+    {'Latitude': '91', 'Longitude': '0'},
+    {'Latitude': '0', 'Longitude': '-181'},
+    {'Latitude': 'NaN', 'Longitude': '0'},
+    {'Latitude': '40'},
+    {'Latitude': '40', 'Longitude': '-77', 'Bias': '100'},
+    {'Latitude': '40', 'Longitude': '-77', 'Bias': '-100'},
+    {'Latitude': '40', 'Longitude': '-77', 'Bias': '1.5'},
+], ids=['missing-location', 'unknown-region', 'latitude-range', 'longitude-range',
+        'non-finite-coordinate', 'missing-longitude', 'bias-high', 'bias-low', 'bias-fraction'])
+def test_invalid_geoproximity_locations_leave_no_policy(emulator, version, location):
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    location = dict(location, EndpointReference='target')
+    if version == '2023-05-09':
+        if 'Region' in location:
+            location['Location'] = {'Type': 'Region', 'LocationName': location.pop('Region')}
+        elif 'Latitude' in location:
+            location['Location'] = {'Type': 'Coordinate', 'Latitude': location.pop('Latitude')}
+            if 'Longitude' in location:
+                location['Location']['Longitude'] = location.pop('Longitude')
+    doc = dict(AWSPolicyFormatVersion=version, RecordType='A', StartRule='proximity',
+               Endpoints={'target': {'Type': 'value', 'Value': '192.0.2.1'}},
+               Rules={'proximity': {'RuleType': 'geoproximity', 'GeoproximityLocations': [location]}})
+    error('InvalidTrafficPolicyDocument', api.create_traffic_policy,
+          Name='invalid-proximity', Document=json.dumps(doc))
+    assert api.list_traffic_policies()['TrafficPolicySummaries'] == []
+    assert api.get_traffic_policy_instance_count()['TrafficPolicyInstanceCount'] == 0

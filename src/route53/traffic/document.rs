@@ -85,6 +85,7 @@ pub(super) fn compile(
             .ok_or_else(|| bad("Missing RuleType"))?;
         let fields: &[&str] = match policy {
             "latency" => &["RuleType", "Regions"],
+            "geoproximity" => &["RuleType", "GeoproximityLocations"],
             "failover" => &["RuleType", "Primary", "Secondary"],
             "multivalue" if kind == "CNAME" => {
                 return Err(bad("Multivalue CNAME is not supported"));
@@ -101,12 +102,16 @@ pub(super) fn compile(
         let items: Vec<_> = if policy == "failover" {
             vec![&rule["Primary"], &rule["Secondary"]]
         } else {
-            rule[if policy == "latency" { "Regions" } else { "Items" }]
-                .as_array()
-                .filter(|items| (1..=100).contains(&items.len()))
-                .ok_or_else(|| bad("Rules require 1 to 100 items"))?
-                .iter()
-                .collect()
+            rule[match policy {
+                "latency" => "Regions",
+                "geoproximity" => "GeoproximityLocations",
+                _ => "Items",
+            }]
+            .as_array()
+            .filter(|items| (1..=100).contains(&items.len()))
+            .ok_or_else(|| bad("Rules require 1 to 100 items"))?
+            .iter()
+            .collect()
         };
         let mut regions = std::collections::BTreeSet::new();
         for (i, item) in items.into_iter().enumerate() {
@@ -114,7 +119,18 @@ pub(super) fn compile(
                 v.keys().any(|k| match k.as_str() {
                     "EndpointReference" | "HealthCheck" => false,
                     "RuleReference" => policy == "multivalue",
-                    "Region" => policy != "latency",
+                    "Region" => {
+                        policy != "latency"
+                            && !(policy == "geoproximity"
+                                && doc["AWSPolicyFormatVersion"] == "2015-10-01")
+                    }
+                    "Latitude" | "Longitude" => {
+                        policy != "geoproximity" || doc["AWSPolicyFormatVersion"] != "2015-10-01"
+                    }
+                    "Location" => {
+                        policy != "geoproximity" || doc["AWSPolicyFormatVersion"] != "2023-05-09"
+                    }
+                    "Bias" => policy != "geoproximity",
                     "Weight" => policy != "weighted",
                     "EvaluateTargetHealth" => policy == "multivalue",
                     _ => true,
@@ -176,6 +192,16 @@ pub(super) fn compile(
                     record["Region"] = json!(region);
                 }
                 "multivalue" => record["MultiValueAnswer"] = json!(true),
+                "geoproximity" => {
+                    let location =
+                        proximity_location(item, doc["AWSPolicyFormatVersion"] == "2023-05-09")?;
+                    if rows.iter().any(|row: &Value| {
+                        proximity::same_location(&row["GeoProximityLocation"], &location)
+                    }) {
+                        return Err(bad("Geoproximity destinations require distinct locations"));
+                    }
+                    record["GeoProximityLocation"] = location;
+                }
                 _ => {
                     if item["Weight"].as_u64().is_none_or(|v| v > 255) {
                         return Err(bad("Weight must be an integer between 0 and 255"));
@@ -228,6 +254,60 @@ pub(super) fn compile(
         }
     }
     Ok(result)
+}
+
+fn proximity_location(item: &Value, modern: bool) -> Result<Value, Error> {
+    let mut location = json!({});
+    if modern {
+        let source = &item["Location"];
+        let fields: &[&str] = match source["Type"].as_str() {
+            Some("Region" | "LocalZone") => &["Type", "LocationName"],
+            Some("Coordinate") => &["Type", "Latitude", "Longitude"],
+            _ => return Err(bad("Invalid geoproximity Location Type")),
+        };
+        if source
+            .as_object()
+            .is_none_or(|v| v.keys().any(|k| !fields.contains(&k.as_str())))
+        {
+            return Err(bad("Invalid geoproximity Location fields"));
+        }
+        if source["Type"] == "Coordinate" {
+            location["Coordinates"] =
+                json!({"Latitude":source["Latitude"],"Longitude":source["Longitude"]});
+        } else {
+            let name = source["LocationName"]
+                .as_str()
+                .and_then(|v| v.strip_prefix("aws:route53:"))
+                .ok_or_else(|| bad("LocationName must start with aws:route53:"))?;
+            if source["Type"] == "Region" {
+                location["AWSRegion"] = json!(name);
+            } else {
+                let group = match name {
+                    "us-east-1-atl-2b" | "us-west-2-lax-1b" => &name[..name.len() - 1],
+                    _ => name
+                        .strip_suffix('a')
+                        .ok_or_else(|| bad("Invalid LocalZone LocationName"))?,
+                };
+                location["LocalZoneGroup"] = json!(group);
+            }
+        }
+    } else {
+        if let Some(region) = item.get("Region") {
+            let region = region
+                .as_str()
+                .and_then(|v| v.strip_prefix("aws:route53:"))
+                .ok_or_else(|| bad("Region must start with aws:route53:"))?;
+            location["AWSRegion"] = json!(region);
+        }
+        if item.get("Latitude").is_some() || item.get("Longitude").is_some() {
+            location["Coordinates"] =
+                json!({"Latitude":item["Latitude"],"Longitude":item["Longitude"]});
+        }
+    }
+    if let Some(bias) = item.get("Bias") {
+        location["Bias"] = bias.clone();
+    }
+    proximity::canonical(&location).map_err(|e| bad(e.message))
 }
 
 // Bound both traversal and the longest path through shared subgraphs to the DNS alias limit.

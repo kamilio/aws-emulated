@@ -149,7 +149,8 @@ impl Resolver<'_> {
                 } else if target == "*" {
                     routed.entry(key).or_insert(record);
                 }
-            } else if record.get("Region").is_some()
+            } else if record.get("GeoProximityLocation").is_some()
+                || record.get("Region").is_some()
                 || record.get("Weight").is_some()
                 || record.get("Failover").is_some()
                 || record["MultiValueAnswer"] == true
@@ -197,17 +198,21 @@ impl Resolver<'_> {
                 records.push(group.swap_remove(primary.unwrap_or(0)));
                 continue;
             }
-            if group[0].get("Region").is_some() {
-                // Prefer the local region, then the closest healthy regional center.
+            if group[0].get("Region").is_some() || group[0].get("GeoProximityLocation").is_some() {
                 let (lat, lon) = region_center(self.region).unwrap_or((39.0, -77.0));
                 let nearest = group.into_iter().min_by_key(|record| {
+                    let location = &record["GeoProximityLocation"];
                     let region = text(record, "Region");
-                    let (a, b) = region_center(region).unwrap_or((lat, lon));
-                    // Haversine is monotonic in great-circle distance.
-                    let distance = ((lat - a).to_radians() / 2.0).sin().powi(2)
+                    let (a, b) = region_center(region)
+                        .or_else(|| proximity::point(location))
+                        .unwrap_or((lat, lon));
+                    let hav = ((lat - a).to_radians() / 2.0).sin().powi(2)
                         + lat.to_radians().cos() * a.to_radians().cos()
                             * ((lon - b).to_radians() / 2.0).sin().powi(2);
-                    (region != self.region, (distance * 1e12) as u64)
+                    // Apply bias to arc length, not to its squared half-chord.
+                    let angle = 2.0 * hav.sqrt().min(1.0).asin();
+                    let bias = location["Bias"].as_f64().unwrap_or_default();
+                    (region != self.region, (angle * (1.0 - bias / 100.0) * 1e12) as u64)
                 });
                 records.extend(nearest);
                 continue;

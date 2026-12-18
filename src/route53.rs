@@ -12,6 +12,7 @@ mod health;
 mod delegation;
 mod cidr;
 mod geo;
+mod proximity;
 mod query_logs;
 pub(crate) use health::healthy;
 pub mod dns;
