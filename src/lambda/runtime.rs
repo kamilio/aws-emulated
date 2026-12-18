@@ -420,7 +420,7 @@ impl Runtimes {
         let _admission = concurrency::admit(
             &self.store,
             ctx,
-            required(config, "FunctionName")?,
+            config,
             selected.is_some(),
             &self.active,
         )?;

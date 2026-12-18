@@ -22,11 +22,21 @@ impl Drop for Lease {
 pub(super) fn admit(
     store: &Store,
     ctx: &Context,
-    name: &str,
+    config: &Value,
     provisioned: bool,
     active: &Active,
 ) -> Result<Lease, Error> {
     let db = store.lock()?;
+    let name = required(config, "FunctionName")?;
+    let version = required(config, "Version")?;
+    let limit = if let Some(binding) = config.get("CapacityProviderConfig") {
+        let settings = scaling::get(&db, ctx, name, version)?;
+        let per_environment = binding["LambdaManagedInstancesCapacityProviderConfig"]
+            ["PerExecutionEnvironmentMaxConcurrency"].as_u64().unwrap_or(1);
+        settings["MaxExecutionEnvironments"].as_u64().map(|n| (n * per_environment) as usize)
+    } else {
+        None
+    };
     let reserved = reservation(&db, ctx, name)?;
     let committed = committed_capacity(&db, ctx, None)?;
     let reserved_names = {
@@ -38,9 +48,11 @@ pub(super) fn admit(
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?
     };
     let prefix = format!("{}:{}:", ctx.account, ctx.region);
-    let key = format!("{prefix}{name}");
+    let function = format!("{prefix}{name}:");
+    let key = format!("{function}{version}");
     let mut counts = active.lock().expect("Lambda admission");
-    let own = counts.get(&key).map_or(0, |v| v.0);
+    let concurrent = counts.get(&key).map_or(0, |v| v.0);
+    let own = counts.iter().filter(|(k, _)| k.starts_with(&function)).map(|(_, v)| v.0).sum::<usize>();
     let total = counts
         .iter()
         .filter(|(k, _)| k.starts_with(&prefix))
@@ -51,11 +63,13 @@ pub(super) fn admit(
         .iter()
         .filter(|(k, _)| {
             k.strip_prefix(&prefix)
+                .and_then(|key| key.split_once(':').map(|(name, _)| name))
                 .is_some_and(|name| !reserved_names.contains(name))
         })
         .map(|(_, v)| v.1)
         .sum::<usize>();
-    if total >= 1000
+    if limit.is_some_and(|max| concurrent >= max)
+        || total >= 1000
         || reserved.is_some_and(|limit| own >= limit as usize)
         || (unreserved && used >= 1000usize.saturating_sub(committed as usize))
     {

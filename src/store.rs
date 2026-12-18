@@ -1450,6 +1450,15 @@ impl Store {
                 tags TEXT NOT NULL,
                 PRIMARY KEY(account,region,name,version)
             );
+            CREATE TABLE IF NOT EXISTS lambda_capacity_providers (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL,
+                document TEXT NOT NULL, tags TEXT NOT NULL, PRIMARY KEY(account,region,name)
+            );
+            CREATE TABLE IF NOT EXISTS lambda_scaling (
+                account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL,
+                document TEXT NOT NULL, PRIMARY KEY(account,region,name,version),
+                FOREIGN KEY(account,region,name,version) REFERENCES lambda_functions(account,region,name,version) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS lambda_runtime_management (
                 account TEXT NOT NULL, region TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL,
                 document TEXT NOT NULL, PRIMARY KEY(account,region,name,version),

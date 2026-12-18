@@ -29,7 +29,13 @@ pub(super) fn version(
     qualifier: &str,
     weighted: bool,
 ) -> Result<String, Error> {
-    if qualifier == "$LATEST" || qualifier.bytes().all(|b| b.is_ascii_digit()) {
+    if weighted && qualifier == "$LATEST" && scaling::managed(db, ctx, name, qualifier)? {
+        if !exists(db, ctx, name, "$LATEST.PUBLISHED")? {
+            return Err(conflict("Publish a managed version before invoking it"));
+        }
+        return Ok("$LATEST.PUBLISHED".into());
+    }
+    if matches!(qualifier, "$LATEST" | "$LATEST.PUBLISHED") || qualifier.bytes().all(|b| b.is_ascii_digit()) {
         return Ok(qualifier.into());
     }
     let alias = get(db, ctx, name, qualifier)?;

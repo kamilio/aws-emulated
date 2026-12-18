@@ -1,5 +1,7 @@
 //! Optional persistent Lambda deployment and version management.
 mod aliases;
+mod capacity;
+mod scaling;
 mod code;
 mod concurrency;
 mod destinations;
@@ -60,6 +62,7 @@ const API_PREFIXES: &[&str] = &[
     "/2021-07-20/",
     "/2021-10-31/",
     "/2024-08-31/",
+    "/2025-11-30/",
 ];
 
 pub fn is_request(uri: &Uri, headers: &HeaderMap) -> bool {
@@ -123,6 +126,11 @@ pub async fn handle(
             let (name, version) =
                 resolve(&ctx, &parts[2], query.get("Qualifier").map(String::as_str))?;
             let (config, code, _) = load(&*store.lock()?, &ctx, &name, &version, true)?;
+            if config.get("CapacityProviderConfig").is_some()
+                && (parts[2].ends_with(":$LATEST") || query.get("Qualifier").is_some_and(|q| q == "$LATEST"))
+            {
+                return Err(conflict("The unpublished managed version is not invocable"));
+            }
             let header = |key| headers.get(key).and_then(|v| v.to_str().ok());
             let streaming = parts[3] == "response-streaming-invocations";
             let invocation_type = if parts[3] == "invoke-async" {
@@ -383,6 +391,15 @@ async fn dispatch(
     #[cfg(not(feature = "discovery"))]
     let prepared: Option<(Vec<u8>, Option<String>)> = None;
     let mut db = store.lock()?;
+    if parts[0] == "2025-11-30" {
+        if parts.len() == 4 && parts[1] == "functions" && parts[3] == "function-scaling-config" {
+            return scaling::handle(&mut db, ctx, method, &parts[2], &query, &input);
+        }
+        if parts.get(1).is_some_and(|s| s == "capacity-providers") {
+            return capacity::handle(&db, ctx, method, &parts, uri, &query, &input);
+        }
+        return Err(Error::unsupported("Lambda managed instances path"));
+    }
     if parts.as_slice() == ["2016-08-19", "account-settings"] && *method == Method::GET {
         return concurrency::account_settings(&db, ctx);
     }
@@ -420,7 +437,7 @@ async fn dispatch(
                 let tx = db.transaction()?;
                 save(&tx, ctx, &config, &code, &tags)?;
                 tx.execute("UPDATE lambda_functions SET s3_source=?4 WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST'", params![ctx.account,ctx.region,name,code::s3_owner(&tx)?])?;
-                let config = if input["Publish"].as_bool() == Some(true) {
+                let config = if input["Publish"].as_bool() == Some(true) || input.get("PublishTo").is_some() {
                     publish(&tx, ctx, name, &input)?
                 } else {
                     config
@@ -449,6 +466,9 @@ async fn dispatch(
         return Err(Error::unsupported("Lambda path"));
     }
     if parts[0] == "2017-03-31" && parts[1] == "tags" && parts.len() == 3 {
+        if parts[2].contains(":capacity-provider:") {
+            return capacity::handle(&db, ctx, method, &parts, uri, &query, &input);
+        }
         if parts[2].contains(":event-source-mapping:") {
             return mappings::tags(&db, ctx, &parts[2], method, uri, &input);
         }
@@ -575,7 +595,7 @@ async fn dispatch(
         ("GET", "configuration") => Ok(axum::Json(config).into_response()),
         ("DELETE", "") => {
             revision(&config, query.get("RevisionId").map(String::as_str))?;
-            if version != "$LATEST" && !version.bytes().all(|b| b.is_ascii_digit()) {
+            if version != "$LATEST" && version != "$LATEST.PUBLISHED" && !version.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(invalid("Use DeleteAlias to delete an alias"));
             }
             let tx = db.transaction()?;
@@ -627,8 +647,13 @@ async fn dispatch(
             }
             let tx = db.transaction()?;
             save(&tx, ctx, &config, &code, &tags)?;
-            let config = if input["Publish"].as_bool() == Some(true) {
-                publish(&tx, ctx, &name, &json!({}))?
+            let config = if input["Publish"].as_bool() == Some(true) || input.get("PublishTo").is_some() {
+                // The caller's revision was checked before saving the new code.
+                let mut publication = json!({});
+                if let Some(target) = input.get("PublishTo") {
+                    publication["PublishTo"] = target.clone();
+                }
+                publish(&tx, ctx, &name, &publication)?
             } else {
                 config
             };
@@ -678,7 +703,6 @@ fn configuration(
         return Err(invalid("A function's PackageType cannot be changed"));
     }
     for field in [
-        "CapacityProviderConfig",
         "DurableConfig",
         "RuntimeConfig",
         "AcceleratorConfig",
@@ -726,6 +750,11 @@ fn configuration(
     }
     let mut config = previous.cloned().unwrap_or_else(|| json!({"FunctionName":name,"FunctionArn":format!("arn:{}:lambda:{}:{}:function:{name}",ctx.partition(),ctx.region,ctx.account),"Version":"$LATEST","Description":"","Timeout":3,"MemorySize":128,"Architectures":["x86_64"],"EphemeralStorage":{"Size":512},"TracingConfig":{"Mode":"PassThrough"},"PackageType":"Zip","State":"Active","LastUpdateStatus":"Successful","Layers":[]}));
     config["PackageType"] = json!(package);
+    if let Some(binding) = input.get("CapacityProviderConfig") {
+        scaling::bind(db, ctx, binding)?;
+        config["CapacityProviderConfig"] = binding.clone();
+        config["State"] = json!("ActiveNonInvocable");
+    }
     for field in [
         "Runtime",
         "Role",
@@ -914,12 +943,21 @@ fn publish(db: &Connection, ctx: &Context, name: &str, input: &Value) -> Result<
     {
         return Err(precondition("CodeSha256 does not match"));
     }
-    let next: i64 = db.query_row("UPDATE lambda_functions SET next_version=next_version+1 WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST' RETURNING next_version",params![ctx.account,ctx.region,name],|r| r.get(0))?;
-    config["Version"] = json!(next.to_string());
-    config["FunctionArn"] = json!(format!(
-        "{}:{next}",
-        config["FunctionArn"].as_str().expect("function ARN")
-    ));
+    let next = match input.get("PublishTo") {
+        Some(target) if target == "LATEST_PUBLISHED" && config.get("CapacityProviderConfig").is_some() => {
+            for table in ["lambda_runtime_management", "lambda_execution_roles"] {
+                db.execute(&format!("DELETE FROM {table} WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST.PUBLISHED'"), params![ctx.account,ctx.region,name])?;
+            }
+            "$LATEST.PUBLISHED".to_owned()
+        }
+        Some(_) => return Err(invalid("PublishTo requires LATEST_PUBLISHED and a capacity provider")),
+        None => db.query_row("UPDATE lambda_functions SET next_version=next_version+1 WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST' RETURNING next_version",params![ctx.account,ctx.region,name],|r| r.get::<_,i64>(0))?.to_string(),
+    };
+    if config.get("CapacityProviderConfig").is_some() {
+        config["State"] = json!(scaling::state(&scaling::get(db, ctx, name, &next)?));
+    }
+    config["Version"] = json!(next);
+    config["FunctionArn"] = json!(function_arn(ctx, name, &next));
     config["RevisionId"] = json!(uuid::Uuid::new_v4().to_string());
     if let Some(description) = input.get("Description") {
         if description.as_str().is_none_or(|s| s.len() > 256) {
@@ -928,9 +966,9 @@ fn publish(db: &Connection, ctx: &Context, name: &str, input: &Value) -> Result<
         config["Description"] = description.clone();
     }
     save(db, ctx, &config, &code, &tags)?;
-    runtime_management::publish(db,ctx,name,&next.to_string())?;
-    db.execute("UPDATE lambda_functions SET s3_source=(SELECT s3_source FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST') WHERE account=?1 AND region=?2 AND name=?3 AND version=?4", params![ctx.account,ctx.region,name,next.to_string()])?;
-    db.execute("INSERT INTO lambda_execution_roles(account,region,name,version,role,source,role_id,issuer) SELECT account,region,name,?4,role,source,role_id,issuer FROM lambda_execution_roles WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST' AND role=?5", params![ctx.account,ctx.region,name,next.to_string(),config["Role"].as_str()])?;
+    runtime_management::publish(db,ctx,name,&next)?;
+    db.execute("UPDATE lambda_functions SET s3_source=(SELECT s3_source FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST') WHERE account=?1 AND region=?2 AND name=?3 AND version=?4", params![ctx.account,ctx.region,name,next])?;
+    db.execute("INSERT INTO lambda_execution_roles(account,region,name,version,role,source,role_id,issuer) SELECT account,region,name,?4,role,source,role_id,issuer FROM lambda_execution_roles WHERE account=?1 AND region=?2 AND name=?3 AND version='$LATEST' AND role=?5", params![ctx.account,ctx.region,name,next,config["Role"].as_str()])?;
     Ok(config)
 }
 
@@ -958,6 +996,9 @@ fn load(
     let version = aliases::version(db, ctx, name, qualifier, weighted)?;
     let row = db.query_row("SELECT configuration,code,tags FROM lambda_functions WHERE account=?1 AND region=?2 AND name=?3 AND version=?4",params![ctx.account,ctx.region,name,version],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?))).optional()?.ok_or_else(|| not_found("Function not found"))?;
     let mut config: Value = serde_json::from_str(&row.0)?;
+    if weighted && config["State"] == "Deactivated" {
+        return Err(conflict("The function version is deactivated"));
+    }
     if qualifier != version {
         config["FunctionArn"] = json!(function_arn(ctx, name, qualifier));
     }
@@ -1026,7 +1067,7 @@ fn resolve(ctx: &Context, raw: &str, qualifier: Option<&str>) -> Result<(String,
         return Err(invalid("Invalid function qualifier"));
     }
     let version = qualifier.or(suffix).unwrap_or("$LATEST");
-    if version != "$LATEST" {
+    if !matches!(version, "$LATEST" | "$LATEST.PUBLISHED") {
         if version.bytes().all(|b| b.is_ascii_digit()) {
             if version.is_empty() || version.starts_with('0') {
                 return Err(not_found("Function version not found"));
