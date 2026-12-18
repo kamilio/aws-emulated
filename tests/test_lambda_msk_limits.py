@@ -51,3 +51,30 @@ def handler(event,context):
     settled(database, item['UUID'], {0:12})
     assert sqs.receive_message(QueueUrl=audit, WaitTimeSeconds=1).get('Messages', []) == []
     api.delete_event_source_mapping(UUID=item['UUID']); api.delete_function(FunctionName=name); kafka.delete_cluster(ClusterArn=source)
+
+
+def test_oversized_record_goes_to_destination_before_next_offset(emulator, name, runtime):
+    from test_sns import queue
+    _, _, database, kafka, source, brokers, api, sqs, audit = setup(emulator, name, partitions=1)
+    dead, target = queue(sqs, name + '-oversized')
+    producer = Producer({'bootstrap.servers': brokers, 'compression.type': 'gzip',
+                         'message.max.bytes': 10 * 1024 * 1024})
+    for value in [b'x' * (5 * 1024 * 1024), b'next']:
+        producer.produce(name, partition=0, value=value)
+    assert producer.flush(15) == 0
+    item = mapping(api, name, source, DestinationConfig={'OnFailure': {'Destination': target}})
+    try:
+        record = receive(sqs, dead)
+        assert record['requestContext']['condition'] == 'MaximumPayloadSizeExceeded'
+        assert record['requestContext']['approximateInvokeCount'] == 0
+        assert record.get('responseContext') is None
+        assert record['KafkaBatchInfo']['payloadSize'] > 6 * 1024 * 1024
+        assert record['KafkaBatchInfo']['batchSize'] == 1
+        assert record['KafkaBatchInfo']['recordsInfo'][name + '-0']['lastRecordOffset'] == '0'
+        assert values(receive(sqs, audit)) == [b'next']
+        settled(database, item['UUID'], {0: 2})
+    finally:
+        api.delete_event_source_mapping(UUID=item['UUID'])
+        api.delete_function(FunctionName=name)
+        kafka.delete_cluster(ClusterArn=source)
+        sqs.delete_queue(QueueUrl=dead)

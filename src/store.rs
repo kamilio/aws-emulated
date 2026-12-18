@@ -1475,7 +1475,11 @@ impl Store {
             connection.execute("ALTER TABLE lambda_kafka_partitions ADD COLUMN high_watermark INTEGER", [])?;
         }
         #[cfg(feature = "lambda")]
-        for column in ["remote_source", "remote_secret"] {
+        if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_kafka_partitions') WHERE name='discard')", [], |r| r.get::<_, bool>(0))? {
+            connection.execute("ALTER TABLE lambda_kafka_partitions ADD COLUMN discard TEXT", [])?;
+        }
+        #[cfg(feature = "lambda")]
+        for column in ["remote_source", "remote_secret", "remote_destination"] {
             if !connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('lambda_kafka_sources') WHERE name='{column}')"), [], |r| r.get::<_,bool>(0))? {
                 connection.execute(&format!("ALTER TABLE lambda_kafka_sources ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"), [])?;
             }

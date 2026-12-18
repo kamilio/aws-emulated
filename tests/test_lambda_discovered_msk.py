@@ -162,6 +162,50 @@ def test_failed_invocation_and_discovery_outage_preserve_pending_records(source,
     assert values(receive(s.sqs,s.audit))==[b'retry me']
 
 
+def test_remote_failure_destination_outage_restart_without_reinvocation(source,services):
+    s=source
+    s.api.update_function_configuration(FunctionName=s.name,Environment={'Variables':dict(s.env,MODE='fail')})
+    dead=s.sqs.create_queue(QueueName='dead')['QueueUrl']
+    target=s.sqs.get_queue_attributes(QueueUrl=dead,AttributeNames=['QueueArn'])['Attributes']['QueueArn']
+    item=attach(s,BatchSize=1,MaximumRetryAttempts=0,
+        ProvisionedPollerConfig={'MinimumPollers':1,'MaximumPollers':1},
+        DestinationConfig={'OnFailure':{'Destination':target}})
+    publish(s.root,{k:v for k,v in services.endpoints.items() if k!='sqs'})
+    send(s,b'failed destination')
+    assert values(receive(s.sqs,s.audit))==[b'failed destination']
+
+    def pending():
+        with sqlite3.connect(s.database) as db:
+            row=db.execute('SELECT checkpoint,discard FROM lambda_kafka_partitions WHERE mapping=? AND partition=0',
+                [item['UUID']]).fetchone()
+        if row and row[1]:
+            assert row[0]==0
+            return json.loads(row[1])
+
+    saved=until(pending)
+    assert saved['remote'] is True
+    assert not s.sqs.receive_message(QueueUrl=dead).get('Messages')
+    consumer=Consumer(dict(s.config,**{'group.id':item['AmazonManagedKafkaEventSourceConfig']['ConsumerGroupId'],'enable.auto.commit':False}))
+    try:
+        assert consumer.committed([TopicPartition(s.topic,0)],timeout=10)[0].offset<=0
+    finally:consumer.close()
+    s.process.kill();s.process.wait(timeout=15);s.process,_,_=s.restart()
+    publish(s.root,services.endpoints)
+    record=receive(s.sqs,dead)
+    assert record==saved['record']
+    assert record['requestContext']['condition']=='RetryAttemptsExhausted'
+    assert record['requestContext']['approximateInvokeCount']==1
+    info=record['KafkaBatchInfo']
+    assert info['eventSourceArn']==s.arn and info['batchSize']==1
+    assert info['recordsInfo'][s.topic+'-0']['firstRecordOffset']=='0'
+    assert info['recordsInfo'][s.topic+'-0']['lastRecordOffset']=='0'
+    settled(s.database,item['UUID'],{0:1,1:0})
+    with sqlite3.connect(s.database) as db:
+        assert db.execute('SELECT discard FROM lambda_kafka_partitions WHERE mapping=? AND partition=0',
+            [item['UUID']]).fetchone()==(None,)
+    assert not s.sqs.receive_message(QueueUrl=s.audit,WaitTimeSeconds=2).get('Messages')
+
+
 def test_remote_update_rechecks_revision_and_does_not_resurrect_deleted_mapping(source,services):
     s=source;item=attach(s,Enabled=False)
     for deletion in [False,True]:

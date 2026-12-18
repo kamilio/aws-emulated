@@ -83,7 +83,7 @@ pub(in crate::lambda::mappings) async fn observation(
     if !matches!(method.as_str(), "POST" | "PUT") {
         return Ok(None);
     }
-    let (arn, revision, remote) = {
+    let (arn, revision, remote, previous) = {
         let db = store.lock()?;
         if let Some(id) = id {
             let previous = super::super::get(&db, ctx, id)?;
@@ -97,7 +97,7 @@ pub(in crate::lambda::mappings) async fn observation(
                 return Ok(None);
             }
             let (revision,remote)=db.query_row("SELECT revision,remote_source FROM lambda_mappings m JOIN lambda_kafka_sources k ON k.mapping=m.id WHERE m.id=?1",[id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?)))?;
-            (arn, Some(revision), remote)
+            (arn, Some(revision), remote, Some(previous))
         } else {
             let arn = input["EventSourceArn"]
                 .as_str()
@@ -111,14 +111,27 @@ pub(in crate::lambda::mappings) async fn observation(
                 [],
                 |r| r.get(0),
             )?;
-            (arn, None, !local && services.is_some())
+            (arn, None, !local && services.is_some(), None)
         }
     };
-    if !remote {
+    let destination = stream_destinations::discovered::observe(
+        store,
+        ctx,
+        id,
+        input,
+        previous.as_ref(),
+        services,
+    )
+    .await?;
+    let mut document = if remote {
+        read(ctx, &arn, services).await?
+    } else if destination.is_some() {
+        json!({})
+    } else {
         return Ok(None);
+    };
+    if let Some(arn) = destination {
+        document["Destination"] = json!(arn);
     }
-    Ok(Some(Observation {
-        document: read(ctx, &arn, services).await?,
-        revision,
-    }))
+    Ok(Some(Observation { document, revision }))
 }

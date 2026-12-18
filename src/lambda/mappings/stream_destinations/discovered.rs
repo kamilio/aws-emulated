@@ -28,7 +28,7 @@ pub(in crate::lambda::mappings) async fn observe(
             previous.is_some_and(|v| v["DestinationConfig"]["OnFailure"]["Destination"] == arn)
         }) {
             db.query_row(
-                "SELECT remote_destination FROM lambda_stream_sources WHERE mapping=?1",
+                "SELECT COALESCE((SELECT remote_destination FROM lambda_stream_sources WHERE mapping=?1),(SELECT remote_destination FROM lambda_kafka_sources WHERE mapping=?1),0)",
                 [id],
                 |r| r.get::<_, bool>(0),
             )?
@@ -103,7 +103,7 @@ pub(in crate::lambda::mappings) async fn finish(
         if !queue::current(&db, job)? {
             return Ok(false);
         }
-        db.query_row("SELECT shard,discard FROM lambda_stream_shards WHERE mapping=?1 AND discard IS NOT NULL ORDER BY shard LIMIT 1",[&job.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?
+        saved_delivery(&db, job)?
     };
     let Some((shard, saved)) = row else {
         return Ok(false);
@@ -183,7 +183,9 @@ pub(in crate::lambda::mappings) async fn finish(
     let delivered = result.is_ok();
     let mut status = required(&document, "result")?.to_owned();
     if let Err(error) = result {
-        if error.status.is_server_error() || error.code == "ServiceDisabled" {
+        if error.status.is_server_error()
+            || matches!(error.code.as_str(), "ServiceDisabled" | "OperationAborted")
+        {
             return Err(error);
         }
         status = format!(
@@ -193,15 +195,7 @@ pub(in crate::lambda::mappings) async fn finish(
     }
     let mut db = store.lock()?;
     let tx = db.transaction()?;
-    let current: Option<String> = tx
-        .query_row(
-            "SELECT discard FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2",
-            params![job.id, shard],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    if current.as_deref() == Some(&saved) {
+    if saved_delivery(&tx, job)?.is_some_and(|(key, value)| shard == key && saved == value) {
         advance(&tx, job, &shard, &document, &status, delivered)?;
     }
     tx.commit()?;
@@ -235,15 +229,7 @@ async fn finish_local_s3(
         tx.commit()?;
         return Ok(true);
     }
-    let current: Option<String> = tx
-        .query_row(
-            "SELECT discard FROM lambda_stream_shards WHERE mapping=?1 AND shard=?2",
-            params![job.id, shard],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    if current.as_deref() != Some(saved) {
+    if !saved_delivery(&tx, job)?.is_some_and(|(key, value)| shard == key && saved == value) {
         return Ok(true);
     }
     tx.execute_batch("SAVEPOINT stream_destination")?;

@@ -69,15 +69,7 @@ fn handle_bound(
                 .as_str()
                 .is_some_and(|v| v.contains(":kafka:"))
             {
-                kafka::configure(
-                    &tx,
-                    &id,
-                    input,
-                    &document,
-                    None,
-                    observed.is_some(),
-                    discovery,
-                )?;
+                kafka::configure(&tx, &id, input, &document, None, observed.map(|v| &v.document), discovery)?;
             }
             if document["EventSourceArn"]
                 .as_str()
@@ -149,7 +141,7 @@ fn handle_bound(
                     input,
                     &document,
                     Some(&previous),
-                    observed.is_some(),
+                    observed.map(|v| &v.document),
                     discovery,
                 )?;
             }
@@ -584,7 +576,7 @@ pub fn claim_mapping(store: &Store, endpoint: &str) -> Result<Option<Mapping>, E
         return Ok(None);
     };
     let queue_remote = queue::remote(&tx, &id)?;
-    let stream_destination_remote=tx.query_row("SELECT COALESCE((SELECT remote_destination FROM lambda_stream_sources WHERE mapping=?1),0)",[&id],|r|r.get(0))?;
+    let stream_destination_remote=tx.query_row("SELECT COALESCE((SELECT remote_destination FROM lambda_stream_sources WHERE mapping=?1),(SELECT remote_destination FROM lambda_kafka_sources WHERE mapping=?1),0)",[&id],|r|r.get(0))?;
     let job = Mapping {
         queue_remote,
         stream_destination_remote,

@@ -39,7 +39,6 @@ pub(super) fn configuration(
         "ScalingConfig",
         "TumblingWindowInSeconds",
         "ParallelizationFactor",
-        "DestinationConfig",
         "ConsumptionMode",
     ] {
         if input.get(key).is_some() {
@@ -233,8 +232,9 @@ pub(super) fn configuration(
             "Disabled"
         });
     }
+    stream_destinations::configuration(db, ctx, input, &mut doc, observed)?;
     let local;
-    let source = if let Some(source) = observed {
+    let source = if let Some(source) = observed.filter(|v| v["Brokers"].is_array()) {
         source
     } else {
         local = cluster(db, ctx, required(&doc, "EventSourceArn")?)?;
@@ -272,12 +272,16 @@ pub(super) fn configure(
     input: &Value,
     document: &Value,
     previous: Option<&Value>,
-    remote: bool,
+    observed: Option<&Value>,
     discovery: bool,
 ) -> Result<(), Error> {
+    let remote = observed.is_some_and(|v| v["Brokers"].is_array());
+    let destination = input["DestinationConfig"]["OnFailure"]["Destination"]
+        .as_str()
+        .map(|arn| observed.is_some_and(|v| v["Destination"] == arn));
     let window = input["MaximumBatchingWindowInSeconds"].as_f64();
     let secret = auth::remote(db, id, document, previous, discovery)?;
-    db.execute("INSERT INTO lambda_kafka_sources(mapping,window,remote_source,remote_secret) VALUES(?1,?2,?4,?5) ON CONFLICT(mapping) DO UPDATE SET window=COALESCE(?3,window),remote_secret=excluded.remote_secret",params![id,window.unwrap_or(0.5),window,remote,secret])?;
+    db.execute("INSERT INTO lambda_kafka_sources(mapping,window,remote_source,remote_secret,remote_destination) VALUES(?1,?2,?4,?5,COALESCE(?6,0)) ON CONFLICT(mapping) DO UPDATE SET window=COALESCE(?3,window),remote_secret=excluded.remote_secret,remote_destination=COALESCE(?6,remote_destination)",params![id,window.unwrap_or(0.5),window,remote,secret,destination])?;
     Ok(())
 }
 

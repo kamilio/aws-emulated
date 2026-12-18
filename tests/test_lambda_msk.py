@@ -359,12 +359,15 @@ def handler(event,context):
     with sqlite3.connect(database) as db:
         db.execute('ALTER TABLE lambda_kafka_sources DROP COLUMN remote_source')
         db.execute('ALTER TABLE lambda_kafka_sources DROP COLUMN remote_secret')
+        db.execute('ALTER TABLE lambda_kafka_sources DROP COLUMN remote_destination')
+        db.execute('ALTER TABLE lambda_kafka_partitions DROP COLUMN discard')
     publication=database.with_name('endpoints.json')
     publication.write_text(json.dumps({'services':{'kafka':endpoint}}))
     process, _, _ = emulator('--service-endpoints',str(publication),executable=other)
     with sqlite3.connect(database) as db:
         assert db.execute('SELECT checkpoint FROM lambda_kafka_partitions').fetchone()[0] == 1
-        assert db.execute('SELECT remote_source,remote_secret FROM lambda_kafka_sources').fetchone() == (0,0)
+        assert db.execute('SELECT remote_source,remote_secret,remote_destination FROM lambda_kafka_sources').fetchone() == (0,0,0)
+        assert db.execute('SELECT discard FROM lambda_kafka_partitions').fetchone() == (None,)
         assert db.execute('PRAGMA foreign_key_check').fetchall() == []
     with pytest.raises(ClientError,match='Locally bound MSK'):
         api.update_event_source_mapping(UUID=item['UUID'],Enabled=True)

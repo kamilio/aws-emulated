@@ -154,8 +154,14 @@ pub(super) fn save(
     record: Value,
 ) -> Result<(), Error> {
     if event_counts(&job.document) {
-        let info = record.get("KinesisBatchInfo").unwrap_or(&record["DDBStreamBatchInfo"]);
+        let info = record
+            .get("KafkaBatchInfo")
+            .or_else(|| record.get("KinesisBatchInfo"))
+            .unwrap_or(&record["DDBStreamBatchInfo"]);
         progress["eventCount"] = info["batchSize"].clone();
+    }
+    if metric_enabled(&job.document, "ErrorCount") {
+        progress["errorCount"] = json!(true);
     }
     progress["record"] = record;
     progress["remote"] = json!(job.stream_destination_remote);
@@ -171,20 +177,42 @@ pub(super) fn save(
         ));
     }
     progress["destination"] = job.document["DestinationConfig"]["OnFailure"]["Destination"].clone();
+    let kafka = job.document["EventSourceArn"]
+        .as_str()
+        .is_some_and(|arn| arn.contains(":kafka:"));
     db.execute(
-        "UPDATE lambda_stream_shards SET discard=?3 WHERE mapping=?1 AND shard=?2",
+        if kafka {
+            "UPDATE lambda_kafka_partitions SET discard=?3 WHERE mapping=?1 AND partition=?2"
+        } else {
+            "UPDATE lambda_stream_shards SET discard=?3 WHERE mapping=?1 AND shard=?2"
+        },
         params![job.id, shard, progress.to_string()],
     )?;
-    db.execute(
-        "UPDATE lambda_mappings SET claimed=0,next_poll=?2 WHERE id=?1",
-        params![job.id, now() + 0.1],
-    )?;
+    if !kafka {
+        db.execute(
+            "UPDATE lambda_mappings SET claimed=0,next_poll=?2 WHERE id=?1",
+            params![job.id, now() + 0.1],
+        )?;
+    }
     Ok(())
 }
+fn saved_delivery(db: &Connection, job: &Mapping) -> Result<Option<(String, String)>, Error> {
+    let sql = if job.document["EventSourceArn"]
+        .as_str()
+        .is_some_and(|arn| arn.contains(":kafka:"))
+    {
+        "SELECT CAST(partition AS TEXT),discard FROM lambda_kafka_partitions WHERE mapping=?1 AND discard IS NOT NULL ORDER BY partition LIMIT 1"
+    } else {
+        "SELECT shard,discard FROM lambda_stream_shards WHERE mapping=?1 AND discard IS NOT NULL ORDER BY shard LIMIT 1"
+    };
+    Ok(db
+        .query_row(sql, [&job.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
+}
+
 /// Delivery and checkpoint advancement share a transaction; a failed commit sends neither.
 pub(super) fn finish(db: &Connection, job: &Mapping) -> Result<bool, Error> {
-    let row:Option<(String,String)>=db.query_row("SELECT shard,discard FROM lambda_stream_shards WHERE mapping=?1 AND discard IS NOT NULL ORDER BY shard LIMIT 1",[&job.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let Some((shard, document)) = row else {
+    let Some((shard, document)) = saved_delivery(db, job)? else {
         return Ok(false);
     };
     let document: Value = serde_json::from_str(&document)?;
@@ -235,6 +263,15 @@ fn advance(
     status: &str,
     delivered: bool,
 ) -> Result<(), Error> {
+    if !delivered && document["errorCount"] == true {
+        metric(
+            db,
+            &job.ctx,
+            &job.id,
+            "OnFailureDestinationDeliveryErrorCount",
+            1,
+        )?;
+    }
     if let Some(count) = document["eventCount"].as_u64() {
         let name = if delivered {
             "OnFailureDestinationDeliveredEventCount"
@@ -244,7 +281,14 @@ fn advance(
         };
         metric(db, &job.ctx, &job.id, name, count as usize)?;
     }
-    db.execute("UPDATE lambda_stream_shards SET checkpoint=max(checkpoint,?3),batch_end=?4,pending=?5,failures=?6,window_started=NULL,discard=NULL,next_poll=?7 WHERE mapping=?1 AND shard=?2",params![job.id,shard,document["checkpoint"].as_i64(),document["end"].as_i64(),document["pending"].to_string(),document["failures"].as_i64(),now()+0.1])?;
+    if job.document["EventSourceArn"]
+        .as_str()
+        .is_some_and(|arn| arn.contains(":kafka:"))
+    {
+        db.execute("UPDATE lambda_kafka_partitions SET discard=NULL,next_poll=?3 WHERE mapping=?1 AND partition=?2", params![job.id, shard, now()+0.1])?;
+    } else {
+        db.execute("UPDATE lambda_stream_shards SET checkpoint=max(checkpoint,?3),batch_end=?4,pending=?5,failures=?6,window_started=NULL,discard=NULL,next_poll=?7 WHERE mapping=?1 AND shard=?2",params![job.id,shard,document["checkpoint"].as_i64(),document["end"].as_i64(),document["pending"].to_string(),document["failures"].as_i64(),now()+0.1])?;
+    }
     db.execute("UPDATE lambda_mappings SET claimed=0,next_poll=?2,document=json_set(document,'$.LastProcessingResult',?3) WHERE id=?1",params![job.id,now()+0.1,status])?;
     Ok(())
 }
@@ -300,6 +344,10 @@ pub(super) fn bind(
     observed: Option<&Value>,
 ) -> Result<(), Error> {
     if let Some(arn) = input["DestinationConfig"]["OnFailure"].get("Destination") {
+        db.execute(
+            "UPDATE lambda_kafka_sources SET remote_destination=?2 WHERE mapping=?1",
+            params![id, observed.is_some_and(|v| &v["Destination"] == arn)],
+        )?;
         db.execute(
             "UPDATE lambda_stream_sources SET remote_destination=?2 WHERE mapping=?1",
             params![id, observed.is_some_and(|v| &v["Destination"] == arn)],

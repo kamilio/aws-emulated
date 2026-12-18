@@ -1,6 +1,6 @@
 use super::*;
 
-use super::super::queue::current;
+use super::super::{queue::current, stream_destinations as destinations};
 
 fn report(store: &Store, job: &Mapping, name: &str) {
     if metric_enabled(&job.document, "ErrorCount")
@@ -28,6 +28,53 @@ fn finish(
 }
 fn payload(job: &Mapping, bootstrap: &str, topic: &str, partition: i32, records: &Value) -> Value {
     json!({"eventSource":"aws:kafka","eventSourceArn":job.document["EventSourceArn"],"bootstrapServers":bootstrap,"records":{format!("{topic}-{partition}"):records}})
+}
+
+#[allow(clippy::too_many_arguments)]
+fn failure_record(
+    job: &Mapping,
+    bootstrap: &str,
+    topic: &str,
+    partition: i32,
+    records: &[Value],
+    condition: &str,
+    attempts: i64,
+    request_id: &str,
+) -> Value {
+    let payload = payload(job, bootstrap, topic, partition, &json!(records)).to_string();
+    let timestamp = |record: &Value| {
+        chrono::DateTime::from_timestamp_millis(record["timestamp"].as_i64().unwrap_or(0))
+            .unwrap_or_default()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let first = records.first().expect("discarded records");
+    let last = records.last().expect("discarded records");
+    let mut record = json!({
+        "version":"1.0",
+        "timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
+        "requestContext":{
+            "requestId":request_id,
+            "functionArn":job.document["FunctionArn"],
+            "condition":condition,
+            "approximateInvokeCount":attempts
+        },
+        "KafkaBatchInfo":{
+            "eventSourceArn":job.document["EventSourceArn"],
+            "bootstrapServers":bootstrap,
+            "payloadSize":payload.len(),
+            "batchSize":records.len(),
+            "recordsInfo":{format!("{topic}-{partition}"):{
+                "firstRecordOffset":first["offset"].to_string(),
+                "lastRecordOffset":last["offset"].to_string(),
+                "firstRecordTimestamp":timestamp(first),
+                "lastRecordTimestamp":timestamp(last)
+            }}
+        }
+    });
+    if destinations::is_s3(job) {
+        record["payload"] = json!(payload);
+    }
+    record
 }
 
 fn polled(
@@ -114,6 +161,19 @@ pub(in crate::lambda::mappings) async fn run(
     store: &Store,
     runtimes: &Runtimes,
 ) -> Result<(), Error> {
+    #[cfg(feature = "discovery")]
+    if destinations::discovered::finish(store, job, runtimes.services.as_ref()).await? {
+        return Ok(());
+    }
+    {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        if destinations::finish(&tx, job)? {
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.commit()?;
+    }
     poll(job, store, runtimes).await?;
     store.lock()?.execute(
         "UPDATE lambda_mappings SET claimed=0,next_poll=?2 WHERE id=?1",
@@ -246,17 +306,34 @@ async fn poll(job: &Mapping, store: &Store, runtimes: &Runtimes) -> Result<(), E
     };
     // Resolve new partitions in one coordinator request before invoking any
     // handler. A transient coordinator election then retries the whole lookup.
-    let missing: Vec<_> = selected.iter().filter(|row| row.1.is_none()).map(|row| row.0).collect();
+    let missing: Vec<_> = selected
+        .iter()
+        .filter(|row| row.1.is_none())
+        .map(|row| row.0)
+        .collect();
     let offsets = if missing.is_empty() {
         BTreeMap::new()
     } else {
-        let group = required(&job.document["AmazonManagedKafkaEventSourceConfig"], "ConsumerGroupId")?;
-        client.committed_offsets(group, topic, missing).await.inspect_err(polling)?
+        let group = required(
+            &job.document["AmazonManagedKafkaEventSourceConfig"],
+            "ConsumerGroupId",
+        )?;
+        client
+            .committed_offsets(group, topic, missing)
+            .await
+            .inspect_err(polling)?
     };
     // Drain every in-flight invocation even if another partition failed.
     let tasks = selected.into_iter().map(|(index, checkpoint, raw)| {
         process(
-            job, store, runtimes, &client, &metadata, &bootstrap, window, (index, checkpoint, raw, offsets.get(&index).copied()),
+            job,
+            store,
+            runtimes,
+            &client,
+            &metadata,
+            &bootstrap,
+            window,
+            (index, checkpoint, raw, offsets.get(&index).copied()),
         )
     });
     for result in futures_util::future::join_all(tasks).await {
@@ -289,7 +366,8 @@ async fn process(
         .ok_or_else(|| invalid("Kafka partition no longer exists"))?;
     let polling = |_: &Error| report(store, job, "PollingErrorCount");
     if checkpoint.is_none() {
-        let committed = committed.ok_or_else(|| invalid("Partition missing from offset response"))?;
+        let committed =
+            committed.ok_or_else(|| invalid("Partition missing from offset response"))?;
         let offset = if committed >= 0 {
             committed
         } else {
@@ -375,11 +453,14 @@ async fn process(
         let mut end = end;
         let mut count = 0;
         let mut rejected = 0;
+        let mut discarded = Vec::new();
+        let mut condition = "MaximumRecordAgeExceeded";
         let mut dropped = 0;
         for record in records {
             if expired(&record) {
                 dropped += 1;
                 count += 1;
+                discarded.push(record);
                 continue;
             }
             if !filters::kafka(&patterns, &record) {
@@ -390,9 +471,21 @@ async fn process(
             let length = serde_json::to_vec(&record)?.len() + usize::from(!accepted.is_empty());
             if size + length > 6 * 1024 * 1024 {
                 if accepted.is_empty() {
-                    return Err(invalid(
-                        "Kafka record exceeds the 6 MiB Lambda event payload limit",
-                    ));
+                    if !destinations::configured(job) {
+                        return Err(invalid(
+                            "Kafka record exceeds the 6 MiB Lambda event payload limit",
+                        ));
+                    }
+                    if !discarded.is_empty() {
+                        end = record["offset"].as_i64().expect("offset");
+                        break;
+                    }
+                    end = record["offset"].as_i64().expect("offset") + 1;
+                    discarded.push(record);
+                    condition = "MaximumPayloadSizeExceeded";
+                    dropped += 1;
+                    count += 1;
+                    break;
                 }
                 end = record["offset"].as_i64().expect("offset");
                 pending["ready"] = json!(true);
@@ -443,13 +536,33 @@ async fn process(
             count,
             rejected,
         )?;
-        if dropped > 0 && event_counts(&job.document) {
+        if dropped > 0 && !destinations::configured(job) && event_counts(&job.document) {
             metric(&tx, &job.ctx, &job.id, "DroppedEventCount", dropped)?;
         }
         tx.execute(
             "UPDATE lambda_kafka_partitions SET pending=?3 WHERE mapping=?1 AND partition=?2",
             params![job.id, partition.partition_index, pending.to_string()],
         )?;
+        if !discarded.is_empty() && destinations::configured(job) {
+            destinations::save(
+                &tx,
+                job,
+                &index.to_string(),
+                json!({"result":"Discarded Kafka records"}),
+                failure_record(
+                    job,
+                    bootstrap,
+                    topic,
+                    index,
+                    &discarded,
+                    condition,
+                    0,
+                    &uuid::Uuid::new_v4().to_string(),
+                ),
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
         if pending["ready"] != true && pending["completed"] != true {
             finish(&tx, job, partition.partition_index, now() + 0.1, "OK")?;
             tx.commit()?;
@@ -460,13 +573,29 @@ async fn process(
     let mut dropped = 0;
     let mut failed = 0;
     let mut delay = 0.0;
+    let mut discard = None;
     if pending["completed"] != true && age >= 0 {
         let records = pending["records"].as_array_mut().expect("records");
-        let count = records.len();
+        let expired_records: Vec<_> = records.iter().filter(|r| expired(r)).cloned().collect();
         records.retain(|r| !expired(r));
-        dropped = count - records.len();
+        dropped = expired_records.len();
+        if dropped > 0 && destinations::configured(job) {
+            discard = Some(failure_record(
+                job,
+                bootstrap,
+                topic,
+                index,
+                &expired_records,
+                "MaximumRecordAgeExceeded",
+                pending["retries"].as_i64().unwrap_or(0),
+                &uuid::Uuid::new_v4().to_string(),
+            ));
+        }
     }
-    if pending["completed"] != true && !pending["records"].as_array().expect("records").is_empty() {
+    if discard.is_none()
+        && pending["completed"] != true
+        && !pending["records"].as_array().expect("records").is_empty()
+    {
         let (mut function, code, _) = {
             let db = store.lock()?;
             if !current(&db, job)? {
@@ -477,6 +606,7 @@ async fn process(
         };
         function["FunctionArn"] = json!(function_arn(&job.ctx, &job.name, &job.version));
         let count = pending["records"].as_array().expect("records").len();
+        let request_id = uuid::Uuid::new_v4().to_string();
         let result = runtimes
             .invoke(
                 &job.ctx,
@@ -492,7 +622,7 @@ async fn process(
                 .into(),
                 None,
                 false,
-                &uuid::Uuid::new_v4().to_string(),
+                &request_id,
                 None,
                 || {
                     if event_counts(&job.document) {
@@ -539,9 +669,30 @@ async fn process(
             pending["retries"] = json!(0);
         } else if failed > 0 {
             let retries = pending["retries"].as_i64().unwrap_or(0);
-            let limit = job.document["MaximumRetryAttempts"].as_i64().unwrap_or(-1);
+            let mut limit = job.document["MaximumRetryAttempts"].as_i64().unwrap_or(-1);
+            if limit == -1 && destinations::configured(job) {
+                limit = 10;
+            }
             if limit >= 0 && retries >= limit {
                 dropped += failed;
+                if destinations::configured(job) {
+                    let mut record = failure_record(
+                        job,
+                        bootstrap,
+                        topic,
+                        index,
+                        pending["records"].as_array().expect("records"),
+                        "RetryAttemptsExhausted",
+                        retries + 1,
+                        &request_id,
+                    );
+                    record["responseContext"] =
+                        json!({"statusCode":200,"executedVersion":function["Version"]});
+                    if result.failed {
+                        record["responseContext"]["functionError"] = json!("Unhandled");
+                    }
+                    discard = Some(record);
+                }
                 pending["records"] = json!([]);
             } else {
                 pending["retries"] = json!(retries.saturating_add(1));
@@ -576,8 +727,19 @@ async fn process(
         if failed > 0 {
             invoke_failure(&tx, job, failed)?;
         }
-        if dropped > 0 && event_counts(&job.document) {
+        if dropped > 0 && !destinations::configured(job) && event_counts(&job.document) {
             metric(&tx, &job.ctx, &job.id, "DroppedEventCount", dropped)?;
+        }
+        if let Some(record) = discard {
+            destinations::save(
+                &tx,
+                job,
+                &index.to_string(),
+                json!({"result":"Discarded Kafka records"}),
+                record,
+            )?;
+            tx.commit()?;
+            return Ok(());
         }
         if !completed {
             finish(
