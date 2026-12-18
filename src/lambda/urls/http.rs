@@ -209,20 +209,31 @@ async fn invoke(
         error.status = StatusCode::PAYLOAD_TOO_LARGE;
         return Err(error);
     }
-    let output = state
-        .runtimes
-        .invoke(
-            &ctx,
-            &function,
-            &code,
-            payload.into(),
-            None,
-            false,
-            request_id,
-            None,
-            || Ok(()),
-        )
-        .await?;
+    let output = if config["InvokeMode"] == "RESPONSE_STREAM" {
+        match streaming::start(
+            state.runtimes.clone(), ctx, function, code, payload.into(), None, false,
+            request_id.to_owned(),
+        ).await? {
+            streaming::Invocation::Buffered(output) => output,
+            streaming::Invocation::Streaming(content_type, chunks, task) => {
+                return stream_response(content_type, chunks, task).await;
+            }
+        }
+    } else {
+        state.runtimes
+            .invoke(
+                &ctx,
+                &function,
+                &code,
+                payload.into(),
+                None,
+                false,
+                request_id,
+                None,
+                || Ok(()),
+            )
+            .await?
+    };
     if output.failed {
         return Err(bad_gateway());
     }
@@ -277,14 +288,6 @@ fn response(body: &[u8]) -> Result<Response, Error> {
             .unwrap_or_else(|| result.to_string());
         return Ok(([("content-type", "application/json")], body).into_response());
     }
-    let status = match result.get("statusCode") {
-        None => StatusCode::OK,
-        Some(value) => value
-            .as_u64()
-            .filter(|v| (200..=599).contains(v))
-            .and_then(|v| StatusCode::from_u16(v as u16).ok())
-            .ok_or_else(bad_gateway)?,
-    };
     let base64 = match result.get("isBase64Encoded") {
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(bad_gateway)?,
@@ -296,6 +299,18 @@ fn response(body: &[u8]) -> Result<Response, Error> {
             .map_err(|_| bad_gateway())?,
         Some(Value::String(body)) => body.as_bytes().to_vec(),
         _ => return Err(bad_gateway()),
+    };
+    http_response(&result, body.into())
+}
+
+fn http_response(result: &Value, body: axum::body::Body) -> Result<Response, Error> {
+    let status = match result.get("statusCode") {
+        None => StatusCode::OK,
+        Some(value) => value
+            .as_u64()
+            .filter(|v| (200..=599).contains(v))
+            .and_then(|v| StatusCode::from_u16(v as u16).ok())
+            .ok_or_else(bad_gateway)?,
     };
     let mut response = (status, body).into_response();
     if let Some(headers) = result.get("headers").filter(|v| !v.is_null()) {
@@ -426,5 +441,53 @@ fn cors_headers(headers: &mut HeaderMap, cors: &Value, preflight: bool) {
             "access-control-max-age",
             age.to_string().parse().expect("age"),
         );
+    }
+}
+
+async fn stream_response(
+    content_type: HeaderValue,
+    mut chunks: tokio::sync::mpsc::Receiver<Bytes>,
+    task: tokio::task::JoinHandle<Result<runtime::Output, Error>>,
+) -> Result<Response, Error> {
+    use futures_util::{StreamExt, stream};
+    let mut first = Bytes::new();
+    let metadata = if content_type == "application/vnd.awslambda.http-integration-response" {
+        // The JSON prelude and its eight NUL delimiter may span HTTP chunks.
+        let mut prefix = Vec::new();
+        'read: loop {
+            let chunk = chunks.recv().await.ok_or_else(bad_gateway)?;
+            for (i, byte) in chunk.iter().enumerate() {
+                prefix.push(*byte);
+                if prefix.len() > 32 * 1024 + 8 {
+                    return Err(bad_gateway());
+                }
+                if *byte == 0 && prefix.ends_with(&[0; 8]) {
+                    let value: Value = serde_json::from_slice(&prefix[..prefix.len() - 8])
+                        .map_err(|_| bad_gateway())?;
+                    if !value.is_object() {
+                        return Err(bad_gateway());
+                    }
+                    first = chunk.slice(i + 1..);
+                    break 'read Some(value);
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let data = stream::unfold(chunks, |mut chunks| async move {
+        chunks.recv().await.map(|bytes| (Ok(bytes), chunks))
+    });
+    // After HTTP headers are committed a failed handler must truncate the transfer.
+    let end = stream::once(async move {
+        match task.await {
+            Ok(Ok(output)) if !output.failed => Ok(Bytes::new()),
+            _ => Err(std::io::Error::other("Lambda response stream interrupted")),
+        }
+    });
+    let body = axum::body::Body::from_stream(stream::iter([Ok(first)]).chain(data).chain(end));
+    match metadata {
+        Some(value) => http_response(&value, body),
+        None => Ok(([("content-type", content_type)], body).into_response()),
     }
 }

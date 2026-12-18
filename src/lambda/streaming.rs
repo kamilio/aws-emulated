@@ -10,22 +10,60 @@ pub(super) struct Sender {
     chunks: mpsc::Sender<Bytes>,
 }
 
-pub(super) async fn response<F: Future<Output = Result<Output, Error>> + Send>(
-    version: &str,
+pub(super) enum Invocation {
+    Buffered(Output),
+    Streaming(
+        HeaderValue,
+        mpsc::Receiver<Bytes>,
+        tokio::task::JoinHandle<Result<Output, Error>>,
+    ),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn start(
+    runtimes: std::sync::Arc<Runtimes>,
+    ctx: Context,
+    config: Value,
+    code: Vec<u8>,
+    payload: Bytes,
+    client_context: Option<String>,
     logs: bool,
-    invoke: impl FnOnce(Sender) -> F + Send + 'static,
-) -> Result<Response, Error> {
+    request_id: String,
+) -> Result<Invocation, Error> {
     let (content_type, head) = oneshot::channel();
     let (chunks, rx) = mpsc::channel(8);
+    // Keep admitted handlers running even if the caller closes the response early.
     let task = tokio::spawn(async move {
-        invoke(Sender {
-            content_type,
-            chunks,
-        })
-        .await
+        runtimes
+            .invoke(
+                &ctx,
+                &config,
+                &code,
+                payload,
+                client_context,
+                logs,
+                &request_id,
+                Some(Sender {
+                    content_type,
+                    chunks,
+                }),
+                || Ok(()),
+            )
+            .await
     });
-    let (content_type, body) = match head.await {
-        Ok(content_type) => {
+    match head.await {
+        Ok(content_type) => Ok(Invocation::Streaming(content_type, rx, task)),
+        Err(_) => {
+            Ok(Invocation::Buffered(task.await.map_err(|_| {
+                Error::internal("Lambda invocation interrupted")
+            })??))
+        }
+    }
+}
+
+pub(super) fn response(version: &str, logs: bool, invocation: Invocation) -> Response {
+    let (content_type, body) = match invocation {
+        Invocation::Streaming(content_type, rx, task) => {
             let data = futures_util::stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|chunk| (payload(&chunk), rx))
             });
@@ -38,10 +76,7 @@ pub(super) async fn response<F: Future<Output = Result<Output, Error>> + Send>(
             });
             (content_type, Body::from_stream(data.chain(end)))
         }
-        Err(_) => {
-            let output = task
-                .await
-                .map_err(|_| Error::internal("Lambda invocation interrupted"))??;
+        Invocation::Buffered(output) => {
             let bytes = if output.failed {
                 Bytes::new()
             } else {
@@ -63,7 +98,7 @@ pub(super) async fn response<F: Future<Output = Result<Output, Error>> + Send>(
     response
         .headers_mut()
         .insert("x-amz-executed-version", version.parse().expect("version"));
-    Ok(response)
+    response
 }
 
 fn payload(bytes: &[u8]) -> Result<Vec<u8>, std::convert::Infallible> {

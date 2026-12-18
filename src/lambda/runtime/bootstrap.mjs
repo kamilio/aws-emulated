@@ -9,10 +9,19 @@ import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 
 const streamingHandlers = new WeakSet();
+const streamMetadata = new WeakMap();
 globalThis.awslambda = {
   streamifyResponse(handler) {
     streamingHandlers.add(handler);
     return handler;
+  },
+  HttpResponseStream: {
+    from(stream, metadata) {
+      const prelude = Buffer.concat([Buffer.from(JSON.stringify(metadata)), Buffer.alloc(8)]);
+      stream.setContentType('application/vnd.awslambda.http-integration-response');
+      streamMetadata.set(stream, prelude);
+      return stream;
+    },
   },
 };
 
@@ -75,11 +84,22 @@ async function streamResponse(handler, event, context, id) {
     req.on('error', reject);
   });
   response.catch(() => {});
+  function writePrelude() {
+    const prelude = streamMetadata.get(stream);
+    if (!prelude) return;
+    streamMetadata.delete(stream);
+    req.write(prelude);
+  }
   const stream = new Writable({
-    write(chunk, encoding, callback) { req.write(chunk, encoding, callback); },
+    write(chunk, encoding, callback) {
+      writePrelude();
+      req.write(chunk, encoding, callback);
+    },
+    final(callback) { writePrelude(); callback(); },
   });
   stream.setContentType = value => req.setHeader('content-type', value);
   const complete = finished(stream);
+  stream.finished = () => complete;
   complete.catch(() => {});
   req.on('error', err => stream.destroy(err));
   try {

@@ -7,7 +7,7 @@ use std::{
 mod authorization;
 mod http;
 
-/// Persistent, dedicated HTTP endpoints for buffered Lambda Function URLs.
+/// Persistent, dedicated HTTP endpoints for Lambda Function URLs.
 pub struct Urls {
     store: Arc<Store>,
     runtimes: Arc<Runtimes>,
@@ -180,10 +180,7 @@ impl Urls {
                     _ => return Err(invalid("AuthType must be NONE or AWS_IAM")),
                 }
                 match required(&config, "InvokeMode")? {
-                    "BUFFERED" => {}
-                    "RESPONSE_STREAM" => {
-                        return Err(Error::unsupported("Lambda Function URL response streaming"));
-                    }
+                    "BUFFERED" | "RESPONSE_STREAM" => {}
                     _ => return Err(invalid("Invalid InvokeMode")),
                 }
                 if let Some(cors) = config.get("Cors") {

@@ -201,25 +201,12 @@ pub async fn handle(
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             if streaming {
-                let runtimes = runtimes.clone();
-                let id = request_id.clone();
-                let version = config["Version"].as_str().expect("version").to_owned();
-                return streaming::response(&version, logs, async move |stream| {
-                    runtimes
-                        .invoke(
-                            &ctx,
-                            &config,
-                            &code,
-                            payload,
-                            client_context,
-                            logs,
-                            &id,
-                            Some(stream),
-                            || Ok(()),
-                        )
-                        .await
-                })
-                .await;
+                let version = required(&config, "Version")?.to_owned();
+                let invocation = streaming::start(
+                    runtimes.clone(), ctx, config, code, payload, client_context, logs,
+                    request_id.clone(),
+                ).await?;
+                return Ok(streaming::response(&version, logs, invocation));
             }
             let output = runtimes
                 .invoke(
