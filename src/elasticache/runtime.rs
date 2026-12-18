@@ -468,10 +468,14 @@ impl Caches {
             self.encrypted.ensure().await.map_err(runtime_error)?;
         }
         let mut live = self.children.lock().await;
-        self.refresh(store, &mut live, all_clusters(store)?).await?;
-        super::replication::reconcile(store, self, &mut live).await?;
-        super::snapshots::reconcile(store, self).await?;
-        super::updates::tick(store)
+        STALLED
+            .scope(Default::default(), async {
+                self.refresh(store, &mut live, all_clusters(store)?).await?;
+                super::replication::reconcile(store, self, &mut live).await?;
+                super::snapshots::reconcile(store, self).await?;
+                super::updates::tick(store)
+            })
+            .await
     }
     pub(super) async fn refresh(
         &self,
@@ -669,7 +673,35 @@ pub(super) fn available(doc: &mut Value) {
     doc["CacheParameterGroup"]["ParameterApplyStatus"] = json!("in-sync");
     doc["CacheNodes"][0]["CacheNodeStatus"] = json!("available");
 }
+// A tick holds the process lock across all groups. Probe before issuing
+// mutations and skip further waits on a stalled node until the next tick.
+tokio::task_local! {
+    static STALLED: std::cell::RefCell<std::collections::HashSet<String>>;
+}
+
 async fn connection(caches: &Caches, doc: &Value) -> Result<BufReader<UnixStream>, Error> {
+    let id = required(&doc["Local"], "Id")?;
+    match STALLED.try_with(|nodes| nodes.borrow().contains(id)) {
+        Err(_) => return connect(caches, doc).await,
+        Ok(true) => return Err(runtime_error("Redis control probe timed out")),
+        Ok(false) => {}
+    }
+    let probe = async {
+        let mut native = Native(connect(caches, doc).await?);
+        if native.send(&["PING"]).await?.is_empty() {
+            return Err(runtime_error("Redis control connection closed"));
+        }
+        Ok(native.0)
+    };
+    tokio::time::timeout(Duration::from_millis(100), probe)
+        .await
+        .map_err(|_| {
+            STALLED.with(|nodes| nodes.borrow_mut().insert(id.to_owned()));
+            runtime_error("Redis control probe timed out")
+        })?
+}
+
+async fn connect(caches: &Caches, doc: &Value) -> Result<BufReader<UnixStream>, Error> {
     use std::os::fd::AsRawFd;
     // /proc keeps the Unix socket address short even for long data paths.
     let directory = fs::File::open(caches.directory(doc)?).map_err(runtime_error)?;

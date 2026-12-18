@@ -136,7 +136,7 @@ def test_elasticache_replication_parameters_and_unrelated_stalled_group(emulator
     api.create_cache_parameter_group(CacheParameterGroupName='blocked', CacheParameterGroupFamily='redis7', Description='Blocked')
     create(api, 'a-stalled', NumCacheClusters=1, AutomaticFailoverEnabled=False, MultiAZEnabled=False, CacheParameterGroupName='blocked')
     stalled = ready(api, 'a-stalled')['NodeGroups'][0]['PrimaryEndpoint']
-    assert redis(stalled, 'CLIENT', 'PAUSE', '180000', 'ALL') == b'OK'
+    assert redis(stalled, 'CLIENT', 'PAUSE', '30000', 'ALL') == b'OK'
     api.modify_cache_parameter_group(CacheParameterGroupName='blocked', ParameterNameValues=[{'ParameterName': 'timeout', 'ParameterValue': '30'}])
     assert cache(api, 'a-stalled-001')['CacheParameterGroup']['ParameterApplyStatus'] == 'applying'
     create(api, 'b-healthy', NumCacheClusters=2, CacheParameterGroupName='app')
@@ -157,13 +157,25 @@ def test_elasticache_replication_parameters_and_unrelated_stalled_group(emulator
                 assert len(result['ReplicationGroups']) == 2
     elapsed = time.monotonic() - started
     assert elapsed < 1.5, f'Metadata batch blocked for {elapsed:.3f}s'
+    time.sleep(1.2)
+    started = time.monotonic()
     api.modify_cache_parameter_group(CacheParameterGroupName='app', ParameterNameValues=[{'ParameterName': 'timeout', 'ParameterValue': '40'}])
+    api.modify_replication_group(ReplicationGroupId='b-healthy', ReplicationGroupDescription='Updated', ApplyImmediately=True)
+    api.add_tags_to_resource(ResourceName=group['ARN'], Tags=[{'Key': 'team', 'Value': 'healthy'}])
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.5, f'Healthy write batch blocked for {elapsed:.3f}s'
     for member in group['NodeGroups'][0]['NodeGroupMembers']:
         assert redis(member['ReadEndpoint'], 'CONFIG', 'GET', 'timeout') == b'timeout\n40'
-    api.modify_replication_group(ReplicationGroupId='b-healthy', ReplicationGroupDescription='Updated', ApplyImmediately=True)
     assert describe(api, 'b-healthy')['Description'] == 'Updated'
+    assert api.list_tags_for_resource(ResourceName=group['ARN'])['TagList'] == [{'Key': 'team', 'Value': 'healthy'}]
     api.delete_replication_group(ReplicationGroupId='b-healthy')
     assert cache(api, 'a-stalled-001')['CacheParameterGroup']['ParameterApplyStatus'] == 'applying'
+    deadline = time.monotonic() + 30
+    while cache(api, 'a-stalled-001')['CacheParameterGroup']['ParameterApplyStatus'] != 'in-sync':
+        assert time.monotonic() < deadline
+        time.sleep(.1)
+    assert redis(stalled, 'CONFIG', 'GET', 'timeout') == b'timeout\n30'
+    ready(api, 'a-stalled')
     api.delete_replication_group(ReplicationGroupId='a-stalled')
     api.delete_cache_parameter_group(CacheParameterGroupName='blocked')
     api.delete_cache_parameter_group(CacheParameterGroupName='app')
