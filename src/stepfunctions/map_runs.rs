@@ -101,8 +101,8 @@ pub(super) fn handle(
         return list(db, ctx, action, input, id);
     }
     if action == "UpdateMapRun" {
-        if doc["status"] != "RUNNING" {
-            return Err(invalid("Only a running Map Run can be updated"));
+        if doc["status"] != "RUNNING" || queued(db, id)? {
+            return Err(invalid("Only an active Map Run can be updated"));
         }
         let mut changed = false;
         for (key, max, integer) in [
@@ -186,16 +186,84 @@ pub(super) fn cancel(db: &Connection, id: &str) -> Result<(), Error> {
     };
     let mut doc: Value = serde_json::from_str(&doc)?;
     let runtime: Value = serde_json::from_str(&runtime)?;
-    if doc["status"] != "RUNNING" {
+    if doc["status"] != "RUNNING" || queued(db, id)? {
         return Ok(());
     }
-    abort_children(db, id, required(&doc, "executionArn")?)?;
-    finish(db, &mut doc, &runtime, "ABORTED", None)?;
-    if runtime["resultWriter"]["Bucket"].is_string() && runtime["resultWriter"]["complete"] != true {
-        db.execute("INSERT INTO stepfunctions_map_exports(map_run,created,available) VALUES(?1,?2,?2) ON CONFLICT(map_run) DO UPDATE SET created=excluded.created,available=excluded.available,attempts=0",params![id,now()])?;
+    let parent = required(&doc, "executionArn")?;
+    abort_children(db, id, parent)?;
+    if !has_running_children(db, id)? && !needs_export(&runtime) {
+        return finish(db, &mut doc, &runtime, "ABORTED", None);
+    }
+    // Close the parent's history before ExecutionAborted/ExecutionTimedOut. The
+    // run itself remains open until the last Express child and export finish.
+    db.execute("INSERT INTO stepfunctions_map_exports(map_run,created,available) VALUES(?1,?2,?2)", params![id,now()])?;
+    executions::history(db, parent, "MapRunAborted", Value::Null)
+}
+
+fn needs_export(runtime: &Value) -> bool {
+    runtime["resultWriter"]["Bucket"].is_string() && runtime["resultWriter"]["complete"] != true
+}
+
+fn queued(db: &Connection, id: &str) -> Result<bool, Error> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM stepfunctions_map_exports WHERE map_run=?1)", [id], |r| r.get(0))?)
+}
+
+// Terminal parents no longer enter the execution scheduler. Checkpoint the
+// remaining work and queue update in the same transaction, even without S3.
+pub(super) fn drain_cancelled(db: &Connection, clock: f64) -> Result<(), Error> {
+    let due = db.prepare_cached(
+        "SELECT map_run,attempts FROM stepfunctions_map_exports WHERE available<=?1 ORDER BY available,created LIMIT 2"
+    )?.query_map([clock], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, attempts) in due {
+        if has_running_children(db, &id)? {
+            db.execute("UPDATE stepfunctions_map_exports SET available=?2 WHERE map_run=?1",params![id,clock+0.1])?;
+            continue;
+        }
+        let (account, region, document, runtime): (String, String, String, String) = db.query_row(
+            "SELECT account,region,document,runtime FROM stepfunctions_map_runs WHERE arn=?1",
+            [&id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        )?;
+        let mut doc: Value = serde_json::from_str(&document)?;
+        let mut runtime: Value = serde_json::from_str(&runtime)?;
+        if needs_export(&runtime) {
+            // A database can be reopened with a reduced feature set. Preserve the
+            // export until S3 is available instead of consuming the retry budget.
+            if !cfg!(feature = "s3") {
+                db.execute("UPDATE stepfunctions_map_exports SET available=?2 WHERE map_run=?1", params![id,clock+1.0])?;
+                continue;
+            }
+            let ctx = Context { account, region, endpoint: String::new(), identity: None, access_key: String::new() };
+            match result_writer::write(db, &ctx, &mut doc, &mut runtime) {
+                Ok(result) => {
+                    runtime["resultWriter"].as_object_mut().expect("writer").remove("exportError");
+                    if result.is_none() {
+                        db.execute("UPDATE stepfunctions_map_exports SET attempts=0,available=?2 WHERE map_run=?1",params![id,clock+0.05])?;
+                        save(db, &doc, &runtime)?;
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    runtime["resultWriter"]["exportError"] = json!({"error":error.code,"cause":error.message});
+                    if attempts < 4 {
+                        tracing::warn!(map_run=%id,%error,"Cancelled Map result export will retry");
+                        db.execute("UPDATE stepfunctions_map_exports SET attempts=?2,available=?3 WHERE map_run=?1",params![id,attempts+1,clock+f64::from(1u32<<attempts)])?;
+                        save(db, &doc, &runtime)?;
+                        continue;
+                    }
+                    tracing::error!(map_run=%id,%error,"Cancelled Map result export exhausted retries");
+                }
+            }
+        }
+        doc["status"] = json!("ABORTED");
+        doc["stopDate"] = json!(now());
+        refresh(db, &mut doc, &runtime)?;
+        save(db, &doc, &runtime)?;
+        db.execute("DELETE FROM stepfunctions_map_exports WHERE map_run=?1", [&id])?;
     }
     Ok(())
 }
+
 fn abort_children(db: &Connection, id: &str, parent: &str) -> Result<(), Error> {
     loop {
         let children = {
@@ -619,7 +687,8 @@ pub(super) fn redrive_reason(
     let Some((doc, _)) = previous_run(db, parent, runtime)? else {
         return Ok(Some("No resumable Distributed Map run exists".into()));
     };
-    if !matches!(doc["status"].as_str(), Some("FAILED" | "ABORTED"))
+    if (!matches!(doc["status"].as_str(), Some("FAILED" | "ABORTED"))
+        && !queued(db, required(&doc, "mapRunArn")?)?)
         || doc["redriveCount"].as_u64().unwrap_or(0) >= 1000
     {
         return Ok(Some("Map Run is not redrivable".into()));
@@ -633,14 +702,12 @@ pub(super) fn redrive_reason(
     }
     Ok(None)
 }
-pub(super) fn has_running_children(db: &Connection, id: &str) -> Result<bool, Error> {
+fn has_running_children(db: &Connection, id: &str) -> Result<bool, Error> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM stepfunctions_map_children c JOIN stepfunctions_executions e ON c.execution=e.arn WHERE c.map_run=?1 AND e.status='RUNNING')", [id], |r| r.get(0))?)
 }
 
 fn draining(db: &Connection, id: &str) -> Result<bool, Error> {
-    Ok(has_running_children(db, id)? || db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM stepfunctions_map_exports WHERE map_run=?1)", [id], |r| r.get::<_, bool>(0)
-    )?)
+    Ok(queued(db, id)? || has_running_children(db, id)?)
 }
 
 pub(super) fn redrive(db: &Connection, parent: &Value, runtime: &mut Value) -> Result<(), Error> {

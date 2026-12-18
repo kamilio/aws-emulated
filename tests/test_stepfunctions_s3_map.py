@@ -92,6 +92,8 @@ def test_cancelled_map_exports_aborted_and_pending_work_after_restart(emulator, 
             break
         assert time.monotonic() < deadline
         time.sleep(.03)
+    draining = api.describe_map_run(mapRunArn=run['mapRunArn'])
+    assert draining['status'] == 'RUNNING' and 'stopDate' not in draining
     assert not s3.list_objects_v2(Bucket=name, Prefix='cancelled/').get('Contents')
     process.kill(); process.wait(timeout=15); emulator()
     with sqlite3.connect(state) as db:
