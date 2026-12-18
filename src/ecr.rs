@@ -16,6 +16,8 @@ pub use deployment::workload;
 #[cfg(any(feature = "ecs", feature = "lambda"))]
 pub(crate) use deployment::{deployment, deployment_chunk};
 mod images;
+#[cfg(feature = "eventbridge")]
+mod events;
 mod lifecycle;
 mod templates;
 mod pull_through;

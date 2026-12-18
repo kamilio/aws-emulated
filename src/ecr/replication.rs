@@ -137,8 +137,8 @@ pub(super) fn deleted(
     digest: &str,
     tag: Option<&str>,
 ) -> Result<(), Error> {
-    let row:Option<(String,String,String)>=db.query_row("SELECT r.account,r.name,c.configuration FROM ecr_repositories r JOIN ecr_replication c ON r.account=c.account AND r.region=c.region WHERE r.id=?1",[source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let Some((account, name, config)) = row else {
+    let row:Option<(String,String,String,String)>=db.query_row("SELECT r.account,r.name,c.configuration,r.region FROM ecr_repositories r JOIN ecr_replication c ON r.account=c.account AND r.region=c.region WHERE r.id=?1",[source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let Some((account, name, config, _source_region)) = row else {
         return Ok(());
     };
     for region in destinations(&serde_json::from_str(&config)?, &name, true)? {
@@ -151,14 +151,33 @@ pub(super) fn deleted(
             .optional()?;
         let Some(id) = target else { continue };
         if let Some(tag) = tag {
-            db.execute(
+            let changed = db.execute(
                 "DELETE FROM ecr_image_tags WHERE repository=?1 AND digest=?2 AND tag=?3",
                 params![id, digest, tag],
             )?;
-        } else if let Err(error) = images::remove_local(db, id, digest)
-            && error.code != "ImageReferencedByManifestList"
+            if changed == 0 { continue; }
+            let remaining: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ecr_image_tags WHERE repository=?1 AND digest=?2)",
+                params![id,digest], |r|r.get(0)
+            )?;
+            if !remaining && let Err(error) = images::remove_local(db, id, digest)
+                && error.code != "ImageReferencedByManifestList" {
+                return Err(error);
+            }
+        } else {
+            if let Err(error) = images::remove_local(db, id, digest) {
+                if error.code == "ImageReferencedByManifestList" { continue; }
+                return Err(error);
+            }
+            if db.changes() == 0 { continue; }
+        }
+        #[cfg(feature = "eventbridge")]
         {
-            return Err(error);
+            let target = Context {
+                account: account.clone(), region: region.to_owned(),
+                endpoint: String::new(), access_key: String::new(), identity: None,
+            };
+            events::replication(db, &target, &_source_region, &name, digest, tag, true)?;
         }
     }
     Ok(())
@@ -201,6 +220,11 @@ pub(super) fn replicate(
     }
     db.execute_batch("RELEASE replicate_image")?;
     db.execute("INSERT INTO ecr_replication_status(repository,digest,region,failure) VALUES(?1,?2,?3,?4) ON CONFLICT(repository,digest,region) DO UPDATE SET failure=excluded.failure",params![source,digest,target.region,failure.as_ref().map(|e|&e.code)])?;
+    #[cfg(feature = "eventbridge")]
+    if failure.is_none() {
+        let region: String = db.query_row("SELECT region FROM ecr_repositories WHERE id=?1", [source], |row| row.get(0))?;
+        events::replication(db, target, &region, name, digest, tag, false)?;
+    }
     Ok(failure.map(|e| e.code))
 }
 

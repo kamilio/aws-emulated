@@ -459,7 +459,7 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
                 "Repository was replaced during the upload",
             ));
         }
-        let (digest, _, _) = images::put(
+        let (digest, _, _unchanged) = images::put(
             &tx,
             repo,
             &document,
@@ -469,6 +469,10 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
             valid_digest(reference).then_some(reference),
         )?;
         replication::push(&tx, &ctx, repo_name, repo, &digest, (!valid_digest(reference)).then_some(reference))?;
+        #[cfg(feature = "eventbridge")]
+        if !_unchanged {
+            events::image(&tx, &ctx, repo_name, "PUSH", &digest, (!valid_digest(reference)).then_some(reference))?;
+        }
         tx.commit()?;
         return response(
             StatusCode::CREATED,
@@ -636,7 +640,10 @@ async fn dispatch(store: Arc<Store>, request: Request) -> Result<Response, Error
             let mut db = store.lock()?;
             let tx = db.transaction()?;
             let digest = images::resolve(&tx, repo, reference)?;
-            images::remove(&tx, repo, &digest)?;
+            images::remove_local(&tx, repo, &digest)?;
+            replication::deleted(&tx, repo, &digest, (!valid_digest(reference)).then_some(reference))?;
+            #[cfg(feature = "eventbridge")]
+            events::image(&tx, &ctx, repo_name, "DELETE", &digest, (!valid_digest(reference)).then_some(reference))?;
             tx.commit()?;
             response(StatusCode::ACCEPTED, &[], Body::empty())
         }

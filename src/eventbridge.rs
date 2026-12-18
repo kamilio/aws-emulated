@@ -19,7 +19,7 @@ use crate::event_pattern as pattern;
 pub use discovered::tick as tick_discovered;
 mod schedule;
 mod targets;
-#[cfg(any(feature = "logs", feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig", feature = "autoscaling", feature = "resourcegroups", feature = "ses", feature = "xray"))]
+#[cfg(any(feature = "logs", feature = "s3", feature = "stepfunctions", feature = "ssm", feature = "ecs", feature = "appconfig", feature = "autoscaling", feature = "resourcegroups", feature = "ses", feature = "xray", feature = "ecr"))]
 pub(crate) use targets::route;
 pub use targets::tick;
 

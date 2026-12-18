@@ -223,9 +223,7 @@ pub(super) fn pull(
         .optional()
     };
     let mut destination = find(&ctx.region, name)?;
-    let Some(source) = find(region, &upstream)? else {
-        return Ok(destination.is_none());
-    };
+    let source = find(region, &upstream)?;
     for image in ids {
         let tag = image["imageTag"].as_str();
         if tag.is_some_and(|t| !images::tag(t))
@@ -263,19 +261,50 @@ pub(super) fn pull(
             }
             _ => None,
         };
-        let digest = match images::image_id(db, source, image) {
-            Ok(digest) => digest,
-            Err(e)
-                if matches!(
+        #[cfg(feature = "eventbridge")]
+        let notify = |success: bool, digest: Option<&str>| {
+            let mut detail = json!({"rule-version":"1","sync-status":if success {"SUCCESS"} else {"FAILURE"},
+                "repository-name":name,"ecr-repository-prefix":prefix,"upstream-registry-url":url});
+            if let Some(tag) = tag {
+                detail["image-tag"] = json!(tag);
+            }
+            if let Some(digest) = digest {
+                detail["image-digest"] = json!(digest);
+            }
+            let arn = format!(
+                "arn:{}:ecr:{}:{}:repository/{name}",
+                ctx.partition(),
+                ctx.region,
+                ctx.account
+            );
+            events::emit(
+                db,
+                ctx,
+                "ECR Pull Through Cache Action",
+                json!([arn]),
+                detail,
+            )
+        };
+        let resolved = source.map(|id| images::image_id(db, id, image).map(|digest| (id, digest)));
+        let (source, digest) = match resolved {
+            Some(Ok(pair)) => pair,
+            Some(Err(e))
+                if !matches!(
                     e.code.as_str(),
                     "ImageNotFoundException" | "InvalidParameterException"
                 ) =>
             {
+                return Err(e);
+            }
+            _ => {
+                #[cfg(feature = "eventbridge")]
+                notify(false, image["imageDigest"].as_str())?;
                 continue;
             }
-            Err(e) => return Err(e),
         };
         if images::archived(db, source, &digest)? {
+            #[cfg(feature = "eventbridge")]
+            notify(false, Some(&digest))?;
             continue;
         }
         db.execute_batch("SAVEPOINT cache_image")?;
@@ -286,7 +315,10 @@ pub(super) fn pull(
                     && images::immutable(&repo, tag)
                     && cached.is_some()
                 {
-                    return Ok(id);
+                    return Err(Error::new(
+                        "ImageTagAlreadyExistsException",
+                        "Cached tag is immutable",
+                    ));
                 }
                 replication::copy_image(db, id, &repo, source, &digest, tag)?;
             }
@@ -299,6 +331,8 @@ pub(super) fn pull(
             db.execute_batch("ROLLBACK TO cache_image")?;
         }
         db.execute_batch("RELEASE cache_image")?;
+        #[cfg(feature = "eventbridge")]
+        notify(result.is_ok(), Some(&digest))?;
         match result {
             Ok(id) => destination = Some(id),
             Err(_) if cached.is_some() => continue,

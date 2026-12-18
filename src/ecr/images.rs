@@ -274,10 +274,6 @@ pub(super) fn put(
         unchanged || (image_tag.is_none() && inserted == 0),
     ))
 }
-pub(super) fn remove(db: &Connection, repository: i64, digest: &str) -> Result<(), Error> {
-    remove_local(db, repository, digest)?;
-    replication::deleted(db, repository, digest, None)
-}
 pub(super) fn remove_local(db: &Connection, repository: i64, digest: &str) -> Result<(), Error> {
     let referenced:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM ecr_images,json_each(json_extract(manifest,'$.manifests')) AS refs WHERE repository=?1 AND json_extract(refs.value,'$.digest')=?2)",params![repository,digest],|r|r.get(0))?;
     if referenced {
@@ -384,6 +380,8 @@ pub(super) fn api(
             let digest = image_id(db, id, &input["imageId"])?;
             let target = required(input, "targetStorageClass")?;
             transition(db, id, &digest, target)?;
+            #[cfg(feature = "eventbridge")]
+            events::storage(db, ctx, id, name, &digest, target)?;
             if target == "STANDARD" {
                 let mut stmt =
                     db.prepare("SELECT tag FROM ecr_image_tags WHERE repository=?1 AND digest=?2")?;
@@ -500,6 +498,8 @@ pub(super) fn api(
                 ));
             }
             replication::push(db, ctx, name, id, &digest, tag)?;
+            #[cfg(feature = "eventbridge")]
+            events::image(db, ctx, name, "PUSH", &digest, tag)?;
             let mut image_id = json!({"imageDigest":digest});
             if let Some(tag) = tag {
                 image_id["imageTag"] = json!(tag);
@@ -537,18 +537,24 @@ pub(super) fn api(
                             |r| r.get(0),
                         )?;
                         if value.get("imageDigest").is_some() || tag_count <= 1 {
-                            remove(db, id, &digest)?;
+                            remove_local(db, id, &digest)?;
                         } else {
                             db.execute(
                                 "DELETE FROM ecr_image_tags WHERE repository=?1 AND tag=?2",
                                 params![id, required(value, "imageTag")?],
                             )?;
-                            replication::deleted(db, id, &digest, value["imageTag"].as_str())?;
                         }
+                        replication::deleted(db, id, &digest, value["imageTag"].as_str())?;
                         Ok(image_id)
                     }
                 })();
-                match result{Ok(image)=>images.push(image),Err(error)=>failures.push(json!({"imageId":value,"failureCode":if error.code=="ImageNotFoundException"{"ImageNotFound"}else{&error.code},"failureReason":error.message}))}
+                match result{Ok(image)=>images.push(image),Err(error) if error.status.is_server_error()=>return Err(error),Err(error)=>failures.push(json!({"imageId":value,"failureCode":if error.code=="ImageNotFoundException"{"ImageNotFound"}else{&error.code},"failureReason":error.message}))}
+            }
+            #[cfg(feature = "eventbridge")]
+            if action == "BatchDeleteImage" {
+                for image in &images {
+                    events::image(db, ctx, name, "DELETE", required(image, "imageDigest")?, image["imageTag"].as_str())?;
+                }
             }
             json!({(if action=="BatchGetImage"{"images"}else{"imageIds"}):images,"failures":failures})
         }
