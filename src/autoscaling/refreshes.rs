@@ -9,7 +9,7 @@ pub(super) fn active(
     ctx: &Context,
     name: &str,
 ) -> Result<Option<(Value, Value)>, Error> {
-    let row:Option<(String,String)>=db.query_row("SELECT document,internal FROM autoscaling_refreshes WHERE account=?1 AND region=?2 AND group_name=?3 AND json_extract(document,'$.Status') IN ('Pending','InProgress','Cancelling','Baking') ORDER BY rowid DESC LIMIT 1",params![ctx.account,ctx.region,name],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let row:Option<(String,String)>=db.query_row("SELECT document,internal FROM autoscaling_refreshes WHERE account=?1 AND region=?2 AND group_name=?3 AND json_extract(document,'$.Status') IN ('Pending','InProgress','Cancelling','Baking','RollbackInProgress') ORDER BY rowid DESC LIMIT 1",params![ctx.account,ctx.region,name],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     row.map(|(a, b)| Ok((serde_json::from_str(&a)?, serde_json::from_str(&b)?)))
         .transpose()
 }
@@ -41,7 +41,9 @@ fn preferences(input: &Value, group: &Value, launch_first: bool) -> Result<Value
     let mut p = json!({});
     for (key, value) in input.as_object().expect("request") {
         if let Some(key) = key.strip_prefix("Preferences.") {
-            p[key] = value.clone();
+            if !key.starts_with("AlarmSpecification.Alarms.") {
+                p[key] = value.clone();
+            }
         }
     }
     for (key, value) in p.as_object().expect("preferences") {
@@ -62,9 +64,6 @@ fn preferences(input: &Value, group: &Value, launch_first: bool) -> Result<Value
         {
             return Err(Error::unsupported(key));
         }
-    }
-    if boolean(&p, "AutoRollback", false)? {
-        return Err(Error::unsupported("AutoRollback"));
     }
     let account_defaults = launch_first
         && p.get("MinHealthyPercentage").is_none()
@@ -109,9 +108,48 @@ fn preferences(input: &Value, group: &Value, launch_first: bool) -> Result<Value
         return Err(invalid("Invalid protected or standby instance preference"));
     }
     Ok(
-        json!({"MinHealthyPercentage":minimum,"MaxHealthyPercentage":maximum,"InstanceWarmup":warmup,"SkipMatching":boolean(&p,"SkipMatching",false)?,"AutoRollback":false,"ScaleInProtectedInstances":protected,"StandbyInstances":standby,"BakeTime":bake}),
+        json!({"MinHealthyPercentage":minimum,"MaxHealthyPercentage":maximum,"InstanceWarmup":warmup,"SkipMatching":boolean(&p,"SkipMatching",false)?,"AutoRollback":boolean(&p,"AutoRollback",false)?,"ScaleInProtectedInstances":protected,"StandbyInstances":standby,"BakeTime":bake}),
     )
 }
+fn begin_rollback(doc: &mut Value, state: &mut Value, reason: &str) {
+    doc["RollbackDetails"] = json!({
+        "RollbackReason":reason,
+        "RollbackStartTime":chrono::Utc::now().to_rfc3339(),
+        "PercentageCompleteOnRollback":doc["PercentageComplete"],
+        "InstancesToUpdateOnRollback":doc["InstancesToUpdate"]
+    });
+    doc["Status"] = json!("RollbackInProgress");
+    doc["StatusReason"] = json!(reason);
+    state["reversing"] = json!(true);
+}
+
+fn alarm_failure(
+    db: &Connection,
+    ctx: &Context,
+    prefs: &Value,
+    starting: bool,
+) -> Result<Option<String>, Error> {
+    let Some(names) = prefs["AlarmSpecification"]["Alarms"].as_array() else {
+        return Ok(None);
+    };
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloudwatch_alarms')",[],|row|row.get::<_,bool>(0))? {
+        return Err(Error::unsupported("Instance refresh alarms require local CloudWatch"));
+    }
+    let mut query=db.prepare_cached("SELECT json_extract(document,'$.StateValue') FROM cloudwatch_alarms WHERE account=?1 AND region=?2 AND name=?3")?;
+    for name in names {
+        let state: Option<String> = query
+            .query_row(params![ctx.account, ctx.region, name.as_str()], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let state = state.as_deref().unwrap_or("missing");
+        if state == "ALARM" || (starting && state != "OK") {
+            return Ok(Some(format!("CloudWatch alarm {name} is {state}")));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn handle(
     db: &Connection,
     ctx: &Context,
@@ -147,19 +185,32 @@ pub(super) fn handle(
             "Group deletion is in progress",
         ));
     }
-    if action == "CancelInstanceRefresh" {
-        let (mut doc, state) = active(db, ctx, name)?.ok_or_else(|| {
+    if matches!(action, "CancelInstanceRefresh" | "RollbackInstanceRefresh") {
+        let (mut doc, mut state) = active(db, ctx, name)?.ok_or_else(|| {
             Error::new(
                 "ActiveInstanceRefreshNotFound",
                 "No active instance refresh",
             )
         })?;
-        let wait = boolean(input, "WaitForTransitioningInstances", true)?;
-        if wait && internal["task"]["refresh"] == doc["InstanceRefreshId"] {
-            doc["Status"] = json!("Cancelling");
-            doc["StatusReason"] = json!("Waiting for the accepted instance operation to finish");
+        if action == "RollbackInstanceRefresh" {
+            if state.get("previousTemplate").is_none()
+                || !matches!(text(&doc, "Status"), "Pending" | "InProgress" | "Baking")
+            {
+                return Err(Error::new(
+                    "IrreversibleInstanceRefresh",
+                    "This instance refresh cannot be rolled back",
+                ));
+            }
+            begin_rollback(&mut doc, &mut state, "Rollback requested by user");
         } else {
-            terminal(&mut doc, "Cancelled", "Cancelled by the user");
+            let wait = boolean(input, "WaitForTransitioningInstances", true)?;
+            if wait && internal["task"]["refresh"] == doc["InstanceRefreshId"] {
+                doc["Status"] = json!("Cancelling");
+                doc["StatusReason"] =
+                    json!("Waiting for the accepted instance operation to finish");
+            } else {
+                terminal(&mut doc, "Cancelled", "Cancelled by the user");
+            }
         }
         save(db, ctx, &doc, &state)?;
         return Ok(json!({"InstanceRefreshId":doc["InstanceRefreshId"]}));
@@ -173,7 +224,22 @@ pub(super) fn handle(
     if input["Strategy"].as_str().unwrap_or("Rolling") != "Rolling" {
         return Err(Error::unsupported("Instance refresh strategy"));
     }
-    let prefs = preferences(input, &group, launch_before_terminate(db, ctx)?)?;
+    let mut prefs = preferences(input, &group, launch_before_terminate(db, ctx)?)?;
+    let alarms = strings(input, "Preferences.AlarmSpecification.Alarms");
+    if input
+        .as_object()
+        .expect("request")
+        .keys()
+        .any(|k| k.starts_with("Preferences.AlarmSpecification."))
+    {
+        if alarms.is_empty() || alarms.len() > 10 {
+            return Err(invalid("Specify one to ten CloudWatch alarms"));
+        }
+        prefs["AlarmSpecification"] = json!({"Alarms":alarms});
+        if let Some(reason) = alarm_failure(db, ctx, &prefs, true)? {
+            return Err(invalid(reason));
+        }
+    }
     let mut selected = group.clone();
     let mut desired = json!({});
     for (key, value) in input.as_object().expect("request") {
@@ -191,7 +257,10 @@ pub(super) fn handle(
         }
     }
     if desired.get("LaunchTemplate").is_some() {
-        selected.as_object_mut().expect("group").remove("LaunchConfigurationName");
+        selected
+            .as_object_mut()
+            .expect("group")
+            .remove("LaunchConfigurationName");
         selected["LaunchTemplate"] = desired["LaunchTemplate"].clone();
     }
     let (request, template) = catalog::template(db, ctx, &selected, checked)?;
@@ -210,7 +279,26 @@ pub(super) fn handle(
     if desired.get("LaunchTemplate").is_some() {
         doc["DesiredConfiguration"] = desired;
     }
-    let state = json!({"total":queue.len(),"done":0,"pending":queue,"template":template,"explicitMaximum":input.get("Preferences.MaxHealthyPercentage").is_some()});
+    let mut state = json!({"total":queue.len(),"done":0,"pending":queue,"template":template,"explicitMaximum":input.get("Preferences.MaxHealthyPercentage").is_some()});
+    if doc.get("DesiredConfiguration").is_some()
+        && (group["LaunchConfigurationName"].is_string()
+            || group["LaunchTemplate"]["Version"]
+                .as_str()
+                .is_some_and(|v| v.parse::<u64>().is_ok()))
+        && let Ok((old, lt)) = catalog::template(db, ctx, &group, checked)
+        && !text(&old, "ImageId").starts_with("resolve:ssm:")
+    {
+        state["previousTemplate"] = if lt.is_null() {
+            Value::Null
+        } else {
+            json!({"LaunchTemplateId":lt["launchTemplateId"],"LaunchTemplateName":lt["launchTemplateName"],"Version":lt["version"]})
+        };
+    }
+    if doc["Preferences"]["AutoRollback"] == true && state.get("previousTemplate").is_none() {
+        return Err(invalid(
+            "AutoRollback requires a desired configuration and a fixed previous launch configuration",
+        ));
+    }
     save(db, ctx, &doc, &state)?;
     Ok(json!({"InstanceRefreshId":id}))
 }
@@ -284,7 +372,7 @@ fn waiting(doc: &mut Value, state: &mut Value, now: i64, reason: &str) {
     let since = state["blockedSince"].as_i64().unwrap_or(now);
     state["blockedSince"] = json!(since);
     if now - since >= 3600 {
-        terminal(doc, "Failed", reason);
+        fail(doc, state, reason);
     }
 }
 /// Select one durable native operation. A wait reserves the group's reconciliation
@@ -315,11 +403,40 @@ pub(super) fn plan(
         save(db, ctx, &doc, &state)?;
         return Ok(None);
     }
+    if state["reversing"] == true {
+        let changed = &state["changedIds"];
+        let pending: Vec<Value> = group["Instances"]
+            .as_array()
+            .expect("instances")
+            .iter()
+            .filter(|member| changed[text(member, "InstanceId")] == true)
+            .map(|member| member["InstanceId"].clone())
+            .collect();
+        let deficit = group["DesiredCapacity"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_sub(group["Instances"].as_array().expect("instances").len() as u64);
+        state["pending"] = json!(pending);
+        state["total"] = json!(pending.len() as u64 + deficit);
+        state["done"] = json!(0);
+        state["template"] = state["previousTemplate"].clone();
+        for key in ["reversing", "current", "blockedSince", "bakeUntil"] {
+            state.as_object_mut().expect("state").remove(key);
+        }
+    }
+    let rolling_back = doc["Status"] == "RollbackInProgress";
     let prefs = doc["Preferences"].clone();
     let warmup = prefs["InstanceWarmup"].as_i64().expect("warmup");
     let members = group["Instances"].as_array().expect("instances");
     let desired = group["DesiredCapacity"].as_u64().expect("desired") as usize;
     let mut intent = json!({"kind":"wait"});
+    if doc["Status"] != "RollbackInProgress"
+        && let Some(reason) = alarm_failure(db, ctx, &prefs, false)?
+    {
+        fail(&mut doc, &mut state, &reason);
+        save(db, ctx, &doc, &state)?;
+        return Ok(Some(intent));
+    }
     if runtime::suspended(group, "InstanceRefresh") {
         doc["StatusReason"] = json!("InstanceRefresh process is suspended");
         save(db, ctx, &doc, &state)?;
@@ -329,7 +446,8 @@ pub(super) fn plan(
         doc["Status"] = json!("InProgress");
     }
     let configuration = doc["DesiredConfiguration"]["LaunchTemplate"].clone();
-    if state.get("current").is_none()
+    if !rolling_back
+        && state.get("current").is_none()
         && configuration.is_object()
         && matches!(
             configuration["Version"].as_str().unwrap_or("$Default"),
@@ -337,12 +455,15 @@ pub(super) fn plan(
         )
     {
         let mut selected = group.clone();
-        selected.as_object_mut().expect("group").remove("LaunchConfigurationName");
+        selected
+            .as_object_mut()
+            .expect("group")
+            .remove("LaunchConfigurationName");
         selected["LaunchTemplate"] = configuration;
         let (request, template) = match catalog::template(db, ctx, &selected, checked) {
             Ok(value) => value,
             Err(error) => {
-                terminal(&mut doc, "Failed", &error.message);
+                fail(&mut doc, &mut state, &error.message);
                 save(db, ctx, &doc, &state)?;
                 return Ok(Some(intent));
             }
@@ -498,10 +619,11 @@ pub(super) fn plan(
                 let can_launch = (members.len() as i64) < maximum;
                 // AWS explicitly distinguishes an omitted maximum from an explicit
                 // maximum when rounding leaves no room for either operation.
-                let launch_first = can_launch
-                    || (!can_terminate
-                        && (state["explicitMaximum"] == true
-                            || prefs["MinHealthyPercentage"] == 100));
+                let launch_first = !(rolling_back && members.len() > desired)
+                    && (can_launch
+                        || (!can_terminate
+                            && (state["explicitMaximum"] == true
+                                || prefs["MinHealthyPercentage"] == 100)));
                 if !can_terminate
                     && !can_launch
                     && healthy < minimum
@@ -524,7 +646,7 @@ pub(super) fn plan(
             state["done"] = json!(state["done"].as_u64().unwrap_or(0) + 1);
         }
     } else if members.len() < desired {
-        state["current"] = json!({"launchFirst":true,"count":false});
+        state["current"] = json!({"launchFirst":true,"count":rolling_back});
     } else if members.len() > desired {
         if let Some(m) = members.iter().find(|m| m["ProtectedFromScaleIn"] != true) {
             intent = json!({"kind":"terminate","instance":m["InstanceId"]});
@@ -536,6 +658,12 @@ pub(super) fn plan(
                 "Waiting for excess instance protection to be removed",
             );
         }
+    } else if rolling_back {
+        terminal(
+            &mut doc,
+            "RollbackSuccessful",
+            "All changed instances were rolled back and finished warmup",
+        );
     } else {
         let deadline = state["bakeUntil"]
             .as_i64()
@@ -546,7 +674,10 @@ pub(super) fn plan(
             doc["StatusReason"] = json!("Waiting for the configured bake time");
         } else {
             if let Some(configuration) = doc.get("DesiredConfiguration") {
-                group.as_object_mut().expect("group").remove("LaunchConfigurationName");
+                group
+                    .as_object_mut()
+                    .expect("group")
+                    .remove("LaunchConfigurationName");
                 group["LaunchTemplate"] = configuration["LaunchTemplate"].clone();
             }
             terminal(
@@ -558,9 +689,22 @@ pub(super) fn plan(
     }
     let total = state["total"].as_u64().unwrap_or(0);
     let done = state["done"].as_u64().unwrap_or(0).min(total);
-    doc["InstancesToUpdate"] = json!(total - done);
-    doc["PercentageComplete"] = json!((done * 100).checked_div(total).unwrap_or(100));
-    if matches!(text(&doc, "Status"), "Failed" | "Successful") {
+    if rolling_back {
+        let initial = doc["RollbackDetails"]["PercentageCompleteOnRollback"]
+            .as_u64()
+            .unwrap_or(0);
+        doc["PercentageComplete"] =
+            json!((initial * (total - done)).checked_div(total).unwrap_or(0));
+    } else {
+        doc["InstancesToUpdate"] = json!(total - done);
+        doc["PercentageComplete"] = json!((done * 100).checked_div(total).unwrap_or(100));
+    }
+    if state["reversing"] == true
+        || matches!(
+            text(&doc, "Status"),
+            "Failed" | "Successful" | "RollbackFailed" | "RollbackSuccessful"
+        )
+    {
         intent = json!({"kind":"wait"});
     }
     if intent["kind"] != "wait" {
@@ -595,13 +739,115 @@ pub(super) fn delivered(
     let mut doc: Value = serde_json::from_str(&row.0)?;
     let mut state: Value = serde_json::from_str(&row.1)?;
     if let Some(error) = failure {
-        if matches!(text(&doc, "Status"), "Pending" | "InProgress") {
-            terminal(&mut doc, "Failed", error);
+        if state["reversing"] != true
+            && matches!(
+                text(&doc, "Status"),
+                "Pending" | "InProgress" | "RollbackInProgress"
+            )
+        {
+            fail(&mut doc, &mut state, error);
         }
-    } else if let Some(instance) = instance
-        && state.get("current").is_some()
-    {
-        state["current"]["new"] = json!(instance);
+    } else if let Some(instance) = instance {
+        // An already accepted forward launch may finish after rollback is requested.
+        if state.get("previousTemplate").is_some()
+            && (doc["Status"] != "RollbackInProgress" || state["reversing"] == true)
+        {
+            state["changedIds"][instance] = json!(true);
+        }
+        if state.get("current").is_some() {
+            state["current"]["new"] = json!(instance);
+        }
     }
     save(db, ctx, &doc, &state)
+}
+
+fn fail(doc: &mut Value, state: &mut Value, reason: &str) {
+    if doc["Status"] == "RollbackInProgress" {
+        terminal(doc, "RollbackFailed", reason);
+    } else if doc["Preferences"]["AutoRollback"] == true {
+        begin_rollback(doc, state, reason);
+    } else {
+        terminal(doc, "Failed", reason);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rollback_reconciles_only_forward_launches() {
+    let ctx = Context::from_request(&Default::default(), &"/".parse().unwrap(), "localhost");
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE autoscaling_refreshes(id TEXT PRIMARY KEY,account,region,group_name,document,internal)").unwrap();
+    let member =
+        |id: &str| json!({"InstanceId":id,"HealthStatus":"Healthy","LifecycleState":"InService"});
+    let mut checked = json!({"remote":true});
+    for id in ["untouched", "changed", "restored"] {
+        checked["instances"][id] = json!({"instanceState":{"name":"running"}});
+    }
+    checked["targets"]["groups"]["backend"]["targets"] =
+        json!([{"Target":{"Id":"restored"},"health":{"State":"healthy"}}]);
+    let step = |group: &mut Value| {
+        plan(&db, &ctx, group, &json!({}), 100, &checked)
+            .unwrap()
+            .unwrap()
+    };
+    for (id, capacity) in [("surge", 1), ("replace", 2), ("failure", 2)] {
+        let mut group = json!({"AutoScalingGroupName":"workers","DesiredCapacity":capacity,"Instances":[member("untouched"),member("changed")]});
+        let mut doc = json!({"InstanceRefreshId":id,"AutoScalingGroupName":"workers","Status":"InProgress","PercentageComplete":50,"InstancesToUpdate":1,"Preferences":{"InstanceWarmup":0,"MinHealthyPercentage":0,"MaxHealthyPercentage":100}});
+        let mut state = json!({"previousTemplate":{"LaunchTemplateId":"lt-old","Version":"1"},"template":{"Version":"2"}});
+        begin_rollback(&mut doc, &mut state, "manual");
+        save(&db, &ctx, &doc, &state).unwrap();
+        // The accepted forward launch completes after the rollback request.
+        delivered(&db, &ctx, &json!({"refresh":id}), Some("changed"), None).unwrap();
+        assert_eq!(step(&mut group)["kind"], "wait");
+        let removal = step(&mut group);
+        assert_eq!(removal["kind"], "terminate");
+        assert_eq!(removal["instance"], "changed");
+        group["Instances"].as_array_mut().unwrap().pop();
+        if capacity == 2 {
+            let launch = step(&mut group);
+            assert_eq!(launch["kind"], "launch");
+            assert_eq!(launch["template"], state["previousTemplate"]);
+            if id == "failure" {
+                delivered(&db, &ctx, &launch, None, Some("launch failed")).unwrap();
+            } else {
+                delivered(&db, &ctx, &launch, Some("restored"), None).unwrap();
+                group["HealthCheckType"] = json!("ELB");
+                group["TargetGroupARNs"] = json!(["backend"]);
+                group["Instances"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(member("restored"));
+                let mut registering = checked.clone();
+                registering["targets"]["groups"]["backend"]["targets"][0]["health"]["State"] =
+                    json!("initial");
+                for _ in 0..2 {
+                    plan(&db, &ctx, &mut group, &json!({}), 99, &registering).unwrap();
+                    assert_eq!(
+                        active(&db, &ctx, "workers").unwrap().unwrap().0["PercentageComplete"],
+                        50
+                    );
+                }
+            }
+        }
+        if id != "failure" {
+            assert_eq!(step(&mut group)["kind"], "wait");
+            assert_eq!(step(&mut group)["kind"], "wait");
+        }
+        let raw: String = db
+            .query_row(
+                "SELECT document FROM autoscaling_refreshes WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let result: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["RollbackDetails"], doc["RollbackDetails"]);
+        assert_eq!(result["InstancesToUpdate"], 1);
+        if id == "failure" {
+            assert_eq!(result["Status"], "RollbackFailed");
+        } else {
+            assert_eq!(result["Status"], "RollbackSuccessful");
+            assert_eq!(result["PercentageComplete"], 0);
+        }
+    }
 }

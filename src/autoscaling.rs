@@ -669,7 +669,7 @@ fn handle_checked(
                 )?
             }
         }
-        "StartInstanceRefresh" | "DescribeInstanceRefreshes" | "CancelInstanceRefresh" => {
+        "StartInstanceRefresh" | "DescribeInstanceRefreshes" | "CancelInstanceRefresh" | "RollbackInstanceRefresh" => {
             refreshes::handle(&tx, ctx, action, input, checked)?
         }
         "PutScalingPolicy" | "DescribePolicies" | "DeletePolicy" | "ExecutePolicy" => {

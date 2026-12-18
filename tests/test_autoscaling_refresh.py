@@ -30,7 +30,7 @@ def test_refresh_validation_history_scope_atomicity_and_restart(emulator):
     api.suspend_processes(AutoScalingGroupName='workers', ScalingProcesses=['InstanceRefresh'])
     for config in [dict(Preferences={'MinHealthyPercentage': 101}), dict(Preferences={'MaxHealthyPercentage': 150}), dict(Preferences={'MinHealthyPercentage': 0, 'MaxHealthyPercentage': 200}), dict(Preferences={'InstanceWarmup': 172801}), dict(Preferences={'ScaleInProtectedInstances': 'invalid'})]:
         error('ValidationError', api.start_instance_refresh, AutoScalingGroupName='workers', **config)
-    error('NotImplemented', api.start_instance_refresh, AutoScalingGroupName='workers', Preferences={'AutoRollback': True})
+    error('ValidationError', api.start_instance_refresh, AutoScalingGroupName='workers', Preferences={'AutoRollback': True})
     error('NotImplemented', api.start_instance_refresh, AutoScalingGroupName='workers', Preferences={'CheckpointPercentages': [50, 100]})
     error('NotImplemented', api.start_instance_refresh, AutoScalingGroupName='workers', DesiredConfiguration={'MixedInstancesPolicy': {'LaunchTemplate': {'LaunchTemplateSpecification': {'LaunchTemplateId': template}}}})
     assert not api.describe_instance_refreshes(AutoScalingGroupName='workers')['InstanceRefreshes']
