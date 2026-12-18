@@ -213,7 +213,8 @@ pub(super) fn select(
     if explicit.is_none() {
         let mut tenants = db.prepare(
             "SELECT t.partition,t.account,d.document,t.id,t.etag,
-                    json_extract(t.document,'$.Enabled') AND coalesce(json_extract(g.document,'$.Enabled'),0)
+                    json_extract(t.document,'$.Enabled') AND coalesce(json_extract(g.document,'$.Enabled'),0),
+                    json_extract(t.document,'$.Customizations')
              FROM cloudfront_tenant_domains h
              JOIN cloudfront_tenants t ON t.partition=h.partition AND t.account=h.account AND t.id=h.tenant
              JOIN cloudfront_distributions d ON d.partition=t.partition AND d.account=t.account
@@ -234,6 +235,15 @@ pub(super) fn select(
             doc["_TenantId"] = json!(row.get::<_, String>(3)?);
             doc["_TenantVersion"] = json!(row.get::<_, String>(4)?);
             doc["_TenantEnabled"] = json!(row.get::<_, bool>(5)?);
+            if let Some(raw) = row.get::<_, Option<String>>(6)? {
+                let custom: Value = serde_json::from_str(&raw)?;
+                if let Some(geo) = custom.get("GeoRestrictions") {
+                    doc["DistributionConfig"]["Restrictions"]["GeoRestriction"] = geo.clone();
+                }
+                if custom["WebAcl"]["Action"] == "override" {
+                    doc["_TenantWebAcl"] = json!(true);
+                }
+            }
             selected = Some((doc, partition, account));
             score = usize::MAX;
             ambiguous = false;
@@ -413,6 +423,9 @@ async fn serve(
     upgrade: Option<super::websocket::Upgrade>,
 ) -> Result<Response, Error> {
     let config = &doc["DistributionConfig"];
+    if doc["_TenantWebAcl"] == true {
+        return Err(Error::unsupported("Tenant web ACL evaluation"));
+    }
     if config["ConnectionMode"] == "tenant-only" && doc["_TenantEnabled"] != true {
         return Err(error(
             "AccessDenied",

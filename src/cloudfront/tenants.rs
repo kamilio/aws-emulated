@@ -41,11 +41,86 @@ fn domain(value: &str) -> Result<String, Error> {
     Ok(name)
 }
 
+fn customization_arn<'a>(
+    ctx: &Context,
+    arn: &'a str,
+    service: &str,
+    resource: &str,
+) -> Result<&'a str, Error> {
+    let parts: Vec<_> = arn.splitn(6, ':').collect();
+    if parts.len() != 6
+        || parts[0] != "arn"
+        || parts[1] != ctx.partition()
+        || parts[2] != service
+        || parts[3].is_empty()
+        || parts[4].len() != 12
+        || !parts[4].bytes().all(|c| c.is_ascii_digit())
+        || !parts[5]
+            .strip_prefix(resource)
+            .is_some_and(|id| !id.is_empty())
+    {
+        return Err(invalid("Invalid tenant customization ARN"));
+    }
+    Ok(arn)
+}
+
 fn configure(db: &Connection, ctx: &Context, input: &Value, doc: &mut Value) -> Result<(), Error> {
-    for field in ["ManagedCertificateRequest", "Customizations", "Parameters"] {
+    for field in ["ManagedCertificateRequest", "Parameters"] {
         if input.get(field).is_some() {
             return Err(Error::unsupported(&format!("Tenant {field}")));
         }
+    }
+    if let Some(customizations) = input.get("Customizations") {
+        if !customizations.is_object() {
+            return Err(invalid("Customizations must be an object"));
+        }
+        if let Some(web_acl) = customizations.get("WebAcl") {
+            match required(web_acl, "Action")? {
+                "override" => {
+                    customization_arn(ctx, required(web_acl, "Arn")?, "wafv2", "global/webacl/")?;
+                }
+                "disable" => {
+                    if web_acl.get("Arn").is_some() {
+                        return Err(invalid("Disabled WebAcl must not specify an Arn"));
+                    }
+                }
+                _ => return Err(invalid("Invalid WebAcl Action")),
+            }
+        }
+        if let Some(certificate) = customizations.get("Certificate") {
+            customization_arn(ctx, required(certificate, "Arn")?, "acm", "certificate/")?;
+        }
+        if let Some(geo) = customizations.get("GeoRestrictions") {
+            let restriction = required(geo, "RestrictionType")?;
+            if !matches!(restriction, "none" | "blacklist" | "whitelist") {
+                return Err(invalid("Invalid geographic RestrictionType"));
+            }
+            let locations = geo
+                .get("Locations")
+                .map(|locations| {
+                    locations
+                        .as_array()
+                        .ok_or_else(|| invalid("Locations must be an array"))
+                })
+                .transpose()?;
+            let count = locations.map_or(0, Vec::len);
+            if (restriction == "none" && count != 0) || (restriction != "none" && count == 0) {
+                return Err(invalid("Locations must match geographic RestrictionType"));
+            }
+            if let Some(locations) = locations {
+                for location in locations {
+                    if !location
+                        .as_str()
+                        .is_some_and(|s| s.len() == 2 && s.bytes().all(|c| c.is_ascii_uppercase()))
+                    {
+                        return Err(invalid(
+                            "Locations must be two-letter uppercase country codes",
+                        ));
+                    }
+                }
+            }
+        }
+        doc["Customizations"] = customizations.clone();
     }
     for field in ["DistributionId", "ConnectionGroupId"] {
         if let Some(value) = input.get(field) {
@@ -141,6 +216,53 @@ fn list(db: &Connection, ctx: &Context, input: &Value) -> Result<Output, Error> 
     Ok(Output::new("ListDistributionTenantsResult", result))
 }
 
+fn list_by_customization(db: &Connection, ctx: &Context, input: &Value) -> Result<Output, Error> {
+    let (path, arn) = match (input.get("WebACLArn"), input.get("CertificateArn")) {
+        (Some(_), None) => (
+            "$.Customizations.WebAcl.Arn",
+            customization_arn(
+                ctx,
+                required(input, "WebACLArn")?,
+                "wafv2",
+                "global/webacl/",
+            )?,
+        ),
+        (None, Some(_)) => (
+            "$.Customizations.Certificate.Arn",
+            customization_arn(
+                ctx,
+                required(input, "CertificateArn")?,
+                "acm",
+                "certificate/",
+            )?,
+        ),
+        _ => {
+            return Err(invalid(
+                "Specify exactly one of WebACLArn or CertificateArn",
+            ));
+        }
+    };
+    let marker = text(input, "Marker");
+    let max = control::page_size(input)?;
+    let mut stmt = db.prepare(
+        "SELECT id,document,etag FROM cloudfront_tenants WHERE partition=?1 AND account=?2
+        AND json_extract(document,?3)=?4 AND id>=?5 ORDER BY id LIMIT ?6",
+    )?;
+    let mut rows = stmt.query(params![
+        ctx.partition(),
+        ctx.account,
+        path,
+        arn,
+        marker,
+        max as i64 + 2
+    ])?;
+    let result = control::summary_page(&mut rows, marker, max, "DistributionTenantList")?;
+    Ok(Output::new(
+        "ListDistributionTenantsByCustomizationResult",
+        result,
+    ))
+}
+
 pub(super) fn dispatch(
     db: &Connection,
     ctx: &Context,
@@ -152,6 +274,9 @@ pub(super) fn dispatch(
 ) -> Result<Output, Error> {
     let (lookup, key) = match (method.as_str(), path) {
         ("POST", ["distribution-tenants"]) => return list(db, ctx, input),
+        ("POST", ["distribution-tenants-by-customization"]) => {
+            return list_by_customization(db, ctx, input);
+        }
         ("POST", ["distribution-tenant"]) => {
             let name = required(input, "Name")?;
             if !(3..=128).contains(&name.len())

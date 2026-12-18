@@ -122,6 +122,9 @@ def test_vpc_origin_distribution_references_pagination_and_restart(emulator):
     created = api.create_vpc_origin(VpcOriginEndpointConfig=endpoint_config())
     identifier = created['VpcOrigin']['Id']
     listing = api.list_distributions_by_vpc_origin_id
+    owned = api.list_distributions_by_owned_resource
+    arn = created['VpcOrigin']['Arn']
+    assert owned(ResourceArn=arn)['DistributionList']['Quantity'] == 0
     assert listing(VpcOriginId=identifier)['DistributionIdList']['Quantity'] == 0
     ids = []
     for index in range(3):
@@ -145,6 +148,18 @@ def test_vpc_origin_distribution_references_pagination_and_restart(emulator):
             break
         marker = page['NextMarker']
     assert rows == sorted(ids)
+    first = owned(ResourceArn=arn, MaxItems='2')['DistributionList']
+    assert first['IsTruncated'] and first['Quantity'] == 2
+    assert first['NextMarker'] == sorted(ids)[1]
+    last = owned(ResourceArn=arn, Marker=first['NextMarker'])['DistributionList']
+    assert not last['IsTruncated'] and last['Quantity'] == 1
+    assert first['Items'] + last['Items'] == [
+        {'DistributionId': dist, 'OwnerAccountId': '000000000000'} for dist in sorted(ids)]
+    failure('InvalidArgument', owned, ResourceArn=arn, Marker='unknown')
+    failure('InvalidArgument', owned, ResourceArn='not-an-arn')
+    failure('InvalidArgument', client(endpoint, key='111111111111').list_distributions_by_owned_resource,
+            ResourceArn=arn)
+    failure('EntityNotFound', owned, ResourceArn=arn + 'missing')
     failure('EntityNotFound', listing, VpcOriginId='missing')
     failure('EntityNotFound', client(endpoint, key='111111111111').list_distributions_by_vpc_origin_id, VpcOriginId=identifier)
     failure('InvalidArgument', listing, VpcOriginId=identifier, Marker='unknown')
@@ -155,13 +170,16 @@ def test_vpc_origin_distribution_references_pagination_and_restart(emulator):
     process.wait(timeout=10)
     emulator()
     assert listing(VpcOriginId=identifier)['DistributionIdList']['Items'] == sorted(ids)
+    assert owned(ResourceArn=arn)['DistributionList']['Quantity'] == 3
     for distribution in ids:
         current = api.get_distribution_config(Id=distribution)
         cfg = current['DistributionConfig']
         cfg['Origins'] = config()['Origins']
         api.update_distribution(Id=distribution, IfMatch=current['ETag'], DistributionConfig=cfg)
     assert listing(VpcOriginId=identifier)['DistributionIdList']['Quantity'] == 0
+    assert owned(ResourceArn=arn)['DistributionList']['Quantity'] == 0
     api.delete_vpc_origin(Id=identifier, IfMatch=created['ETag'])
+    failure('EntityNotFound', owned, ResourceArn=arn)
 
 
 def test_vpc_origin_distribution_rejects_missing_or_foreign_binding(emulator):

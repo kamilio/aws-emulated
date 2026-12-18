@@ -627,7 +627,7 @@ pub(super) fn dispatch(
         }
         return invalidations(db, ctx, method, &segments, query, &input);
     }
-    if matches!(segments[0], "distribution-tenant" | "distribution-tenants") {
+    if matches!(segments[0], "distribution-tenant" | "distribution-tenants" | "distribution-tenants-by-customization") {
         return tenants::dispatch(db, ctx, method, &segments, query, headers, &input);
     }
     if matches!(segments[0], "connection-group" | "connection-groups") {
@@ -727,10 +727,31 @@ pub(super) fn dispatch(
                 result,
             ))
         }
-        ("GET", ["distributionsByVpcOriginId", id]) => {
+        ("GET", [kind @ ("distributionsByVpcOriginId" | "distributionsByOwnedResource"), resource]) => {
+            let owned = *kind == "distributionsByOwnedResource";
+            let arn;
+            let id = if owned {
+                arn = percent_encoding::percent_decode_str(resource).decode_utf8()
+                    .map_err(|_| invalid("Invalid resource ARN encoding"))?;
+                let prefix = format!("arn:{}:cloudfront::{}:vpcorigin/", ctx.partition(), ctx.account);
+                arn.strip_prefix(&prefix).filter(|id| !id.is_empty() && !id.contains('/'))
+                    .ok_or_else(|| invalid("Expected an owned VPC origin ARN"))?
+            } else {
+                *resource
+            };
             vpc_origins::check(db, ctx, id)?;
             let ids = vpc_origins::distributions(db, ctx, id, text(query, "Marker"), page_size(query)? + 2)?;
-            Ok(Output::new("DistributionIdList", page(ids, query)?))
+            let mut result = page(ids, query)?;
+            if owned {
+                if let Some(rows) = result["Items"].as_array_mut() {
+                    for id in rows {
+                        *id = json!({"DistributionId": id, "OwnerAccountId": ctx.account});
+                    }
+                }
+                Ok(Output::new("DistributionList", result))
+            } else {
+                Ok(Output::new("DistributionIdList", result))
+            }
         }
         ("GET", ["distribution"] | ["distributionsByConnectionMode", _]) => {
             let mode = segments.get(1).copied();

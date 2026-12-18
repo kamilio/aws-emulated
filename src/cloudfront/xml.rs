@@ -1,6 +1,9 @@
 use super::*;
 
 fn member(parent: &str, key: &str) -> Option<&'static str> {
+    if parent == "GeoRestrictions" && key == "Locations" {
+        return Some("Location");
+    }
     if key == "AliasICPRecordals" {
         return Some("AliasICPRecordal");
     }
@@ -103,6 +106,9 @@ fn node(node: roxmltree::Node<'_, '_>, parent: &str, depth: usize) -> Result<Val
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array);
     }
+    if children.is_empty() && key == "Customizations" && node.text().is_none() {
+        return Ok(json!({}));
+    }
     if children.is_empty() {
         return Ok(json!(node.text().unwrap_or_default()));
     }
@@ -134,7 +140,14 @@ pub(super) fn encode(root: &str, value: &Value) -> String {
             return;
         }
         out.push_str(&format!("<{key}>"));
-        contents(key, value, out, member(parent, key));
+        let item = if parent == "DistributionList" && key == "Items"
+            && value[0].get("OwnerAccountId").is_some()
+        {
+            Some("DistributionIdOwner")
+        } else {
+            member(parent, key)
+        };
+        contents(key, value, out, item);
         out.push_str(&format!("</{key}>"));
     }
     fn contents(key: &str, value: &Value, out: &mut String, item: Option<&str>) {
