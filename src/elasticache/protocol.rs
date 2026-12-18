@@ -108,6 +108,8 @@ fn write(out: &mut String, key: &str, value: &Value) {
                 "NodeGroupMembers" => "NodeGroupMember",
                 "MemberClusters" => "ClusterId",
                 "CacheNodes" => "CacheNode",
+                "CacheSecurityGroups" => "CacheSecurityGroup",
+                "EC2SecurityGroups" => "EC2SecurityGroup",
                 "CacheSubnetGroups" => "CacheSubnetGroup",
                 "Subnets" => "Subnet",
                 "SubnetIds" => "SubnetId",

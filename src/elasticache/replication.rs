@@ -787,8 +787,10 @@ pub(super) fn create(
                 base[key] = value.clone();
             }
             "SecurityGroupIds" if value == "" => {}
+            "CacheSecurityGroupNames" if value == "" => {}
             _ if key.starts_with("Tags.Tag.")
-                || key.starts_with("SecurityGroupIds.SecurityGroupId.") =>
+                || key.starts_with("SecurityGroupIds.SecurityGroupId.")
+                || key.starts_with("CacheSecurityGroupNames.CacheSecurityGroupName.") =>
             {
                 base[key] = value.clone();
             }
@@ -893,6 +895,7 @@ pub(super) fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
         .into_iter()
         .map(|n| load(db, ctx, "cluster", &n))
         .collect::<Result<Vec<_>, _>>()?;
+    super::runtime::update_classic_groups(db, ctx, input, &mut clusters)?;
     for doc in &mut clusters {
         super::engine::modify(db, ctx, doc, input)?;
     }
@@ -917,6 +920,8 @@ pub(super) fn modify(db: &Connection, ctx: &Context, input: &Value) -> Result<Va
             | "RemoveUserGroups"
             | "TransitEncryptionEnabled"
             | "TransitEncryptionMode" => {}
+            "CacheSecurityGroupNames" if value == "" => {}
+            _ if key.starts_with("CacheSecurityGroupNames.CacheSecurityGroupName.") => {}
             _ if key.starts_with("UserGroupIdsToAdd.member.")
                 || key.starts_with("UserGroupIdsToRemove.member.") => {}
             "ReplicationGroupDescription" => {

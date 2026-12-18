@@ -1186,6 +1186,16 @@ async fn dispatch_checked(
     } else {
         input
     };
+    if matches!(action, "CreateCacheCluster" | "ModifyCacheCluster" | "CreateReplicationGroup" | "ModifyReplicationGroup")
+        && !members(input, "CacheSecurityGroupNames")?.is_empty()
+        && (input.get("CacheSubnetGroupName").is_some()
+            || !members(input, "SecurityGroupIds")?.is_empty())
+    {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "Cache security groups cannot be combined with VPC subnet or security groups",
+        ));
+    }
     #[cfg(feature = "discovery")]
     let prepared = network::prepare(store, ctx, action, input, services).await?;
     #[cfg(not(feature = "discovery"))]
@@ -1376,6 +1386,7 @@ async fn dispatch_checked(
                     "Cache must be available",
                 ));
             }
+            update_classic_groups(&*store.lock()?, ctx, input, std::slice::from_mut(&mut doc))?;
             super::engine::modify(&*store.lock()?, ctx, &mut doc, input)?;
             boolean(input, "ApplyImmediately", false)?;
             for (key, value) in input.as_object().expect("query") {
@@ -1412,6 +1423,8 @@ async fn dispatch_checked(
                     }
                     "NumCacheNodes" if value == "1" => {}
                     "Engine" | "EngineVersion" | "CacheNodeType" => {}
+                    "CacheSecurityGroupNames" if value == "" => {}
+                    _ if key.starts_with("CacheSecurityGroupNames.CacheSecurityGroupName.") => {}
                     _ => {
                         return Err(Error::unsupported(&format!(
                             "ElastiCache ModifyCacheCluster {key}"
@@ -1437,6 +1450,38 @@ async fn dispatch_checked(
         _ => handle(store, ctx, action, input),
     }
 }
+
+pub(super) fn update_classic_groups(
+    db: &Connection, ctx: &Context, input: &Value, clusters: &mut [Value],
+) -> Result<(), Error> {
+    if !input.as_object().expect("query").keys().any(|key| {
+        key == "CacheSecurityGroupNames" || key.starts_with("CacheSecurityGroupNames.CacheSecurityGroupName.")
+    }) {
+        return Ok(());
+    }
+    if clusters.iter().any(|doc| doc.get("CacheSubnetGroupName").is_some()
+        || doc["SecurityGroups"].as_array().is_some_and(|groups| !groups.is_empty())) {
+        return Err(Error::new(
+            "InvalidParameterCombination",
+            "Cache security groups cannot be associated with a VPC cache cluster",
+        ));
+    }
+    let mut groups = vec![];
+    let mut seen = BTreeSet::new();
+    for value in members(input, "CacheSecurityGroupNames")?.into_values() {
+        let name = required(&value, "Value")?.to_lowercase();
+        if !seen.insert(name.clone()) {
+            return Err(invalid("Duplicate cache security group"));
+        }
+        super::load(db, ctx, "securitygroup", &name)?;
+        groups.push(json!({"CacheSecurityGroupName":name,"Status":"active"}));
+    }
+    for cluster in clusters {
+        cluster["CacheSecurityGroups"] = json!(groups);
+    }
+    Ok(())
+}
+
 pub(super) fn create(
     db: &Connection,
     ctx: &Context,
@@ -1481,8 +1526,10 @@ pub(super) fn create(
             "TransitEncryptionEnabled" | "TransitEncryptionMode" | "AuthToken" => {}
             "SnapshotRetentionLimit" | "AtRestEncryptionEnabled" => {}
             "SecurityGroupIds" if value == "" => {}
+            "CacheSecurityGroupNames" if value == "" => {}
             _ if key.starts_with("Tags.Tag.")
-                || key.starts_with("SecurityGroupIds.SecurityGroupId.") => {}
+                || key.starts_with("SecurityGroupIds.SecurityGroupId.")
+                || key.starts_with("CacheSecurityGroupNames.CacheSecurityGroupName.") => {}
             _ => {
                 return Err(Error::unsupported(&format!(
                     "ElastiCache CreateCacheCluster {key}"
@@ -1538,6 +1585,7 @@ pub(super) fn create(
     let snapshot = text(input, "SnapshotWindow").unwrap_or("00:00-01:00");
     window(snapshot, false)?;
     let mut doc = json!({"CacheClusterId":name,"ARN":arn(ctx,"cluster",&name),"CacheNodeType":class,"Engine":engine,"EngineVersion":version,"CacheClusterStatus":"creating","NumCacheNodes":1,"PreferredAvailabilityZone":text(input,"PreferredAvailabilityZone").map(str::to_owned).unwrap_or_else(||format!("{}a",ctx.region)),"CacheClusterCreateTime":chrono::Utc::now().to_rfc3339(),"PreferredMaintenanceWindow":maintenance,"PendingModifiedValues":{},"CacheSecurityGroups":[],"CacheParameterGroup":{"CacheParameterGroupName":group,"ParameterApplyStatus":"in-sync","CacheNodeIdsToReboot":[]},"CacheNodes":[{"CacheNodeId":"0001","CacheNodeStatus":"creating","CacheNodeCreateTime":chrono::Utc::now().to_rfc3339(),"Endpoint":{"Address":address,"Port":port},"ParameterGroupStatus":"in-sync"}],"AutoMinorVersionUpgrade":boolean(input,"AutoMinorVersionUpgrade",true)?,"SecurityGroups":[],"SnapshotRetentionLimit":0,"SnapshotWindow":snapshot,"AuthTokenEnabled":false,"TransitEncryptionEnabled":false,"AtRestEncryptionEnabled":false,"ReplicationGroupLogDeliveryEnabled":false,"LogDeliveryConfigurations":[],"NetworkType":"ipv4","IpDiscovery":"ipv4","Tags":tags(input)?,"Local":{"Id":uuid::Uuid::new_v4().to_string(),"Initialized":false,"SubnetIds":[]}});
+    update_classic_groups(db, ctx, input, std::slice::from_mut(&mut doc))?;
     doc["SnapshotRetentionLimit"] = json!(super::automatic::retention(input, &doc)?);
     doc["AtRestEncryptionEnabled"] = json!(boolean(input, "AtRestEncryptionEnabled", false)?);
     doc["TransitEncryptionEnabled"] = json!(encrypted);

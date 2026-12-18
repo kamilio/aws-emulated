@@ -145,16 +145,73 @@ fn handle_checked(
             save(&tx, ctx, "parametergroup", &name, &doc)?;
             json!({"CacheParameterGroup":public(doc)})
         }
-        "DescribeCacheSubnetGroups" | "DescribeCacheParameterGroups" => {
-            let (kind, key) = if action == "DescribeCacheSubnetGroups" {
-                ("subnetgroup", "CacheSubnetGroup")
+        "CreateCacheSecurityGroup" => {
+            let name = required(input, "CacheSecurityGroupName")?.to_ascii_lowercase();
+            if name == "default" || name.len() > 255 || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(invalid("Invalid CacheSecurityGroupName"));
+            }
+            absent(&tx, ctx, "securitygroup", &name)?;
+            let doc = json!({
+                "CacheSecurityGroupName": name, "OwnerId": ctx.account,
+                "Description": description(input, "Description")?,
+                "EC2SecurityGroups": [], "ARN": arn(ctx, "securitygroup", &name),
+                "Tags": tags(input)?
+            });
+            save(&tx, ctx, "securitygroup", &name, &doc)?;
+            json!({"CacheSecurityGroup":public(doc)})
+        }
+        "AuthorizeCacheSecurityGroupIngress" | "RevokeCacheSecurityGroupIngress" => {
+            let name = required(input, "CacheSecurityGroupName")?.to_ascii_lowercase();
+            let group = required(input, "EC2SecurityGroupName")?;
+            let owner = required(input, "EC2SecurityGroupOwnerId")?;
+            let owner = if owner.len() == 14 && owner.as_bytes()[4] == b'-' && owner.as_bytes()[9] == b'-' {
+                owner.replace('-', "")
             } else {
-                ("parametergroup", "CacheParameterGroup")
+                owner.to_owned()
+            };
+            if owner.len() != 12 || !owner.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("Invalid EC2SecurityGroupOwnerId"));
+            }
+            let mut doc = load(&tx, ctx, "securitygroup", &name)?;
+            let grants = doc["EC2SecurityGroups"].as_array().expect("classic group grants");
+            let index = grants.iter().position(|v| v["EC2SecurityGroupName"] == group
+                && v["EC2SecurityGroupOwnerId"] == owner);
+            let mut response = public(doc.clone());
+            let grants = doc["EC2SecurityGroups"].as_array_mut().unwrap();
+            match (action.starts_with("Authorize"), index) {
+                (true, Some(_)) => return Err(Error::new("AuthorizationAlreadyExists", "Group is already authorized")),
+                (true, None) => {
+                    let mut grant = json!({"EC2SecurityGroupName":group,"EC2SecurityGroupOwnerId":owner,"Status":"authorizing"});
+                    response["EC2SecurityGroups"].as_array_mut().unwrap().push(grant.clone());
+                    grant["Status"] = json!("authorized");
+                    grants.push(grant);
+                }
+                (false, Some(index)) => {
+                    response["EC2SecurityGroups"][index]["Status"] = json!("revoking");
+                    grants.remove(index);
+                }
+                (false, None) => {
+                    let mut error = Error::new("AuthorizationNotFound", "Group is not authorized");
+                    error.status = StatusCode::NOT_FOUND;
+                    return Err(error);
+                }
+            }
+            save(&tx, ctx, "securitygroup", &name, &doc)?;
+            json!({"CacheSecurityGroup":response})
+        }
+        "DescribeCacheSubnetGroups" | "DescribeCacheParameterGroups" | "DescribeCacheSecurityGroups" => {
+            let (kind, key) = match action {
+                "DescribeCacheSubnetGroups" => ("subnetgroup", "CacheSubnetGroup"),
+                "DescribeCacheSecurityGroups" => ("securitygroup", "CacheSecurityGroup"),
+                _ => ("parametergroup", "CacheParameterGroup"),
             };
             let mut values = if let Some(name) = text(input, &format!("{key}Name")) {
                 vec![load(&tx, ctx, kind, &name.to_lowercase())?]
             } else {
                 let mut values = list(&tx, ctx, kind)?;
+                if kind == "securitygroup" && !values.iter().any(|v| v["CacheSecurityGroupName"] == "default") {
+                    values.push(default_security_group(ctx));
+                }
                 if kind == "parametergroup" {
                     values.extend(engine::FAMILIES.iter().flat_map(|family| {
                         [
@@ -183,13 +240,16 @@ fn handle_checked(
                     .collect(),
             )?
         }
-        "DeleteCacheSubnetGroup" | "DeleteCacheParameterGroup" => {
-            let (kind, key) = if action == "DeleteCacheSubnetGroup" {
-                ("subnetgroup", "CacheSubnetGroupName")
-            } else {
-                ("parametergroup", "CacheParameterGroupName")
+        "DeleteCacheSubnetGroup" | "DeleteCacheParameterGroup" | "DeleteCacheSecurityGroup" => {
+            let (kind, key) = match action {
+                "DeleteCacheSubnetGroup" => ("subnetgroup", "CacheSubnetGroupName"),
+                "DeleteCacheSecurityGroup" => ("securitygroup", "CacheSecurityGroupName"),
+                _ => ("parametergroup", "CacheParameterGroupName"),
             };
             let name = required(input, key)?.to_lowercase();
+            if kind == "securitygroup" && name == "default" {
+                return Err(Error::new("InvalidCacheSecurityGroupState", "Cannot delete the default group"));
+            }
             mutable(&name)?;
             load(&tx, ctx, kind, &name)?;
             check_group_use(&tx, ctx, kind, &name)?;
@@ -441,6 +501,10 @@ fn parameter_change(
     }
     Ok(json!({"CacheParameterGroupName":name}))
 }
+fn default_security_group(ctx: &Context) -> Value {
+    json!({"CacheSecurityGroupName":"default","Description":"default","OwnerId":ctx.account,
+        "ARN":arn(ctx,"securitygroup","default"),"Tags":{},"EC2SecurityGroups":[]})
+}
 fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value, Error> {
     if kind == "user" && name == "default" {
         return Ok(rbac::default_user(ctx));
@@ -452,6 +516,9 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
         return Ok(default_group(ctx, family));
     }
     let doc:Option<String>=db.query_row("SELECT document FROM elasticache_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4",params![ctx.account,ctx.region,kind,name],|r|r.get(0)).optional()?;
+    if doc.is_none() && kind == "securitygroup" && name == "default" {
+        return Ok(default_security_group(ctx));
+    }
     let doc = doc.ok_or_else(|| {
         let mut error = Error::new(
             match kind {
@@ -464,6 +531,7 @@ fn load(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<Value,
                 "replicationgroup" => "ReplicationGroupNotFoundFault",
                 "globalreplicationgroup" => "GlobalReplicationGroupNotFoundFault",
                 "parametergroup" => "CacheParameterGroupNotFound",
+                "securitygroup" => "CacheSecurityGroupNotFound",
                 _ => "CacheSubnetGroupNotFoundFault",
             },
             "ElastiCache resource does not exist",
@@ -485,6 +553,7 @@ fn absent(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Result<(), 
                 "cluster" => "CacheClusterAlreadyExists",
                 "replicationgroup" => "ReplicationGroupAlreadyExists",
                 "parametergroup" => "CacheParameterGroupAlreadyExists",
+                "securitygroup" => "CacheSecurityGroupAlreadyExists",
                 _ => "CacheSubnetGroupAlreadyExists",
             },
             "ElastiCache resource already exists",
@@ -504,6 +573,9 @@ fn list(db: &Connection, ctx: &Context, kind: &str) -> Result<Vec<Value>, Error>
 fn save(db: &Connection, ctx: &Context, kind: &str, name: &str, doc: &Value) -> Result<(), Error> {
     let previous: Option<String> = db.query_row("SELECT document FROM elasticache_resources WHERE account=?1 AND region=?2 AND kind=?3 AND name=?4", params![ctx.account,ctx.region,kind,name], |r| r.get(0)).optional()?;
     let previous = previous.map(|doc| serde_json::from_str::<Value>(&doc)).transpose()?;
+    let previous = previous.or_else(|| {
+        (kind == "securitygroup" && name == "default").then(|| default_security_group(ctx))
+    });
     events::record(db, ctx, kind, name, previous.as_ref(), Some(doc))?;
     db.execute("INSERT INTO elasticache_resources(account,region,kind,name,document) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,kind,name) DO UPDATE SET document=excluded.document",params![ctx.account,ctx.region,kind,name,doc.to_string()])?;
     Ok(())
@@ -552,6 +624,7 @@ fn resource<'a>(ctx: &Context, value: &'a str) -> Result<(&'a str, &'a str), Err
         kind,
         "cluster"
             | "subnetgroup"
+            | "securitygroup"
             | "parametergroup"
             | "replicationgroup"
             | "user"
@@ -602,6 +675,9 @@ fn check_group_use(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Re
     if list(db, ctx, "cluster")?.iter().any(|v| {
         if kind == "parametergroup" {
             v["CacheParameterGroup"]["CacheParameterGroupName"] == name
+        } else if kind == "securitygroup" {
+            v["CacheSecurityGroups"].as_array().into_iter().flatten()
+                .any(|group| group["CacheSecurityGroupName"] == name)
         } else {
             v["CacheSubnetGroupName"] == name
         }
@@ -609,6 +685,8 @@ fn check_group_use(db: &Connection, ctx: &Context, kind: &str, name: &str) -> Re
         Err(Error::new(
             if kind == "parametergroup" {
                 "InvalidCacheParameterGroupState"
+            } else if kind == "securitygroup" {
+                "InvalidCacheSecurityGroupState"
             } else {
                 "CacheSubnetGroupInUse"
             },
@@ -647,7 +725,7 @@ fn tags(input: &Value) -> Result<BTreeMap<String, String>, Error> {
         }
     }
     if tags.len() > 50 {
-        return Err(invalid("A resource can have at most 50 tags"));
+        return Err(Error::new("TagQuotaPerResourceExceeded", "A resource can have at most 50 tags"));
     }
     Ok(tags)
 }
@@ -659,6 +737,7 @@ fn members(input: &Value, prefix: &str) -> Result<BTreeMap<usize, Value>, Error>
         "ParameterNameValues" => "ParameterNameValue",
         "SubnetIds" => "SubnetIdentifier",
         "SecurityGroupIds" => "SecurityGroupId",
+        "CacheSecurityGroupNames" => "CacheSecurityGroupName",
         "PreferredCacheClusterAZs" => "AvailabilityZone",
         "CacheNodeIdsToReboot" => "CacheNodeId",
         "ReplicaConfiguration" => "ConfigureShard",
