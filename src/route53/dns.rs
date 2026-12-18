@@ -285,6 +285,28 @@ impl Resolver<'_> {
             }
             return Ok(());
         }
+        #[cfg(feature = "cloudfront")]
+        if zone == CLOUDFRONT_ZONE {
+            let domain = target_name.trim_end_matches('.');
+            let distribution = domain.trim_end_matches(".cloudfront.net").to_ascii_uppercase();
+            let ipv6: Option<bool> = self.db.query_row(
+                "SELECT json_extract(document,'$.DistributionConfig.IsIPV6Enabled') IN (1,'true')
+                 FROM cloudfront_distributions WHERE partition='aws' AND account=?1 AND id=?2
+                 AND json_extract(document,'$.DomainName')=?3
+                 AND json_extract(document,'$.DistributionConfig.Enabled') IN (1,'true')",
+                params![self.account, distribution, domain],
+                |row| row.get(0),
+            ).optional()?;
+            if let Some(ipv6) = ipv6 {
+                let data = match kind {
+                    RecordType::A => RData::A(A(std::net::Ipv4Addr::LOCALHOST)),
+                    RecordType::AAAA if ipv6 => RData::AAAA(hickory_proto::rr::rdata::AAAA(std::net::Ipv6Addr::LOCALHOST)),
+                    _ => return Ok(()),
+                };
+                response.answers.push(Record::from_rdata(owner.clone(), 60, data));
+                return Ok(());
+            }
+        }
         let exists:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='elbv2_resources' AND type='table')",[],|r|r.get(0))?;
         if exists {
             let mut stmt = self.db.prepare(

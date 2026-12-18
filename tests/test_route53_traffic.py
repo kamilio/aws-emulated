@@ -2,6 +2,9 @@ import json
 
 import dns.rcode
 import pytest
+import requests
+
+from test_cloudfront import origin
 
 from test_route53 import change, client, error, record
 from test_route53_dns import query, start, values
@@ -145,6 +148,63 @@ def test_traffic_weighted_aaaa_cname_and_collision_rollback(emulator):
     assert not values(query(host, port, 'app.traffic.test'))
 
 
+@pytest.mark.parametrize('kind', ['A', 'AAAA'])
+@pytest.mark.parametrize('nested', [False, True])
+def test_cloudfront_traffic_alias_materialization_and_delete(emulator, kind, nested):
+    _, endpoint, _ = emulator(); api = client(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='cloudfront')['HostedZone']['Id']
+    doc = json.loads(document(kind=kind))
+    doc['Endpoints']['primary'] = {'Type': 'cloudfront', 'Value': 'd123abcd.cloudfront.net'}
+    if nested:
+        del doc['StartEndpoint']
+        doc['StartRule'] = 'root'
+        doc['Rules'] = {
+            'root': {'RuleType': 'weighted', 'Items': [{'RuleReference': 'child', 'Weight': 10}]},
+            'child': {'RuleType': 'weighted', 'Items': [{'EndpointReference': 'primary', 'Weight': 20}]},
+        }
+    p = api.create_traffic_policy(Name='cloudfront', Document=json.dumps(doc))['TrafficPolicy']
+    item = instance(api, zone, p)['TrafficPolicyInstance']
+    rows = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    owned = [r for r in rows if r.get('TrafficPolicyInstanceId') == item['Id']]
+    assert len(owned) == (2 if nested else 1)
+    leaf = next(r for r in owned if r['AliasTarget']['HostedZoneId'] == 'Z2FDTNDATAQYW2')
+    assert leaf['AliasTarget'] == {'HostedZoneId': 'Z2FDTNDATAQYW2',
+                                   'DNSName': 'd123abcd.cloudfront.net.', 'EvaluateTargetHealth': False}
+    assert all(r['Type'] == kind and 'TTL' not in r and 'ResourceRecords' not in r for r in owned)
+    if nested:
+        root = next(r for r in owned if r['Name'] == 'app.traffic.test.')
+        assert root['AliasTarget'] == {'HostedZoneId': zone.split('/')[-1],
+                                       'DNSName': leaf['Name'], 'EvaluateTargetHealth': False}
+        assert root['Weight'] == 10 and leaf['Weight'] == 20
+    else:
+        assert leaf['Name'] == 'app.traffic.test.'
+    api.delete_traffic_policy_instance(Id=item['Id'])
+    remaining = api.list_resource_record_sets(HostedZoneId=zone)['ResourceRecordSets']
+    assert remaining == [r for r in rows if r not in owned]
+    api.delete_traffic_policy(Id=p['Id'], Version=1)
+
+
+@pytest.mark.parametrize('hostname', ['192.0.2.1', 'd123abcd.example.com', 'https://d123abcd.cloudfront.net'])
+def test_cloudfront_traffic_rejects_malformed_hostname(emulator, hostname):
+    _, endpoint, _ = emulator(); api = client(endpoint)
+    doc = json.loads(document())
+    doc['Endpoints']['primary'] = {'Type': 'cloudfront', 'Value': hostname}
+    error('InvalidTrafficPolicyDocument', api.create_traffic_policy, Name='bad', Document=json.dumps(doc))
+    assert api.list_traffic_policies()['TrafficPolicySummaries'] == []
+
+
+def test_cloudfront_traffic_rejects_evaluate_target_health(emulator):
+    _, endpoint, _ = emulator(); api = client(endpoint)
+    doc = json.loads(document())
+    doc['Endpoints']['primary'] = {'Type': 'cloudfront', 'Value': 'd123abcd.cloudfront.net'}
+    del doc['StartEndpoint']
+    doc['StartRule'] = 'weighted'
+    doc['Rules'] = {'weighted': {'RuleType': 'weighted', 'Items': [
+        {'EndpointReference': 'primary', 'Weight': 1, 'EvaluateTargetHealth': True}]}}
+    error('InvalidTrafficPolicyDocument', api.create_traffic_policy, Name='bad', Document=json.dumps(doc))
+    assert api.list_traffic_policies()['TrafficPolicySummaries'] == []
+
+
 @pytest.mark.parametrize('patch', [
     {'StartEndpoint': 'missing'}, {'StartRule': 'missing'}, {'AWSPolicyFormatVersion': 'unknown'},
     {'Endpoints': {}}, {'Endpoints': {'primary': {'Type': 'value', 'Value': 'invalid-ip'}}},
@@ -233,3 +293,37 @@ def test_policy_rule_validation_and_current_document_version(emulator):
     assert api.get_traffic_policy(Id=p['Id'], Version=1)['TrafficPolicy'] == p
     assert len(api.list_traffic_policy_versions(Id=p['Id'])['TrafficPolicies']) == 1
     assert values(query(host, port, 'app.traffic.test')) == {'192.0.2.1'}
+
+
+def test_cloudfront_traffic_dns_tracks_distribution_updates(emulator, origin):
+    from urllib.parse import urlsplit
+    from test_cloudfront import client as cloudfront, config
+
+    _, endpoint, _, host, port = start(emulator)
+    api, edge = client(endpoint), cloudfront(endpoint)
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='edge')['HostedZone']['Id']
+    owner = 'app.traffic.test'
+    settings = config(port=origin[0])
+    settings.update(Aliases={'Quantity': 1, 'Items': [owner]}, IsIPV6Enabled=True)
+    created = edge.create_distribution(DistributionConfig=settings)
+    distribution = created['Distribution']
+    for kind in ['A', 'AAAA']:
+        doc = json.loads(document(kind=kind))
+        doc['Endpoints']['primary'] = {'Type': 'cloudfront', 'Value': distribution['DomainName']}
+        p = api.create_traffic_policy(Name='edge-' + kind, Document=json.dumps(doc))['TrafficPolicy']
+        instance(api, zone, p)
+    for tcp in [False, True]:
+        assert values(query(host, port, owner, tcp=tcp)) == {'127.0.0.1'}
+        assert values(query(host, port, owner, 'AAAA', tcp=tcp)) == {'::1'}
+    address, = values(query(host, port, owner))
+    response = requests.get(f'http://{address}:{urlsplit(endpoint).port}/edge',
+                            headers={'Host': owner}, timeout=5)
+    assert response.content == b'origin\x00\xff/edge'
+    settings['IsIPV6Enabled'] = False
+    updated = edge.update_distribution(Id=distribution['Id'], IfMatch=created['ETag'], DistributionConfig=settings)
+    response = query(host, port, owner, 'AAAA')
+    assert response.rcode() == dns.rcode.NOERROR and not response.answer
+    assert values(query(host, port, owner)) == {'127.0.0.1'}
+    settings['Enabled'] = False
+    edge.update_distribution(Id=distribution['Id'], IfMatch=updated['ETag'], DistributionConfig=settings)
+    assert query(host, port, owner).rcode() == dns.rcode.SERVFAIL

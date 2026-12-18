@@ -52,18 +52,22 @@ pub(super) fn compile(
         if id.is_empty() || id.len() > 128 {
             return Err(bad("Invalid endpoint ID"));
         }
-        if endpoint["Type"] != "value" {
-            return Err(Error::unsupported(
-                "Traffic Flow endpoint type; literal values are supported",
-            ));
-        }
         if endpoint
             .as_object()
             .is_none_or(|v| v.keys().any(|k| !matches!(k.as_str(), "Type" | "Value")))
         {
             return Err(Error::unsupported("Traffic Flow endpoint options"));
         }
-        let record=control::canonical_record(&json!({"Name":name,"Type":kind,"TTL":ttl,"ResourceRecords":[{"Value":required(endpoint,"Value")?}]}),zone).map_err(|e|bad(e.message))?;
+        let value = required(endpoint, "Value").map_err(|e| bad(e.message))?;
+        let input = match endpoint["Type"].as_str() {
+            Some("value") => {
+                json!({"Name":name,"Type":kind,"TTL":ttl,"ResourceRecords":[{"Value":value}]})
+            }
+            Some("cloudfront") => json!({"Name":name,"Type":kind,"AliasTarget":{
+                "HostedZoneId":CLOUDFRONT_ZONE,"DNSName":value,"EvaluateTargetHealth":false}}),
+            _ => return Err(Error::unsupported("Traffic Flow endpoint type")),
+        };
+        let record = control::canonical_record(&input, zone).map_err(|e| bad(e.message))?;
         compiled.insert(id.clone(), record);
     }
     let rules = doc
@@ -132,7 +136,7 @@ pub(super) fn compile(
                         .as_str()
                         .ok_or_else(|| bad("Invalid rule reference"))?;
                     // Resolve rule IDs to managed DNS names after checking the whole graph.
-                    json!({"Type":kind,"AliasTarget":{"HostedZoneId":zone_id,"DNSName":child,
+                    json!({"Type":kind,"RuleReference":child,"AliasTarget":{"HostedZoneId":zone_id,
                         "EvaluateTargetHealth":item["EvaluateTargetHealth"].as_bool().unwrap_or(policy == "failover")}})
                 }
                 _ => {
@@ -141,6 +145,13 @@ pub(super) fn compile(
                     ));
                 }
             };
+            if record["AliasTarget"]["HostedZoneId"] == CLOUDFRONT_ZONE
+                && (policy != "weighted" || item["EvaluateTargetHealth"] == true)
+            {
+                return Err(bad(
+                    "CloudFront endpoints require weighted routing without target health",
+                ));
+            }
             record["SetIdentifier"] = json!(format!("traffic-{i}"));
             if let Some(check) = item.get("HealthCheck") {
                 record["HealthCheckId"] = json!(
@@ -192,13 +203,16 @@ pub(super) fn compile(
             .ok_or_else(|| bad("Unknown StartRule"))?;
         for mut row in rows {
             row["Name"] = json!(names[&id]);
-            if let Some(target) = row.get_mut("AliasTarget") {
-                let child = required(target, "DNSName")?.to_owned();
+            if let Some(child) = row.as_object_mut().and_then(|r| r.remove("RuleReference")) {
+                let child = child
+                    .as_str()
+                    .ok_or_else(|| bad("Invalid rule reference"))?
+                    .to_owned();
                 let owner = names.entry(child.clone()).or_insert_with(|| {
                     remaining.push(child);
                     format!("traffic-{}.{}", uuid::Uuid::new_v4().simple(), zone)
                 });
-                target["DNSName"] = json!(owner);
+                row["AliasTarget"]["DNSName"] = json!(owner);
             }
             result.push(row);
         }
@@ -225,7 +239,7 @@ fn height<'a>(
     heights.insert(id, None);
     let mut longest = 0;
     for row in rows {
-        if let Some(child) = row["AliasTarget"]["DNSName"].as_str() {
+        if let Some(child) = row["RuleReference"].as_str() {
             longest = longest.max(1 + height(child, graph, heights, depth + 1)?);
         }
     }

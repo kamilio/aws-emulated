@@ -57,3 +57,20 @@ def test_route53_standalone_preserves_ec2_backed_private_zone(emulator):
     process.kill();process.wait(timeout=10);emulator()
     assert api.get_hosted_zone(Id=zone)['HostedZone']['Config']['Comment']=='updated in standalone service'
     api.delete_hosted_zone(Id=zone);ec2.delete_vpc(VpcId=vpc)
+
+
+def test_private_zone_rejects_cloudfront_traffic_instance(emulator):
+    import json
+    from test_route53_traffic import document, instance
+
+    _, endpoint, _ = emulator()
+    api = client(endpoint)
+    vpc = ec2_client(endpoint).create_vpc(CidrBlock='10.85.0.0/16')['Vpc']['VpcId']
+    zone = api.create_hosted_zone(Name='traffic.test', CallerReference='edge',
+                                  VPC={'VPCId': vpc, 'VPCRegion': 'us-east-1'})['HostedZone']['Id']
+    doc = json.loads(document())
+    doc['Endpoints']['primary'] = {'Type': 'cloudfront', 'Value': 'd123abcd.cloudfront.net'}
+    policy = api.create_traffic_policy(Name='edge', Document=json.dumps(doc))['TrafficPolicy']
+    error('InvalidChangeBatch', instance, api=api, zone=zone, p=policy)
+    assert not api.list_traffic_policy_instances()['TrafficPolicyInstances']
+    assert api.get_hosted_zone(Id=zone)['HostedZone']['ResourceRecordSetCount'] == 2

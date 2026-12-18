@@ -61,6 +61,8 @@ fn boolean(input: &Value, key: &str, default: bool) -> Result<bool, Error> {
         _ => Err(invalid(format!("Invalid {key}"))),
     }
 }
+const CLOUDFRONT_ZONE: &str = "Z2FDTNDATAQYW2";
+
 fn dns_name(value: &str) -> Result<String, Error> {
     let mut name = Name::from_ascii(value).map_err(|_| invalid("Invalid DNS name"))?;
     name.set_fqdn(true);

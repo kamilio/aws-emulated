@@ -221,7 +221,17 @@ pub(crate) fn canonical_record(input: &Value, zone: &str) -> Result<Value, Error
                 target_name.trim_end_matches('.').to_ascii_lowercase()
             )
         };
-        doc["AliasTarget"] = json!({"DNSName":target_name,"HostedZoneId":id(required(target,"HostedZoneId")?),"EvaluateTargetHealth":boolean(target,"EvaluateTargetHealth",false)?});
+        let target_zone = id(required(target, "HostedZoneId")?);
+        let evaluate = boolean(target, "EvaluateTargetHealth", false)?;
+        if target_zone == CLOUDFRONT_ZONE {
+            let distribution = target_name.strip_suffix(".cloudfront.net.");
+            if kind == "CNAME" || evaluate
+                || distribution.is_none_or(|d| d.is_empty() || !d.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
+                return Err(fail("CloudFront requires a distribution domain and A or AAAA alias without target health"));
+            }
+        }
+        doc["AliasTarget"] = json!({"DNSName":target_name,"HostedZoneId":target_zone,"EvaluateTargetHealth":evaluate});
     } else {
         if input.get("TTL").is_none() {
             return Err(fail("TTL is required"));
@@ -377,6 +387,9 @@ pub(super) fn batch(
                             "The health check does not exist in this account",
                         ));
                     }
+                }
+                if zone["Config"]["PrivateZone"] == true && record["AliasTarget"]["HostedZoneId"] == CLOUDFRONT_ZONE {
+                    return Err(Error::new("InvalidChangeBatch", "CloudFront aliases require a public hosted zone"));
                 }
                 if record["Type"] == "CNAME" && record.get("AliasTarget").is_some()
                     && record["AliasTarget"]["HostedZoneId"] != id(identifier)
