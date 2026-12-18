@@ -1,4 +1,4 @@
-use super::super::{authorization, required};
+use super::super::{authorization, lookup, required};
 use super::invalid;
 use crate::{Context, Error};
 use rusqlite::Connection;
@@ -79,7 +79,7 @@ fn destination(uri: &str) -> Result<(&str, &str), Error> {
 // A failed destination must not undo another destination or partially replace a table.
 pub(super) fn deliver(
     db: &Connection,
-    mut callers: std::collections::BTreeMap<&str, Result<Context, Error>>,
+    mut callers: std::collections::BTreeMap<&str, Result<(Context, Option<lookup::DataKey>), Error>>,
     scheduled: &Value,
     execution_id: &str,
     results: &Value,
@@ -94,12 +94,12 @@ pub(super) fn deliver(
             continue;
         };
         db.execute_batch("SAVEPOINT scheduled_destination")?;
-        let delivered = callers.remove(field).ok_or_else(|| Error::internal("Missing destination role"))?.and_then(|ctx| {
+        let delivered = callers.remove(field).ok_or_else(|| Error::internal("Missing destination role"))?.and_then(|(ctx, key)| {
             if kind == "S3" {
                 return deliver_s3(db, &ctx, scheduled, execution_id, results);
             }
             authorization::check(db, &ctx, "GetQueryResults", &json!({"queryId":execution_id}))?;
-            super::super::lookup::replace_results(db, &ctx, config, &results["results"]).map(
+            super::super::lookup::replace_results(db, &ctx, config, &results["results"], key).map(
                 |table| {
                     json!({"destinationType":kind,"destinationIdentifier":config[identifier_field],
                     "status":"COMPLETE","processedIdentifier":table["lookupTableArn"]})

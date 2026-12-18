@@ -553,6 +553,8 @@ async fn tick(
         return finish(store, &id, "Failed", Default::default(), 0, 0, Some("Unmask was not authorized at submission"));
     }
     let records = if query.unmask { "logs_original_events" } else { "logs_transformed_events" };
+    #[cfg(feature = "discovery")]
+    let mut remote_tables = Vec::new();
     let snapshots = {
         let Some(owner) = store.upgrade() else {
             return Ok(());
@@ -565,11 +567,29 @@ async fn tick(
                 account: row.get(2)?, region: row.get(3)?, identity: None,
                 endpoint: String::new(), access_key: String::new(),
             };
-            let body = super::lookup::read_body(&db, &ctx, &name, request["lookupKeys"][&name].as_str(), row.get(1)?)?;
-            Ok((name, body))
-        })?.collect::<Result<Vec<_>, Error>>()
+            let key = request["lookupKeys"][&name].as_str();
+            let body: Vec<u8> = row.get(1)?;
+            #[cfg(feature = "discovery")]
+            if let Some(key) = key && body.starts_with(b"LKT1") {
+                remote_tables.push((ctx, name, key, body));
+                return Ok(None);
+            }
+            let body = super::lookup::read_body(&db, &ctx, &name, key, body)?;
+            Ok(Some((name, body)))
+        })?.filter_map(Result::transpose).collect::<Result<Vec<_>, Error>>()
     };
-    let binding = snapshots.map_err(|error| error.message).and_then(|tables| query.bind(tables));
+    let binding = async {
+        let tables = snapshots.map_err(|error| error.message)?;
+        #[cfg(feature = "discovery")]
+        let mut tables = tables;
+        #[cfg(feature = "discovery")]
+        for (ctx, name, key, raw) in remote_tables {
+            let body = super::lookup::remote::read(services, &ctx, &name, key, raw)
+                .await.map_err(|error| error.message)?;
+            tables.push((name, body));
+        }
+        query.bind(tables)
+    }.await;
     if let Err(reason) = binding {
         return finish(
             store,

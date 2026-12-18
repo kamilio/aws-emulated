@@ -1,8 +1,16 @@
 //! Scoped reference tables shared by API uploads, query snapshots and scheduled refreshes.
 use super::*;
 use aes_gcm::{Aes256Gcm, KeyInit, aead::{AeadCore, AeadInPlace, OsRng}};
-use rusqlite::types::Value as SqlValue;
 use std::collections::BTreeSet;
+
+#[cfg(feature = "discovery")]
+pub(super) mod remote;
+
+pub(super) struct DataKey {
+    cipher: Aes256Gcm,
+    wrapped: Vec<u8>,
+    previous: Option<Value>,
+}
 
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 fn missing() -> Error {
@@ -50,7 +58,7 @@ fn metadata(ctx: &Context, input: &Value) -> Result<(), Error> {
         let key = value.as_str().ok_or_else(|| invalid("kmsKeyId must be a string"))?;
         if !key.is_empty() {
             encryption::validate_key(ctx, key)?;
-            if !cfg!(feature = "kms") {
+            if !cfg!(any(feature = "kms", feature = "discovery")) {
                 return Err(Error::unsupported("Lookup table encryption requires the kms feature"));
             }
         }
@@ -113,7 +121,7 @@ fn owned_key(db: &Connection, account: &str, region: &str) -> Result<Option<Aes2
         .map_err(|_| Error::internal("Invalid lookup table key"))).transpose()
 }
 
-fn seal(db: &Connection, account: &str, region: &str, name: &str, mut body: Vec<u8>) -> Result<Vec<u8>, Error> {
+fn seal(db: &Connection, account: &str, region: &str, name: &str, body: Vec<u8>) -> Result<Vec<u8>, Error> {
     let cipher = if let Some(key) = owned_key(db, account, region)? {
         key
     } else {
@@ -122,6 +130,10 @@ fn seal(db: &Connection, account: &str, region: &str, name: &str, mut body: Vec<
             params![account, region, key.as_slice()])?;
         Aes256Gcm::new(&key)
     };
+    encrypt(cipher, name, body)
+}
+
+fn encrypt(cipher: Aes256Gcm, name: &str, mut body: Vec<u8>) -> Result<Vec<u8>, Error> {
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
     body.reserve(28);
     cipher.encrypt_in_place(&nonce, name.as_bytes(), &mut body)
@@ -154,29 +166,34 @@ pub(crate) fn encrypt_legacy(db: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
+fn open(cipher: Aes256Gcm, table: &str, mut body: Vec<u8>) -> Result<String, Error> {
+    if body.len() < 28 { return Err(invalid("Invalid encrypted lookup table")); }
+    let nonce = body.split_off(body.len() - 12);
+    cipher.decrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), table.as_bytes(), &mut body)
+        .map_err(|_| invalid("Invalid encrypted lookup table"))?;
+    String::from_utf8(body).map_err(|_| invalid("Invalid encrypted lookup table"))
+}
+
 pub(super) fn read_body(
-    db: &Connection, ctx: &Context, table: &str, key: Option<&str>, body: SqlValue,
+    db: &Connection, ctx: &Context, table: &str, key: Option<&str>, body: Vec<u8>,
 ) -> Result<String, Error> {
-    match (key, body) {
-        (None, SqlValue::Blob(mut body)) if body.len() >= 28 => {
+    match key {
+        None => {
             let cipher = owned_key(db, &ctx.account, &ctx.region)?
                 .ok_or_else(|| invalid("Missing lookup table key"))?;
-            let nonce = body.split_off(body.len() - 12);
-            cipher.decrypt_in_place(aes_gcm::Nonce::from_slice(&nonce), table.as_bytes(), &mut body)
-                .map_err(|_| invalid("Invalid encrypted lookup table"))?;
-            String::from_utf8(body).map_err(|_| invalid("Invalid encrypted lookup table"))
+            open(cipher, table, body)
         }
+        Some(_) if body.starts_with(b"LKT1") => Err(encryption::unavailable()),
         #[cfg(feature = "kms")]
-        (Some(key), SqlValue::Blob(ciphertext)) => {
-            let data = crate::kms::decrypt_data(db, ctx, key, &ciphertext,
+        Some(key) => {
+            let data = crate::kms::decrypt_data(db, ctx, key, &body,
                 &json!({"aws:logs:arn":arn(ctx, table)})).map_err(encryption::kms_error)?;
             String::from_utf8(data).map_err(|_| invalid("Invalid encrypted lookup table"))
         }
         #[cfg(not(feature = "kms"))]
-        (Some(_), _) => {
+        Some(_) => {
             Err(Error::unsupported("Reading encrypted lookup tables requires the kms feature"))
         }
-        _ => Err(invalid("Lookup table encryption metadata does not match its body")),
     }
 }
 fn write(
@@ -186,7 +203,16 @@ fn write(
     input: &Value,
     body: String,
     previous: Option<Value>,
+    prepared: Option<DataKey>,
 ) -> Result<Value, Error> {
+    if prepared.as_ref().is_some_and(|p| p.previous != previous) {
+        return Err(encryption::changed());
+    }
+    if prepared.is_none() && previous.as_ref().is_some_and(|p|
+        p["_remote"] == true && input.get("kmsKeyId").is_none_or(|key| *key == p["kmsKeyId"]))
+    {
+        return Err(encryption::unavailable());
+    }
     name(table)?;
     metadata(ctx, input)?;
     let (headers, count) = validate_csv(&body)?;
@@ -218,12 +244,21 @@ fn write(
             document["kmsKeyId"] = key.clone();
         }
     }
-    let stored = if let Some(key) = document["kmsKeyId"].as_str() {
+    document.as_object_mut().unwrap().remove("_remote");
+    let stored = if let Some(data) = prepared {
+        document["_remote"] = json!(true);
+        let mut envelope = Vec::with_capacity(8 + data.wrapped.len() + body.len() + 28);
+        envelope.extend_from_slice(b"LKT1");
+        envelope.extend_from_slice(&(data.wrapped.len() as u32).to_be_bytes());
+        envelope.extend_from_slice(&data.wrapped);
+        envelope.extend(encrypt(data.cipher, table, body.into_bytes())?);
+        envelope
+    } else if let Some(key) = document["kmsKeyId"].as_str() {
         #[cfg(feature = "kms")]
         {
             let context = json!({"aws:logs:arn":document["lookupTableArn"]});
-            SqlValue::Blob(crate::kms::encrypt_data(db, ctx, key, body.as_bytes(), &context)
-                .map_err(encryption::kms_error)?)
+            crate::kms::encrypt_data(db, ctx, key, body.as_bytes(), &context)
+                .map_err(encryption::kms_error)?
         }
         #[cfg(not(feature = "kms"))]
         {
@@ -231,7 +266,7 @@ fn write(
             return Err(Error::unsupported("Writing encrypted lookup tables requires the kms feature"));
         }
     } else {
-        SqlValue::Blob(seal(db, &ctx.account, &ctx.region, table, body.into_bytes())?)
+        seal(db, &ctx.account, &ctx.region, table, body.into_bytes())?
     };
     db.execute("INSERT INTO logs_lookup_tables(account,region,name,document,body) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,region,name) DO UPDATE SET document=excluded.document,body=excluded.body",params![ctx.account,ctx.region,table,document.to_string(),stored])?;
     Ok(document)
@@ -369,6 +404,7 @@ pub(super) fn replace_results(
     ctx: &Context,
     config: &Value,
     rows: &Value,
+    prepared: Option<DataKey>,
 ) -> Result<Value, Error> {
     validate_destination(ctx, config)?;
     let table = required(config, "tableName")?;
@@ -376,7 +412,15 @@ pub(super) fn replace_results(
     let action = if previous.is_some() { "logs:UpdateLookupTable" } else { "logs:CreateLookupTable" };
     authorization::destination_write(db, ctx, action, &arn(ctx, table), &ctx.account, &Value::Null)?;
     let body = results_csv(rows)?;
-    write(db, ctx, table, config, body, previous)
+    write(db, ctx, table, config, body, previous, prepared)
+}
+
+fn response(mut value: Value, body: String) -> Value {
+    for key in ["tags", "createdAt", "recordsCount", "tableFields", "_remote"] {
+        value.as_object_mut().unwrap().remove(key);
+    }
+    value["tableBody"] = Value::String(body);
+    value
 }
 
 pub(super) fn handle(
@@ -384,6 +428,7 @@ pub(super) fn handle(
     ctx: &Context,
     action: &str,
     input: &Value,
+    prepared: Option<DataKey>,
 ) -> Result<Value, Error> {
     match action {
         "CreateLookupTable" => {
@@ -396,29 +441,26 @@ pub(super) fn handle(
                 ));
             }
             let body = source(db, ctx, input)?;
-            let value = write(db, ctx, table, input, body, None)?;
+            let value = write(db, ctx, table, input, body, None, prepared)?;
             Ok(json!({"lookupTableArn":value["lookupTableArn"],"createdAt":value["createdAt"]}))
         }
         "UpdateLookupTable" => {
             let table = identifier(ctx, required(input, "lookupTableArn")?)?;
             let previous = saved(db, ctx, table)?.ok_or_else(missing)?;
             let body = source(db, ctx, input)?;
-            let value = write(db, ctx, table, input, body, Some(previous))?;
+            let value = write(db, ctx, table, input, body, Some(previous), prepared)?;
             Ok(
                 json!({"lookupTableArn":value["lookupTableArn"],"lastUpdatedTime":value["lastUpdatedTime"]}),
             )
         }
         "GetLookupTable" => {
             let table = identifier(ctx, required(input, "lookupTableArn")?)?;
-            let mut value = saved(db, ctx, table)?.ok_or_else(missing)?;
-            for key in ["tags", "createdAt", "recordsCount", "tableFields"] {
-                value.as_object_mut().unwrap().remove(key);
-            }
+            let value = saved(db, ctx, table)?.ok_or_else(missing)?;
             let body = db.query_row(
                 "SELECT body FROM logs_lookup_tables WHERE account=?1 AND region=?2 AND name=?3",
                 params![ctx.account, ctx.region, table], |r| r.get(0))?;
-            value["tableBody"] = Value::String(read_body(db, ctx, table, value["kmsKeyId"].as_str(), body)?);
-            Ok(value)
+            let body = read_body(db, ctx, table, value["kmsKeyId"].as_str(), body)?;
+            Ok(response(value, body))
         }
         "DeleteLookupTable" => {
             let table = identifier(ctx, required(input, "lookupTableArn")?)?;
@@ -466,7 +508,7 @@ fn describe(db: &Connection, ctx: &Context, input: &Value) -> Result<Value, Erro
     let mut tables = Vec::new();
     for (_, raw) in rows.iter().take(maximum) {
         let mut table: Value = serde_json::from_str(raw)?;
-        for key in ["tags", "createdAt"] {
+        for key in ["tags", "createdAt", "_remote"] {
             table.as_object_mut().unwrap().remove(key);
         }
         tables.push(table);

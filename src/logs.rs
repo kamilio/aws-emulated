@@ -63,6 +63,9 @@ pub async fn handle_discovered(
     let caller = authorization::resolve(store, services, ctx).await?;
     let ctx = &caller;
     authorization::check(&*store.lock()?, ctx, action, input)?;
+    if matches!(action, "CreateLookupTable" | "UpdateLookupTable" | "GetLookupTable") {
+        return lookup::remote::handle(store, services, ctx, action, input).await;
+    }
     if action == "CreateImportTask" && let Some(services) = services {
         match services.endpoint("cloudtrail") {
             Ok(_) => return imports::create_discovered(store,ctx,input,services).await,
@@ -280,9 +283,9 @@ fn dispatch_prepared(
         "TagResource"|"UntagResource"|"ListTagsForResource" if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":anomaly-detector:"))=>anomalies::handle(db,ctx,action,input)?,
         "GetStorageTierPolicy" | "PutStorageTierPolicy" => storage_tier::handle(db,ctx,action,input)?,
         "PutSyslogConfiguration" | "DeleteSyslogConfiguration" | "ListSyslogConfigurations" => syslog::handle(db,ctx,action,input)?,
-        "CreateLookupTable" | "UpdateLookupTable" | "DeleteLookupTable" | "GetLookupTable" | "DescribeLookupTables" => lookup::handle(db,ctx,action,input)?,
+        "CreateLookupTable" | "UpdateLookupTable" | "DeleteLookupTable" | "GetLookupTable" | "DescribeLookupTables" => lookup::handle(db,ctx,action,input,None)?,
         "TagResource" | "UntagResource" | "ListTagsForResource"
-            if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":lookup-table:")) => lookup::handle(db,ctx,action,input)?,
+            if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":lookup-table:")) => lookup::handle(db,ctx,action,input,None)?,
         "CreateScheduledQuery" | "UpdateScheduledQuery" | "DeleteScheduledQuery" | "GetScheduledQuery" | "ListScheduledQueries" | "GetScheduledQueryHistory" => scheduled::handle(db,ctx,action,input)?,
         "TagResource" | "UntagResource" | "ListTagsForResource"
             if input["resourceArn"].as_str().is_some_and(|arn|arn.contains(":scheduled-query:")) => scheduled::handle(db,ctx,action,input)?,

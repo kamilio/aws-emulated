@@ -265,6 +265,16 @@ async fn reconcile(
                 } else {
                     Ok(ctx.clone())
                 };
+                let caller = async {
+                    let ctx = caller?;
+                    #[cfg(feature = "discovery")]
+                    let key = if field == "lookupTableConfiguration" {
+                        lookup::remote::prepare(store, services, &ctx, required(destination, "tableName")?, destination).await?
+                    } else { None };
+                    #[cfg(not(feature = "discovery"))]
+                    let key = None;
+                    Ok((ctx, key))
+                }.await;
                 callers.insert(field, caller);
             }
         }
@@ -275,7 +285,7 @@ async fn reconcile(
     }
     Ok(())
 }
-fn reconcile_one(store: &Store, id: &str, callers: std::collections::BTreeMap<&str, Result<Context, Error>>) -> Result<(), Error> {
+fn reconcile_one(store: &Store, id: &str, callers: std::collections::BTreeMap<&str, Result<(Context, Option<lookup::DataKey>), Error>>) -> Result<(), Error> {
     let mut db = store.lock()?;
     let tx = db.transaction()?;
     let row:Option<(String,String,String,String,Option<String>,Option<String>)>=tx.query_row("SELECT h.document,h.runtime,s.account,s.region,q.status,q.error FROM logs_scheduled_query_history h JOIN logs_scheduled_queries s ON s.id=h.scheduled_query_id LEFT JOIN logs_queries q ON q.id=h.id WHERE h.id=?1 AND json_extract(h.runtime,'$.phase')='query'",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
